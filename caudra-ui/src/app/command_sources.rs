@@ -67,7 +67,8 @@ impl App {
             | Source::Directories
             | Source::Files
             | Source::McpPrompt
-            | Source::Lua => return None,
+            | Source::Lua
+            | Source::AttachAddresses => return None,
         })
     }
 

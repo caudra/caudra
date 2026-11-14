@@ -25,8 +25,12 @@ use super::{EventLoop, SessionRuntime, SpawnCtx};
 use crate::AppSession;
 use crate::agent::{AgentHandles, ModelSlot, RemoteAttach};
 use crate::app::App;
+use crate::components::attach_picker::{state_words, title_or_untitled};
+use crate::components::command::SourceValue;
+use crate::components::command::grammar::Source;
 use crate::components::{Action, DisplayMessage, DisplayRole};
 use crate::input_document::InputDraft;
+use crate::repaint::Dirty;
 
 const ADDRESS_SEPARATOR: char = '/';
 pub(crate) const ATTACH_USAGE: &str = "Usage: /attach <node>/<session>";
@@ -49,6 +53,7 @@ const LINK_LOST: &str =
     "The connection to the session's host dropped, and this tab could not open the session again";
 const RETRY_ATTACH: &str = "To try again, run /attach";
 const NOT_LISTED: &str = "Could not list sessions to attach to";
+const DETAIL_SEPARATOR: &str = " · ";
 /// Why a remote tab refuses what only the process that runs a session may do to it.
 pub(super) const RUNS_ELSEWHERE: &str = "Only the node that runs this tab's session can do that";
 
@@ -105,6 +110,8 @@ pub type AttachLister = Arc<dyn Fn() -> Boxed<Result<WireDirectory, String>> + S
 enum ListedFor {
     /// The `/attach` picker of the tab with this session.
     Picker(CaudraId),
+    /// The slash palette's `/attach` slot.
+    Palette,
 }
 
 /// What the hubs listed, or why they listed nothing, for whoever asked.
@@ -119,6 +126,8 @@ pub(super) struct Attachments {
     lister: Option<AttachLister>,
     listed_tx: Sender<Listed>,
     pub(super) listed: Receiver<Listed>,
+    /// The slash palette asked the hubs, and their answer is still on its way.
+    completing: bool,
     attached_tx: Sender<Attached>,
     pub(super) attached: Receiver<Attached>,
     mover: Option<ServerMover>,
@@ -169,6 +178,33 @@ pub(super) struct Attached {
     reopens: Option<Arc<SessionLease>>,
 }
 
+/// The address of each session `directory` lists, described by its node, title, and state.
+fn completions(directory: &WireDirectory) -> Vec<SourceValue> {
+    directory
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            let label = node.label.as_deref().unwrap_or(&node.node);
+            node.sessions.iter().map(move |session| {
+                let address = SessionAddress {
+                    node: node.node.clone(),
+                    session: session.session,
+                };
+                let detail = [
+                    Some(label),
+                    Some(title_or_untitled(session)),
+                    state_words(session.state),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(DETAIL_SEPARATOR);
+                SourceValue::new(address.to_string(), detail)
+            })
+        })
+        .collect()
+}
+
 /// Whether `action` changes what only the process that runs a tab's session holds: its
 /// directory, its files' history, or which session the tab runs.
 pub(super) fn runs_in_process(action: &Action) -> bool {
@@ -201,6 +237,7 @@ impl Attachments {
             lister,
             listed_tx,
             listed,
+            completing: false,
             attached_tx,
             attached,
             mover,
@@ -306,6 +343,24 @@ impl EventLoop<'_> {
         }
     }
 
+    /// Asks the hubs for the slash palette's `/attach` slot of the focused tab, once per
+    /// time the slot wants values. Without a link the slot offers nothing.
+    pub(super) fn offer_attach_completions(&mut self) -> Dirty {
+        let attachments = &self.ctx.attachments;
+        let palette = &self.sessions[self.focused].app.command_palette;
+        if attachments.completing || palette.wanted() != Some(Source::AttachAddresses) {
+            return Dirty::NO;
+        }
+        if self.list_attachable(ListedFor::Palette) {
+            self.ctx.attachments.completing = true;
+            return Dirty::NO;
+        }
+        self.focused_app()
+            .command_palette
+            .provide(Source::AttachAddresses, Vec::new());
+        Dirty::YES
+    }
+
     /// Asks the lister for `asker`, off the loop, or answers `false` while this process links
     /// to no hub.
     fn list_attachable(&self, asker: ListedFor) -> bool {
@@ -334,6 +389,19 @@ impl EventLoop<'_> {
                 match directory {
                     Ok(directory) => app.open_attach_picker(&directory),
                     Err(error) => app.flash(format!("{NOT_LISTED}: {error}")),
+                }
+            }
+            ListedFor::Palette => {
+                self.ctx.attachments.completing = false;
+                let values = directory
+                    .inspect_err(
+                        |error| warn!(%error, "the hubs listed nothing to complete /attach"),
+                    )
+                    .map(|directory| completions(&directory))
+                    .unwrap_or_default();
+                let palette = &mut self.focused_app().command_palette;
+                if palette.wanted() == Some(Source::AttachAddresses) {
+                    palette.provide(Source::AttachAddresses, values);
                 }
             }
         }
@@ -675,15 +743,16 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ATTACH_USAGE, AttachLister, Attachments, DETACHED, FORK_FAILED, ForkedOnHost, LINK_LOST,
-        MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_LISTED, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE,
-        ServerMover, SessionAddress, TabAttacher,
+        ATTACH_USAGE, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR, FORK_FAILED,
+        ForkedOnHost, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_LISTED, NOT_REMOTE,
+        REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher, completions,
     };
     use crate::TabOpener;
     use crate::agent::AgentHandles;
     use crate::app::tests::{PendingProvider, test_app};
     use crate::app::{App, Msg};
-    use crate::components::command::CommandPalette;
+    use crate::components::attach_picker::state_words;
+    use crate::components::command::{CommandPalette, SourceValue};
     use crate::components::{Action, key, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::tests::{
@@ -706,6 +775,7 @@ mod tests {
     const LISTED_TITLE: &str = "Fix the parser";
     const ATTACH_COMMAND: &str = "/attach";
     const LIST_REFUSAL: &str = "no hub answered";
+    const PREFIX_CHARS: usize = 3;
     const PASS_DEADLINE: Duration = Duration::from_secs(5);
     const IDLE_PASSES: usize = 8;
 
@@ -1040,6 +1110,49 @@ mod tests {
 
             assert_eq!(flashed(event_loop, 0).as_deref(), Some(why));
             assert!(!event_loop.sessions[0].app.attach_picker.is_open());
+        });
+    }
+
+    #[test]
+    fn a_completion_describes_its_session_by_node_title_and_state() {
+        let address = SessionAddress {
+            node: NODE.to_owned(),
+            session: CaudraId::generate(),
+        };
+
+        let offered = completions(&listing(&address));
+
+        let described = [
+            NODE_LABEL,
+            LISTED_TITLE,
+            state_words(Some(PaneState::Idle)).unwrap(),
+        ]
+        .join(DETAIL_SEPARATOR);
+        assert_eq!(offered, [SourceValue::new(address.to_string(), described)]);
+    }
+
+    #[test]
+    fn a_typed_prefix_completes_to_a_listed_sessions_address() {
+        let address = SessionAddress {
+            node: NODE.to_owned(),
+            session: CaudraId::generate(),
+        };
+
+        with_listing_loop(None, Some(lister(Ok(listing(&address)))), |event_loop| {
+            type_text(
+                event_loop,
+                &format!("{ATTACH_COMMAND} {}", &NODE[..PREFIX_CHARS]),
+            );
+            let _ = event_loop.drain_channels().unwrap();
+            drive_passes_while(event_loop, |event_loop| {
+                event_loop.sessions[0].app.command_palette.ghost().is_none()
+            });
+            press(event_loop, KeyCode::Tab);
+
+            assert_eq!(
+                event_loop.sessions[0].app.active_input_text().trim_end(),
+                format!("{ATTACH_COMMAND} {address}")
+            );
         });
     }
 

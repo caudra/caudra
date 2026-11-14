@@ -69,6 +69,8 @@ pub enum Source {
     PeerJoinedGroups,
     McpPrompt,
     Lua,
+    /// The sessions `/attach` may open, which the hubs list.
+    AttachAddresses,
 }
 
 impl Source {

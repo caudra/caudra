@@ -4219,6 +4219,7 @@ impl<'t> EventLoop<'t> {
         // next wake, which repaints then.
         self.emit_focus_change();
         dirty |= self.sync_peers();
+        dirty |= self.offer_attach_completions();
         dirty |= self.sync_peer_work();
         for runtime in &mut self.sessions {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
