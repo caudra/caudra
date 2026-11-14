@@ -23,3 +23,6 @@ workspace-hack.workspace = true
 [dev-dependencies]
 jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 test-case = { workspace = true }
+
+[lints]
+workspace = true

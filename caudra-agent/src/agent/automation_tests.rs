@@ -383,7 +383,7 @@ mod automation_tests {
         }
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-            Box::pin(async { unimplemented!() })
+            Box::pin(async { unreachable!() })
         }
     }
 
