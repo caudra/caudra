@@ -99,6 +99,9 @@ pub enum WireEvent {
     ToolAbandoned {
         id: String,
         reason: AbandonReason,
+        /// The reason itself where `reason` names it as v1 did, which a v1 reader skips.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<AbandonReason>,
         finished: bool,
     },
     BatchProgress(Box<WireBatchProgress>),
@@ -629,16 +632,21 @@ impl Project for AgentEvent {
                 id,
                 reason,
                 finished,
-            } => WireEvent::ToolAbandoned {
-                id: id.clone(),
+            } => {
                 // A v1 reader fails a reason it does not know, and v1 sent a
                 // turn's end as a reset.
-                reason: match reason {
-                    AbandonReason::TurnEnded | AbandonReason::Other => AbandonReason::StreamReset,
-                    reason => *reason,
-                },
-                finished: *finished,
-            },
+                let v1_unknown = matches!(reason, AbandonReason::TurnEnded | AbandonReason::Other);
+                WireEvent::ToolAbandoned {
+                    id: id.clone(),
+                    reason: if v1_unknown {
+                        AbandonReason::StreamReset
+                    } else {
+                        *reason
+                    },
+                    cause: v1_unknown.then_some(*reason),
+                    finished: *finished,
+                }
+            }
             Self::BatchProgress(progress) => WireEvent::BatchProgress(progress.project()),
             Self::CodeProgress(progress) => WireEvent::CodeProgress(progress.project()),
             Self::Question(question) => WireEvent::Question(question.clone()),
@@ -1077,10 +1085,11 @@ impl FromWire for AgentEvent {
             WireEvent::ToolAbandoned {
                 id,
                 reason,
+                cause,
                 finished,
             } => Self::ToolAbandoned {
                 id,
-                reason,
+                reason: cause.unwrap_or(reason),
                 finished,
             },
             WireEvent::BatchProgress(progress) => {
@@ -2376,6 +2385,37 @@ pub(crate) mod tests {
             finished: true,
         }));
         assert_eq!(sent["envelope"]["event"]["body"]["reason"], json!(sent_as));
+    }
+
+    /// R-CSMALL: a copy reads an abandoned call's own reason, which a v1 reader reads as a
+    /// reset.
+    #[test_case(AbandonReason::StreamReset, None ; "a_reset_response")]
+    #[test_case(AbandonReason::NotClaimed, None ; "an_unclaimed_call")]
+    #[test_case(AbandonReason::TurnEnded, Some("turn_ended") ; "an_ended_turn")]
+    #[test_case(AbandonReason::Other, Some("other") ; "a_reason_from_a_newer_build")]
+    fn a_copy_reads_the_reason_a_call_was_abandoned(
+        reason: AbandonReason,
+        cause_sent: Option<&str>,
+    ) {
+        let sent = wire_json(&envelope(AgentEvent::ToolAbandoned {
+            id: TOOL_ID.to_owned(),
+            reason,
+            finished: true,
+        }));
+        assert_eq!(
+            sent["envelope"]["event"]["body"]["cause"],
+            json!(cause_sent)
+        );
+        let wire: WireEnvelope =
+            serde_json::from_value(sent["envelope"].clone()).expect("a sent envelope reads");
+
+        let read = Envelope::from_wire(wire).expect("a read envelope reverses");
+
+        assert!(
+            matches!(read.event, AgentEvent::ToolAbandoned { reason: taken, .. } if taken == reason),
+            "{:?}",
+            read.event
+        );
     }
 
     #[test]
