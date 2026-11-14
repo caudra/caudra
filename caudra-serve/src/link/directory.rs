@@ -3,8 +3,8 @@
 //! the hub would open sessions for asks: the channel is refused, as every native channel is,
 //! without the `tui` grant. The hub lists the sessions its own host shows, which leaves private
 //! ones out, and those a process of a node holding the grant announced, while that process
-//! stays linked and its remote control is not paused. It never lists a session announced
-//! private, or one the asking process holds.
+//! stays linked and its remote control is not paused. It never lists a session under a
+//! private lease, or one the asking process holds.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;

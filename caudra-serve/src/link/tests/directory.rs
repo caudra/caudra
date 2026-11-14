@@ -43,6 +43,7 @@ enum Unlisted {
     Paused,
     Offline,
     AskersOwn,
+    LeasedPrivate,
 }
 
 /// The sessions the hub's own host shows, each titled.
@@ -163,6 +164,7 @@ async fn a_granted_process_hears_the_hubs_sessions_and_each_announced_one_by_nod
 #[test_case(Unlisted::Paused ; "held_while_remote_control_is_paused")]
 #[test_case(Unlisted::Offline ; "held_by_a_process_whose_link_ended")]
 #[test_case(Unlisted::AskersOwn ; "held_by_the_asking_process")]
+#[test_case(Unlisted::LeasedPrivate ; "announced_then_hidden_by_a_private_lease")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_is_left_out(unlisted: Unlisted) {
     let (shown, held) = (CaudraId::generate(), CaudraId::generate());
@@ -176,22 +178,19 @@ async fn a_session_is_left_out(unlisted: Unlisted) {
         Unlisted::Private | Unlisted::AskersOwn => None,
         Unlisted::Ungranted => Some(holder(&hub, false, false).await),
         Unlisted::Paused => Some(holder(&hub, true, true).await),
-        Unlisted::Offline => Some(holder(&hub, true, false).await),
+        Unlisted::Offline | Unlisted::LeasedPrivate => Some(holder(&hub, true, false).await),
     };
-    let _lease = match unlisted {
-        Unlisted::Private => Some(
-            SessionLease::acquire_private(
-                &StateDir::from_path(state.path().canonicalize().unwrap()),
-                held,
-                true,
-            )
-            .unwrap(),
-        ),
-        _ => {
-            other.as_ref().unwrap_or(&asker).announce(&hub, held).await;
-            None
-        }
-    };
+    if !matches!(unlisted, Unlisted::Private) {
+        other.as_ref().unwrap_or(&asker).announce(&hub, held).await;
+    }
+    let _lease = matches!(unlisted, Unlisted::Private | Unlisted::LeasedPrivate).then(|| {
+        SessionLease::acquire_private(
+            &StateDir::from_path(state.path().canonicalize().unwrap()),
+            held,
+            true,
+        )
+        .unwrap()
+    });
     if let (Unlisted::Offline, Some(other)) = (unlisted, &other) {
         other.lose();
         offline(&hub, &other.key, held).await;
