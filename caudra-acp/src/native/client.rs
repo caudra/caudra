@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use caudra_agent::native::{
-    Asked, CopiedQueue, HeldReader, HostId, MirrorError, SessionCopy, StandIns, TabReportChannels,
-    WireTabReport, WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk,
-    WireValueRef, read_frame, write_frame,
+    Asked, BufferHost, CopiedQueue, HeldReader, HostId, MirrorError, SessionCopy, StandIns,
+    TabReportChannels, WireTabReport, WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef,
+    WireValueChunk, WireValueRef, read_frame, write_frame,
 };
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::ControlError;
@@ -63,6 +63,7 @@ enum Downstream {
     /// A queue listing, numbered as the channel read it among the others.
     Queue(u64, Vec<u8>),
     Transcript(WireTranscriptRef),
+    Buffer(Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -244,7 +245,8 @@ pub async fn attach(
             | Downstream::Tasks(_)
             | Downstream::Automations(_)
             | Downstream::Queue(..)
-            | Downstream::Transcript(_),
+            | Downstream::Transcript(_)
+            | Downstream::Buffer(_),
         ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
@@ -273,6 +275,7 @@ pub async fn attach(
         .await
         .map_err(|error| error.to_string())?;
     copy.serve_tasks(session_id, host_tasks);
+    copy.serve_buffers(Arc::new(HostBuffers(Arc::downgrade(&asking))));
     copy.copy_queue(listings.clone());
     let StandIns {
         queue,
@@ -320,6 +323,32 @@ pub async fn attach(
         reads,
         session: Some(AttachedSession::channel([reading, following], writing)),
     })
+}
+
+/// Asks the host to run the actions of the live buffers a remote tab copied from it (S3).
+struct HostBuffers(Weak<Requests>);
+
+impl BufferHost for HostBuffers {
+    fn act(&self, buffer_id: u64, action: &str, row: usize) {
+        let Some(requests) = self.0.upgrade() else {
+            return;
+        };
+        let asked = requests.submit(WireOperation::BufferAction {
+            buffer_id,
+            action: action.to_owned(),
+            row,
+        });
+        smol::spawn(async move {
+            let outcome = match asked {
+                Ok(asking) => asking.outcome().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = outcome {
+                tracing::debug!(buffer_id, %error, "the host did not run a buffer action");
+            }
+        })
+        .detach();
+    }
 }
 
 /// Writes each request until nobody can ask any more, then ends the channel, which the host
@@ -400,6 +429,9 @@ async fn read_frames(
                 Downstream::Automations(frame.get().as_bytes().to_vec())
             }
             Ok(Some(WireChannelFrame::Transcript(reference))) => Downstream::Transcript(reference),
+            Ok(Some(WireChannelFrame::Buffer(frame))) => {
+                Downstream::Buffer(frame.get().as_bytes().to_vec())
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -471,6 +503,7 @@ async fn follow(
                 .transcript(reference, &reader)
                 .await
                 .map_err(Into::into),
+            Downstream::Buffer(frame) => copy.buffer(&frame, &reader).await.map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");
@@ -560,7 +593,7 @@ impl Requests {
 mod tests {
     use std::pin::pin;
 
-    use caudra_agent::native::QueueAsk;
+    use caudra_agent::native::{BUFFER_CLICK_ACTION, QueueAsk};
     use caudra_agent::{AgentInput, AgentMode, PromptAdmission};
     use caudra_providers::ThinkingConfig;
     use test_case::test_case;
@@ -575,6 +608,9 @@ mod tests {
         "a request naming a prompt the tab queued must go out under the host's id for it";
     const SENT_UNQUEUED: &str =
         "a request naming a prompt the host never queued must be answered and never go out";
+    const CLICKED_BUFFER: u64 = 7;
+    const CLICKED_ROW: usize = 3;
+    const ACTION_UNSENT: &str = "a copied buffer's action must go to the host as a buffer action";
 
     fn permission_answer() -> WireOperation {
         WireOperation::PermissionAnswer {
@@ -693,5 +729,26 @@ mod tests {
 
         let outcome = smol::block_on(asking.outcome());
         assert!(matches!(outcome, Ok(WireOutcome::Done)), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_copied_buffers_action_goes_to_the_host() {
+        let (requests, sent) = Requests::unserved();
+
+        HostBuffers(Arc::downgrade(&requests)).act(
+            CLICKED_BUFFER,
+            BUFFER_CLICK_ACTION,
+            CLICKED_ROW,
+        );
+
+        let request = sent.try_recv().expect(ACTION_UNSENT);
+        assert!(
+            matches!(
+                request.operation,
+                WireOperation::BufferAction { buffer_id: CLICKED_BUFFER, ref action, row: CLICKED_ROW }
+                    if action == BUFFER_CLICK_ACTION
+            ),
+            "{ACTION_UNSENT}"
+        );
     }
 }

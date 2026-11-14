@@ -14,9 +14,10 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, Project,
-    TabReports, TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections,
-    WireTranscriptRef, WireValueRef, read_frame, task_change, write_frame,
+    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, NativeEncoder,
+    Project, TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections,
+    WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef, read_frame, task_change,
+    write_frame,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -81,6 +82,10 @@ pub enum WireChannelFrame {
     /// The session's main transcript each time it changed since the link last named it, ahead
     /// of the event it changed with, which the client reads through [`WireRead::Transcript`].
     Transcript(WireTranscriptRef),
+    /// What changed in a live tool buffer the link sent, as a
+    /// [`WireBufferUpdate`]: at most once per round while the buffer changes, and once more,
+    /// ahead of the event, as the call that writes it settles.
+    Buffer(Box<RawValue>),
 }
 
 /// The controllers a host's hubs name, each with one id and one record of its operations
@@ -183,21 +188,25 @@ impl NativeLink {
         let (controller, generation, operations) = controllers.attach(controller);
         let reports = TabReports::new(&tab_reports, Some(controller.id));
         let goals = Goals { goal, autopilot };
+        let (tap, mut buffers) = LinkBuffers::new();
         let mut listings = Listings {
             queue: queue.clone(),
             sent: None,
         };
-        let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {
-            queue,
-            cancels,
-            btw_prompt,
-            restored: restored.clone(),
-            resources: resources.clone(),
-            runtimes: runtimes.downgrade(),
-            shares,
-            tab: reports.sections(),
-            goals: goals.clone(),
-        })));
+        let encoder = Arc::new(
+            NativeEncoder::new(Arc::new(JoinedSections {
+                queue,
+                cancels,
+                btw_prompt,
+                restored: restored.clone(),
+                resources: resources.clone(),
+                runtimes: runtimes.downgrade(),
+                shares,
+                tab: reports.sections(),
+                goals: goals.clone(),
+            }))
+            .following(tap),
+        );
         let mut tasks = Tasks {
             resources: resources.clone(),
             watch: TaskWatch::default(),
@@ -256,6 +265,7 @@ impl NativeLink {
                     automations.snapshot_taken();
                     listings.sent = None;
                     transcripts.snapshot_taken();
+                    buffers.snapshot_taken(snapshot.sequence);
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
@@ -271,6 +281,10 @@ impl NativeLink {
                         automations.woken().await;
                         Downstream::Automations
                     };
+                    let printed = async {
+                        buffers.changed().await;
+                        Downstream::Buffers
+                    };
                     match future::or(
                         async { Downstream::Event(subscription.recv_async().await) },
                         future::or(
@@ -279,10 +293,16 @@ impl NativeLink {
                                 async { Downstream::Reports(reports.next().await) },
                                 future::or(
                                     woken,
-                                    future::or(announced, async {
-                                        let _ = queue_wakes.recv_async().await;
-                                        Downstream::Queue
-                                    }),
+                                    future::or(
+                                        announced,
+                                        future::or(
+                                            async {
+                                                let _ = queue_wakes.recv_async().await;
+                                                Downstream::Queue
+                                            },
+                                            printed,
+                                        ),
+                                    ),
                                 ),
                             ),
                         ),
@@ -291,12 +311,17 @@ impl NativeLink {
                     {
                         // The goal goes out ahead of an event it changed with, so a client's
                         // copy holds the goal an announcement names once the announcement lands.
+                        // A settled call's last buffer update goes out ahead of the event too, so
+                        // the client's copy holds every line the call wrote once it settles.
                         Downstream::Event(Ok(RemoteEvent::Envelope(envelope))) => {
+                            let last = buffers.writing(envelope.sequence);
                             goals.frame(&mut watch, &encoder).and_then(|goal| {
+                                let last = buffer_frames(last, &encoder)?;
                                 let event = WireChannelFrame::Frame(raw(envelope.bytes.to_vec())?);
                                 Ok(goal
                                     .into_iter()
                                     .chain(transcripts.frame())
+                                    .chain(last)
                                     .chain([event])
                                     .collect())
                             })
@@ -322,7 +347,9 @@ impl NativeLink {
                             }
                             Ok(Vec::new())
                         }
-                        Downstream::Automations | Downstream::Queue => Ok(Vec::new()),
+                        Downstream::Automations | Downstream::Queue | Downstream::Buffers => {
+                            Ok(Vec::new())
+                        }
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
@@ -332,6 +359,7 @@ impl NativeLink {
                     frames.extend(automation_frame(&mut automations, &encoder)?);
                     frames.extend(listings.frame(&encoder)?);
                     frames.extend(transcripts.frame());
+                    frames.extend(buffer_frames(buffers.updates(), &encoder)?);
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -357,6 +385,8 @@ enum Downstream<E, R> {
     Queue,
     /// The automation runtime announced an event or booted.
     Automations,
+    /// A live buffer the link follows changed, and a round of updates is due.
+    Buffers,
 }
 
 async fn write_frames(
@@ -387,6 +417,19 @@ fn automation_frame(
             raw(encoder.fit(json)?).map(WireChannelFrame::Automations)
         })
         .transpose()
+}
+
+fn buffer_frames(
+    updates: Vec<WireBufferUpdate>,
+    encoder: &NativeEncoder,
+) -> io::Result<Vec<WireChannelFrame>> {
+    updates
+        .iter()
+        .map(|update| {
+            let json = serde_json::to_vec(update)?;
+            raw(encoder.fit(json)?).map(WireChannelFrame::Buffer)
+        })
+        .collect()
 }
 
 fn raw(json: Vec<u8>) -> io::Result<Box<RawValue>> {
