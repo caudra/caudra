@@ -243,6 +243,7 @@ fastrand = "2"
 test-case = "3"
 ignore = "0.4"
 memchr = "2"
+betlang = "0.1.1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
 strsim = "0.11"
 strum = { version = "0.28", features = ["derive"] }

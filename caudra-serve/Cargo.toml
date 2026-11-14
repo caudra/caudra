@@ -23,6 +23,7 @@ caudra-terminal-host = { workspace = true }
 alacritty_terminal = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+betlang = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }

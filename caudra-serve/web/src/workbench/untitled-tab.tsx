@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react
 import { untitledTitle, type CenterTab, type TabId } from "@/center/model"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
 import { useApp } from "@/store"
+import { guessable, guessLanguage } from "./guess"
 import { detect } from "./language"
 import { PLAIN_TEXT } from "./language-names"
 import "./workbench.css"
@@ -25,11 +26,20 @@ export default function UntitledTab({ id, tab, focused }: UntitledTabProps) {
   const [detected, setDetected] = useState(() => detect(text))
   const unkept = useSyncExternalStore(drafts.subscribe, () => drafts.unkept(tab.nonce))
   const [opened] = useState(focused)
+  const [guess] = useState(() => guessLanguage(fetch, localStorage))
   useEffect(() => {
     if (tab.language !== undefined) return
-    const timer = setTimeout(() => setDetected(detect(text)), DETECT_DELAY_MS)
-    return () => clearTimeout(timer)
-  }, [text, tab.language])
+    const asking = new AbortController()
+    const timer = setTimeout(() => {
+      const marked = detect(text)
+      if (marked !== null || !guessable(text)) setDetected(marked)
+      else guess(text, asking.signal).then(setDetected, () => {})
+    }, DETECT_DELAY_MS)
+    return () => {
+      clearTimeout(timer)
+      asking.abort()
+    }
+  }, [text, tab.language, guess])
   useEffect(() => {
     if (!focused) return
     const handle = (event: KeyboardEvent) => dispatchKey(event, [{ id: "save", keys: "mod+s", label: "Save file", when: context => !context.dialog && !context.terminal, run: () => setSavingAs({ id }) }], keyContext(event.target, true), /Mac|iPhone|iPad/.test(navigator.platform))

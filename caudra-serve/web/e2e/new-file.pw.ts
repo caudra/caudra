@@ -11,6 +11,35 @@ const SCRIPT = "#!/usr/bin/env python3\nprint('hello')\n"
 const RUST = "fn main() {}\n"
 const REPLACEMENT = "fn replaced() {}\n"
 const DRAFTS_KEY = "caudra-untitled"
+/** Long enough for the server's classifier, with nothing at its start that names the language. */
+const UNMARKED_PYTHON = `import json
+from pathlib import Path
+
+
+class Inventory:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.items = {}
+
+    def load(self):
+        with self.path.open() as handle:
+            self.items = json.load(handle)
+        return self
+
+    def total(self):
+        return sum(item["count"] * item["price"] for item in self.items.values())
+
+    def missing(self):
+        return [name for name, item in self.items.items() if item["count"] == 0]
+
+
+def main(path):
+    inventory = Inventory(path).load()
+    print(f"total: {inventory.total():.2f}")
+    for name in inventory.missing():
+        print(f"out of stock: {name}")
+    return inventory
+`
 const exec = promisify(execFile)
 
 async function startIn(page: Page, name: string): Promise<string> {
@@ -93,6 +122,13 @@ test("a new file detects its language, keeps its text through a reload, and save
   await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
   expect(await readFile(join(root, FOLDER, SAVED), "utf8")).toBe(REPLACEMENT)
   await page.getByRole("button", { name: `Close ${SAVED}` }).filter({ visible: true }).click()
+})
+
+test("the server names the language of long text whose start gives none away", async ({ page }, info) => {
+  await startIn(page, `new-file-guess-${info.project.name}`)
+  await newFile(page, info.project.name === "phone")
+  await page.keyboard.insertText(UNMARKED_PYTHON)
+  await expect(languageButton(page)).toHaveText("Python")
 })
 
 test("Alt+N opens the New picker, and closing an untitled file with text asks to save it", async ({ page }, info) => {
