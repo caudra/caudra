@@ -5583,6 +5583,10 @@ impl<'t> EventLoop<'t> {
                 then.extend(actions);
                 break;
             }
+            if self.sessions[idx].remote.is_some() && runs_in_process(&action) {
+                self.sessions[idx].app.flash(RUNS_ELSEWHERE.into());
+                continue;
+            }
             if let Action::ClearAndImplement(handoff) = action {
                 self.clear_and_implement(idx, *handoff);
                 continue;
@@ -6238,9 +6242,6 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
-        if self.sessions[idx].remote.is_some() && runs_in_process(&action) {
-            return self.sessions[idx].app.flash(RUNS_ELSEWHERE.into());
-        }
         match action {
             Action::ListPeers => self.list_peers(idx),
             Action::PeerMessages(args) => self.peer_messages(idx, &args),
@@ -7476,7 +7477,7 @@ mod tests {
         RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()))
     }
 
-    fn plan_spawn_context(source: &mut App) -> SpawnCtx {
+    pub(super) fn plan_spawn_context(source: &mut App) -> SpawnCtx {
         let root_mcps = Arc::new(RootMcps::default());
         let path = Path::new(&source.state.session.cwd).join(source.state.plan.path().unwrap());
         source.state.plan = PlanState::Ready(path);
@@ -7552,7 +7553,7 @@ mod tests {
         }
     }
 
-    fn captured_plan_action(source: &mut App) -> PlanHandoff {
+    pub(super) fn captured_plan_action(source: &mut App) -> PlanHandoff {
         source.update(Msg::Key(key(KeyCode::Down)));
         let action = source.update(Msg::Key(key(KeyCode::Enter))).pop().unwrap();
         let Action::ClearAndImplement(handoff) = action else {

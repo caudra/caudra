@@ -210,7 +210,9 @@ fn completions(directory: &WireDirectory) -> Vec<SourceValue> {
 pub(super) fn runs_in_process(action: &Action) -> bool {
     matches!(
         action,
-        Action::NewSession(_)
+        Action::RequestNewSession
+            | Action::ClearAndImplement(_)
+            | Action::NewSession(_)
             | Action::LoadSession(_)
             | Action::ChangeWorkingDirectory(_)
             | Action::OpenSessionRelocation { .. }
@@ -749,14 +751,15 @@ mod tests {
     };
     use crate::TabOpener;
     use crate::agent::AgentHandles;
-    use crate::app::tests::{PendingProvider, test_app};
+    use crate::app::tests::{PendingProvider, plan_app, test_app};
     use crate::app::{App, Msg};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
     use crate::components::{Action, key, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::tests::{
-        drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
+        captured_plan_action, drive_while, idle_runtime_with_context, plan_spawn_context,
+        quiet_event_loop, undrawn_terminal,
     };
     use crate::event_loop::{EventLoop, SpawnCtx};
     use crate::test_host::{
@@ -975,6 +978,69 @@ mod tests {
 
             assert_eq!(flashed(event_loop, 1).as_deref(), Some(RUNS_ELSEWHERE));
             assert_eq!(event_loop.sessions[1].app.state.session.cwd, cwd);
+        });
+        hosted.stop();
+    }
+
+    fn new_session(_: &mut App) -> Action {
+        Action::RequestNewSession
+    }
+
+    fn clear_and_implement(planner: &mut App) -> Action {
+        plan_spawn_context(planner);
+        Action::ClearAndImplement(Box::new(captured_plan_action(planner)))
+    }
+
+    #[test_case(new_session; "new_session")]
+    #[test_case(clear_and_implement; "clear_and_implement")]
+    fn a_remote_tab_refuses_a_fresh_session_and_keeps_its_hosts(asked: fn(&mut App) -> Action) {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let mut planner = plan_app();
+        let action = asked(&mut planner);
+
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+            let mode = event_loop.sessions[1].app.state.mode;
+
+            event_loop.dispatch(1, vec![action]);
+
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(flashed(event_loop, 1).as_deref(), Some(RUNS_ELSEWHERE));
+            let remote = &event_loop.sessions[1];
+            assert_eq!(remote.remote.as_ref(), Some(&address));
+            assert_eq!(remote.id(), address.session);
+            assert_eq!(remote.app.state.mode, mode);
+            assert_eq!(
+                Hosted::transcript(&remote.app),
+                Hosted::transcript(&hosted.app)
+            );
+        });
+        hosted.stop();
+    }
+
+    #[test]
+    fn a_remote_tabs_plain_implement_runs_on_its_host() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let mut planner = plan_app();
+        plan_spawn_context(&mut planner);
+        let handoff = captured_plan_action(&mut planner);
+        let header = handoff.header.clone();
+
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+
+            let actions = event_loop.sessions[1].app.finish_plan_handoff(handoff);
+            event_loop.dispatch(1, actions);
+            drive_passes_while(event_loop, |_| {
+                !Hosted::transcript(&hosted.app).contains(&header)
+            });
+
+            assert!(Hosted::transcript(&hosted.app).contains(&header));
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.sessions[1].id(), address.session);
+            assert_eq!(flashed(event_loop, 1), None);
         });
         hosted.stop();
     }
