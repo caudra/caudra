@@ -14,8 +14,8 @@ use caudra_serve::{
 use caudra_storage::id::CaudraId;
 use caudra_storage::{StateDir, paths};
 use caudra_ui::{
-    ClientsSeen, HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs,
-    ModelsListed, ServerMover, SessionAddress, TabAttacher, TabHandoff,
+    AttachLister, ClientsSeen, HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub,
+    LinkedTabs, ModelsListed, ServerMover, SessionAddress, TabAttacher, TabHandoff,
 };
 use color_eyre::Result;
 use futures_lite::io::split;
@@ -82,6 +82,15 @@ fn attacher(control: LinkedControl, controller: RemoteController) -> TabAttacher
     })
 }
 
+/// Lists what `control`'s hubs let this process attach to, asking as `controller`.
+fn lister(control: LinkedControl, controller: &RemoteController) -> AttachLister {
+    let label = controller.label.clone();
+    Arc::new(move || {
+        let listing = control.attachable(label.clone());
+        Box::pin(async move { listing.await.map_err(|error| error.to_string()) })
+    })
+}
+
 /// Hands sessions to the server of `state_dir`, which this process's sessions reach under
 /// `node_key` once it runs them.
 fn mover(state_dir: StateDir, node_key: String) -> ServerMover {
@@ -110,6 +119,7 @@ pub(super) struct Embedded {
     pub(super) process: Option<LinkedProcess>,
     pub(super) tabs: Option<LinkedTabs>,
     pub(super) attacher: Option<TabAttacher>,
+    pub(super) lister: Option<AttachLister>,
     pub(super) mover: Option<ServerMover>,
 }
 
@@ -138,6 +148,7 @@ pub(super) fn start(
         process: None,
         tabs: None,
         attacher: None,
+        lister: None,
         mover: None,
     };
     if !config.agent.features.enabled(Feature::Serve) {
@@ -166,6 +177,7 @@ pub(super) fn start(
                 process: None,
                 tabs: None,
                 attacher: None,
+                lister: None,
                 mover: None,
             };
         }
@@ -173,6 +185,7 @@ pub(super) fn start(
     let control = process.control();
     let mut watch = control.watch();
     let attacher = attacher(control.clone(), state.controller.clone());
+    let lister = lister(control.clone(), &state.controller);
     let mover = mover(storage.clone(), control.node_key());
     let controls = Controls {
         control,
@@ -187,6 +200,7 @@ pub(super) fn start(
         process: Some(process),
         tabs: Some(tabs),
         attacher: Some(attacher),
+        lister: Some(lister),
         mover: Some(mover),
     }
 }

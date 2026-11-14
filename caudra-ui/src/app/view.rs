@@ -644,6 +644,7 @@ impl App {
         render_if_open!(self.review);
         render_if_open!(self.theme_picker);
         render_if_open!(self.prompt_profile_picker);
+        render_if_open!(self.attach_picker);
         render_if_open!(self.model_picker);
         // Not `render_if_open!`: a flashed preview draws without being open, and
         // it claims no `overlay_rect` because it answers to nothing and must not
@@ -1176,6 +1177,7 @@ impl App {
             contexts.push(KeybindContext::RewindPicker);
         } else if self.theme_picker.is_open()
             || self.prompt_profile_picker.is_open()
+            || self.attach_picker.is_open()
             || self.thinking_picker.is_open()
         {
             contexts.push(KeybindContext::ThemePicker);

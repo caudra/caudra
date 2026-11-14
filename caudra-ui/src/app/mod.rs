@@ -100,6 +100,7 @@ use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT, format_with_images};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::accounts_modal::AccountsModal;
+use crate::components::attach_picker::{AttachPicker, AttachPickerAction};
 use crate::components::audit_log::PanelTab;
 use crate::components::automation_inspector::{AutomationAction, AutomationInspector};
 use crate::components::autopilot_panel::AutopilotPanel;
@@ -211,7 +212,7 @@ use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mentions;
-use caudra_agent::native::RemoteTasks;
+use caudra_agent::native::{RemoteTasks, WireDirectory};
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::{ReopenedView, RestoredInterruption};
@@ -578,6 +579,7 @@ pub struct App {
     /// quota fetch.
     pub(super) usage_accounts: Vec<AccountStatus>,
     pub(super) prompt_profile_picker: PromptProfilePicker,
+    pub(super) attach_picker: AttachPicker,
     pub(super) model_picker: ModelPicker,
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
@@ -1058,6 +1060,7 @@ impl App {
             last_footer_quota: None,
             usage_accounts: Vec::new(),
             prompt_profile_picker: PromptProfilePicker::new(Arc::clone(&prompt_profiles)),
+            attach_picker: AttachPicker::new(),
             model_picker: ModelPicker::new(available_models)
                 .with_decision_source({
                     let storage = storage.clone();
@@ -2602,6 +2605,7 @@ impl App {
         try_picker!(self.review);
         try_picker!(self.model_picker);
         try_picker!(self.prompt_profile_picker);
+        try_picker!(self.attach_picker);
         try_picker!(self.thinking_picker);
         try_picker!(self.file_picker);
         if self.permissions_picker.is_open() {
@@ -3226,6 +3230,13 @@ impl App {
             return Some(self.handle_prompt_profile_picker_action(action));
         }
 
+        if self.attach_picker.is_open() {
+            keyboard_text!(attach_picker, true);
+            guard_repeat!(false);
+            let action = self.attach_picker.handle_key(key);
+            return Some(self.handle_attach_picker_action(action));
+        }
+
         if self.thinking_picker.is_open() {
             keyboard_text!(thinking_picker, true);
             guard_repeat!(false);
@@ -3754,6 +3765,25 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    pub(super) fn handle_attach_picker_action(
+        &mut self,
+        action: AttachPickerAction,
+    ) -> Vec<Action> {
+        match action {
+            AttachPickerAction::Consumed | AttachPickerAction::Closed => Vec::new(),
+            AttachPickerAction::Select(address) => vec![Action::Attach(address)],
+            AttachPickerAction::Copy(text) => {
+                self.copy_to_clipboard(&text);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Opens the `/attach` picker on what the hubs listed.
+    pub(crate) fn open_attach_picker(&mut self, directory: &WireDirectory) {
+        self.attach_picker.open(directory);
     }
 
     fn handle_thinking_picker_action(&mut self, action: ThinkingPickerAction) -> Vec<Action> {
@@ -6836,6 +6866,7 @@ impl App {
                 Err(usage) => self.flash_usage(usage),
             },
             "/links" => vec![Action::Link(LinkCommand::List)],
+            "/attach" if cmd.args.trim().is_empty() => vec![Action::PickAttachable],
             "/attach" => match cmd.args.parse() {
                 Ok(address) => vec![Action::Attach(address)],
                 Err(usage) => self.flash_usage(usage),
@@ -7544,7 +7575,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 56] {
+    fn overlays(&self) -> [&dyn Overlay; 57] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7581,6 +7612,7 @@ impl App {
             &self.theme_picker,
             &self.thinking_picker,
             &self.prompt_profile_picker,
+            &self.attach_picker,
             &self.model_picker,
             &self.login_picker,
             &self.mcp_picker,
@@ -7605,7 +7637,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 56] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 57] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7642,6 +7674,7 @@ impl App {
             &mut self.theme_picker,
             &mut self.thinking_picker,
             &mut self.prompt_profile_picker,
+            &mut self.attach_picker,
             &mut self.model_picker,
             &mut self.login_picker,
             &mut self.mcp_picker,
@@ -8542,6 +8575,7 @@ impl App {
         }
         try_picker!(self.theme_picker);
         try_picker!(self.prompt_profile_picker);
+        try_picker!(self.attach_picker);
         try_picker!(self.model_picker);
         try_picker!(self.thinking_picker);
         try_picker!(self.mcp_picker);

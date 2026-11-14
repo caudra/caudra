@@ -1,4 +1,5 @@
 pub(crate) mod accounts_modal;
+pub(crate) mod attach_picker;
 pub(crate) mod audit_log;
 pub(crate) mod automation_inspector;
 pub(crate) mod autopilot_panel;
@@ -1149,6 +1150,8 @@ pub enum Action {
     Link(LinkCommand),
     /// Opens the session another process runs at the address in a remote tab.
     Attach(SessionAddress),
+    /// Asks the hubs what this process may attach to, then opens the `/attach` picker on it.
+    PickAttachable,
     /// Closes the tab when it is remote, its session running on.
     Detach,
     /// Hands the tab's session to the server of this state directory, then shows it again in a

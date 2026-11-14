@@ -35,8 +35,8 @@ mod tab_saves;
 mod vacate_hook;
 mod worktree_removal;
 
-use attach::{Attached, Attachments, ForkedOnHost, Moved, RUNS_ELSEWHERE, runs_in_process};
-pub use attach::{ServerMover, SessionAddress, TabAttacher};
+pub use attach::{AttachLister, ServerMover, SessionAddress, TabAttacher};
+use attach::{Attached, Attachments, ForkedOnHost, Listed, Moved, RUNS_ELSEWHERE, runs_in_process};
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
@@ -398,6 +398,8 @@ pub struct EventLoopParams {
     pub opener: TabOpener,
     /// Opens remote tabs, `None` while this process links to no hub.
     pub attacher: Option<TabAttacher>,
+    /// Lists what `/attach` may open, `None` while this process links to no hub.
+    pub lister: Option<AttachLister>,
     /// Hands tabs' sessions to the server of this state directory, `None` while this process
     /// links to no hub.
     pub mover: Option<ServerMover>,
@@ -2620,6 +2622,7 @@ enum Wake {
     Attached(Box<Attached>),
     Moved(Moved),
     ForkedOnHost(Box<ForkedOnHost>),
+    Listed(Box<Listed>),
     Stepped(usize, Box<Landed>),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
@@ -2811,6 +2814,7 @@ impl<'t> EventLoop<'t> {
             linked,
             opener,
             attacher,
+            lister,
             mover,
             attach,
             models_listed,
@@ -2934,7 +2938,7 @@ impl<'t> EventLoop<'t> {
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
             opener,
-            attachments: Attachments::new(attacher, mover),
+            attachments: Attachments::new(attacher, lister, mover),
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
                 host.messaging()
@@ -3437,6 +3441,9 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&self.ctx.attachments.forked, |res| {
                 res.ok().map(|forked| Wake::ForkedOnHost(Box::new(forked)))
             });
+            sel = sel.recv(&self.ctx.attachments.listed, |res| {
+                res.ok().map(|listed| Wake::Listed(Box::new(listed)))
+            });
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
             sel = sel.recv(&self.ctx.fork_adoptions.received, |res| {
                 res.ok()
@@ -3535,6 +3542,7 @@ impl<'t> EventLoop<'t> {
             Wake::Attached(attached) => self.land_attachment(*attached),
             Wake::Moved(moved) => self.land_move(moved),
             Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
+            Wake::Listed(listed) => self.land_listed(*listed),
             Wake::Stepped(index, landed) => self.land_step(index, *landed),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
@@ -6339,6 +6347,7 @@ impl<'t> EventLoop<'t> {
             Action::RunWorktree(request) => self.run_worktree(idx, request),
             Action::Link(command) => self.link_command(idx, command),
             Action::Attach(address) => self.attach_session(idx, address),
+            Action::PickAttachable => self.pick_attachable(idx),
             Action::Detach => self.detach_tab(idx),
             Action::MoveToServer(when) => self.move_to_server(idx, when),
             Action::RemoteControl(args) => {
@@ -7472,7 +7481,7 @@ mod tests {
         source.state.session_mut().cwd = source.permissions.project_cwd().to_string_lossy().into();
         SpawnCtx {
             opener: test_host::opener(source.storage.clone(), test_model()),
-            attachments: Attachments::new(None, None),
+            attachments: Attachments::new(None, None, None),
             peer_host: None,
             status_host: None,
             storage: source.storage.clone(),

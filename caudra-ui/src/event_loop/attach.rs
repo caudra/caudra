@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use caudra_acp::{NativeAttachment, TabParams};
 use caudra_agent::headless::TabRuntime;
+use caudra_agent::native::WireDirectory;
 use caudra_agent::peers::ReleaseWhen;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{ControlError, ForkDraft, HostFork};
@@ -47,6 +48,7 @@ const REOPENED: &str =
 const LINK_LOST: &str =
     "The connection to the session's host dropped, and this tab could not open the session again";
 const RETRY_ATTACH: &str = "To try again, run /attach";
+const NOT_LISTED: &str = "Could not list sessions to attach to";
 /// Why a remote tab refuses what only the process that runs a session may do to it.
 pub(super) const RUNS_ELSEWHERE: &str = "Only the node that runs this tab's session can do that";
 
@@ -95,9 +97,28 @@ pub type TabAttacher =
 pub type ServerMover =
     Arc<dyn Fn(CaudraId, ReleaseWhen) -> Boxed<Result<SessionAddress, String>> + Send + Sync>;
 
+/// Lists every session this process may attach to through the hubs it links to, by node.
+pub type AttachLister = Arc<dyn Fn() -> Boxed<Result<WireDirectory, String>> + Send + Sync>;
+
+/// Who asked the hubs what this process may attach to.
+#[derive(Clone, Copy)]
+enum ListedFor {
+    /// The `/attach` picker of the tab with this session.
+    Picker(CaudraId),
+}
+
+/// What the hubs listed, or why they listed nothing, for whoever asked.
+pub(super) struct Listed {
+    asker: ListedFor,
+    directory: Result<WireDirectory, String>,
+}
+
 /// What opens remote tabs, and the attachments and moves still on their way to a tab.
 pub(super) struct Attachments {
     attacher: Option<TabAttacher>,
+    lister: Option<AttachLister>,
+    listed_tx: Sender<Listed>,
+    pub(super) listed: Receiver<Listed>,
     attached_tx: Sender<Attached>,
     pub(super) attached: Receiver<Attached>,
     mover: Option<ServerMover>,
@@ -166,12 +187,20 @@ pub(super) fn runs_in_process(action: &Action) -> bool {
 }
 
 impl Attachments {
-    pub(super) fn new(attacher: Option<TabAttacher>, mover: Option<ServerMover>) -> Self {
+    pub(super) fn new(
+        attacher: Option<TabAttacher>,
+        lister: Option<AttachLister>,
+        mover: Option<ServerMover>,
+    ) -> Self {
         let (attached_tx, attached) = flume::unbounded();
+        let (listed_tx, listed) = flume::unbounded();
         let (moved_tx, moved) = flume::unbounded();
         let (forked_tx, forked) = flume::unbounded();
         Self {
             attacher,
+            lister,
+            listed_tx,
+            listed,
             attached_tx,
             attached,
             mover,
@@ -266,6 +295,48 @@ impl EventLoop<'_> {
             return;
         }
         self.spawn_attach(index, address, start, None);
+    }
+
+    /// Asks the hubs, off the loop, what the tab at `index` may attach to, and opens its
+    /// `/attach` picker on the answer.
+    pub(super) fn pick_attachable(&mut self, index: usize) {
+        let asker = ListedFor::Picker(self.sessions[index].id());
+        if !self.list_attachable(asker) {
+            self.sessions[index].app.flash(NO_ATTACHER.into());
+        }
+    }
+
+    /// Asks the lister for `asker`, off the loop, or answers `false` while this process links
+    /// to no hub.
+    fn list_attachable(&self, asker: ListedFor) -> bool {
+        let Some(lister) = self.ctx.attachments.lister.clone() else {
+            return false;
+        };
+        let listed = self.ctx.attachments.listed_tx.clone();
+        let listing = lister();
+        smol::spawn(async move {
+            let directory = listing.await;
+            let _ = listed.send(Listed { asker, directory });
+        })
+        .detach();
+        true
+    }
+
+    /// Hands what the hubs listed to whoever asked: the picker opens on it, or says why it
+    /// cannot, and the palette offers each session's address.
+    pub(super) fn land_listed(&mut self, Listed { asker, directory }: Listed) {
+        match asker {
+            ListedFor::Picker(session) => {
+                let Some(index) = self.position(session) else {
+                    return;
+                };
+                let app = &mut self.sessions[index].app;
+                match directory {
+                    Ok(directory) => app.open_attach_picker(&directory),
+                    Err(error) => app.flash(format!("{NOT_LISTED}: {error}")),
+                }
+            }
+        }
     }
 
     /// Opens the session of each remote tab whose link dropped again, once the tab has read
@@ -590,25 +661,30 @@ mod tests {
 
     use caudra_acp::native::{FORK_ADOPTION_INTENT, NO_HOST_LUA};
     use caudra_acp::{AcpHost, Open, Publication};
+    use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
     use caudra_agent::peers::ReleaseWhen;
     use caudra_agent::session::control::{ForkDraft, HostFork};
-    use caudra_agent::{AgentConfig, AgentMode};
+    use caudra_agent::{AgentConfig, AgentMode, McpSnapshotReader};
+    use caudra_config::{Feature, FeatureFlags};
+    use caudra_lua::LuaCommandReader;
     use caudra_providers::Message;
     use caudra_storage::id::CaudraId;
     use caudra_terminal_host::status::PaneState;
+    use crossterm::event::KeyCode;
     use flume::Sender;
     use test_case::test_case;
 
     use super::{
-        ATTACH_USAGE, Attachments, DETACHED, FORK_FAILED, ForkedOnHost, LINK_LOST, MOVE_FAILED,
-        NO_ATTACHER, NO_MOVER, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress,
-        TabAttacher,
+        ATTACH_USAGE, AttachLister, Attachments, DETACHED, FORK_FAILED, ForkedOnHost, LINK_LOST,
+        MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_LISTED, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE,
+        ServerMover, SessionAddress, TabAttacher,
     };
     use crate::TabOpener;
     use crate::agent::AgentHandles;
-    use crate::app::App;
     use crate::app::tests::{PendingProvider, test_app};
-    use crate::components::{Action, test_model};
+    use crate::app::{App, Msg};
+    use crate::components::command::CommandPalette;
+    use crate::components::{Action, key, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::tests::{
         drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
@@ -626,6 +702,10 @@ mod tests {
     const FORK_DRAFT: &str = "the prompt the fork left out";
     const FORK_WARNING: &str = "The plan was not copied";
     const COMPOSED: &str = "what the tab was writing when its link dropped";
+    const NODE_LABEL: &str = "laptop";
+    const LISTED_TITLE: &str = "Fix the parser";
+    const ATTACH_COMMAND: &str = "/attach";
+    const LIST_REFUSAL: &str = "no hub answered";
     const PASS_DEADLINE: Duration = Duration::from_secs(5);
     const IDLE_PASSES: usize = 8;
 
@@ -729,7 +809,7 @@ mod tests {
         run: impl FnOnce(&mut EventLoop<'_>),
     ) {
         let (runtime, mut ctx): (_, SpawnCtx) = idle_runtime_with_context();
-        ctx.attachments = Attachments::new(attacher, mover);
+        ctx.attachments = Attachments::new(attacher, None, mover);
         let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -834,7 +914,7 @@ mod tests {
         let hosted = Hosted::start();
         let address = hosted.address();
         let (runtime, mut ctx) = idle_runtime_with_context();
-        ctx.attachments = Attachments::new(Some(hosted.attacher()), None);
+        ctx.attachments = Attachments::new(Some(hosted.attacher()), None, None);
         let own = runtime.id();
         let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
@@ -868,6 +948,98 @@ mod tests {
 
             assert_eq!(event_loop.sessions.len(), 1);
             assert_eq!(flashed(event_loop, 0).as_deref(), Some(NO_ATTACHER));
+        });
+    }
+
+    /// Answers every ask with `listed`.
+    fn lister(listed: Result<WireDirectory, String>) -> AttachLister {
+        Arc::new(move || {
+            let listed = listed.clone();
+            Box::pin(async move { listed })
+        })
+    }
+
+    /// What a hub lists when `address` is the one session the process may attach to.
+    fn listing(address: &SessionAddress) -> WireDirectory {
+        WireDirectory {
+            nodes: vec![WireDirectoryNode {
+                node: address.node.clone(),
+                label: Some(NODE_LABEL.to_owned()),
+                sessions: vec![WireDirectorySession {
+                    session: address.session,
+                    title: LISTED_TITLE.to_owned(),
+                    state: Some(PaneState::Idle),
+                }],
+            }],
+        }
+    }
+
+    fn with_listing_loop(
+        attacher: Option<TabAttacher>,
+        lister: Option<AttachLister>,
+        run: impl FnOnce(&mut EventLoop<'_>),
+    ) {
+        let (runtime, mut ctx): (_, SpawnCtx) = idle_runtime_with_context();
+        ctx.attachments = Attachments::new(attacher, lister, None);
+        let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let app = &mut event_loop.sessions[0].app;
+        app.features = FeatureFlags::NONE.with(Feature::Serve);
+        app.command_palette = CommandPalette::new(
+            Arc::from([]),
+            McpSnapshotReader::empty(),
+            LuaCommandReader::empty(),
+            app.features,
+        );
+        run(&mut event_loop);
+    }
+
+    fn press(event_loop: &mut EventLoop<'_>, code: KeyCode) {
+        let actions = event_loop.sessions[0].handle_native_input(Msg::Key(key(code)));
+        event_loop.dispatch(0, actions);
+    }
+
+    fn type_text(event_loop: &mut EventLoop<'_>, text: &str) {
+        for typed in text.chars() {
+            press(event_loop, KeyCode::Char(typed));
+        }
+    }
+
+    #[test]
+    fn attach_alone_opens_the_picker_and_its_choice_opens_in_a_remote_tab() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+
+        with_listing_loop(
+            Some(hosted.attacher()),
+            Some(lister(Ok(listing(&address)))),
+            |event_loop| {
+                type_text(event_loop, ATTACH_COMMAND);
+                press(event_loop, KeyCode::Enter);
+                drive_while(event_loop, |event_loop| {
+                    !event_loop.sessions[0].app.attach_picker.is_open()
+                });
+                press(event_loop, KeyCode::Enter);
+                drive_while(event_loop, |event_loop| event_loop.sessions.len() == 1);
+
+                assert_eq!(event_loop.sessions.len(), 2, "{NEVER_LANDED}");
+                assert_eq!(event_loop.sessions[1].remote.as_ref(), Some(&address));
+                assert!(!event_loop.sessions[0].app.attach_picker.is_open());
+            },
+        );
+        hosted.stop();
+    }
+
+    #[test_case(None, NO_ATTACHER ; "without_a_link")]
+    #[test_case(Some(lister(Err(LIST_REFUSAL.to_owned()))), &format!("{NOT_LISTED}: {LIST_REFUSAL}") ; "when_the_hubs_list_nothing")]
+    fn attach_alone_says_why_it_opens_no_picker(lister: Option<AttachLister>, why: &str) {
+        with_listing_loop(None, lister, |event_loop| {
+            event_loop.dispatch(0, vec![Action::PickAttachable]);
+            drive_while(event_loop, |event_loop| flashed(event_loop, 0).is_none());
+
+            assert_eq!(flashed(event_loop, 0).as_deref(), Some(why));
+            assert!(!event_loop.sessions[0].app.attach_picker.is_open());
         });
     }
 

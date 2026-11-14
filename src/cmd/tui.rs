@@ -1941,6 +1941,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             process: linked_process,
             tabs: linked_tabs,
             attacher,
+            lister,
             mover,
         } = linked::start(
             &stack.config,
@@ -1959,6 +1960,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 linked: linked_tabs,
                 opener,
                 attacher,
+                lister,
                 mover,
                 attach: std::mem::take(&mut attach),
                 models_listed,

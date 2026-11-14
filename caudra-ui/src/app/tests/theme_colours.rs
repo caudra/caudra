@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_agent::learning::{LearnerActivity, LearnerStep};
+use caudra_agent::native::WireDirectory;
 use caudra_automation::snapshot::AutomationState;
 use caudra_config::ToolKey;
 use caudra_providers::Message;
@@ -375,6 +376,11 @@ const SURFACES: &[Surface] = &[
             app.update(Msg::Key(key(KeyCode::Char(PROFILE_KEY))));
         },
         shown: |app| app.prompt_profile_picker.is_open(),
+    },
+    Surface {
+        name: "attach_picker",
+        open: |app, _| app.open_attach_picker(&WireDirectory::default()),
+        shown: |app| app.attach_picker.is_open(),
     },
     Surface {
         name: "model_picker",

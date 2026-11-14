@@ -529,6 +529,14 @@ impl App {
             ) {
                 return actions;
             }
+        } else if self.attach_picker.is_open() {
+            if let Some(actions) = self.route_overlay_mouse(
+                event,
+                |app, event| app.attach_picker.handle_mouse(event),
+                |app, action| app.handle_attach_picker_action(action),
+            ) {
+                return actions;
+            }
         } else if self.thinking_picker.is_open() {
             if let Some(actions) = self.route_overlay_mouse(
                 event,
@@ -1655,6 +1663,7 @@ impl App {
         );
         dismiss!(self.model_picker);
         dismiss!(self.prompt_profile_picker);
+        dismiss!(self.attach_picker);
         dismiss!(self.thinking_picker);
         // Debounced onto the screen, so it can be open with nothing drawn for
         // it. A press cannot land outside an overlay that was never there.
