@@ -3,7 +3,10 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { FONT_SIZE_KEY } from "../src/store/terminals"
 import { COPY, PASTE, SELECT_ALL, pasteKeys } from "../src/terminal/clipboard"
+import { DEFAULT_FONT_SIZE } from "../src/terminal/touch"
+import { finger, pinch } from "./finger"
 
 const TITLE = "osc title"
 const KEY_PASTED = "pasted with keys"
@@ -23,6 +26,15 @@ const COPIED = "copied by a program"
 const COLOURED = "truecolour"
 const RED = [255, 0, 0]
 const BLUE = [0, 0, 255]
+const LAST_LINE = 300
+/** How many rows a finger drags the scrollback down. */
+const DRAGGED_ROWS = 10
+/** The X10 report of a wheel turned up, `ESC [ M` then its button byte. */
+const WHEEL_UP = 96
+const WHEEL_READ = "wheel"
+const WHEEL_REPORT_BYTES = 6
+const PINCH_FROM_PX = 80
+const PINCH_TO_PX = 200
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -154,4 +166,53 @@ test("the DOM renderer draws 24-bit colours within the page's policy", async ({ 
 
   await page.getByTestId("close-terminal").click()
   await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+})
+
+test("a finger scrolls the scrollback or turns a program's wheel, and a pinch sizes the text", async ({ page }, info) => {
+  test.skip(info.project.name !== "phone", "the phone covers touch")
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const columns: number[] = []
+  page.on("request", (request) => {
+    if (request.method() === "PUT" && /\/api\/n\/self\/terminals\/\d+$/.test(request.url())) columns.push(request.postDataJSON().cols)
+  })
+  await signIn(page)
+  await page.getByRole("button", { name: "New tab", exact: true }).click()
+  await page.getByTestId("new-terminal").click()
+  const field = page.locator(".xterm-helper-textarea")
+  const screen = page.getByTestId("terminal-screen").locator(".xterm-screen")
+  const rows = page.locator(".xterm-rows > div")
+  const box = (await screen.boundingBox())!
+  const middle = [box.x + box.width / 2, box.y + box.height / 2] as const
+  await page.touchscreen.tap(...middle)
+  await expect(field).toBeFocused()
+  const line = (text: string | number) => rows.filter({ hasText: new RegExp(`^${text}$`) })
+
+  await run(page, `clear; seq 1 ${LAST_LINE}`)
+  await expect(line(LAST_LINE)).toHaveCount(1)
+  const rowHeight = (await rows.first().boundingBox())!.height
+  const touch = await finger(page)
+  await touch.hold(middle, [middle[0], middle[1] + (DRAGGED_ROWS * rowHeight) / 2], [middle[0], middle[1] + DRAGGED_ROWS * rowHeight])
+  await touch.lift()
+  await expect(line(LAST_LINE)).toHaveCount(0)
+  await expect(line(LAST_LINE - DRAGGED_ROWS)).toHaveCount(1)
+
+  await run(page, `clear; printf '\\033[?1000h'; echo ${TRACKING_COMMAND}; read -rsn${WHEEL_REPORT_BYTES} m; printf '\\033[?1000l'; printf '${WHEEL_READ} %d\\n' "'\${m:3:1}"`)
+  await expect(line(TRACKING)).toHaveCount(1)
+  await touch.hold(middle, [middle[0], middle[1] + 1.5 * rowHeight])
+  await touch.lift()
+  await expect(line(`${WHEEL_READ} ${WHEEL_UP}`)).toHaveCount(1)
+  await touch.detach()
+
+  const before = columns.at(-1)!
+  await pinch(page, middle, PINCH_FROM_PX, PINCH_TO_PX)
+  await expect.poll(() => columns.at(-1)).toBeLessThan(before)
+  const kept = Number(await page.evaluate((key) => localStorage.getItem(key), FONT_SIZE_KEY))
+  expect(kept).toBeGreaterThan(DEFAULT_FONT_SIZE)
+  await page.reload()
+  await expect(page.locator(".xterm-rows")).toHaveCSS("font-size", `${kept}px`)
+
+  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+  expect(errors).toEqual([])
 })

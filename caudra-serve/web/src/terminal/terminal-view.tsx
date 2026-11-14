@@ -37,9 +37,9 @@ import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/os
 import { PredictionOverlay } from "@/terminal/overlay"
 import { type Grid, type PredictEvent, shown as predicted, startPredictor, step } from "@/terminal/predict"
 import { pageRenderer } from "@/terminal/renderer"
+import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "@/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
-const FONT_SIZE = 13
 const SCROLLBACK_LINES = 5000
 const STYLE_TAG = "style"
 const NONCE_ATTRIBUTE = "nonce"
@@ -50,7 +50,6 @@ const UNICODE_VERSION = "11"
 const IMAGE_STORAGE_MB = 16
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
-const REDUCED_MOTION = "(prefers-reduced-motion: reduce)"
 /** The fewest milliseconds between two notifications of one terminal. */
 export const NOTIFY_INTERVAL_MS = 5000
 export const BELL_BODY = "Rang the bell"
@@ -181,6 +180,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const visible = useRef(shown)
   const linked = useRef<TerminalLink | null>(null)
   const predict = useRef<(event: PredictEvent) => void>(() => undefined)
+  const showFontSize = useRef<(size: number) => void>(() => undefined)
   const [controlHeld, setControlHeld] = useState(false)
   // Whether the terminal has the focus. Android's back key lowers the keyboard and keeps the focus,
   // so after it the toggle offers to hide the keyboard once more.
@@ -197,7 +197,10 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const openClickedFile = useApp((state) => state.openClickedFile)
   const predictSetting = useApp((state) => state.terminalPredict)
   const modeSetting = useApp((state) => state.terminalMode)
+  const fontSize = useApp((state) => state.terminalFontSize)
+  const setFontSize = useApp((state) => state.setTerminalFontSize)
   const latestSetting = useRef(predictSetting)
+  const latestFontSize = useRef(fontSize)
   useEffect(() => {
     const element = host.current
     if (element === null) {
@@ -210,7 +213,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     const xterm = new XTerm({
       cursorBlink: !matchMedia(REDUCED_MOTION).matches,
       fontFamily: FONT_FAMILY,
-      fontSize: FONT_SIZE,
+      fontSize: latestFontSize.current,
       scrollback: SCROLLBACK_LINES,
       allowProposedApi: true,
       macOptionClickForcesSelection: true,
@@ -247,7 +250,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     withStyleNonce(() => xterm.open(element))
     drawWithWebgl(xterm)
     element.style.setProperty("--terminal-font", FONT_FAMILY)
-    element.style.setProperty("--terminal-font-size", `${FONT_SIZE}px`)
+    element.style.setProperty("--terminal-font-size", `${latestFontSize.current}px`)
     let predictor = startPredictor(latestSetting.current)
     const overlay = new PredictionOverlay(xterm)
     predict.current = (event) => {
@@ -361,6 +364,22 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     const observer = new ResizeObserver(refit)
     observer.observe(element)
     refit()
+    showFontSize.current = (size) => {
+      if (xterm.options.fontSize === size) return
+      xterm.options.fontSize = size
+      element.style.setProperty("--terminal-font-size", `${size}px`)
+      refit()
+    }
+    const touches = attachTouch(element, {
+      cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
+      fontSize: () => xterm.options.fontSize ?? latestFontSize.current,
+      scroll: (lines, at) => {
+        if (scrollsBack(xterm.buffer.active.type, xterm.modes.mouseTrackingMode)) xterm.scrollLines(lines)
+        else turnWheel(xterm.element, lines, at)
+      },
+      resize: (size) => showFontSize.current(size),
+      resized: setFontSize,
+    })
     terminal.current = xterm
     field.current = xterm.textarea ?? null
     press.current = (key) =>
@@ -377,6 +396,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       field.current = null
       press.current = () => undefined
       predict.current = () => undefined
+      showFontSize.current = () => undefined
+      touches.dispose()
       observer.disconnect()
       window.clearInterval(ticking)
       files.dispose()
@@ -391,7 +412,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       link.dispose()
       xterm.dispose()
     }
-  }, [id, node, mac, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal, openClickedFile])
+  }, [id, node, mac, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal, openClickedFile, setFontSize])
   useEffect(() => {
     latestSetting.current = predictSetting
     predict.current({ kind: "setting", setting: predictSetting })
@@ -399,6 +420,10 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   useEffect(() => {
     linked.current?.setMode(modeSetting)
   }, [modeSetting])
+  useEffect(() => {
+    latestFontSize.current = fontSize
+    showFontSize.current(fontSize)
+  }, [fontSize])
   useEffect(() => {
     visible.current = shown
     linked.current?.show(seen(shown))
@@ -448,7 +473,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.hasSelection() ?? false)}>
         <ContextMenuTrigger asChild>
           <div
-            className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black"
+            className="relative min-h-0 min-w-0 flex-1 touch-none overflow-hidden bg-black"
             data-testid="terminal-screen"
             data-keyboard-surface
             onContextMenu={(event) => {

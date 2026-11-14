@@ -24,9 +24,11 @@ import { DEFAULT_MODE, MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { exposeTerminalMetrics, TerminalMetrics } from "@/terminal/metrics"
 import type { Progress } from "@/terminal/osc"
 import { DEFAULT_PREDICT, PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
+import { keptFontSize } from "@/terminal/touch"
 
 export const PREDICT_KEY = "caudra-terminal-predict"
 export const MODE_KEY = "caudra-terminal-mode"
+export const FONT_SIZE_KEY = "caudra-terminal-font-size"
 
 /** Opens the socket of `node`'s terminal `id` with a ticket. */
 export type OpenNodeTerminalSocket = (id: number, ticket: string, events: SocketEvents, node: NodeId) => TerminalSocket
@@ -91,6 +93,10 @@ export interface TerminalsState {
    * kept in this browser. */
   terminalMode: ModeSetting
   setTerminalMode: (setting: ModeSetting) => void
+  /** The text size of every terminal, which a pinch sets, kept in this
+   * browser. */
+  terminalFontSize: number
+  setTerminalFontSize: (size: number) => void
 }
 
 export const NOT_LINKED_REFUSAL = "This machine is not linked now."
@@ -162,6 +168,14 @@ function saved<Setting extends string>(storage: TokenStorage, key: string, setti
     return settings.find((setting) => setting === kept) ?? fallback
   } catch {
     return fallback
+  }
+}
+
+function savedFontSize(storage: TokenStorage): number {
+  try {
+    return keptFontSize(storage.getItem(FONT_SIZE_KEY))
+  } catch {
+    return keptFontSize(null)
   }
 }
 
@@ -334,6 +348,11 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       setTerminalMode: (setting) => {
         set({ terminalMode: setting })
         keep(deps.storage, MODE_KEY, setting)
+      },
+      terminalFontSize: savedFontSize(deps.storage),
+      setTerminalFontSize: (size) => {
+        set({ terminalFontSize: size })
+        keep(deps.storage, FONT_SIZE_KEY, String(size))
       },
     }
   }

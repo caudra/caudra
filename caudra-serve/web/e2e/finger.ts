@@ -29,3 +29,16 @@ export async function finger(page: Page) {
     detach: () => cdp.detach()
   }
 }
+
+/** Two fingers on `page` either side of `[x, y]`, `from` pixels apart, spread to `to` apart in
+ * `steps` moves, then lifted together. */
+export async function pinch(page: Page, [x, y]: At, from: number, to: number, steps = 5) {
+  const cdp = await page.context().newCDPSession(page)
+  const apart = (gap: number) => [{ x: x - gap / 2, y, id: 1 }, { x: x + gap / 2, y, id: 2 }]
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: apart(from) })
+  for (let step = 1; step <= steps; step++) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: apart(from + ((to - from) * step) / steps) })
+  }
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  await cdp.detach()
+}

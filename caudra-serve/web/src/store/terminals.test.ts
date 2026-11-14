@@ -6,6 +6,7 @@ import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import {
   createAppStore,
+  FONT_SIZE_KEY,
   newTerminalRefusal,
   NO_TERMINALS_REFUSAL,
   NOT_LINKED_REFUSAL,
@@ -23,6 +24,7 @@ import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { DEFAULT_MODE } from "@/terminal/adapt"
 import { refusedText, type OpenNotice } from "@/terminal/open"
 import { DEFAULT_PREDICT } from "@/terminal/predict"
+import { DEFAULT_FONT_SIZE, MAX_FONT_SIZE } from "@/terminal/touch"
 
 const TERMINALS_PATH = terminalsPath()
 
@@ -337,6 +339,18 @@ test("screen updates start on slow connections, and the setting a page picks hol
 
   expect(before).toBe(DEFAULT_MODE)
   expect(rig([], storage).store.getState().terminalMode).toBe("sync")
+})
+
+test("terminals start at the default text size, and the size a pinch picks holds for the next page", () => {
+  const storage = memoryStorage()
+  storage.setItem(FONT_SIZE_KEY, String(MAX_FONT_SIZE + 1))
+  const { store } = rig([], storage)
+  const before = store.getState().terminalFontSize
+
+  store.getState().setTerminalFontSize(MAX_FONT_SIZE)
+
+  expect(before).toBe(DEFAULT_FONT_SIZE)
+  expect(rig([], storage).store.getState().terminalFontSize).toBe(MAX_FONT_SIZE)
 })
 
 test("a terminal's status says while its link shows the latest screen", () => {
