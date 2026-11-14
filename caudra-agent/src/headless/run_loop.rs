@@ -1253,9 +1253,12 @@ pub(super) async fn spawn_prepared_session(
             .await;
         }
     };
+    // Boxed, so the spawn hands down a pointer: a debug build copies the loop's future into
+    // every frame of the executor's spawn, on the stack of the thread that starts the session.
+    let looping = Box::pin(looping);
     #[cfg(debug_assertions)]
     let task = if picks_held {
-        spawn_apart(Box::pin(looping))
+        spawn_apart(looping)
     } else {
         smol::spawn(looping)
     };

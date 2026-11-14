@@ -9,7 +9,7 @@ use crate::lifecycle::START_STACK_BYTES;
 use crate::test_support::SELECTED_SPEC;
 
 /// The real start stack less an eighth, 1.75 MiB. A debug build peaks at
-/// about 1.52 MiB here, so a start may grow by about 240 KiB before this
+/// about 1.39 MiB here, so a start may grow by about 370 KiB before this
 /// fails, and it fails while a real start still has 256 KiB to spare.
 const GUARD_STACK_BYTES: usize = START_STACK_BYTES - START_STACK_BYTES / 8;
 const OUTGREW: &str = "a session start, load or fork outgrew the guard stack. \
