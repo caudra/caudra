@@ -201,6 +201,19 @@ pub(super) async fn unprompted_plan(
     }
 }
 
+/// Applies `change` to the wakes the session holds, and tells every controller once they moved.
+fn change_wakes(
+    held_wakes: &mut WakeSuppression,
+    events: &WeakSender<Envelope>,
+    change: impl FnOnce(&mut WakeSuppression),
+) {
+    let before = held_wakes.clone();
+    change(held_wakes);
+    if *held_wakes != before {
+        announce_host(events, SessionStateChange::Wakes(held_wakes.clone()));
+    }
+}
+
 /// The model work the session starts outside a turn runs on: the one `slot` names when a client
 /// that hands over its model slot routes it, else the session's live model.
 fn work_model(
@@ -527,6 +540,7 @@ pub(super) async fn spawn_prepared_session(
             plan: None,
             pending_asks: Vec::new(),
             asides: Vec::new(),
+            wakes: held_wakes.clone(),
         }),
         ..SessionSnapshot::default()
     });
@@ -1749,7 +1763,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             Err(_) => Some(WAKES_SUPPRESSED_RUN_ERROR),
         };
         if let Some(reason) = ended_badly {
-            self.held_wakes.suppress(reason);
+            change_wakes(&mut self.held_wakes, &self.host_events, |wakes| {
+                wakes.suppress(reason);
+            });
         }
 
         self.save_run(
@@ -2520,7 +2536,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         {
             background.rearm();
         }
-        self.held_wakes.clear();
+        change_wakes(
+            &mut self.held_wakes,
+            &self.host_events,
+            WakeSuppression::clear,
+        );
         self.retry.clear();
         ControlFlow::Continue(input)
     }
@@ -2620,6 +2640,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             cancels,
             goal,
             held_wakes,
+            host_events,
             peer,
             raw_tx,
             store,
@@ -2630,7 +2651,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         } = self;
         cancels.bump_epoch();
         goal.end_wait();
-        held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+        change_wakes(held_wakes, host_events, |wakes| {
+            wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+        });
         let barrier = store.lock().await.as_mut().map(|store| {
             held_wakes.save(&mut store.session.meta);
             store.barrier()
@@ -4004,7 +4027,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             store.sync_permissions(&self.permissions);
             // A stop sent as the session closed still holds wakes on the next load.
             if self.cancel_rx.drain().count() > 0 {
-                self.held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+                change_wakes(&mut self.held_wakes, &self.host_events, |wakes| {
+                    wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+                });
                 self.held_wakes.save(&mut store.session.meta);
             }
             if let Some(controls) = self.peer.controls() {
@@ -6084,6 +6109,145 @@ mod tests {
                 meta.wakes_suppressed_reason.as_deref(),
                 Some(WAKES_SUPPRESSED_STOP_REQUESTED),
                 "{STOP_HOLDS_WAKES}"
+            );
+        });
+    }
+
+    const WAKES_UNPUBLISHED: &str =
+        "the runtime must tell its controllers each time the wakes it holds move, and only then";
+
+    /// A stop between runs holds the wakes, a second stop changes nothing, and the prompt
+    /// after them lets the wakes go.
+    #[test]
+    fn a_stop_and_the_prompt_after_it_publish_the_wakes_the_session_holds() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            for _ in 0..2 {
+                loop_rested(&handle).await;
+                handle.cancel_tx.send(()).unwrap();
+            }
+            loop_rested(&handle).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let mut published = Vec::new();
+            loop {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                match &envelope.event {
+                    AgentEvent::SessionState(change) => {
+                        if let SessionStateChange::Wakes(wakes) = &**change {
+                            published.push((wakes.suppressed(), wakes.reason().map(str::to_owned)));
+                        }
+                    }
+                    AgentEvent::Done { .. } if envelope.subagent.is_none() => break,
+                    _ => {}
+                }
+            }
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                published,
+                [
+                    (true, Some(WAKES_SUPPRESSED_STOP_REQUESTED.to_owned())),
+                    (false, None)
+                ],
+                "{WAKES_UNPUBLISHED}"
+            );
+        });
+    }
+
+    const PROVIDER_FAILED: &str = "the provider failed the run";
+
+    /// The wakes the session publishes next, held or not and why.
+    async fn next_wakes(events: &NativeSubscription) -> (bool, Option<String>) {
+        loop {
+            if let AgentEvent::SessionState(change) =
+                events.recv_async().await.expect(EVENTS_CLOSED).event
+                && let SessionStateChange::Wakes(wakes) = *change
+            {
+                return (wakes.suppressed(), wakes.reason().map(str::to_owned));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_run_and_the_prompt_after_it_publish_the_wakes_the_session_holds() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            session
+                .provider
+                .errors
+                .lock()
+                .unwrap()
+                .push(AgentError::Config {
+                    message: PROVIDER_FAILED.into(),
+                });
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let failed = within(WAKES_UNPUBLISHED, next_wakes(&handle.event_rx)).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            let prompted = within(WAKES_UNPUBLISHED, next_wakes(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                [failed, prompted],
+                [
+                    (true, Some(WAKES_SUPPRESSED_RUN_ERROR.to_owned())),
+                    (false, None)
+                ],
+                "{WAKES_UNPUBLISHED}"
+            );
+        });
+    }
+
+    const WAKE_AFTER_A_FAILED_SAVE: &str =
+        "a run whose save failed ended cleanly, so it holds no wakes and a wake starts a run";
+
+    /// The run ends cleanly and its save fails, as a locked database fails it. The save is
+    /// owed and retried, which is no run that ended badly.
+    #[test]
+    fn a_wake_after_a_run_whose_save_failed_starts_a_run() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            SessionWriter::shared(&session.state_dir)
+                .fail_next_save_sync(StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into());
+            responses.send(text_answer()).unwrap();
+            let (mut errors, mut held) = (Vec::new(), Vec::new());
+            loop {
+                let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                match envelope.event {
+                    AgentEvent::Error { message } => errors.push(message),
+                    AgentEvent::SessionState(change) => {
+                        if let SessionStateChange::Wakes(wakes) = *change {
+                            held.push(wakes.suppressed());
+                        }
+                    }
+                    AgentEvent::Done { .. } if envelope.subagent.is_none() => break,
+                    _ => {}
+                }
+            }
+            SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            responses.send(text_answer()).unwrap();
+            within(WAKE_AFTER_A_FAILED_SAVE, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert!(
+                errors.iter().any(|error| error.starts_with(PERSIST_FAILED)),
+                "{WAKE_AFTER_A_FAILED_SAVE}: {errors:?}"
+            );
+            assert!(held.is_empty(), "{WAKE_AFTER_A_FAILED_SAVE}: {held:?}");
+            let requests = session.provider.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| mentions(request, MAILED))
+                    .collect::<Vec<_>>(),
+                [0, 1],
+                "{WAKE_AFTER_A_FAILED_SAVE}"
             );
         });
     }
