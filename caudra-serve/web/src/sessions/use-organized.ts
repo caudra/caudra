@@ -5,7 +5,7 @@ import type { ListedSession } from "@/sessions/api"
 import { needsUser, organize, sessionAttention, type Attention, type Organized } from "@/sessions/organization"
 import { useApp } from "@/store"
 
-const NOT_LISTED: ListedSession[] = []
+export const NOT_LISTED: ListedSession[] = []
 
 /** Whether a session lists whatever row is picked: it waits on the user or works. */
 function active(pill: Attention | null): boolean {
@@ -16,7 +16,7 @@ function active(pill: Attention | null): boolean {
  * out, as another project's or another machine's: their rows where a list
  * showed them, which are asked for where none did, and again once the list
  * changes. */
-function useActiveOutside(listed: ListedSession[]): ListedSession[] {
+export function useActiveOutside(listed: ListedSession[]): ListedSession[] {
   const outside = useApp(
     useShallow((state) =>
       Object.keys(state.statuses).filter(

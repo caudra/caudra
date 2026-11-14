@@ -26,6 +26,7 @@ import { ProjectTree } from "@/projects/project-tree"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
 import type { ListedSession } from "@/sessions/api"
+import { shellsLabel, subagentsLabel } from "@/status/session-status"
 import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()
@@ -45,6 +46,9 @@ const UNAVAILABLE = 503
 const BAD_REQUEST = 400
 const PROJECT_ROW = '[data-testid="project"]'
 const WORKTREE_ROW = '[data-testid="worktree"]'
+const ACTIVITY = '[data-testid="activity"]'
+const SUBAGENTS = 3
+const SHELLS = 2
 const REFUSAL = '[data-testid="refusal"]'
 const ALL_PROJECTS_ROW = '[data-testid="all-projects"]'
 const HOME = "/"
@@ -722,23 +726,51 @@ test("a machine's refusal shows on its own row, never on the server's row of the
   expect(container.querySelector(`${MACHINE_GROUP}[data-node="${SELF_NODE}"] ${REFUSAL}`)).toBeNull()
 })
 
-test("a project and a worktree each show a dot for the most pressing thing their own sessions want", async () => {
+test("a project and a worktree each mark what their own sessions do, how many share it, and what they run", async () => {
   const { store, container } = await shown([APP, NOT_GIT])
   const listed = (id: string, cwd: string) => ({ id, cwd, title: null, name: id })
-  const status = (session: string, state: SessionStatus["state"]): SessionStatus => ({ session, state, holder: "server", subagents: [], more: 0 })
+  const status = (session: string, state: SessionStatus["state"], more = 0, shells?: number): SessionStatus => ({
+    session,
+    state,
+    holder: "server",
+    subagents: [],
+    more,
+    shells,
+  })
   act(() =>
     store.setState({
-      known: { busy: listed("busy", MAIN), asks: listed("asks", `${LINKED}/src`), failed: listed("failed", LINKED) },
+      known: {
+        busy: listed("busy", MAIN),
+        busier: listed("busier", `${MAIN}/src`),
+        asks: listed("asks", `${LINKED}/src`),
+        failed: listed("failed", LINKED),
+      },
       statuses: {
-        busy: status("busy", "working"),
+        busy: status("busy", "working", SUBAGENTS),
+        busier: status("busier", "working", 0, SHELLS),
         asks: status("asks", { blocked: "permission" }),
-        failed: status("failed", "error"),
+        failed: status("failed", "error", SUBAGENTS),
         unlisted: status("unlisted", "error"),
       },
     })
   )
-  const dot = (row: Element) => row.querySelector('[data-testid="roll-up"]')?.getAttribute("data-attention") ?? null
+  const marked = (row: Element): Record<string, string | undefined> | null => {
+    const mark = row.querySelector<HTMLElement>(ACTIVITY)
+    return mark && { ...mark.dataset, said: mark.title }
+  }
 
-  expect([...container.querySelectorAll(PROJECT_ROW)].map(dot)).toEqual(["working", null])
-  expect([...container.querySelectorAll(WORKTREE_ROW)].map(dot)).toEqual(["approval"])
+  expect([...container.querySelectorAll(PROJECT_ROW)].map(marked)).toEqual([
+    {
+      testid: "activity",
+      attention: "working",
+      count: "2",
+      subagents: String(SUBAGENTS),
+      shells: String(SHELLS),
+      said: `Working, 2 sessions, ${subagentsLabel(SUBAGENTS)}, ${shellsLabel(SHELLS)}`,
+    },
+    null,
+  ])
+  expect([...container.querySelectorAll(WORKTREE_ROW)].map(marked)).toEqual([
+    { testid: "activity", attention: "approval", count: "1", subagents: String(SUBAGENTS), said: `Approval, ${subagentsLabel(SUBAGENTS)}` },
+  ])
 })

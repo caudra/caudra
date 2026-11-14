@@ -57,6 +57,31 @@ export function rollUp(pills: (Attention | null)[]): Attention | null {
   return ROLL_UP.find((pill) => pills.includes(pill)) ?? null
 }
 
+/** What many sessions do together: their one mark, how many of them share
+ * it, and how many subagents and shell commands they run. */
+export interface Activity {
+  pill: Attention | null
+  count: number
+  subagents: number
+  shells: number
+}
+
+/** What the sessions `ids` do together, from all the page knows of them.
+ * A session whose holder went offline runs nothing the page can count. */
+export function activity(state: Pick<AppState, "statuses" | "sessions" | "unseenSessions">, ids: string[]): Activity {
+  const pills = ids.map((id) => sessionAttention(state, id))
+  const pill = rollUp(pills)
+  let subagents = 0
+  let shells = 0
+  for (const id of ids) {
+    const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
+    if (status === null || status.offline) continue
+    subagents += status.subagents.length + status.more
+    shells += status.shells ?? 0
+  }
+  return { pill, count: pill === null ? 0 : pills.filter((each) => each === pill).length, subagents, shells }
+}
+
 export type Section = "needs" | "pinned" | "recent" | "working" | "archived"
 /** Where a row lists. A pin keeps its place while its session works. */
 export function section(row: ListedSession, pill: Attention | null): Section {

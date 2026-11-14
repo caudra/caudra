@@ -35,9 +35,9 @@ import { JumpLink, PickedContext, useFollowLayout, type Jump } from "@/projects/
 import { FolderPicker } from "@/projects/folder-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "@/projects/remove-project"
 import { useLeaveSession } from "@/router"
-import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
+import { ActivityMark } from "@/sessions/activity-mark"
+import { activity } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
-import { TONES } from "@/sessions/session-row"
 import { worktreeRefOf } from "@/workbench/use-worktree"
 import {
   ADDING,
@@ -91,32 +91,23 @@ export function usePick(): (group: SessionGroup | null) => void {
   }
 }
 
-/** A dot for the most pressing thing the sessions of `row` want, among the
- * sessions a list showed. */
-function RollUp({ row }: { row: { root: string; node?: NodeId } }) {
-  const pill = useApp((state) => {
-    const projects = projectsOf(state, nodeOf(row)) ?? []
-    return rollUp(
-      [...Object.keys(state.statuses), ...Object.keys(state.unseenSessions)].flatMap((id) => {
-        const session = Object.hasOwn(state.known, id) ? state.known[id]! : null
-        return session !== null && nodeOf(session) === nodeOf(row) && placeOf(session.cwd, projects)?.root === row.root
-          ? [sessionAttention(state, id)]
-          : []
-      })
-    )
-  })
-  if (pill === null) {
-    return null
-  }
-  return (
-    <span
-      role="img"
-      aria-label={ATTENTION_LABELS[pill]}
-      className={cn("size-1.5 shrink-0 rounded-full bg-current", TONES[pill])}
-      data-testid="roll-up"
-      data-attention={pill}
-    />
+/** What the sessions placed at `row` itself do, among the sessions a list
+ * showed. A project's row leaves out its worktrees, which list under it. */
+function RowActivity({ row }: { row: { root: string; node?: NodeId } }) {
+  const shown = useApp(
+    useShallow((state) => {
+      const projects = projectsOf(state, nodeOf(row)) ?? []
+      const ids = new Set([...Object.keys(state.statuses), ...Object.keys(state.unseenSessions)])
+      return activity(
+        state,
+        [...ids].filter((id) => {
+          const session = Object.hasOwn(state.known, id) ? state.known[id]! : null
+          return session !== null && nodeOf(session) === nodeOf(row) && placeOf(session.cwd, projects)?.root === row.root
+        })
+      )
+    })
   )
+  return <ActivityMark activity={shown} />
 }
 
 function RowAction({
@@ -288,7 +279,7 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
           <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
             <GitBranchIcon />
             <span className="truncate">{worktreeName(worktree)}</span>
-            <RollUp row={worktree} />
+            <RowActivity row={worktree} />
           </button>
         </SidebarMenuSubButton>
         <RowAction
@@ -346,7 +337,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
         >
           <FolderIcon />
           <span className="truncate">{project.name}</span>
-          <RollUp row={project} />
+          <RowActivity row={project} />
         </SidebarMenuButton>
         {project.worktrees !== null && (
           <RowAction
