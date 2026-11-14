@@ -3555,7 +3555,19 @@ mod tests {
                 reached.is_some()
             };
             let capped = match gated {
-                true => Some(refused(&Host::linked(true), operation.clone()).await),
+                true => {
+                    let host = Host::linked(true);
+                    let leaked = async {
+                        host.session
+                            .recv_async()
+                            .await
+                            .expect("the host keeps its control");
+                        Err(WireControlError::Refused {
+                            message: CODE_RAN.into(),
+                        })
+                    };
+                    Some(future::or(refused(&host, operation.clone()), leaked).await)
+                }
                 false => {
                     assert!(
                         reaches(Host::linked(true), operation.clone()).await,

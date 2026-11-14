@@ -806,6 +806,8 @@ impl CopiedPeer {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::pin::pin;
+
     use test_case::test_case;
 
     use super::*;
@@ -813,6 +815,8 @@ mod tests {
     use crate::peers::held_work;
 
     const NO_FRAME: &str = "the link owed its client the registration the session has";
+    const WOKEN_LATE: &str =
+        "a link waiting on its session must wake once the registration or its work changes";
     const SENT_TWICE: &str = "a link sends a registration it already sent";
     const SEEN_ONCE: &str =
         "each link must send each work outcome once, and the session's own tab still take it";
@@ -960,6 +964,29 @@ mod tests {
                 .collect();
             assert_eq!((own.0.len(), own.1.len()), (1, 1), "{SEEN_ONCE}");
             assert_eq!(copies, [own.clone(), own], "{SEEN_ONCE}");
+        });
+    }
+
+    /// A link that sent everything waits, and wakes the moment the registration or its work
+    /// changes, though nothing else on the link moves.
+    #[test_case(true ; "work")]
+    #[test_case(false ; "registration")]
+    fn a_waiting_link_wakes_once_its_registration_changes(work: bool) {
+        smol::block_on(async {
+            let held = held_work().await;
+            let mut feed = PeerFeed::new(PeerSlot::holding(held.worker.clone()));
+            feed.frame().expect(NO_FRAME);
+            let mut woken = pin!(feed.woken());
+            let waited = future::poll_once(&mut woken).await.is_none();
+
+            if work {
+                held.worker.settle_work(Some(DoneReason::EndTurn)).await;
+            } else {
+                held.worker.set_inbound(InboundPolicy::Refuse).unwrap();
+            }
+            let changed = future::poll_once(&mut woken).await.is_some();
+
+            assert_eq!((waited, changed), (true, true), "{WOKEN_LATE}");
         });
     }
 

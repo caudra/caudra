@@ -68,6 +68,8 @@ const APPROVAL_UNRUN: &str = "a remote tab must approve a held message, which it
 const INBOUND_UNCHANGED: &str = "a remote tab must change its host's inbound policy";
 const SUBSCRIPTIONS_UNCHANGED: &str = "a remote tab must change its host's subscriptions";
 const GROUPS_UNCHANGED: &str = "a remote tab must join and leave a group on its host";
+const HOST_CHANGE_UNFOLLOWED: &str =
+    "a remote tab must follow a change the host's own tab made to the registration";
 const READS_DIVERGED: &str =
     "a remote tab must read its host's registration as the host's tab does";
 /// How a read that answered something starts, and how one that answered an empty list ends.
@@ -195,6 +197,15 @@ impl Messaging {
                 .await
                 .expect(UNSENT);
         });
+    }
+
+    /// Rejects the message the host's session holds, from the host's own tab.
+    fn reject_held(&self) {
+        let registration = self.registration();
+        let held = registration.inbox_snapshot().unwrap().messages[0]
+            .message_id
+            .clone();
+        registration.reject(&held).unwrap();
     }
 
     /// Creates [`GROUP`], which takes the work published on its topics.
@@ -407,6 +418,30 @@ fn a_remote_tab_changes_its_hosts_inbound_policy_and_subscriptions() {
     messaging.stop();
 }
 
+/// A change the host's own tab makes to the registration moves nothing else on the link, and a
+/// remote tab still follows it.
+#[test]
+fn a_remote_tab_follows_its_hosts_own_tab_changing_the_registration() {
+    let messaging = Messaging::start(InboundPolicy::Hold);
+
+    with_loop(Some(messaging.hosted.attacher()), None, |event_loop| {
+        attached(event_loop, &messaging);
+        messaging
+            .registration()
+            .set_inbound(InboundPolicy::Refuse)
+            .unwrap();
+        let followed = drive_until(event_loop, |event_loop| {
+            event_loop.sessions[REMOTE]
+                .handles
+                .followed_peer()
+                .is_some_and(|peer| peer.descriptor().inbound == InboundPolicy::Refuse)
+        });
+
+        assert!(followed, "{HOST_CHANGE_UNFOLLOWED}");
+    });
+    messaging.stop();
+}
+
 #[test]
 fn a_remote_tab_joins_and_leaves_a_group_on_its_host() {
     let messaging = Messaging::start(InboundPolicy::Hold);
@@ -491,6 +526,14 @@ fn followed_past(event_loop: &mut EventLoop<'_>, taken: &[String]) -> bool {
     })
 }
 
+/// Whether `event_loop`'s remote tab, past its notices, follows the host releasing the message
+/// it held, so the tab ran its passes again after it showed them.
+fn released(event_loop: &mut EventLoop<'_>) -> bool {
+    drive_until(event_loop, |event_loop| {
+        !event_loop.sessions[REMOTE].holds_peer_messages()
+    })
+}
+
 #[test]
 fn a_remote_tab_shows_each_work_notice_once_as_the_hosts_tab_does() {
     let messaging = Messaging::start(InboundPolicy::Accept);
@@ -500,8 +543,13 @@ fn a_remote_tab_shows_each_work_notice_once_as_the_hosts_tab_does() {
         attached(event_loop, &messaging);
         let taken = work_noticed(&messaging);
         let followed = followed_past(event_loop, &taken);
+        messaging.reject_held();
+        let released = released(event_loop);
 
-        assert!(!taken.is_empty() && followed, "{NOTICE_NOT_ONCE}");
+        assert!(
+            !taken.is_empty() && followed && released,
+            "{NOTICE_NOT_ONCE}"
+        );
         assert_eq!(
             taken_once(&notices(event_loop, REMOTE), &taken),
             taken.len(),
@@ -524,9 +572,12 @@ fn two_remote_tabs_each_show_a_work_notice_once_beside_the_hosts_tab() {
             attached(second, &messaging);
             let taken = work_noticed(&messaging);
             let followed = [followed_past(first, &taken), followed_past(second, &taken)];
+            messaging.reject_held();
+            let released = [released(first), released(second)];
 
             assert!(!taken.is_empty(), "{NOTICE_NOT_ONCE}");
             assert_eq!(followed, [true, true], "{NOTICE_NOT_ONCE}");
+            assert_eq!(released, [true, true], "{NOTICE_NOT_ONCE}");
             let shown = [
                 taken_once(&notices(first, REMOTE), &taken),
                 taken_once(&notices(second, REMOTE), &taken),
