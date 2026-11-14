@@ -3,7 +3,10 @@
 # `make js-guest` keeps them until the guest sources differ.
 # Registry crates' artifacts are relocatable, so the new checkout reuses them; path crates (workspace
 # members, vendor/) are skipped because checkout gives their sources new mtimes and Cargo rebuilds them.
-# rustc replaces outputs by rename, so hard links are safe; dep-info (*.d) is rewritten in place and copied.
+# Cargo keeps each build unit in <profile>/build/<package>/<hash>/ with fingerprint/, out/, and, for a build
+# script run, run/. Cargo rewrites fingerprint/ and run/ in place, and a build script run's out/ is its
+# OUT_DIR, so those are copied. rustc replaces other outputs by rename, so hard links are safe; dep-info
+# (*.d) is rewritten in place and copied.
 import errno
 import json
 import os
@@ -16,7 +19,10 @@ from pathlib import Path
 NULL_SHA = "0" * 40
 JS_GUEST_DIR = "js-guest"
 PROFILES = ("debug",)
-HASH_SUFFIX = re.compile(r"-[0-9a-f]{16}(?:\..*)?$")
+UNITS = "build"
+OUTPUTS = "out"
+BUILD_SCRIPT_RUN = "run"
+OLD_LAYOUT_ENTRY = re.compile(r"-[0-9a-f]{16}$")
 REWRITTEN_IN_PLACE = ".d"
 
 
@@ -33,20 +39,27 @@ def path_crates(root: Path) -> set[str]:
             stderr=subprocess.DEVNULL,
         )
     )
-    names = set()
-    for package in metadata["packages"]:
-        if package["source"] is None:
-            names.add(package["name"])
-            names.update(target["name"] for target in package["targets"])
-    return {name.replace("-", "_") for name in names}
+    return {
+        normalized(package["name"])
+        for package in metadata["packages"]
+        if package["source"] is None
+    }
 
 
-def crate_of(entry: str) -> str:
-    return HASH_SUFFIX.sub("", entry).removeprefix("lib").replace("-", "_")
+def normalized(name: str) -> str:
+    return name.replace("-", "_")
 
 
-def registry_entries(directory: Path, local: set[str]) -> list[str]:
-    return [entry for entry in os.listdir(directory) if crate_of(entry) not in local]
+def registry_units(units: Path, local: set[str]) -> list[Path]:
+    return [
+        unit
+        for package in sorted(units.iterdir())
+        if package.is_dir()
+        and not OLD_LAYOUT_ENTRY.search(package.name)
+        and normalized(package.name) not in local
+        for unit in sorted(package.iterdir())
+        if unit.is_dir()
+    ]
 
 
 def can_hard_link(source: Path, destination: Path) -> bool:
@@ -61,25 +74,50 @@ def can_hard_link(source: Path, destination: Path) -> bool:
     return True
 
 
-def seed_profile(source: Path, destination: Path, local: set[str]) -> int | None:
-    deps = registry_entries(source / "deps", local)
-    (destination / "deps").mkdir(parents=True)
-    if not deps or not can_hard_link(source / "deps" / deps[0], destination / "deps"):
-        return None
-    for kind in (".fingerprint", "build"):
-        for entry in registry_entries(source / kind, local):
-            shutil.copytree(
-                source / kind / entry, destination / kind / entry, symlinks=True
-            )
-    for entry in deps:
-        artifact = source / "deps" / entry
-        if not artifact.is_file():
-            continue
-        if entry.endswith(REWRITTEN_IN_PLACE):
-            shutil.copy2(artifact, destination / "deps" / entry)
+def seed_unit(source: Path, destination: Path) -> None:
+    if (source / BUILD_SCRIPT_RUN).is_dir():
+        shutil.copytree(source, destination, symlinks=True)
+        return
+    destination.mkdir(parents=True)
+    for entry in source.iterdir():
+        if entry.name != OUTPUTS:
+            copy(entry, destination / entry.name)
+    if not (source / OUTPUTS).is_dir():
+        return
+    (destination / OUTPUTS).mkdir()
+    for artifact in (source / OUTPUTS).iterdir():
+        target = destination / OUTPUTS / artifact.name
+        if artifact.is_file() and not artifact.name.endswith(REWRITTEN_IN_PLACE):
+            os.link(artifact, target)
         else:
-            os.link(artifact, destination / "deps" / entry)
-    return len(deps)
+            copy(artifact, target)
+
+
+def copy(source: Path, destination: Path) -> None:
+    if source.is_dir():
+        shutil.copytree(source, destination, symlinks=True)
+    else:
+        shutil.copy2(source, destination, follow_symlinks=False)
+
+
+def seed_profile(source: Path, destination: Path, local: set[str]) -> int | None:
+    units = registry_units(source / UNITS, local)
+    (destination / UNITS).mkdir(parents=True)
+    probe = next(
+        (
+            artifact
+            for unit in units
+            if (unit / OUTPUTS).is_dir()
+            for artifact in (unit / OUTPUTS).iterdir()
+            if artifact.is_file()
+        ),
+        None,
+    )
+    if probe is None or not can_hard_link(probe, destination / UNITS):
+        return None
+    for unit in units:
+        seed_unit(unit, destination / UNITS / unit.parent.name / unit.name)
+    return len(units)
 
 
 def main() -> None:
@@ -97,7 +135,7 @@ def main() -> None:
         print(f"post-checkout: seeded target/{JS_GUEST_DIR} from {main_root}")
     local = path_crates(here)
     for profile in PROFILES:
-        if not (source / profile / "deps").is_dir() or (destination / profile).exists():
+        if not (source / profile / UNITS).is_dir() or (destination / profile).exists():
             continue
         seeded = seed_profile(source / profile, destination / profile, local)
         if seeded is None:
@@ -106,7 +144,7 @@ def main() -> None:
             )
         else:
             print(
-                f"post-checkout: hard-linked {seeded} registry artifacts into target/{profile}"
+                f"post-checkout: hard-linked {seeded} registry build units into target/{profile}"
             )
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 HOOKS = SCRIPTS / "githooks"
 CHECK = SCRIPTS / "check-large-files.py"
+SEED = runpy.run_path(str(SCRIPTS / "seed-worktree-target.py"))
 LIMITS = runpy.run_path(str(CHECK))
 BINARY_LIMIT = LIMITS["BINARY_LIMIT"]
 SIZE_LIMIT = LIMITS["SIZE_LIMIT"]
@@ -16,6 +17,7 @@ NULL_SHA = "0" * 40
 REFUSAL = "over the size limits"
 BRANCH = "main"
 GUEST_BYTES = b"\0asm"
+LOCAL_CRATES = {"caudra_agent"}
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -157,6 +159,67 @@ class GitHookTests(unittest.TestCase):
             GUEST_BYTES,
         )
         self.assertFalse((linked.root / "target" / "code-worker").exists())
+
+
+class SeedTargetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="seed ")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.source, self.destination = root / "main/debug", root / "linked/debug"
+
+    def unit(self, package: str, unit: str, files: dict[str, bytes]) -> None:
+        for name, content in files.items():
+            path = self.source / "build" / package / unit / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    def seeded(self, package: str, unit: str, name: str) -> Path:
+        return self.destination / "build" / package / unit / name
+
+    def test_registry_units_are_linked_and_what_cargo_rewrites_is_copied(self):
+        self.unit(
+            "regex",
+            "a1",
+            {
+                "fingerprint/lib-regex": b"fingerprint",
+                "out/libregex-a1.rlib": b"rlib",
+                "out/regex-a1.d": b"dep-info",
+            },
+        )
+        self.unit(
+            "ring",
+            "b2",
+            {
+                "fingerprint/run-build-script": b"fingerprint",
+                "out/generated.rs": b"generated",
+                "run/output": b"cargo:rerun-if-changed=build.rs",
+            },
+        )
+        self.unit("caudra-agent", "c3", {"out/libcaudra_agent-c3.rlib": b"rlib"})
+        self.unit("regex-0123456789abcdef", "", {"output": b"old layout"})
+
+        self.assertEqual(
+            SEED["seed_profile"](self.source, self.destination, LOCAL_CRATES), 2
+        )
+
+        rlib = self.seeded("regex", "a1", "out/libregex-a1.rlib")
+        self.assertTrue(
+            rlib.samefile(self.source / "build/regex/a1/out/libregex-a1.rlib")
+        )
+        for package, unit, name in (
+            ("regex", "a1", "out/regex-a1.d"),
+            ("regex", "a1", "fingerprint/lib-regex"),
+            ("ring", "b2", "out/generated.rs"),
+            ("ring", "b2", "run/output"),
+        ):
+            with self.subTest(name=name):
+                copied = self.seeded(package, unit, name)
+                original = self.source / "build" / package / unit / name
+                self.assertEqual(copied.read_bytes(), original.read_bytes())
+                self.assertFalse(copied.samefile(original))
+        self.assertFalse((self.destination / "build/caudra-agent").exists())
+        self.assertFalse((self.destination / "build/regex-0123456789abcdef").exists())
 
 
 if __name__ == "__main__":
