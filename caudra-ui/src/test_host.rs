@@ -34,6 +34,7 @@ use caudra_agent::context::{ContextStore, RequestPrefix};
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::memory::compactor::Ledger;
+use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::control::{
@@ -715,6 +716,9 @@ pub(crate) struct Tab {
     pub(crate) loop_asks: LoopAsks,
     /// The MCP servers the tab's sessions open with, none unless a test gives some.
     pub(crate) servers: Option<McpHandle>,
+    /// The cross-session messaging the tab's sessions register with, none unless a test gives
+    /// some.
+    pub(crate) peers: Option<Arc<PeerHost>>,
 }
 
 /// The runtime of each session a host owns for a tab in this process, by the session's id,
@@ -926,6 +930,7 @@ impl Tab {
             stop_guards: None,
             loop_asks: LoopAsks::unheard(),
             servers: None,
+            peers: None,
         }
     }
 
@@ -1025,6 +1030,7 @@ impl Tab {
                     ..AcpRuntime::default()
                 })
             })),
+            peer_host: self.peers.clone(),
             ..TabParams::default()
         }
     }

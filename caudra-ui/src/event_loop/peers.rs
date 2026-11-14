@@ -80,7 +80,8 @@ const OWNED_WORK: &str = "Work this session holds:";
 const WORK_INDENT: &str = "  ";
 const RETRY_REPEATS: &str = "Earlier attempts may already have had effects; the next member repeats the work from the start";
 const JOINED: &str = "Joined consumer group ";
-const LEFT: &str = "Left consumer group ";
+pub(super) const LEFT: &str = "Left consumer group ";
+pub(super) const INBOUND_SET: &str = "Inbound peer policy for this session:";
 const SKIPS: &str = "skips ";
 const SKIPPED_HELD: &str = "under the inbound policy";
 const SKIPPED_SCRIPTS: &str = "from scripts";
@@ -465,7 +466,7 @@ fn peer_blocked(app: &App) -> bool {
         || matches!(app.status, Status::Error { .. })
 }
 
-fn decision_notice(result: &PeerDecisionResult) -> &'static str {
+pub(super) fn decision_notice(result: &PeerDecisionResult) -> &'static str {
     match result {
         PeerDecisionResult::Queued => QUEUED,
         PeerDecisionResult::Rejected => REJECTED,
@@ -783,7 +784,7 @@ impl SessionRuntime {
             self.sync_peer_manager();
         } else {
             self.app.flash(match result {
-                Ok(()) => format!("Inbound peer policy for this session: {policy:?}"),
+                Ok(()) => format!("{INBOUND_SET} {policy:?}"),
                 Err(error) => error,
             });
         }
@@ -1207,7 +1208,7 @@ fn skip_label(hold: &PolicyHold) -> &'static str {
 
 /// Confirms joining `group`, warning when `inbound` keeps this session from
 /// some of its work.
-fn joined_notice(group: &str, inbound: &InboundPolicy) -> String {
+pub(super) fn joined_notice(group: &str, inbound: &InboundPolicy) -> String {
     match skip_warning(inbound) {
         Some(warning) => format!("{JOINED}{group}\n{warning}"),
         None => format!("{JOINED}{group}"),
@@ -1333,7 +1334,7 @@ fn subscription_request(args: &[String]) -> SubscriptionRequest {
     }
 }
 
-fn subscriptions_summary(topics: &[String], broadcasts: bool) -> String {
+pub(super) fn subscriptions_summary(topics: &[String], broadcasts: bool) -> String {
     let topics = if topics.is_empty() {
         NO_TOPICS.to_owned()
     } else {
