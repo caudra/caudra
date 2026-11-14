@@ -308,11 +308,15 @@ struct State {
     sequence: u64,
     jobs: BTreeMap<String, smol::Task<()>>,
     admitting: HashSet<String>,
-    /// Interrupted tasks a reopened session restarts that are not admitted yet.
+    /// Interrupted tasks a reopened session restarts that are not admitted yet, and restarted
+    /// `code` runs that have not reported.
     restarting: usize,
     stop_jobs: HashMap<CaudraId, smol::Task<()>>,
     stop_running: HashSet<CaudraId>,
     cancels: BTreeMap<String, CancelTrigger>,
+    /// What stops each restarted `code` run that has not reported, by its call: a stop fires
+    /// them and a shutdown leaves them.
+    restart_cancels: HashMap<String, CancelTrigger>,
     claims: HashMap<String, u64>,
     next_claim: u64,
     /// How each running agent invocation is steered.
@@ -439,13 +443,23 @@ impl Drop for DriverGuard {
 }
 
 /// Counts a restart as the runtime's work from the moment it is asked for until it is admitted
-/// or refused, or a restarted `code` run reports.
-pub(crate) struct RestartHold(BackgroundTasks);
+/// or refused, or a restarted `code` run reports and its cancel, named by its call, goes.
+pub(crate) struct RestartHold {
+    tasks: BackgroundTasks,
+    call: Option<String>,
+}
 
 impl Drop for RestartHold {
     fn drop(&mut self) {
-        self.0.lock().restarting -= 1;
-        self.0.0.changed.notify(usize::MAX);
+        let mut state = self.tasks.lock();
+        state.restarting -= 1;
+        let cancel = self
+            .call
+            .as_ref()
+            .and_then(|call| state.restart_cancels.remove(call));
+        drop(state);
+        drop(cancel);
+        self.tasks.0.changed.notify(usize::MAX);
     }
 }
 
@@ -878,6 +892,7 @@ impl BackgroundTasks {
                 stop_jobs: HashMap::new(),
                 stop_running: HashSet::new(),
                 cancels: BTreeMap::new(),
+                restart_cancels: HashMap::new(),
                 claims: HashMap::new(),
                 next_claim: 0,
                 guidance: HashMap::new(),
@@ -1822,7 +1837,12 @@ impl BackgroundTasks {
         {
             let _gate = self.0.gate.lock().await;
             let records = self.lock().records.values().cloned().collect::<Vec<_>>();
-            let cancels = std::mem::take(&mut self.lock().cancels);
+            let cancels = {
+                let mut state = self.lock();
+                let restart_cancels =
+                    (!state.shutdown).then(|| std::mem::take(&mut state.restart_cancels));
+                (std::mem::take(&mut state.cancels), restart_cancels)
+            };
             drop(cancels);
             for mut record in records {
                 let invocation = record.invocation_id.clone();
@@ -3064,7 +3084,27 @@ impl BackgroundTasks {
     /// Holds the runtime's work open for a restart that admits its task later.
     pub(crate) fn hold_restart(&self) -> RestartHold {
         self.lock().restarting += 1;
-        RestartHold(self.clone())
+        RestartHold {
+            tasks: self.clone(),
+            call: None,
+        }
+    }
+
+    /// Holds the runtime's work open for the restarted `code` run of `call`, with the token
+    /// that stops it: the next stop cancels it, as it cancels tasks, and a shutdown leaves it
+    /// for the next load.
+    pub(crate) fn hold_cancellable_restart(&self, call: &str) -> (RestartHold, CancelToken) {
+        let (trigger, token) = CancelToken::new();
+        let mut state = self.lock();
+        state.restarting += 1;
+        state.restart_cancels.insert(call.to_owned(), trigger);
+        (
+            RestartHold {
+                tasks: self.clone(),
+                call: Some(call.to_owned()),
+            },
+            token,
+        )
     }
 
     /// Picks a task the previous process left interrupted back up in the
@@ -9559,6 +9599,36 @@ mod tests {
             fixture.tasks.shutdown().await.unwrap();
 
             assert_eq!((held, told, after), (true, true, false), "{RESTART_UNHELD}");
+        });
+    }
+
+    /// A restarted `code` run counts as work until it reports, however it ended, and its
+    /// cancel goes once it reports.
+    #[test_case(true; "a_stop")]
+    #[test_case(false; "a_shutdown")]
+    fn a_stop_cancels_a_restarted_code_run_and_a_shutdown_leaves_it(stops: bool) {
+        const RESTARTED_RUN_KEPT: &str = "a stop must cancel a restarted code run, a shutdown must leave it for the next load, and either way it counts as work until it reports, which drops its cancel";
+        const RESTARTED_CALL: &str = "background-test-restarted-code";
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (hold, cancel) = fixture.tasks.hold_cancellable_restart(RESTARTED_CALL);
+            if stops {
+                fixture.tasks.stop().await.unwrap();
+            } else {
+                fixture.tasks.shutdown().await.unwrap();
+            }
+            let cancelled = cancel.is_cancelled();
+            let held = fixture.tasks.work().active;
+            drop(hold);
+            let after = fixture.tasks.work().active;
+            let pruned = fixture.tasks.lock().restart_cancels.is_empty();
+            fixture.tasks.shutdown().await.unwrap();
+
+            assert_eq!(
+                (cancelled, held, after, pruned),
+                (stops, true, false, true),
+                "{RESTARTED_RUN_KEPT}"
+            );
         });
     }
 

@@ -5196,10 +5196,12 @@ mod tests {
     }
 
     /// The SDK selects the mode it resumed in as an idle client's switch does, on the permission
-    /// level the session already has. Plan is in force already, as a reopen restores it, so the
-    /// selection calls off none of the runs the session owes.
-    #[test]
-    fn an_sdk_resumed_in_plan_selects_plan_at_its_start() {
+    /// level the session already has. Plan is in force already, as a reopen restores it, or the
+    /// record keeps a switch into plan pending, so the selection changes nothing and calls off
+    /// none of the runs the session owes. Idle, the session adopts the pending switch at once.
+    #[test_case(true; "plan_in_force")]
+    #[test_case(false; "a_switch_pending")]
+    fn an_sdk_resumed_in_plan_selects_plan_at_its_start(in_force: bool) {
         const STARTUP_SELECTION_LOST: &str = "an SDK session resumed in plan must select plan at its start, keep its permission level, and call off nothing";
         const PLAN_FILE: &str = "plan.md";
         let state = TempDir::new().unwrap();
@@ -5210,10 +5212,16 @@ mod tests {
         );
         let permission = session.permissions.mode();
         let plan = AgentMode::Plan(state.path().join(PLAN_FILE));
-        session
-            .shares()
-            .execution_mode
-            .store(Arc::new(plan.clone()));
+        let session = match in_force {
+            true => {
+                session
+                    .shares()
+                    .execution_mode
+                    .store(Arc::new(plan.clone()));
+                session
+            }
+            false => session.selecting_over(plan.clone()),
+        };
 
         let selected = select_startup_mode(&session, PermissionMode::Plan, plan.clone());
 

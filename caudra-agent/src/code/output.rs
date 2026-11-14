@@ -20,7 +20,7 @@ const PRINTED_LABEL: &str = "Printed:";
 const RESULT_LABEL: &str = "Result:";
 const NOTE_LABEL: &str = "Note:";
 const NOTHING: &str = "The snippet returned nothing and printed nothing.";
-const CANCELLED: &str = "The user cancelled the run.";
+pub(crate) const CANCELLED: &str = "The user cancelled the run.";
 const CALLS_LABEL: &str =
     "Calls this run made before it stopped. Their effects stand, so check before repeating one:";
 const SUCCEEDED: &str = "succeeded";

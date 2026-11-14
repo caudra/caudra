@@ -28,6 +28,8 @@ use serde_json::Value;
 use smol::Task;
 use tracing::warn;
 
+#[cfg(debug_assertions)]
+use super::AdoptionPolicy;
 use super::{
     AutopilotCheck, ForkRequest, GoalDeferral, GuideError, Guided, InteractiveModeRoute,
     InteractiveModelRoute, InteractiveRun, Live, MainSwitch, ModeSelector, PERSIST_FAILED,
@@ -1124,6 +1126,21 @@ impl InteractiveHandle {
         self
     }
 
+    /// Opens as a front end that selects its own mode opens a record that keeps `selected`.
+    /// For tests of a handle alone: a running loop keeps the route it was given, so the handle
+    /// and the loop would hold different routes.
+    #[cfg(debug_assertions)]
+    pub fn selecting_over(mut self, selected: AgentMode) -> Self {
+        let in_force = self.shares.execution_mode.load_full();
+        self.mode_route = Arc::new(InteractiveModeRoute::new(
+            AdoptionPolicy::Immediate,
+            Some(selected),
+            &in_force,
+            true,
+        ));
+        self
+    }
+
     /// Hands each rewind this session is asked for to the returned [`HeldRewinds`] to answer.
     #[cfg(debug_assertions)]
     pub fn holding_rewinds(mut self) -> (Self, HeldRewinds) {
@@ -1585,7 +1602,9 @@ impl InteractiveHandle {
                 remote: workspace.as_ref().zip(choices.documents.as_deref()),
                 session_id: &session_id,
             };
-            let agent_mode = place.mode(mode, plan.as_ref())?;
+            let agent_mode = place
+                .mode(mode, plan.as_ref())
+                .inspect_err(|_| route.release_front_end())?;
             selecting
                 .select(agent_mode.clone(), permission_mode)
                 .await?;
@@ -1631,6 +1650,7 @@ impl InteractiveHandle {
             in_force: Arc::clone(&self.shares.execution_mode),
             latch: Arc::clone(&self.work_stop.latch),
             store: self.store.clone(),
+            mailbox: self.shares.mailbox.clone(),
         }
     }
 
@@ -1640,7 +1660,8 @@ impl InteractiveHandle {
         self.resources.load().background.clone()
     }
 
-    /// The session's work that can still finish, as a move into plan weighs it.
+    /// The session's work that a prompt sent now could start behind. Waiting mail is not such
+    /// work: a waiting prompt starts first and takes it.
     fn work_test<'a>(
         &'a self,
         background: Option<&'a BackgroundTasks>,
@@ -1650,6 +1671,7 @@ impl InteractiveHandle {
             background,
             workflow,
             subagents: &self.subagent_cancels,
+            mailbox: None,
             wakes_deliver: true,
         }
     }

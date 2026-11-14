@@ -2625,6 +2625,11 @@ struct InteractiveModeRoute {
     /// Notified by each selection and adoption, so a move into plan that waits on the
     /// session's work is weighed again.
     changed: Event,
+    /// The selection the session's record keeps, which a front end that selects its own mode
+    /// has yet to select: its first selection is weighed against it.
+    baseline: Option<AgentMode>,
+    /// Whether runs nobody prompted wait for such a front end's first selection.
+    front_end_pending: AtomicBool,
 }
 
 struct ModeAdoption {
@@ -2635,8 +2640,23 @@ struct ModeAdoption {
 
 impl InteractiveModeRoute {
     /// The route of a session that opens with `selected` chosen while `in_force` runs, which
-    /// leaves a selection the session has yet to adopt pending.
-    fn new(policy: AdoptionPolicy, selected: Option<AgentMode>, in_force: &AgentMode) -> Self {
+    /// leaves a selection the session has yet to adopt pending. A front end that
+    /// `selects_own_mode` selects nothing yet: `selected` is only what its first selection is
+    /// weighed against, and runs nobody prompted wait for that selection.
+    fn new(
+        policy: AdoptionPolicy,
+        selected: Option<AgentMode>,
+        in_force: &AgentMode,
+        selects_own_mode: bool,
+    ) -> Self {
+        if selects_own_mode {
+            return Self {
+                policy,
+                baseline: selected,
+                front_end_pending: AtomicBool::new(true),
+                ..Self::default()
+            };
+        }
         let adoption = selected
             .as_ref()
             .filter(|selected| *selected != in_force)
@@ -2656,10 +2676,11 @@ impl InteractiveModeRoute {
         self.adoption.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Selects `mode` for the next run and leaves its adoption pending. Changes
-    /// that pile up before one is adopted keep the mode the session last applied: `in_force` in
-    /// a session that adopts at once. Says whether that session's selection changed, weighed
-    /// against the mode in force before anything was selected.
+    /// Selects `mode` for the next run, leaves its adoption pending, and lets runs nobody
+    /// prompted start. Changes that pile up before one is adopted keep the mode the session last
+    /// applied: `in_force` in a session that adopts at once. Says whether that session's
+    /// selection changed, weighed before anything was selected against the record's selection,
+    /// else the mode in force.
     fn select(
         &self,
         mode: AgentMode,
@@ -2688,8 +2709,32 @@ impl InteractiveModeRoute {
             applied_planning,
         });
         drop(adoption);
+        self.front_end_pending.store(false, Ordering::Release);
         self.changed.notify(usize::MAX);
-        self.policy == AdoptionPolicy::Immediate && previous.as_deref().unwrap_or(in_force) != &mode
+        self.policy == AdoptionPolicy::Immediate
+            && previous
+                .as_deref()
+                .or(self.baseline.as_ref())
+                .unwrap_or(in_force)
+                != &mode
+    }
+
+    /// Lets runs nobody prompted start, as a front end's first selection does, and weighs a
+    /// waiting move into plan again.
+    fn release_front_end(&self) {
+        self.front_end_pending.store(false, Ordering::Release);
+        self.changed.notify(usize::MAX);
+    }
+
+    /// Resolves once a front end that selects its own mode selected one, at once for any other.
+    async fn front_end_selected(&self) {
+        loop {
+            let listener = self.changed.listen();
+            if !self.front_end_pending.load(Ordering::Acquire) {
+                return;
+            }
+            listener.await;
+        }
     }
 
     fn planning(&self) -> bool {
@@ -2769,12 +2814,13 @@ struct ModeSelector {
     in_force: Arc<ArcSwap<AgentMode>>,
     latch: Arc<StopLatch>,
     store: Weak<Mutex<Option<SessionStore>>>,
+    mailbox: Option<SessionMailbox>,
 }
 
 impl ModeSelector {
     /// A session that adopts at once calls off the runs owed since a selection that changed
     /// its mode, adopts a move into plan only once the work outside plan finished, and saves
-    /// the modes it adopts when they changed, as the run loop does.
+    /// the modes it keeps when they changed, adopted or not, as the run loop does.
     async fn select(
         self,
         mode: AgentMode,
@@ -2788,8 +2834,35 @@ impl ModeSelector {
             self.cancels.bump_epoch();
         }
         self.news.announce_change(&before);
+        let adopted = if self.adoption_waits() {
+            drop(admission);
+            Ok(())
+        } else {
+            let turn = route.turn.lock().await;
+            let adopted = route
+                .adopt(
+                    &self.permissions,
+                    &self.work,
+                    &self.news.events,
+                    &self.in_force,
+                )
+                .await;
+            drop((turn, admission));
+            adopted
+        };
+        if route.policy == AdoptionPolicy::Immediate
+            && self.kept() != kept
+            && let Some(store) = self.store.upgrade()
+        {
+            save_mode_in_force(&store, &self.news.events).await;
+        }
+        adopted
+    }
+
+    /// Whether the selection is left to the loop: a run is current, or a move into plan waits.
+    fn adoption_waits(&self) -> bool {
         if self.cancels.current().is_some() {
-            return Ok(());
+            return true;
         }
         let workflow = self.work.workflow();
         // Whether results waiting on a wake are held is the loop's to know: counting them
@@ -2798,28 +2871,10 @@ impl ModeSelector {
             background: self.background.as_ref(),
             workflow: workflow.as_ref(),
             subagents: &self.subagents,
+            mailbox: self.mailbox.as_ref(),
             wakes_deliver: true,
         };
-        if route.plan_pending() && work.holds_adoption(&self.queue, &self.latch) {
-            return Ok(());
-        }
-        let turn = route.turn.lock().await;
-        let adopted = route
-            .adopt(
-                &self.permissions,
-                &self.work,
-                &self.news.events,
-                &self.in_force,
-            )
-            .await;
-        drop((turn, admission));
-        if route.policy == AdoptionPolicy::Immediate
-            && self.kept() != kept
-            && let Some(store) = self.store.upgrade()
-        {
-            save_mode_in_force(&store, &self.news.events).await;
-        }
-        adopted
+        self.news.route.plan_pending() && work.holds_adoption(&self.queue, &self.latch)
     }
 
     /// What a save keeps of the session's modes: the selection, else the mode in force, the
@@ -2847,6 +2902,9 @@ struct WorkTest<'a> {
     background: Option<&'a BackgroundTasks>,
     workflow: Option<&'a WorkflowHandle>,
     subagents: &'a CancelMap<String>,
+    /// Where mail that wakes the session, such as a restarted `code` run's report, waits for the
+    /// run that takes it.
+    mailbox: Option<&'a SessionMailbox>,
     /// Whether results waiting for delivery wake a run, as they do until a stop or a run that
     /// ended badly holds wakes.
     wakes_deliver: bool,
@@ -2861,7 +2919,7 @@ impl WorkTest<'_> {
                 .unwrap_or_default(),
             self.workflow.map(WorkflowHandle::work).unwrap_or_default(),
             self.wakes_deliver,
-        )
+        ) || (self.wakes_deliver && self.mailbox.is_some_and(SessionMailbox::wake_pending))
     }
 
     /// Whether a move into plan waits: on work that can still finish, on a prompt queued in
@@ -3819,17 +3877,11 @@ impl RestartSelection {
     async fn context(
         &self,
         host: &WorkflowHostContext,
+        cancel: CancelToken,
         events: EventSender,
         call_id: &str,
     ) -> Result<ToolContext, String> {
-        let mut ctx = task_context(
-            host,
-            self.workflow.as_ref(),
-            CancelToken::none(),
-            events,
-            call_id,
-        )
-        .await?;
+        let mut ctx = task_context(host, self.workflow.as_ref(), cancel, events, call_id).await?;
         ctx.plan = match (ctx.mode.plan_target(), self.store.upgrade()) {
             (Some(plan), _) => Some(plan),
             (None, Some(store)) => unprompted_plan(&self.route, &store).await,
@@ -3839,19 +3891,17 @@ impl RestartSelection {
     }
 }
 
-/// The context `selection` restarts work in, else `host`'s own.
+/// The context `selection` restarts work in, else `host`'s own, stopped by `cancel`.
 async fn restart_context(
     host: &WorkflowHostContext,
     selection: Option<&RestartSelection>,
+    cancel: CancelToken,
     events: EventSender,
     call_id: &str,
 ) -> Result<ToolContext, String> {
     match selection {
-        Some(selection) => selection.context(host, events, call_id).await,
-        None => {
-            host.tool_context(CancelToken::none(), events, call_id)
-                .await
-        }
+        Some(selection) => selection.context(host, cancel, events, call_id).await,
+        None => host.tool_context(cancel, events, call_id).await,
     }
 }
 
@@ -3871,8 +3921,14 @@ impl Resumer for TaskRestarter {
             let _held = held;
             let call_id = CaudraId::generate().to_string();
             let resumed = async {
-                let mut ctx =
-                    restart_context(&host, selection.as_ref(), events, &call_id).await?;
+                let mut ctx = restart_context(
+                    &host,
+                    selection.as_ref(),
+                    CancelToken::none(),
+                    events,
+                    &call_id,
+                )
+                .await?;
                 if let Some(selection) = &selection {
                     ctx.opts = selection.opts.clone();
                 }
@@ -3894,7 +3950,8 @@ impl Resumer for TaskRestarter {
     }
 
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
-    /// chat as a report. The run counts as the session's work until it reports.
+    /// chat as a report. The run counts as the session's work until it reports, and the
+    /// session's next stop ends it.
     fn resume_code(&mut self, code_resume: CodeResume) {
         let (host, events, state_dir, session, selection) = (
             self.host.clone(),
@@ -3903,11 +3960,20 @@ impl Resumer for TaskRestarter {
             self.background.session_id(),
             self.selection.clone(),
         );
-        let held = self.background.hold_restart();
+        let (held, cancel) = self
+            .background
+            .hold_cancellable_restart(&code_resume.call_id);
         smol::spawn(async move {
             let _held = held;
-            match restart_context(&host, selection.as_ref(), events, &code_resume.call_id).await
-            {
+            let ctx = restart_context(
+                &host,
+                selection.as_ref(),
+                cancel,
+                events,
+                &code_resume.call_id,
+            )
+            .await;
+            match ctx {
                 Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
                 Err(error) => {
                     warn!(run_id = %code_resume.run_id, %error, "interrupted code run did not resume");
@@ -8337,6 +8403,27 @@ mod tests {
 
             let owned = held.worker.owned_work().await.unwrap();
             assert_eq!(owned[0].state, state, "{CANCEL_PAUSES}");
+        });
+    }
+
+    const FRONT_END_UNAWAITED: &str = "runs nobody prompted must wait for a front end that selects its own mode until it selects one or its selection fails";
+
+    #[test_case(true; "a_selection")]
+    #[test_case(false; "a_release")]
+    fn a_route_waiting_for_its_front_end_opens_on_a_selection_or_a_release(selects: bool) {
+        smol::block_on(async {
+            let route =
+                InteractiveModeRoute::new(AdoptionPolicy::Immediate, None, &AgentMode::Build, true);
+            let mut opened = Box::pin(route.front_end_selected());
+            let waited = future::poll_once(&mut opened).await.is_none();
+            if selects {
+                route.select(AgentMode::Build, None, &AgentMode::Build);
+            } else {
+                route.release_front_end();
+            }
+            within(FRONT_END_UNAWAITED, opened).await;
+
+            assert!(waited, "{FRONT_END_UNAWAITED}");
         });
     }
 }

@@ -375,13 +375,12 @@ pub(super) async fn spawn_prepared_session(
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
     let (in_force, selected) = restored_modes(&store.session.meta)
         .filter(|_| params.tab.mode_adoption == AdoptionPolicy::Immediate)
-        .map_or((AgentMode::Build, None), |(in_force, selected)| {
-            (in_force, selected.filter(|_| !params.tab.selects_own_mode))
-        });
+        .unwrap_or((AgentMode::Build, None));
     let mode_route = Arc::new(InteractiveModeRoute::new(
         params.tab.mode_adoption,
         selected,
         &in_force,
+        params.tab.selects_own_mode,
     ));
     let (queue_tx, queue_rx) = queue();
     queue_rx.set_execution_mode(in_force.clone());
@@ -1760,6 +1759,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             background: self.background.as_ref(),
             workflow: self.workflow.as_ref(),
             subagents: &self.subagent_cancels,
+            mailbox: self.mailbox.as_ref(),
             wakes_deliver: self.background_enabled && !self.held_wakes.suppressed(),
         }
     }
@@ -2258,16 +2258,22 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             .await;
             NextInput::Automation
         };
-        let scheduled = futures_lite::future::or(
+        // A front end that selects its own mode does so before any run it did not prompt starts,
+        // so none starts in a mode it is about to replace.
+        let scheduled = async {
+            mode_route.front_end_selected().await;
             futures_lite::future::or(
-                background_wake,
                 futures_lite::future::or(
-                    workflow_wake,
-                    futures_lite::future::or(mailbox_wake, peer_wake),
+                    background_wake,
+                    futures_lite::future::or(
+                        workflow_wake,
+                        futures_lite::future::or(mailbox_wake, peer_wake),
+                    ),
                 ),
-            ),
-            futures_lite::future::or(resume, futures_lite::future::or(goal_turn, automation)),
-        );
+                futures_lite::future::or(resume, futures_lite::future::or(goal_turn, automation)),
+            )
+            .await
+        };
         // The id the run picked next takes, held as it is picked and let go when
         // nothing is.
         let reserved = AtomicU64::new(*run_id);
@@ -2322,6 +2328,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             background: background.as_ref(),
             workflow: workflow.as_ref(),
             subagents: subagent_cancels,
+            mailbox: mailbox.as_ref(),
             wakes_deliver: *background_enabled && !held_wakes.suppressed(),
         };
         let plan_settles =
@@ -4047,11 +4054,13 @@ mod tests {
     use crate::cancel::CancelToken;
     #[cfg(unix)]
     use crate::code::names::WORKFLOW_MODULE;
-    #[cfg(unix)]
+    use crate::code::output::CANCELLED;
+    use crate::code::resume::begin_test_run;
     use crate::code::runner::{
-        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptReply, ScriptRun,
-        ScriptRunner, install,
+        RunFuture, ScriptOutcome, ScriptResume, ScriptRun, ScriptRunner, install,
     };
+    #[cfg(unix)]
+    use crate::code::runner::{ScriptCall, ScriptInvocation, ScriptReply};
     use crate::context::ContextReadiness;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
@@ -4119,6 +4128,7 @@ mod tests {
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
 
+    use crate::tools::native::code::CODE_FIELD;
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
     #[cfg(unix)]
@@ -4304,6 +4314,53 @@ mod tests {
             waiting.contains(&PLANNING_PROMPT.to_owned()),
             !matches!(expected, PlanOutcome::Refused)
         );
+    }
+
+    const MAIL_PUTS_NOTHING_AHEAD: &str =
+        "waiting mail must not count as work ahead of a plan prompt: the prompt starts first";
+
+    /// Mail that waits for a wake never runs ahead of a prompt, which starts first and takes it,
+    /// so with a switch into plan pending a Plan goal is admitted and a plan prompt needs no
+    /// choice.
+    #[test_case(true ; "a_plan_goal")]
+    #[test_case(false ; "a_plan_prompt")]
+    fn waiting_mail_asks_no_plan_choice(goal: bool) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _claims = handle.take_queue();
+        let route = Arc::clone(&handle.mode_route);
+        handle.queue = SessionQueue::new(
+            handle.queue.sender().clone(),
+            Arc::default(),
+            Arc::new(move || route.mode.load_full().map(|mode| (*mode).clone())),
+        );
+        let mailbox = SessionMailbox::register(session_id());
+        handle.shares.mailbox = Some(mailbox.clone());
+        SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+        handle
+            .mode_route
+            .mode
+            .store(Some(Arc::new(AgentMode::Plan(PLAN_FILE_NAME.into()))));
+        assert!(mailbox.wake_pending(), "{MAIL_PUTS_NOTHING_AHEAD}");
+
+        let admitted = if goal {
+            matches!(
+                set_goal(&handle, CONTROL_ANSWER),
+                GoalAdmission::Started { .. }
+            )
+        } else {
+            let outcome = queue_request(&handle, |reply| QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(Box::new(prompt(PLANNING_PROMPT))),
+                admission: PromptAdmission::Steer,
+                controller: Some(controller()),
+                plan_choice: Some(PlanChoice::Ask),
+                reply,
+            })
+            .unwrap()
+            .outcome;
+            matches!(outcome, QueueOutcome::Steered(_))
+        };
+
+        assert!(admitted, "{MAIL_PUTS_NOTHING_AHEAD}");
     }
 
     /// Sends `command` as a controller does, and waits for the reply.
@@ -6091,6 +6148,12 @@ mod tests {
 
     /// A build task of the main chat a shutdown cut off while it ran, just now.
     fn cut_off_task(store: &mut SessionStore) {
+        cut_off_task_in(store, StoredMode::Build);
+    }
+
+    /// A task of the main chat in `mode` a shutdown cut off while it ran, just now.
+    fn cut_off_task_in(store: &mut SessionStore, mode: StoredMode) {
+        let mode = serde_json::to_value(mode).unwrap();
         store.save().unwrap();
         let transcript = serde_json::json!([Message::user(PROMPT.into())]).to_string();
         SessionDatabase::open(&store.dir)
@@ -6110,11 +6173,11 @@ mod tests {
                     state: "running".into(),
                     background: true,
                     receipt_accepted: true,
-                    mode: "build".into(),
+                    mode: mode.as_str().unwrap().into(),
                     request: serde_json::json!({"call_id": CUT_OFF_TASK, "label": CUT_OFF_TASK, "prompt": PROMPT}),
                     outcome: None,
                     output_ref: None,
-                    spec: serde_json::json!({}),
+                    spec: serde_json::json!({ "mode": mode }),
                     events: Vec::new(),
                 },
                 &TranscriptWrite::Save(StoredTranscript::new(&transcript).unwrap()),
@@ -6178,15 +6241,23 @@ mod tests {
 
     const NOTHING_TO_RESTORE: &str = "a reopen must restore the modes its record keeps with nothing left to adopt, and select nothing for a front end that selects its own mode";
 
-    const CHECKIN_CALLED_OFF: &str = "a front end selecting the mode in force as it starts must not call off the check-in a resumed engagement owes";
+    const CHECKIN_CALLED_OFF: &str = "a front end selecting the mode in force or the record's pending plan as it starts must not call off the check-in a resumed engagement owes";
 
     const SELECTION_SAVED: &str = "selecting the mode in force changes nothing a save keeps, so it must neither save nor call off runs";
 
     const RESTART_UNHELD: &str = "a move into plan must wait for a restart that waits for its admission, and be adopted once the restarted task finishes";
 
-    const SEED_NOT_OVERRIDDEN: &str = "a front end selecting build as it starts must leave build in force over a pending plan, calling off and stopping nothing";
+    const SEED_NOT_OVERRIDDEN: &str = "a front end selecting build as it starts must leave build in force over a pending plan, call off the runs owed, and stop nothing";
 
     const MOVE_OUT_OF_PLAN: &str = "a session reopened while a move out of plan waited must restart its tasks in plan, the mode in force";
+
+    const HELD_SELECTION_UNSAVED: &str = "a selection that a current run or the work a move into plan waits for holds must be saved before it answers";
+
+    const UNSELECTED_RUN: &str = "a session whose front end selects its own mode must hold every run nobody prompted until that front end's first selection lands or fails";
+
+    const MAILED_REPORT_UNHELD: &str = "a move into plan must wait for a mailed report while wakes deliver, until the wake run takes it in build, and not while wakes are held";
+
+    const CODE_RUN_UNENDED: &str = "an interrupt must cancel a resumed code run that holds a move into plan, which is then adopted";
 
     const STOP_UNDRAINED: &str = "a stop while a restart waits for its admission must refuse the restart and stop counting it as work";
 
@@ -6223,11 +6294,19 @@ mod tests {
         store.session.meta.execution_mode = Some(StoredMode::Plan);
     }
 
-    /// A record saved while a move out of plan waited, with a task a shutdown cut off.
-    fn build_pending_with_a_cut_off_task(store: &mut SessionStore) {
+    /// A record saved while a move out of plan waited, with a task in `mode` a shutdown cut off.
+    fn build_pending_with_a_cut_off_task_in(store: &mut SessionStore, mode: StoredMode) {
         plan_in_force(store);
         store.session.meta.mode = Some(StoredMode::Build);
-        cut_off_task(store);
+        cut_off_task_in(store, mode);
+    }
+
+    fn build_pending_with_a_cut_off_build_task(store: &mut SessionStore) {
+        build_pending_with_a_cut_off_task_in(store, StoredMode::Build);
+    }
+
+    fn build_pending_with_a_cut_off_plan_task(store: &mut SessionStore) {
+        build_pending_with_a_cut_off_task_in(store, StoredMode::Plan);
     }
 
     /// A record left in build with autopilot engaged on an active goal.
@@ -6396,14 +6475,25 @@ mod tests {
         });
     }
 
+    fn engaged_with_plan_pending(store: &mut SessionStore) {
+        plan_pending(store);
+        engaged(store);
+    }
+
     /// A front end that opens as the session's controller holds the goal's runs until it
-    /// speaks, so its selection comes before the check-in a resumed engagement owes.
-    #[test]
-    fn a_resumed_engagement_checks_in_after_its_front_end_selects_the_mode_in_force() {
+    /// speaks, so its selection comes before the check-in a resumed engagement owes. Selecting
+    /// the record's pending plan changes nothing, so it calls off nothing, and with no work to
+    /// finish plan is adopted before the check-in runs.
+    #[test_case(engaged, StoredMode::Build; "the_mode_in_force")]
+    #[test_case(engaged_with_plan_pending, StoredMode::Plan; "a_pending_plan")]
+    fn a_resumed_engagement_checks_in_after_its_front_end_selects(
+        seed: fn(&mut SessionStore),
+        mode: StoredMode,
+    ) {
         smol::block_on(async {
             let controller = CaudraId::generate();
             let session = WorkflowSession {
-                seed_store: Some(engaged),
+                seed_store: Some(seed),
                 tab: TabRuntime {
                     controller: Some(controller),
                     selects_own_mode: true,
@@ -6416,8 +6506,12 @@ mod tests {
             let handle = session
                 .spawn_with(false, None, false, None, Some(autopilot_params()))
                 .await;
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            let named = (mode == StoredMode::Plan)
+                .then(|| plan.plan_target())
+                .flatten();
             handle
-                .select_mode(StoredMode::Build, None, ModeModel::Kept, None)
+                .select_mode(mode, named, ModeModel::Kept, None)
                 .await
                 .unwrap();
             let epoch = handle.cancels.epoch();
@@ -6426,6 +6520,10 @@ mod tests {
             within(CHECKIN_CALLED_OFF, session.started.recv_async())
                 .await
                 .unwrap();
+            let running = (
+                handle.mode_route.plan_pending(),
+                handle.shares().execution_mode.load().is_planning(),
+            );
             let checkin = agent::goal_checkin_message(GOAL);
             let checked_in = session
                 .provider
@@ -6443,7 +6541,11 @@ mod tests {
             within(CHECKIN_CALLED_OFF, turn_events(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
-            assert_eq!((epoch, checked_in), (0, true), "{CHECKIN_CALLED_OFF}");
+            assert_eq!(
+                (epoch, checked_in, running),
+                (0, true, (false, mode == StoredMode::Plan)),
+                "{CHECKIN_CALLED_OFF}"
+            );
         });
     }
 
@@ -6474,6 +6576,305 @@ mod tests {
             shutdown_interactive(handle).await;
 
             assert_eq!((passes, epoch), (0, 0), "{SELECTION_SAVED}");
+        });
+    }
+
+    /// A record left in build on a turn a stop cut off, with no plan.
+    fn cut_off_turn(store: &mut SessionStore) {
+        store.session.meta.open_run = Some(StoredOpenRun {
+            started_at: 0,
+            resume_attempts: 0,
+            shut_down_at: Some(0),
+        });
+    }
+
+    fn plan_in_force_with_a_cut_off_turn(store: &mut SessionStore) {
+        plan_in_force(store);
+        cut_off_turn(store);
+    }
+
+    /// The cut-off turn resumes on its own, so only the front end's selection holds it: it
+    /// resumes in build once `--yolo` selects build over plan, and in build, the mode in force,
+    /// once a move into plan fails because the session cannot create its plan.
+    #[test_case(plan_in_force_with_a_cut_off_turn, StoredMode::Build, true; "a_selection")]
+    #[test_case(cut_off_turn, StoredMode::Plan, false; "a_failed_selection")]
+    fn no_automatic_run_starts_before_its_front_end_selects(
+        seed: fn(&mut SessionStore),
+        mode: StoredMode,
+        selects: bool,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                seed_store: Some(seed),
+                tab: TabRuntime {
+                    selects_own_mode: true,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            within(UNSELECTED_RUN, loop_rested(&handle)).await;
+            let unselected = session.provider.requests.lock().unwrap().len();
+            let selected = within(
+                UNSELECTED_RUN,
+                handle.select_mode(mode, None, ModeModel::Kept, None),
+            )
+            .await
+            .is_ok();
+            within(UNSELECTED_RUN, wait_for_turn(&handle.event_rx)).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let planned = last_request_texts(&session)
+                .iter()
+                .any(|text| text.contains(crate::prompt::PLAN_MODE_MARKER));
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (unselected, selected, runs, planned),
+                (0, selects, vec![true], false),
+                "{UNSELECTED_RUN}"
+            );
+        });
+    }
+
+    fn wakes_suppressed(store: &mut SessionStore) {
+        let mut held = WakeSuppression::default();
+        held.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+        held.save(&mut store.session.meta);
+    }
+
+    /// A report mailed during a prompted run, as a restarted `code` run mails one, waits for
+    /// the wake run that takes it, which runs in build before plan is adopted. With wakes held
+    /// it starts no run, so plan is adopted at once.
+    #[test_case(true; "while_wakes_deliver")]
+    #[test_case(false; "while_wakes_are_held")]
+    fn a_mailed_report_holds_a_move_into_plan_until_a_run_takes_it(wakes_deliver: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: (!wakes_deliver).then_some(wakes_suppressed as fn(&mut SessionStore)),
+                ..WorkflowSession::new(false)
+            };
+            let (answers, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn_session(false, None, true).await;
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            let selecting =
+                handle.select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None);
+            let woken = if wakes_deliver {
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+                within(MAILED_REPORT_UNHELD, session.started.recv_async())
+                    .await
+                    .unwrap();
+                SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+                within(MAILED_REPORT_UNHELD, selecting).await.unwrap();
+                answers.send(text_answer()).unwrap();
+                within(MAILED_REPORT_UNHELD, session.started.recv_async())
+                    .await
+                    .unwrap();
+                let held = (
+                    handle.mode_route.plan_pending(),
+                    handle.shares().execution_mode.load().is_planning(),
+                );
+                answers.send(text_answer()).unwrap();
+                Some(held)
+            } else {
+                within(MAILED_REPORT_UNHELD, loop_rested(&handle)).await;
+                SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+                within(MAILED_REPORT_UNHELD, selecting).await.unwrap();
+                None
+            };
+            within(MAILED_REPORT_UNHELD, until_planning(&handle)).await;
+            within(MAILED_REPORT_UNHELD, loop_rested(&handle)).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let wake_requests: Vec<_> = session
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .map(|request| {
+                    (
+                        mentions(request, MAILED),
+                        request.iter().any(|message| {
+                            message
+                                .first_text_content()
+                                .is_some_and(|text| text.contains(crate::prompt::PLAN_MODE_MARKER))
+                        }),
+                    )
+                })
+                .collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (woken, runs, wake_requests),
+                match wakes_deliver {
+                    true => (Some((true, false)), vec![false, true], vec![(1, false)]),
+                    false => (None, Vec::new(), Vec::new()),
+                },
+                "{MAILED_REPORT_UNHELD}"
+            );
+        });
+    }
+
+    /// Parks every resumed run until it is cancelled, telling the test once it parked. The first
+    /// [`install`] in a process wins, so it relies on nextest's process per test.
+    struct ParkedRunner(flume::Sender<()>);
+
+    impl ScriptRunner for ParkedRunner {
+        fn run(&self, _run: ScriptRun) -> RunFuture {
+            Box::pin(async { ScriptOutcome::default() })
+        }
+
+        fn resume(&self, resume: ScriptResume) -> RunFuture {
+            let parked = self.0.clone();
+            Box::pin(async move {
+                parked.send(()).unwrap();
+                resume.cancel.cancelled().await;
+                ScriptOutcome::default()
+            })
+        }
+    }
+
+    const CODE_CALL: &str = "cut-off-code-call";
+
+    const CODE_RUN: &str = "cut-off-code-run";
+
+    const CODE_SNIPPET: &str = "return 1;";
+
+    /// 1 January 3000.
+    const FAR_DEADLINE_MS: u64 = 32_503_680_000_000;
+
+    /// A record saved while a move into plan waited, with a `code` run a crash cut off that
+    /// stops at `deadline_unix_ms`.
+    fn plan_pending_with_a_code_run_until(store: &mut SessionStore, deadline_unix_ms: Option<u64>) {
+        plan_pending(store);
+        store.save().unwrap();
+        begin_test_run(
+            &store.dir,
+            session_id(),
+            CODE_RUN,
+            Some(CODE_CALL),
+            deadline_unix_ms,
+        );
+    }
+
+    fn plan_pending_with_a_code_run(store: &mut SessionStore) {
+        plan_pending_with_a_code_run_until(store, Some(FAR_DEADLINE_MS));
+    }
+
+    fn plan_pending_with_a_code_run_without_a_deadline(store: &mut SessionStore) {
+        plan_pending_with_a_code_run_until(store, None);
+    }
+
+    /// The runner parks the resumed run until a cancel reaches it, so only the interrupt ends
+    /// it.
+    #[test_case(plan_pending_with_a_code_run; "with_its_deadline")]
+    #[test_case(plan_pending_with_a_code_run_without_a_deadline; "without_a_deadline")]
+    fn an_interrupt_ends_a_resumed_code_run_and_lets_plan_in(seed: fn(&mut SessionStore)) {
+        smol::block_on(async {
+            let (parks, parked) = flume::unbounded();
+            install(Arc::new(ParkedRunner(parks)));
+            let session = WorkflowSession {
+                history: vec![
+                    Message::user(PROMPT.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            CODE_CALL,
+                            CODE_TOOL_NAME,
+                            serde_json::json!({ CODE_FIELD: CODE_SNIPPET }),
+                        )],
+                        ..Default::default()
+                    },
+                ],
+                seed_store: Some(seed),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let background = handle.background.clone().expect(CODE_RUN_UNENDED);
+            within(CODE_RUN_UNENDED, parked.recv_async()).await.unwrap();
+            within(CODE_RUN_UNENDED, loop_rested(&handle)).await;
+            let running = (
+                handle.mode_route.plan_pending(),
+                handle.shares().execution_mode.load().is_planning(),
+                background.work().active,
+            );
+            within(CODE_RUN_UNENDED, handle.interrupt()).await.unwrap();
+            within(CODE_RUN_UNENDED, until_planning(&handle)).await;
+            let detail = SessionDatabase::open(&session.state_dir)
+                .unwrap()
+                .load_script_run(CODE_RUN)
+                .unwrap()
+                .and_then(|row| row.detail);
+            let errors = errors(&handle);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (running, errors),
+                ((true, false, true), Vec::new()),
+                "{CODE_RUN_UNENDED}"
+            );
+            assert!(
+                detail.is_some_and(|detail| detail.contains(CANCELLED)),
+                "{CODE_RUN_UNENDED}"
+            );
+        });
+    }
+
+    /// The provider holds every answer, so the run or the restarted task still runs when the
+    /// record is read.
+    #[test_case(true; "while_a_run_is_current")]
+    #[test_case(false; "while_work_holds_a_move_into_plan")]
+    fn a_held_selection_is_saved_before_it_answers(run_current: bool) {
+        smol::block_on(async {
+            let session = match run_current {
+                true => WorkflowSession::new(false),
+                false => resumable_cut_off_task(),
+            };
+            let (answers, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let (handle, admissions) = match run_current {
+                true => {
+                    let handle = session.spawn_session(false, None, true).await;
+                    handle.queue.prompt(prompt(PROMPT)).unwrap();
+                    within(HELD_SELECTION_UNSAVED, session.started.recv_async())
+                        .await
+                        .unwrap();
+                    (handle, None)
+                }
+                false => {
+                    let (handle, _, admissions) = resumed_with_admissions_held(&session).await;
+                    (handle, Some(admissions))
+                }
+            };
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            within(
+                HELD_SELECTION_UNSAVED,
+                handle.select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None),
+            )
+            .await
+            .unwrap();
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            let held = !handle.shares().execution_mode.load().is_planning();
+            if let Some(admissions) = admissions {
+                drop(admissions);
+                within(HELD_SELECTION_UNSAVED, session.started.recv_async())
+                    .await
+                    .unwrap();
+            }
+            *session.provider.responses.lock().unwrap() = None;
+            answers.send(text_answer()).unwrap();
+            within(HELD_SELECTION_UNSAVED, until_planning(&handle)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (held, meta.mode, meta.execution_mode),
+                (true, Some(StoredMode::Plan), Some(StoredMode::Build)),
+                "{HELD_SELECTION_UNSAVED}"
+            );
         });
     }
 
@@ -6597,7 +6998,7 @@ mod tests {
             let build = Arc::new(AgentMode::Build);
             assert_eq!(
                 selected,
-                (Arc::clone(&build), Some(build), 0, 1, Vec::new()),
+                (Arc::clone(&build), Some(build), 1, 1, Vec::new()),
                 "{SEED_NOT_OVERRIDDEN}"
             );
             assert_eq!(
@@ -6611,11 +7012,15 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_reopened_move_out_of_plan_restarts_its_tasks_in_plan() {
+    #[test_case(build_pending_with_a_cut_off_build_task, Some(BUILD_FROM_READ_ONLY); "a_build_task")]
+    #[test_case(build_pending_with_a_cut_off_plan_task, None; "a_plan_task")]
+    fn a_reopened_move_out_of_plan_restarts_its_tasks_in_plan(
+        seed: fn(&mut SessionStore),
+        refusal: Option<&str>,
+    ) {
         smol::block_on(async {
             let session = WorkflowSession {
-                seed_store: Some(build_pending_with_a_cut_off_task),
+                seed_store: Some(seed),
                 ..WorkflowSession::new(false)
             };
             let handle = session.spawn_session(false, None, true).await;
@@ -6628,8 +7033,8 @@ mod tests {
                 panic!("{MOVE_OUT_OF_PLAN}: {restarts:?}");
             };
             assert_eq!(
-                (&restart.mode, &restart.refusal),
-                (&plan, &Some(BUILD_FROM_READ_ONLY.to_owned())),
+                (&restart.mode, restart.refusal.as_deref()),
+                (&plan, refusal),
                 "{MOVE_OUT_OF_PLAN}"
             );
         });
