@@ -25,7 +25,7 @@ use crate::routes::NO_SNIFF;
 pub(super) use caudra_diff::wire::content_hash as hash;
 
 const STALE: &str = "The file changed since it was read; reload it before saving";
-const BINARY: &str = "Binary files cannot be edited as text";
+pub(super) const DIRECTORY_CONTENTS: &str = "A folder cannot be created with contents";
 const EMPTY_PATH: &str = "A file path is required";
 const RANGE_ERROR: &str = "Request one satisfiable bytes range";
 const BINARY_HEADER: &str = "x-caudra-binary";
@@ -78,6 +78,9 @@ pub(super) struct CreateRequest {
     path: String,
     #[serde(default)]
     directory: bool,
+    contents: Option<String>,
+    #[serde(default)]
+    parents: bool,
 }
 
 #[derive(Deserialize)]
@@ -407,9 +410,9 @@ pub(super) async fn write(
         let expected = str::from_utf8(&original)
             .ok()
             .filter(|_| !binary(&original))
-            .ok_or_else(|| ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, BINARY))?;
+            .ok_or(confined::Error::Binary)?;
         if request.contents.contains('\0') {
-            return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, BINARY));
+            return Err(confined::Error::Binary.into());
         }
         root.write(&request.path, &request.contents, expected)?;
         Ok(Json(HashReply {
@@ -423,10 +426,23 @@ pub(super) async fn create(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<CreateRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     run(state, id, Access::Write, move |root, _| {
-        root.create(&request.path, request.directory)?;
-        Ok(StatusCode::CREATED)
+        if request.directory && request.contents.is_some() {
+            return Err(ApiError::bad(DIRECTORY_CONTENTS));
+        }
+        if request.parents {
+            root.create_parents(&request.path)?;
+        }
+        let Some(contents) = request.contents else {
+            root.create(&request.path, request.directory)?;
+            return Ok(StatusCode::CREATED.into_response());
+        };
+        root.create_file(&request.path, &contents)?;
+        let reply = HashReply {
+            hash: hash(contents.as_bytes()),
+        };
+        Ok((StatusCode::CREATED, Json(reply)).into_response())
     })
     .await
 }

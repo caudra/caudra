@@ -93,6 +93,7 @@ impl From<confined::Error> for ApiError {
             confined::Error::Path | confined::Error::Escape => StatusCode::FORBIDDEN,
             confined::Error::Dangling => StatusCode::NOT_FOUND,
             confined::Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            confined::Error::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             confined::Error::Save(SaveError::Stale(_)) => StatusCode::PRECONDITION_FAILED,
             confined::Error::Io(error) => match error.kind() {
                 ErrorKind::NotFound => StatusCode::NOT_FOUND,
