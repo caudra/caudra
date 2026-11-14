@@ -19,6 +19,7 @@ use axum::{Json, Router};
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::read::SaveError;
+use caudra_files::fs::watch::Reach;
 use caudra_files::scm::ops::{OpsError, Refusal};
 use caudra_files::scm::repo::ScmError;
 use http::StatusCode;
@@ -36,6 +37,8 @@ pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
 pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
 pub(crate) use git::RemoteRef;
+#[cfg(test)]
+pub(crate) use streams::PROTOCOL;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
@@ -196,6 +199,21 @@ fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
         },
         Err(error) => Err(error.into()),
     }
+}
+
+/// How much of worktree `id` a watch covers: the tree, but for a directory
+/// outside every checkout that a terminal opened a file in, which [`worktree_root`]
+/// finds after Caudra's directories and the listed worktrees. Blocks.
+fn watch_reach(state: &NodeState, id: &str) -> Reach {
+    let opened = caudra::parse(id).is_none()
+        && matches!(
+            state.projects.worktree(id),
+            Err(ProjectError::UnknownWorktree(_))
+        );
+    opened
+        .then(|| state.terminals.opened_reach(id))
+        .flatten()
+        .unwrap_or_default()
 }
 
 async fn run<T: Send + 'static>(

@@ -38,6 +38,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_config::LinkService;
+use caudra_files::fs::watch::Reach;
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 use caudra_terminal_host::host_pane_variables;
@@ -1994,7 +1995,7 @@ pub(crate) struct Terminals {
     changes: NodeChanges,
     /// The roots of files outside every listed worktree that terminals
     /// opened, by the id each was opened by, the newest last.
-    opened_roots: Mutex<VecDeque<(String, PathBuf)>>,
+    opened_roots: Mutex<VecDeque<(String, PathBuf, Reach)>>,
     #[cfg(unix)]
     reaper: Reaper,
     #[cfg(unix)]
@@ -3363,6 +3364,7 @@ mod tests {
         pongs_buffered_for_a_ping_flood, reads_watched, self_path, short_page_frame_bytes,
         terminal_hello,
     };
+    use crate::workbench::PROTOCOL as WORKBENCH_PROTOCOL;
 
     const PAGE_SCHEME: &str = "http://";
     const ID_PLACEHOLDER: &str = "{id}";
@@ -3405,6 +3407,10 @@ mod tests {
     const UNKNOWN_WORKTREE: &str = "unknown";
     const NESTED_DIRECTORY: &str = "nested";
     const NESTED_FILE: &str = "inside.ts";
+    const TYPE_FIELD: &str = "type";
+    const PATHS_FIELD: &str = "paths";
+    /// The type of the frame a workbench watch starts with once it is live.
+    const WATCH_READY: &str = "ready";
     /// The field only the control frame that says where live output starts has.
     const RESUMED_FIELD: &str = "cursor";
     const UNKNOWN_MODE: &str = "fast";
@@ -3746,17 +3752,53 @@ mod tests {
         /// The chat socket, opened with `ticket` from a page this server
         /// served.
         fn open_chat(&self, ticket: &str) -> Client {
+            self.open_socket(&own_acp_path(), ACP_PROTOCOL, ticket)
+        }
+
+        /// The socket at `path` speaking `protocol`, opened with `ticket` from
+        /// a page this server served.
+        fn open_socket(&self, path: &str, protocol: &str, ticket: &str) -> Client {
             let addr = self.server.server.url().addr();
-            let mut request = format!("ws://{addr}{}", own_acp_path())
-                .into_client_request()
-                .unwrap();
-            let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}");
+            let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+            let protocols = format!("{protocol}, {TICKET_PROTOCOL_PREFIX}{ticket}");
             let headers = request.headers_mut();
             headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
             headers.insert(ORIGIN, format!("{PAGE_SCHEME}{addr}").parse().unwrap());
             self.runtime.block_on(async {
                 let stream = TcpStream::connect(addr).await.unwrap();
                 client_async(request, stream).await.unwrap().0
+            })
+        }
+
+        /// The command that has the terminal, once a line is typed, ask to
+        /// open `file` in the rig's directory at line 3.
+        fn asks_to_open(&self, file: &str) -> String {
+            let path = self.dir.path().join(file).to_string_lossy().into_owned();
+            format!(
+                r#"read line; printf '\033]7520;open:token=%s:path=%s:line=3\007' "${TOKEN_VARIABLE}" "{}"; exec cat"#,
+                STANDARD.encode(path)
+            )
+        }
+
+        /// The workbench watch on `worktree`.
+        fn open_watch(&self, worktree: &str) -> Client {
+            let ticket = self.ticket_at(&self_path(&format!("/worktrees/{worktree}/watch/ticket")));
+            let path = self_path(&format!("/worktrees/{worktree}/watch/connect"));
+            self.open_socket(&path, WORKBENCH_PROTOCOL, &ticket)
+        }
+
+        /// The next text frame on `client`, as JSON.
+        fn next_frame(&self, client: &mut Client) -> Value {
+            self.runtime.block_on(async {
+                time::timeout(WAIT, async {
+                    loop {
+                        if let Message::Text(text) = client.next().await.unwrap().unwrap() {
+                            return serde_json::from_str(&text).unwrap();
+                        }
+                    }
+                })
+                .await
+                .unwrap()
             })
         }
 
@@ -3962,6 +4004,14 @@ mod tests {
 
     fn at(template: &str, id: TerminalId) -> String {
         self_path(&template.replace(ID_PLACEHOLDER, &id.0.to_string()))
+    }
+
+    /// The notice that had `page` open a file, if one did.
+    fn open_notice(page: &Page) -> Option<&Value> {
+        page.notices
+            .iter()
+            .map(|(notice, _)| notice)
+            .find(|notice| notice.get(OPEN_FIELD).is_some())
     }
 
     /// A resize as a page sends it, with cells of [`CELL_WIDTH`] by
@@ -4354,27 +4404,13 @@ mod tests {
     fn a_file_a_program_asks_for_opens_in_the_page_that_typed_last() {
         let rig = Rig::start();
         fs::write(rig.dir.path().join(OPENED_FILE), "").unwrap();
-        let path = rig
-            .dir
-            .path()
-            .join(OPENED_FILE)
-            .to_string_lossy()
-            .into_owned();
-        let asks = format!(
-            r#"read line; printf '\033]7520;open:token=%s:path=%s:line=3\007' "${TOKEN_VARIABLE}" "{}"; exec cat"#,
-            STANDARD.encode(path)
-        );
-        let id = rig.open(Some(&asks));
+        let id = rig.open(Some(&rig.asks_to_open(OPENED_FILE)));
         let mut watching = rig.connect(id, 0);
         let mut typist = rig.connect(id, 0);
         rig.type_in(&mut typist, FIRST_LINE);
         let mut typed = Page::default();
 
-        rig.read_until(&mut typist, &mut typed, |page| {
-            page.notices
-                .iter()
-                .any(|(notice, _)| notice.get(OPEN_FIELD).is_some())
-        });
+        rig.read_until(&mut typist, &mut typed, |page| open_notice(page).is_some());
         let mut watched = Page::default();
         for clock in [PING_CLOCK, PING_CLOCK + 1.0] {
             rig.control(&mut watching, json!({ "ping": clock }));
@@ -4383,20 +4419,11 @@ mod tests {
             });
         }
 
-        let (opened, _) = typed
-            .notices
-            .iter()
-            .find(|(notice, _)| notice.get(OPEN_FIELD).is_some())
-            .unwrap();
+        let opened = open_notice(&typed).unwrap();
         assert_eq!(opened[OPEN_FIELD]["path"], OPENED_FILE);
         assert_eq!(opened[OPEN_FIELD]["loose"], true);
         assert_eq!(opened[OPEN_FIELD]["line"], 3);
-        assert!(
-            !watched
-                .notices
-                .iter()
-                .any(|(notice, _)| notice.get(OPEN_FIELD).is_some())
-        );
+        assert!(open_notice(&watched).is_none());
         let worktree = opened[OPEN_FIELD]["worktree"].as_str().unwrap();
         let read = format!("/worktrees/{worktree}/read?path={OPENED_FILE}");
         let unknown = format!("/worktrees/{UNKNOWN_WORKTREE}/read?path={OPENED_FILE}");
@@ -4408,6 +4435,40 @@ mod tests {
             rig.api(Method::GET, &self_path(&unknown), None).status,
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// A file opened outside every checkout is watched in its own directory
+    /// alone, as that directory may be the home directory, whose whole tree no
+    /// watch could walk in time.
+    #[test]
+    fn the_directory_a_program_opens_a_file_in_is_watched_at_its_top() {
+        let rig = Rig::start();
+        let root = rig.dir.path();
+        let nested = root.join(NESTED_DIRECTORY);
+        fs::create_dir(&nested).unwrap();
+        fs::write(root.join(OPENED_FILE), "").unwrap();
+        let id = rig.open(Some(&rig.asks_to_open(OPENED_FILE)));
+        let mut typist = rig.connect(id, 0);
+        rig.type_in(&mut typist, FIRST_LINE);
+        let mut typed = Page::default();
+        rig.read_until(&mut typist, &mut typed, |page| open_notice(page).is_some());
+        let worktree = open_notice(&typed).unwrap()[OPEN_FIELD]["worktree"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut watch = rig.open_watch(&worktree);
+        assert_eq!(rig.next_frame(&mut watch)[TYPE_FIELD], WATCH_READY);
+        fs::write(nested.join(NESTED_FILE), LAST_WORD).unwrap();
+        fs::write(root.join(OPENED_FILE), LAST_WORD).unwrap();
+        let mut told = Vec::new();
+        while !told.contains(&json!(OPENED_FILE)) {
+            let frame = rig.next_frame(&mut watch);
+            told.extend(frame[PATHS_FIELD].as_array().cloned().unwrap_or_default());
+        }
+
+        let deep = format!("{NESTED_DIRECTORY}/{NESTED_FILE}");
+        assert!(!told.contains(&json!(deep)), "{told:?}");
     }
 
     #[test_case(None, OPENED_FILE, OPEN_FIELD, "path", OPENED_FILE ; "where_the_terminal_started")]

@@ -22,12 +22,12 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::git::{self, StatusReply};
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, run, watch_reach};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
 use crate::auth::Principal;
 use crate::node::NodeState;
 
-pub(super) const PROTOCOL: &str = "caudra.workbench";
+pub(crate) const PROTOCOL: &str = "caudra.workbench";
 const HANDSHAKE: Handshake = Handshake {
     protocol: PROTOCOL,
     no_protocol: "Ask for the caudra.workbench subprotocol",
@@ -395,7 +395,12 @@ async fn watch(
     root: PathBuf,
     include_ignored: bool,
 ) {
-    let Some(mut watcher) = Watch::start_with_ignored(&root, include_ignored) else {
+    let looked_up = (Arc::clone(state), id.to_owned());
+    let Ok(reach) = task::spawn_blocking(move || watch_reach(&looked_up.0, &looked_up.1)).await
+    else {
+        return;
+    };
+    let Some(mut watcher) = Watch::start_with_ignored(&root, include_ignored, reach) else {
         emit(
             socket,
             &Output::Error {
@@ -435,7 +440,7 @@ async fn watch(
                 }
                 let changes = watcher.drain();
                 if changes.overflow {
-                    let Some(next) = Watch::start_with_ignored(&root, include_ignored) else { return; };
+                    let Some(next) = Watch::start_with_ignored(&root, include_ignored, reach) else { return; };
                     watcher = next;
                     rebuilt = true;
                     started = Instant::now();
