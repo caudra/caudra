@@ -793,6 +793,7 @@ caudra --attach <node>/<session>
 
 | Command | Effect |
 |---|---|
+| `/attach` | Pick a session to open in a remote tab |
 | `/attach <node>/<session>` | Open the session in a remote tab and focus it. When a tab shows it already, focus that tab |
 | `/detach` | Close this remote tab. The session keeps running on its host |
 | `/move-to-server` | Move this tab's session to the server once its turn ends, then open it again in a remote tab. See [Move a session to the server](#take-over-a-session) |
@@ -800,9 +801,13 @@ caudra --attach <node>/<session>
 
 `<node>` is the id of the node that runs the session, as `caudra serve nodes list` prints it. For the server's own sessions, and for a TUI that shares the server's state directory, it is the server's id, the first field that `caudra link list` prints. `<session>` is the session's id. `caudra --attach` opens a remote tab for each address and can be repeated. Attaching needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features) and a link to a hub that reaches the session. A private tab cannot be attached.
 
+`/attach` without an address asks every hub this TUI links to which sessions it may attach to, and opens **Attach a session** with the answer. The picker groups the sessions under the label of the machine that runs them, and shows each session's title and state, such as `Working` or `Waiting for permission`. Type to filter by label, title, or address, then press Enter to open the selected session. The list leaves out private sessions and the sessions this TUI runs itself. It also leaves out sessions on a paired node without the TUI grant, and sessions whose process paused remote control with `/link pause`. When no hub answers, the tab flashes `Could not list sessions to attach to` with the reason. While you type `/attach <prefix>`, the command palette completes `<node>/<session>` from the same list.
+
 A TUI that shares the server's state directory can attach at once. A TUI on a paired node needs the node's TUI grant, and pairing never gives it. Run `caudra serve nodes tui <id> on` on the server, or check **Its TUI can open sessions through this server** on the node's card in **Nodes**. `caudra serve nodes tui <id> off`, or clearing the box, takes the grant away. The server then refuses the node's next remote tab, and tabs already open stay open. [Revoke](#linked-processes-experimental) the node to close them.
 
 A remote tab refuses what only the session's host can do, such as `/new`, `/cd`, and `/move-to-server`, and flashes `Only the node that runs this tab's session can do that`. `/detach` in a local tab, or in the only tab, is refused too. Closing the tab, or exiting the TUI, leaves the session running on its host. `/reload` opens the remote tabs again. Any other restart, such as an update, reopens your local tabs only, so attach remote sessions again with `/attach`.
+
+In a remote tab, `/link private` asks the host to hide the session from its browsers and hubs, and `/link public` asks it to share the session again. Remote tabs already open on the session stay open. A TUI or `caudra node` whose `[link] max_permission_mode` is `ask` refuses both for the sessions it runs.
 
 If the connection to a session's host drops, its remote tab opens the session again in the same place and keeps what you were typing. If the host refuses, the tab says why. Run `/attach` with the same address to try again.
 
