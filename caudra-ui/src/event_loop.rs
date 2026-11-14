@@ -3479,7 +3479,8 @@ impl<'t> EventLoop<'t> {
                     res.ok().map(|notice| Wake::QueueNotice(i, notice))
                 });
             }
-            if !rt.handles.agent_rx.is_disconnected() {
+            // A session that stopped publishing still hands over what it sent before.
+            if !(rt.handles.agent_rx.is_disconnected() && rt.handles.agent_rx.is_empty()) {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
                     res.ok().map(|event| match event {
                         SessionEvent::Envelope(envelope) => {
@@ -7249,9 +7250,9 @@ mod tests {
     use caudra_agent::McpConfigErrors;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
-    use caudra_agent::session::BacklogLimits;
     use caudra_agent::session::control::{CancelTarget, ControlReply, Leave, SessionCommand};
     use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
+    use caudra_agent::session::{BacklogLimits, SessionEvents};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
     use caudra_agent::{
@@ -10829,6 +10830,46 @@ mod tests {
         let hold = answer.recv_timeout(OPEN_DEADLINE);
         assert!(matches!(hold, Ok(Some(_))), "{RESTORE_HOLD_UNANSWERED}");
         drop(hold);
+        close_tabs(event_loop);
+    }
+
+    const LAST_WORDS: &str = "sent before the session stopped publishing";
+    const LAST_WORDS_UNHEARD: &str =
+        "a tab never heard what its session sent before it stopped publishing";
+
+    /// A session that stops publishing with events its tab has not read, as a remote tab's
+    /// dropped link leaves it, still wakes the tab with each of them.
+    #[test]
+    fn a_tab_hears_what_its_session_sent_before_it_stopped_publishing() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (_sender, hub, stopped) = SessionEvents::channel(SessionSnapshot::default());
+        hub.publish(Envelope {
+            task: None,
+            event: AgentEvent::TextDelta {
+                text: LAST_WORDS.into(),
+            },
+            subagent: None,
+            run_id: event_loop.sessions[0].app.run_id,
+            workflow: None,
+        })
+        .unwrap();
+        hub.close();
+        let live = mem::replace(&mut event_loop.sessions[0].handles.agent_rx, stopped);
+
+        let heard = iter::from_fn(|| event_loop.next_wake(Duration::ZERO)).any(|wake| {
+            matches!(
+                wake,
+                Wake::Agent(0, envelope)
+                    if matches!(&envelope.event, AgentEvent::TextDelta { text } if text == LAST_WORDS)
+            )
+        });
+        event_loop.sessions[0].handles.agent_rx = live;
+
+        assert!(heard, "{LAST_WORDS_UNHEARD}");
         close_tabs(event_loop);
     }
 
