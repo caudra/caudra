@@ -117,6 +117,7 @@ const REVIEW_WORKFLOW: &str = "review-changes";
 const WORKFLOW_BUDGET: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const COPIED_WITHIN: Duration = Duration::from_secs(5);
+const STOP_UNSETTLED: &str = "a tab sees its session's stopped tasks settle";
 const FIRST_RUN_UNFOLLOWED: &str = "a joined tab follows the first run it prompts to its end";
 const FAILED: &str = "failed";
 const RETRY_TASK: &str = "Retry the audit using its existing context.";
@@ -325,6 +326,10 @@ impl Fixture {
             let background = tab.runtime_tasks(&handles).unwrap();
             background.stop().await.unwrap();
             background.rearm();
+            assert!(
+                copy_holds(app.runtime_in_process, || !app.has_session_work()).await,
+                "{STOP_UNSETTLED}"
+            );
         }
         Self::launched(app, handles, history, received, tab).await
     }
