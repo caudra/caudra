@@ -1,4 +1,8 @@
 use super::*;
+use caudra_agent::session::scheduler::{
+    WAKES_SUPPRESSED_RUN_CANCELLED, WAKES_SUPPRESSED_RUN_MAX_TOKENS, WAKES_SUPPRESSED_RUN_MAX_TURNS,
+};
+use std::time::Instant;
 use test_case::test_case;
 
 /// Six content rows plus the header and the trailing edge.
@@ -67,23 +71,52 @@ fn empty_mailbox_wake_leaves_peer_claim_to_admission(suppressed: bool) {
     assert_eq!(app.automatic_wakes_suppressed, suppressed);
 }
 
-#[test_case(DoneReason::MaxTurns; "turn_budget")]
-#[test_case(DoneReason::MaxTokens; "token_budget")]
-#[test_case(DoneReason::Cancelled; "cancelled")]
-fn terminal_limits_suppress_background_continuation(reason: DoneReason) {
+const RUNTIME_HOLD_ECHOED: &str =
+    "the tab must honour the wakes its runtime holds, but never tell the runtime of them again";
+
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS; "turn_budget")]
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TOKENS; "token_budget")]
+#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED; "cancelled")]
+fn the_runtimes_hold_stops_a_mailbox_run_until_it_lets_go(reason: &str) {
     const REPORT: &str = "A later report must not restart an exhausted turn.";
+    let report = || vec![Message::observation(REPORT.into())];
+    let mut app = test_app();
+    app.update(wakes_published(Some(reason)));
+    assert!(
+        app.start_mailbox_run(report(), StartedBy::Mailbox)
+            .is_empty(),
+        "{RUNTIME_HOLD_ECHOED}"
+    );
+    assert!(
+        app.automatic_runs_ready(Instant::now()) && !app.automatic_wakes_suppressed,
+        "{RUNTIME_HOLD_ECHOED}"
+    );
+    app.update(wakes_published(None));
+    assert!(
+        !app.start_mailbox_run(report(), StartedBy::Mailbox)
+            .is_empty(),
+        "{RUNTIME_HOLD_ECHOED}"
+    );
+}
+
+/// The runtime tells a save that failed after a clean run on that run's id, before its
+/// `Done`. The save is owed and retried, so the tab holds no wakes for it.
+#[test]
+fn a_save_that_failed_after_a_clean_run_holds_no_wakes() {
+    const SAVE_FAILED: &str = "Failed to persist session: database is locked";
     let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::Error {
+        message: SAVE_FAILED.into(),
+    }));
     app.update(agent_msg(AgentEvent::Done {
         usage: TokenUsage::default(),
         num_turns: 1,
-        reason,
+        reason: DoneReason::EndTurn,
     }));
+    assert!(!app.wakes_held(), "{RUNTIME_HOLD_ECHOED}");
     assert!(
-        app.start_mailbox_run(
-            vec![Message::observation(REPORT.into())],
-            StartedBy::Mailbox
-        )
-        .is_empty()
+        app.automatic_runs_ready(Instant::now()),
+        "{RUNTIME_HOLD_ECHOED}"
     );
 }
 

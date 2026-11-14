@@ -42,6 +42,7 @@ use caudra_agent::session::control::{
 };
 pub(crate) use caudra_agent::session::persist::session_has_content;
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
+use caudra_agent::session::scheduler::WakeSuppression;
 use caudra_agent::session_fork::{
     BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
 };
@@ -71,7 +72,6 @@ use super::permission_editor::{
 };
 use super::session_state::SessionState;
 use super::step::{Finish, Restore, Restored, Restoring, Step};
-use super::tasks::restored_wake_suppression;
 use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
 
 /// The shortest gap between two writes that carry only UI state.
@@ -703,12 +703,12 @@ impl App {
             goal_continuation_limit: None,
             goal_log: None,
             autopilot: self.stored_autopilot(),
-            automatic_wakes_suppressed: self.automatic_wakes_suppressed
+            automatic_wakes_suppressed: self.wakes_held()
                 || peer.as_ref().is_some_and(PeerSession::wakes_suppressed),
-            wakes_suppressed_reason: self
-                .automatic_wakes_suppressed
-                .then(|| self.wakes_suppressed_reason.clone())
-                .flatten(),
+            wakes_suppressed_reason: match self.automatic_wakes_suppressed {
+                true => self.wakes_suppressed_reason.clone(),
+                false => self.runtime_wakes.reason().map(str::to_owned),
+            },
             permission_mode: self.permissions.persisted_mode(),
             peer_controls: peer
                 .map(|peer| peer.controls())
@@ -1220,6 +1220,7 @@ impl App {
         self.fire_restore_items(restore_items);
         self.reload_open_tasks(&decisions);
         self.sync_todo_panel();
+        self.runtime_wakes.clone_from(&snapshot.state.wakes);
         self.reconcile_asks(&snapshot.state.pending_asks)
     }
 
@@ -1314,11 +1315,7 @@ impl App {
     /// history, so no respawn follows and the restored queue must be
     /// flushed here.
     pub(crate) fn restore_resumed_session(&mut self) {
-        let (suppressed, reason) = restored_wake_suppression(&self.state.session.meta);
-        if suppressed && !self.automatic_wakes_suppressed {
-            self.wakes_suppressed_reason = reason;
-        }
-        self.automatic_wakes_suppressed |= suppressed;
+        self.runtime_wakes = WakeSuppression::restored(&self.state.session.meta);
         if !self.conversation_permissions.is_published() {
             self.permissions.load_structured_conversation_rules(
                 self.state.session.meta.structured_permission_rules.clone(),
@@ -1535,10 +1532,9 @@ impl App {
         self.fire_session_autocmd("SessionReset", serde_json::json!({}));
         self.state.session = Arc::new(prepared.session);
         self.restore_autopilot(self.state.autopilot.limits());
-        (
-            self.automatic_wakes_suppressed,
-            self.wakes_suppressed_reason,
-        ) = restored_wake_suppression(&self.state.session.meta);
+        self.automatic_wakes_suppressed = false;
+        self.wakes_suppressed_reason = None;
+        self.runtime_wakes = WakeSuppression::restored(&self.state.session.meta);
         // After the swap: a remote plan document is filed under the session id
         // that will own it, and the retiring session must not be handed one.
         if self.state.mode == Mode::Plan {
@@ -2335,14 +2331,11 @@ impl App {
             permissions,
             conversation_permissions,
         } = prepared;
-        let (stored_suppression, stored_reason) = restored_wake_suppression(&session.meta);
         let kept_suppression =
             session.id == self.state.session.id && self.automatic_wakes_suppressed;
-        let automatic_wakes_suppressed = stored_suppression || kept_suppression;
-        let wakes_suppressed_reason = match kept_suppression {
-            true => self.wakes_suppressed_reason.clone(),
-            false => stored_reason,
-        };
+        let kept_reason = kept_suppression
+            .then(|| self.wakes_suppressed_reason.clone())
+            .flatten();
         self.retire_current_session()
             .map_err(|error| format!("Failed to retire current session: {error}"))?;
         self.suspend_permission_editor();
@@ -2370,8 +2363,9 @@ impl App {
             self.status_bar.flash(w);
         }
         self.reset_ui_chrome();
-        self.automatic_wakes_suppressed = automatic_wakes_suppressed;
-        self.wakes_suppressed_reason = wakes_suppressed_reason;
+        self.automatic_wakes_suppressed = kept_suppression;
+        self.wakes_suppressed_reason = kept_reason;
+        self.runtime_wakes = WakeSuppression::restored(&self.state.session.meta);
         progress.phase(LoadPhase::Transcript);
         self.restore_display();
 

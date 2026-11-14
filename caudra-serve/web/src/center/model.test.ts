@@ -30,6 +30,7 @@ import {
   scopeLayout,
   storedLayouts,
   keepTab,
+  languageTab,
   pinTab,
   unpinTab,
   isPinned,
@@ -40,6 +41,9 @@ import {
   splitWith,
   tabId,
   targetTab,
+  untitledNonces,
+  untitledTab,
+  untitledTitle,
   type CenterLayout,
   type CenterTab,
   type CloseScope,
@@ -80,6 +84,31 @@ test("search tabs round trip all-project and repository scopes without migrating
     expect(layout.version).toBe(DEFAULT_LAYOUT.version)
   }
   expect(tabId({ kind: "pull-requests", host: "FORGE.example.test:8443", repo: "team/project" })).toBe(tabId({ kind: "pull-requests", host: "forge.example.test:8443", repo: "team/project" }))
+})
+
+test("untitled tabs and picked languages round trip without migrating existing layouts", () => {
+  const untitled = untitledTab([], "n1")
+  const layout = languageTab(openTab(openTab(DEFAULT_LAYOUT, untitled), file("a.ts")), A, "Python")
+  expect(tabId(untitled)).toBe("untitled:n1")
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  expect(layout.version).toBe(DEFAULT_LAYOUT.version)
+  expect(parseLayout(JSON.stringify({ ...layout, tabs: { ...layout.tabs, [tabId(untitled)]: { ...untitled, number: 0 } } }))).toEqual(DEFAULT_LAYOUT)
+})
+
+test("a new untitled tab takes the lowest number no other holds", () => {
+  const tabs = [untitledTab([], "n1"), { kind: "untitled", nonce: "n3", number: 3 } as const, file("a.ts")]
+  expect(untitledTab(tabs, "n2")).toEqual({ kind: "untitled", nonce: "n2", number: 2 })
+  expect(untitledTitle(untitledTab([...tabs, untitledTab(tabs, "n2")], "n4"))).toBe("Untitled-4")
+  expect(untitledNonces(tabs)).toEqual(["n1", "n3"])
+})
+
+test("a picked language sets and clears on editor tabs only", () => {
+  const layout = openTab(openTab(DEFAULT_LAYOUT, file("a.ts")), terminal(1))
+  const picked = languageTab(layout, A, "Python")
+  expect(picked.tabs[A]).toEqual({ kind: "file", ...WORKTREE, path: "a.ts", language: "Python" })
+  expect(languageTab(picked, A, "Python")).toBe(picked)
+  expect(languageTab(picked, A, null).tabs[A]).toEqual(file("a.ts"))
+  expect(languageTab(layout, T1, "Python")).toBe(layout)
 })
 
 function ids(prefix = "g") {

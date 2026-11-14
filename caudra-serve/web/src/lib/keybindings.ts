@@ -18,8 +18,15 @@ export interface Keybinding {
   run?: () => void
 }
 
+/** Keys that open the New picker. Most browsers keep Ctrl+N and Cmd+N for a
+ * new window, so `alt+n` works in a browser tab too, and `mod+n` only where
+ * Caudra runs as an installed app. */
+export const NEW_TAB_KEYS = {
+  ctrl: "ctrl+n",
+  alt: "alt+n",
+  app: "mod+n",
+} as const
 export const SHELL_KEYS = {
-  newSession: "ctrl+n",
   sidebar: "mod+b",
   panel: "mod+shift+b",
   help: "?",
@@ -45,6 +52,17 @@ export const RESERVED_KEYS = [
   { id: "quick-open", keys: "mod+p", label: "Quick open" },
   { id: "find", keys: "mod+f", label: "Find in conversation" },
 ] as const
+
+/** Where Alt+N opens the New picker: anywhere but a terminal or a dialog. On a
+ * Mac, Option+N starts a letter such as ñ, so only outside text fields. */
+export function altNewContext(context: KeyContext, mac: boolean) {
+  return !context.terminal && !context.dialog && (!mac || !context.typing)
+}
+
+/** Whether the page runs as an installed app, which gets Ctrl+N and Cmd+N. */
+export function standalone(): boolean {
+  return typeof matchMedia === "function" && matchMedia("(display-mode: standalone)").matches
+}
 
 export function shellContext(context: KeyContext) {
   return !context.typing && !context.terminal && !context.dialog

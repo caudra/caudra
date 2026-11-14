@@ -19,3 +19,6 @@ test-case = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true

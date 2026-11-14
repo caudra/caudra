@@ -17,7 +17,7 @@ import { chatOpenFor, sessionFeatures } from "@/chat/machine/selectors"
 import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { selectTarget, sessionTarget } from "@/nodes/routing"
+import { selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
 import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
@@ -140,9 +140,9 @@ export interface ChatState {
    * go of it as `when` says, then loads it here. Throws what the server
    * said when the terminal keeps it. */
   takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
-  /** A page of the server's sessions, newest first: the newest page, or the
-   * one `cursor` starts. */
-  listSessions: (cursor?: string, archived?: boolean) => Promise<SessionPage>
+  /** A page of the server's sessions, or of the linked process `target`
+   * names, newest first: the newest page, or the one `cursor` starts. */
+  listSessions: (cursor?: string, archived?: boolean, target?: InstanceTarget) => Promise<SessionPage>
 }
 
 /** The chat: a pure update in `chat/machine`, which a runtime runs, and the
@@ -335,11 +335,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const cwd = session.cwd ?? (await sessions.directory(sessionId)).cwd
         get().open({ id: sessionId, cwd, title: session.title, node: session.node, instance: session.instance })
       },
-      listSessions: (cursor, archived) =>
-        runtime.withChannel({ node: SELF_NODE }, async (through) => {
+      listSessions: (cursor, archived, target = { node: SELF_NODE }) =>
+        runtime.withChannel(target, async (through) => {
           if (archived && !through.supportsSessionArrangement()) throw new Error("Select a project to view archived sessions on this server")
           const listed = await through.listSessions(cursor, undefined, archived)
-          return { sessions: listed.sessions.map(listedSession), nextCursor: listed.nextCursor ?? null }
+          const placed = target.node === SELF_NODE ? {} : { node: target.node, instance: target.instance }
+          return { sessions: listed.sessions.map((info) => ({ ...listedSession(info), ...placed })), nextCursor: listed.nextCursor ?? null }
         }),
     }
   }

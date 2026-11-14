@@ -43,6 +43,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const reads = useRef(new Map<string, number>())
   const loads = useRef(new Map<string, Promise<void>>())
   const listing = useRef(0)
+  /** Whether the page shows the worktree, so its open files are read
+   * without waiting for the watch, which a large tree keeps from starting. */
+  const watched = useRef(active)
+  watched.current = active
   tree.current = children
   const update = useCallback((path: string, change: (document: Document) => Document) => {
     if (!Object.hasOwn(docs.current, path)) return
@@ -54,8 +58,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const read = useCallback(async (path: string, reload = false) => {
     const request = (reads.current.get(path) ?? 0) + 1
     reads.current.set(path, request)
+    const held = docs.current[path]
+    const etag = !reload && held?.snapshot && !held.issue && !held.error ? `"${held.snapshot.hash}"` : undefined
     try {
-      const next = await client.read(path, { include_ignored: includeIgnored })
+      const next = await client.read(path, { include_ignored: includeIgnored, etag })
       if (reads.current.get(path) !== request || next.status === 304) return
       update(path, document => receiveSnapshot(document, snapshot(next), reload))
     } catch (error) {
@@ -68,7 +74,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     if (Object.hasOwn(docs.current, path)) return
     docs.current = { ...docs.current, [path]: { path, snapshot: null, draft: "", saving: false, issue: null, error: null } }
     setDocuments(docs.current)
-    if (ready.current) void read(path)
+    if (watched.current) void read(path)
   }, [read])
 
   const close = (path: string) => {
@@ -79,9 +85,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     setDocuments(next)
   }
 
-  const save = useCallback(async (path: string, overwrite = false) => {
+  /** Writes the draft of `path`, and answers whether it did. */
+  const save = useCallback(async (path: string, overwrite = false): Promise<boolean> => {
     const document = docs.current[path]
-    if (!document || document.saving || document.snapshot?.kind !== "text") return
+    if (!document || document.saving || document.snapshot?.kind !== "text") return false
     const contents = document.draft
     update(path, current => ({ ...current, saving: true, error: null }))
     try {
@@ -94,8 +101,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       const result = await client.write(path, contents, hash, includeIgnored)
       update(path, current => savedDocument(current, contents, result.hash))
       void read(path)
+      return true
     } catch (error) {
       update(path, current => saveFailure(current, error))
+      return false
     }
   }, [client, includeIgnored, read, update])
 
@@ -156,6 +165,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   useEffect(() => {
     if (!active) return
     ready.current = false
+    for (const [path, document] of Object.entries(docs.current)) if (!document.snapshot) void read(path)
     let disposed = false
     let socket: WebSocket | undefined
     let retry: ReturnType<typeof setTimeout> | undefined

@@ -12,6 +12,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
+use caudra_files::fs::watch::Reach;
 use caudra_storage::checkout;
 use caudra_terminal_host::open_file::{OpenFile, PREFIX};
 use http::StatusCode;
@@ -210,11 +211,11 @@ pub(crate) fn resolve(
         Some((root, worktree)) => (worktree.id, root, worktree.branch, false),
         None if serves_terminals => {
             let directory = resolved.parent().unwrap_or(&resolved);
-            let (root, branch) = match checkout::discover(directory) {
-                Some(checkout) => (checkout.root, checkout.branch),
-                None => (directory.to_path_buf(), None),
+            let (root, branch, reach) = match checkout::discover(directory) {
+                Some(checkout) => (checkout.root, checkout.branch, Reach::Tree),
+                None => (directory.to_path_buf(), None, Reach::Top),
             };
-            (terminals.remember_root(&root), root, branch, true)
+            (terminals.remember_root(&root, reach), root, branch, true)
         }
         None => return Err(OpenRefused::new(file, TERMINALS_OFF)),
     };
@@ -238,15 +239,16 @@ pub(crate) fn resolve(
 
 impl Terminals {
     /// Keeps `root` of a file a terminal opened outside every listed
-    /// worktree, and answers the id the page opens it by.
-    pub(super) fn remember_root(&self, root: &Path) -> String {
+    /// worktree, with how much of it a watch covers, and answers the id the
+    /// page opens it by.
+    pub(super) fn remember_root(&self, root: &Path, reach: Reach) -> String {
         let id = path_id(root);
         let mut opened = lock(&self.opened_roots);
-        opened.retain(|(kept, _)| *kept != id);
+        opened.retain(|(kept, ..)| *kept != id);
         if opened.len() == MAX_OPENED_ROOTS {
             opened.pop_front();
         }
-        opened.push_back((id.clone(), root.to_path_buf()));
+        opened.push_back((id.clone(), root.to_path_buf(), reach));
         id
     }
 
@@ -254,8 +256,17 @@ impl Terminals {
     pub(crate) fn opened_root(&self, id: &str) -> Option<PathBuf> {
         lock(&self.opened_roots)
             .iter()
-            .find(|(kept, _)| kept == id)
-            .map(|(_, root)| root.clone())
+            .find(|(kept, ..)| kept == id)
+            .map(|(_, root, _)| root.clone())
+    }
+
+    /// How much of the root a terminal opened a file in a watch covers: its
+    /// own entries alone when it is no checkout, as its tree is never shown.
+    pub(crate) fn opened_reach(&self, id: &str) -> Option<Reach> {
+        lock(&self.opened_roots)
+            .iter()
+            .find(|(kept, ..)| kept == id)
+            .map(|&(.., reach)| reach)
     }
 }
 
@@ -645,11 +656,11 @@ mod tests {
     #[test]
     fn a_remembered_root_is_found_by_its_id_until_forgotten() {
         let terminals = Terminals::default();
-        let first = terminals.remember_root(Path::new("/first"));
+        let first = terminals.remember_root(Path::new("/first"), Reach::Tree);
         for index in 0..MAX_OPENED_ROOTS {
-            terminals.remember_root(&PathBuf::from(format!("/other/{index}")));
+            terminals.remember_root(&PathBuf::from(format!("/other/{index}")), Reach::Tree);
         }
-        let kept = terminals.remember_root(Path::new("/kept"));
+        let kept = terminals.remember_root(Path::new("/kept"), Reach::Tree);
 
         assert_eq!(terminals.opened_root(&first), None);
         assert_eq!(terminals.opened_root(&kept), Some(PathBuf::from("/kept")));
@@ -755,11 +766,21 @@ mod tests {
     #[test_case(false ; "in_a_plain_directory")]
     fn a_file_outside_every_project_opens_where_it_is_while_terminals_are_on(checkout: bool) {
         let places = Places::new();
-        let (root, file, branch) = if checkout {
+        let (root, file, branch, reach) = if checkout {
             let file = places.repository.join(SOURCE).join(FILE);
-            (places.repository.clone(), file, Some(BRANCH.to_owned()))
+            (
+                places.repository.clone(),
+                file,
+                Some(BRANCH.to_owned()),
+                Reach::Tree,
+            )
         } else {
-            (places.elsewhere.clone(), places.elsewhere.join(FILE), None)
+            (
+                places.elsewhere.clone(),
+                places.elsewhere.join(FILE),
+                None,
+                Reach::Top,
+            )
         };
 
         let target = places.resolve(&file, true).unwrap();
@@ -768,6 +789,7 @@ mod tests {
         assert_eq!(target.branch, branch);
         assert_eq!(target.root, root.to_string_lossy());
         assert_eq!(places.terminals.opened_root(&target.worktree), Some(root));
+        assert_eq!(places.terminals.opened_reach(&target.worktree), Some(reach));
     }
 
     #[test_case(Path::new("missing.rs"), NO_FILE ; "missing")]

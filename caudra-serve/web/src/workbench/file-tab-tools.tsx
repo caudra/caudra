@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button"
 import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
 import { useApp } from "@/store"
 import { useHostedWorkbench } from "./editors"
+import { CHANGE_LANGUAGE } from "./language-names"
 import { dirty, type Document } from "./model"
 import type { Workbench } from "./use-workbench"
 
@@ -12,6 +13,7 @@ export const SOURCE = "Source"
 export const PREVIEW = "Preview"
 export const HEX = "Hex"
 export const FIND = "Find"
+export const SAVE_AS = "Save…"
 const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "markdown"])
 const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
 
@@ -37,8 +39,13 @@ export function useSaveFile(id: TabId, path: string, workbench: Workbench) {
  * binary file with a viewer has Hex or Preview: its bytes are its source. */
 export function FileTabTools({ id }: { id: TabId }) {
   const tab = useApp(state => state.center.tabs[id])
+  const setSavingAs = useApp(state => state.setSavingAs)
   const file = tab?.kind === "file" ? tab : null
   const hosted = useHostedWorkbench(file && worktreeKey(file))
+  if (tab?.kind === "untitled") return <>
+    <LanguageButton id={id} />
+    <Button variant="ghost" size="sm" className={TOOL} onClick={() => setSavingAs({ id })}>{SAVE_AS}</Button>
+  </>
   if (!file || !hosted) return null
   return <Tools id={id} path={file.path} workbench={hosted.workbench} worktreeId={hosted.client.worktreeId} />
 }
@@ -54,9 +61,19 @@ function Tools({ id, path, workbench, worktreeId }: { id: TabId; path: string; w
   if (document?.snapshot?.kind === "binary") return media && toggle(HEX)
   if (document?.snapshot?.kind !== "text") return null
   const textPreview = hasTextPreview(media)
+  const editing = media === null || (textPreview && sourceOpen)
   return <>
-    {(media === null || (textPreview && sourceOpen)) && <Button variant="ghost" size="sm" className={`${TOOL} pointer-fine:hidden`} onClick={() => openFind(id)}>{FIND}</Button>}
+    {editing && <LanguageButton id={id} />}
+    {editing && <Button variant="ghost" size="sm" className={`${TOOL} pointer-fine:hidden`} onClick={() => openFind(id)}>{FIND}</Button>}
     {(document.saving || dirty(document)) && <Button variant="ghost" size="sm" className={TOOL} disabled={document.saving} onClick={() => { void save() }}>{document.saving ? SAVING : SAVE}</Button>}
     {textPreview && toggle(SOURCE)}
   </>
+}
+
+/** The language the editor of tab `id` shows, which opens the language picker. */
+function LanguageButton({ id }: { id: TabId }) {
+  const shown = useApp(state => state.shownLanguage[id])
+  const choose = useApp(state => state.setChoosingLanguage)
+  if (shown === undefined) return null
+  return <Button variant="ghost" size="sm" className={TOOL} title={CHANGE_LANGUAGE} aria-label={`${CHANGE_LANGUAGE}, now ${shown}`} data-testid="language-button" onClick={() => choose(id)}>{shown}</Button>
 }

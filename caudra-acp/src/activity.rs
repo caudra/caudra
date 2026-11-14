@@ -66,6 +66,11 @@ impl Activity {
         self.subagents_moved = true;
     }
 
+    /// Whether a subagent the session started still runs.
+    pub(crate) fn running(&self) -> bool {
+        !self.subagents.is_empty()
+    }
+
     pub(crate) fn subagent_ended(&mut self, id: &str) {
         let before = self.subagents.len();
         self.subagents.retain(|subagent| subagent.id != id);
@@ -96,11 +101,9 @@ impl Activity {
 }
 
 /// Blocked on the first request waiting on an answer, a permission request
-/// before a question, else working while a turn runs, else idle.
-pub(crate) fn session_state(
-    waiting: impl IntoIterator<Item = BlockKind>,
-    turn_running: bool,
-) -> PaneState {
+/// before a question, else working while a turn, a subagent, or a shell
+/// runs, else idle.
+pub(crate) fn session_state(waiting: impl IntoIterator<Item = BlockKind>, busy: bool) -> PaneState {
     let mut blocked = None;
     for kind in waiting {
         if kind == BlockKind::Permission {
@@ -110,7 +113,7 @@ pub(crate) fn session_state(
     }
     match blocked {
         Some(kind) => PaneState::Blocked(Some(kind)),
-        None if turn_running => PaneState::Working,
+        None if busy => PaneState::Working,
         None => PaneState::Idle,
     }
 }
@@ -131,17 +134,15 @@ mod tests {
 
     #[test_case(&[], false, PaneState::Idle ; "idle")]
     #[test_case(&[], true, PaneState::Working ; "working")]
-    #[test_case(&[BlockKind::Question], false, PaneState::Blocked(Some(BlockKind::Question)) ; "question_without_a_turn")]
+    #[test_case(&[BlockKind::Question], false, PaneState::Blocked(Some(BlockKind::Question)) ; "question_while_nothing_runs")]
+    #[test_case(&[BlockKind::Permission], true, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_work")]
     #[test_case(&[BlockKind::Question, BlockKind::Permission], true, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_question")]
     #[test_case(&[BlockKind::Permission, BlockKind::Question], true, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_a_later_question")]
     fn a_session_is_blocked_over_working_over_idle(
         waiting: &[BlockKind],
-        turn_running: bool,
+        busy: bool,
         expected: PaneState,
     ) {
-        assert_eq!(
-            session_state(waiting.iter().copied(), turn_running),
-            expected
-        );
+        assert_eq!(session_state(waiting.iter().copied(), busy), expected);
     }
 }

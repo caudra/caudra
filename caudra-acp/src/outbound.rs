@@ -477,7 +477,8 @@ impl Audience {
             Ask::Open { rendering, .. } => Some(rendering.block()),
             Ask::Answered => None,
         });
-        activity.tell(session_state(waiting, self.turn.is_some()), self.shells);
+        let busy = self.turn.is_some() || activity.running() || self.shells > 0;
+        activity.tell(session_state(waiting, busy), self.shells);
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
@@ -3409,6 +3410,58 @@ mod tests {
             .map(|activity| activity.shells)
             .collect();
         assert_eq!(shells, [0, 2, 0]);
+    }
+
+    #[test]
+    fn a_session_works_while_its_subagents_run_after_its_turn() {
+        let (opener, session, _frames) = opened();
+        let told = watched(&session);
+
+        session.turn_started(&sid(), Some(opener), PROMPT_ID);
+        session.subagent_started(WORKING, WORKING_SESSION);
+        session.turn_ended(&Ok(StopReason::EndTurn));
+        session.subagent_ended(WORKING);
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Working,
+                PaneState::Idle,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_works_while_its_shells_run_and_a_permission_request_still_blocks_it() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+        let pending = PendingState::default();
+
+        session.shells_running(1);
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+        session.forget(&pending, id);
+        session.shells_running(0);
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Blocked(Some(BlockKind::Permission)),
+                PaneState::Working,
+                PaneState::Idle,
+            ]
+        );
     }
 
     #[test]

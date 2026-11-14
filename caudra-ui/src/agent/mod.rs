@@ -977,7 +977,9 @@ impl AgentHandles {
                 && stop_latch.refusal().is_none()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
-        app.session_selection = self.events.snapshot().state.selection;
+        let state = self.events.snapshot().state;
+        app.session_selection = state.selection;
+        app.runtime_wakes = state.wakes;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.run_starts = Some(self.run_starts.clone());
         app.session_reminder = Some(self.restored.clone());

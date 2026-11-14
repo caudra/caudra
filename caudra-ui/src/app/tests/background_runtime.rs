@@ -3,6 +3,7 @@ use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
 use std::fs::{self, Permissions};
+use std::io;
 use std::iter;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -54,7 +55,7 @@ use caudra_storage::sessions::{
     StoredQueuedPrompt, StoredTokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_storage::{StateDir, now_epoch};
+use caudra_storage::{StateDir, StorageError, now_epoch};
 use caudra_workflow::{LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use serde_json::{Value, json};
@@ -331,12 +332,25 @@ impl Fixture {
 
     /// `app`'s parent turn launched the background child and ended, the child still running.
     async fn launched(
-        mut app: Box<App>,
+        app: Box<App>,
         handles: AgentHandles,
         history: Option<SubagentHistoryStore>,
         received: flume::Receiver<Request>,
         tab: Tab,
     ) -> Self {
+        Self::launched_with(app, handles, history, received, tab, || {}).await
+    }
+
+    /// [`Self::launched`], running `before_final` just before the parent's final answer.
+    async fn launched_with(
+        mut app: Box<App>,
+        handles: AgentHandles,
+        history: Option<SubagentHistoryStore>,
+        received: flume::Receiver<Request>,
+        tab: Tab,
+        before_final: impl FnOnce(),
+    ) -> Self {
+        let mut before_final = Some(before_final);
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
             text: PARENT.into(),
             images: Vec::new(),
@@ -384,6 +398,7 @@ impl Fixture {
             }) {
                 child = Some(request);
             } else {
+                before_final.take().into_iter().for_each(|hook| hook());
                 request.reply.send(final_response()).unwrap();
             }
         }
@@ -5927,6 +5942,32 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
         ));
         fixture.close().await;
         assert!(!runtime.status(&card.task_id).unwrap().active());
+    }));
+}
+
+const SAVE_FAILURE_HELD_WAKES: &str =
+    "a save that failed after a clean run must not keep a task's result from waking the tab";
+
+/// The parent's run ends cleanly and its save fails, as a locked database fails it. The child
+/// it left running then finishes, and its result wakes the tab without a prompt.
+#[test]
+fn a_task_that_finishes_after_a_failed_save_wakes_the_tab() {
+    const DATABASE_LOCKED: &str = "database is locked";
+    smol::block_on(bounded(async {
+        let (app, handles, history, requests, tab) = live_app(true);
+        let writer = SessionWriter::shared(&app.storage);
+        let mut fixture = Fixture::launched_with(app, handles, history, requests, tab, || {
+            writer.fail_next_save_sync(StorageError::Io(io::Error::other(DATABASE_LOCKED)).into());
+        })
+        .await;
+        assert!(!fixture.app.wakes_held(), "{SAVE_FAILURE_HELD_WAKES}");
+        let background = fixture.runtime_tasks();
+        fixture.child.reply.send(final_response()).unwrap();
+        background.notified().await;
+        deliver_background(&mut fixture.app, &fixture.handles, &background);
+        let woken = fixture.requests.recv_async().await.unwrap();
+        fixture.respond(woken).await;
+        fixture.close().await;
     }));
 }
 

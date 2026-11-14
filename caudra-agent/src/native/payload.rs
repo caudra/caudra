@@ -35,6 +35,7 @@ use crate::decisions::{
 };
 use crate::learning::{LearnerActivity, LearnerStep};
 use crate::session::control::Controller;
+use crate::session::scheduler::WakeSuppression;
 use crate::session::{SelectedMode, SessionGoal, SessionSelection, SessionStateChange};
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{
@@ -579,6 +580,36 @@ wire_struct!(WireSessionGoal from SessionGoal {
     condition: String,
 });
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WireWakeSuppression {
+    pub suppressed: bool,
+    pub reason: Option<String>,
+}
+
+impl WireWakeSuppression {
+    pub fn is_free(&self) -> bool {
+        !self.suppressed
+    }
+}
+
+impl Project for WakeSuppression {
+    type Wire = WireWakeSuppression;
+
+    fn project(&self) -> WireWakeSuppression {
+        WireWakeSuppression {
+            suppressed: self.suppressed,
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+impl FromWire for WakeSuppression {
+    fn from_wire(wire: WireWakeSuppression) -> Result<Self, NativeError> {
+        let WireWakeSuppression { suppressed, reason } = wire;
+        Ok(Self { suppressed, reason })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireSessionStateChange {
     Selection(WireSessionSelection),
@@ -586,6 +617,7 @@ pub enum WireSessionStateChange {
     Goal { goal: Option<WireSessionGoal> },
     Title { title: String },
     Plan { plan: PlanWriteResult },
+    Wakes(WireWakeSuppression),
 }
 
 impl Project for SessionStateChange {
@@ -604,6 +636,7 @@ impl Project for SessionStateChange {
                 title: title.clone(),
             },
             Self::Plan { plan } => WireSessionStateChange::Plan { plan: plan.clone() },
+            Self::Wakes(wakes) => WireSessionStateChange::Wakes(wakes.project()),
         }
     }
 }
@@ -620,6 +653,7 @@ impl FromWire for SessionStateChange {
             },
             WireSessionStateChange::Title { title } => Self::Title { title },
             WireSessionStateChange::Plan { plan } => Self::Plan { plan },
+            WireSessionStateChange::Wakes(wakes) => Self::Wakes(FromWire::from_wire(wakes)?),
         })
     }
 }

@@ -2,7 +2,7 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { workbenchClient } from "./client"
+import type { FileRead, workbenchClient } from "./client"
 import { readDrafts } from "./drafts"
 import type { GitStatus, WorkbenchEvent } from "./schema"
 import { useWorkbench, WATCH_COALESCE, type Workbench } from "./use-workbench"
@@ -14,6 +14,8 @@ const DRAFT_PATH = "a.ts"
 const SAVED = "saved\n"
 const EDITED = "edited\n"
 const SAVED_HASH = "a".repeat(64)
+const SAVED_ETAG = `"${SAVED_HASH}"`
+const DRAFT_READ = `read ${DRAFT_PATH}`
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -40,20 +42,34 @@ function fakeClient() {
     },
     status: async () => { requests.push(STATUS_READ); return STATUS },
     tree: async (path: string) => { requests.push(`tree ${path}`); return { entries: [], truncated: false } },
+    read: async (path: string, options: { etag?: string } = {}): Promise<FileRead> => {
+      requests.push(options.etag ? `read ${path} if ${options.etag}` : `read ${path}`)
+      if (options.etag === SAVED_ETAG) return { status: 304, hash: SAVED_HASH }
+      return { status: 200, hash: SAVED_HASH, etag: SAVED_ETAG, binary: false, contentType: "text/plain", contentRange: null, bytes: new TextEncoder().encode(SAVED).buffer }
+    },
   } as unknown as ReturnType<typeof workbenchClient>
   return { client, requests, watch }
 }
 
-async function render(client: ReturnType<typeof workbenchClient>, active: boolean) {
+async function mount(client: ReturnType<typeof workbenchClient>, active: boolean) {
   const shown: { current: Workbench | null } = { current: null }
-  function Probe() {
+  function Probe({ active }: { active: boolean }) {
     shown.current = useWorkbench(KEY, client, active)
     return null
   }
   const root = createRoot(document.createElement("div"))
   mounted.push(root)
-  await act(async () => root.render(<Probe />))
-  return shown
+  await act(async () => root.render(<Probe active={active} />))
+  return { shown, show: () => act(async () => root.render(<Probe active />)) }
+}
+
+async function render(client: ReturnType<typeof workbenchClient>, active: boolean) {
+  return (await mount(client, active)).shown
+}
+
+async function open(workbench: { current: Workbench | null }, path: string) {
+  await act(async () => workbench.current?.open(path))
+  await act(async () => undefined)
 }
 
 test("an inactive workbench opens no watch and reads nothing", async () => {
@@ -112,10 +128,39 @@ test.each<[string, boolean]>([
   expect([...batch.paths]).toEqual([DRAFT_PATH])
 })
 
+test("an opened file is read before the watch is ready", async () => {
+  const { client, requests } = fakeClient()
+  const workbench = await render(client, true)
+  await open(workbench, DRAFT_PATH)
+  expect(requests).toContain(DRAFT_READ)
+  expect(workbench.current?.documents[DRAFT_PATH]?.snapshot).toEqual({ kind: "text", contents: SAVED, hash: SAVED_HASH })
+})
+
+test("an inactive workbench reads an opened file only once it is shown", async () => {
+  const { client, requests } = fakeClient()
+  const { shown, show } = await mount(client, false)
+  await open(shown, DRAFT_PATH)
+  expect(requests).toEqual([])
+  await show()
+  await act(async () => undefined)
+  expect(requests).toContain(DRAFT_READ)
+  expect(shown.current?.documents[DRAFT_PATH]?.snapshot?.hash).toBe(SAVED_HASH)
+})
+
+test("a ready watch reads an open file again only if it changed", async () => {
+  jest.useFakeTimers()
+  const { client, requests, watch } = fakeClient()
+  const workbench = await render(client, true)
+  await open(workbench, DRAFT_PATH)
+  await act(async () => { watch.tell({ type: "ready" }); jest.advanceTimersByTime(WATCH_COALESCE) })
+  expect(requests.filter(request => request.startsWith(DRAFT_READ))).toEqual([DRAFT_READ, `${DRAFT_READ} if ${SAVED_ETAG}`])
+  expect(workbench.current?.documents[DRAFT_PATH]?.snapshot?.hash).toBe(SAVED_HASH)
+})
+
 test("a reload keeps the unsaved drafts though the backup has not run yet", async () => {
   const { client } = fakeClient()
   const workbench = await render(client, true)
-  act(() => {
+  await act(async () => {
     workbench.current?.open(DRAFT_PATH)
     workbench.current?.update(DRAFT_PATH, (document) => ({ ...document, snapshot: { kind: "text", contents: SAVED, hash: SAVED_HASH }, draft: EDITED }))
   })

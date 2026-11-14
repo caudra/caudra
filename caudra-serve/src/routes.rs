@@ -28,6 +28,7 @@ use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, require_cli,
     require_credential, require_known_host, require_same_origin,
 };
+use crate::detect_language;
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
@@ -130,6 +131,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(DEVICE_PATH, delete(devices::sign_out))
         .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
         .merge(docs::routes())
+        .merge(detect_language::routes())
         .merge(integrations::routes())
         .merge(remote_media::ticket_routes())
         .merge(link::routes())

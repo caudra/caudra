@@ -890,13 +890,13 @@ impl Provider for NullProvider {
         _: RequestOptions,
         _: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
-        Box::pin(async { unimplemented!() })
+        Box::pin(async { unreachable!() })
     }
 
     fn list_models(
         &self,
     ) -> BoxFuture<'_, Result<Vec<caudra_providers::ModelInfo>, crate::AgentError>> {
-        Box::pin(async { unimplemented!() })
+        Box::pin(async { unreachable!() })
     }
 }
 

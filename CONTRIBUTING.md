@@ -26,7 +26,7 @@ For a larger change, open an issue first and describe your plan. That covers new
 
 Install these yourself:
 
-- [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1, and rustup fetches it with clippy, rustfmt, and the `wasm32-unknown-unknown` target the first time you build.
+- [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.100.0, and rustup fetches it with clippy, rustfmt, and the `wasm32-unknown-unknown` target the first time you build.
 - clang with the WebAssembly backend, and `llvm-ar`, to build the QuickJS guest behind the `code` tool: `apt install clang llvm` or `brew install llvm`. On Windows, the LLVM installer's default location, `C:\Program Files\LLVM`, works.
 - GNU Make and Bash for the targets in the `Makefile`, and [cargo-nextest](https://nexte.st) for the tests.
 - Python 3, which runs the build helpers in `scripts/`, and [ripgrep](https://github.com/BurntSushi/ripgrep), which some tests call.
