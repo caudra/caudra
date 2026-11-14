@@ -1538,6 +1538,8 @@ mod tests {
     const TRANSITION_UNHELD: &str = "a link's transition hold must hold the session's tasks";
     const TRANSITION_HOLD_KEPT: &str =
         "a link must let go of its transition hold once released, moved or dropped";
+    const MOVE_UNHELD: &str =
+        "a link's transition hold must hold the session's tasks until its move takes them over";
     const RESTORE_NOTICE: &str = "Reverted 2 files";
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
@@ -3300,9 +3302,17 @@ mod tests {
                             cwd: PathBuf::from(WORKTREE),
                         },
                     };
-                    let (kind, moved) = round_trip(&host, &link, &mut ledger, moving).await;
+                    link.requests
+                        .send(ledger.begin(moving))
+                        .expect("the host listens");
+                    let command = host.command().await;
+                    let held_as_moved = tasks.suspend().is_err();
+                    let kind = SessionCommandKind::from(&command);
+                    host.answer(command);
+                    let moved = link.replies.recv_async().await.expect("the host replies");
                     assert_eq!(kind, SessionCommandKind::Transition);
-                    assert!(moved.is_ok(), "{moved:?}");
+                    assert!(moved.result.is_ok(), "{moved:?}");
+                    assert!(held_as_moved, "{MOVE_UNHELD}");
                 }
                 TransitionRelease::Dropped => {
                     drop(link);

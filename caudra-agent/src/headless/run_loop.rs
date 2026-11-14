@@ -6796,6 +6796,86 @@ mod tests {
             .target
     }
 
+    const HELD_MOVE_REFUSED: &str =
+        "a move handed a link's hold takes the session's tasks over from it";
+    const HELD_MOVE_KEPT: &str = "a move lets go of the hold it was handed once it ends";
+
+    /// A move a link hands its hold to takes the session's tasks over from that hold rather
+    /// than holding them anew, which the link's hold would refuse, and lets go once it ends
+    /// (R-6HOLD).
+    #[test]
+    fn a_move_handed_a_links_hold_takes_the_tasks_over_and_lets_go() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let other = session.project.with_file_name("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.clone().expect(NO_RUNTIME);
+            let held = TransitionHold::hold(Some(&tasks), None).await.unwrap();
+
+            let moved = transition(
+                &handle,
+                Transition::HeldRebind {
+                    target: Box::new(WorkspaceRebindTarget::Local {
+                        cwd: other,
+                        permissions: PermissionsConfig::default(),
+                    }),
+                    held,
+                },
+            )
+            .await;
+            let let_go = tasks.suspend().is_ok();
+            shutdown_interactive(handle).await;
+
+            assert!(moved.is_ok(), "{HELD_MOVE_REFUSED}: {moved:?}");
+            assert!(let_go, "{HELD_MOVE_KEPT}");
+        });
+    }
+
+    /// A remote move a link hands its hold to takes the session's tasks and workflow runtime
+    /// over from that hold, binding the held runtime to where it moves, and lets go once it
+    /// ends (R-6HOLD).
+    #[test]
+    fn a_remote_move_handed_a_links_hold_takes_the_work_over_and_lets_go() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
+            let handle = session
+                .spawn_with(true, Some(workspace), true, None, None)
+                .await;
+            let tasks = handle.background.clone().expect(NO_RUNTIME);
+            let workflow = handle.resources.load().workflow.clone().expect(NO_RUNTIME);
+            let held = TransitionHold::hold(Some(&tasks), Some(&workflow))
+                .await
+                .unwrap();
+            let (previous, change) = handle
+                .remote_directories()
+                .unwrap()
+                .resolve(NESTED)
+                .await
+                .unwrap();
+
+            let moved = transition(
+                &handle,
+                Transition::HeldRebind {
+                    target: Box::new(WorkspaceRebindTarget::Remote {
+                        previous,
+                        change: Box::new(change),
+                    }),
+                    held,
+                },
+            )
+            .await;
+            let tasks_let_go = tasks.suspend().is_ok();
+            let workflow_let_go = workflow.suspend().await.is_ok();
+            shutdown_interactive(handle).await;
+
+            assert!(moved.is_ok(), "{HELD_MOVE_REFUSED}: {moved:?}");
+            assert!(tasks_let_go, "{HELD_MOVE_KEPT}");
+            assert!(workflow_let_go, "{HELD_MOVE_KEPT}");
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_local_cd_moves_the_sessions_peer_entry() {
