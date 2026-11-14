@@ -95,6 +95,7 @@ const SESSION_STAYS: &str = "The session stays here";
 const NO_AUTO_LOCAL: &str = "auto_local = false";
 const AUTO_LOCAL: &str = "auto_local = true";
 const NOT_SERVING: &str = "the server never ran for the TUIs' state";
+const PICKER_TITLE: &str = "Attach a session";
 
 fn mkdir(path: &Path) {
     DirBuilder::new()
@@ -1258,6 +1259,121 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     });
     assert!(landed.is_ok(), "{landed:?}");
     attached_twice(&mut attacher, &check, &on_embedded, EMBEDDED_PROMPT);
+}
+
+/// A TUI's bare `/attach` lists the session another TUI on the same machine runs, under the
+/// node that runs it, and choosing it opens that session's transcript in a remote tab.
+#[test]
+fn a_tui_finds_a_session_in_the_attach_picker_and_attaches_to_it() {
+    if let Ok(role) = env::var(ROLE) {
+        let mut args = match role.as_str() {
+            SERVE_ROLE => vec!["caudra", "serve", "--port", "0"],
+            _ => vec!["caudra", "--model", MODEL, "--no-plugins", "--no-commands"],
+        };
+        if role == EMBEDDED_ROLE {
+            args.extend(["--prompt", EMBEDDED_PROMPT]);
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
+        return;
+    }
+    let pty = native_pty_system();
+    let size = PtySize {
+        rows: 40,
+        cols: 140,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let Ok(mut ptys) = (0..3)
+        .map(|_| pty.openpty(size))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("{NO_PTY}");
+        return;
+    };
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = private_dir();
+    for directory in ["home", "state", "data", "cache", "tmp"] {
+        mkdir(&local.path().join(directory));
+    }
+    let provider = fake_provider(&runtime);
+    let browser = local.path().join("browser");
+    let configured = |role| configure(local.path(), role, &browser, &provider, false, None);
+    let (serve_config, serve_cwd) = configured(SERVE_ROLE);
+    let (attacher_config, attacher_cwd) = configured(ATTACHER_ROLE);
+    let (embedded_config, embedded_cwd) = configured(EMBEDDED_ROLE);
+    link_locally(&attacher_config);
+    link_locally(&embedded_config);
+    let (wake, changed) = flume::bounded(1);
+    let check = Check {
+        until: Instant::now() + TEST_BUDGET,
+        wake: changed,
+    };
+
+    let serve = Tui::spawn_as(
+        SERVE_ROLE,
+        ptys.pop().unwrap(),
+        local.path(),
+        &serve_config,
+        &serve_cwd,
+        wake.clone(),
+    );
+    check.wait("the server ready", || {
+        serve.output().contains(READY_LINE).then_some(())
+    });
+    let local_state = StateDir::from_path(local.path().join("state").join(NAMESPACE));
+    let Claim::Running(running) = Instance::claim(&local_state, super::CLAIM_BUDGET).unwrap()
+    else {
+        panic!("{NOT_SERVING}");
+    };
+    let mut hub = Hub::signed_in(&running.login_url, None);
+    hub.http = HttpClient::builder()
+        .proxy(None)
+        .timeout(IO_BUDGET)
+        .build()
+        .unwrap();
+    let embedded = Tui::spawn_as(
+        EMBEDDED_ROLE,
+        ptys.pop().unwrap(),
+        local.path(),
+        &embedded_config,
+        &embedded_cwd,
+        wake.clone(),
+    );
+    check.wait("the host's reply", || {
+        embedded.output().contains(REPLY).then_some(())
+    });
+    check.wait("the host's session shown to the hub", || {
+        announced(&hub, embedded.pid()).then_some(())
+    });
+    let mut attacher = Tui::spawn_as(
+        ATTACHER_ROLE,
+        ptys.pop().unwrap(),
+        local.path(),
+        &attacher_config,
+        &attacher_cwd,
+        wake,
+    );
+    check.wait("the attaching TUI linked and drawn", || {
+        (attacher.output().contains(MODEL) && linked(&hub, attacher.pid())).then_some(())
+    });
+
+    attacher.command("/attach");
+    check.wait("the attach picker", || {
+        PICKER_TITLE
+            .split(' ')
+            .all(|word| attacher.output().contains(word))
+            .then_some(())
+    });
+    attacher.send(ENTER);
+
+    check.wait("the chosen session's transcript", || {
+        shows_transcript(&attacher.output(), EMBEDDED_PROMPT).then_some(())
+    });
 }
 
 #[test_case(&[b"\x1b[c"], 1 ; "whole_request")]
