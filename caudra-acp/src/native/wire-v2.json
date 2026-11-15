@@ -3,6 +3,7 @@
     { "snapshot": { "sequence": 1, "epoch": 0 } },
     { "frame": { "sequence": 2, "epoch": 0 } },
     { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } },
+    { "reply_part": { "length": 46, "text": "{\"op\": 1, \"result\": " } },
     {
       "report": {
         "sequence": 1,
