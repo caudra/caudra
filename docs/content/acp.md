@@ -333,6 +333,7 @@ A second prompt to a busy session is refused with `invalid_request` (`-32600`), 
 - Caudra waits up to 5 seconds for the agent to stop. If it has not stopped by then, calls still running are reported `failed` and the prompt is answered `cancelled` anyway.
 - A cancel that arrives before the turn starts, or while it is settling, still answers `cancelled`.
 - A prompt sent after `session/cancel`, before the cancelled prompt is answered, waits for that answer and then starts the next turn. Cancelling and prompting again at once is how editors such as Orca steer. Another `session/cancel` answers the waiting prompt `cancelled` too.
+- A `session/cancel` sent while the session is idle never cancels a prompt sent after it.
 - It ends autopilot and pauses the session's automations. They stay paused until a client sends the automation control's `resume` action.
 
 `$/cancel_request` naming a running `session/prompt` does the same as `session/cancel`. Naming a request still queued behind a session that is starting or closing removes it, and it fails with `request_cancelled` (`-32800`). Any other request runs to completion.
@@ -341,7 +342,7 @@ Caudra advertises `agentCapabilities._meta.caudra.steering: true`. A prompt sent
 
 - The agent reads it at its next step, as a message typed into the TUI while a turn runs does. A steer joins the running turn only when the turn reaches another step before it ends, and only in the mode the turn runs in.
 - A steer the turn took is answered when that turn ends, with the same stop reason and `_meta.caudra.steeredInto` naming the turn's prompt id. When the turn is cancelled or fails, its steers end the same way.
-- A steer the turn ended without taking stays in the queue and becomes the next turn, ahead of every queued prompt, as in the TUI. It is answered when that turn ends, without `steeredInto`. A cancel of the turn drops it instead and answers it `cancelled`.
+- A steer the turn ended without taking stays in the queue and becomes the next turn, ahead of every queued prompt, as in the TUI. It is answered when that turn ends, without `steeredInto`. A cancel drops only the steers its own connection sent and answers them `cancelled`. Steers from other connections stay queued, and so do steers left when a profile switch ends the turn.
 - A steer that a Plan choice queued, or that stopped the running work, is answered like a queued or interrupting prompt, without `steeredInto`.
 - `/compact` cannot steer, and a steer sent after a cancel is refused.
 
