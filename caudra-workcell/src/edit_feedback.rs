@@ -1,19 +1,19 @@
 //! What an edit did to the code it touched, for `[code_intel] edit_feedback`.
 //!
-//! Both sides come from the code-intel hub after a refresh of every target, so each is the bytes
-//! on disk even before the first crawl reaches them. Two syntax trees of a file can only say what
-//! changed in its syntax and its definitions, and the text says so. A call that misses its budget,
-//! is cancelled, or finds the hub unable to serve the project leaves the result as it was.
+//! Both sides are parsed from the bytes on disk, before and after the edit, without the code-intel
+//! hub. Only `symbols` asks the hub, for the uses of a changed name across the last indexed tree.
+//! Two syntax trees of a file can only say what changed in its syntax and its definitions, and the
+//! text says so. A call that misses its budget or is cancelled leaves the result as it was.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use caudra_agent::counted;
 use caudra_agent::tools::{ToolContext, ToolExecResult};
-use caudra_code_intel::{IntelError, RootHandle, hub};
+use caudra_code_intel::{RootHandle, hub, relative_to};
 use caudra_config::EditFeedback;
 use workcell_code_intel::{FileView, PositionEncoding, Snapshot, SymbolKind, query};
 
@@ -52,7 +52,10 @@ const SUFFIX_SEPARATOR: &str = "\n\n";
 
 /// The targets as they were before an edit ran.
 pub(crate) struct Baseline {
-    root: RootHandle,
+    /// Canonical.
+    root: PathBuf,
+    /// The hub's index of the root, for `symbols` only.
+    index: Option<RootHandle>,
     mode: EditFeedback,
     keys: Vec<String>,
     views: HashMap<String, Option<FileView>>,
@@ -65,25 +68,30 @@ pub(crate) async fn baseline(ctx: &ToolContext, targets: &[PathBuf]) -> Option<B
     if mode == EditFeedback::Off || targets.len() > MAX_FILES || ctx.cancel.is_cancelled() {
         return None;
     }
-    let root = hub()
-        .root(&ctx.permissions.project_cwd(), config.max_files)
+    let root = fs::canonicalize(ctx.permissions.project_cwd())
         .inspect_err(|error| skipped("baseline", targets.len(), error))
         .ok()?;
     let keys: Vec<String> = targets
         .iter()
         .filter(|target| fits(target))
-        .filter_map(|target| root.key(target))
+        .filter_map(|target| relative_to(&root, target))
         .collect();
     if keys.is_empty() {
         return None;
     }
     let deadline = deadline(ctx, mode, keys.len())?;
-    let views = read(&root, &keys, deadline)
-        .await
-        .inspect_err(|error| skipped("baseline", keys.len(), error))
-        .ok()?;
+    let views = read(&root, &keys, deadline).await?;
+    let index = (mode == EditFeedback::Symbols)
+        .then(|| {
+            hub()
+                .root(&root, config.max_files)
+                .inspect_err(|error| skipped("baseline", keys.len(), error))
+                .ok()
+        })
+        .flatten();
     Some(Baseline {
         root,
+        index,
         mode,
         keys,
         views,
@@ -113,17 +121,14 @@ impl Baseline {
             return None;
         }
         let deadline = deadline(ctx, self.mode, self.keys.len())?;
-        let after = read(&self.root, &self.keys, deadline)
-            .await
-            .inspect_err(|error| skipped("compare", self.keys.len(), error))
-            .ok()?;
+        let after = read(&self.root, &self.keys, deadline).await?;
         let moved_from: HashMap<String, String> = moves
             .iter()
-            .filter_map(|(from, to)| Some((self.root.key(to)?, self.root.key(from)?)))
+            .filter_map(|(from, to)| {
+                Some((relative_to(&self.root, to)?, relative_to(&self.root, from)?))
+            })
             .collect();
-        let snapshot = (self.mode == EditFeedback::Symbols)
-            .then(|| self.root.snapshot_if_warm())
-            .flatten();
+        let snapshot = self.index.as_ref().and_then(RootHandle::snapshot_if_warm);
         let mut feedback = Feedback::new(self.mode);
         for key in &self.keys {
             let Some(Some(after)) = after.get(key) else {
@@ -156,20 +161,37 @@ fn deadline(ctx: &ToolContext, mode: EditFeedback, files: usize) -> Option<Insta
     Some(Instant::now() + remaining.map_or(budget, |remaining| remaining.min(budget)))
 }
 
+/// Each target parsed from disk, `None` for one that is missing or unparseable, or `None` for all
+/// once `deadline` passes.
 async fn read(
-    root: &RootHandle,
+    root: &Path,
     keys: &[String],
     deadline: Instant,
-) -> Result<HashMap<String, Option<FileView>>, IntelError> {
-    root.refresh(keys.iter().map(Path::new), deadline).await?;
-    let mut views = HashMap::with_capacity(keys.len());
-    for key in keys {
-        views.insert(key.clone(), root.file_view(key, None, deadline).await?);
+) -> Option<HashMap<String, Option<FileView>>> {
+    let root = root.to_path_buf();
+    let keys = keys.to_vec();
+    let files = keys.len();
+    let views = smol::unblock(move || {
+        let mut views = HashMap::with_capacity(keys.len());
+        for key in keys {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let view = fs::read_to_string(root.join(&key))
+                .ok()
+                .and_then(|text| FileView::parse(&key, text));
+            views.insert(key, view);
+        }
+        Some(views)
+    })
+    .await;
+    if views.is_none() {
+        tracing::debug!(files, "edit feedback skipped: over its budget");
     }
-    Ok(views)
+    views
 }
 
-fn skipped(phase: &'static str, files: usize, error: &IntelError) {
+fn skipped(phase: &'static str, files: usize, error: &dyn Display) {
     tracing::debug!(phase, files, %error, "edit feedback skipped");
 }
 
