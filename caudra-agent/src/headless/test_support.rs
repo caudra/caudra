@@ -94,7 +94,7 @@ use crate::worktree::CLOSING_WITHIN;
 use crate::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, AnswerBroker, DoneReason, Envelope,
     EventSender, McpCommand, McpHandle, McpServerStatus, PermissionsConfig, PromptAdmission,
-    QueueItemId, StoredSession, ThinkingConfig, TurnCompleteEvent,
+    QueueItemId, QueuePosition, StoredSession, ThinkingConfig, TurnCompleteEvent,
 };
 
 const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
@@ -143,7 +143,7 @@ pub(super) const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
 
 pub(super) const NO_CONTROL_REPLY: &str = "session control did not reply";
 
-pub(super) fn control_handle() -> (TempDir, InteractiveHandle, Receiver<()>) {
+pub(super) fn control_handle() -> (TempDir, InteractiveHandle, Receiver<QueuePosition>) {
     let temp = TempDir::new().unwrap();
     let state_dir = StateDir::from_path(temp.path().to_path_buf());
     let lease = Arc::new(SessionLease::acquire(&state_dir, session_id()).unwrap());
@@ -1518,7 +1518,7 @@ pub(super) async fn eof(handle: InteractiveHandle) {
         ..
     } = handle;
     drop(open);
-    let _ = cancel_tx.try_send(());
+    let _ = cancel_tx.send(QueuePosition::now());
     task.await;
 }
 

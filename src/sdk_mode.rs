@@ -46,7 +46,8 @@ use caudra_agent::types::{
 };
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, GoalHandle, GoalResult,
-    GoalSnapshot, GoalStatus, GoalVerdict, PermissionsConfig, StoredSession, goal_kickoff_message,
+    GoalSnapshot, GoalStatus, GoalVerdict, PermissionsConfig, QueuePosition, StoredSession,
+    goal_kickoff_message,
 };
 use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, DropTarget,
@@ -2064,7 +2065,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         ..
     } = handle;
     drop(open);
-    let _ = cancel_tx.try_send(());
+    let _ = cancel_tx.send(QueuePosition::now());
     smol::block_on(async {
         task.await;
         pump.await;

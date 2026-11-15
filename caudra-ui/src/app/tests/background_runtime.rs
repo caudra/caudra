@@ -4209,6 +4209,65 @@ fn an_esc_for_a_run_the_session_ended_leaves_its_next_run_going() {
     }));
 }
 
+const PROMPT_AFTER_STOP_CANCELLED: &str =
+    "a prompt sent right after a stop at rest must run, never be cancelled by that stop";
+
+/// A person stops the tab's work at rest and prompts at once. The session's loop, held once it
+/// found no stop waiting, hears the stop only after the prompt was queued, and the prompt runs.
+#[test]
+fn a_prompt_sent_right_after_a_stop_at_rest_runs() {
+    smol::block_on(bounded(async {
+        let hold = Arc::new(PickHold::default());
+        let (mut app, handles, _history, requests, _tab) =
+            live_app_with(false, |tab| tab.pick_hold = Some(Arc::clone(&hold)), |_| {});
+        let (held, release) = hold.arm_claim();
+        // The loop takes this stop at rest, then looks at its queue.
+        app.stop_background_work();
+        held.recv_async().await.unwrap();
+
+        app.stop_background_work();
+        submit(&mut app, &handles, PARENT);
+        assert!(
+            copy_holds(app.runtime_in_process, || runtime_queue(&handles)
+                .sender()
+                .len()
+                == 1)
+            .await,
+            "{PROMPT_AFTER_STOP_CANCELLED}"
+        );
+        release.send(()).unwrap();
+        let asked = futures_lite::future::or(
+            async { Some(requests.recv_async().await.unwrap()) },
+            async {
+                read_until(&mut app, &handles, |envelope| {
+                    at_top_level(envelope)
+                        && matches!(
+                            envelope.event,
+                            AgentEvent::Done { .. } | AgentEvent::Error { .. }
+                        )
+                })
+                .await;
+                None
+            },
+        )
+        .await
+        .expect(PROMPT_AFTER_STOP_CANCELLED);
+        let prompted = mentions(&asked, PARENT);
+        let _ = asked.reply.send(final_response());
+        let reason = loop {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            if at_top_level(&envelope)
+                && let AgentEvent::Done { reason, .. } = envelope.event
+            {
+                break reason;
+            }
+        };
+
+        assert!(prompted, "{PROMPT_AFTER_STOP_CANCELLED}");
+        assert_eq!(reason, DoneReason::EndTurn, "{PROMPT_AFTER_STOP_CANCELLED}");
+    }));
+}
+
 /// Opens a boundary in the tab's session as a profile switch does: in process at once, on a
 /// joined tab's host as it answers.
 fn switch_profile(app: &mut App, handles: &mut AgentHandles) -> TransitionReceipt {

@@ -536,6 +536,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         start_stack: None,
         stopped: None,
         joining: None,
+        pick_hold: None,
     }
 }
 
@@ -1326,6 +1327,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
+    use caudra_agent::headless::PickHold;
     use caudra_agent::prompt::PLAN_MODE_MARKER;
     use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::persist::SessionWriter;
@@ -2367,6 +2369,45 @@ mod tests {
             for answered in client.responses(&[first, waiting]) {
                 assert_eq!(answered["result"]["stopReason"], CANCELLED, "{answered}");
             }
+        });
+    }
+
+    const PROMPT_AFTER_CANCEL_CANCELLED: &str =
+        "a prompt sent right after a cancel of an idle session must run, never be cancelled";
+
+    /// A client that cancels its idle session and prompts at once has the prompt run, though the
+    /// session's loop, held once it found no stop waiting, hears the cancel only after the
+    /// prompt was queued.
+    #[test]
+    fn a_prompt_sent_right_after_an_idle_cancel_runs() {
+        isolated(|| {
+            let hold = Arc::new(PickHold::default());
+            let mut client = Client::serving(|models| {
+                let mut held = params(SELECTED_SPEC, models);
+                held.pick_hold = Some(Arc::clone(&hold));
+                held
+            });
+            client.initialize();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            let (held, release) = hold.arm_claim();
+            // The loop takes this stop at rest, then looks at its queue.
+            client.cancel(&sid);
+            held.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            client.cancel(&sid);
+            script.reply(Reply::Text(REPLY));
+            let mut queued = prompt_params(&sid, PROMPT);
+            queued["_meta"] = json!({"caudra": {META_DELIVERY: DELIVERY_QUEUE}});
+            let prompted = client.request(methods::SESSION_PROMPT, queued);
+            client.until(|frame| frame["method"] == QUEUE_CHANGED);
+            release.send(()).unwrap();
+
+            let answered = client.response(prompted);
+            assert_eq!(
+                answered["result"]["stopReason"], END_TURN,
+                "{PROMPT_AFTER_CANCEL_CANCELLED}: {answered}"
+            );
         });
     }
 

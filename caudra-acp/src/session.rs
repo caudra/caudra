@@ -477,7 +477,7 @@ impl SessionState {
     /// automations until the next prompt.
     fn cancel(&self, connection: ConnectionId) {
         self.stop_turn(true, Some(connection), |handle| {
-            let _ = handle.cancel_tx.try_send(());
+            let _ = handle.stop_work();
         });
     }
 
