@@ -2,6 +2,7 @@
 //! it changed with what became of the session's group work since, and the reads a remote tab
 //! asks of the host's registration. The registration stays the host's: a copy only shows it.
 
+use std::collections::HashSet;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -10,6 +11,7 @@ use arc_swap::ArcSwapOption;
 use caudra_automation::event::WorkOutcome;
 use caudra_config::InboundPolicy;
 use caudra_providers::PeerAudience;
+use caudra_storage::id::CaudraId;
 use caudra_storage::messages::{GroupPolicy, WorkCounts};
 use caudra_storage::sessions::StoredPeerControls;
 use futures_lite::future::{self, Boxed};
@@ -418,11 +420,13 @@ impl WirePeerAnswer {
 }
 
 impl WirePeerRead {
-    /// What `peer` answers, a review's token kept by `keep` under the id it answers.
-    pub async fn answer(
+    /// What `peer` answers, a review's token kept by `keep` under the id it answers. A
+    /// directory leaves out the sessions `hidden` answers, which only a directory reads.
+    pub async fn answer<Hidden: Future<Output = Result<HashSet<CaudraId>, String>>>(
         self,
         peer: &PeerSession,
         keep: impl FnOnce(PeerReviewToken) -> u64,
+        hidden: impl FnOnce() -> Hidden,
     ) -> Result<WirePeerAnswer, String> {
         Ok(match self {
             Self::Review { message_id } => {
@@ -456,11 +460,14 @@ impl WirePeerRead {
                     .project(),
             },
             Self::Directory { named: true } => WirePeerAnswer::Named {
-                peers: peer.list_named().await?,
+                peers: peer.list_named_without(&hidden().await?).await?,
             },
-            Self::Directory { named: false } => WirePeerAnswer::Listed {
-                peers: peer.list().await?,
-            },
+            Self::Directory { named: false } => {
+                let hidden = hidden().await?;
+                let mut peers = peer.list().await?;
+                peers.retain(|peer| !hidden.contains(&peer.session_id));
+                WirePeerAnswer::Listed { peers }
+            }
             Self::OwnedWork => WirePeerAnswer::OwnedWork {
                 work: peer.owned_work().await?,
             },

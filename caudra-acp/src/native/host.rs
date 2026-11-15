@@ -2,7 +2,7 @@
 //! stamps the attachment's controller on it, runs it as a session command, and keeps how each
 //! operation ended so a client whose link dropped can ask.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -129,6 +129,8 @@ pub trait HostIntents: Send + Sync {
     /// Hides the session from the host's other clients while `private`, else shows it again,
     /// once its lease records it.
     fn set_private(&self, private: bool) -> Resolving<()>;
+    /// The sessions the host holds private, which a link never reads of the host's sessions.
+    fn private_sessions(&self) -> Resolving<HashSet<CaudraId>>;
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -1187,14 +1189,19 @@ impl HostRpc {
     }
 
     /// What the session's peer registration answers `read`, read on the link as the host's own
-    /// tab reads it.
+    /// tab reads it, less the sessions the host holds private.
     fn read_peer(&self, read: WirePeerRead) -> Pending {
         let peer = self.chunks.peer();
         let reviews = Arc::clone(&self.reviews);
+        let intents = Arc::clone(&self.intents);
         Box::pin(async move {
             let result = match peer {
                 Some(peer) => read
-                    .answer(&peer, |token| reviews.keep(token))
+                    .answer(
+                        &peer,
+                        |token| reviews.keep(token),
+                        || intents.private_sessions(),
+                    )
                     .await
                     .map(Box::new),
                 None => Err(NO_PEER.to_owned()),
@@ -1978,6 +1985,10 @@ mod tests {
 
         fn set_private(&self, _: bool) -> Resolving<()> {
             ready(Ok(()))
+        }
+
+        fn private_sessions(&self) -> Resolving<HashSet<CaudraId>> {
+            ready(Ok(HashSet::new()))
         }
     }
 

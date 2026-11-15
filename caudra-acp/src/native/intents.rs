@@ -2,6 +2,7 @@
 //! workspace and plugins the node runs the session with, as a TUI running the session itself
 //! resolves what its user does.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use caudra_providers::{DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
+use caudra_storage::sessions::private_sessions;
 use caudra_storage::thinking::StoredThinking;
 use smol::future;
 
@@ -361,6 +363,11 @@ impl HostIntents for NodeIntents {
 
     fn set_private(&self, private: bool) -> Resolving<()> {
         Box::pin(self.session.privacy.clone().set(private))
+    }
+
+    fn private_sessions(&self) -> Resolving<HashSet<CaudraId>> {
+        let storage = self.session.storage.clone();
+        unblocked(move || private_sessions(&storage).map_err(|error| error.to_string()))
     }
 }
 

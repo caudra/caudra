@@ -2147,12 +2147,22 @@ impl PeerSession {
     }
 
     pub async fn list_named(&self) -> Result<Vec<PeerSummary>, String> {
+        self.list_named_without(&HashSet::new()).await
+    }
+
+    /// [`Self::list_named`] without the sessions in `hidden`. A handle another session
+    /// shares stays unlisted all the same, as it addresses no one session.
+    pub async fn list_named_without(
+        &self,
+        hidden: &HashSet<CaudraId>,
+    ) -> Result<Vec<PeerSummary>, String> {
         let mut peers = self.list().await?;
         forget_shared_handles(&mut peers);
         let mut state = lock(&self.0.state);
         state.ensure_open()?;
         peers
             .into_iter()
+            .filter(|peer| !hidden.contains(&peer.session_id))
             .map(|peer| {
                 Ok(PeerSummary {
                     target: state.address(&peer)?,

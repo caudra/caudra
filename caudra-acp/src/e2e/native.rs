@@ -14,7 +14,7 @@ use caudra_agent::mcp::config::{
     McpConfig, McpServerStatus, RawServerConfig, RawStdioFields, RawTransport,
 };
 use caudra_agent::mcp::{McpCommand, McpHandle, start_with_config};
-use caudra_agent::native::WirePeerFrame;
+use caudra_agent::native::{WirePeerAnswer, WirePeerFrame, WirePeerRead};
 use caudra_agent::peers::{PeerDescriptor, PeerHost};
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use caudra_agent::session::NativeSubscription;
@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use smol::{Timer, future};
 use test_case::test_case;
 
-use super::joins::{joined_across_a_link, next_frame};
+use super::joins::{ask, joined_across_a_link, next_frame};
 use super::{
     Host, PRIVATE_DIR_MODE, REQUEST_PERMISSION, Reply, is_response, methods, params, update_kind,
     updates,
@@ -42,7 +42,7 @@ use super::{
 use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::locked;
-use crate::native::WireChannelFrame;
+use crate::native::{WireChannelFrame, WireOperation, WireOutcome};
 use crate::owner::NativeAttachment;
 use crate::server::{
     ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, NO_TABS, Open, SharedMcp, SharedMcpStart,
@@ -61,6 +61,9 @@ const SECOND_SLOT: &str = "Name every variable in camel case.";
 const TAB_DECISION_TIMEOUT_MS: u64 = 4321;
 const MCP_SERVER: &str = "shared";
 const PEER_NAME: &str = "elsewhere";
+const PRIVATE_PEER: &str = "hidden";
+const PRIVATE_PEER_LISTED: &str =
+    "a link's peer directory lists every peer but the sessions the host holds private";
 const NOT_HOSTED: &str = "the host lists a tab's session only while the tab publishes it";
 const HELD_PROMPT: &str = "the tab still holds this";
 const HELD_REPLY: &str = "Held.";
@@ -705,6 +708,78 @@ fn a_link_follows_its_sessions_peer_registration_as_it_changes() {
         assert_ne!(shown, InboundPolicy::Refuse, "{PEER_CHANGE_UNSENT}");
         assert_eq!(refused, Some(Ok(())), "{PEER_CHANGE_UNSENT}");
         assert_eq!(changed, InboundPolicy::Refuse, "{PEER_CHANGE_UNSENT}");
+    });
+}
+
+/// The peers a link reads in the directory of the session it joined, by title, or the reason
+/// the host refused the read.
+fn directory_titles(hub: &mut Channel, named: bool) -> Result<Vec<String>, String> {
+    let read = ask(
+        hub,
+        1,
+        WireOperation::PeerRead {
+            read: WirePeerRead::Directory { named },
+        },
+    );
+    let Ok(WireOutcome::Peer { result }) = read else {
+        return Err(format!("{read:?}"));
+    };
+    let mut titles: Vec<String> = match *result? {
+        WirePeerAnswer::Named { peers } => peers.into_iter().map(|peer| peer.title).collect(),
+        WirePeerAnswer::Listed { peers } => peers.into_iter().map(|peer| peer.name).collect(),
+        answer => return Err(format!("{answer:?}")),
+    };
+    titles.sort();
+    Ok(titles)
+}
+
+/// R-CPRIVATE: a link reading the peer directory of the session it joined never sees a
+/// session the host holds private, and sees every other peer.
+#[test_case(true; "named")]
+#[test_case(false; "listed")]
+fn a_link_s_peer_directory_leaves_out_private_sessions(named: bool) {
+    super::isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            messaging(params(SELECTED_SPEC, models))
+        });
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
+            .tempdir()
+            .unwrap();
+        let peers = Arc::new(PeerHost::start_in(directory.path().into(), Arc::default()).unwrap());
+        let tab = TabParams {
+            peer_host: Some(Arc::clone(&peers)),
+            ..TabParams::default()
+        };
+        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let private = CaudraId::generate();
+        let _private_lease =
+            SessionLease::acquire_private(&StateDir::resolve().unwrap(), private, true).unwrap();
+        let _registrations = [
+            peers
+                .register(peer(CaudraId::generate(), cwd.clone()))
+                .unwrap(),
+            peers
+                .register(PeerDescriptor {
+                    name: PRIVATE_PEER.into(),
+                    ..peer(private, cwd)
+                })
+                .unwrap(),
+        ];
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &attachment, None);
+        next_peer_inbound(&mut hub);
+
+        let titles = directory_titles(&mut hub, named);
+        drop((hub, running));
+        host.shutdown();
+
+        assert_eq!(
+            titles,
+            Ok(vec![PEER_NAME.to_owned()]),
+            "{PRIVATE_PEER_LISTED}"
+        );
     });
 }
 

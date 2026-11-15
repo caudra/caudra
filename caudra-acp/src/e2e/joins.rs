@@ -578,7 +578,7 @@ pub(super) fn next_frame(hub: &mut Channel) -> WireChannelFrame {
 
 /// Asks `operation` as operation `op` over `hub`, answering what the host replied, past
 /// whatever frames came first.
-fn ask(hub: &mut Channel, op: u64, operation: WireOperation) -> WireResult {
+pub(super) fn ask(hub: &mut Channel, op: u64, operation: WireOperation) -> WireResult {
     let op = OperationId(op);
     smol::block_on(write_frame(hub, &WireRequest { op, operation })).unwrap();
     loop {
