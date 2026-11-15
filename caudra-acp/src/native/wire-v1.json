@@ -3,6 +3,7 @@
     { "snapshot": { "sequence": 1, "epoch": 0 } },
     { "frame": { "sequence": 2, "epoch": 0 } },
     { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } },
+    { "reply_part": { "length": 46, "text": "{\"op\": 1, \"result\": " } },
     {
       "report": {
         "sequence": 1,
@@ -37,6 +38,12 @@
     { "type": "revert", "item_id": "CGw4ifARhGjBNex5waXix", "mode": "both" },
     { "type": "unrevert" },
     { "type": "fork", "item_id": null },
+    {
+      "type": "clear_and_implement",
+      "target": { "Local": "/projects/feature/plan.md" },
+      "content": "1. Rename foo to bar.",
+      "header": "Implement the plan from `/projects/feature/plan.md`."
+    },
     { "type": "transition", "transition": { "type": "profile", "name": "review" } },
     {
       "type": "aside_start",
@@ -191,6 +198,7 @@
       "draft": { "text": "the prompt", "images": [], "paste_ranges": [] },
       "warning": null
     },
+    { "type": "implemented", "session": "CGw4ifARhGjBNex5waXiz", "warning": null },
     { "type": "transitioned", "boundary_run_id": 3, "rewrite_generation": 1 },
     { "type": "aside", "admission": { "type": "busy" } },
     { "type": "goal", "admission": { "type": "pending" } },

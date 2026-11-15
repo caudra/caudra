@@ -358,6 +358,13 @@ pub enum WireOperation {
     Fork {
         item_id: Option<CaudraId>,
     },
+    /// Starts the plan `target` names in a fresh session the host runs, as a tab's Clear and
+    /// implement does in process. The session keeps running.
+    ClearAndImplement {
+        target: PlanTarget,
+        content: String,
+        header: String,
+    },
     Transition {
         transition: WireTransition,
     },
@@ -773,6 +780,10 @@ pub enum WireOutcome {
     Forked {
         session: CaudraId,
         draft: Option<WireDraft>,
+        warning: Option<String>,
+    },
+    Implemented {
+        session: CaudraId,
         warning: Option<String>,
     },
     Transitioned {

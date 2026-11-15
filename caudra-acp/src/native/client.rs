@@ -19,12 +19,12 @@ use flume::{Receiver, Sender};
 use smol::future;
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::channel::WireChannelFrame;
+use super::channel::{ReplyParts, WireChannelFrame};
 use super::peer::HostPeer;
 use super::proxy::{RemoteControl, queue_operation};
 use super::rpc::{
     OperationId, WireChunk, WireControlError, WireOperation, WireOutcome, WireQueueOutcome,
-    WireRead, WireRequest, WireResult,
+    WireRead, WireReply, WireRequest, WireResult,
 };
 use super::tasks::HostTasks;
 use crate::locked;
@@ -273,6 +273,9 @@ pub async fn attach(
             .deliver(report)
             .map_err(|error| error.to_string())?;
     }
+    tab_reports
+        .restore_run(&copy.events().snapshot(), copy.tab())
+        .map_err(|error| error.to_string())?;
     let events = copy.events().subscribe_envelopes();
     let session_id = events.snapshot.session_id.ok_or(NO_SESSION)?;
     let host_tasks = Arc::new(HostTasks::new(Arc::clone(&asking)));
@@ -409,13 +412,29 @@ async fn read_frames(
     requests: EndsRequests,
     queue: CopiedQueue,
 ) {
+    let mut parts = ReplyParts::default();
+    let answer = |reply: WireReply| {
+        queue.replied(reply.op.0, admitted(&reply.result));
+        requests.0.replied(reply.op, reply.result);
+    };
     loop {
         let downstream = match read_frame::<WireChannelFrame>(&mut input).await {
             Ok(Some(WireChannelFrame::Reply(reply))) => {
-                queue.replied(reply.op.0, admitted(&reply.result));
-                requests.0.replied(reply.op, reply.result);
+                answer(reply);
                 continue;
             }
+            Ok(Some(WireChannelFrame::ReplyPart(part))) => match parts.join(part) {
+                Ok(joined) => {
+                    if let Some(reply) = joined {
+                        answer(reply);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "a native host sent a reply the client cannot read");
+                    break;
+                }
+            },
             Ok(Some(WireChannelFrame::Queue(frame))) => {
                 Downstream::Queue(queue.read_listing(), frame.get().as_bytes().to_vec())
             }
@@ -495,10 +514,11 @@ async fn follow(
             None => break,
         };
         let taken: Result<(), MirrorError> = match frame {
-            Downstream::Snapshot(snapshot) => {
-                copy.resync(&snapshot, &reader).await.map_err(Into::into)
-            }
-            Downstream::Frame(frame) => copy.take(&frame, &reader).await,
+            Downstream::Snapshot(snapshot) => copy
+                .resync(&snapshot, &reader, &tab_reports)
+                .await
+                .map_err(Into::into),
+            Downstream::Frame(frame) => copy.take(&frame, &reader, &tab_reports).await,
             Downstream::Report(frame) => copy
                 .report(*frame)
                 .map_or(Ok(()), |report| tab_reports.deliver(report))
@@ -614,7 +634,10 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::native::rpc::WirePermissionAnswer;
+    use crate::native::backlog::reply_bytes;
+    use crate::native::channel::reply_frames;
+    use crate::native::rpc::{WireDraft, WirePermissionAnswer};
+    use caudra_agent::native::NATIVE_FRAME_BYTES;
 
     const RESENT: &str = "a request whose channel ended must never be sent again";
     const REQUEST_ID: &str = "request-1";
@@ -626,6 +649,10 @@ mod tests {
     const CLICKED_BUFFER: u64 = 7;
     const CLICKED_ROW: usize = 3;
     const ACTION_UNSENT: &str = "a copied buffer's action must go to the host as a buffer action";
+    const ESCAPED_LINE: &str = "a \"quoted\" line\n";
+    const FRAMES_OVER: usize = 3;
+    const UNFITTED: &str = "every frame of a reply must fit the frame cap";
+    const UNJOINED: &str = "a reply sent in parts must reach its asker whole";
 
     fn permission_answer() -> WireOperation {
         WireOperation::PermissionAnswer {
@@ -744,6 +771,50 @@ mod tests {
 
         let outcome = smol::block_on(asking.outcome());
         assert!(matches!(outcome, Ok(WireOutcome::Done)), "{outcome:?}");
+    }
+
+    /// FU-NATIVEBOUNDS: a reply whose frame would be over the cap goes out in parts that each
+    /// fit, and its asker hears it whole.
+    #[test]
+    fn a_reply_over_the_frame_cap_reaches_its_asker_in_frames_that_fit() {
+        let (requests, sent) = Requests::unserved();
+        let asking = requests.submit(WireOperation::Compact).unwrap();
+        let op = sent.try_recv().unwrap().op;
+        let outcome = WireOutcome::QueueDraft {
+            draft: Some(WireDraft {
+                text: ESCAPED_LINE.repeat(NATIVE_FRAME_BYTES / ESCAPED_LINE.len() * FRAMES_OVER),
+                images: Vec::new(),
+                paste_ranges: Vec::new(),
+            }),
+        };
+        let reply = WireReply {
+            op,
+            result: Ok(outcome.clone()),
+        };
+
+        let frames = reply_frames(reply.clone(), reply_bytes(&reply)).unwrap();
+        let mut wire = Vec::new();
+        for frame in &frames {
+            smol::block_on(write_frame(&mut wire, frame)).unwrap();
+        }
+        let (downstream, _) = flume::unbounded();
+        smol::block_on(read_frames(
+            wire.as_slice(),
+            downstream,
+            EndsRequests(Arc::clone(&requests)),
+            CopiedQueue::default(),
+        ));
+        let heard = smol::block_on(asking.outcome());
+
+        let sizes: Vec<usize> = frames
+            .iter()
+            .map(|frame| serde_json::to_vec(frame).unwrap().len())
+            .collect();
+        assert!(
+            sizes.len() > 1 && sizes.iter().all(|size| *size <= NATIVE_FRAME_BYTES),
+            "{UNFITTED}: {sizes:?}"
+        );
+        assert_eq!(heard.ok(), Some(outcome), "{UNJOINED}");
     }
 
     #[test]

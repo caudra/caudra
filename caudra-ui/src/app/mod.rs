@@ -8690,20 +8690,25 @@ impl App {
 
     /// The session a Clear-and-Implement starts takes the plan over. A remote
     /// one is copied, and a failed copy still lets the run start: its message
-    /// holds the plan.
-    pub(crate) fn adopt_plan(&mut self, handoff: &PlanHandoff) {
-        self.state.plan = match &handoff.target {
-            PlanTarget::Local(path) => PlanState::Drafting(path.clone()),
+    /// holds the plan. Answers why the copy failed, which it flashes.
+    pub(crate) fn adopt_plan(&mut self, handoff: &PlanHandoff) -> Option<String> {
+        let (plan, warning) = match &handoff.target {
+            PlanTarget::Local(path) => (PlanState::Drafting(path.clone()), None),
             PlanTarget::Remote(_) => {
                 match self.create_remote_plan(self.state.session.id, &handoff.content) {
-                    Ok(reference) => PlanState::RemoteDrafting(reference),
-                    Err(error) => {
-                        self.flash(format!("{PLAN_COPY_FAILED}: {error}"));
-                        PlanState::None
-                    }
+                    Ok(reference) => (PlanState::RemoteDrafting(reference), None),
+                    Err(error) => (
+                        PlanState::None,
+                        Some(format!("{PLAN_COPY_FAILED}: {error}")),
+                    ),
                 }
             }
         };
+        self.state.plan = plan;
+        if let Some(warning) = &warning {
+            self.flash(warning.clone());
+        }
+        warning
     }
 
     /// A Clear-and-Implement builds the handoff before the session is

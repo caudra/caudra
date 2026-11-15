@@ -29,7 +29,8 @@ use super::payload::{WireLarge, WireSelectedMode, WireValueChunk, WireValueRef};
 use super::peer::{CopiedPeer, RemotePeerHost};
 use super::queue::CopiedQueue;
 use super::report::{
-    WireAdopted, WireRunStarted, WireTabReport, WireTabReportFrame, WireTabSections,
+    TabReportChannels, WireAdopted, WireRunStarted, WireTabReport, WireTabReportFrame,
+    WireTabSections,
 };
 use super::snapshot::{WireBoundaryFrame, WireQueueFrame, WireSnapshot, WireTaskQueue};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
@@ -146,7 +147,7 @@ impl SessionCopy {
             decoder: NativeDecoder::default(),
             buffers: CopiedBuffers::default(),
         };
-        copy.install(snapshot, reader).await?;
+        copy.install(snapshot, reader, None).await?;
         Ok(copy)
     }
 
@@ -201,7 +202,12 @@ impl SessionCopy {
     }
 
     /// Takes the frame after the last one taken: publishes its event, or installs its boundary.
-    pub async fn take(&mut self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), MirrorError> {
+    pub async fn take(
+        &mut self,
+        frame: &[u8],
+        reader: &dyn HeldReader,
+        reports: &TabReportChannels,
+    ) -> Result<(), MirrorError> {
         let frame = self.decoder.decode_held(resolve(frame, reader).await?)?;
         let sequence = match &frame {
             StreamFrame::Event(event) => event.sequence,
@@ -214,7 +220,10 @@ impl SessionCopy {
             });
         }
         match frame {
-            StreamFrame::Boundary(boundary) => self.install(boundary.snapshot, reader).await?,
+            StreamFrame::Boundary(boundary) => {
+                self.install(boundary.snapshot, reader, Some(reports))
+                    .await?
+            }
             StreamFrame::Event(event) => {
                 if let Some(mut envelope) = event.envelope {
                     read_values(&mut envelope.event, reader).await?;
@@ -430,20 +439,28 @@ impl SessionCopy {
         &mut self,
         snapshot: &[u8],
         reader: &dyn HeldReader,
+        reports: &TabReportChannels,
     ) -> Result<(), NativeError> {
         let WireBoundaryFrame { snapshot } = boundary(snapshot, reader).await?;
-        self.install(snapshot, reader).await
+        self.install(snapshot, reader, Some(reports)).await
     }
 
     async fn install(
         &mut self,
         snapshot: WireSnapshot,
         reader: &dyn HeldReader,
+        reports: Option<&TabReportChannels>,
     ) -> Result<(), NativeError> {
         let WireSnapshot { session, host, tab } = snapshot;
         let history = read_transcript(host.transcript, reader).await?;
         let sequence = session.sequence;
         let session = SessionSnapshot::from_wire(session)?;
+        if let Some(reports) = reports {
+            reports.restore_run(&session, &tab)?;
+        }
+        for envelope in session.state.running_buffers.envelopes() {
+            self.buffers.follow(&envelope.event);
+        }
         let execution_mode = AgentMode::from_wire(host.execution_mode.clone())?;
         self.shares.history.store(Arc::new(history));
         self.shares
@@ -611,6 +628,7 @@ async fn read_transcript_after(
 mod tests {
     use std::time::Duration;
 
+    use caudra_automation::event::StartedBy;
     use caudra_providers::{HistoryItem, Message, expand_message};
     use futures_lite::future;
     use test_case::test_case;
@@ -624,9 +642,10 @@ mod tests {
     use crate::native::report::WireStopLatch;
     use crate::native::snapshot::tests::{host_sections, tab_sections};
     use crate::native::stream::{BoundarySections, NativeEncoder};
+    use crate::native::{BufferFeed, RemoteClick};
     use crate::session::{NETWORK_BUDGET_BYTES, RemoteEvent, RemoteSubscription, SessionEvent};
     use crate::tools::NullProvider;
-    use crate::types::AgentEvent;
+    use crate::types::{AgentEvent, SharedBuf, SnapshotLine};
 
     const RUN: u64 = 3;
     const BOUNDARY_RUN: u64 = 9;
@@ -651,6 +670,71 @@ mod tests {
     const RUN_MODE_UNCOPIED: &str = "a copy must execute in the mode its host's run started in";
     const ADOPTION_UNCOPIED: &str =
         "a copy must put in force what its host adopted, and read settled after";
+    const CLICKED_ROW: usize = 2;
+    const RUNNING_UNCOPIED: &str = "a copy must hold the buffers its snapshot carried";
+    const RUNNING_STALE: &str = "a copy must take the updates of a buffer its snapshot carried";
+    const RUNNING_UNSERVED: &str =
+        "a copy must send the click of a buffer its snapshot carried to its host";
+    const RUN_START_LOST: &str =
+        "a resync must restore an active run once and never a finished run";
+
+    #[test_case(false, false; "missed_start")]
+    #[test_case(false, true; "already_running")]
+    #[test_case(true, false; "already_finished")]
+    fn a_resync_restores_only_the_active_run(finished: bool, heard: bool) {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        let reports = TabReportChannels::default();
+        let starts = reports.run_starts.subscribe();
+        let run = WireRunStarted {
+            run_id: RUN,
+            running_for: Duration::ZERO,
+            automatic: false,
+            started_by: Some(StartedBy::User),
+            closes_interruption: false,
+            task_event_ids: Vec::new(),
+            workflow_events: Vec::new(),
+            automation_events: Vec::new(),
+            mode: Some(AgentMode::Build.project()),
+        };
+        if heard {
+            reports
+                .deliver(WireTabReport::RunStarted(run.clone()))
+                .unwrap();
+            assert_eq!(starts.try_recv().unwrap().run_id, RUN);
+        }
+        if finished {
+            session.publish(
+                samples()
+                    .into_iter()
+                    .find(|event| matches!(event, AgentEvent::Done { .. }))
+                    .unwrap(),
+            );
+        }
+        let host = Host {
+            history: Arc::clone(&session.link.history),
+            large: false,
+        };
+        let snapshot = WireBoundaryFrame {
+            snapshot: WireSnapshot::new(
+                &session.hub.snapshot(),
+                host.host(),
+                WireTabSections {
+                    run_started: Some(run),
+                    ..host.tab()
+                },
+            ),
+        };
+        let frame = serde_json::to_vec(&snapshot).unwrap();
+        future::block_on(copy.resync(&frame, &session.link, &reports)).unwrap();
+        assert_eq!(
+            starts.try_recv().ok().map(|run| run.run_id),
+            (!finished && !heard).then_some(RUN),
+            "{RUN_START_LOST}"
+        );
+        future::block_on(copy.resync(&frame, &session.link, &reports)).unwrap();
+        assert!(starts.is_empty(), "{RUN_START_LOST}");
+    }
 
     struct Host {
         history: SharedHistory,
@@ -765,7 +849,7 @@ mod tests {
 
         fn take_all(&self, copy: &mut SessionCopy) -> Result<(), MirrorError> {
             for frame in self.frames() {
-                future::block_on(copy.take(&frame, &self.link))?;
+                future::block_on(copy.take(&frame, &self.link, &TabReportChannels::default()))?;
             }
             Ok(())
         }
@@ -1023,7 +1107,8 @@ mod tests {
         session.publish(AgentEvent::TextDelta { text: SAID.into() });
         session.publish(AgentEvent::TextDelta { text: SAID.into() });
         let frames = session.frames();
-        let taken = future::block_on(copy.take(&frames[1], &session.link));
+        let taken =
+            future::block_on(copy.take(&frames[1], &session.link, &TabReportChannels::default()));
         assert!(
             matches!(
                 taken,
@@ -1111,6 +1196,79 @@ mod tests {
                 _ => false,
             },
             "{taken:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct Clicks(Mutex<Vec<(u64, usize)>>);
+
+    impl BufferHost for Clicks {
+        fn act(&self, buffer_id: u64, _: &str, row: usize) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((buffer_id, row));
+        }
+    }
+
+    /// FU-ATTACHBUFFERS: a copy opened while a buffer runs holds a copy of it, which takes the
+    /// buffer's later updates and sends its click to the host that serves the copy, as a copy
+    /// taken from the buffer's event does.
+    #[test]
+    fn a_copy_opened_while_a_buffer_runs_follows_it() {
+        let session = Session::new(false);
+        let buffer = Arc::new(SharedBuf::new());
+        buffer.set_click(Arc::new(()));
+        session.publish(AgentEvent::LiveToolBuf {
+            id: TOOL_ID.into(),
+            body: Arc::clone(&buffer),
+        });
+        let snapshot = session
+            .link
+            .encoder
+            .snapshot_frame(&session.hub.snapshot())
+            .unwrap();
+        let mut copy = future::block_on(SessionCopy::open(
+            &snapshot,
+            &session.link,
+            shown(),
+            PathLocks::fresh(),
+        ))
+        .unwrap();
+        let clicks = Arc::new(Clicks::default());
+        copy.serve_buffers(Arc::clone(&clicks) as Arc<dyn BufferHost>);
+        let mut feed = BufferFeed::resume(Arc::clone(&buffer), &buffer.project());
+
+        buffer.append(SnapshotLine::plain(SAID.into()));
+        let update = serde_json::to_vec(&feed.update().expect("the buffer moved")).unwrap();
+        future::block_on(copy.buffer(&update, &session.link)).unwrap();
+        let copied = copy
+            .events()
+            .snapshot()
+            .state
+            .running_buffers
+            .envelopes()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::LiveToolBuf { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect(RUNNING_UNCOPIED);
+        let clicked = copied
+            .click()
+            .and_then(|click| click.downcast::<RemoteClick>().ok())
+            .is_some_and(|click| click.click(CLICKED_ROW));
+
+        assert_eq!(copied.id(), buffer.id(), "{RUNNING_UNCOPIED}");
+        assert_eq!(
+            *copied.state().lines,
+            *buffer.state().lines,
+            "{RUNNING_STALE}"
+        );
+        assert!(clicked, "{RUNNING_UNSERVED}");
+        assert_eq!(
+            *clicks.0.lock().unwrap_or_else(PoisonError::into_inner),
+            [(buffer.id(), CLICKED_ROW)],
+            "{RUNNING_UNSERVED}"
         );
     }
 }

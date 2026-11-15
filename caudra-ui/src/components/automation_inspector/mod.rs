@@ -539,6 +539,8 @@ struct PendingOpen {
 }
 
 pub struct AutomationInspector {
+    #[cfg(test)]
+    pub(crate) fixed_now: Option<i64>,
     open: bool,
     /// Opened while the runtime still boots: the focus it opens on once the runtime booted.
     booting: Option<PendingOpen>,
@@ -593,8 +595,18 @@ pub struct AutomationInspector {
 }
 
 impl AutomationInspector {
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.fixed_now {
+            return now;
+        }
+        now_ms()
+    }
+
     pub fn new() -> Self {
         Self {
+            #[cfg(test)]
+            fixed_now: None,
             open: false,
             booting: None,
             state: Arc::default(),
@@ -1549,7 +1561,7 @@ impl AutomationInspector {
     }
 
     fn copy(&self, runs: &[RunSnapshot]) -> AutomationAction {
-        let now = now_ms();
+        let now = self.now_ms();
         match self.copy_source(self.cursor_item().as_ref()) {
             Some(Copied::Firing(firing, detail)) => {
                 AutomationAction::Copy(trace::markdown(firing, detail, now, runs))
@@ -1876,7 +1888,7 @@ impl AutomationInspector {
     }
 
     fn items(&self) -> Vec<Item> {
-        self.body(now_ms(), None, &[])
+        self.body(self.now_ms(), None, &[])
             .items
             .into_iter()
             .map(|(item, _)| item)
@@ -1992,7 +2004,7 @@ impl AutomationInspector {
     fn render_list(&mut self, frame: &mut Frame, area: Rect) {
         grab_scope!("automation_inspector_list", area);
         let t = theme::current();
-        let now = now_ms();
+        let now = self.now_ms();
         let filter = self.filter.text();
         let entries = list::entries(&self.state, &self.sessions, &filter);
         let hint = if self.booting.is_some() {
@@ -2079,7 +2091,7 @@ impl AutomationInspector {
     fn render_body(&mut self, frame: &mut Frame, area: Rect, runs: &[RunSnapshot]) {
         grab_scope!("automation_inspector_body", area);
         let cursor = (self.pane == Pane::Detail).then_some(self.cursor);
-        let body = self.body(now_ms(), cursor, runs);
+        let body = self.body(self.now_ms(), cursor, runs);
         let rows = visual_rows(&body.lines, area.width);
         self.scroll.update_dimensions(rows.total, area.height);
         self.item_rows = body

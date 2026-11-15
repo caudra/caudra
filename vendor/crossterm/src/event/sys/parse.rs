@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
-use std::io;
+#[cfg(unix)]
+use std::mem;
 use std::time::{Duration, Instant};
+use std::{io, iter};
 
 use crate::event::{
     ColorScheme, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
@@ -19,6 +21,7 @@ const KITTY_GRAPHICS_OK: &[u8] = b"OK";
 const HOST_MESSAGE_PREFIX: &[u8] = b"\x1b]9999;";
 const GRAPHICS_QUERY_BYTE_LIMIT: usize = 64 * 1024;
 const APC_RECOVERY_TIMEOUT: Duration = Duration::from_millis(250);
+const TERMINAL_STRING_PREFIXES: &[&[u8]] = &[b"\x1b]11;", b"\x1bP0$r", b"\x1bP1$r"];
 
 // Event parsing
 //
@@ -2181,6 +2184,7 @@ pub(crate) struct Parser {
     discarding_osc: bool,
     discarding_csi: Option<CsiDiscard>,
     program_status_query: bool,
+    terminal_query: bool,
     graphics_query: bool,
     graphics_query_bytes: usize,
     apc_deadline: Option<Instant>,
@@ -2209,6 +2213,7 @@ impl Default for Parser {
             discarding_osc: false,
             discarding_csi: None,
             program_status_query: false,
+            terminal_query: false,
             graphics_query: false,
             graphics_query_bytes: 0,
             apc_deadline: None,
@@ -2217,6 +2222,26 @@ impl Default for Parser {
 }
 
 impl Parser {
+    #[cfg(unix)]
+    pub(crate) fn set_terminal_query(&mut self, enabled: bool) {
+        self.terminal_query = enabled;
+        if !enabled {
+            if TERMINAL_STRING_PREFIXES
+                .iter()
+                .any(|prefix| self.buffer.starts_with(prefix))
+            {
+                self.buffer.clear();
+                self.discarding_osc = false;
+            } else if self.buffer.starts_with(b"\x1b]") || self.buffer.starts_with(b"\x1bP") {
+                let buffered = mem::take(&mut self.buffer);
+                self.advance(&buffered, false);
+            }
+            if let Some(event) = self.flush_buffer() {
+                self.internal_events.push_back(event);
+            }
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn set_program_status_query(&mut self, enabled: bool) {
         self.program_status_query = enabled;
@@ -2248,25 +2273,32 @@ impl Parser {
         }
     }
 
-    /// Bytes held as the start of a host message that the latest byte turned
-    /// into something else were typed: Alt+`]`, then the digits. The latest
+    /// Bytes held as the start of a terminal string that the latest byte turned
+    /// into something else were typed: the Alt key, then the held text. The latest
     /// byte stays buffered to parse on its own.
-    fn release_diverged_host_prefix(&mut self) {
+    fn release_diverged_string_prefix(&mut self) {
         let Some((latest, held)) = self.buffer.split_last() else {
             return;
         };
-        if !(2..HOST_MESSAGE_PREFIX.len()).contains(&held.len())
-            || !HOST_MESSAGE_PREFIX.starts_with(held)
-            || HOST_MESSAGE_PREFIX.starts_with(&self.buffer)
+        let prefixes = iter::once(&HOST_MESSAGE_PREFIX).chain(
+            TERMINAL_STRING_PREFIXES
+                .iter()
+                .filter(|_| self.terminal_query),
+        );
+        if held.len() < 2
+            || !prefixes
+                .clone()
+                .any(|prefix| held.len() < prefix.len() && prefix.starts_with(held))
+            || prefixes
+                .clone()
+                .any(|prefix| prefix.starts_with(&self.buffer))
         {
             return;
         }
         let latest = *latest;
-        self.internal_events
-            .push_back(InternalEvent::Event(Event::Key(KeyEvent::new(
-                KeyCode::Char(']'),
-                KeyModifiers::ALT,
-            ))));
+        if let Ok(Some(event)) = parse_event(&held[..2], false) {
+            self.internal_events.push_back(event);
+        }
         for digit in &held[2..] {
             self.internal_events
                 .push_back(InternalEvent::Event(Event::Key(
@@ -2345,7 +2377,15 @@ impl Parser {
             }
 
             if !self.program_status_query {
-                self.release_diverged_host_prefix();
+                self.release_diverged_string_prefix();
+            }
+            if self.terminal_query
+                && self.buffer.len() >= 2
+                && TERMINAL_STRING_PREFIXES.iter().any(|prefix| {
+                    self.buffer.len() < prefix.len() && prefix.starts_with(&self.buffer)
+                })
+            {
+                continue;
             }
             if !self.graphics_query
                 && self.buffer.len() == KITTY_GRAPHICS_REPLY_PREFIX.len()
@@ -2367,16 +2407,19 @@ impl Parser {
             }
             let osc_reply =
                 !host_message && self.program_status_query && self.buffer.starts_with(b"\x1b]");
+            let terminal_prefix = TERMINAL_STRING_PREFIXES
+                .iter()
+                .find(|prefix| self.terminal_query && self.buffer.starts_with(prefix));
             if self.buffer == b"\x1b_" {
                 self.apc_deadline.get_or_insert(now + APC_RECOVERY_TIMEOUT);
                 continue;
             }
             let apc_reply = (self.graphics_query && self.buffer.starts_with(b"\x1b_"))
                 || self.buffer.starts_with(KITTY_GRAPHICS_REPLY_PREFIX);
-            if (host_message || osc_reply || apc_reply)
+            if (host_message || osc_reply || apc_reply || terminal_prefix.is_some())
                 && (self.discarding_osc || self.buffer.len() > OSC_SEQUENCE_LIMIT)
             {
-                self.discarding_osc = if apc_reply {
+                self.discarding_osc = if apc_reply || self.buffer.starts_with(b"\x1bP") {
                     !self.buffer.ends_with(b"\x1b\\")
                 } else {
                     !osc_terminated(&self.buffer)
@@ -2384,6 +2427,8 @@ impl Parser {
                 if self.discarding_osc {
                     self.buffer.truncate(if host_message {
                         HOST_MESSAGE_PREFIX.len()
+                    } else if let Some(prefix) = terminal_prefix {
+                        prefix.len()
                     } else if apc_reply {
                         KITTY_GRAPHICS_REPLY_PREFIX.len()
                     } else {
@@ -2401,6 +2446,18 @@ impl Parser {
 
             let event = if host_message {
                 parse_host_message(&self.buffer)
+            } else if terminal_prefix.is_some() {
+                let ended = if self.buffer.starts_with(b"\x1b]") {
+                    osc_terminated(&self.buffer)
+                } else {
+                    self.buffer.ends_with(b"\x1b\\")
+                };
+                Ok(ended.then(|| InternalEvent::TerminalReply(self.buffer.clone())))
+            } else if self.terminal_query
+                && self.buffer.ends_with(b"t")
+                && (self.buffer.starts_with(b"\x1b[4;") || self.buffer.starts_with(b"\x1b[6;"))
+            {
+                Ok(Some(InternalEvent::TerminalReply(self.buffer.clone())))
             } else if osc_reply {
                 parse_osc(&self.buffer)
             } else if apc_reply {
@@ -2408,7 +2465,7 @@ impl Parser {
             } else {
                 parse_event(
                     &self.buffer,
-                    more || self.program_status_query || self.graphics_query,
+                    more || self.program_status_query || self.graphics_query || self.terminal_query,
                 )
             };
             match event {
@@ -2418,14 +2475,21 @@ impl Parser {
                     && !matches!(
                         &event,
                         Ok(Some(
-                            InternalEvent::Event(Event::Mouse(_)) | InternalEvent::CellSize(..)
+                            InternalEvent::Event(Event::Mouse(_))
+                                | InternalEvent::CellSize(..)
+                                | InternalEvent::TerminalReply(_)
                         ))
                     ) =>
                 {
                     self.discarding_csi = Some(CsiDiscard::AssociatedText);
                     self.buffer.clear();
                 }
-                Ok(Some(ie)) => {
+                Ok(Some(mut ie)) => {
+                    if self.terminal_query
+                        && matches!(ie, InternalEvent::Event(Event::ColorSchemeChanged(_)))
+                    {
+                        ie = InternalEvent::TerminalReply(self.buffer.clone());
+                    }
                     if self.graphics_query
                         || !matches!(
                             ie,
@@ -2467,26 +2531,32 @@ impl Parser {
     /// the remaining bytes can be completed by subsequent input.
     #[allow(dead_code)]
     pub(crate) fn flush(&mut self) {
+        if let Some(event) = self.flush_buffer() {
+            self.internal_events.push_front(event);
+        }
+    }
+
+    fn flush_buffer(&mut self) -> Option<InternalEvent> {
         if self.apc_deadline.is_some() {
-            return;
+            return None;
         }
         if self.buffer.is_empty() || self.buffer.starts_with(HOST_MESSAGE_PREFIX) {
-            return;
+            return None;
         }
         match parse_event(&self.buffer, false) {
             Ok(Some(ie)) => {
-                // Prepend so the ESC appears before any non-key events that were
-                // push_back'd during the same batch.
-                self.internal_events.push_front(ie);
                 self.buffer.clear();
+                Some(ie)
             }
             Ok(None) => {
                 // The sequence is genuinely incomplete even without more input (e.g.
                 // ESC + [ mid-CSI).  Leave the buffer alone; the next VT advance
                 // will continue accumulating bytes.
+                None
             }
             Err(_) => {
                 self.buffer.clear();
+                None
             }
         }
     }
@@ -2535,6 +2605,68 @@ mod color_scheme_tests {
 
     const DARK_REPORT: &[u8] = b"\x1b[?997;1n";
     const LIGHT_REPORT: &[u8] = b"\x1b[?997;2n";
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_query_keeps_trailing_escape_after_queued_input() {
+        let mut parser = Parser::default();
+        parser.set_terminal_query(true);
+        parser.advance(b"a\x1b", false);
+        parser.set_terminal_query(false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            vec![
+                InternalEvent::Event(Event::Key(KeyCode::Char('a').into())),
+                InternalEvent::Event(Event::Key(KeyCode::Esc.into())),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(b"\xe7", b"\x95\x8c", Event::Key(KeyCode::Char('界').into()); "utf8")]
+    #[test_case(b"\x1b[", b"D", Event::Key(KeyCode::Left.into()); "arrow")]
+    fn terminal_query_keeps_partial_keys(before: &[u8], after: &[u8], expected: Event) {
+        let mut parser = Parser::default();
+        parser.set_terminal_query(true);
+        parser.advance(before, false);
+        parser.set_terminal_query(false);
+        parser.advance(after, false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            vec![InternalEvent::Event(expected)]
+        );
+    }
+
+    #[cfg(all(unix, feature = "bracketed-paste"))]
+    #[test]
+    fn terminal_query_keeps_an_unfinished_paste() {
+        let mut parser = Parser::default();
+        parser.set_terminal_query(true);
+        parser.advance(b"\x1b[200~first", false);
+        parser.set_terminal_query(false);
+        parser.advance(b" second\x1b[201~", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            vec![InternalEvent::Event(Event::Paste("first second".into()))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(b"\x1b]11x"; "diverged_osc")]
+    #[test_case(b"\x1bP1$x"; "diverged_dcs")]
+    #[test_case(b"\x1b]1"; "incomplete_osc_prefix")]
+    #[test_case(b"\x1bP1$"; "incomplete_dcs_prefix")]
+    fn terminal_query_releases_non_reply_prefixes(input: &[u8]) {
+        let mut ordinary = Parser::default();
+        ordinary.advance(input, false);
+        let mut probing = Parser::default();
+        probing.set_terminal_query(true);
+        for byte in input {
+            probing.advance(&[*byte], false);
+        }
+        probing.set_terminal_query(false);
+        assert_eq!(probing.collect::<Vec<_>>(), ordinary.collect::<Vec<_>>());
+    }
 
     #[test_case(DARK_REPORT, ColorScheme::Dark; "dark")]
     #[test_case(LIGHT_REPORT, ColorScheme::Light; "light")]

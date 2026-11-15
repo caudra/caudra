@@ -18,10 +18,11 @@ use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
-    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, ModeSelected,
-    QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand,
-    SessionControl, SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE,
-    TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
+    ControllerHold, ForkedSession, GoalRequest, HoldChange, HostImplemented, LiveCommand,
+    ModeModel, ModeSelected, PlanImplementation, QueueAdmission, QueuePrompt, QueueRequest,
+    QueuedMessage, Restored, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    SessionSettings, TASK_UNAVAILABLE, TaskGuideReceipt, TaskGuideState, Transition,
+    TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::transition::TransitionHold;
@@ -45,6 +46,7 @@ use flume::{Receiver, Sender};
 use smol::future;
 use smol::lock::RwLock;
 
+use super::backlog::{Backlog, LinkLimits};
 use super::peer::PeerReviews;
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
@@ -127,6 +129,9 @@ pub trait HostIntents: Send + Sync {
     fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+    /// Starts `plan`'s implementation on `input` in a fresh session the host runs, answering
+    /// the session it started.
+    fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented>;
     /// Runs `action` of the live buffer `buffer` names at `row`, held to the link's policy as
     /// what runs code is. `None` when the link was never sent the buffer it named. False when
     /// the host knows no such buffer or action.
@@ -308,6 +313,7 @@ pub struct HostRpc {
     task_guidance: Option<TaskGuidance>,
     /// The review tokens of the session's peer the link's client names by id.
     reviews: Arc<PeerReviews>,
+    backlog: Arc<Backlog>,
 }
 
 /// What a link holds still of the session for a workspace transition its tab runs. A hold
@@ -340,14 +346,30 @@ impl HostRpc {
             picks: Arc::default(),
             task_guidance,
             reviews: Arc::default(),
+            backlog: Arc::new(Backlog::new(LinkLimits::default())),
         }
     }
 
-    /// Runs `requests` in the order they came, answering each on `replies` once it settled.
+    #[cfg(test)]
+    fn limited(self, limits: LinkLimits) -> Self {
+        Self {
+            backlog: Arc::new(Backlog::new(limits)),
+            ..self
+        }
+    }
+
+    /// Runs `requests` in the order they came while `admitted` lets the link reach the session,
+    /// answering each on `replies` once it settled. Takes no further request while the link
+    /// runs as many operations, or holds as many reply bytes unwritten, as its limits allow.
     /// Ends when the link drops, letting go of every hold the attachment has on the session.
     /// An operation it already began runs on, and its outcome stays for a status check.
-    pub async fn serve(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
-        self.serve_requests(requests, replies).await;
+    pub async fn serve(
+        &self,
+        requests: Receiver<WireRequest>,
+        replies: Sender<WireReply>,
+        admitted: impl Fn() -> Result<(), String>,
+    ) {
+        self.serve_requests(requests, replies, admitted).await;
         self.release_transition();
         let released =
             self.request(|reply| SessionCommand::Queue(self.hold(HoldChange::Release, reply)));
@@ -384,18 +406,39 @@ impl HostRpc {
         }
     }
 
-    async fn serve_requests(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
-        while let Ok(WireRequest { op, operation }) = requests.recv_async().await {
+    /// Lets go of `bytes` of replies the link wrote.
+    pub fn written(&self, bytes: usize) {
+        self.backlog.written(bytes);
+    }
+
+    async fn serve_requests(
+        &self,
+        requests: Receiver<WireRequest>,
+        replies: Sender<WireReply>,
+        admitted: impl Fn() -> Result<(), String>,
+    ) {
+        loop {
+            let running = self.backlog.admit().await;
+            let Ok(WireRequest { op, operation }) = requests.recv_async().await else {
+                return;
+            };
+            if let Err(message) = admitted() {
+                let _ = replies.send(running.answer(WireReply {
+                    op,
+                    result: Err(WireControlError::Refused { message }),
+                }));
+                continue;
+            }
             if !self.operations.take(op) {
                 tracing::warn!(
                     op = op.0,
                     controller = %self.controller.id,
                     "native request reused an operation id"
                 );
-                let _ = replies.send(WireReply {
+                let _ = replies.send(running.answer(WireReply {
                     op,
                     result: Err(WireControlError::Duplicate { op }),
-                });
+                }));
                 continue;
             }
             let operations = Arc::clone(&self.operations);
@@ -418,7 +461,7 @@ impl HostRpc {
                 if recorded {
                     operations.settle(op, &result);
                 }
-                let _ = replies.send(WireReply { op, result });
+                let _ = replies.send(running.answer(WireReply { op, result }));
             })
             .detach();
         }
@@ -521,15 +564,15 @@ impl HostRpc {
     /// The plan a controller names, once the link may name a file on the host and the host
     /// resolves it.
     fn planned(&self, plan: Option<PlanTarget>) -> Result<Option<PlanTarget>, WireControlError> {
-        let Some(plan) = plan else {
-            return Ok(None);
-        };
+        plan.map(|plan| self.hosted(plan)).transpose()
+    }
+
+    fn hosted(&self, plan: PlanTarget) -> Result<PlanTarget, WireControlError> {
         if let PlanTarget::Local(_) = plan {
             self.admit_code(Some(PLAN_IN_FILE.to_owned()))?;
         }
         self.intents
             .plan(plan)
-            .map(Some)
             .map_err(|message| WireControlError::Refused { message })
     }
 
@@ -623,6 +666,31 @@ impl HostRpc {
                         draft: draft.map(Into::into),
                         warning,
                     })
+                })
+            }
+            WireOperation::ClearAndImplement {
+                target,
+                content,
+                header,
+            } => {
+                let target = self.hosted(target)?;
+                let mut input = self
+                    .input(WirePrompt {
+                        text: format!("{header}\n\n{content}"),
+                        ..WirePrompt::default()
+                    })
+                    .await?;
+                input.mode = AgentMode::Build;
+                input.plan = Some(target.clone());
+                let plan = PlanImplementation {
+                    target,
+                    content,
+                    header,
+                };
+                let implementing = self.intents.implement(input, plan);
+                Box::pin(async move {
+                    let HostImplemented { session, warning } = resolved(implementing).await?;
+                    Ok(WireOutcome::Implemented { session, warning })
                 })
             }
             WireOperation::Transition { transition } => {
@@ -1724,6 +1792,7 @@ mod tests {
     use super::*;
     use caudra_storage::permission_state::PermissionLifetime;
 
+    use crate::native::backlog::reply_bytes;
     use crate::native::intents::PLAN_NOT_ON_HOST;
     use crate::native::proxy::task_operation;
     use crate::native::rpc::{
@@ -1755,6 +1824,7 @@ mod tests {
     const SNAPSHOT_REACHED: &str = "a snapshot read reached the session as a request";
     const REUSED_REACHED: &str = "a reused operation id reached the session";
     const NO_FORK: &str = "this host adopts no fork";
+    const NO_FRESH_SESSION: &str = "this host starts no fresh session";
     const TRANSITION_UNHELD: &str = "a link's transition hold must hold the session's tasks";
     const TRANSITION_HOLD_KEPT: &str =
         "a link must let go of its transition hold once released, moved or dropped";
@@ -1788,6 +1858,12 @@ mod tests {
     const TASK_CHANGE_REACHED_SESSION: &str =
         "a change of a task's guidance must never reach the session's queue";
     const AGENT_GUIDANCE_CHANGED: &str = "a link must never change the agent's guidance";
+    const OVER_THE_LIMIT: usize = 3;
+    const REPLIES_IN_BUDGET: usize = 3;
+    const RAN_PAST_LIMIT: &str = "a link must run no more operations at once than its limit";
+    const READ_PAST_BUDGET: &str =
+        "a link must read no further request while its unwritten replies fill its budget";
+    const SETTLED_UNREAD: &str = "a link must read the next request once it has room again";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -2131,6 +2207,10 @@ mod tests {
             ready(Err(NO_FORK.into()))
         }
 
+        fn implement(&self, _: AgentInput, _: PlanImplementation) -> Resolving<HostImplemented> {
+            ready(Err(NO_FRESH_SESSION.into()))
+        }
+
         fn buffer_action(&self, buffer: Option<u64>, _: &str, _: usize) -> Resolving<bool> {
             ready(Ok(buffer == Some(KNOWN_BUFFER)))
         }
@@ -2251,7 +2331,7 @@ mod tests {
             let (requests, incoming) = flume::unbounded();
             let (outgoing, replies) = flume::unbounded();
             let rpc = Arc::clone(&self.rpc);
-            smol::spawn(async move { rpc.serve(incoming, outgoing).await }).detach();
+            smol::spawn(async move { rpc.serve(incoming, outgoing, || Ok(())).await }).detach();
             Link { requests, replies }
         }
 
@@ -2705,7 +2785,7 @@ mod tests {
             let (requests, incoming) = flume::unbounded();
             let (outgoing, replies) = flume::unbounded();
             let rpc = Arc::clone(&host.rpc);
-            let served = smol::spawn(async move { rpc.serve(incoming, outgoing).await });
+            let served = smol::spawn(async move { rpc.serve(incoming, outgoing, || Ok(())).await });
             let mut ledger = OperationLedger::default();
             requests
                 .send(ledger.begin(WireOperation::ControllerHold {
@@ -2753,6 +2833,89 @@ mod tests {
                 assert_eq!(reply.result, Err(WireControlError::Duplicate { op }));
             }
         });
+    }
+
+    /// Sends `operations` over a link served on `served`, which runs only as the test ticks it,
+    /// and returns the link.
+    fn flooded(host: &Host, served: &LocalExecutor<'_>, operations: Vec<WireOperation>) -> Link {
+        let (requests, incoming) = flume::unbounded();
+        let (outgoing, replies) = flume::unbounded();
+        let mut ledger = OperationLedger::default();
+        for operation in operations {
+            requests
+                .send(ledger.begin(operation))
+                .expect("the host listens");
+        }
+        let rpc = Arc::clone(&host.rpc);
+        served
+            .spawn(async move { rpc.serve(incoming, outgoing, || Ok(())).await })
+            .detach();
+        while served.try_tick() {}
+        Link { requests, replies }
+    }
+
+    /// FU-NATIVEBOUNDS: a link runs at most its limit of operations at once and reads the
+    /// next request only once one of them settled.
+    #[test]
+    fn a_link_that_floods_requests_runs_no_more_than_its_limit_at_once() {
+        let host = Host::new();
+        let limit = LinkLimits::default().operations;
+        let served = LocalExecutor::new();
+        let link = flooded(&host, &served, vec![pause(); limit + OVER_THE_LIMIT]);
+        let reached = host.session.len();
+
+        host.answer(smol::block_on(host.command()));
+        smol::block_on(link.replies.recv_async()).expect("the host replies");
+        while served.try_tick() {}
+
+        assert_eq!(reached, limit, "{RAN_PAST_LIMIT}");
+        assert_eq!(link.requests.len(), OVER_THE_LIMIT - 1, "{SETTLED_UNREAD}");
+        assert_eq!(host.session.len(), limit, "{RAN_PAST_LIMIT}");
+    }
+
+    /// FU-NATIVEBOUNDS: a link whose replies go unwritten reads no further request once they
+    /// fill its budget, and reads on as the writer lets go of them.
+    #[test]
+    fn a_link_whose_replies_go_unwritten_stops_reading_at_its_budget() {
+        let reply = reply_bytes(&WireReply {
+            op: OperationId(1),
+            result: Ok(WireOutcome::Chunk {
+                chunk: Some(held_chunk()),
+            }),
+        });
+        let mut host = Host::new();
+        host.rpc = Arc::new(
+            Arc::into_inner(host.rpc)
+                .expect("nothing else holds the host")
+                .limited(LinkLimits {
+                    operations: 1,
+                    reply_bytes: REPLIES_IN_BUDGET * reply,
+                }),
+        );
+        let read = WireOperation::Read {
+            read: WireRead::Value {
+                reference: WireValueRef { id: 1, length: 1 },
+                start: 0,
+            },
+        };
+        let served = LocalExecutor::new();
+        let link = flooded(
+            &host,
+            &served,
+            vec![read; REPLIES_IN_BUDGET + OVER_THE_LIMIT],
+        );
+        for _ in 0..REPLIES_IN_BUDGET {
+            smol::block_on(served.run(link.replies.recv_async())).expect("the host replies");
+        }
+        while served.try_tick() {}
+        let unread = link.requests.len();
+
+        host.rpc.written(reply);
+        smol::block_on(served.run(link.replies.recv_async())).expect("the host replies");
+        while served.try_tick() {}
+
+        assert_eq!(unread, OVER_THE_LIMIT, "{READ_PAST_BUDGET}");
+        assert_eq!(link.requests.len(), OVER_THE_LIMIT - 1, "{SETTLED_UNREAD}");
     }
 
     #[test]
@@ -3440,7 +3603,7 @@ mod tests {
                 .expect("the host listens");
         }
         let rpc = Arc::clone(&host.rpc);
-        let _serving = served.spawn(async move { rpc.serve(incoming, outgoing).await });
+        let _serving = served.spawn(async move { rpc.serve(incoming, outgoing, || Ok(())).await });
         while served.try_tick() {}
 
         let Ok(SessionRequest::Command(SessionCommand::SetMode { reply, .. })) =

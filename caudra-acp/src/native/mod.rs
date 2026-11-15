@@ -2,6 +2,7 @@
 //! never reaches ACP or `_caudra`.
 
 mod answers;
+mod backlog;
 mod channel;
 mod client;
 #[cfg(test)]
@@ -15,6 +16,8 @@ mod rpc;
 mod tasks;
 
 #[cfg(test)]
+pub(crate) use backlog::LinkLimits;
+#[cfg(test)]
 pub(crate) use channel::COPY_NOT_SERVED;
 pub use channel::{LinkControllers, NativeLink, WireChannelFrame};
 pub use client::{OperationIds, attach};
@@ -25,8 +28,9 @@ pub use host::{
 };
 pub(crate) use intents::NodeSession;
 pub use intents::{
-    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, IMAGE_NOT_HELD, LOCAL_ON_REMOTE,
-    NO_HOST_LUA, NOT_ON_HOST, NodeIntents, PLAN_NOT_ON_HOST, REMOTE_ON_LOCAL,
+    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, HostPlanHandoff, IMAGE_NOT_HELD,
+    IMPLEMENT_INTENT, LOCAL_ON_REMOTE, NO_HOST_LUA, NOT_ON_HOST, NodeIntents, PLAN_NOT_ON_HOST,
+    REMOTE_ON_LOCAL,
 };
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{

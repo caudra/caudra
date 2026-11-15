@@ -847,6 +847,26 @@ pub struct HostFork {
 
 pub type HostForking = Pin<Box<dyn Future<Output = Result<HostFork, ControlError>> + Send>>;
 
+/// A plan a Clear and implement hands to a fresh session, which starts on `header` and
+/// `content` in Build and takes over the plan `target` names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanImplementation {
+    pub target: PlanTarget,
+    pub content: String,
+    pub header: String,
+}
+
+/// The session the host of a session that runs in another process started a plan's
+/// implementation in, and why the plan did not come over whole, when it did not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostImplemented {
+    pub session: CaudraId,
+    pub warning: Option<String>,
+}
+
+pub type HostImplementing =
+    Pin<Box<dyn Future<Output = Result<HostImplemented, ControlError>> + Send>>;
+
 /// The session a fork becomes when its caller names it, under the lease the
 /// caller holds for it. `place`, when given, is where the fork runs instead
 /// of where its source does: the directory and the workspace bound there.
@@ -1432,6 +1452,12 @@ pub trait SessionControl: RunControl + TaskControl + WorkflowControl + Automatio
     /// Forks the session on the host that runs it in another process, which runs the fork
     /// too. `None` for a session that runs in this process, where the tab forks it itself.
     fn fork_on_host(&self, _item_id: Option<CaudraId>) -> Option<HostForking> {
+        None
+    }
+    /// Starts `plan`'s implementation in a fresh session of the host that runs this session in
+    /// another process. `None` for a session that runs in this process, where the tab starts
+    /// it itself.
+    fn implement_on_host(&self, _plan: PlanImplementation) -> Option<HostImplementing> {
         None
     }
 }

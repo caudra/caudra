@@ -10,8 +10,11 @@ use std::io::ErrorKind;
 
 use gix::ObjectId;
 use gix::Repository;
+#[cfg(debug_assertions)]
 use gix::bstr::BStr;
-use gix::index::entry::{Flags, Mode, Stage, Stat};
+#[cfg(debug_assertions)]
+use gix::index::entry::{Flags, Stat};
+use gix::index::entry::{Mode, Stage};
 use gix::object::Kind;
 use serde::{Deserialize, Serialize};
 

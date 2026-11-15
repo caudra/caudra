@@ -16,7 +16,7 @@ use super::unproject::FromWire;
 use crate::headless::Live;
 use crate::mcp::config::{
     HTTP_TRANSPORT, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
-    STDIO_TRANSPORT, UNKNOWN_TRANSPORT, safe_review_url,
+    STDIO_TRANSPORT, UNKNOWN_TRANSPORT, safe_review_command, safe_review_url,
 };
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::protocol::{ListCapability, ServerCapabilities, ServerDiscovery, ServerInfo};
@@ -216,13 +216,56 @@ wire_unit_enum!(WireMcpKind from McpServerKind {
     Executor,
 });
 
-wire_struct!(WireMcpReview from McpReviewSummary {
-    command: Option<Vec<String>>,
-    url: Option<String>,
-    config_source: WireMcpConfigSource,
-    environment_names: Vec<String>,
-    header_names: Vec<String>,
-});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireMcpReview {
+    pub command: Option<Vec<String>>,
+    pub url: Option<String>,
+    pub config_source: WireMcpConfigSource,
+    pub environment_names: Vec<String>,
+    pub header_names: Vec<String>,
+}
+
+impl Project for McpReviewSummary {
+    type Wire = WireMcpReview;
+
+    /// The secrets in the server's command arguments stay on the host (R-4MCPARGS), whose own
+    /// views show the command whole.
+    fn project(&self) -> WireMcpReview {
+        let Self {
+            command,
+            url,
+            config_source,
+            environment_names,
+            header_names,
+        } = self;
+        WireMcpReview {
+            command: command.as_deref().map(safe_review_command),
+            url: url.clone(),
+            config_source: config_source.project(),
+            environment_names: environment_names.clone(),
+            header_names: header_names.clone(),
+        }
+    }
+}
+
+impl FromWire for McpReviewSummary {
+    fn from_wire(wire: WireMcpReview) -> Result<Self, NativeError> {
+        let WireMcpReview {
+            command,
+            url,
+            config_source,
+            environment_names,
+            header_names,
+        } = wire;
+        Ok(Self {
+            command,
+            url,
+            config_source: FromWire::from_wire(config_source)?,
+            environment_names,
+            header_names,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireMcpDiscovery {
@@ -414,6 +457,7 @@ impl CopiedMcp {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::iter;
 
     use test_case::test_case;
 
@@ -430,6 +474,9 @@ mod tests {
     const CREDENTIAL_URL: &str = "https://user:secret@mcp.example.com/mcp?token=abc123#session";
     const REDACTED_URL: &str = "https://REDACTED:REDACTED@mcp.example.com/mcp?token=REDACTED";
     const UNHEARD_TRANSPORT: &str = "carrier-pigeon";
+    const PROGRAM: &str = "npx";
+    const CREDENTIAL_PAIR: &str = "DATABASE_URL=postgres://admin:hunter2@db.example.com/app";
+    const REDACTED_PAIR: &str = "DATABASE_URL=postgres://REDACTED:REDACTED@db.example.com/app";
 
     fn listed() -> ResourceLists {
         ResourceLists {
@@ -570,6 +617,41 @@ mod tests {
         let sent = http_server().project().url;
 
         assert_eq!(sent.as_deref(), Some(REDACTED_URL));
+    }
+
+    /// R-4MCPARGS: a link hears a server's program and plain arguments, never the secrets its
+    /// command carries. The host's own review keeps the command whole.
+    #[test_case(&["--token", "abc123"], &["--token", "REDACTED"] ; "flag_then_value")]
+    #[test_case(&["--API-KEY=abc123"], &["--API-KEY=REDACTED"] ; "flag_equals_value")]
+    #[test_case(&["--client_secret", "abc123"], &["--client_secret", "REDACTED"] ; "underscored_flag")]
+    #[test_case(&["--password=abc123"], &["--password=REDACTED"] ; "password")]
+    #[test_case(&["GITHUB_TOKEN=abc123"], &["GITHUB_TOKEN=REDACTED"] ; "secret_named_pair")]
+    #[test_case(&[CREDENTIAL_URL], &[REDACTED_URL] ; "url")]
+    #[test_case(&[CREDENTIAL_PAIR], &[REDACTED_PAIR] ; "url_in_a_pair")]
+    #[test_case(&["--password=user:hunter2"], &["--password=REDACTED"] ; "secret_pair_with_a_colon")]
+    #[test_case(&["mcp-remote", "https://mcp.example.com/sse", "--header", "Authorization: Bearer abc123"], &["mcp-remote", "https://mcp.example.com/sse", "--header", "Authorization: REDACTED"] ; "header_flag_then_header")]
+    #[test_case(&["-H", "Authorization:Bearer abc123"], &["-H", "Authorization:REDACTED"] ; "short_header_flag")]
+    #[test_case(&["--header=X-Api-Key: abc123"], &["--header=X-Api-Key: REDACTED"] ; "header_flag_equals_header")]
+    #[test_case(&["--key", "abc123"], &["--key", "REDACTED"] ; "bare_key")]
+    #[test_case(&["--bearer", "abc123"], &["--bearer", "REDACTED"] ; "bearer_flag")]
+    #[test_case(&["serve", "--port", "8080", "--mode=fast", "-v"], &["serve", "--port", "8080", "--mode=fast", "-v"] ; "plain")]
+    #[test_case(&["--keyboard", "dvorak", "--monkey", "patch", "-H", "Accept: text/plain"], &["--keyboard", "dvorak", "--monkey", "patch", "-H", "Accept: text/plain"] ; "plain_key_like_words_and_header")]
+    fn a_link_never_hears_the_secrets_in_a_servers_command(arguments: &[&str], sent: &[&str]) {
+        let command: Vec<String> = iter::once(PROGRAM)
+            .chain(arguments.iter().copied())
+            .map(String::from)
+            .collect();
+        let mut server = http_server();
+        server.review.command = Some(command.clone());
+
+        let projected = server.project().review.command;
+
+        let expected: Vec<String> = iter::once(PROGRAM)
+            .chain(sent.iter().copied())
+            .map(String::from)
+            .collect();
+        assert_eq!(projected, Some(expected));
+        assert_eq!(server.review.command, Some(command));
     }
 
     /// R-CBOUNDS: a copy reads the transport kind its host named as one of its own, and any

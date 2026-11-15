@@ -888,8 +888,8 @@ impl CopiedQueue {
         mirror.tasks = tasks;
         mirror.listing = Some(listing);
         let shown = composed(&mirror);
-        self.shown.mirror(&shown);
         if shown_before.as_ref() != Some(&shown) {
+            self.shown.mirror(&shown);
             let _ = self.notices.0.send(QueueNotice::Changed);
         }
         if tasks_changed {

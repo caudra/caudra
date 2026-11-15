@@ -1,5 +1,6 @@
 //! A native client joining a session the host already runs, beside whoever opened it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
@@ -15,12 +16,14 @@ use caudra_agent::native::{
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::choice::ModelChoice;
 use caudra_agent::session::control::{
-    ControlError, ControlReply, ForkedSession, SessionCommand, Transition, WorkspaceRebindTarget,
+    ControlError, ControlReply, ForkedSession, HostImplemented, SessionCommand, Transition,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
 };
-use caudra_agent::types::{AgentEvent, BufferState, HOST_EVENT_RUN_ID, SharedBuf};
+use caudra_agent::tools::native::plan::PlanTarget;
+use caudra_agent::types::{AgentEvent, BufferState, HOST_EVENT_RUN_ID, SharedBuf, SnapshotLine};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
 use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{AutomationEvent, AutomationState, PauseSource};
@@ -30,6 +33,7 @@ use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
+use caudra_storage::tool_calls::AbandonReason;
 use flume::{Receiver, Sender};
 use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
@@ -37,18 +41,22 @@ use test_case::test_case;
 
 use super::automations::{automate, automating_host};
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
-use super::{Host, Reply, params};
+use super::{Host, Reply, Script, params};
 use crate::AcpParams;
 use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, NO_HOST_LUA, NativeLink,
-    OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation,
-    WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
+    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, HostPlanHandoff, LinkControllers, LinkLimits,
+    NO_HOST_LUA, NativeLink, OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest,
+    WireResult,
 };
 use crate::owner::NativeAttachment;
-use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RUNS_CODE, RemotePolicy};
+use crate::policy::{
+    ABOVE_CAP, ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, PolicySource, RUNS_CODE,
+    RemotePolicy,
+};
 use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
@@ -90,6 +98,10 @@ const CLICKED_ROW: usize = 3;
 const UNOFFERED_ACTION: &str = "unoffered";
 const BUFFER_CALL: &str = "toolu_buffer";
 const FOREIGN_CLICK_RAN: &str = "a link's click reached a buffer of another tab";
+const RUNNING_UNSENT: &str =
+    "a link's snapshot carries the buffers the session's calls still write";
+const RUNNING_UNCLICKED: &str = "a link clicks a running buffer its snapshot carried";
+const RUNNING_UNSTREAMED: &str = "a link streams a running buffer its snapshot carried";
 const NO_AUTOMATIONS: &str = "the session runs automations";
 const MIRROR_UNSENT: &str = "a link's snapshot carries the mirror the host's runtime published";
 const BOOT_UNSENT: &str = "a link sends the mirror a runtime booting at the join published";
@@ -102,6 +114,15 @@ const RESTART_ANNOUNCED: &str = "a runtime a move restarted announces nothing as
 const NOT_RESTARTED: &str = "a move restarts the session's automation runtime";
 const EVENT_UNSENT: &str =
     "a link sends each event the host's runtime announced, with the mirror after it";
+const NO_FRESH_SESSION: &str = "this tab's Lua starts no fresh session";
+const PLAN_FILE: &str = "PLAN.md";
+const PLAN: &str = "1. Rename foo to bar.";
+const PLAN_HEADER: &str = "Implement the plan from `PLAN.md`.";
+const NOT_IMPLEMENTED: &str =
+    "a plan a link hands over starts in a fresh session the host runs, with the plan as its prompt";
+const ABOVE_LINK_CAP: &str = "the fresh session a link starts runs no higher than the link's cap";
+const STARTED_REFUSED: &str = "a link refused a fresh session starts none";
+const STARTED_TWICE: &str = "a plan handed over again under the same id starts no second session";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -752,6 +773,39 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
     });
 }
 
+/// FU-NATIVEBOUNDS: the link lets go of each reply's bytes once it wrote them, so a client
+/// that reads more replies than the link's budget holds is never stopped by it.
+#[test]
+fn a_client_reads_more_replies_than_its_links_budget_holds() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+        let large = STREAMED.repeat(LinkLimits::default().reply_bytes / STREAMED.len() + 1);
+
+        say(&events, &large);
+        let held = loop {
+            if let WireChannelFrame::Frame(held) = next_frame(&mut hub) {
+                break held;
+            }
+        };
+        let WireFrameRef { frame: reference } = serde_json::from_str(held.get()).unwrap();
+        let read = read_held(&mut hub, 1, &reference);
+        drop((hub, running));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        let read: WireFrame = serde_json::from_str(&read).unwrap();
+        assert!(
+            matches!(&read.envelope.event, WireEvent::TextDelta { text } if *text == large),
+            "{RELEASED_EARLY}"
+        );
+    });
+}
+
 /// What `hub` reads next past the goal, task and automation frames a write carries along.
 fn past_mirrors(hub: &mut Channel) -> WireChannelFrame {
     loop {
@@ -1006,6 +1060,10 @@ impl HostLua for TabLua {
         locked(&self.forks).push(session);
         Box::pin(future::ready(Ok(session)))
     }
+
+    fn implement(&self, _: HostPlanHandoff) -> Resolving<HostImplemented> {
+        Box::pin(future::ready(Err(NO_FRESH_SESSION.into())))
+    }
 }
 
 /// R-4RLUA: a buffer click and a fork across a link reach the Lua of the tab whose host runs
@@ -1191,6 +1249,91 @@ fn a_link_s_click_runs_only_under_a_cap_that_runs_code(cap: PermissionMode, runs
     });
 }
 
+/// FU-ATTACHBUFFERS: a link that joins while a buffer runs follows it from its snapshot, as one
+/// that heard the buffer's event does: the buffer's next lines reach the client before its call
+/// settles, and an Auto link's click runs the host's callback.
+#[test]
+fn a_link_joined_while_a_buffer_runs_streams_and_clicks_it() {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let lua = Arc::new(TabLua::default());
+        let opener = tab_asking(
+            &host,
+            &cwd,
+            TabParams {
+                host_lua: Some(Arc::clone(&lua) as Arc<dyn HostLua>),
+                ..TabParams::default()
+            },
+        );
+        opener
+            .reads
+            .permissions
+            .set_session_mode(Some(PermissionMode::Auto));
+        let publication = publish(&host, session_of(&opener));
+        let buffer = live_buffer(&opener.reads.events);
+        let (running, mut hub, _serving) =
+            joined_across_a_link(&host, &opener, Some(policy_capped_at(PermissionMode::Auto)));
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+
+        let clicked = ask(
+            &mut hub,
+            1,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        buffer.append(SnapshotLine::plain(STREAMED.into()));
+        opener
+            .reads
+            .events
+            .sender(HOST_EVENT_RUN_ID)
+            .send(AgentEvent::ToolAbandoned {
+                id: BUFFER_CALL.into(),
+                reason: AbandonReason::TurnEnded,
+                finished: false,
+            })
+            .unwrap();
+        let mut streamed = Vec::new();
+        loop {
+            match next_frame(&mut hub) {
+                WireChannelFrame::Buffer(update) => streamed.push(update.get().to_owned()),
+                WireChannelFrame::Frame(frame)
+                    if serde_json::from_str::<WireFrame>(frame.get()).is_ok_and(|frame| {
+                        matches!(frame.envelope.event, WireEvent::ToolAbandoned { .. })
+                    }) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop((hub, running, publication, buffer));
+        shut(host, opener);
+
+        assert!(snapshot.get().contains(BUFFER_CALL), "{RUNNING_UNSENT}");
+        assert_eq!(
+            clicked,
+            Ok(WireOutcome::Flag { value: true }),
+            "{RUNNING_UNCLICKED}"
+        );
+        assert_eq!(
+            *locked(&lua.clicks),
+            [(CLICKED_BUFFER, CLICKED_ROW)],
+            "{RUNNING_UNCLICKED}"
+        );
+        assert!(
+            streamed.iter().any(|update| update.contains(STREAMED)),
+            "{RUNNING_UNSTREAMED}: {streamed:?}"
+        );
+    });
+}
+
 /// The Lua of a host with no front end, which runs each fork as a session of the host's own.
 struct RunsForks(ForkRunner);
 
@@ -1201,6 +1344,10 @@ impl HostLua for RunsForks {
 
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
         self.0.run(fork)
+    }
+
+    fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
+        self.0.implement(handoff)
     }
 }
 
@@ -1235,6 +1382,186 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
         assert!(fork.is_some(), "{forked:?}");
         assert_ne!(fork, Some(source), "{forked:?}");
         assert_eq!(joined, fork.map(Ok));
+    });
+}
+
+/// A session of a host that runs its forks and fresh sessions itself, as `caudra serve` does,
+/// whose new sessions start in yolo. It runs in ask, which every cap admits.
+fn implementing_host() -> (Host, NativeAttachment, PathBuf, Script) {
+    let host = host(Serving::Spawned, |params| {
+        params.permission_mode = Some(PermissionMode::Yolo);
+    });
+    let client = host.connect();
+    let (cwd, script) = client.project(PROJECT);
+    let tab = TabParams {
+        host_lua: Some(Arc::new(RunsForks(host.host.fork_runner())) as Arc<dyn HostLua>),
+        ..TabParams::default()
+    };
+    let opener = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+    opener
+        .reads
+        .permissions
+        .set_session_mode(Some(PermissionMode::Ask));
+    (host, opener, cwd, script)
+}
+
+/// A link to a host that lets it start sessions as `allow_new_sessions` says, in `cwd` when
+/// `inside_root`, at most in `cap`.
+fn opening_policy(
+    allow_new_sessions: bool,
+    inside_root: bool,
+    cap: PermissionMode,
+    cwd: &Path,
+) -> PolicySource {
+    let roots = match inside_root {
+        true => vec![cwd.canonicalize().unwrap()],
+        false => Vec::new(),
+    };
+    Arc::new(move || RemotePolicy {
+        connection: ConnectionPolicy {
+            allow_new_sessions,
+            roots: roots.clone(),
+            max_permission_mode: cap.clone(),
+        },
+        paused: false,
+        enabled: true,
+    })
+}
+
+/// The Clear and implement of the plan written in `cwd`.
+fn clear_and_implement(cwd: &Path) -> WireOperation {
+    let plan = cwd.join(PLAN_FILE);
+    fs::write(&plan, PLAN).unwrap();
+    WireOperation::ClearAndImplement {
+        target: PlanTarget::Local(plan),
+        content: PLAN.into(),
+        header: PLAN_HEADER.into(),
+    }
+}
+
+fn implemented_session(implemented: &WireResult) -> Option<CaudraId> {
+    match implemented {
+        Ok(WireOutcome::Implemented { session, .. }) => Some(*session),
+        _ => None,
+    }
+}
+
+fn open_sessions(host: &Host) -> HashSet<CaudraId> {
+    smol::block_on(host.host.sessions())
+        .into_iter()
+        .map(|open| open.id)
+        .collect()
+}
+
+/// R-4HANDOFFOP: a plan a controller across a link hands to a fresh session, as a tab's Clear
+/// and implement does, starts on the host in a session of its own, never above the link's cap,
+/// and the host answers that session. The session the link joined runs on.
+#[test]
+fn a_plan_across_a_link_starts_in_a_fresh_session_on_the_host() {
+    super::isolated(|| {
+        let (host, opener, cwd, script) = implementing_host();
+        let source = session_of(&opener);
+        let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+        script.reply(Reply::Text(REPLY));
+
+        let implemented = ask(&mut hub, 1, clear_and_implement(&cwd));
+        script.requested();
+        let sent = script.last_sent();
+        let fresh = implemented_session(&implemented);
+        let mode = fresh.map(|fresh| join(&host, fresh).unwrap().reads.permissions.mode());
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(
+            fresh.is_some_and(|fresh| fresh != source),
+            "{NOT_IMPLEMENTED}: {implemented:?}"
+        );
+        assert!(
+            said(&sent)
+                .iter()
+                .any(|text| text.contains(PLAN_HEADER) && text.contains(PLAN)),
+            "{NOT_IMPLEMENTED}"
+        );
+        assert_eq!(mode, Some(PermissionMode::Auto), "{ABOVE_LINK_CAP}");
+        assert_eq!(open, HashSet::from_iter([source].into_iter().chain(fresh)));
+    });
+}
+
+/// R-4HANDOFFOP: a link that may not start a session, as `[link] allow_new_sessions` is off or
+/// the session works outside its roots, or whose cap runs no code a plan file needs, starts no
+/// session for a plan it hands over, and the session it joined runs on.
+#[test_case(false, true, PermissionMode::Auto, NEW_SESSIONS_OFF ; "new_sessions_off")]
+#[test_case(true, false, PermissionMode::Auto, OUTSIDE_ROOTS ; "outside_roots")]
+#[test_case(true, true, PermissionMode::Ask, RUNS_CODE ; "capped")]
+fn a_plan_a_link_may_not_start_starts_no_session(
+    allow_new_sessions: bool,
+    inside_root: bool,
+    cap: PermissionMode,
+    refusal: &str,
+) {
+    super::isolated(|| {
+        let (host, opener, cwd, _script) = implementing_host();
+        let source = session_of(&opener);
+        let policy = opening_policy(allow_new_sessions, inside_root, cap, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+
+        let implemented = ask(&mut hub, 1, clear_and_implement(&cwd));
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        let Err(WireControlError::Refused { message }) = implemented else {
+            panic!("{STARTED_REFUSED}: {implemented:?}");
+        };
+        assert!(message.contains(refusal), "{message}");
+        assert_eq!(open, HashSet::from([source]), "{STARTED_REFUSED}");
+    });
+}
+
+/// R-4HANDOFFOP: a controller that lost the reply to a plan it handed over and sends it again
+/// under the same id starts no second session, and the first one's status names the session it
+/// started.
+#[test]
+fn a_plan_handed_over_again_after_a_lost_reply_starts_no_second_session() {
+    super::isolated(|| {
+        let (host, opener, cwd, script) = implementing_host();
+        let source = session_of(&opener);
+        let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+        script.reply(Reply::Text(REPLY));
+        let implement = clear_and_implement(&cwd);
+
+        let implemented = ask(&mut hub, 1, implement.clone());
+        script.requested();
+        let again = ask(&mut hub, 1, implement);
+        let status = ask(&mut hub, 2, WireOperation::Status { of: OperationId(1) });
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        let fresh = implemented_session(&implemented);
+        assert!(fresh.is_some(), "{NOT_IMPLEMENTED}: {implemented:?}");
+        assert_eq!(
+            again,
+            Err(WireControlError::Duplicate { op: OperationId(1) }),
+            "{STARTED_TWICE}"
+        );
+        assert_eq!(
+            status,
+            Ok(WireOutcome::Status {
+                status: WireOperationStatus::Settled {
+                    result: Box::new(implemented),
+                },
+            }),
+            "{STARTED_TWICE}"
+        );
+        assert_eq!(
+            open,
+            HashSet::from_iter([source].into_iter().chain(fresh)),
+            "{STARTED_TWICE}"
+        );
     });
 }
 

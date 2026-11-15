@@ -1,7 +1,8 @@
-//! The native channel's frames and control RPC as native v1 froze them: `wire-v1.json` holds
+//! The native channel's frames and control RPC as native v1 records them: `wire-v1.json` holds
 //! one sample of every variant of every type the channel carries beside the session's frames,
 //! the workflow and automation contracts it carries unchanged among them, and each must read
-//! back as it is written. v1 is frozen: any change moves `NATIVE_PROTOCOL_VERSION`.
+//! back as it is written. Until a release ships the native channel, a change updates them in
+//! place. From then on it moves `NATIVE_PROTOCOL_VERSION`.
 
 use caudra_agent::native::frozen::{assert_every_variant, assert_frozen_version, read_back};
 use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};

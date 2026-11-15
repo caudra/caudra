@@ -2,11 +2,11 @@
 
 use std::iter;
 
-use caudra_agent::AgentConfig;
-use caudra_agent::native::QueueNotice;
+use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
     ControlError, QueueControl, QueueLane, QueuedMode, UnsupportedControl,
 };
+use caudra_agent::{AgentConfig, EventSender};
 use test_case::test_case;
 
 use super::remote_tab::{Linked, within};
@@ -178,11 +178,17 @@ fn a_refused_remote_edit_reverts_and_flashes() {
     let mut linked = Linked::open_with(&mut app, &config(), |_| {}, occupy);
     assert!(app.queue_with_admission(message(FIRST), PromptAdmission::Queue));
     let listed = within(|| shown(&linked.remote_app) == shown(&app));
+    let remote = linked.remote_app.queue.remote.take().unwrap();
+    let changing = remote.changing();
     let gone = stale(&linked.remote_app, SECOND);
 
+    // Stage the stale edit before forwarding it, so neither a listing nor its refusal
+    // can replace the queue before the optimistic state is observed.
     let held = linked.remote_app.queue.hold_item(gone);
     let optimistic = shown(&linked.remote_app);
-    let remote = linked.remote_app.queue.remote.clone().unwrap();
+    linked.remote_app.queue.remote = Some(remote.clone());
+    remote.ask_host(QueueAsk::Hold(gone));
+    drop(changing);
     let mut refused = false;
     let reverted = within(|| {
         for notice in remote.notices().try_iter() {
@@ -237,6 +243,43 @@ fn a_host_listing_announces_the_remote_tab_s_new_revision() {
     linked.close();
 
     assert!(current_announced, "{UNANNOUNCED}");
+}
+
+#[test_case(false; "empty")]
+#[test_case(true; "queued")]
+fn a_repeated_listing_keeps_the_reported_revision_announced(queued: bool) {
+    let mut app = test_app();
+    let remote = CopiedQueue::default();
+    app.queue.set_shared(remote.shown().clone());
+    app.queue.remote = Some(remote.clone());
+    if queued {
+        stale(&app, FIRST);
+    }
+    let listing = remote.shown().listing();
+    let (events, heard) = flume::unbounded();
+    app.session_event_tx = Some(EventSender::new(events, app.run_id));
+    let mut announced = Vec::new();
+
+    for listing in [listing.clone(), listing] {
+        remote.install(remote.read_listing(), listing, None);
+        for notice in remote.notices().try_iter() {
+            app.hear_queue_notice(notice);
+        }
+        announced.extend(
+            heard
+                .try_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::QueueChanged { revision } => Some(revision),
+                    _ => None,
+                }),
+        );
+        assert!(
+            app.queue
+                .revision()
+                .is_some_and(|revision| announced.contains(&revision)),
+            "{UNANNOUNCED}"
+        );
+    }
 }
 
 /// A copy of another host's queue holds only each prompt's text, and that host takes no

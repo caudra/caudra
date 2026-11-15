@@ -15,10 +15,11 @@ use caudra_automation::request::ProfileArming;
 use caudra_automation::snapshot::{AutomationState, PauseSource};
 use caudra_config::{Feature, FeatureFlags, PermissionsConfig};
 use caudra_storage::sessions::PermissionMode;
+use jiff::Timestamp;
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::remote_tab::{Linked, unclocked, within};
+use super::remote_tab::{Linked, within};
 use super::{App, rendered_wide, test_app};
 use crate::agent::AgentHandles;
 use crate::app::AUTOMATION_NOTICE_PREFIX;
@@ -32,6 +33,8 @@ const NOTIFIER: &str = "notifier";
 const NOTICE: &str = "checked the build";
 const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
 const SCREEN_WIDTH: u16 = 160;
+const LOCAL_ELAPSED_MS: i64 = 99;
+const REMOTE_ELAPSED_MS: i64 = 100;
 /// Where the inspector's frame opens and closes on the screen, leaving the tab's own rows out.
 const INSPECTOR_TOP: &str = "╭ Automations";
 const INSPECTOR_BOTTOM: &str = "╯";
@@ -147,20 +150,20 @@ fn linked(
 }
 
 /// What `app` shows of its session's automations: the chip, what the palette offers for a
-/// script, then the inspector opened on `focus` once it landed what it asked, with the clocks
-/// left out.
-fn automations_shown(app: &mut App, focus: &str) -> String {
+/// script, then the inspector opened on `focus` once it landed what it asked, at `now`.
+fn automations_shown(app: &mut App, focus: &str, now: i64) -> String {
     let _ = app.poll_automations();
     let chip = app.status_bar.automations().clone();
     let offered = app.command_source_values(Source::Automations);
     app.open_automation_inspector(Some(focus));
     let _ = [app.await_automation_reply(), app.await_automation_reply()];
+    app.automation_inspector.fixed_now = Some(now);
     let screen = rendered_wide(app, SCREEN_WIDTH);
     let inspector = screen
         .find(INSPECTOR_TOP)
         .zip(screen.rfind(INSPECTOR_BOTTOM))
         .map_or(screen.as_str(), |(top, bottom)| &screen[top..bottom]);
-    format!("{chip:?}\n{offered:?}\n{}", unclocked(inspector))
+    format!("{chip:?}\n{offered:?}\n{inspector}")
 }
 
 /// Whether `remote` holds the mirror its host's tab reads.
@@ -183,8 +186,14 @@ fn a_remote_tab_shows_its_hosts_automations_as_the_hosts_tab_does() {
         .automation_state()
         .map(|state| state.outbox.len());
 
-    let locally = automations_shown(&mut app, COURIER);
-    let remotely = automations_shown(&mut linked.remote_app, COURIER);
+    let state = app.automation_state().unwrap();
+    let firing = &state.recent[0];
+    let at = firing.finished_at.unwrap_or(firing.queued_at);
+    app.automation_inspector.fixed_now = Some(at + LOCAL_ELAPSED_MS);
+    linked.remote_app.automation_inspector.fixed_now = Some(at + REMOTE_ELAPSED_MS);
+    let now = at + REMOTE_ELAPSED_MS;
+    let locally = automations_shown(&mut app, COURIER, now);
+    let remotely = automations_shown(&mut linked.remote_app, COURIER, now);
     linked.close();
 
     assert!(queued && converged, "{MIRROR_DIVERGED}");
@@ -420,8 +429,9 @@ fn a_remote_tab_shows_the_runtime_a_move_restarted_as_the_hosts_tab_does() {
     });
     linked.local.apply_to_app(&mut app);
     let followed = within(|| mirrored(&linked.remote_app, &app));
-    let locally = automations_shown(&mut app, LEFT_BEHIND);
-    let remotely = automations_shown(&mut linked.remote_app, LEFT_BEHIND);
+    let now = Timestamp::now().as_millisecond();
+    let locally = automations_shown(&mut app, LEFT_BEHIND, now);
+    let remotely = automations_shown(&mut linked.remote_app, LEFT_BEHIND, now);
     let left = listed(&linked.remote_app);
     linked.close();
 

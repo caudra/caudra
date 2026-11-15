@@ -1,7 +1,7 @@
-//! Native protocol v1 is frozen: each crate's `wire-v1.json` holds one sample of every
-//! variant of every type it puts on the native wire, and each must read back as it is
-//! written. Any wire change moves [`NATIVE_PROTOCOL_VERSION`] and records the new version's
-//! samples beside these, and the tests fail until it does.
+//! Each crate's `wire-v1.json` holds one sample of every variant of every type it puts on the
+//! native wire, and each must read back as it is written. Until a release ships the native
+//! channel, a wire change updates these samples in place. From then on it moves
+//! [`NATIVE_PROTOCOL_VERSION`] and records the new version's samples beside these.
 
 use std::collections::BTreeSet;
 
@@ -13,8 +13,7 @@ use super::NATIVE_PROTOCOL_VERSION;
 
 /// The version the recorded samples are of.
 pub const FROZEN_VERSION: u32 = 1;
-pub const MOVE_THE_VERSION: &str =
-    "the native v1 wire changed: move NATIVE_PROTOCOL_VERSION and record its samples";
+pub const MOVE_THE_VERSION: &str = "the native v1 wire changed: update its samples, or move NATIVE_PROTOCOL_VERSION once a release shipped it";
 
 /// Fails once [`NATIVE_PROTOCOL_VERSION`] moved past the recorded samples.
 pub fn assert_frozen_version() {

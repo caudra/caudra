@@ -1557,6 +1557,8 @@ fn an_instance_is_first_listed_online_with_its_hello_policy() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
     let mut stream = StatusStream::open(&rig);
+    // Pair after the opening snapshot, so the presence arrives as a change rather than in it.
+    stream.presence(&rig, SESSIONS_EVENT, SELF_NODE);
     let open = node.pair(&rig.invite()).unwrap();
     let id = node.id();
     let first = stream.presence(&rig, NODE_EVENT, &id);

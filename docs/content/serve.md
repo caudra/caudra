@@ -824,17 +824,21 @@ caudra --attach <node>/<session>
 
 A TUI that shares the server's state directory can attach at once. A TUI on a paired node needs the node's TUI grant, and pairing never gives it. Run `caudra serve nodes tui <id> on` on the server, or check **Its TUI can open sessions through this server** on the node's card in **Nodes**. `caudra serve nodes tui <id> off`, or clearing the box, takes the grant away. The server then refuses the node's next remote tab, and tabs already open stay open. [Revoke](#linked-processes-experimental) the node to close them.
 
-A remote tab refuses what only the session's host can do, such as `/new`, **Clear context and implement** on a plan, `/cd`, and `/move-to-server`, and flashes `Only the node that runs this tab's session can do that`. `/detach` in a local tab, or in the only tab, is refused too. Closing the tab, or exiting the TUI, leaves the session running on its host. `/reload` opens the remote tabs again. Any other restart, such as an update, reopens your local tabs only, so attach remote sessions again with `/attach`.
+A remote tab refuses what only the session's host can do, such as `/new`, `/cd`, and `/move-to-server`, and flashes `Only the node that runs this tab's session can do that`. `/detach` in a local tab, or in the only tab, is refused too. Closing the tab, or exiting the TUI, leaves the session running on its host. `/reload` and an update's restart open the remote tabs again. A tab whose host cannot be reached then shows why, and never opens a local copy.
+
+**Clear context and implement** on a plan in a remote tab asks the host to start the implementation in a new session, which this tab then attaches to. An idle tab switches to it. A busy tab stays open, and the implementation opens in a new remote tab beside it. The new session runs no higher than the link's `max_permission_mode`. If the host refuses, for example because the link may not open new sessions, the tab stays as it was and says why.
 
 In a remote tab, `/link private` asks the host to hide the session from its browsers and hubs, and `/link public` asks it to share the session again. Remote tabs already open on the session stay open. A TUI or `caudra node` whose `[link] max_permission_mode` is `ask` refuses both for the sessions it runs.
 
 If the connection to a session's host drops, its remote tab opens the session again in the same place and keeps what you were typing. If the host refuses, the tab says why. Run `/attach` with the same address to try again.
 
+The host runs at most 64 of one remote tab's requests at a time and holds at most 4 MiB of replies the tab has not read yet. At either limit it stops reading that tab's requests until the tab catches up. Other tabs on the session keep working.
+
 A fork in a remote tab asks the host to fork the session. A TUI host opens the fork in a new tab beside its own, and `caudra serve` runs the fork itself. The fork then opens in a new remote tab here, with the draft the fork hands back in the composer and any warning flashed. `caudra acp` and `caudra node` refuse, because they have no front end to open the fork in, and the tab says why.
 
-A remote session runs only its host's Lua, never yours. Its tools are the ones the host's plugins register, and a click in a plugin's live buffer runs the host's handler. A host that runs no Lua refuses the click. A running tool's output grows in the remote tab as it does in the host's tab.
+A remote session runs only its host's Lua, never yours. Its tools are the ones the host's plugins register, and a click in a plugin's live buffer runs the host's handler. A host that runs no Lua refuses the click. A running tool's output grows in the remote tab as it does in the host's tab, even for a tool that was already running when the tab opened or reconnected.
 
-A remote tab lists the host's MCP servers, prompts, and resources in its MCP picker, its commands, and its `@` mentions, and the host runs them.
+A remote tab lists the host's MCP servers, prompts, and resources in its MCP picker, its commands, and its `@` mentions, and the host runs them. The tab never sees the secrets in a server's command. The host shows `REDACTED` for the value after a flag, a `NAME=`, or a header such as `Authorization:` when its name contains `token`, `secret`, `password`, `passwd`, `apikey`, `credential`, `auth`, or `bearer`, or the word `key` (`--key`, `X-Api-Key`, `private_key`). In a URL it hides the user name, password, and query values. The host's own views show the whole command.
 
 `/messages`, `/topics`, and `/groups` act on the session's [messaging](/docs/messaging/) registration on its host, as in the host's own tab. The remote tab shows the session's handle and held messages, and each work notice once. Approving a held message, subscribing, catching up, joining a group, and retrying work can each start a turn, so the host refuses them whenever it would refuse a prompt from the tab.
 

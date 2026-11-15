@@ -11,12 +11,13 @@ use caudra_agent::native::{CopiedQueue, Project, QueueAsk, TaskAsk, WirePeerComm
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
-    ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking, LiveCommand,
-    ModeModel, ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
-    QueueWithdrawal, QueuedMessage, Restored, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
-    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest,
-    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking, HostImplemented,
+    HostImplementing, LiveCommand, ModeModel, ModeSelected, PlanImplementation, QueueAdmission,
+    QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal, QueuedMessage,
+    Restored, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
@@ -752,6 +753,27 @@ impl SessionControl for RemoteControl {
                     draft: draft.map(|WireDraft { text, images, .. }| ForkDraft { text, images }),
                     warning,
                 }),
+                outcome => unexpected(outcome),
+            }
+        }))
+    }
+
+    fn implement_on_host(&self, plan: PlanImplementation) -> Option<HostImplementing> {
+        let PlanImplementation {
+            target,
+            content,
+            header,
+        } = plan;
+        let asking = self.submit(WireOperation::ClearAndImplement {
+            target,
+            content,
+            header,
+        });
+        Some(Box::pin(async move {
+            match asking?.outcome().await? {
+                WireOutcome::Implemented { session, warning } => {
+                    Ok(HostImplemented { session, warning })
+                }
                 outcome => unexpected(outcome),
             }
         }))

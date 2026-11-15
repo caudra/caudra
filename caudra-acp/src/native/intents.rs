@@ -13,7 +13,8 @@ use caudra_agent::native::{BUFFER_CLICK_ACTION, FromWire};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::choice::{ModelChoice, Reasoning};
 use caudra_agent::session::control::{
-    ForkedSession, SessionModel, SessionSettings, Transition, WorkspaceRebindTarget,
+    ForkedSession, HostImplemented, PlanImplementation, SessionModel, SessionSettings, Transition,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::{PlanTarget, local_plan_path};
@@ -23,19 +24,20 @@ use caudra_providers::{DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
-use caudra_storage::sessions::private_sessions;
+use caudra_storage::sessions::{PermissionMode, private_sessions};
 use caudra_storage::thinking::StoredThinking;
 use smol::future;
 
 use super::host::{CLICK_BUFFER, HostIntents, Resolving};
 use super::rpc::{WireDocument, WirePrompt, WireTransition};
-use crate::policy::PolicySource;
+use crate::policy::{PolicySource, capped_mode};
 use crate::session::LiveMode;
 use crate::tabs::Privacy;
 
 /// Why a host refuses what only its own Lua runs, after the intent's name (S3).
 pub const NO_HOST_LUA: &str = "needs the host's Lua, and this host runs none";
 pub const FORK_ADOPTION_INTENT: &str = "A fork's adoption";
+pub const IMPLEMENT_INTENT: &str = "A plan's implementation in a fresh session";
 pub const BUFFER_ACTION_INTENT: &str = "A buffer action";
 /// Why a mention is refused, after the mention as typed.
 pub const NOT_ON_HOST: &str = "names a path the host does not have";
@@ -59,6 +61,28 @@ pub trait HostLua: Send + Sync {
     /// Opens `fork` as the host's own front end opens a fork it asked for, answering the
     /// session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+    /// Starts `handoff` in a fresh session as the host's own front end starts a Clear and
+    /// implement beside a busy session, answering the session it started.
+    fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented>;
+}
+
+/// A plan a controller across a link hands from a session to a fresh one: the run it starts
+/// with, resolved as the link's prompt, the directory the session works in, and the cap of the
+/// link that asked, which the fresh session never runs above.
+pub struct HostPlanHandoff {
+    pub input: AgentInput,
+    pub plan: PlanImplementation,
+    pub cwd: PathBuf,
+    pub max_permission_mode: Option<PermissionMode>,
+}
+
+impl HostPlanHandoff {
+    /// The mode the fresh session runs in: `current`, lowered to the link's cap.
+    pub fn permission_mode(&self, current: PermissionMode) -> PermissionMode {
+        self.max_permission_mode
+            .as_ref()
+            .map_or(current.clone(), |cap| capped_mode(current, cap))
+    }
 }
 
 /// Resolves the intents of a session's link controllers from what the node runs it with.
@@ -346,6 +370,40 @@ impl HostIntents for NodeIntents {
             Some(lua) => lua.adopt_fork(fork),
             None => without_lua(FORK_ADOPTION_INTENT),
         }
+    }
+
+    /// The fresh session is one the link makes, so the link starts it as it starts any other:
+    /// only under `[link] allow_new_sessions`, in one of its roots, and no higher than its cap.
+    /// It works where the session does.
+    fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented> {
+        let Some(lua) = self.session.lua.clone() else {
+            return without_lua(IMPLEMENT_INTENT);
+        };
+        let connection = self.policy.as_ref().map(|policy| policy().connection);
+        let cwd = self.session.cwd.clone();
+        Box::pin(async move {
+            let max_permission_mode = match connection {
+                Some(connection) => {
+                    let cwd = cwd.clone();
+                    smol::unblock(move || {
+                        connection
+                            .admit_new(&cwd)
+                            .map(|()| connection.max_permission_mode)
+                            .map_err(|refused| refused.message)
+                    })
+                    .await
+                    .map(Some)?
+                }
+                None => None,
+            };
+            lua.implement(HostPlanHandoff {
+                input,
+                plan,
+                cwd,
+                max_permission_mode,
+            })
+            .await
+        })
     }
 
     fn buffer_action(&self, buffer: Option<u64>, action: &str, row: usize) -> Resolving<bool> {

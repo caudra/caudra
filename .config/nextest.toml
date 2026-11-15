@@ -1,4 +1,4 @@
-experimental = ["setup-scripts"]
+experimental = ["setup-scripts", "wrapper-scripts"]
 
 [profile.default]
 fail-fast = { max-fail = 10 }
@@ -21,3 +21,48 @@ command = "python3 scripts/nextest-cache-dir.py"
 [[profile.default.scripts]]
 platform = { host = "cfg(unix)" }
 setup = "cache-dir"
+
+[scripts.wrapper.git-environment]
+command = [
+    "env",
+    "-u", "GIT_DIR",
+    "-u", "GIT_WORK_TREE",
+    "-u", "GIT_IMPLICIT_WORK_TREE",
+    "-u", "GIT_INDEX_FILE",
+    "-u", "GIT_COMMON_DIR",
+    "-u", "GIT_OBJECT_DIRECTORY",
+    "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "-u", "GIT_CONFIG",
+    "-u", "GIT_CONFIG_GLOBAL",
+    "-u", "GIT_CONFIG_SYSTEM",
+    "-u", "GIT_CONFIG_NOSYSTEM",
+    "-u", "GIT_CONFIG_COUNT",
+    "-u", "GIT_CONFIG_PARAMETERS",
+    "-u", "GIT_NAMESPACE",
+    "-u", "GIT_PREFIX",
+    "-u", "GIT_CEILING_DIRECTORIES",
+    "-u", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "-u", "GIT_EXEC_PATH",
+    "-u", "GIT_TEMPLATE_DIR",
+    "-u", "GIT_REFLOG_ACTION",
+    "-u", "GIT_EDITOR",
+    "-u", "GIT_SEQUENCE_EDITOR",
+    "-u", "GIT_INTERNAL_SUPER_PREFIX",
+    "-u", "GIT_QUARANTINE_PATH",
+    "-u", "GIT_SHALLOW_FILE",
+    "-u", "GIT_REPLACE_REF_BASE",
+    "-u", "GIT_NO_REPLACE_OBJECTS",
+    "-u", "GIT_GRAFT_FILE",
+    "-u", "GIT_REF_STORAGE_FORMAT",
+    "-u", "GIT_REFERENCE_BACKEND",
+    "-u", "GIT_OBJECT_STORAGE_FORMAT",
+    "-u", "GIT_DEFAULT_REF_STORAGE_FORMAT",
+    "-u", "GIT_DEFAULT_REF_FORMAT",
+    "-u", "GIT_DEFAULT_OBJECT_STORAGE_FORMAT",
+]
+target-runner = "within-wrapper"
+
+[[profile.default.scripts]]
+platform = { host = "cfg(unix)" }
+list-wrapper = "git-environment"
+run-wrapper = "git-environment"

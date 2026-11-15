@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::PermissionMode;
@@ -10,7 +10,10 @@ use crate::agent::aside::{AsideChange, AsideEvent};
 use crate::session::control::{Controller, QueueListing};
 use crate::session::scheduler::WakeSuppression;
 use crate::tools::native::plan::PlanWriteResult;
-use crate::types::{AgentEvent, AutopilotEvent, Envelope};
+use crate::types::{
+    AgentEvent, AutopilotEvent, Envelope, SharedBuf, SubagentInfo, TaskProvenance,
+    WorkflowProvenance,
+};
 use crate::{AgentMode, GoalSnapshot};
 
 /// State at a subscription's publication boundary. The first stream item follows `sequence`.
@@ -78,6 +81,8 @@ pub struct SessionState {
     pub plan: Option<PlanWriteResult>,
     /// Questions and permission prompts nobody answered yet, oldest first.
     pub pending_asks: Vec<PendingAsk>,
+    /// The live tool buffers whose calls have yet to settle, oldest first.
+    pub running_buffers: RunningBuffers,
     /// Side questions still being answered, oldest first.
     pub asides: Vec<OpenAside>,
     /// The automatic wakes the runtime holds, and why.
@@ -186,9 +191,119 @@ impl PartialEq for PendingAsk {
 
 impl Eq for PendingAsk {}
 
+/// The live tool buffers a session's calls write, each until its call settles. A host's hub
+/// holds each weakly, so it keeps no buffer alive past the call that writes it, and leaves out
+/// one nothing holds any more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunningBuffers(pub Vec<RunningBuffer>);
+
+/// A live tool buffer with what the event that carried it named besides.
+#[derive(Debug, Clone)]
+pub struct RunningBuffer {
+    pub call_id: String,
+    pub buffer: HeldBuffer,
+    pub subagent: Option<SubagentInfo>,
+    pub run_id: u64,
+    pub workflow: Option<WorkflowProvenance>,
+    pub task: Option<Arc<TaskProvenance>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HeldBuffer {
+    /// The host's own, which the call that writes it holds.
+    Live(Weak<SharedBuf>),
+    /// A front end's copy of a host's buffer, which it holds until the call settles.
+    Copied(Arc<SharedBuf>),
+}
+
+impl HeldBuffer {
+    pub fn upgrade(&self) -> Option<Arc<SharedBuf>> {
+        match self {
+            Self::Live(buffer) => buffer.upgrade(),
+            Self::Copied(buffer) => Some(Arc::clone(buffer)),
+        }
+    }
+
+    fn as_ptr(&self) -> *const SharedBuf {
+        match self {
+            Self::Live(buffer) => buffer.as_ptr(),
+            Self::Copied(buffer) => Arc::as_ptr(buffer),
+        }
+    }
+}
+
+impl RunningBuffer {
+    /// The buffer `envelope` carries, held as `hold` holds it.
+    pub fn carried(
+        envelope: &Envelope,
+        hold: impl FnOnce(&Arc<SharedBuf>) -> HeldBuffer,
+    ) -> Option<Self> {
+        let AgentEvent::LiveToolBuf { id, body } = &envelope.event else {
+            return None;
+        };
+        Some(Self {
+            call_id: id.clone(),
+            buffer: hold(body),
+            subagent: envelope.subagent.clone(),
+            run_id: envelope.run_id,
+            workflow: envelope.workflow.clone(),
+            task: envelope.task.clone(),
+        })
+    }
+
+    /// The event that carried the buffer, while anything still holds the buffer.
+    pub fn envelope(&self) -> Option<Envelope> {
+        Some(Envelope {
+            event: AgentEvent::LiveToolBuf {
+                id: self.call_id.clone(),
+                body: self.buffer.upgrade()?,
+            },
+            subagent: self.subagent.clone(),
+            run_id: self.run_id,
+            workflow: self.workflow.clone(),
+            task: self.task.clone(),
+        })
+    }
+}
+
+impl PartialEq for RunningBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.call_id == other.call_id && self.buffer.as_ptr() == other.buffer.as_ptr()
+    }
+}
+
+impl Eq for RunningBuffer {}
+
+impl RunningBuffers {
+    /// The events that carried the buffers something still holds, oldest first.
+    pub fn envelopes(&self) -> impl Iterator<Item = Envelope> + '_ {
+        self.0.iter().filter_map(RunningBuffer::envelope)
+    }
+
+    /// Follows the buffer `envelope` carries, or lets go of the ones of the call it settles.
+    fn observe(&mut self, envelope: &Envelope) {
+        if let Some(running) =
+            RunningBuffer::carried(envelope, |body| HeldBuffer::Live(Arc::downgrade(body)))
+        {
+            self.0.retain(|held| {
+                held.buffer.as_ptr() != running.buffer.as_ptr() && held.buffer.upgrade().is_some()
+            });
+            self.0.push(running);
+            return;
+        }
+        let settled = match &envelope.event {
+            AgentEvent::ToolDone(done) => &done.id,
+            AgentEvent::ToolAbandoned { id, .. } => id,
+            _ => return,
+        };
+        self.0.retain(|held| held.call_id != *settled);
+    }
+}
+
 impl SessionState {
     pub(crate) fn observe(&mut self, envelope: &Arc<Envelope>) {
         let main = envelope.subagent.is_none() && envelope.task.is_none();
+        self.running_buffers.observe(envelope);
         match &envelope.event {
             AgentEvent::SessionState(change) => self.apply(change),
             AgentEvent::SessionTitle {
@@ -279,13 +394,14 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_storage::autopilot::AutopilotEnd;
+    use caudra_storage::tool_calls::AbandonReason;
     use test_case::test_case;
 
     use super::{SessionGoal, SessionState, SessionStateChange};
     use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
     use crate::session::scheduler::{WAKES_SUPPRESSED_RUN_ERROR, WakeSuppression};
     use crate::types::{
-        AgentEvent, Answerer, AutopilotEvent, Envelope, HOST_EVENT_RUN_ID, QuestionEvent,
+        AgentEvent, Answerer, AutopilotEvent, Envelope, HOST_EVENT_RUN_ID, QuestionEvent, SharedBuf,
     };
 
     const FIRST_ASK: &str = "first";
@@ -294,6 +410,11 @@ mod tests {
     const ENGAGEMENT: u32 = 3;
     const FIRST_SIDE: u64 = 1;
     const SECOND_SIDE: u64 = 2;
+    const RUNNING_CALL: &str = "toolu_running";
+    const DROPPED_CALL: &str = "toolu_dropped";
+    const RUNNING_LOST: &str = "the hub must keep a buffer something holds once, until it settles";
+    const RUNNING_KEPT_ALIVE: &str = "the hub must keep no live buffer alive";
+    const SETTLED_KEPT: &str = "the hub must let go of a buffer whose call settled";
 
     fn published(event: AgentEvent) -> Arc<Envelope> {
         Arc::new(Envelope {
@@ -418,5 +539,45 @@ mod tests {
 
         assert_eq!(while_held, held);
         assert!(!state.wakes.suppressed());
+    }
+
+    fn live(call_id: &str, buffer: &Arc<SharedBuf>) -> Arc<Envelope> {
+        published(AgentEvent::LiveToolBuf {
+            id: call_id.into(),
+            body: Arc::clone(buffer),
+        })
+    }
+
+    fn running_calls(state: &SessionState) -> Vec<String> {
+        state
+            .running_buffers
+            .0
+            .iter()
+            .map(|running| running.call_id.clone())
+            .collect()
+    }
+
+    /// FU-ATTACHBUFFERS: the hub keeps each live buffer until its call settles, holding it
+    /// weakly, and lets go of one nothing else holds.
+    #[test]
+    fn a_running_buffer_stays_until_its_call_settles() {
+        let mut state = SessionState::default();
+        let running = Arc::new(SharedBuf::new());
+        let dropped = Arc::new(SharedBuf::new());
+        state.observe(&live(RUNNING_CALL, &running));
+        state.observe(&live(DROPPED_CALL, &dropped));
+        drop(dropped);
+        state.observe(&live(RUNNING_CALL, &running));
+        let before = running_calls(&state);
+
+        state.observe(&published(AgentEvent::ToolAbandoned {
+            id: RUNNING_CALL.into(),
+            reason: AbandonReason::TurnEnded,
+            finished: false,
+        }));
+
+        assert_eq!(before, [RUNNING_CALL], "{RUNNING_LOST}");
+        assert_eq!(Arc::strong_count(&running), 1, "{RUNNING_KEPT_ALIVE}");
+        assert!(running_calls(&state).is_empty(), "{SETTLED_KEPT}");
     }
 }

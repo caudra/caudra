@@ -19,7 +19,7 @@ use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::ModelChoice;
 use caudra_agent::session::control::{
-    ControlError, Departed, ForkedSession, Leave, SessionCommand,
+    ControlError, Departed, ForkedSession, HostImplemented, Leave, SessionCommand,
 };
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::restore_guard::SiblingHold;
@@ -62,7 +62,7 @@ use crate::lifecycle::{
     StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
     spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
-use crate::native::{HostLua, NodeIntents, NodeSession, Resolving};
+use crate::native::{HostLua, HostPlanHandoff, NodeIntents, NodeSession, Resolving};
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::owner::{AttachedSession, NativeAttachment};
 use crate::ownership::SessionOwnership;
@@ -86,6 +86,11 @@ const HANG_UP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ALREADY_OPEN: &str = "the host already runs this session";
 pub(crate) const FOREIGN_LEASE: &str = "the lease handed over is another session's";
 pub(crate) const NO_TABS: &str = "the host serves no tabs to attach a session to";
+/// Why a plan's implementation did not start: the fresh session opened without its id.
+const UNNAMED_SESSION: &str = "the fresh session opened without an id to start the plan in";
+/// Why a host with no front end starts no implementation of a plan in a remote workspace.
+const REMOTE_PLAN_STAYS: &str = "this host starts fresh sessions only on its own machine, \
+     so a plan in a remote workspace is implemented in the session that holds it";
 
 type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
@@ -648,6 +653,42 @@ impl ForkRunner {
                 .await
                 .map(|_| session.id)
                 .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Starts `handoff` in a fresh session of the host's own, working where its source does,
+    /// as a client's new session would, and answers the session it started. The run plans in
+    /// the source's plan file, so the whole plan comes over. The host opens sessions only on
+    /// this machine, so a plan in a remote workspace stays with its session.
+    pub fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
+        if let PlanTarget::Remote(_) = handoff.plan.target {
+            return Box::pin(future::ready(Err(REMOTE_PLAN_STAYS.to_owned())));
+        }
+        let opening = open_native_on(
+            self.0.upgrade().as_ref(),
+            Open::New {
+                cwd: handoff.cwd.clone(),
+            },
+            TabParams::default(),
+        );
+        Box::pin(async move {
+            let attachment = opening.await.map_err(|error| error.to_string())?;
+            let session = attachment
+                .events
+                .snapshot
+                .session_id
+                .ok_or(UNNAMED_SESSION)?;
+            let permissions = &attachment.reads.permissions;
+            permissions.set_session_mode(Some(handoff.permission_mode(permissions.mode())));
+            attachment
+                .reads
+                .queue
+                .prompt(handoff.input)
+                .map_err(|error| error.to_string())?;
+            Ok(HostImplemented {
+                session,
+                warning: None,
+            })
         })
     }
 }
