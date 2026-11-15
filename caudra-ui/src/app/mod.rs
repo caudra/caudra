@@ -4719,7 +4719,7 @@ impl App {
         }
         let guided = match &self.task_guidance {
             Some(registry) if !continuing => {
-                registry.guide(task_id, self.task_input(&sub), interrupt)
+                registry.guide(task_id, self.task_input(&sub), interrupt, None)
             }
             _ => None,
         };
@@ -4760,14 +4760,20 @@ impl App {
     }
 
     /// Moves a user's guidance that a task ended without reading into the tab's unsent list,
-    /// under the ids it waited under. An edit saved there first keeps its text.
+    /// under the ids it waited under, unless it went back to the controller that sent it. An
+    /// edit saved there first keeps its text.
     pub(crate) fn hear_task_guidance(&mut self, change: TaskGuidanceChange) {
-        if !change.withdrawn.is_empty() {
+        let mut owned = change
+            .withdrawn
+            .into_iter()
+            .filter(|guidance| guidance.to.is_none())
+            .peekable();
+        if owned.peek().is_some() {
             let unsent = self
                 .unsent_subagent_steers
                 .entry(change.task_id)
                 .or_default();
-            for guidance in change.withdrawn {
+            for guidance in owned {
                 if unsent.iter().all(|item| item.id != guidance.id) {
                     unsent.push_back(PendingSteer {
                         id: guidance.id,

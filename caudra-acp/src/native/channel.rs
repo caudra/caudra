@@ -801,7 +801,7 @@ mod tests {
         let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
         let (queue, reader) = hold_task(&registry, GUIDED_TASK);
         let id = registry
-            .guide(GUIDED_TASK, guidance_input(GUIDANCE), false)
+            .guide(GUIDED_TASK, guidance_input(GUIDANCE), false, None)
             .expect(UNLISTED)
             .id;
         (registry, id, queue, reader)

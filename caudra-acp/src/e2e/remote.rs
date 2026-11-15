@@ -441,7 +441,7 @@ fn a_remote_tab_lists_its_hosts_task_guidance_after_the_snapshot() {
         let registry = opener.reads.task_guidance.clone().expect(GUIDANCE_UNLISTED);
         let (_queue, _reader) = hold_task(&registry, GUIDED_TASK);
         registry
-            .guide(GUIDED_TASK, guidance_input(SAID), false)
+            .guide(GUIDED_TASK, guidance_input(SAID), false, None)
             .expect(GUIDANCE_UNLISTED);
         let (remote, running, serving) = remote_tab(&host, &opener);
         let notices = remote

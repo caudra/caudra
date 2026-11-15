@@ -1539,7 +1539,7 @@ mod tests {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         });
-        assert!(registry.guide(GUIDED_TASK, input, false).is_some());
+        assert!(registry.guide(GUIDED_TASK, input, false, None).is_some());
         let asked = Arc::new(AtomicUsize::new(0));
         let (attacher, links) = hosted.cut_attacher(&asked);
 

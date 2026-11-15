@@ -457,6 +457,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/list/arrangement` | `pinned`, `pinOrder`, and `archivedAt` on `session/list` entries, and its `archived` filter |
 | `models/favorite` | `_caudra/models/favorite` and `favorite` in the [model catalog](#model-catalog) |
 | `task/guide` | `_caudra/task/guide` |
+| `task/queue` | The [task guidance queue](#task-guidance-queue-experimental) and its `_caudra/task/queue/*` methods, for a client that sets `caudra/taskQueue` |
 | `task/list` | `_caudra/task/list` |
 | `task/transcript` | `_caudra/task/transcript` |
 | `task/background` | `_caudra/task/background`. Only sessions with background tasks list it |
@@ -573,7 +574,7 @@ Caudra advertises `agentCapabilities._meta.caudra.childWork: true`. An editor th
 
 **Tool calls on the parent.** A subagent's tool calls appear in the parent session with the id `<subagent id>:<tool call id>`. The title starts with the subagent's label, and `_meta.caudra.subagentId` names the subagent. Its messages and thoughts are not shown.
 
-**`_caudra/*` notifications.** These are extension notifications and requests on the parent session, sent beside the tool calls. A frame is at most 32 KiB. Labels, errors, commands, and directories are cut to 1 KiB. Output is cut to fit the frame. A field without a value is left out. These limits do not apply to the answers of `_caudra/task/list` and `_caudra/task/transcript`.
+**`_caudra/*` notifications.** These are extension notifications and requests on the parent session, sent beside the tool calls. A frame is at most 32 KiB. Labels, errors, commands, and directories are cut to 1 KiB. Output is cut to fit the frame. A field without a value is left out. These limits do not apply to the answers of `_caudra/task/list`, `_caudra/task/transcript`, and the [task guidance queue](#task-guidance-queue-experimental) methods. Nor do they apply to `_caudra/task/queue/changed`, which carries the full text of every item.
 
 | Method | Kind | Params |
 | --- | --- | --- |
@@ -598,6 +599,49 @@ Caudra advertises `agentCapabilities._meta.caudra.childWork: true`. An editor th
 The `turn`, `request`, and `session/unshown` notifications matter only when several connections share sessions, as the browser tabs of [`caudra serve`](/docs/serve/#chat) do. `caudra acp` over stdio has one connection, so it never sends them.
 
 `parentPromptId` is the id of the prompt whose turn spawned the subagent. `progress` is sent only when a count or the activity changed, and at most every 2 seconds per subagent. `finished` carries the final answer as `output`, or the partial answer of a subagent that failed or was cancelled. Caudra sends it once `_caudra/task/list` shows the subagent ended, so a list read after it agrees. `truncated` is `true` when `output` holds less than the `outputTotalBytes` the command wrote. A cancel, kill, or background naming a subagent or task that already ended answers `{"outcome": "not_running", "status": ...}` instead, with the `status` its `finished` notification carried or the `state` of its `completed` one. A background naming a subagent that is being cancelled answers `{"outcome": "cancelling"}`. A background fails with `invalid_request` when the session's background work is stopped until the next prompt, when the session is moving to another workspace, or when the subagent has started a newer run. In a session no TUI tab owns, a task request still in flight when the session's mode changes fails with `invalid_request`. Send it again. A session remembers its last 256 ended subagents and every background command it ran. A cancel, kill, or background naming a subagent or task the session never ran, or none at all, gets an `invalid_params` (`-32602`) error. So does a guide or transcript request for such a task. A guide also fails with `invalid_params` when its message is blank or over 128 KiB. It fails the same way when the task cannot take guidance, such as a shell command or a subagent that ended, and the error gives the reason. A `cursor` past the end of the transcript fails with `invalid_params`, and so does a request with both `cursor` and `from`. Each read of a transcript gives its messages new message ids. `session/cancel` naming the child session of a subagent that already ended does nothing.
+
+### Task guidance queue (experimental)
+
+Guidance sent with `_caudra/task/guide`, from a TUI task chat, or by the main agent with the `task_control` tool waits in the task's own queue until the subagent reads it. A client with [structured output](#structured-output-experimental) that sets `clientCapabilities._meta["caudra/taskQueue"]: true` in `initialize` can read and change that queue. Sessions list `task/queue` in their features only to such a client, and never when another Caudra process hosts the session. Without the flag, or in such a session, the methods below fail with `-32601`.
+
+`_caudra/task/queue/list` takes `sessionId` and answers `{tasks}`, one entry for each task that holds a queue, ordered by `taskId`. Each entry is `{taskId, revision, delivery, items}`, where `delivery` is `separate` or `batch`. The items come in the order they were sent, each `{id, text, editing, lane, fromAgent}`:
+
+- `id` is a string. Pass it back unchanged to name the item.
+- `lane` is `steer` for guidance the task reads at its next step, or `replacing` for the guidance that stops the task's current turn. A task has at most one `replacing` item.
+- `editing` is `true` while the item is open in the TUI's editor.
+- `fromAgent` is `true` for guidance the main agent sent. No client can change it. Its `text` is the message as the agent wrote it, without the line that tells the task who sent it.
+
+The methods below change one task's queue. Each takes `sessionId`, `taskId`, and the `expectedRevision` from that task's last listing.
+
+| Method | Other params | What changes |
+| --- | --- | --- |
+| `_caudra/task/queue/edit` | `id`, `text` | Replaces the item's text in one step. It keeps its place, lane, and images |
+| `_caudra/task/queue/remove` | `id` | Removes the item |
+| `_caudra/task/queue/move` | `id`, `up` | Moves the item one place up or down within its lane. It never passes guidance from the agent |
+| `_caudra/task/queue/replace` | `id` | Makes the item the replacing one, as Replace current run does in a TUI task chat |
+| `_caudra/task/queue/delivery` | `delivery: "separate" \| "batch"` | Chooses whether the task reads the waiting guidance one item at a time or all together |
+
+A change answers `{outcome, queue}`, where `queue` is the task's listing after the change, or `null` once the task holds no queue. `outcome` has the shape the [prompt queue](#prompt-queue-experimental) uses. `notApplied` comes with one of these reasons:
+
+| `reason` | Meaning |
+| --- | --- |
+| `fromAgent` | The item, or the item a move would pass, is guidance from the agent |
+| `beingEdited` | The item is open in the TUI's editor. The answer also has its `id` |
+| `gone` | The item no longer waits, because the task read it or ended |
+| `otherLane` | The move would leave the item's lane |
+
+A task's revision also moves each time the task reads guidance, so a change often answers `stale`. Find the item again by its `id` in the answer's `queue` and send the change once more at that revision.
+
+After every change to a task's revision, every connection attached to the session that set the flag gets `_caudra/task/queue/changed` with `sessionId` and the task's listing fields, once per revision, and never one at a revision older than one it already got. When the task stops reading guidance, the last one has `ended: true` and empty `items`, and the client drops the task.
+
+When a task ends without reading guidance a person sent, that guidance goes to the first of these that applies:
+
+1. Back to the agent with the task's result, when the session shuts down, as when it closes or Caudra exits.
+2. To the connection that sent it with `_caudra/task/guide`, when that connection set the flag and is still attached. Its `_caudra/task/queue/changed` with `ended: true` carries `withdrawn`, a list of `{id, text}`, so the client can put the text back in that task's composer. Images and pasted ranges do not come back. Other connections get the same notification without `withdrawn`. If the connection detaches after the task ends but before that notification goes out, the guidance is lost, and Caudra logs a warning with the task and item ids.
+3. To the unsent list of the TUI tab, when a TUI runs the session.
+4. Back to the agent with the task's result.
+
+A reloaded browser tab is a new connection, so guidance the tab sent before the reload follows rule 3 or 4. Guidance from the agent always goes back to the agent.
 
 ## Errors
 
@@ -628,5 +672,6 @@ A desktop app or orchestrator such as [Orca](https://github.com/stablyai/orca) r
 - **Turn identity.** Send your own id in `session/prompt` `_meta.promptId`. Caudra echoes it in `_meta.caudra.promptId` on every update of the turn and in the response. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).
 - **Steering.** Cancel and prompt again at once, and the new prompt starts as soon as the cancelled turn ends. A host that wants the message to join the running turn instead sends it with `_meta.caudra.delivery: "steer"`.
 - **Child work.** Advertise `clientCapabilities._meta["caudra/childWork"]: true` for `_caudra/*` subagent and background task notifications, with `_caudra/subagent/cancel` and `_caudra/task/kill` to stop one. Advertise `clientCapabilities.subagents` for ACP subagent sessions instead. See [Subagents and background tasks](#subagents-and-background-tasks).
+- **Task guidance.** With structured output, set `clientCapabilities._meta["caudra/taskQueue"]: true` to list, edit, reorder, and delete the guidance waiting for each subagent, and to get back the guidance a subagent ends without reading. See [Task guidance queue](#task-guidance-queue-experimental).
 - **Questions.** Advertise form elicitation, or set `clientCapabilities._meta["caudra/questionsViaPermission"]: true` and claim permission requests whose tool call id starts with `interaction_`, so a full-access host does not answer them on its own. See [Permissions and questions](#permissions-and-questions).
 - **History.** `session/list` lists the sessions, and `caudra storage sessions --json` lists them without a running server, with each session's `model`, `first_prompt`, and `last_prompt`. To continue a chat in a terminal, close it with `session/close` and run `caudra --resume <id>` in its directory, or `session/fork` it and resume the copy while the chat stays open.

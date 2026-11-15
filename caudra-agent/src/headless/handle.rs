@@ -596,7 +596,7 @@ impl InteractiveHandle {
                 message,
                 interrupt,
                 reply,
-            } => match self.start_guide(task_id, message, interrupt) {
+            } => match self.start_guide(task_id, message, interrupt, None) {
                 Guided::Answered(result) => reply.send(result.map_err(ControlError::Guide)),
                 Guided::Stored(lookup) => smol::spawn(async move {
                     reply.send(lookup.await.map_err(ControlError::Guide));
@@ -2222,14 +2222,16 @@ impl InteractiveHandle {
     /// user's: a running task at its next step, or with `interrupt` its
     /// current turn stops and the next runs on it. A failed task the main
     /// chat started in the background continues on it instead. The
-    /// session's observers see it waiting, as they see the model's.
+    /// session's observers see it waiting, as they see the model's. `author` names the
+    /// controller that sent it, which a running task's end gives it back to while present.
     pub fn guide_task(
         &self,
         task_id: String,
         message: QueuedMessage,
         interrupt: bool,
+        author: Option<CaudraId>,
     ) -> impl Future<Output = Result<TaskGuideReceipt, GuideError>> + Send + 'static + use<> {
-        let guided = self.start_guide(task_id, message, interrupt);
+        let guided = self.start_guide(task_id, message, interrupt, author);
         async move {
             match guided {
                 Guided::Answered(result) => result,
@@ -2241,7 +2243,13 @@ impl InteractiveHandle {
     /// Answers at once from what the session holds in memory, without a
     /// lock held across an await or a read of storage; only a task the
     /// session no longer holds is looked up in storage.
-    fn start_guide(&self, task_id: String, message: QueuedMessage, interrupt: bool) -> Guided {
+    fn start_guide(
+        &self,
+        task_id: String,
+        message: QueuedMessage,
+        interrupt: bool,
+        author: Option<CaudraId>,
+    ) -> Guided {
         if let Err(error) = message.check_guidance() {
             return Guided::Answered(Err(error));
         }
@@ -2258,7 +2266,8 @@ impl InteractiveHandle {
             commits,
         };
         if let Some(tasks) = &self.background
-            && let Some(steered) = tasks.steer(&task_id, &text, attachments.clone(), interrupt)
+            && let Some(steered) =
+                tasks.steer(&task_id, &text, attachments.clone(), interrupt, author)
         {
             return Guided::Answered(
                 steered
@@ -2287,6 +2296,7 @@ impl InteractiveHandle {
             &task_id,
             self.live_guidance(text.clone(), attachments.clone()),
             interrupt,
+            author,
         ) {
             self.announce_guidance(&task_id, queued, &text, interrupt);
             return Guided::Answered(Ok(TaskGuideReceipt {
@@ -2309,6 +2319,7 @@ impl InteractiveHandle {
                     attachments,
                     interrupt,
                     GuidanceOrigin::User,
+                    author,
                 )
                 .await
                 .map_err(GuideError::Refused)?;

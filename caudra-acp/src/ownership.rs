@@ -81,9 +81,12 @@ impl Server {
             }
     }
 
+    /// The sessions the host shows, as the connection asking, keeping task guidance queues or
+    /// not by `task_queue`, is offered them.
     pub(crate) fn list_served(
         &self,
         request: &ListSessionsRequest,
+        task_queue: bool,
     ) -> Result<ListSessionsResponse, AcpError> {
         if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
             return Err(invalid_params(RELATIVE_CWD));
@@ -107,7 +110,7 @@ impl Server {
                 }
                 Some(
                     SessionInfo::new(id.clone(), state.cwd.clone())
-                        .meta(methods::session_meta(state, None)),
+                        .meta(methods::session_meta(state, None, task_queue)),
                 )
             })
             .collect();

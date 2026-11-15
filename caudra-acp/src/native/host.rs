@@ -23,7 +23,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::transition::TransitionHold;
-use caudra_agent::task_guidance::TaskGuidance;
+use caudra_agent::task_guidance::{GuidanceRefusal, TaskGuidance};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
 use caudra_agent::workflow::WorkflowHandle;
@@ -1020,7 +1020,14 @@ impl HostRpc {
                 up,
                 task_id: Some(task_id),
                 ..
-            } => self.guidance(|guidance| guidance.move_item(&task_id, id, up), changed),
+            } => self.guidance(
+                |guidance| {
+                    guidance
+                        .move_item(&task_id, id, up, None)
+                        .map_err(GuidanceRefusal::unfenced)
+                },
+                changed,
+            ),
             WireOperation::QueueMove {
                 id,
                 expected_revision,
@@ -1040,7 +1047,11 @@ impl HostRpc {
                 task_id: Some(task_id),
                 ..
             } => self.guidance(
-                |guidance| guidance.remove(&task_id, id),
+                |guidance| {
+                    guidance
+                        .remove(&task_id, id, None)
+                        .map_err(GuidanceRefusal::unfenced)
+                },
                 |removed| WireOutcome::QueueRemoved {
                     removed: removed.map(|_| WireQueueRemoval {
                         id,
@@ -1069,7 +1080,10 @@ impl HostRpc {
                 ..
             } => self.guidance(
                 |guidance| match admission {
-                    PromptAdmission::Interrupt => guidance.promote(&task_id, id).map(drop),
+                    PromptAdmission::Interrupt => guidance
+                        .promote(&task_id, id, None)
+                        .map(drop)
+                        .map_err(GuidanceRefusal::unfenced),
                     PromptAdmission::Queue | PromptAdmission::Steer => {
                         Err(QueueChangeRefusal::OtherLane)
                     }
@@ -1105,7 +1119,11 @@ impl HostRpc {
                 };
                 match task_id {
                     Some(task_id) => self.guidance(
-                        |guidance| guidance.set_delivery(&task_id, delivery),
+                        |guidance| {
+                            guidance
+                                .set_delivery(&task_id, delivery, None)
+                                .map_err(GuidanceRefusal::unfenced)
+                        },
                         |set| set.map_or(WireOutcome::Flag { value: false }, done),
                     ),
                     None => self.queue(
@@ -3801,13 +3819,21 @@ mod tests {
 
         fn apply(self, registry: &TaskGuidance, id: QueueItemId) {
             let applied = match self {
-                Self::Remove => registry.remove(GUIDED_TASK, id).map(drop),
-                Self::BeginEdit => registry.begin_edit(GUIDED_TASK, id).map(drop),
-                Self::FinishEdit => registry.finish_edit(GUIDED_TASK, id, EDITED_GUIDANCE.into()),
-                Self::CancelEdit => registry.cancel_edit(GUIDED_TASK, id),
-                Self::Move => registry.move_item(GUIDED_TASK, id, false),
-                Self::Promote => registry.promote(GUIDED_TASK, id).map(drop),
-                Self::Delivery => registry.toggle_delivery(GUIDED_TASK).map(drop),
+                Self::Remove => registry.remove(GUIDED_TASK, id, None).map(drop),
+                Self::BeginEdit => registry
+                    .begin_edit(GUIDED_TASK, id)
+                    .map(drop)
+                    .map_err(Into::into),
+                Self::FinishEdit => registry
+                    .finish_edit(GUIDED_TASK, id, EDITED_GUIDANCE.into())
+                    .map_err(Into::into),
+                Self::CancelEdit => registry.cancel_edit(GUIDED_TASK, id).map_err(Into::into),
+                Self::Move => registry.move_item(GUIDED_TASK, id, false, None),
+                Self::Promote => registry.promote(GUIDED_TASK, id, None).map(drop),
+                Self::Delivery => registry
+                    .toggle_delivery(GUIDED_TASK)
+                    .map(drop)
+                    .map_err(Into::into),
             };
             applied.expect(GUIDANCE_HELD);
         }
@@ -3857,7 +3883,7 @@ mod tests {
             let sent = if from_agent {
                 registry.guide_as_agent(GUIDED_TASK, input, false)
             } else {
-                registry.guide(GUIDED_TASK, input, false)
+                registry.guide(GUIDED_TASK, input, false, None)
             };
             sent.expect(GUIDANCE_HELD).id
         };

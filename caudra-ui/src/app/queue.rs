@@ -16,7 +16,7 @@ use caudra_agent::session::control::{
     QueueRefusal, QueueRemoval, QueuedMode, SessionCommand, UnsupportedControl,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
-use caudra_agent::task_guidance::{TaskGuidance, TaskGuidanceListing};
+use caudra_agent::task_guidance::{GuidanceRefusal, TaskGuidance, TaskGuidanceListing};
 use caudra_agent::{AgentEvent, AgentInput};
 use caudra_agent::{
     PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SteeringQueueEntry,
@@ -98,7 +98,10 @@ impl TaskQueues<'_> {
 
     fn remove(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
         match self {
-            Self::Local(registry) => registry.remove(task_id, id).map(drop),
+            Self::Local(registry) => registry
+                .remove(task_id, id, None)
+                .map(drop)
+                .map_err(GuidanceRefusal::unfenced),
             Self::Copied(copy) => copy.remove_task_item(task_id, id),
         }
     }
@@ -136,14 +139,19 @@ impl TaskQueues<'_> {
         up: bool,
     ) -> Result<(), QueueChangeRefusal> {
         match self {
-            Self::Local(registry) => registry.move_item(task_id, id, up),
+            Self::Local(registry) => registry
+                .move_item(task_id, id, up, None)
+                .map_err(GuidanceRefusal::unfenced),
             Self::Copied(copy) => copy.move_task_item(task_id, id, up),
         }
     }
 
     fn promote(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
         match self {
-            Self::Local(registry) => registry.promote(task_id, id).map(drop),
+            Self::Local(registry) => registry
+                .promote(task_id, id, None)
+                .map(drop)
+                .map_err(GuidanceRefusal::unfenced),
             Self::Copied(copy) => copy.promote_task_item(task_id, id),
         }
     }

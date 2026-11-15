@@ -329,6 +329,10 @@ impl Connection {
             .as_ref()
             .is_some_and(|client| client.plan_choice)
     }
+
+    pub(crate) fn keeps_task_queues(&self) -> bool {
+        self.client.as_ref().is_some_and(|client| client.task_queue)
+    }
 }
 
 pub(crate) struct Io {

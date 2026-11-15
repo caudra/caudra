@@ -795,7 +795,7 @@ A different state directory, including another `XDG_STATE_HOME`, user, or Caudra
 
 ### Attach a TUI to a session
 
-A linked TUI can open, in a remote tab, a session that another process runs. The session keeps running where it is, in `caudra serve` or in a TUI on this machine or on a paired node, and that process saves it. The remote tab reads and steers the session as the host's own tab does. Its queue panel shows the host's queue and edits it as the host's tab does. A task's chat does the same for the guidance waiting for that task, and when a TUI hosts the session, guidance the task ends without reading goes to the unsent list of the host's tab. An edit shows at once. If the host refuses it, for example because the prompt was already sent, the panel shows the host's queue again and flashes the same message the host's tab shows.
+A linked TUI can open, in a remote tab, a session that another process runs. The session keeps running where it is, in `caudra serve` or in a TUI on this machine or on a paired node, and that process saves it. The remote tab reads and steers the session as the host's own tab does. Its queue panel shows the host's queue and edits it as the host's tab does. A task's chat does the same for the guidance waiting for that task. When a TUI hosts the session and a task ends without reading guidance, guidance a browser sent goes back to that browser's task chat while the browser tab stays open. The rest goes to the unsent list of the host's tab. An edit shows at once. If the host refuses it, for example because the prompt was already sent, the panel shows the host's queue again and flashes the same message the host's tab shows.
 
 ```bash
 caudra --attach <node>/<session>

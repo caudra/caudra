@@ -61,6 +61,8 @@ Waiting guidance can take over too. Press `r` on its row or choose Replace curre
 
 Guidance the main agent sends with [`task_control` `guide`](/docs/sessions/#inspect-and-control-tasks) joins the same queue and follows the same rules. When the task ends without reading it, the guidance goes back to the agent with the task's result rather than to your unsent list.
 
+When a task in a session this TUI runs ends without reading your guidance, the guidance goes to your unsent list. When you quit, it goes back to the agent with the task's result instead. In a session another Caudra process runs, the rules of that process apply. Guidance sent from a [web UI](#in-the-web-ui) task chat goes back to that chat while its browser tab stays open. [ACP](/docs/acp/#task-guidance-queue-experimental) lists these rules in order.
+
 ## In the web UI
 
 The [web UI](/docs/serve/#composer) shows the same queue in a tray above the composer, with the same sections, menu, and rules. On a phone, a row above the composer counts the waiting prompts and opens the tray as a sheet. Opening the sheet closes the on-screen keyboard, and closing the sheet leaves the keyboard closed. On a wider touch screen, tapping the tray's own buttons or a row's text while you type keeps the keyboard open. `/queue` moves focus into the tray.
@@ -69,6 +71,8 @@ The [web UI](/docs/serve/#composer) shows the same queue in a tray above the com
 - Drag a row by its grip to reorder it within its section. The other rows slide aside to open a slot where it will land. On a touch screen, hold the grip first. Drop a row on Guide or Up next to move it to that section, which lights up while the row names the move. While you drag, an empty Guide or Up next shows too, so you can drop there. The prompt keeps its place in the queue, so it may land ahead of prompts queued after it. Replacing and Held until sent take no drops, and no drop moves a prompt past a waiting `/compact`.
 - On a focused row, `Up` and `Down` move between rows, and with `Alt` or `Shift` they reorder. The TUI's `.`, `g`, `n`, `r`, and `b` work too, as do `s` for Send now, `e` for Edit, and `d` or `Delete` to delete. `Escape` returns to the composer. The web UI has no `Ctrl+Q`.
 - Edit opens the prompt in the composer with its attachments. A prompt in Replacing has no Edit. Save puts it back where it waits, and Cancel, `Escape`, or a reload brings back your draft. Anything you add from elsewhere in the web UI while editing, such as a browser grab or a cited file, goes to your draft rather than the queued prompt. If the prompt starts or moves to Replacing before you save, Save becomes Send and sends your text as a new prompt.
+
+A subagent's chat shows the guidance waiting for it in a tray of its own. You can edit, reorder, or delete your guidance there, and guidance from the agent shows too but cannot be changed.
 
 A session hosted by another Caudra process, such as a linked TUI, offers fewer controls. Send now and Replace current run do not show, drag only moves a row between Guide and Up next, and Edit takes only prompts without images, documents, or commits.
 

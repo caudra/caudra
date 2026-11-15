@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
+use std::num::ParseIntError;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -30,6 +32,15 @@ impl Default for QueueItemId {
 impl fmt::Display for QueueItemId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
+    }
+}
+
+/// Reads the id [`fmt::Display`] writes.
+impl FromStr for QueueItemId {
+    type Err = ParseIntError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
     }
 }
 
@@ -912,12 +923,16 @@ impl SteeringQueue {
             .map(|item| item.value.origin)
     }
 
-    /// Takes everything `origin` sent that still waits, edits included, in queue order.
-    pub(crate) fn withdraw(&self, origin: GuidanceOrigin) -> Vec<(QueueItemId, AgentInput)> {
+    /// Takes everything still waiting that `takes` names by its id and who sent it, edits
+    /// included, in queue order.
+    pub(crate) fn withdraw(
+        &self,
+        takes: impl Fn(QueueItemId, GuidanceOrigin) -> bool,
+    ) -> Vec<(QueueItemId, AgentInput)> {
         let mut state = lock(&self.queue.state);
         let (withdrawn, kept) = mem::take(&mut state.items)
             .into_iter()
-            .partition::<VecDeque<_>, _>(|item| item.value.origin == origin);
+            .partition::<VecDeque<_>, _>(|item| takes(item.id, item.value.origin));
         state.items = kept;
         if withdrawn.is_empty() {
             return Vec::new();
