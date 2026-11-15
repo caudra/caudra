@@ -1388,6 +1388,8 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let id = node.id();
     let presence = |online: bool, revoked: bool, instances: Value| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
     let mut stream = StatusStream::open(&rig);
+    // Pair after the opening snapshot, so the presence arrives as a change rather than in it.
+    stream.presence(&rig, SESSIONS_EVENT, SELF_NODE);
 
     let open = node.pair(&rig.invite()).unwrap();
     let linked = stream.presence(&rig, NODE_EVENT, &id);
