@@ -484,8 +484,12 @@ pub const WORKCELL_NATIVE_TOOL_NAMES: &[&str] = &[
     "shell",
     "source_code_context",
     "source_code_refs",
+    CODE_INTEL_TOOL_NAME,
     "execution_environment",
 ];
+
+/// Registered only for local sessions, and offered only when `[code_intel] tool` is on.
+pub const CODE_INTEL_TOOL_NAME: &str = "code_intel";
 
 /// Tools the agent reaches for on its own to page through an oversized result.
 /// They stay enabled whatever the filters say, or a truncated result becomes
@@ -2785,7 +2789,12 @@ impl ToolOutputLines {
         ("task", &["task", "task_control"]),
         (
             "index",
-            &["file_index", "source_code_context", "source_code_refs"],
+            &[
+                "file_index",
+                "source_code_context",
+                "source_code_refs",
+                CODE_INTEL_TOOL_NAME,
+            ],
         ),
         ("grep", &["file_grep", "file_glob"]),
         ("read", &["file_read"]),
@@ -2872,7 +2881,11 @@ impl ToolOutputLines {
             "bash" | "shell" => self.bash,
             "code" => self.code,
             "task" | "task_control" => self.task,
-            "index" | "file_index" | "source_code_context" | "source_code_refs" => self.index,
+            "index"
+            | "file_index"
+            | "source_code_context"
+            | "source_code_refs"
+            | CODE_INTEL_TOOL_NAME => self.index,
             "file_grep" | "file_glob" | "grep" | "glob" => self.grep,
             "file_read" | "read" => self.read,
             "memory" | "plan" => self.write,

@@ -2,6 +2,7 @@
 
 mod automation_http;
 mod changes;
+mod code_intel_tool;
 mod edit_feedback;
 pub mod editor_adapter;
 mod native_redirect;
@@ -19,6 +20,7 @@ mod websearch;
 
 pub use automation_http::{AutomationHttpClient, automation_http_client};
 pub use changes::{ChangeInventory, LocalChangeStore, LocalChangeStores, PreparedStoreCleanup};
+use code_intel_tool::{CODE_INTEL_CONTRACT, CodeIntelTool};
 pub use pattern_analysis::{
     BashContextAssumptions, BashContextIssue, BashOperatorKind, BashSpan,
     COMMAND_OBSERVATION_ATTRIBUTE, MAX_PATTERN_DIAGNOSTIC_DETAILS, PatternCallAnalysis,
@@ -83,7 +85,9 @@ use caudra_agent::{
     SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
     tally,
 };
-use caudra_config::{ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent};
+use caudra_config::{
+    CODE_INTEL_TOOL_NAME, ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent,
+};
 use caudra_proxy::user_agent;
 use caudra_storage::StateDir;
 use caudra_storage::permission_state::{
@@ -154,6 +158,7 @@ pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "shell",
     "source_code_context",
     "source_code_refs",
+    CODE_INTEL_TOOL_NAME,
     "execution_environment",
 ];
 const WEBSEARCH_TOOL: &str = "websearch";
@@ -519,8 +524,11 @@ impl WorkcellHost {
         registry.register_many_audited(self.entries())
     }
 
+    /// Workcell's catalog, then `code_intel`, which only a local host can serve because it reads
+    /// the process's own code-intel hub. `[code_intel] tool` decides whether a model is offered it.
     fn entries(&self) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-        self.inner
+        let mut entries: Vec<_> = self
+            .inner
             .specs()
             .into_iter()
             .filter_map(|spec| {
@@ -540,14 +548,16 @@ impl WorkcellHost {
                     kind.effect(),
                 ))
             })
-            .collect()
+            .collect();
+        entries.push(code_intel_entry(Arc::new(CodeIntelTool)));
+        entries
     }
 }
 
 /// Registers every Workcell tool by its name and kind, without a host to run
 /// it, so the calls a stored session made show as a running session shows them.
 pub fn register_presentation(registry: &ToolRegistry) -> Result<(), RegistryError> {
-    let entries: Vec<_> = canonical_remote_specs()
+    let mut entries: Vec<_> = canonical_remote_specs()
         .into_iter()
         .filter_map(|spec| {
             let kind = ToolKind::from_name(spec.name)?;
@@ -563,7 +573,22 @@ pub fn register_presentation(registry: &ToolRegistry) -> Result<(), RegistryErro
             ))
         })
         .collect();
+    entries.push(code_intel_entry(Arc::new(PresentedLocalTool(
+        CodeIntelTool,
+    ))));
     registry.register_many_audited(entries)
+}
+
+fn code_intel_entry(tool: Arc<dyn Tool>) -> (Arc<dyn Tool>, ToolSource, ToolEffect) {
+    (
+        tool,
+        ToolSource::Native {
+            owner: OWNER.into(),
+            contract: CODE_INTEL_CONTRACT.into(),
+            trusted: true,
+        },
+        ToolEffect::ReadOnly,
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -939,6 +964,35 @@ impl Tool for PresentedTool {
 
     fn tool_kind(&self) -> Option<&str> {
         Some(self.kind.presentation_kind())
+    }
+
+    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Err(ParseError::custom(PRESENTED_TOOL_RUNS_NOTHING))
+    }
+}
+
+/// A local-only tool, outside the remote catalog, that only names a stored call's kind.
+struct PresentedLocalTool<T>(T);
+
+impl<T: Tool> Tool for PresentedLocalTool<T> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn description(&self, ctx: &DescriptionContext) -> Cow<'_, str> {
+        self.0.description(ctx)
+    }
+
+    fn schema(&self) -> Value {
+        self.0.schema()
+    }
+
+    fn audience(&self) -> ToolAudience {
+        self.0.audience()
+    }
+
+    fn tool_kind(&self) -> Option<&str> {
+        self.0.tool_kind()
     }
 
     fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
@@ -3693,32 +3747,37 @@ fn source_code_graph_prepared(
         Some(path) => project.join(path),
         None => project.to_path_buf(),
     };
-    let scope = format!(
-        "{}/**",
-        root.to_string_lossy().trim_end_matches(['/', '\\'])
-    );
     PreparedInvocation {
-        intent: PermissionIntent::new(
-            PermissionScopes {
-                scopes: vec![scope],
-                force_prompt: false,
-                plan_scoped: false,
-            },
-            vec![filesystem_permission_resource(
-                PermissionResourceKind::Directory,
-                &root,
-                PermissionResourceAccess::Search,
-                project,
-            )],
-            PermissionRisk::Low,
-        )
-        .with_authority(PermissionAuthorityProfile::Filesystem {
-            input_pointers: input_pointers.iter().map(|p| (*p).to_owned()).collect(),
-        }),
+        intent: subtree_search_intent(&root, project, input_pointers),
         execution: PreparedExecution::SourceCodeGraph(group),
         mutation_targets: Vec::new(),
         read_targets: Vec::new(),
     }
+}
+
+/// Asks to search every file under `root`, as a tool that reads a whole tree does.
+fn subtree_search_intent(root: &Path, project: &Path, input_pointers: &[&str]) -> PermissionIntent {
+    let scope = format!(
+        "{}/**",
+        root.to_string_lossy().trim_end_matches(['/', '\\'])
+    );
+    PermissionIntent::new(
+        PermissionScopes {
+            scopes: vec![scope],
+            force_prompt: false,
+            plan_scoped: false,
+        },
+        vec![filesystem_permission_resource(
+            PermissionResourceKind::Directory,
+            root,
+            PermissionResourceAccess::Search,
+            project,
+        )],
+        PermissionRisk::Low,
+    )
+    .with_authority(PermissionAuthorityProfile::Filesystem {
+        input_pointers: input_pointers.iter().map(|p| (*p).to_owned()).collect(),
+    })
 }
 
 struct FilePermissions {
@@ -8864,7 +8923,11 @@ mod tests {
             .map(|spec| spec.name)
             .collect();
         published.sort_unstable();
-        let mut known: Vec<&str> = NATIVE_TOOL_NAMES.to_vec();
+        let mut known: Vec<&str> = NATIVE_TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|name| *name != CODE_INTEL_TOOL_NAME)
+            .collect();
         known.sort_unstable();
         assert_eq!(published, known);
     }
@@ -8913,6 +8976,12 @@ mod tests {
                 "execution-environment.snapshot.v1",
                 ToolEffect::Mutating,
                 "execute",
+            ),
+            (
+                CODE_INTEL_TOOL_NAME,
+                CODE_INTEL_CONTRACT,
+                ToolEffect::ReadOnly,
+                "search",
             ),
         ];
         let snapshot = registry.iter();
@@ -12031,5 +12100,146 @@ mod edit_feedback_tests {
         );
 
         assert_eq!(result.model_suffix, None, "{NO_FEEDBACK}");
+    }
+}
+
+#[cfg(test)]
+mod code_intel_tool_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use caudra_agent::ToolOutput;
+    use caudra_agent::cancel::CancelToken;
+    use caudra_agent::tools::{ToolEffect, ToolExecResult, ToolSource};
+    use caudra_config::CODE_INTEL_TOOL_NAME;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::tests::{context, host_and_registry};
+    use super::{CODE_INTEL_CONTRACT, OWNER};
+
+    const NORMALIZE: &str =
+        "pub fn normalize_sku(input: &str) -> String { input.trim().to_owned() }\n";
+    const CATALOG: &str = "use crate::normalize::normalize_sku;\npub fn add_item(sku: &str) { normalize_sku(sku); }\n";
+    const BROKEN: &str = "fn main() {\n    let x = 1\n}\n";
+    const WIDE: &str = "fn caller() { let é = 1; helper(é); }\nfn helper(_: i32) {}\n";
+    const CALL_LINE: &str = "pub fn add_item(sku: &str) { normalize_sku(sku); }";
+    const CALLEE: &str = "normalize_sku(sku)";
+    const WIDE_CALL: &str = "helper(é)";
+    const DEFINITION_ROW: &str = "src/normalize.rs:1:8 function normalize_sku";
+    const WIDE_DEFINITION_ROW: &str = "src/wide.rs:2:4 function helper";
+    const REFERENCE_ROW: &str = "src/catalog.rs:2:30 reference normalize_sku";
+    const BROKEN_ROW: &str = "src/broken.rs:2:14 syntax error missing `;`";
+    const BASIS: &str = "tree-sitter syntax and name matching, not types";
+    const HOVER_SIGNATURE: &str = "pub fn normalize_sku(input: &str) -> String";
+
+    fn project(root: &Path) {
+        for (path, source) in [
+            ("src/normalize.rs", NORMALIZE),
+            ("src/catalog.rs", CATALOG),
+            ("src/broken.rs", BROKEN),
+            ("src/wide.rs", WIDE),
+        ] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            fs::write(full, source).expect("write");
+        }
+    }
+
+    fn run(input: Value) -> ToolExecResult {
+        let root = TempDir::new().expect("tempdir");
+        project(root.path());
+        let (_host, registry) = host_and_registry(root.path());
+        let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let invocation = registry
+            .get(CODE_INTEL_TOOL_NAME)
+            .expect("registered code_intel")
+            .tool
+            .parse(&input)
+            .expect("valid input");
+        smol::block_on(invocation.preflight(&ctx)).expect("preflight");
+        smol::block_on(invocation.execute(&ctx))
+    }
+
+    fn column(line: &str, needle: &str) -> usize {
+        let byte = line.find(needle).expect("needle on the line");
+        line[..byte].chars().count() + 1
+    }
+
+    fn text(result: &ToolExecResult) -> &str {
+        assert!(!result.is_error, "{:?}", result.output.as_ref().err());
+        assert!(matches!(
+            result.output,
+            Ok(ToolOutput::SourceCodeGraph { .. })
+        ));
+        result.model_output.as_deref().expect("model text")
+    }
+
+    #[test]
+    fn code_intel_registers_read_only_and_local() {
+        let root = TempDir::new().expect("tempdir");
+        let (_host, registry) = host_and_registry(root.path());
+        let registered = registry.get(CODE_INTEL_TOOL_NAME).expect("registered");
+
+        assert_eq!(registered.effect, ToolEffect::ReadOnly);
+        assert!(matches!(
+            registered.source,
+            ToolSource::Native { ref owner, ref contract, trusted: true }
+                if owner.as_ref() == OWNER && contract.as_ref() == CODE_INTEL_CONTRACT
+        ));
+        assert!(
+            super::canonical_remote_specs()
+                .iter()
+                .all(|spec| spec.name != CODE_INTEL_TOOL_NAME)
+        );
+    }
+
+    #[test_case(
+        json!({ "operation": "definition", "path": "src/catalog.rs", "line": 2, "column": column(CALL_LINE, CALLEE) }),
+        DEFINITION_ROW ; "definition_at_a_call"
+    )]
+    #[test_case(
+        json!({ "operation": "definition", "symbol": "normalize_sku" }),
+        DEFINITION_ROW ; "definition_by_name"
+    )]
+    #[test_case(
+        json!({ "operation": "definition", "path": "src/wide.rs", "line": 1, "column": column(WIDE.lines().next().expect("line"), WIDE_CALL) }),
+        WIDE_DEFINITION_ROW ; "columns_count_characters"
+    )]
+    #[test_case(
+        json!({ "operation": "references", "symbol": "normalize_sku" }),
+        REFERENCE_ROW ; "references_by_name"
+    )]
+    #[test_case(
+        json!({ "operation": "diagnostics" }),
+        BROKEN_ROW ; "diagnostics_of_the_project"
+    )]
+    #[test_case(
+        json!({ "operation": "diagnostics", "path": "src/broken.rs" }),
+        BROKEN_ROW ; "diagnostics_of_a_file"
+    )]
+    #[test_case(
+        json!({ "operation": "hover", "symbol": "normalize_sku" }),
+        HOVER_SIGNATURE ; "hover_shows_the_signature"
+    )]
+    #[test_case(
+        json!({ "operation": "symbols", "query": "normalize", "path": "src" }),
+        DEFINITION_ROW ; "symbols_under_a_directory"
+    )]
+    fn code_intel_answers_from_the_project(input: Value, expected: &str) {
+        let result = run(input);
+        let text = text(&result);
+
+        assert!(text.contains(expected), "{expected} in {text}");
+        assert!(text.contains(BASIS), "{text}");
+    }
+
+    #[test]
+    fn a_path_outside_the_project_is_refused() {
+        let result = run(json!({ "operation": "diagnostics", "path": "../elsewhere.rs" }));
+
+        assert!(result.is_error);
     }
 }

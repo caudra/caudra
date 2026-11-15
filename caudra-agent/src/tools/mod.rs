@@ -63,7 +63,9 @@ use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::{Feature, FeatureFlags, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
+use caudra_config::{
+    CODE_INTEL_TOOL_NAME, Feature, FeatureFlags, ModelPolicy, ProfileToolPolicy, ToolOutputLines,
+};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
 use caudra_providers::images::images_available;
@@ -321,6 +323,9 @@ impl ToolFilter {
         let mut exclude: Vec<&str> = feature_exclusions(config.features).collect();
         exclude.extend_from_slice(extra_exclude);
         exclude.extend(credential_exclusions());
+        if !config.code_intel.tool {
+            exclude.push(CODE_INTEL_TOOL_NAME);
+        }
         exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
         base.excluding(&exclude)
     }
@@ -1311,6 +1316,16 @@ mod tests {
         };
         let filter = ToolFilter::from_config(&config, &model, &[]);
         assert_eq!(filter.matches(WORKFLOW_TOOL_NAME), offered);
+    }
+
+    #[test_case(false ; "off_by_default")]
+    #[test_case(true ; "offered_when_turned_on")]
+    fn code_intel_is_offered_only_when_configured(enabled: bool) {
+        let mut config = AgentConfig::default();
+        config.code_intel.tool = enabled;
+        let filter = ToolFilter::ceiling_from_config(&config, &[]);
+        assert_eq!(filter.matches(CODE_INTEL_TOOL_NAME), enabled);
+        assert!(filter.matches(SOURCE_CODE_REFS_TOOL_NAME));
     }
 
     #[test]

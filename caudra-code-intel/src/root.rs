@@ -186,6 +186,29 @@ impl RootHandle {
         .await
     }
 
+    /// A snapshot of `owner`'s view, and whether it lags the index. With [`Freshness::Wait`] it
+    /// waits until `deadline` for the crawl and the rebuild to finish.
+    pub async fn snapshot(
+        &self,
+        owner: Option<&OverlayOwner>,
+        freshness: Freshness,
+        deadline: Instant,
+    ) -> Result<(Option<Arc<Snapshot>>, bool), IntelError> {
+        let owner = owner.cloned();
+        let wait = freshness == Freshness::Wait;
+        let reply = self
+            .ask(deadline, |reply| Command::Snapshot { owner, wait, reply })
+            .await?;
+        Ok(match reply.fresh {
+            None => (reply.last, false),
+            Some(fresh) if wait => match receive(fresh, deadline).await {
+                Ok(snapshot) => (Some(snapshot), false),
+                Err(_) => (reply.last, true),
+            },
+            Some(_) => (reply.last, true),
+        })
+    }
+
     /// Answers a query from a snapshot of `request.context.owner`'s view. The answer is computed
     /// off the caller's executor, since ranking a large tree takes seconds the first time.
     pub async fn query(
@@ -194,19 +217,9 @@ impl RootHandle {
         freshness: Freshness,
         deadline: Instant,
     ) -> Result<Answer, IntelError> {
-        let owner = request.context.owner.clone();
-        let wait = freshness == Freshness::Wait;
-        let reply = self
-            .ask(deadline, |reply| Command::Snapshot { owner, wait, reply })
+        let (snapshot, stale) = self
+            .snapshot(request.context.owner.as_ref(), freshness, deadline)
             .await?;
-        let (snapshot, stale) = match reply.fresh {
-            None => (reply.last, false),
-            Some(fresh) if wait => match receive(fresh, deadline).await {
-                Ok(snapshot) => (Some(snapshot), false),
-                Err(_) => (reply.last, true),
-            },
-            Some(_) => (reply.last, true),
-        };
         let Some(snapshot) = snapshot else {
             return Ok(Answer {
                 response: Err(ProviderError::NotReady),

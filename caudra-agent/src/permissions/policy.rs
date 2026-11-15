@@ -73,6 +73,7 @@ pub const PERMISSION_DENIED_PREFIX: &str = "Permission denied for";
 pub(super) const PROJECT_READ_TOOLS: &[&str] = &[
     "source_code_context",
     "source_code_refs",
+    "code_intel",
     "file_glob",
     "file_grep",
     "file_read",

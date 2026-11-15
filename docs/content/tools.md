@@ -3,7 +3,7 @@ title: "Tools"
 description: "Every built-in tool and its parameters."
 ---
 
-Caudra ships with 29 built-in tools in this reference. Availability depends on the selected workspace backend.
+Caudra ships with 30 built-in tools in this reference. Availability depends on the selected workspace backend.
 
 First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation.
 
@@ -183,6 +183,23 @@ List what calls a symbol and from which lines, or what it calls. With `depth`, s
 | `depth` | integer | no | Hops to walk back along call edges, callers only. Above 1 the result is what a change could reach. Beyond a few hops a reachability set describes the repository rather than a blast radius. |
 | `path` | string | no | Root-relative subdirectory to scope the graph to. Absent means the whole configured root, and an empty string is the same as absent. |
 | `limit` | integer | no | Maximum rows to return. Narrows the result; it can never widen it past the host ceiling. |
+
+### `code_intel` {#code_intel}
+
+Syntax diagnostics and name-based navigation over this project's source files, from a tree-sitter index that follows the files as they change.
+
+Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code_intel) to offer it in local sessions. Sessions on a remote Workcell never get it.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `operation` | string | yes | What to ask |
+| `path` | string | no | A file, relative to the project or absolute. With `symbols` or a `symbol` lookup, a file or directory that narrows the results |
+| `line` | integer | no | 1-based line of the name in `path` |
+| `column` | integer | no | 1-based character column of any character of the name |
+| `symbol` | string | no | A name to look up instead of a position, spelled exactly |
+| `query` | string | no | A name or part of one, for `symbols` |
+| `includeDeclaration` | boolean | no | `references` also lists the definition. Default false |
+| `limit` | integer | no | Most rows to return. Default 50 |
 
 ## Execution & Control
 

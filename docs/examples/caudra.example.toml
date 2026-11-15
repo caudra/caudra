@@ -268,7 +268,8 @@ version = 6
 # Type: usize, at least 1.
 # task = 12
 
-# Rows for `file_index`, `source_code_context`, `source_code_refs`.
+# Rows for `file_index`, `source_code_context`, `source_code_refs`,
+# `code_intel`.
 # Type: usize, at least 1.
 # index = 3
 
