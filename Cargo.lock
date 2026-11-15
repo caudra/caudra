@@ -10699,6 +10699,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-code-intel"
+version = "0.2.0-preview.17"
+dependencies = [
+ "futures-lite",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "test-case",
+ "thiserror 2.0.21",
+ "tree-sitter",
+ "workcell-source-code-graph",
+ "workcell-source-languages",
+ "workspace-hack",
+]
+
+[[package]]
 name = "workcell-environment"
 version = "0.2.0-preview.17"
 dependencies = [

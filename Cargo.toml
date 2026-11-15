@@ -130,6 +130,7 @@ members = [
   "caudra-workflow",
   "workcell",
   "workcell/crates/source-code-graph",
+  "workcell/crates/code-intel",
   "workcell/crates/environment",
   "workcell/crates/js-runtime",
   "workcell/crates/mcp-code",

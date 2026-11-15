@@ -29,7 +29,7 @@ pub mod resolve;
 pub mod retrieve;
 
 pub use cache::{CacheLimits, CacheStats, FactsCache};
-pub use extract::{ExtractLimits, FileFacts};
+pub use extract::{ExtractLimits, FileFacts, extract, extract_from_tree};
 #[cfg(feature = "git")]
 pub use git::{
     CoChange, History, HistoryLimits, Signals, Truncation, Unavailable, signals, teleport_for_paths,

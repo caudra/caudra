@@ -1,0 +1,25 @@
+[package]
+name = "workcell-code-intel"
+description = "Protocol-neutral code intelligence over the source graph: positions, overlays, queries, and providers"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+workcell-source-code-graph.workspace = true
+workcell-source-languages.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+futures-lite.workspace = true
+serde_json.workspace = true
+test-case.workspace = true
+
+[lints]
+workspace = true

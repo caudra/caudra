@@ -195,7 +195,10 @@ pub fn extract(source: &str, language: Language, limits: ExtractLimits) -> Optio
     Some(extract_from_tree(&tree, source, language, limits))
 }
 
-fn extract_from_tree(
+/// Extracts facts from a tree the caller parsed and keeps, such as an open editor document that
+/// reparses incrementally. `tree` must be `source` parsed with `language`'s grammar.
+#[must_use]
+pub fn extract_from_tree(
     tree: &Tree,
     source: &str,
     language: Language,
