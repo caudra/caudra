@@ -12,9 +12,10 @@ import { toolEntry } from "@/chat/tools/registry"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
 import type { Subagent, Transcript } from "@/chat/types"
+import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { useApp } from "@/store"
+import { returnedOf, useApp } from "@/store"
 
 import { BackgroundChild } from "./background-child"
 import { childSessionOf } from "./session"
@@ -177,6 +178,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
   const standing = useStanding(subagentId)
   const openChild = useApp((state) => state.openChild)
   const shown = useApp((state) => parent !== null && state.openChildren[parent.sessionId] === subagentId)
+  const cameBack = useApp((state) => parent !== null && !!returnedOf(state, parent.sessionId, subagentId)?.length)
   const working = subagent === undefined || subagent.state === "working"
   const held = useHeldHeight(working)
   const label = subagent?.label || subagentId
@@ -207,6 +209,11 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
             {OPEN_CONVERSATION}
           </Button>
           <BackgroundChild sessionId={parent.sessionId} subagentId={subagentId} size="xs" className="pointer-coarse:min-h-11" say={setSaid} />
+          {cameBack && (
+            <span className="self-center text-xs text-muted-foreground" data-testid="guidance-came-back">
+              {GUIDANCE_CAME_BACK}
+            </span>
+          )}
         </div>
       )}
       {said && (

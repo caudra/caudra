@@ -96,6 +96,7 @@ mod host;
 mod mcp;
 mod message;
 mod payload;
+mod peer;
 pub mod project;
 mod query;
 mod queue;
@@ -107,8 +108,8 @@ mod unproject;
 
 pub use automations::{AutomationFeed, CopiedAutomations, WireAutomations, automation_section};
 pub use buffer::{
-    BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, WireBuffer,
-    WireBufferChange, WireBufferUpdate,
+    BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, SentBuffers,
+    WireBuffer, WireBufferChange, WireBufferUpdate,
 };
 pub use card::{
     WireAnswer, WireAnswerSheet, WireBatchProgress, WireBatchToolEntry, WireCodeCall,
@@ -116,7 +117,9 @@ pub use card::{
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
 pub use client::{CopiedReads, CopiedReopened, HeldReader, SessionCopy, StandIns, TakenReopened};
-pub use directory::{WireDirectory, WireDirectoryNode, WireDirectorySession};
+pub use directory::{
+    WireBlockKind, WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
     DecodedFrame, NATIVE_CHANNEL_FRAME_BYTES, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError,
@@ -126,9 +129,8 @@ pub use goal::{
     GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections, WireGoalState,
 };
 pub use host::{
-    HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
-    WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
-    WireRestored, WireRestoredWork, WireRunDeadline, WireStopCause, WireTasks, WireTranscriptChunk,
+    HostReads, TRANSCRIPT_CHUNK_ITEMS, WireHostSections, WireInterruptedJob, WireModelRoute,
+    WirePeerDescriptor, WireRestored, WireStopCause, WireTasks, WireTranscriptChunk,
     WireTranscriptRef,
 };
 pub use mcp::{
@@ -152,6 +154,14 @@ pub use payload::{
     WireSubagentActivity, WireSubagentEnd, WireSubagentProgress, WireValueChunk, WireValueRef,
     WireWakeSuppression,
 };
+pub use peer::{
+    CopiedPeer, PeerCopy, PeerFeed, RemotePeerHost, WireChannelMessage, WireChannelPage,
+    WireChannelSummary, WireGroupPolicy, WireHeldMessage, WireHeldReview, WireManagedWork,
+    WireMessageChannel, WirePeerAnswer, WirePeerCommand, WirePeerDecision, WirePeerDecisionResult,
+    WirePeerFrame, WirePeerInbox, WirePeerRead, WirePeerState, WirePolicyHold, WireRecipientStatus,
+    WireSkippedWork, WireWorkAction, WireWorkCounts, WireWorkGroup, WireWorkNotice, WireWorkPause,
+    WireWorkReported,
+};
 pub use project::Project;
 pub use query::{
     WireBoundPrefix, WireContextBuiltinInventory, WireContextBuiltinState, WireContextBuiltinTool,
@@ -161,16 +171,17 @@ pub use query::{
     WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
     WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
 };
-pub use queue::{Asked, CopiedQueue, HostId, QueueAsk, QueueNotice};
+pub use queue::{Asked, CopiedQueue, HostId, QueueAsk, QueueNotice, RefusedTaskAsk, TaskAsk};
 pub use report::{
     TabReportChannels, TabReports, TabSections, WireAdopted, WireDeliveryReport,
     WireReconcileReport, WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry,
     WireStopLatch, WireTabReport, WireTabReportFrame, WireTabSections,
 };
 pub use snapshot::{
-    WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
-    WireQueueLane, WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
-    WireSnapshot,
+    WireBoundaryFrame, WireGuidanceAdmission, WireGuidanceEntry, WireOpenAside, WirePendingAsk,
+    WireQueueDelivery, WireQueueEntry, WireQueueFrame, WireQueueLane, WireQueueListing,
+    WireRunBoundary, WireSessionSnapshot, WireSessionState, WireSnapshot, WireTaskGuidanceListing,
+    WireTaskQueue,
 };
 pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,

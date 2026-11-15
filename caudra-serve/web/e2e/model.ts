@@ -153,6 +153,18 @@ export const PLAN_WAIT_STOP_PROMPT = "Plan in place of the background child."
 export const PLAN_WAIT_STOP_REPLY = "The plan ran once the background child stopped."
 export const PLAN_WAIT_FREED_PROMPT = "Plan once the browser stops the background child."
 export const PLAN_WAIT_FREED_REPLY = "The freed plan ran without the background child."
+export const TASK_QUEUE_PROMPT = "Start a background child whose guidance waits."
+export const TASK_QUEUE_STARTED = "The guided child is running."
+export const TASK_QUEUE_CHILD = "Read slowly so guidance waits for this child."
+export const TASK_QUEUE_CHILD_LABEL = "Slow reader"
+export const TASK_QUEUE_CHILD_WAIT = "The slow reader waits for release."
+export const TASK_QUEUE_CHILD_DONE = "The slow reader finished."
+export const TASK_QUEUE_AGENT_PROMPT = "Guide the slow reader from the agent."
+export const TASK_QUEUE_AGENT_GUIDANCE = "Also check the fixture's last line."
+export const TASK_QUEUE_AGENT_REPLY = "The slow reader has the agent's guidance."
+/** Where a spec posts `{ [slot]: value }`, which tool arguments then carry in place of `slot`; null clears it. */
+export const SLOTS_PATH = "/slots"
+export const TASK_ID_SLOT = "{{taskId}}"
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -264,6 +276,18 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: PLAN_WAIT_QUEUE_PROMPT, turns: [{ text: PLAN_WAIT_QUEUE_REPLY }] },
   { prompt: PLAN_WAIT_STOP_PROMPT, turns: [{ text: PLAN_WAIT_STOP_REPLY }] },
   { prompt: PLAN_WAIT_FREED_PROMPT, turns: [{ text: PLAN_WAIT_FREED_REPLY }] },
+  { prompt: TASK_QUEUE_PROMPT, turns: [
+    { tool: { name: "task", arguments: { description: TASK_QUEUE_CHILD_LABEL, prompt: TASK_QUEUE_CHILD, background: true, model: "scripted/scripted" } } },
+    { text: TASK_QUEUE_STARTED },
+  ] },
+  { prompt: TASK_QUEUE_CHILD, turns: [
+    { text: TASK_QUEUE_CHILD_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: TASK_QUEUE_CHILD_DONE },
+  ] },
+  { prompt: TASK_QUEUE_AGENT_PROMPT, turns: [
+    { tool: { name: "task_control", arguments: { action: "guide", task_id: TASK_ID_SLOT, message: TASK_QUEUE_AGENT_GUIDANCE } } },
+    { text: TASK_QUEUE_AGENT_REPLY },
+  ] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [
@@ -285,6 +309,7 @@ function text(message: Message) {
 export function scriptedModel(record: (entry: unknown) => void) {
   const held = new Set<() => void>()
   const retried = new Set<string>()
+  const slots = new Map<string, string>()
   let requests = 0
   return Bun.serve({
     hostname: "127.0.0.1",
@@ -296,6 +321,13 @@ export function scriptedModel(record: (entry: unknown) => void) {
         for (const release of held) release()
         held.clear()
         return Response.json({ released: true })
+      }
+      if (url.pathname === SLOTS_PATH && request.method === "POST") {
+        for (const [slot, value] of Object.entries(await request.json() as Record<string, string | null>)) {
+          if (value === null) slots.delete(slot)
+          else slots.set(slot, JSON.stringify(value).slice(1, -1))
+        }
+        return Response.json({ slots: slots.size })
       }
       if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "scripted", object: "model" }] })
       if (!url.pathname.endsWith("/chat/completions") || request.method !== "POST") return new Response("Not found", { status: 404 })
@@ -330,7 +362,7 @@ export function scriptedModel(record: (entry: unknown) => void) {
           const order = ++requests
           for (const [index, call] of calls.entries()) {
             send({ tool_calls: [{ index, id: `fixture-${order}-${index}`, type: "function", function: { name: call.name, arguments: "" } }] })
-            const args = JSON.stringify(call.arguments)
+            const args = [...slots].reduce((filled, [slot, value]) => filled.replaceAll(slot, value), JSON.stringify(call.arguments))
             const middle = Math.floor(args.length / 2)
             for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index, function: { arguments: part } }] })
           }

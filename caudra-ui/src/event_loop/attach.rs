@@ -18,6 +18,7 @@ use caudra_agent::session::control::{ControlError, ForkDraft, HostFork};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
+use caudra_terminal_host::status::PaneState;
 use flume::{Receiver, Sender};
 use futures_lite::future::Boxed;
 use tracing::{info, warn};
@@ -194,7 +195,7 @@ fn completions(directory: &WireDirectory) -> Vec<SourceValue> {
                 let detail = [
                     Some(label),
                     Some(title_or_untitled(session)),
-                    state_words(session.state),
+                    state_words(session.state.map(PaneState::from)),
                 ]
                 .into_iter()
                 .flatten()
@@ -729,6 +730,8 @@ fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
 
 #[cfg(test)]
 mod tests {
+    mod remote_peers;
+
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -740,14 +743,19 @@ mod tests {
     use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use caudra_agent::mcp::resources::ResourceLists;
     use caudra_agent::mcp::{completing_stub_session, start_with_config};
-    use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
+    use caudra_agent::native::{
+        WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+    };
     use caudra_agent::peers::ReleaseWhen;
-    use caudra_agent::session::control::{ForkDraft, HostFork};
-    use caudra_agent::{AgentConfig, AgentMode, McpHandle, McpSnapshotReader};
+    use caudra_agent::session::control::{ForkDraft, HostFork, QueuedMessage};
+    use caudra_agent::{
+        AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, McpSnapshotReader, SubagentInfo,
+    };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
     use caudra_providers::Message;
+    use caudra_providers::provider::Provider;
     use caudra_storage::id::CaudraId;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
@@ -795,6 +803,9 @@ mod tests {
     const HOSTED_MCP_SERVER: &str = "docs";
     const MCP_CHANGE_UNSEEN: &str =
         "a remote tab must show its host's MCP servers and follow them when they change";
+    const GUIDED_TASK: &str = "guided-task";
+    const GUIDANCE: &str = "check the parser too";
+    const GUIDANCE_UNLISTED: &str = "a remote tab must list its host's task guidance once it opens";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -811,16 +822,30 @@ mod tests {
 
         /// As [`Self::start`], with `servers` as the host's MCP servers.
         fn serving(servers: Option<McpHandle>) -> Self {
+            Self::opened(
+                Arc::new(PendingProvider),
+                |_, tab| tab.servers = servers,
+                AgentConfig::default(),
+            )
+        }
+
+        /// As [`Self::start`], its session answered by `provider` under `config`, with the app
+        /// and tab `prepare` readied.
+        fn opened(
+            provider: Arc<dyn Provider>,
+            prepare: impl FnOnce(&mut App, &mut Tab),
+            config: AgentConfig,
+        ) -> Self {
             let mut app = test_app();
             crate::push_history_message(
                 app.state.session_mut(),
                 Message::user(HOSTED_PROMPT.into()),
             );
-            let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
+            let mut tab = Tab::new(&app.storage, &app, provider);
             let host = serving_host(app.storage.clone(), test_model());
             tab.opener = host_tab_on(&host);
-            tab.servers = servers;
-            let handles = tab.open_app(&app, AgentConfig::default());
+            prepare(&mut app, &mut tab);
+            let handles = tab.open_app(&app, config);
             handles.attach_app(&mut app);
             let _publication = smol::block_on(
                 host.publisher()
@@ -1204,7 +1229,7 @@ mod tests {
                 sessions: vec![WireDirectorySession {
                     session: address.session,
                     title: LISTED_TITLE.to_owned(),
-                    state: Some(PaneState::Idle),
+                    state: Some(WirePaneState::Idle),
                 }],
             }],
         }
@@ -1480,6 +1505,82 @@ mod tests {
             assert_eq!(
                 Hosted::transcript(&reopened.app),
                 Hosted::transcript(&hosted.app)
+            );
+        });
+        hosted.stop();
+    }
+
+    /// Whether `app` lists [`GUIDANCE`] waiting for [`GUIDED_TASK`], which its host runs.
+    fn lists_guidance(app: &App) -> bool {
+        app.queue
+            .remote
+            .as_ref()
+            .and_then(|copy| copy.task_listing(GUIDED_TASK))
+            .is_some_and(|listing| {
+                listing
+                    .items
+                    .iter()
+                    .map(|item| item.text.as_str())
+                    .eq([GUIDANCE])
+            })
+    }
+
+    /// A remote tab opened again lists its host's task guidance from the listing that follows
+    /// the snapshot, as the tab did when it first opened.
+    #[test]
+    fn a_reopened_remote_tab_lists_task_guidance_again() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let registry = hosted.app.task_guidance.clone().unwrap();
+        let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
+        registry.observe_as_session(&Envelope {
+            task: None,
+            event: AgentEvent::TextDelta {
+                text: GUIDANCE.into(),
+            },
+            subagent: Some(SubagentInfo {
+                parent_tool_use_id: GUIDED_TASK.into(),
+                task_id: GUIDED_TASK.into(),
+                name: GUIDED_TASK.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: Some(steer_tx),
+                control: None,
+            }),
+            run_id: 1,
+            workflow: None,
+        });
+        let input = hosted.app.build_agent_input(&QueuedMessage {
+            text: GUIDANCE.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        });
+        assert!(registry.guide(GUIDED_TASK, input, false, None).is_some());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (attacher, links) = hosted.cut_attacher(&asked);
+
+        with_loop(Some(attacher), None, |event_loop| {
+            attach(event_loop, &address);
+            drive_passes_while(event_loop, |event_loop| {
+                !lists_guidance(&event_loop.sessions[1].app)
+            });
+            let listed = lists_guidance(&event_loop.sessions[1].app);
+            links.cut();
+            drive_passes_while(event_loop, |event_loop| {
+                flashed(event_loop, 1).as_deref() != Some(REOPENED)
+                    || !lists_guidance(&event_loop.sessions[1].app)
+            });
+
+            assert!(listed, "{GUIDANCE_UNLISTED}");
+            assert_eq!(flashed(event_loop, 1).as_deref(), Some(REOPENED));
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            assert!(
+                lists_guidance(&event_loop.sessions[1].app),
+                "{GUIDANCE_UNLISTED}"
             );
         });
         hosted.stop();

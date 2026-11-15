@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
 
-import type { OwnerQueueItem, QueueLane } from "@/acp/controls"
-import { SECTIONS, type DropTarget, type Section } from "@/composer/lanes"
+import type { QueueLane } from "@/acp/controls"
+import { isBarrier, SECTIONS, type DropTarget, type Section, type TrayItem } from "@/composer/lanes"
 import { pointOf, useClickGuard } from "@/lib/drag"
 import type { Point } from "@/lib/edge-swipe"
 import { useLongPress } from "@/lib/long-press"
@@ -121,9 +121,9 @@ export function travel(layout: readonly SectionLayout[], id: number, barriers: R
   }
 }
 
-/** The waiting `/compact` entries, which no drag moves a row past. */
-function barriers(items: readonly OwnerQueueItem[]): Set<number> {
-  return new Set(items.flatMap((item) => (item.lane === "compact" ? [item.id] : [])))
+/** The waiting `/compact` entries and the agent's guidance, which no drag moves a row past. */
+function barriers(items: readonly TrayItem[]): Set<number> {
+  return new Set(items.flatMap((item) => (isBarrier(item) ? [item.id] : [])))
 }
 
 function isSection(value: string | null): value is Section {
@@ -226,7 +226,7 @@ export function useQueueDrag({
   drop,
 }: {
   list: RefObject<HTMLElement | null>
-  items: readonly OwnerQueueItem[]
+  items: readonly TrayItem[]
   resolve: (id: number, section: Section, slot: number) => DropTarget | null
   drop: (id: number, target: DropTarget) => void
 }) {

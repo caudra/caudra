@@ -14,7 +14,10 @@ use super::frame::NativeError;
 use super::project::Project;
 use super::unproject::FromWire;
 use crate::headless::Live;
-use crate::mcp::config::{McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus};
+use crate::mcp::config::{
+    HTTP_TRANSPORT, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
+    STDIO_TRANSPORT, UNKNOWN_TRANSPORT, safe_review_url,
+};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::protocol::{ListCapability, ServerCapabilities, ServerDiscovery, ServerInfo};
 use crate::mcp::resources::{Resource, ResourceLists, ResourceTemplate};
@@ -85,8 +88,8 @@ pub struct WireMcpServer {
 impl Project for McpServerInfo {
     type Wire = WireMcpServer;
 
-    /// The server's OAuth client and the addresses the host resolved stay on the host, which
-    /// alone connects to the server.
+    /// The server's OAuth client, the addresses the host resolved and the credentials its URL
+    /// carries stay on the host, which alone connects to the server.
     fn project(&self) -> WireMcpServer {
         let Self {
             name,
@@ -109,7 +112,7 @@ impl Project for McpServerInfo {
             prompt_count: *prompt_count,
             status: status.project(),
             config_path: config_path.clone(),
-            url: url.clone(),
+            url: url.as_deref().map(safe_review_url),
             review: review.project(),
             kind: kind.project(),
             discovery: discovery.project(),
@@ -133,7 +136,7 @@ impl FromWire for McpServerInfo {
         } = wire;
         Ok(Self {
             name,
-            transport_kind: FromWire::from_wire(transport_kind)?,
+            transport_kind: known_transport(&transport_kind),
             tool_count,
             prompt_count,
             status: FromWire::from_wire(status)?,
@@ -146,6 +149,15 @@ impl FromWire for McpServerInfo {
             discovery: FromWire::from_wire(discovery)?,
         })
     }
+}
+
+/// The transport kind a host named, as this build's own constant, [`UNKNOWN_TRANSPORT`] for one
+/// it does not know.
+fn known_transport(kind: &str) -> &'static str {
+    [STDIO_TRANSPORT, HTTP_TRANSPORT]
+        .into_iter()
+        .find(|known| *known == kind)
+        .unwrap_or(UNKNOWN_TRANSPORT)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +415,8 @@ impl CopiedMcp {
 mod tests {
     use std::collections::HashMap;
 
+    use test_case::test_case;
+
     use super::*;
     use crate::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use crate::mcp::{McpCommand, completing_stub_session, start_with_config};
@@ -413,6 +427,9 @@ mod tests {
     const RESOURCE: &str = "file:///notes.md";
     const NO_FRAME: &str = "the link owed the client the servers it runs on";
     const NO_CHANGE: &str = "the toggled server's snapshot never went out";
+    const CREDENTIAL_URL: &str = "https://user:secret@mcp.example.com/mcp?token=abc123#session";
+    const REDACTED_URL: &str = "https://REDACTED:REDACTED@mcp.example.com/mcp?token=REDACTED";
+    const UNHEARD_TRANSPORT: &str = "carrier-pigeon";
 
     fn listed() -> ResourceLists {
         ResourceLists {
@@ -544,6 +561,51 @@ mod tests {
             );
             mcp.shutdown().await;
         });
+    }
+
+    /// The server's URL reaches a link as its review does, with every credential it carries
+    /// redacted: they stay on the host, which alone connects.
+    #[test]
+    fn a_link_never_sends_the_credentials_in_a_server_url() {
+        let sent = http_server().project().url;
+
+        assert_eq!(sent.as_deref(), Some(REDACTED_URL));
+    }
+
+    /// R-CBOUNDS: a copy reads the transport kind its host named as one of its own, and any
+    /// other as the one fallback, so a host never grows what a copy keeps.
+    #[test_case(HTTP_TRANSPORT, HTTP_TRANSPORT; "known")]
+    #[test_case(UNHEARD_TRANSPORT, UNKNOWN_TRANSPORT; "unknown")]
+    fn a_copy_reads_a_transport_kind_as_one_it_knows(sent: &str, read: &str) {
+        let mut wire = http_server().project();
+        wire.transport_kind = sent.into();
+
+        let copied = McpServerInfo::from_wire(wire).unwrap().transport_kind;
+
+        assert_eq!(copied, read);
+    }
+
+    fn http_server() -> McpServerInfo {
+        McpServerInfo {
+            name: SERVER.into(),
+            transport_kind: HTTP_TRANSPORT,
+            tool_count: 0,
+            prompt_count: 0,
+            status: McpServerStatus::Disabled,
+            config_path: PathBuf::new(),
+            url: Some(CREDENTIAL_URL.into()),
+            oauth: None,
+            resolved_addresses: Vec::new(),
+            review: McpReviewSummary {
+                command: None,
+                url: None,
+                config_source: McpConfigSource::Project,
+                environment_names: Vec::new(),
+                header_names: Vec::new(),
+            },
+            kind: None,
+            discovery: None,
+        }
     }
 
     #[test]

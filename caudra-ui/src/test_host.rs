@@ -34,6 +34,7 @@ use caudra_agent::context::{ContextStore, RequestPrefix};
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::memory::compactor::Ledger;
+use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::control::{
@@ -454,7 +455,7 @@ fn native_slots(
                 .map_err(|error| error.to_string())?;
             let link = NativeLink::admit(joined, policy)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
-            smol::spawn(async move {
+            let serving = smol::spawn(async move {
                 link.serve(
                     &LinkControllers::default(),
                     REMOTE_CONTROLLER.into(),
@@ -463,15 +464,19 @@ fn native_slots(
                 )
                 .await;
                 drop((served, slot));
-            })
-            .detach();
+            });
             let mut attachment = attach(tab_end.clone(), tab_end, &tab, ids).await?;
             if private {
                 hide(attachment.control.as_ref()).await?;
             }
             attachment.session = match (attachment.session.take(), owned) {
-                (Some(channel), Some(owned)) => Some(AttachedSession::across(channel, owned)),
-                (channel, owned) => channel.or(owned),
+                (Some(channel), Some(owned)) => {
+                    Some(AttachedSession::across(channel, serving, owned))
+                }
+                (channel, owned) => {
+                    serving.detach();
+                    channel.or(owned)
+                }
             };
             Ok(attachment)
         })
@@ -715,6 +720,9 @@ pub(crate) struct Tab {
     pub(crate) loop_asks: LoopAsks,
     /// The MCP servers the tab's sessions open with, none unless a test gives some.
     pub(crate) servers: Option<McpHandle>,
+    /// The cross-session messaging the tab's sessions register with, none unless a test gives
+    /// some.
+    pub(crate) peers: Option<Arc<PeerHost>>,
 }
 
 /// The runtime of each session a host owns for a tab in this process, by the session's id,
@@ -926,6 +934,7 @@ impl Tab {
             stop_guards: None,
             loop_asks: LoopAsks::unheard(),
             servers: None,
+            peers: None,
         }
     }
 
@@ -1025,6 +1034,7 @@ impl Tab {
                     ..AcpRuntime::default()
                 })
             })),
+            peer_host: self.peers.clone(),
             ..TabParams::default()
         }
     }

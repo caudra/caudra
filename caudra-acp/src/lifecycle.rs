@@ -157,6 +157,9 @@ impl FailedRuntime {
 /// cannot drop it, until the start ends: a started session takes it back,
 /// and a failed start shuts it down.
 type Resolved = Option<Box<dyn AcpRuntimeGuard>>;
+/// Builds the answer to a request that opened a stored session, for a client that keeps task
+/// guidance queues or not.
+type OpenedResponse = fn(&mut SessionState, &[String], bool) -> AgentResponse;
 
 /// A guard whose shutdown panics would not stop either.
 fn shut_down(session: SessionId, mut guard: Box<dyn AcpRuntimeGuard>) -> Option<FailedRuntime> {
@@ -966,7 +969,7 @@ impl Starter<'_> {
             .await?;
         emit::session_started(emit::START_FRESH, Some(session.as_str()));
         let response = methods::new_session_response(session.as_str())
-            .meta(methods::session_meta(&state, None))
+            .meta(methods::session_meta(&state, None, ctx.client.task_queue))
             .config_options(state.hand_over_options(&ctx.model_specs));
         Ok(Started {
             state,
@@ -1234,30 +1237,29 @@ impl Starter<'_> {
         }
         let mut tab_plan = None;
         let attached = matches!(restoring, Restoring::Attach(_));
-        let (replayed, start, response): (_, _, fn(&mut SessionState, &[String]) -> AgentResponse) =
-            match restoring {
-                Restoring::Load(mut replayed) => {
-                    let updates = replay(
-                        &runtime.registry,
-                        &history,
-                        restored.cwd.as_deref().unwrap_or(&cwd),
-                        &ctx.storage,
-                        &restored.outputs,
-                        &restored.records,
-                        &restored.turn_totals,
-                    );
-                    replayed.hold(&SessionId::from(session.to_string()), updates);
-                    (Some(replayed), emit::START_RESUME, load_response)
-                }
-                Restoring::Resume { leaves_notice } => {
-                    (None, emit::START_RESUME, resume_for(leaves_notice))
-                }
-                Restoring::Fork => (None, emit::START_FORK, fork_response),
-                Restoring::Attach(plan) => {
-                    tab_plan = Some(plan);
-                    (None, emit::START_RESUME, resume_for(false))
-                }
-            };
+        let (replayed, start, response): (_, _, OpenedResponse) = match restoring {
+            Restoring::Load(mut replayed) => {
+                let updates = replay(
+                    &runtime.registry,
+                    &history,
+                    restored.cwd.as_deref().unwrap_or(&cwd),
+                    &ctx.storage,
+                    &restored.outputs,
+                    &restored.records,
+                    &restored.turn_totals,
+                );
+                replayed.hold(&SessionId::from(session.to_string()), updates);
+                (Some(replayed), emit::START_RESUME, load_response)
+            }
+            Restoring::Resume { leaves_notice } => {
+                (None, emit::START_RESUME, resume_for(leaves_notice))
+            }
+            Restoring::Fork => (None, emit::START_FORK, fork_response),
+            Restoring::Attach(plan) => {
+                tab_plan = Some(plan);
+                (None, emit::START_RESUME, resume_for(false))
+            }
+        };
         let initial_cost = restored_cost(&mut restored, &ctx.default_model);
         let usage = restored_usage(&history, &model, initial_cost);
         let mut state = self
@@ -1308,7 +1310,7 @@ impl Starter<'_> {
                 .store(Arc::new(restored_mode(executed, state.plan.as_ref())));
         }
         Ok(Started {
-            response: response(&mut state, &ctx.model_specs),
+            response: response(&mut state, &ctx.model_specs, ctx.client.task_queue),
             initial_cost,
             info: restored.info(),
             updates: vec![usage],
@@ -1419,8 +1421,16 @@ impl Starter<'_> {
 
 /// A load names the local directory the session works in now, so a client
 /// that reloads follows a move whose boundary notice it never heard.
-pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    let mut meta = methods::session_meta(state, interrupted_meta(state.owner.handle(), true));
+pub(crate) fn load_response(
+    state: &mut SessionState,
+    model_specs: &[String],
+    task_queue: bool,
+) -> AgentResponse {
+    let mut meta = methods::session_meta(
+        state,
+        interrupted_meta(state.owner.handle(), true),
+        task_queue,
+    );
     if !state.remote {
         meta.entry(META_NAMESPACE.to_owned())
             .or_insert_with(|| json!({}))[META_CWD] = json!(state.cwd);
@@ -1433,13 +1443,17 @@ pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) ->
     )
 }
 
-pub(crate) fn resume_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    resume(state, model_specs, true)
+pub(crate) fn resume_response(
+    state: &mut SessionState,
+    model_specs: &[String],
+    task_queue: bool,
+) -> AgentResponse {
+    resume(state, model_specs, true, task_queue)
 }
 
 /// The answer to a `session/resume`, which leaves what was cut off for the
 /// next client to load or resume the session when it `leaves_notice`.
-pub(crate) fn resume_for(leaves_notice: bool) -> fn(&mut SessionState, &[String]) -> AgentResponse {
+pub(crate) fn resume_for(leaves_notice: bool) -> OpenedResponse {
     if leaves_notice {
         resume_leaving_notice
     } else {
@@ -1447,11 +1461,20 @@ pub(crate) fn resume_for(leaves_notice: bool) -> fn(&mut SessionState, &[String]
     }
 }
 
-fn resume_leaving_notice(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    resume(state, model_specs, false)
+fn resume_leaving_notice(
+    state: &mut SessionState,
+    model_specs: &[String],
+    task_queue: bool,
+) -> AgentResponse {
+    resume(state, model_specs, false, task_queue)
 }
 
-fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> AgentResponse {
+fn resume(
+    state: &mut SessionState,
+    model_specs: &[String],
+    tells: bool,
+    task_queue: bool,
+) -> AgentResponse {
     AgentResponse::ResumeSessionResponse(
         ResumeSessionResponse::new()
             .modes(state.hand_over_mode())
@@ -1459,6 +1482,7 @@ fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> Agen
             .meta(methods::session_meta(
                 state,
                 interrupted_meta(state.owner.handle(), tells),
+                task_queue,
             )),
     )
 }
@@ -1487,10 +1511,14 @@ fn interrupted_meta(handle: &InteractiveHandle, tells: bool) -> Option<Meta> {
     (!caudra.is_empty()).then(|| Meta::from_iter([(META_NAMESPACE.to_owned(), caudra.into())]))
 }
 
-fn fork_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
+fn fork_response(
+    state: &mut SessionState,
+    model_specs: &[String],
+    task_queue: bool,
+) -> AgentResponse {
     AgentResponse::ForkSessionResponse(
         ForkSessionResponse::new(state.id())
-            .meta(methods::session_meta(state, None))
+            .meta(methods::session_meta(state, None, task_queue))
             .modes(state.hand_over_mode())
             .config_options(state.hand_over_options(model_specs)),
     )

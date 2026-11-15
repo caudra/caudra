@@ -25,7 +25,7 @@ use caudra_agent::session::control::{
     TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt, WorkflowControl,
     WorkflowFuture,
 };
-use caudra_agent::session::query::SessionQuery;
+use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use caudra_agent::session::transition::Swap;
 use caudra_agent::session::{BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -127,6 +127,8 @@ const ADMISSION_FAILED: &str = "The continued task could not start.";
 const HELD_CALL: &str = "held-continuation";
 const ONE_CONTINUATION: &str = "the test admits one continuation";
 const NOT_CONTINUED: &str = "guidance to a failed task continues it";
+const UNFOLLOWED: &str =
+    "a remote tab must follow the continuation its host started with the tab's guidance";
 const DRAFT_KEPT: &str = "a continued run the tab lists late still drops the draft that started it";
 const RESUME_MAX_AGE_HOURS: u64 = 24;
 const RESUMED_HEADING: &str = "# Resumed after interruption: main turn";
@@ -4550,20 +4552,21 @@ fn task_continuation_admission_does_not_overwrite_newer_input(change_focus: bool
     }));
 }
 
-/// The tab's runtime, but for guidance to a task, which `guide` answers.
-struct GuideHook {
+/// The tab's runtime, but for the commands `hook` takes, which it answers. It hands back
+/// every other command, for the runtime.
+pub(super) struct CommandHook {
     runtime: Arc<dyn SessionControl>,
-    guide: Box<dyn Fn(SessionCommand) + Send + Sync>,
+    hook: Box<dyn Fn(SessionCommand) -> Option<SessionCommand> + Send + Sync>,
 }
 
-impl GuideHook {
+impl CommandHook {
     /// Admits a continuation at once, under an outcome the test hands over.
     fn held(runtime: Arc<dyn SessionControl>, outcome: ContinuationOutcome) -> Self {
         let outcome = Mutex::new(Some(outcome));
         Self {
             runtime,
-            guide: Box::new(move |command| {
-                if let SessionCommand::GuideTask { task_id, reply, .. } = command {
+            hook: Box::new(move |command| match command {
+                SessionCommand::GuideTask { task_id, reply, .. } => {
                     let outcome = outcome.lock().unwrap().take().expect(ONE_CONTINUATION);
                     reply.send(Ok(TaskGuideReceipt {
                         task_id,
@@ -4572,69 +4575,110 @@ impl GuideHook {
                             outcome,
                         },
                     }));
+                    None
                 }
+                command => Some(command),
             }),
         }
     }
 
     /// Guides the task through `runtime`, and hands the test the tab's reply with the
     /// runtime's answer, for the test to deliver.
-    fn relayed(runtime: Arc<dyn SessionControl>, relay: flume::Sender<RelayedGuide>) -> Self {
+    fn relayed(
+        runtime: Arc<dyn SessionControl>,
+        relay: flume::Sender<Relayed<TaskGuideReceipt>>,
+    ) -> Self {
         let guided = Arc::clone(&runtime);
         Self {
             runtime,
-            guide: Box::new(move |command| {
-                if let SessionCommand::GuideTask {
+            hook: Box::new(move |command| match command {
+                SessionCommand::GuideTask {
                     task_id,
                     message,
                     interrupt,
                     reply,
-                } = command
-                {
-                    let (forwarded, answer) = ControlReply::channel();
-                    guided
-                        .request(
-                            SessionCommand::GuideTask {
-                                task_id,
-                                message,
-                                interrupt,
-                                reply: forwarded,
-                            }
-                            .into(),
-                        )
-                        .unwrap();
-                    relay.send((reply, answer)).unwrap();
+                } => {
+                    relay_through(
+                        guided.as_ref(),
+                        |forwarded| SessionCommand::GuideTask {
+                            task_id,
+                            message,
+                            interrupt,
+                            reply: forwarded,
+                        },
+                        reply,
+                        &relay,
+                    );
+                    None
                 }
+                command => Some(command),
+            }),
+        }
+    }
+
+    /// Asks `runtime` each read of the session, and hands the test the tab's reply with the
+    /// runtime's answer, for the test to deliver.
+    pub(super) fn queries_relayed(
+        runtime: Arc<dyn SessionControl>,
+        relay: flume::Sender<Relayed<Revisioned<QueryAnswer>>>,
+    ) -> Self {
+        let asked = Arc::clone(&runtime);
+        Self {
+            runtime,
+            hook: Box::new(move |command| match command {
+                SessionCommand::Query { query, reply } => {
+                    relay_through(
+                        asked.as_ref(),
+                        |forwarded| SessionCommand::Query {
+                            query,
+                            reply: forwarded,
+                        },
+                        reply,
+                        &relay,
+                    );
+                    None
+                }
+                command => Some(command),
             }),
         }
     }
 }
 
-/// The tab's reply to a guide, and the runtime's answer to it.
-type RelayedGuide = (
-    ControlReply<TaskGuideReceipt>,
-    flume::Receiver<Result<TaskGuideReceipt, ControlError>>,
-);
+/// The tab's reply to a command, and the runtime's answer to it.
+pub(super) type Relayed<T> = (ControlReply<T>, flume::Receiver<Result<T, ControlError>>);
 
-impl RunControl for GuideHook {
+/// Hands `runtime` the command `command` builds, and `relay` the tab's `reply` with the
+/// runtime's answer.
+fn relay_through<T>(
+    runtime: &dyn SessionControl,
+    command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    reply: ControlReply<T>,
+    relay: &flume::Sender<Relayed<T>>,
+) {
+    let (forwarded, answer) = ControlReply::channel();
+    runtime.request(command(forwarded).into()).unwrap();
+    relay.send((reply, answer)).unwrap();
+}
+
+impl RunControl for CommandHook {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
         self.runtime.run_command(command)
     }
 }
 
-impl TaskControl for GuideHook {
+impl TaskControl for CommandHook {
     fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
         self.runtime.task_control(target, operation)
     }
 }
 
-impl WorkflowControl for GuideHook {
+impl WorkflowControl for CommandHook {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
         self.runtime.workflow_control(request)
     }
 }
 
-impl AutomationControl for GuideHook {
+impl AutomationControl for CommandHook {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
         self.runtime.automation_control(request)
     }
@@ -4644,17 +4688,17 @@ impl AutomationControl for GuideHook {
     }
 }
 
-impl SessionControl for GuideHook {
+impl SessionControl for CommandHook {
     fn capabilities(&self) -> ControlCapabilities {
         self.runtime.capabilities()
     }
 
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
         match request {
-            SessionRequest::Command(command @ SessionCommand::GuideTask { .. }) => {
-                (self.guide)(command);
-                Ok(())
-            }
+            SessionRequest::Command(command) => match (self.hook)(command) {
+                Some(command) => self.runtime.request(command.into()),
+                None => Ok(()),
+            },
             request => self.runtime.request(request),
         }
     }
@@ -4670,7 +4714,7 @@ fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
         let mut fixture = Fixture::after_final().await;
         fixture.fail_child().await;
         let (sender, outcome) = ContinuationOutcome::channel();
-        fixture.app.session_runtime = Some(Arc::new(GuideHook::held(
+        fixture.app.session_runtime = Some(Arc::new(CommandHook::held(
             fixture.app.session_runtime.clone().unwrap(),
             outcome,
         )));
@@ -4693,6 +4737,40 @@ fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
     }));
 }
 
+/// A remote tab sent guidance to a task its host listed as running, which settled before the
+/// guidance reached it, so the host continues it.
+#[test]
+fn a_remote_guide_the_host_continues_is_followed_as_the_tabs_continuation() {
+    smol::block_on(bounded(async {
+        let mut fixture = Fixture::after_final().await;
+        let task = fixture.fail_child().await;
+        let (sender, outcome) = ContinuationOutcome::channel();
+        fixture.app.session_runtime = Some(Arc::new(CommandHook::held(
+            fixture.app.session_runtime.clone().unwrap(),
+            outcome,
+        )));
+        fixture.app.queue.remote = Some(super::remote_guidance::holding_task(&task.task_id));
+        fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+        fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+        let guided_remotely = !fixture.app.remote_guides.is_empty();
+
+        let _ = fixture.app.poll_remote_guides();
+        let followed = fixture
+            .app
+            .task_continuation
+            .as_ref()
+            .map(|pending| pending.task_id().to_owned());
+        sender.send(Err(ADMISSION_FAILED.into())).unwrap();
+        let _ = fixture.app.poll_task_continuation();
+
+        assert!(guided_remotely, "{UNFOLLOWED}");
+        assert_eq!(followed, Some(task.task_id), "{UNFOLLOWED}");
+        assert_eq!(fixture.app.status_bar.flash_text(), Some(ADMISSION_FAILED));
+        assert!(fixture.app.task_continuation.is_none());
+        fixture.close().await;
+    }));
+}
+
 /// A joined tab's host answers a continuation over the link ahead of the task frames that list
 /// the continued run. The test lists the session's tasks for the tab itself, and delivers the
 /// answer first.
@@ -4710,7 +4788,7 @@ fn a_continuation_answered_before_its_run_is_listed_settles_once_it_is() {
         fixture.app.background = None;
         fixture.app.remote_tasks = Some(listed.clone());
         let (relay, relayed) = flume::unbounded();
-        fixture.app.session_runtime = Some(Arc::new(GuideHook::relayed(
+        fixture.app.session_runtime = Some(Arc::new(CommandHook::relayed(
             fixture.app.session_runtime.clone().unwrap(),
             relay,
         )));

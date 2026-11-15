@@ -232,12 +232,6 @@ impl RunCancels {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// What [`Self::fence_task`] compares against: it moves on every run start, boundary and
-    /// stop.
-    pub fn task_epoch(&self) -> u64 {
-        self.task_epoch.load(Ordering::Acquire)
-    }
-
     pub fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.task_epoch.fetch_add(1, Ordering::AcqRel);

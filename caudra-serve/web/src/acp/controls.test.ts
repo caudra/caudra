@@ -11,6 +11,8 @@ import {
   QUEUE_REFUSAL_TEXTS,
   QUEUE_UNCHANGED_TEXT,
   QUEUE_STALE_TEXT,
+  TASK_QUEUE_REFUSAL_TEXTS,
+  TASK_QUEUE_STALE_TEXT,
   answeredText,
   applyRuntimeEvent,
   automationList,
@@ -30,9 +32,13 @@ import {
   runIdOf,
   secretReply,
   sessionFeatureList,
+  taskQueueChangedSchema,
+  taskQueueMutationSchema,
+  taskQueueOutcomeText,
   workflowCatalog,
   workflowRuns,
   type QueueOutcome,
+  type TaskQueueOutcome,
 } from "@/acp/controls"
 
 const SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
@@ -74,6 +80,18 @@ const SESSION_NATIVE_QUESTION = {
     delivery: { kind: "deferrable" },
   },
   subagentId: null,
+}
+const TASK = "task-1"
+const TASK_GUIDANCE_CHANGED = {
+  sessionId: SESSION,
+  taskId: TASK,
+  revision: REVISION,
+  delivery: "separate",
+  items: [
+    { id: "g1", text: "stop after the tests", editing: false, lane: "replacing", fromAgent: false },
+    { id: "g2", text: "check the docs", editing: true, lane: "steer", fromAgent: false },
+    { id: "g3", text: "report back", editing: false, lane: "steer", fromAgent: true },
+  ],
 }
 const STRUCTURED_RUNTIME_EVENTS = {
   workflowLog: { type: "workflow", kind: "log", run_id: WORKFLOW_RUN, revision: 2, at: 1, message: "step" },
@@ -123,6 +141,35 @@ test.each<[QueueOutcome, string | null]>([
   const parsed = queueMutationSchema.parse({ outcome, queue: { revision: REVISION, delivery: "separate", items: [] } })
 
   expect(queueOutcomeText(parsed.outcome)).toBe(text)
+})
+
+test.each([
+  ["a listing", TASK_GUIDANCE_CHANGED],
+  ["an ended task giving guidance back", { ...TASK_GUIDANCE_CHANGED, items: [], ended: true, withdrawn: [{ id: "g2", text: "check the docs" }] }],
+])("a task guidance change parses as %s", (_, changed) => {
+  expect(taskQueueChangedSchema.parse(changed)).toEqual(changed as ReturnType<typeof taskQueueChangedSchema.parse>)
+})
+
+test.each([
+  ["a lane only the owner's queue has", { ...TASK_GUIDANCE_CHANGED, items: [{ ...TASK_GUIDANCE_CHANGED.items[0], lane: "queue" }] }],
+  ["a number for an id", { ...TASK_GUIDANCE_CHANGED, items: [{ ...TASK_GUIDANCE_CHANGED.items[0], id: 1 }] }],
+  ["no task", { ...TASK_GUIDANCE_CHANGED, taskId: undefined }],
+])("a task guidance change with %s reads as none", (_, changed) => {
+  expect(taskQueueChangedSchema.safeParse(changed).success).toBe(false)
+})
+
+test.each<[TaskQueueOutcome, string | null]>([
+  [{ status: "applied" }, null],
+  [{ status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, TASK_QUEUE_STALE_TEXT],
+  [{ status: "notApplied", reason: "fromAgent" }, TASK_QUEUE_REFUSAL_TEXTS.fromAgent],
+  [{ status: "notApplied", reason: "beingEdited", id: "g2" }, TASK_QUEUE_REFUSAL_TEXTS.beingEdited],
+  [{ status: "notApplied", reason: "gone" }, TASK_QUEUE_REFUSAL_TEXTS.gone],
+  [{ status: "notApplied", reason: "otherLane" }, TASK_QUEUE_REFUSAL_TEXTS.otherLane],
+  [{ status: "notApplied", reason: "worktreeRemoved" }, QUEUE_UNCHANGED_TEXT],
+])("a task guidance change answered %p shows %p", (outcome, text) => {
+  const parsed = taskQueueMutationSchema.parse({ outcome, queue: null })
+
+  expect(taskQueueOutcomeText(parsed.outcome)).toBe(text)
 })
 
 test.each([

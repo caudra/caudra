@@ -56,6 +56,7 @@ use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
 use crate::native::TabReportChannels;
+use crate::peers::{NO_PEER, PeerAnswer, PeerCommand};
 use crate::permissions::{PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager};
 use crate::prompt::profile::SystemPromptProfile;
 use crate::restart::{HeldNotice, RestoredInterruption};
@@ -596,7 +597,7 @@ impl InteractiveHandle {
                 message,
                 interrupt,
                 reply,
-            } => match self.start_guide(task_id, message, interrupt) {
+            } => match self.start_guide(task_id, message, interrupt, None) {
                 Guided::Answered(result) => reply.send(result.map_err(ControlError::Guide)),
                 Guided::Stored(lookup) => smol::spawn(async move {
                     reply.send(lookup.await.map_err(ControlError::Guide));
@@ -816,6 +817,7 @@ impl InteractiveHandle {
                 }
                 reply.send(Ok(()));
             }
+            SessionCommand::Peer { command, reply } => self.peer_command(command, reply),
             SessionCommand::Fork {
                 item_id,
                 into,
@@ -943,7 +945,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Vacate
             | UnsupportedControl::ClientState
             | UnsupportedControl::ClientSpend
-            | UnsupportedControl::Query => true,
+            | UnsupportedControl::Query
+            | UnsupportedControl::Peer => true,
             UnsupportedControl::Privacy => false,
         };
         if supported {
@@ -1926,6 +1929,25 @@ impl InteractiveHandle {
         }
     }
 
+    /// Runs `command` on the session's peer registration as its own tab does. One that starts
+    /// turns is refused, as a prompt is, while the front end or another controller refuses
+    /// prompts.
+    fn peer_command(&self, command: PeerCommand, reply: ControlReply<Result<PeerAnswer, String>>) {
+        let Some(peer) = self.shares.peer.current() else {
+            reply.send(Ok(Err(NO_PEER.to_owned())));
+            return;
+        };
+        if let Some(refusal) = command
+            .starts_turns()
+            .then(|| self.front_end_refusal(Submitting::Prompt))
+            .flatten()
+        {
+            reply.send(Ok(Err(refusal)));
+            return;
+        }
+        smol::spawn(async move { reply.send(Ok(command.run(&peer).await)) }).detach();
+    }
+
     /// Why the front end or another controller refuses `submitting` now. A tab's refusal
     /// reads its stop latch.
     fn front_end_refusal(&self, submitting: Submitting) -> Option<String> {
@@ -2222,14 +2244,16 @@ impl InteractiveHandle {
     /// user's: a running task at its next step, or with `interrupt` its
     /// current turn stops and the next runs on it. A failed task the main
     /// chat started in the background continues on it instead. The
-    /// session's observers see it waiting, as they see the model's.
+    /// session's observers see it waiting, as they see the model's. `author` names the
+    /// controller that sent it, which a running task's end gives it back to while present.
     pub fn guide_task(
         &self,
         task_id: String,
         message: QueuedMessage,
         interrupt: bool,
+        author: Option<CaudraId>,
     ) -> impl Future<Output = Result<TaskGuideReceipt, GuideError>> + Send + 'static + use<> {
-        let guided = self.start_guide(task_id, message, interrupt);
+        let guided = self.start_guide(task_id, message, interrupt, author);
         async move {
             match guided {
                 Guided::Answered(result) => result,
@@ -2241,7 +2265,13 @@ impl InteractiveHandle {
     /// Answers at once from what the session holds in memory, without a
     /// lock held across an await or a read of storage; only a task the
     /// session no longer holds is looked up in storage.
-    fn start_guide(&self, task_id: String, message: QueuedMessage, interrupt: bool) -> Guided {
+    fn start_guide(
+        &self,
+        task_id: String,
+        message: QueuedMessage,
+        interrupt: bool,
+        author: Option<CaudraId>,
+    ) -> Guided {
         if let Err(error) = message.check_guidance() {
             return Guided::Answered(Err(error));
         }
@@ -2258,7 +2288,8 @@ impl InteractiveHandle {
             commits,
         };
         if let Some(tasks) = &self.background
-            && let Some(steered) = tasks.steer(&task_id, &text, attachments.clone(), interrupt)
+            && let Some(steered) =
+                tasks.steer(&task_id, &text, attachments.clone(), interrupt, author)
         {
             return Guided::Answered(
                 steered
@@ -2287,6 +2318,7 @@ impl InteractiveHandle {
             &task_id,
             self.live_guidance(text.clone(), attachments.clone()),
             interrupt,
+            author,
         ) {
             self.announce_guidance(&task_id, queued, &text, interrupt);
             return Guided::Answered(Ok(TaskGuideReceipt {
@@ -2309,6 +2341,7 @@ impl InteractiveHandle {
                     attachments,
                     interrupt,
                     GuidanceOrigin::User,
+                    author,
                 )
                 .await
                 .map_err(GuideError::Refused)?;
@@ -8292,6 +8325,114 @@ mod tests {
             shutdown_interactive(handle).await;
 
             assert_eq!(owned[0].state, PAUSING, "{CANCEL_PAUSES}");
+        });
+    }
+
+    #[cfg(unix)]
+    const PROMPTS_REFUSED: &str = "a person is choosing what the session runs next";
+    #[cfg(unix)]
+    const PEER_AS_A_PROMPT: &str =
+        "a controller's peer command that starts turns is admitted as its prompt is, and only it";
+
+    #[cfg(unix)]
+    fn decide(decision: crate::peers::PeerDecision) -> PeerCommand {
+        PeerCommand::Decide {
+            token: crate::peers::PeerReviewToken::hosted(PROMPT.into(), 1),
+            decision,
+        }
+    }
+
+    #[cfg(unix)]
+    fn manage(action: crate::peers::WorkAction) -> PeerCommand {
+        PeerCommand::ManageWork {
+            work: PROMPT.into(),
+            action,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test_case(decide(crate::peers::PeerDecision::Approve), true ; "approve")]
+    #[test_case(PeerCommand::SetSubscriptions { topics: Vec::new(), broadcasts: true }, true ; "set_subscriptions")]
+    #[test_case(PeerCommand::CatchUp, true ; "catch_up")]
+    #[test_case(PeerCommand::JoinGroup(crate::peers::TEST_GROUP.into()), true ; "join_group")]
+    #[test_case(manage(crate::peers::WorkAction::Retry), true ; "retry_work")]
+    #[test_case(decide(crate::peers::PeerDecision::Reject), false ; "reject")]
+    #[test_case(PeerCommand::SetInbound(caudra_config::InboundPolicy::Hold), false ; "hold_inbound")]
+    #[test_case(PeerCommand::LeaveGroup(crate::peers::TEST_GROUP.into()), false ; "leave_group")]
+    #[test_case(manage(crate::peers::WorkAction::Pause), false ; "pause_work")]
+    #[test_case(manage(crate::peers::WorkAction::Cancel), false ; "cancel_work")]
+    fn a_peer_command_that_starts_turns_is_refused_as_a_prompt_is(
+        peer_command: PeerCommand,
+        starts_turns: bool,
+    ) {
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let refusal: SubmissionRefusal = Arc::new(|submitting| {
+                (submitting == Submitting::Prompt).then_some(PROMPTS_REFUSED)
+            });
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    submission_refusal: Some(refusal),
+                    ..TabRuntime::default()
+                },
+                ..group_member(&source, false)
+            };
+            let handle = session.spawn(false).await;
+
+            let answered = command(&handle, |reply| SessionCommand::Peer {
+                command: peer_command,
+                reply,
+            })
+            .await
+            .unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                answered == Err(PROMPTS_REFUSED.to_owned()),
+                starts_turns,
+                "{PEER_AS_A_PROMPT}: {answered:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_controllers_peer_command_acts_on_the_sessions_registration() {
+        const ACTED: &str = "a controller's peer command acts on the registration the tab shows";
+        smol::block_on(async {
+            let source = crate::peers::WorkSource::new().await;
+            let session = group_member(&source, false);
+            let handle = session.spawn(false).await;
+            let peer = handle.peer().current().expect(ACTED);
+
+            let answered = command(&handle, |reply| SessionCommand::Peer {
+                command: PeerCommand::SetInbound(caudra_config::InboundPolicy::Hold),
+                reply,
+            })
+            .await
+            .unwrap();
+            let inbound = peer.inbox_snapshot().map(|inbox| inbox.inbound);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(answered, Ok(PeerAnswer::Done), "{ACTED}");
+            assert_eq!(inbound, Ok(caudra_config::InboundPolicy::Hold), "{ACTED}");
+        });
+    }
+
+    #[test]
+    fn a_peer_command_finds_no_registration_on_a_session_without_one() {
+        smol::block_on(async {
+            let handle = tab_session(TabRuntime::default()).spawn(false).await;
+
+            let answered = command(&handle, |reply| SessionCommand::Peer {
+                command: PeerCommand::CatchUp,
+                reply,
+            })
+            .await
+            .unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(answered, Err(NO_PEER.to_owned()));
         });
     }
 }

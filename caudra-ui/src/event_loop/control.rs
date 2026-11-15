@@ -815,6 +815,7 @@ impl SessionRuntime {
             command @ (SessionCommand::Answer { .. }
             | SessionCommand::PermissionAnswer { .. }
             | SessionCommand::Mcp { .. }
+            | SessionCommand::Peer { .. }
             | SessionCommand::ClientSpend(_)) => {
                 self.handles.forward(command);
             }

@@ -6,10 +6,10 @@
 //! sent through [`LinkBuffers`], woken by [`SharedBuf::observe`] beside every
 //! other watcher of the buffer, until the call that writes each one settles.
 //! A front end asks for an action by the buffer's id and the action's name,
-//! and the host runs it.
+//! and the host runs it only for a buffer it sent that link ([`SentBuffers`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
@@ -223,6 +223,30 @@ impl BufferTap {
     }
 }
 
+/// The live buffers a link sent, by id, while the host still holds each: the only buffers
+/// whose actions the link may ask for.
+#[derive(Clone, Default)]
+pub struct SentBuffers(Arc<Mutex<HashMap<u64, Weak<SharedBuf>>>>);
+
+impl SentBuffers {
+    /// Whether the link was sent the buffer `buffer_id`, which the host still holds.
+    pub fn holds(&self, buffer_id: u64) -> bool {
+        self.sent()
+            .get(&buffer_id)
+            .is_some_and(|buffer| buffer.strong_count() > 0)
+    }
+
+    fn record(&self, buffer: &Arc<SharedBuf>) {
+        let mut sent = self.sent();
+        sent.retain(|_, buffer| buffer.strong_count() > 0);
+        sent.insert(buffer.id(), Arc::downgrade(buffer));
+    }
+
+    fn sent(&self) -> MutexGuard<'_, HashMap<u64, Weak<SharedBuf>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The live buffers a link sent, each followed from what the link sent of it until the call
 /// that writes it settles or the link lets go.
 pub struct LinkBuffers {
@@ -230,6 +254,7 @@ pub struct LinkBuffers {
     /// The notices of events the link has yet to write, oldest first.
     unwritten: VecDeque<(u64, BufferNotice)>,
     followed: HashMap<u64, Followed>,
+    sent: SentBuffers,
     wake: Sender<()>,
     wakes: Receiver<()>,
     next_round: Instant,
@@ -257,11 +282,17 @@ impl LinkBuffers {
             notices,
             unwritten: VecDeque::new(),
             followed: HashMap::new(),
+            sent: SentBuffers::default(),
             wake,
             wakes,
             next_round: Instant::now(),
         };
         (BufferTap(tap), buffers)
+    }
+
+    /// The buffers the link sent, as it sends more.
+    pub fn sent(&self) -> SentBuffers {
+        self.sent.clone()
     }
 
     /// Takes the notices of the events up to `sequence`, which the link writes next, and
@@ -329,6 +360,7 @@ impl LinkBuffers {
     }
 
     fn follow(&mut self, call_id: String, feed: BufferFeed) {
+        self.sent.record(&feed.buffer);
         let wake = self.wake.clone();
         let observer = feed.buffer.observe(move || {
             let _ = wake.try_send(());
@@ -453,6 +485,7 @@ mod tests {
     const CALL: &str = "call-1";
     const PUBLISHED_AT: u64 = 5;
     const SETTLED_AT: u64 = 6;
+    const LATER_AT: u64 = 7;
     const CLICKED_ROW: usize = 3;
     const STREAMED_EARLY: &str =
         "a link must send no change of a buffer before the event carrying it";
@@ -463,6 +496,9 @@ mod tests {
     const NOT_COALESCED: &str = "the changes between two rounds must go out as one update";
     const COPY_STALE: &str = "a copy must take every change its host sent of the buffer";
     const CLICKED_LOCALLY: &str = "a copied click must ask the host that serves the copy";
+    const UNSENT_CLICKABLE: &str = "a link must never answer for a buffer it was not sent";
+    const SENT_UNCLICKABLE: &str = "a link must answer for a live buffer it sent";
+    const RELEASED_KEPT: &str = "a link must forget a buffer the host let go of";
 
     fn live(buffer: &Arc<SharedBuf>) -> AgentEvent {
         AgentEvent::LiveToolBuf {
@@ -675,6 +711,35 @@ mod tests {
 
         assert!(link.updates().is_empty(), "{FOLLOWED_UNSENT}");
         assert!(link.followed.is_empty(), "{FOLLOWED_UNSENT}");
+    }
+
+    /// R-CBUFFERCAP: a link answers for the buffers whose events it wrote while the host holds
+    /// them, never for one a snapshot stood in for, and forgets the ones the host let go of.
+    #[test]
+    fn a_link_answers_only_for_the_live_buffers_it_sent() {
+        let stood_in = Arc::new(SharedBuf::new());
+        let sent = Arc::new(SharedBuf::new());
+        let later = Arc::new(SharedBuf::new());
+        let (tap, mut link) = LinkBuffers::new();
+        let buffers = link.sent();
+        tell(&tap, PUBLISHED_AT, live(&stood_in));
+        link.snapshot_taken(PUBLISHED_AT);
+        tell(&tap, SETTLED_AT, live(&sent));
+        link.writing(SETTLED_AT);
+        let sent_id = sent.id();
+
+        assert!(!buffers.holds(stood_in.id()), "{UNSENT_CLICKABLE}");
+        assert!(buffers.holds(sent_id), "{SENT_UNCLICKABLE}");
+        drop(sent);
+        link.updates();
+        assert!(!buffers.holds(sent_id), "{RELEASED_KEPT}");
+        tell(&tap, LATER_AT, live(&later));
+        link.writing(LATER_AT);
+        assert_eq!(
+            buffers.sent().keys().copied().collect::<Vec<_>>(),
+            [later.id()],
+            "{RELEASED_KEPT}"
+        );
     }
 
     #[test]

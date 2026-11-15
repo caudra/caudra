@@ -110,13 +110,15 @@ export function childAsking(session: ChatSession | undefined, subagentId: string
 /** What the card's head says of a child: while it works, that it waits on
  * an answer, else that it is stopping, else that guidance waits for it, else
  * that it runs in the background;
- * once it ends, how. A child that was stopped is neutral, never failed. */
-export function childStanding(subagent: Subagent | undefined, asking: boolean): Standing {
+ * once it ends, how. A child that was stopped is neutral, never failed.
+ * `waiting` is how much guidance its task lists, where the session lists
+ * any; else the guidance the session said it queued counts. */
+export function childStanding(subagent: Subagent | undefined, asking: boolean, waiting: number | null = null): Standing {
   switch (subagent?.state ?? "working") {
     case "working":
       if (asking) return { word: NEEDS_ANSWER, execution: "awaitingApproval", tone: "attention" }
       if (subagent?.stopping) return { word: STOPPING, execution: "cancelling", tone: null }
-      if (subagent?.queuedGuidance?.length) return { word: GUIDANCE_QUEUED, execution: "running", tone: null }
+      if (waiting ?? subagent?.queuedGuidance?.length) return { word: GUIDANCE_QUEUED, execution: "running", tone: null }
       if (subagent?.background) return { word: IN_BACKGROUND, execution: "running", tone: null }
       return { word: CHILD_STATES.working, execution: "running", tone: null }
     case "completed":

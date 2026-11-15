@@ -13,8 +13,8 @@ use thiserror::Error;
 use super::event::{WireEnvelope, WireEvent};
 use crate::session::SequencedEnvelope;
 
-/// The one version both ends of a native channel must speak. A change to any
-/// wire type raises it.
+/// The one version both ends of a native channel must speak. v1 is frozen: any change to a wire
+/// type raises it.
 pub const NATIVE_PROTOCOL_VERSION: u32 = 1;
 /// The largest frame either end of a native channel takes.
 pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;

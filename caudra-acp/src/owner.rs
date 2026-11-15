@@ -149,13 +149,19 @@ impl AttachedSession {
     }
 
     /// A tab's session the host runs in `slot`, which the tab reaches across `channel`: closing
-    /// lets go of the channel, then closes the slot as told.
+    /// lets go of the channel, waits until `served`, the host's end of it, took up everything
+    /// the channel carried, then closes the slot as told.
     #[cfg(debug_assertions)]
-    pub fn across(channel: Self, slot: Self) -> Self {
+    pub fn across(
+        channel: Self,
+        served: impl Future<Output = ()> + Send + 'static,
+        slot: Self,
+    ) -> Self {
         let stopped = slot.stopped.clone();
         let close = move |release| -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(async move {
                 channel.close().await;
+                served.await;
                 slot.stop(release).await;
             })
         };
@@ -465,6 +471,7 @@ impl Owner {
         task_id: String,
         text: String,
         interrupt: bool,
+        author: CaudraId,
     ) -> OwnerFuture<TaskGuideReceipt> {
         let message = QueuedMessage {
             text,
@@ -473,8 +480,14 @@ impl Owner {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         };
-        let guiding = self.handle.guide_task(task_id, message, interrupt);
+        let guiding = self
+            .handle
+            .guide_task(task_id, message, interrupt, Some(author));
         Box::pin(async move { guiding.await.map_err(crate::tasks::refusal) })
+    }
+
+    pub(crate) fn task_guidance(&self) -> &TaskGuidance {
+        &self.handle.task_guidance
     }
 
     pub(crate) fn set_title(&self, title: String) -> OwnerFuture<()> {

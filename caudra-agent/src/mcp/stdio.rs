@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use async_lock::Mutex;
 
-use super::config::LocalExecutionPolicy;
+use super::config::{LocalExecutionPolicy, STDIO_TRANSPORT};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, AsyncWriteExt};
 use serde_json::Value;
@@ -374,7 +374,7 @@ impl McpTransport for StdioTransport {
     }
 
     fn transport_kind(&self) -> &'static str {
-        "stdio"
+        STDIO_TRANSPORT
     }
 
     fn child_pids(&self) -> Vec<u32> {

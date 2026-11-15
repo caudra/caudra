@@ -2931,6 +2931,11 @@ impl<'h> Agent<'h> {
             && steering::visible_text(&response.message)
                 .is_some_and(|text| steering::abandons_turn(&text));
         let step_before = self.step_in_progress();
+        if matches!(interrupted, Some(AgentError::Cancelled))
+            && let Some(runs) = &self.speculative
+        {
+            runs.settled().await;
+        }
         let (observed, all_repairable) = if has_tools {
             self.response_text = None;
             self.process_tool_calls(response, repair_state, message_id)

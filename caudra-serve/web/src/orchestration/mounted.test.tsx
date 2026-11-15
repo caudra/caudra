@@ -10,12 +10,15 @@ import {
   taskTranscriptResultSchema,
   taskTranscriptSavedSchema
 } from "@/sessions/meta"
-import { createAppStore, StoreContext, type AppState, type StoreDeps } from "@/store"
+import { FROM_AGENT_TEXT, GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
+import { createAppStore, returnedOf, StoreContext, type AppState, type StoreDeps } from "@/store"
 import { Guide } from "./guide"
 import { Transcript } from "./transcript"
 import { TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type TranscriptPosition } from "./model"
 
 const SESSION = "parent"
+const HALF_WRITTEN = "Also check"
+const GIVEN_BACK = ["the error path", "the retry count"]
 const fixture = (name: string) =>
   JSON.parse(
     readFileSync(new URL(`../sessions/fixtures/acp/${name}.json`, import.meta.url), "utf8")
@@ -346,6 +349,44 @@ test("Enter guides once and a server refusal keeps the draft for correction", as
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("This task already settled")
   expect(input.value).toBe("Check the error path")
   expect(input.disabled).toBe(false)
+})
+
+test("guidance its task gave back joins the draft after a blank line and says so", () => {
+  const app = store()
+  const { container } = mount(
+    <StoreContext.Provider value={app}>
+      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+    </StoreContext.Provider>
+  )
+  const input = container.querySelector("textarea")!
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, HALF_WRITTEN)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+
+  act(() =>
+    app.getState().receiveTaskQueue({
+      sessionId: SESSION, taskId: task.task_id, revision: 2, delivery: "separate", items: [], withdrawn: GIVEN_BACK.map((text, at) => ({ id: `g${at}`, text })),
+    })
+  )
+
+  expect(input.value).toBe([HALF_WRITTEN, ...GIVEN_BACK].join("\n\n"))
+  expect(container.querySelector('[data-testid="guidance-returned"]')?.textContent).toBe(GUIDANCE_RETURNED_TEXT)
+  expect(returnedOf(app.getState(), SESSION, task.task_id)).toBeUndefined()
+})
+
+test("a subagent's composer lists its waiting guidance over the field", () => {
+  const app = store()
+  app.getState().receiveTaskQueues(SESSION, [
+    { taskId: task.task_id, revision: 1, delivery: "separate", items: [{ id: "a1", text: HALF_WRITTEN, editing: false, lane: "steer", fromAgent: true }] },
+  ])
+  const { container } = mount(
+    <StoreContext.Provider value={app}>
+      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+    </StoreContext.Provider>
+  )
+
+  expect(container.querySelector('[data-testid="task-guidance"]')?.textContent).toBe(`${HALF_WRITTEN}${FROM_AGENT_TEXT}`)
 })
 
 test.each<[string, KeyboardEventInit, boolean, number]>([

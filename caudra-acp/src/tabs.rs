@@ -10,6 +10,8 @@ use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::SessionLease;
 use flume::WeakSender;
+#[cfg(debug_assertions)]
+use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 
 use crate::claims::ClaimedRoots;
@@ -160,9 +162,24 @@ impl Privacy {
 pub struct Publisher {
     pub(crate) events: WeakSender<Incoming>,
     pub(crate) claimed: ClaimedRoots,
+    /// What holds the answer to each publication until its sender drops.
+    #[cfg(debug_assertions)]
+    pub(crate) held: Option<Receiver<()>>,
 }
 
 impl Publisher {
+    /// This publisher, but the answer to each publication it asks for comes only once
+    /// `release` drops, so a test sees what a tab does before its host answered.
+    #[cfg(debug_assertions)]
+    pub fn held(&self) -> (Self, Sender<()>) {
+        let (release, held) = flume::bounded(0);
+        let publisher = Self {
+            held: Some(held),
+            ..self.clone()
+        };
+        (publisher, release)
+    }
+
     /// Whether a removal holds the worktree `cwd` is in, so no session may start there.
     /// Resolves `cwd` on the caller's thread.
     pub fn being_removed(&self, cwd: &Path) -> bool {
@@ -182,9 +199,15 @@ impl Publisher {
             .events
             .upgrade()
             .is_some_and(|events| events.send(Incoming::Publish(session, mode, reply)).is_ok());
+        #[cfg(debug_assertions)]
+        let held = self.held.clone();
         async move {
             if !sent {
                 return Err(PublishError::Closed);
+            }
+            #[cfg(debug_assertions)]
+            if let Some(held) = held {
+                let _ = held.recv_async().await;
             }
             answer
                 .recv_async()
@@ -437,12 +460,13 @@ impl Server {
                         .get(&caller.connection)
                         .map(|connection| connection.outbound.clone());
                     let specs = self.model_specs.get().to_vec();
+                    let task_queue = self.keeps_task_queues(caller.connection);
                     let state = self.opened_tab(&caller, &sid)?;
                     if let Some(connection) = connection {
                         state.outbound.join(&connection);
                     }
                     let response = methods::new_session_response(&sid.0)
-                        .meta(methods::session_meta(state, None))
+                        .meta(methods::session_meta(state, None, task_queue))
                         .config_options(state.hand_over_options(&specs));
                     state.announce_commands();
                     Ok(AgentResponse::NewSessionResponse(response))
@@ -459,8 +483,9 @@ impl Server {
                     if !self.forks_from(&parent, &outbound) {
                         return Err(request_cancelled());
                     }
+                    let task_queue = self.keeps_task_queues(caller.connection);
                     let state = self.opened_tab(&caller, &sid)?;
-                    Ok(fork_response(state, &parent, &outbound, offer))
+                    Ok(fork_response(state, &parent, &outbound, offer, task_queue))
                 });
                 self.respond(caller, result);
             }

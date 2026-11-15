@@ -24,6 +24,11 @@ use caudra_config::{global_config_dir, is_valid_server_name};
 
 const SERVERS_KEY: &str = "mcp";
 const ENABLED_KEY: &str = "enabled";
+/// How a server's process or endpoint is reached, as [`McpServerInfo::transport_kind`] names it.
+pub const STDIO_TRANSPORT: &str = "stdio";
+pub const HTTP_TRANSPORT: &str = "http";
+/// A transport kind a host named that this build does not know.
+pub const UNKNOWN_TRANSPORT: &str = "unknown";
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
@@ -386,8 +391,8 @@ pub fn parse_server(name: String, server: RawServerConfig) -> Result<ServerConfi
 
 pub fn transport_kind(raw: &RawTransport) -> &'static str {
     match raw {
-        RawTransport::Stdio(_) => "stdio",
-        RawTransport::Http(_) => "http",
+        RawTransport::Stdio(_) => STDIO_TRANSPORT,
+        RawTransport::Http(_) => HTTP_TRANSPORT,
     }
 }
 
@@ -544,7 +549,9 @@ pub fn risky_ip(address: IpAddr) -> bool {
     }
 }
 
-fn safe_review_url(value: &str) -> String {
+/// `value` with its user, password and query values redacted and its fragment dropped, for
+/// whoever reads a server's URL without connecting to it.
+pub(crate) fn safe_review_url(value: &str) -> String {
     let Ok(mut url) = Url::parse(value) else {
         return "<invalid URL>".into();
     };

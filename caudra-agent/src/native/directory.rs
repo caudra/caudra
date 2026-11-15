@@ -3,8 +3,10 @@
 //! sends it as the channel's one frame, then ends the channel.
 
 use caudra_storage::id::CaudraId;
-use caudra_terminal_host::status::PaneState;
+use caudra_terminal_host::status::{BlockKind, PaneState};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use strum::VariantNames;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireDirectory {
@@ -27,5 +29,71 @@ pub struct WireDirectorySession {
     /// Empty until the session's store saved a title.
     pub title: String,
     /// `None` where the node does not say what the session does.
-    pub state: Option<PaneState>,
+    pub state: Option<WirePaneState>,
+}
+
+/// What a session does, as the terminal host's [`PaneState`] says it, owned by the native wire
+/// so a change to the terminal host's states never changes v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WirePaneState {
+    Idle,
+    Working,
+    Blocked(Option<WireBlockKind>),
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireBlockKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl From<PaneState> for WirePaneState {
+    fn from(state: PaneState) -> Self {
+        match state {
+            PaneState::Idle => Self::Idle,
+            PaneState::Working => Self::Working,
+            PaneState::Blocked(kind) => Self::Blocked(kind.map(WireBlockKind::from)),
+            PaneState::Done => Self::Done,
+            PaneState::Error => Self::Error,
+        }
+    }
+}
+
+impl From<WirePaneState> for PaneState {
+    fn from(state: WirePaneState) -> Self {
+        match state {
+            WirePaneState::Idle => Self::Idle,
+            WirePaneState::Working => Self::Working,
+            WirePaneState::Blocked(kind) => Self::Blocked(kind.map(BlockKind::from)),
+            WirePaneState::Done => Self::Done,
+            WirePaneState::Error => Self::Error,
+        }
+    }
+}
+
+impl From<BlockKind> for WireBlockKind {
+    fn from(kind: BlockKind) -> Self {
+        match kind {
+            BlockKind::Permission => Self::Permission,
+            BlockKind::Question => Self::Question,
+            BlockKind::Auth => Self::Auth,
+        }
+    }
+}
+
+impl From<WireBlockKind> for BlockKind {
+    fn from(kind: WireBlockKind) -> Self {
+        match kind {
+            WireBlockKind::Permission => Self::Permission,
+            WireBlockKind::Question => Self::Question,
+            WireBlockKind::Auth => Self::Auth,
+        }
+    }
 }

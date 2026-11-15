@@ -9,6 +9,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
+use caudra_agent::peers::PeerCommand;
 use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply,
@@ -56,7 +57,9 @@ use crate::owner::NativeAttachment;
 use crate::server::{Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items, permission_manager};
+use crate::test_support::{
+    FRAME_TIMEOUT, SELECTED_SPEC, guidance_input, history_items, hold_task, permission_manager,
+};
 
 const CONTROLLER: &str = "remote-tab";
 /// Shorter than the link's own cut of a channel left open, so only a channel the tab ended
@@ -80,6 +83,9 @@ const NOT_A_TASK: &str = "no-such-task";
 const OUTSIDE_THE_SANDBOX: &str = "elsewhere";
 const NOT_QUEUED: &str = "a tab's prompt must be queued";
 const NOT_RECONCILED: &str = "the host's session reconciles its record as it opens";
+const GUIDED_TASK: &str = "guided-task";
+const GUIDANCE_UNLISTED: &str =
+    "a remote tab must list the guidance its host's task waits on once it joined";
 const NOT_MOVED: &str = "a move the remote workspace refuses leaves the session where it was";
 
 /// The model a remote tab shows, which never runs: the host runs the session.
@@ -415,6 +421,56 @@ fn a_remote_tab_shows_each_section_the_hosts_tab_shows() {
     });
 }
 
+/// What `attachment`'s copy of its host's queue lists waiting for [`GUIDED_TASK`].
+fn guidance_listed(attachment: &NativeAttachment) -> Option<Vec<String>> {
+    let listing = attachment
+        .reads
+        .copied
+        .as_ref()?
+        .queue
+        .task_listing(GUIDED_TASK)?;
+    Some(listing.items.into_iter().map(|item| item.text).collect())
+}
+
+#[test]
+fn a_remote_tab_lists_its_hosts_task_guidance_after_the_snapshot() {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _publication) = host_tab(&host, &cwd);
+        let registry = opener.reads.task_guidance.clone().expect(GUIDANCE_UNLISTED);
+        let (_queue, _reader) = hold_task(&registry, GUIDED_TASK);
+        registry
+            .guide(GUIDED_TASK, guidance_input(SAID), false, None)
+            .expect(GUIDANCE_UNLISTED);
+        let (remote, running, serving) = remote_tab(&host, &opener);
+        let notices = remote
+            .reads
+            .copied
+            .as_ref()
+            .expect(GUIDANCE_UNLISTED)
+            .queue
+            .notices()
+            .clone();
+
+        let listed = within(async {
+            loop {
+                if let Some(listed) = guidance_listed(&remote) {
+                    return listed;
+                }
+                notices.recv_async().await.expect(NO_EVENT);
+            }
+        });
+        let own_registry = remote.reads.task_guidance.is_some();
+        let let_go = close_all(host, opener, remote, running, serving);
+
+        assert_eq!(listed, [SAID], "{GUIDANCE_UNLISTED}");
+        assert!(!own_registry, "{GUIDANCE_UNLISTED}");
+        assert!(let_go, "{STILL_SERVING}");
+    });
+}
+
 /// The reconcile a tab holds once its session's runtime reported it.
 fn reconciled(attachment: &NativeAttachment) -> Option<Value> {
     let (report, _) = attachment.reads.tab_reports.reconcile.follow();
@@ -577,6 +633,7 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Answer { request_id: NOT_A_SERVER.into(), payload: SAID.into(), by: Answerer::User, reply }) ; "answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::PermissionAnswer { request_id: NOT_A_SERVER.into(), answer: PermissionAnswer::AllowOnce, by: Answerer::User, reply }) ; "permission_answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Peer { command: PeerCommand::LeaveGroup(NOT_A_SERVER.into()), reply }) ; "peer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Workflow { request: WorkflowRequest::List, reply }) ; "workflow")]

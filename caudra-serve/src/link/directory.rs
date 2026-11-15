@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use caudra_agent::native::{
-    NATIVE_PROTOCOL_VERSION, WireDirectory, WireDirectoryNode, WireDirectorySession, read_frame,
-    write_frame,
+    NATIVE_PROTOCOL_VERSION, WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+    read_frame, write_frame,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{ChannelKind, Link, LinkError, OpenHeader, Responder};
@@ -151,7 +151,7 @@ impl LinkHub {
                     .map(|(session, state)| WireDirectorySession {
                         session,
                         title: titles.remove(&session).unwrap_or_default(),
-                        state,
+                        state: state.map(WirePaneState::from),
                     })
                     .collect(),
                 node,
@@ -227,7 +227,9 @@ pub(super) fn merge(into: &mut WireDirectory, listed: WireDirectory, hub: Option
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
+    use caudra_agent::native::{
+        WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+    };
     use caudra_storage::id::CaudraId;
     use caudra_terminal_host::status::PaneState;
     use serde_json::json;
@@ -247,7 +249,7 @@ mod tests {
         WireDirectorySession {
             session,
             title: String::new(),
-            state,
+            state: state.map(WirePaneState::from),
         }
     }
 

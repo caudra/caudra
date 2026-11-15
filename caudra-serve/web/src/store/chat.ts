@@ -5,7 +5,7 @@ import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
-import { QUEUE_LANES_FEATURE, type PlanChoice, type QueuedDelivery } from "@/acp/controls"
+import { QUEUE_LANES_FEATURE, TASK_QUEUE_FEATURE, type PlanChoice, type QueuedDelivery } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
@@ -72,6 +72,7 @@ export interface ChatState {
   choosePlan: (sessionId: string, choice: PlanChoice) => void
   /** Leaves the oldest prompt `sessionId` holds for a Plan choice in its composer, and sends nothing. */
   keepEditing: (sessionId: string) => void
+  /** Lists the session's queue and its tasks' waiting guidance, where it offers them. */
   refreshQueue: (sessionId: string) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
@@ -185,13 +186,20 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       keepEditing: (sessionId) => dispatch({ type: "KeptEditing", sessionId }),
       refreshQueue: async (sessionId) => {
         const through = runtime.channelFor(sessionId)
-        if (!through || !supports(sessionId, QUEUE_LANES_FEATURE)) return
-        try {
-          const queue = await through.ownerQueue(sessionId)
-          if (runtime.live(through)) get().receiveOwnerQueue(sessionId, queue)
-        } catch (error) {
-          if (runtime.live(through)) set({ chatError: runtime.shown(error) })
+        if (!through) return
+        const listed = async <T>(feature: string, list: () => Promise<T>, receive: (listing: T) => void) => {
+          if (!supports(sessionId, feature)) return
+          try {
+            const listing = await list()
+            if (runtime.live(through)) receive(listing)
+          } catch (error) {
+            if (runtime.live(through)) set({ chatError: runtime.shown(error) })
+          }
         }
+        await Promise.all([
+          listed(QUEUE_LANES_FEATURE, () => through.ownerQueue(sessionId), (queue) => get().receiveOwnerQueue(sessionId, queue)),
+          listed(TASK_QUEUE_FEATURE, () => through.taskQueues(sessionId), (tasks) => get().receiveTaskQueues(sessionId, tasks)),
+        ])
       },
       favoriteModel: async (modelId, favorite, node = SELF_NODE, instance) => {
         const through = runtime.channel(keyOf(selectTarget(get(), node, { instance })))

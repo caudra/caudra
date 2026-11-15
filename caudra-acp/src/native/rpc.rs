@@ -14,9 +14,9 @@ use std::path::PathBuf;
 
 use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{
-    Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WireSelectedMode,
-    WireShellOutput, WireSubagentHistory, WireTaskPage, WireTranscriptChunk, WireTranscriptRef,
-    WireValueChunk, WireValueRef,
+    Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WirePeerAnswer,
+    WirePeerCommand, WirePeerRead, WireSelectedMode, WireShellOutput, WireSubagentHistory,
+    WireTaskPage, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::permissions::{
     ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
@@ -464,29 +464,43 @@ pub enum WireOperation {
     QueueBeginEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
+        /// The running task whose guidance this and the other queue operations naming one
+        /// change, in place of the session's queue. Their `expected_revision` is not checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueFinishEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
         prompt: WirePrompt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueCancelEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueMove {
         id: QueueItemId,
         expected_revision: Option<u64>,
         up: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueRemove {
         id: QueueItemId,
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueSetAdmission {
         id: QueueItemId,
         expected_revision: Option<u64>,
         admission: PromptAdmission,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueuePause {
         paused: bool,
@@ -494,6 +508,8 @@ pub enum WireOperation {
     QueueSetDelivery {
         together: bool,
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueHold {
         id: QueueItemId,
@@ -517,6 +533,15 @@ pub enum WireOperation {
     /// it holds, so it never reaches the session.
     Read {
         read: WireRead,
+    },
+    /// Reads the session's peer registration as the host's own tab reads it.
+    PeerRead {
+        read: WirePeerRead,
+    },
+    /// Acts on the session's peer registration as the host's own tab does, answered with what
+    /// the registration made of it or why it refused.
+    Peer {
+        command: WirePeerCommand,
     },
     /// Kills or promotes a run of one of the session's background tasks.
     Task {
@@ -810,6 +835,10 @@ pub enum WireOutcome {
     /// The automation runtime's answer, its refusal included, as its public contract says.
     Automation {
         result: Result<AutomationResponse, AutomationError>,
+    },
+    /// What the session's peer registration answered, its refusal included.
+    Peer {
+        result: Result<Box<WirePeerAnswer>, String>,
     },
 }
 

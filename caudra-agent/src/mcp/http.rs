@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use url::{Host, Url};
 
 use super::call::{CallScope, CancelOnDrop, lock, with_progress_token};
+use super::config::HTTP_TRANSPORT;
 use super::error::McpError;
 use super::inbound::{Inbound, Route};
 use super::listen::{self, backoff};
@@ -820,7 +821,7 @@ impl McpTransport for HttpTransport {
     }
 
     fn transport_kind(&self) -> &'static str {
-        "http"
+        HTTP_TRANSPORT
     }
 
     fn inbound(&self) -> Option<&Inbound> {

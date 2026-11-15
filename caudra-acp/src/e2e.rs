@@ -1391,6 +1391,9 @@ mod tests {
     use crate::restore::replay_stored;
     use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
     use crate::session::{BINARY_RESOURCE, META_IN_FORCE};
+    use crate::task_queue::{
+        CLIENT_TASK_QUEUE, TASK_QUEUE_CHANGED, TASK_QUEUE_FEATURE, TASK_QUEUE_LIST,
+    };
     use crate::test_support::{
         CANCELLED, CountingGuard, FAST_SPEC, GUARD_PANICKED, GUARD_REFUSED, HeldStarts,
         OFFLINE_SPEC, PDF_DATA, PDF_NAME, PDF_QUESTION, PLAN_FILE, PanickingGuard, RefusingGuard,
@@ -1463,6 +1466,7 @@ mod tests {
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
     const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
+    const UNDELIVERED_GUIDANCE: &str = "undelivered_guidance";
     const STRUCTURED_OUTPUT: &str = "caudra/structuredOutput";
     const AGENT_KIND: &str = "agent";
     const SUCCEEDED: &str = "succeeded";
@@ -3381,6 +3385,185 @@ mod tests {
             );
             assert_eq!(&ended["subagentId"], task_id, "{ended}");
             assert_eq!(ended["status"], COMPLETED, "{ended}");
+        });
+    }
+
+    fn keeping_task_queues(keeps: bool) -> Value {
+        json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true, CLIENT_TASK_QUEUE: keeps}})
+    }
+
+    fn task_queue_changed(frame: &Value) -> bool {
+        frame["method"] == TASK_QUEUE_CHANGED
+    }
+
+    fn task_queue_ended(frame: &Value) -> bool {
+        frame["method"] == TASK_QUEUE_CHANGED && frame["params"]["ended"] == true
+    }
+
+    /// A client in a session whose turn left a subagent waiting on the model in the background.
+    struct WaitingSubagent {
+        client: Client,
+        cwd: PathBuf,
+        sid: Value,
+        /// The answer that opened the session.
+        opened: Value,
+        task_id: Value,
+        _script: Script,
+        /// Holds the subagent's model request until it drops.
+        _release: Sender<()>,
+    }
+
+    impl WaitingSubagent {
+        /// Opens one for a client that claimed `capabilities`.
+        fn open(host: &Host, capabilities: &Value) -> Self {
+            let mut client = host.connect_as(capabilities);
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, opened) = client.open(&cwd);
+            let (release, held) = flume::bounded(0);
+            script.reply(Reply::BackgroundTask { id: TASK_CALL_ID });
+            for _ in 0..BACKGROUND_TURN_REQUESTS {
+                script.reply(Reply::HeldSubagent {
+                    parent: REPLY,
+                    subagent: OTHER_REPLY,
+                    release: held.clone(),
+                });
+            }
+            let id = client.prompt(&sid, PROMPT);
+            let mut turn = client.turn(id, ALLOW_ONCE);
+            if !turn.iter().any(subagent_spawned) {
+                turn.extend(client.until(subagent_spawned));
+            }
+            for _ in 0..BUILD_WORK_REQUESTS {
+                script.requested();
+            }
+            let spawned = turn.iter().find(|frame| subagent_spawned(frame)).unwrap();
+            Self {
+                task_id: spawned["params"]["subagentId"].clone(),
+                client,
+                cwd,
+                sid,
+                opened,
+                _script: script,
+                _release: release,
+            }
+        }
+
+        /// What the subagent's stored outcome handed back to the agent of its unread guidance,
+        /// once the host stopped.
+        fn handed_back(&self) -> Value {
+            let session = self.sid.as_str().unwrap().parse::<SessionRef>().unwrap();
+            let tasks = SessionDatabase::open(&StateDir::resolve().unwrap())
+                .unwrap()
+                .background_tasks(session.id())
+                .unwrap();
+            let task = tasks
+                .iter()
+                .find(|task| self.task_id == task.task_id.as_str())
+                .unwrap();
+            task.outcome.as_ref().unwrap()[UNDELIVERED_GUIDANCE].clone()
+        }
+
+        fn offers_task_queues(&self) -> bool {
+            self.opened["_meta"][META_NAMESPACE]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(TASK_QUEUE_FEATURE))
+        }
+
+        /// Sends the client's guidance to the subagent, which waits unread, answering every
+        /// frame up to the answer.
+        fn guide(&mut self) -> Vec<Value> {
+            let guide = self.client.request(
+                methods::TASK_GUIDE,
+                json!({"sessionId": self.sid, "taskId": self.task_id, "message": GUIDANCE}),
+            );
+            let frames = self.client.until_response(guide);
+            let guided = frames.last().unwrap();
+            assert_eq!(guided["result"]["guidance"], GUIDANCE_QUEUED, "{guided}");
+            frames
+        }
+    }
+
+    /// Has `client` cancel `task_id`, answering every frame up to its queue's end.
+    fn cancel_until_ended(client: &mut Client, sid: &Value, task_id: &Value) -> Vec<Value> {
+        client.request(
+            SUBAGENT_CANCEL,
+            json!({"sessionId": sid, "subagentId": task_id}),
+        );
+        client.until(task_queue_ended)
+    }
+
+    /// A client keeping task queues lists the guidance it sent a task, and takes it back when
+    /// the task ends without reading it.
+    #[test]
+    fn a_capable_clients_unread_guidance_returns_to_it() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut waiting = WaitingSubagent::open(&host, &keeping_task_queues(true));
+            waiting.guide();
+            let list = waiting
+                .client
+                .request(TASK_QUEUE_LIST, json!({"sessionId": waiting.sid}));
+            let listed = waiting.client.response(list)["result"].take();
+
+            let ending = cancel_until_ended(&mut waiting.client, &waiting.sid, &waiting.task_id);
+            host.shutdown();
+
+            assert!(waiting.offers_task_queues(), "{}", waiting.opened);
+            let queue = &listed["tasks"][0];
+            assert_eq!(queue["taskId"], waiting.task_id, "{listed}");
+            assert_eq!(queue["items"][0]["text"], GUIDANCE, "{listed}");
+            assert!(queue["items"][0]["id"].is_string(), "{listed}");
+            let ended = &ending.last().unwrap()["params"];
+            assert_eq!(
+                ended["withdrawn"],
+                json!([{"id": queue["items"][0]["id"], "text": GUIDANCE}]),
+                "{ended}"
+            );
+            assert_eq!(ended["items"], json!([]), "{ended}");
+            assert_eq!(waiting.handed_back(), Value::Null);
+        });
+    }
+
+    /// Guidance whose client is no longer attached when its task ends, or that never kept
+    /// task queues, goes back to the agent: a client watching the queue sees it end without
+    /// any coming back.
+    #[test_case(true ; "a_detached_clients_guidance_goes_back_to_the_agent")]
+    #[test_case(false ; "a_plain_clients_guidance_still_goes_back_to_the_agent")]
+    fn guidance_its_author_cannot_take_back_goes_back_to_the_agent(capable: bool) {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut waiting = WaitingSubagent::open(&host, &keeping_task_queues(capable));
+            let mut watcher = host.connect_as(&keeping_task_queues(true));
+            watcher.reopen(methods::SESSION_RESUME, &waiting.sid, &waiting.cwd);
+            let guided = waiting.guide();
+            if capable {
+                if !guided.iter().any(task_queue_changed) {
+                    waiting.client.until(task_queue_changed);
+                }
+                waiting.client.hang_up().0.unwrap();
+            }
+
+            let mut ending = cancel_until_ended(&mut watcher, &waiting.sid, &waiting.task_id);
+            if !ending.iter().any(subagent_finished) {
+                ending.extend(watcher.until(subagent_finished));
+            }
+            let rest = if capable {
+                Vec::new()
+            } else {
+                waiting.client.until(subagent_finished)
+            };
+            host.shutdown();
+
+            assert_eq!(waiting.handed_back(), json!([GUIDANCE]));
+            let ended = &ending.iter().find(|frame| task_queue_ended(frame)).unwrap()["params"];
+            assert!(ended.get("withdrawn").is_none(), "{ended}");
+            assert_eq!(waiting.offers_task_queues(), capable, "{}", waiting.opened);
+            assert!(!rest.iter().any(task_queue_changed), "{rest:?}");
         });
     }
 
