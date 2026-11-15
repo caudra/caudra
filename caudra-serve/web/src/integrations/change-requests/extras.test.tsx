@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { act } from "react"
 import { toast } from "sonner"
 import { tabId } from "@/center/model"
-import HtmlMarkdown from "@/chat/html-markdown"
+import HtmlMarkdown, { TOGGLE_TASK } from "@/chat/html-markdown"
+import { CANCELLED_LABEL, DOING_LABEL } from "@/chat/task-states"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, mount, REPO, TIME } from "../testing"
 import type { Capabilities, ChangeRequestDetail, Comment, Participant, ReactionGroup } from "../schema"
 import { COMMENT_DELETE_FAILED, COMMENT_SAVE_FAILED, DESCRIPTION_FAILED, TITLE_FAILED } from "./editing"
@@ -253,6 +254,18 @@ test("rendered task checkboxes map nested and repeated tasks to source offsets a
   expect(inputs.every(input => !input.disabled)).toBe(true)
   for (const input of inputs) await click(input)
   expect(offsets).toEqual([text.indexOf("[ ] same"), text.indexOf("[x] same"), text.lastIndexOf("[ ] same")])
+})
+
+test("doing and cancelled tasks show their state and never toggle, while open and done ones keep their offsets", async () => {
+  const text = "- [o] doing\n- [ ] open\n  - [-] cancelled\n- [x] done\n"
+  const offsets: number[] = []
+  await mount(<HtmlMarkdown text={text} prefix="task" onTaskToggle={offset => offsets.push(offset)} />, async () => Response.json({}))
+  const inputs = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+  expect(inputs.map(input => [input.indeterminate, input.disabled, input.getAttribute("aria-label")])).toEqual([
+    [true, true, DOING_LABEL], [false, false, TOGGLE_TASK], [false, true, CANCELLED_LABEL], [false, false, TOGGLE_TASK],
+  ])
+  for (const input of inputs) await click(input)
+  expect(offsets).toEqual([text.indexOf("[ ] open"), text.indexOf("[x] done")])
 })
 
 test("description tasks save through the edit pipeline", async () => {

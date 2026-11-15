@@ -13,6 +13,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type ComponentProps,
   type ComponentType,
 } from "react"
 import { ImageIcon } from "lucide-react"
@@ -28,6 +29,7 @@ import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
 import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { Streaming } from "@/chat/streaming"
 import { More } from "@/chat/show-more"
+import { rehypeTaskStates } from "@/chat/task-states"
 import { cn } from "@/lib/utils"
 import { useMediaCwd } from "@/media/context"
 import { markdownImagePath } from "@/media/model"
@@ -44,6 +46,7 @@ export const WHOLE_PARSE_MS = 150
 export const LINK_STYLE = "text-primary underline underline-offset-2"
 export const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
 const DOCUMENT_PLUGINS = [remarkGfm]
+const DOCUMENT_REHYPE_PLUGINS = [rehypeTaskStates]
 const Diagram = lazy(() => import("@/chat/mermaid"))
 const MathText = lazy(() => import("@/chat/math"))
 const HtmlMarkdown = lazy(() => import("@/chat/html-markdown"))
@@ -145,6 +148,15 @@ function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) 
   return <ImageThumbnail item={{ kind: "image", title: alt || path.split("/").at(-1)!, source: { type: "file", path } }} />
 }
 
+type TaskBoxProps = ComponentProps<"input"> & { "data-task-state"?: string }
+
+/** A task's checkbox, half filled while the task is in progress, which
+ * only script can set. */
+export function TaskBox(props: TaskBoxProps) {
+  const doing = props["data-task-state"] === "doing"
+  return <input {...props} ref={box => { if (box) box.indeterminate = doing }} />
+}
+
 export const COMPONENTS: Components = {
   p: function Paragraph({ node, children, ...props }) {
     const resolver = useContext(MediaResolver)
@@ -170,6 +182,7 @@ export const COMPONENTS: Components = {
   source: () => null,
   pre: Pre,
   code: InlineCode,
+  input: ({ node: _node, ...props }) => <TaskBox {...props} />,
   table: ({ children }) => (
     <div className="overflow-x-auto">
       <table>{children}</table>
@@ -187,7 +200,8 @@ function InlineCode({ children, className }: { children?: ReactNode; className?:
 type Density = "compact" | "document"
 
 const Block = memo(function Block({ text, ids, skipHtml }: { text: string; ids: Options["remarkRehypeOptions"]; skipHtml?: boolean }) {
-  const plugins = useContext(MarkdownPlugins)
+  const extraPlugins = useContext(MarkdownPlugins)
+  const plugins = useMemo(() => [rehypeTaskStates, ...extraPlugins], [extraPlugins])
   return (
     <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={plugins} remarkRehypeOptions={ids} components={COMPONENTS} skipHtml={skipHtml}>
       {text}
@@ -201,7 +215,7 @@ const Block = memo(function Block({ text, ids, skipHtml }: { text: string; ids: 
 export function MarkdownDocument({ text }: { text: string }) {
   return (
     <div className="markdown" data-density="document">
-      <ReactMarkdown remarkPlugins={DOCUMENT_PLUGINS} components={COMPONENTS}>
+      <ReactMarkdown remarkPlugins={DOCUMENT_PLUGINS} rehypePlugins={DOCUMENT_REHYPE_PLUGINS} components={COMPONENTS}>
         {text}
       </ReactMarkdown>
     </div>
