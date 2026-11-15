@@ -1,4 +1,6 @@
 import { useLayoutEffect, useRef } from "react"
+import { XIcon } from "lucide-react"
+import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import { useApp } from "@/store"
@@ -27,7 +29,10 @@ export default function IntelSurfaces({ panel, phone }: { panel: IntelPanel; pho
   if (phone) return <Sheet open onOpenChange={open => { if (!open) close() }}><SheetContent side="bottom" className="h-[80dvh]! gap-0 pb-[env(safe-area-inset-bottom)]" onCloseAutoFocus={returnFocus}>
     <SheetHeader><SheetTitle>{title}</SheetTitle><SheetDescription>Syntax checks and approximate navigation</SheetDescription></SheetHeader>{body}
   </SheetContent></Sheet>
-  return <div ref={region} role="region" aria-label={title} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close() } }}>
-    <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><h2>{title}</h2><button className="wb-action" onClick={close} aria-label={`Close ${title}`}>Close</button></div>{body}
+  return <div ref={region} role="region" aria-label={title} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none!" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close() } }}>
+    <div className="flex h-8 shrink-0 items-center justify-between border-b pr-1 pl-3">
+      <h2 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{title}</h2>
+      <Button variant="ghost" size="icon-xs" className="rounded-sm" onClick={close} aria-label={`Close ${title}`} title={`Close ${title} (Escape)`}><XIcon /></Button>
+    </div>{body}
   </div>
 }

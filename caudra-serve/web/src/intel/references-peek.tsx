@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
+import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 import { worktreeKey } from "@/center/model"
+import { Button } from "@/components/ui/button"
 import { useApp } from "@/store"
 import type { IntelPanel } from "@/store/intel"
 import { useHostedWorkbench } from "@/workbench/editors"
@@ -63,14 +65,16 @@ export default function ReferencesPeek({ request, revealed }: { request: Extract
   const reveal = (item: Location) => { open.file(request.worktree, item.path, { line: item.range.start.line + 1, column: item.range.start.character + 1, keep: true, side: false }); revealed() }
   const step = (direction: number) => { const index = selected < 0 ? direction > 0 ? 0 : items.length - 1 : (selected + direction + items.length) % items.length; setSelected(index); if (items[index]) reveal(items[index]) }
   return <>
-    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 text-xs">
-      <span>{items.length}{answer?.truncated ? "+" : ""} references · Name-based results may miss or misidentify references</span>
-      <button className="wb-action" disabled={!items.length} onClick={() => step(-1)}>Previous reference</button><button className="wb-action" disabled={!items.length} onClick={() => step(1)}>Next reference</button>
+    <div className="flex shrink-0 items-center gap-2 border-b py-1 pr-1 pl-3 text-xs">
+      <span className="min-w-0 flex-1 truncate text-muted-foreground"><span className="text-foreground tabular-nums">{items.length}{answer?.truncated ? "+" : ""} references</span> · Name-based results may miss or misidentify references</span>
+      <Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Previous reference" title="Previous reference" disabled={!items.length} onClick={() => step(-1)}><ChevronUpIcon /></Button>
+      <Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Next reference" title="Next reference" disabled={!items.length} onClick={() => step(1)}><ChevronDownIcon /></Button>
     </div>
     {items.length ? <ResultList label="References" items={items.map((item, index) => {
       const line = (Object.hasOwn(draftLines, item.path) ? draftLines[item.path] : previews[item.path])?.[item.range.start.line]
-      return { id: `${item.path}:${index}`, path: item.path, label: `${item.range.start.line + 1}:${item.range.start.character + 1} · ${exactnessLabel(item.exactness) || "Exact"}`,
-        detail: line?.trim() || "Preview unavailable", reveal: () => { setSelected(index); reveal(item) } }
-    })} /> : <p className="p-4 text-sm text-muted-foreground">{loading ? "Finding references…" : answer ? "No references found" : "References unavailable"}</p>}
+      return { id: `${item.path}:${index}`, path: item.path,
+        label: line?.trim() ? <span className="font-mono">{line.trim()}</span> : <span className="text-muted-foreground italic">Preview unavailable</span>,
+        detail: `Ln ${item.range.start.line + 1}, Col ${item.range.start.character + 1} · ${exactnessLabel(item.exactness) || "Exact"}`, reveal: () => { setSelected(index); reveal(item) } }
+    })} /> : <p className="flex flex-1 items-center justify-center p-4 text-sm text-muted-foreground">{loading ? "Finding references…" : answer ? "No references found" : "References unavailable"}</p>}
   </>
 }
