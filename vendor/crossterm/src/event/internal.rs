@@ -33,6 +33,19 @@ pub(crate) fn query_program_status(timeout: Duration) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
+pub(crate) fn query_terminal(request: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let timeout = PollTimeout::new(Some(timeout));
+    let Some(mut reader) = try_lock_event_reader_for(timeout.leftover().unwrap_or_default()) else {
+        return Ok(Vec::new());
+    };
+    reader.query_terminal(
+        request,
+        timeout.leftover().unwrap_or_default(),
+        &mut stdout().lock(),
+    )
+}
+
+#[cfg(unix)]
 pub(crate) fn query_kitty_graphics(timeout: Duration) -> io::Result<bool> {
     query_terminal_graphics(timeout).map(|reply| reply.kitty)
 }
@@ -110,6 +123,7 @@ pub(crate) enum InternalEvent {
     KeyboardEnhancementFlags(KeyboardEnhancementFlags),
     /// Attributes and architectural class of the terminal.
     PrimaryDeviceAttributes,
+    TerminalReply(Vec<u8>),
     ProgramStatusSupported,
     /// The terminal's answer to a Kitty graphics query: whether it said `OK`.
     KittyGraphicsReply(u32, bool),

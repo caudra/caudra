@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::event::TerminalGraphics;
 #[cfg(unix)]
-use crate::event::filter::{KittyGraphicsFilter, ProgramStatusFilter};
+use crate::event::filter::{KittyGraphicsFilter, ProgramStatusFilter, TerminalReplyFilter};
 #[cfg(unix)]
 use std::io::Write;
 use std::{collections::vec_deque::VecDeque, io, time::Duration};
@@ -18,6 +18,10 @@ use crate::event::{
 
 #[cfg(unix)]
 const GRAPHICS_QUERY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+#[cfg(unix)]
+const TERMINAL_REPLY_BYTE_LIMIT: usize = 64 * 1024;
+#[cfg(unix)]
+const DA1_REQUEST: &[u8] = b"\x1b[c";
 
 /// Can be used to read `InternalEvent`s.
 pub(crate) struct InternalEventReader {
@@ -44,6 +48,40 @@ impl Default for InternalEventReader {
 }
 
 impl InternalEventReader {
+    #[cfg(unix)]
+    pub(crate) fn query_terminal(
+        &mut self,
+        request: &[u8],
+        timeout: Duration,
+        output: &mut impl Write,
+    ) -> io::Result<Vec<u8>> {
+        self.events.retain(|event| !TerminalReplyFilter.eval(event));
+        if let Some(source) = self.source.as_mut() {
+            source.set_terminal_query(true);
+        }
+        let result = (|| {
+            let timeout = PollTimeout::new(Some(timeout));
+            output.write_all(request)?;
+            output.write_all(DA1_REQUEST)?;
+            output.flush()?;
+            let mut reply = Vec::new();
+            while self.poll(timeout.leftover(), &TerminalReplyFilter)? {
+                match self.try_read(&TerminalReplyFilter) {
+                    Some(InternalEvent::TerminalReply(bytes)) => reply.extend(bytes),
+                    _ => break,
+                }
+                if timeout.elapsed() || reply.len() >= TERMINAL_REPLY_BYTE_LIMIT {
+                    break;
+                }
+            }
+            Ok(reply)
+        })();
+        if let Some(source) = self.source.as_mut() {
+            source.set_terminal_query(false);
+        }
+        result
+    }
+
     #[cfg(unix)]
     pub(crate) fn query_program_status(
         &mut self,
@@ -233,6 +271,10 @@ mod program_status_tests {
     const SUPPORTED: &[u8] = b"\x1b]7501;?\x1b\\";
     const DA1: &[u8] = b"\x1b[?1;2c";
     const QUERY: &[u8] = b"\x1b]7501;?\x1b\\\x1b[c";
+    const TERMINAL_REQUEST: &[u8] = b"\x1b]11;?\x07";
+    const BACKGROUND_REPLY: &[u8] = b"\x1b]11;rgb:00/00/00\x07";
+    const TYPED_INPUT: &str = "typed";
+    const LOST_INPUT: &str = "a terminal query must leave input queued in arrival order";
 
     struct InputSource {
         parser: Parser,
@@ -241,6 +283,10 @@ mod program_status_tests {
     }
 
     impl EventSource for InputSource {
+        fn set_terminal_query(&mut self, enabled: bool) {
+            self.parser.set_terminal_query(enabled);
+        }
+
         fn set_program_status_query(&mut self, enabled: bool) {
             self.parser.set_program_status_query(enabled);
         }
@@ -293,6 +339,80 @@ mod program_status_tests {
             events.push(reader.try_read(&EventFilter).unwrap());
         }
         events
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test_case(1; "byte_at_a_time")]
+    #[test_case(4; "fragmented")]
+    #[test_case(usize::MAX; "coalesced")]
+    fn terminal_query_preserves_interleaved_input(chunk_size: usize) {
+        let input = [
+            "a界".as_bytes(),
+            BACKGROUND_REPLY,
+            b"\x1b[D\x1b[200~",
+            BACKGROUND_REPLY,
+            b"\x1b[201~",
+            DA1,
+            b"z",
+        ]
+        .concat();
+        let mut reader = reader(&input, chunk_size, None);
+        let mut output = Vec::new();
+        assert_eq!(
+            reader
+                .query_terminal(TERMINAL_REQUEST, TIMEOUT, &mut output)
+                .unwrap(),
+            BACKGROUND_REPLY
+        );
+        assert_eq!(output, [TERMINAL_REQUEST, super::DA1_REQUEST].concat());
+        assert_eq!(
+            remaining_input(&mut reader),
+            vec![
+                InternalEvent::Event(Event::Key(KeyCode::Char('a').into())),
+                InternalEvent::Event(Event::Key(KeyCode::Char('界').into())),
+                InternalEvent::Event(Event::Key(KeyCode::Left.into())),
+                InternalEvent::Event(Event::Paste(
+                    String::from_utf8(BACKGROUND_REPLY.to_vec()).unwrap()
+                )),
+                InternalEvent::Event(Event::Key(KeyCode::Char('z').into())),
+            ],
+            "{LOST_INPUT}"
+        );
+    }
+
+    #[test_case(b"\x1bP1$r0;48:2:1:2:3m\x1b\\"; "decrqss")]
+    #[test_case(b"\x1bP0$r\x1b\\"; "unsupported_decrqss")]
+    #[test_case(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\"; "background_st")]
+    #[test_case(b"\x1b[?997;1n"; "dark")]
+    #[test_case(b"\x1b[?997;2n"; "light")]
+    #[test_case(b"\x1b[6;20;10t"; "cell_size")]
+    #[test_case(b"\x1b[4;400;800t"; "text_area")]
+    fn terminal_query_collects_supported_replies(reply: &[u8]) {
+        let mut reader = reader(&[TYPED_INPUT.as_bytes(), reply, DA1].concat(), 1, None);
+        assert_eq!(
+            reader
+                .query_terminal(TERMINAL_REQUEST, TIMEOUT, &mut Vec::new())
+                .unwrap(),
+            reply
+        );
+        let expected: Vec<_> = TYPED_INPUT
+            .chars()
+            .map(|c| InternalEvent::Event(Event::Key(KeyCode::Char(c).into())))
+            .collect();
+        assert_eq!(remaining_input(&mut reader), expected, "{LOST_INPUT}");
+    }
+
+    #[test_case(None; "timeout")]
+    #[test_case(Some(io::ErrorKind::Other); "read_error")]
+    fn terminal_query_keeps_input_without_a_reply(error: Option<io::ErrorKind>) {
+        let mut reader = reader(TYPED_INPUT.as_bytes(), 1, error);
+        let reply = reader.query_terminal(TERMINAL_REQUEST, TIMEOUT, &mut Vec::new());
+        assert_eq!(reply.is_err(), error.is_some());
+        let expected: Vec<_> = TYPED_INPUT
+            .chars()
+            .map(|c| InternalEvent::Event(Event::Key(KeyCode::Char(c).into())))
+            .collect();
+        assert_eq!(remaining_input(&mut reader), expected, "{LOST_INPUT}");
     }
 
     #[cfg(feature = "bracketed-paste")]

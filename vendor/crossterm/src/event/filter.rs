@@ -67,6 +67,23 @@ impl Filter for ProgramStatusFilter {
 }
 
 #[cfg(unix)]
+pub(crate) struct TerminalReplyFilter;
+
+#[cfg(unix)]
+impl Filter for TerminalReplyFilter {
+    fn eval(&self, event: &InternalEvent) -> bool {
+        matches!(
+            event,
+            InternalEvent::TerminalReply(_) | InternalEvent::PrimaryDeviceAttributes
+        )
+    }
+
+    fn pending_limit(&self) -> usize {
+        QUERY_PENDING_EVENT_LIMIT
+    }
+}
+
+#[cfg(unix)]
 pub(crate) struct KittyGraphicsFilter;
 
 #[cfg(unix)]

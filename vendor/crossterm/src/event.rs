@@ -195,6 +195,14 @@ pub fn query_program_status(timeout: Duration) -> io::Result<bool> {
     internal::query_program_status(timeout)
 }
 
+/// Reads OSC 11, DECRQSS, appearance and window-size replies through the shared
+/// input parser. Other input remains queued for [`read`], including partial keys
+/// and pastes. A primary device attributes request fences the replies.
+#[cfg(unix)]
+pub fn query_terminal(request: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    internal::query_terminal(request, timeout)
+}
+
 /// Asks the terminal whether it implements the Kitty graphics protocol, with
 /// a primary device attributes request as the fence a terminal that does not
 /// answers anyway, so an unsupporting terminal costs one round trip rather

@@ -90,7 +90,7 @@ impl Observation {
 /// multiplexers and over bare serial links. Callers keep their current theme
 /// rather than guessing.
 ///
-/// Reads the tty directly, so the input reader must not be running.
+/// Uses the shared terminal parser while the input reader is parked or has not started.
 pub(crate) fn detect() -> Option<Observation> {
     let reply = tty_query::query(APPEARANCE_QUERY, QUERY_TIMEOUT);
     let observation = reply.as_deref().and_then(parse_observation);

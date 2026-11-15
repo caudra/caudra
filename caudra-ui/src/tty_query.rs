@@ -1,8 +1,7 @@
-//! Ask the terminal a question and read the answer straight off the tty.
+//! Ask the terminal a question without consuming the user's input.
 //!
-//! crossterm parses neither DECRQSS nor OSC replies, so probes bypass it and
-//! read the file descriptor directly. Call these only before the input reader
-//! thread spawns, or while it is parked, or it will eat the reply.
+//! Probes use crossterm's shared parser, which queues keys and pastes for the
+//! input reader. Call before that reader spawns, or while it is parked.
 //!
 //! Every request is terminated with a DA1 request, which every terminal
 //! answers even when it ignores the question we actually care about. Without
@@ -10,7 +9,7 @@
 //! probe instead of one round trip.
 
 /// The DA1 reply is `ESC [ ? ... c`.
-#[cfg(any(unix, test))]
+#[cfg(test)]
 fn da1_answered(buf: &[u8]) -> bool {
     buf.split(|byte| *byte == b'\x1b').skip(1).any(|sequence| {
         let Some(payload) = sequence.strip_prefix(b"[?") else {
@@ -31,68 +30,30 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(unix)]
 mod imp {
     use std::fs::File;
-    use std::io::{Write, stdin, stdout};
-    use std::os::fd::{AsFd, AsRawFd, RawFd};
-    use std::time::{Duration, Instant};
+    use std::io::stdin;
+    use std::os::fd::AsFd;
+    use std::time::Duration;
 
     use rustix::{process, termios};
 
-    use super::da1_answered;
-
-    /// Primary device attributes, appended to every request as a terminator.
-    const DA1_REQUEST: &[u8] = b"\x1b[c";
-    const CHUNK_BYTES: usize = 256;
-
     pub(crate) fn query(request: &[u8], timeout: Duration) -> Option<Vec<u8>> {
-        let (_owned, fd) = open_tty()?;
-        let mut out = stdout().lock();
-        out.write_all(request).ok()?;
-        out.write_all(DA1_REQUEST).ok()?;
-        out.flush().ok()?;
-        drop(out);
-
-        let deadline = Instant::now() + timeout;
-        let mut buf = Vec::with_capacity(CHUNK_BYTES);
-        while !da1_answered(&buf) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if !wait_readable(fd, remaining) {
-                break;
-            }
-            let mut chunk = [0u8; CHUNK_BYTES];
-            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-            if n <= 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n as usize]);
+        if !foreground_tty() {
+            return None;
         }
-        Some(buf)
+        crossterm::event::query_terminal(request, timeout).ok()
     }
 
-    fn open_tty() -> Option<(Option<File>, RawFd)> {
-        if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-            return in_foreground(stdin()).then_some((None, libc::STDIN_FILENO));
+    fn foreground_tty() -> bool {
+        if termios::isatty(stdin()) {
+            return in_foreground(stdin());
         }
-        let file = File::open("/dev/tty").ok()?;
-        let fd = file.as_raw_fd();
-        in_foreground(&file).then_some((Some(file), fd))
+        File::open("/dev/tty").is_ok_and(in_foreground)
     }
 
     /// The kernel stops a whole background process group that reads the
     /// terminal (SIGTTIN), and with `tostop` set one that writes to it too.
     fn in_foreground(tty: impl AsFd) -> bool {
         termios::tcgetpgrp(tty).is_ok_and(|group| group == process::getpgrp())
-    }
-
-    fn wait_readable(fd: RawFd, timeout: Duration) -> bool {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        unsafe { libc::poll(&mut pfd, 1, ms) > 0 && pfd.revents & libc::POLLIN != 0 }
     }
 }
 
@@ -130,6 +91,69 @@ mod tests {
     #[test_case(b"hi", b"hello", None; "needle_longer_than_haystack")]
     fn find_needle(hay: &[u8], needle: &[u8], expected: Option<usize>) {
         assert_eq!(find(hay, needle), expected);
+    }
+
+    #[cfg(unix)]
+    mod startup_input {
+        use std::env;
+        use std::io::{BufRead, BufReader, Read, Write, stdout};
+        use std::time::Duration;
+
+        use crossterm::{event, terminal};
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+        use crate::app::{Msg, tests::test_app};
+
+        use super::super::query;
+
+        const CHILD: &str = "CAUDRA_STARTUP_INPUT_TEST";
+        const TEST: &str =
+            "tty_query::tests::startup_input::probe_input_reaches_the_composer_in_order";
+        const READY: &str = "probe ready";
+        const REQUEST: &[u8] = b"\x1b]11;?\x07";
+        const INPUT: &[u8] = "a\x1b]11;rgb:0000/0000/0000\x07界\x1b[?65;1c\x1b[DZ".as_bytes();
+        const EXPECTED: &str = "aZ界";
+        const LOST: &str = "keys read during startup probes must reach the composer in order";
+        const TIMEOUT: Duration = Duration::from_secs(1);
+
+        #[test]
+        fn probe_input_reaches_the_composer_in_order() {
+            if env::var_os(CHILD).is_some() {
+                terminal::enable_raw_mode().unwrap();
+                println!("{READY}");
+                stdout().flush().unwrap();
+                query(REQUEST, TIMEOUT).unwrap();
+                let mut app = test_app();
+                while event::poll(Duration::ZERO).unwrap() {
+                    if let event::Event::Key(key) = event::read().unwrap() {
+                        app.update(Msg::Key(key));
+                    }
+                }
+                assert_eq!(app.input_box.buffer.value(), EXPECTED, "{LOST}");
+                return;
+            }
+
+            let pty = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut reader = BufReader::new(pty.master.try_clone_reader().unwrap());
+            let mut writer = pty.master.take_writer().unwrap();
+            let mut command = CommandBuilder::new(env::current_exe().unwrap());
+            command.args(["--exact", TEST, "--nocapture"]);
+            command.env(CHILD, "1");
+            let mut child = pty.slave.spawn_command(command).unwrap();
+            drop(pty.slave);
+            let mut transcript = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0, "{transcript}");
+                transcript.push_str(&line);
+                if line.contains(READY) {
+                    break;
+                }
+            }
+            writer.write_all(INPUT).unwrap();
+            let _ = reader.read_to_string(&mut transcript);
+            assert!(child.wait().unwrap().success(), "{transcript}");
+        }
     }
 
     #[cfg(unix)]
