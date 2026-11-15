@@ -137,6 +137,8 @@ eth0: http://192.168.1.20:22837/#code=Vb2…
 
 Through a TLS proxy, such as `tailscale serve`, open the proxy's address with the code from the link instead, such as `https://box.tailnet.ts.net/#code=Vb2…`, and list the proxy's name in `allowed_hosts` and its origin in `allowed_origins`, as [`[serve]`](/docs/configuration/#serve) shows.
 
+To reach the server from outside your networks without a VPN or an open port, use [Connect](/docs/connect/).
+
 ### Devices
 
 **Devices** in the sidebar's **Settings** menu lists the browsers signed in to the server, each with its browser and system, such as `Firefox on Android`, when it signed in, when it was last used, to the hour, and when it expires. The browser you use is marked **This device**. **Pair a device** signs in another device, as [Another device](#another-device) describes. **Sign out** signs one browser out, and **Sign out every device** signs every browser out, including this one. A browser that is signed out gets `401 Unauthorized` on its next request, and its chat and terminal sockets and its event stream close at once. Its sessions and terminals keep running in the server. Signing every browser out also spends every sign-in link not yet opened. Use it when a link reached someone it should not have.
@@ -742,6 +744,8 @@ It asks the running server for an invitation and prints a `caudra link` command 
 A node dials `GET /api/link`, as a WebSocket on the server's port, or on the server's socket as an HTTP upgrade to `caudra-link/1`. The route takes no bearer token. The Noise handshake that follows proves the node's keys, and a link over the socket also needs your user ID. The server keeps each paired node's public keys in `serve/nodes.json` in the state directory, which only you can read, so a node stays paired when the server restarts. The server's own key is in `link/node-key.json`. At most 32 links are open at once, and at most 8 handshakes run at a time.
 
 The Hello that follows carries the instance's PID and required policy snapshot. The hub registers the instance and its policy together, before exposing it as online or routing requests to it. Later policy messages update that snapshot. Both peers must use link wire version 4. A v3 peer is refused with `version_mismatch`.
+
+The hub tells each node every address it answers at. With [`caudra connect`](/docs/connect/) on, the list includes an address through a relay, which a node falls back to away from the hub's network. See [Address fallback](/docs/connect/#address-fallback).
 
 If the server cannot open its key or its list of paired nodes as it starts, it starts without linking and prints why and how to fix it. Until you fix that and restart it, `GET /api/link` and every `/api/nodes` route answer `503 Service Unavailable` with the same reason, and `caudra serve pair --node` and `caudra serve nodes` print it.
 
