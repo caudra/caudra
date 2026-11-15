@@ -130,11 +130,7 @@ fn names(response: &Response) -> Vec<String> {
 
 #[test]
 fn the_crawl_indexes_sources_and_reports_their_diagnostics() {
-    let dir = project(&[
-        (LIB, CLEAN),
-        ("src/main.rs", BROKEN),
-        ("LICENSE", "MIT\n"),
-    ]);
+    let dir = project(&[(LIB, CLEAN), ("src/main.rs", BROKEN), ("LICENSE", "MIT\n")]);
     let root = hub().root(dir.path(), MAX_FILES).unwrap();
     let status = ready(&root);
     assert_eq!(status.coverage.indexed, 2);
