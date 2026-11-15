@@ -127,9 +127,8 @@ pub use goal::{
     GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections, WireGoalState,
 };
 pub use host::{
-    HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
-    WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
-    WireRestored, WireRestoredWork, WireRunDeadline, WireStopCause, WireTasks, WireTranscriptChunk,
+    HostReads, TRANSCRIPT_CHUNK_ITEMS, WireHostSections, WireInterruptedJob, WireModelRoute,
+    WirePeer, WirePeerDescriptor, WireRestored, WireStopCause, WireTasks, WireTranscriptChunk,
     WireTranscriptRef,
 };
 pub use mcp::{

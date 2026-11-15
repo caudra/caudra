@@ -79,6 +79,18 @@ mod tests {
     use super::*;
 
     const FROZEN: &str = include_str!("wire-v1.json");
+    const RETIRED_HOST_SECTIONS: &str =
+        r#"{"queue_generation": 7, "task_epoch": 3, "btw_ready": true}"#;
+    const RETIRED_RESTORED_SECTIONS: &str = r#"{
+        "work": {"jobs": [], "shells": [], "transcript_lengths": {"task-1": 1},
+            "dangling": {"task-1": [{"call_id": "call-2", "tool": "bash", "input": {}}]},
+            "recovered": ["task-1"], "code_runs": [], "code_reports": []},
+        "dangling": [{"call_id": "call-1", "tool": "bash", "input": {}}],
+        "resumes": true
+    }"#;
+    const STALE_HOST_REFUSED: &str =
+        "a snapshot from a v1 host that still sends the retired sections must read";
+    const RETIRED_KEPT: &str = "a reader must drop the retired sections a stale host sends";
 
     #[test]
     fn the_frozen_samples_are_this_versions() {
@@ -104,6 +116,34 @@ mod tests {
     #[test]
     fn a_boundary_frame_reads_back_as_frozen() {
         read_back::<WireBoundaryFrame>(FROZEN, "WireBoundaryFrame", |_| None);
+    }
+
+    #[test]
+    fn a_boundary_frame_with_the_retired_host_sections_still_reads() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        let sample = &frozen["WireBoundaryFrame"][0];
+        let mut stale = sample.clone();
+        for (pointer, retired) in [
+            ("/snapshot/host", RETIRED_HOST_SECTIONS),
+            ("/snapshot/host/restored", RETIRED_RESTORED_SECTIONS),
+        ] {
+            let Value::Object(retired) = serde_json::from_str(retired).unwrap() else {
+                panic!("the retired sections are an object");
+            };
+            stale
+                .pointer_mut(pointer)
+                .and_then(Value::as_object_mut)
+                .expect("the sample carries the section")
+                .extend(retired);
+        }
+
+        let read: WireBoundaryFrame = serde_json::from_value(stale).expect(STALE_HOST_REFUSED);
+
+        assert_eq!(
+            &serde_json::to_value(read).unwrap(),
+            sample,
+            "{RETIRED_KEPT}"
+        );
     }
 
     #[test]

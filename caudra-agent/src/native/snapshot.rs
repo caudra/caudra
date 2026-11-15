@@ -610,24 +610,16 @@ pub(crate) mod tests {
 
     pub(crate) fn host_sections() -> WireHostSections {
         WireHostSections {
-            queue_generation: 0,
-            task_epoch: 0,
             effective_model: WireModelRoute {
                 model: MODEL.to_owned(),
                 home: None,
             },
             execution_mode: WireSelectedMode::Build,
-            btw_ready: false,
             peer: WirePeer {
                 registration: None,
                 controls: None,
             },
-            restored: WireRestored {
-                work: None,
-                dangling: Vec::new(),
-                resumes: false,
-                reopened: None,
-            },
+            restored: WireRestored { reopened: None },
             tasks: None,
             workflows: None,
             automations: None,

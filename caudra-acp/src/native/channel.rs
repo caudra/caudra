@@ -26,7 +26,7 @@ use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::peer_steward::PeerSlot;
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
+use caudra_agent::session::{SessionResourceSlot, WeakRuntimes};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
@@ -183,8 +183,6 @@ impl NativeLink {
         let NativeReads {
             events,
             queue,
-            cancels,
-            btw_prompt,
             restored,
             resources,
             shares,
@@ -204,15 +202,9 @@ impl NativeLink {
         let reports = TabReports::new(&tab_reports, Some(controller.id));
         let goals = Goals { goal, autopilot };
         let (tap, mut buffers) = LinkBuffers::new();
-        let mut listings = Listings {
-            queue: queue.clone(),
-            sent: None,
-        };
+        let mut listings = Listings { queue, sent: None };
         let encoder = Arc::new(
             NativeEncoder::new(Arc::new(JoinedSections {
-                queue,
-                cancels,
-                btw_prompt,
                 restored: restored.clone(),
                 resources: resources.clone(),
                 runtimes: runtimes.downgrade(),
@@ -502,9 +494,6 @@ fn raw(json: Vec<u8>) -> io::Result<Box<RawValue>> {
 /// What a joined client's snapshot carries besides the session's own, read as the session
 /// stands, and the tab sections of the client's attachment as of the last report it took.
 struct JoinedSections {
-    queue: SessionQueue,
-    cancels: Arc<RunCancels>,
-    btw_prompt: SharedBtwPrompt,
     restored: RestoredInterruption,
     resources: SessionResourceSlot,
     runtimes: WeakRuntimes,
@@ -548,11 +537,8 @@ impl Goals {
 impl BoundarySections for JoinedSections {
     fn host(&self) -> WireHostSections {
         HostReads {
-            queue: &self.queue,
-            cancels: &self.cancels,
             effective_model: &self.shares.effective_model_slot.load(),
             execution_mode: &self.shares.execution_mode.load(),
-            btw_prompt: &self.btw_prompt.load(),
             peer: &self.shares.peer,
             restored: &self.restored,
             resources: &self.resources.load(),
