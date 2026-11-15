@@ -1,0 +1,207 @@
+use std::path::Path;
+
+use caudra_connect::api::DEFAULT_RELAY_URL;
+use serde::Deserialize;
+use thiserror::Error;
+use toml_edit::{Item, Table, Value};
+use url::Url;
+
+use crate::global_file::{GlobalDocument, GlobalFileError};
+use crate::toml_document::set_value;
+use crate::{ConfigField, ConfigValue};
+
+pub const CONNECT_TABLE: &str = "connect";
+const ENABLED_FIELD: &str = "enabled";
+const RELAY_FIELD: &str = "relay";
+const HTTPS_SCHEME: &str = "https";
+const HTTP_SCHEME: &str = "http";
+const NOT_RELAY: &str = "is not an https:// URL of a relay, such as \"https://relay.caudra.net\"";
+const UNEXPECTED_LAYOUT: &str = "[connect] must be a table";
+
+/// The `[connect]` table as written. Global-only, so a repository cannot put
+/// the web server on the internet.
+#[derive(Deserialize, Default, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectFileConfig {
+    pub enabled: Option<bool>,
+    pub relay: Option<String>,
+}
+
+impl ConnectFileConfig {
+    pub(crate) fn merge(&mut self, overlay: Self) {
+        self.enabled = overlay.enabled.or(self.enabled);
+        self.relay = overlay.relay.or(self.relay.take());
+    }
+}
+
+/// Whether `caudra serve` keeps a tunnel open to a relay, which makes it
+/// reachable at `https://<name>.<device zone>` from anywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectConfig {
+    pub enabled: bool,
+    pub relay: Url,
+}
+
+impl Default for ConnectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay: Url::parse(DEFAULT_RELAY_URL).expect("the default relay URL parses"),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("invalid config: connect.{RELAY_FIELD}: \"{0}\" {NOT_RELAY}")]
+pub struct ConnectConfigError(String);
+
+#[derive(Debug, Error)]
+pub enum ConnectWriteError {
+    #[error(transparent)]
+    File(#[from] GlobalFileError),
+}
+
+impl ConnectConfig {
+    pub const FIELDS: &[ConfigField] = &[
+        ConfigField {
+            name: ENABLED_FIELD,
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off",
+        },
+        ConfigField {
+            name: RELAY_FIELD,
+            ty: "string",
+            default: ConfigValue::Str(DEFAULT_RELAY_URL),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "The relay the tunnel dials, such as a relay you host yourself. It sees host names, addresses, timing, and volume, never content",
+        },
+    ];
+
+    pub(crate) fn from_file(file: ConnectFileConfig) -> Result<Self, ConnectConfigError> {
+        let defaults = Self::default();
+        let relay = match file.relay {
+            Some(relay) => parse_relay(&relay).ok_or(ConnectConfigError(relay))?,
+            None => defaults.relay,
+        };
+        Ok(Self {
+            enabled: file.enabled.unwrap_or(defaults.enabled),
+            relay,
+        })
+    }
+}
+
+/// A relay is reached over HTTPS. Plain HTTP is for a relay on this machine,
+/// such as one a test starts.
+fn parse_relay(entry: &str) -> Option<Url> {
+    let url = Url::parse(entry.trim()).ok()?;
+    let secure = url.scheme() == HTTPS_SCHEME
+        || (url.scheme() == HTTP_SCHEME && caudra_proxy::numeric_loopback(&url));
+    (secure && url.host().is_some() && url.username().is_empty() && url.password().is_none())
+        .then_some(url)
+}
+
+/// Writes `enabled = <enabled>` under `[connect]` of the global config at
+/// `path`, creating the table when it is absent.
+pub fn set_connect_enabled(path: &Path, enabled: bool) -> Result<(), ConnectWriteError> {
+    let file = GlobalDocument::load(path)?;
+    let mut document = file.document.clone();
+    let Some(connect) = document
+        .entry(CONNECT_TABLE)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+    else {
+        return Err(GlobalFileError::Invalid {
+            path: path.to_path_buf(),
+            message: UNEXPECTED_LAYOUT.into(),
+        }
+        .into());
+    };
+    set_value(connect, ENABLED_FIELD, Value::from(enabled));
+    file.commit(&document)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::config_file::{CONFIG_FILE, load_global_config};
+
+    const OWN_RELAY: &str = "https://relay.example.net/";
+    const LOCAL_RELAY: &str = "http://127.0.0.1:8443/";
+    const KEPT: &str =
+        "version = 6\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
+
+    fn connect(text: &str) -> Result<ConnectConfig, ConnectConfigError> {
+        ConnectConfig::from_file(toml::from_str(text).unwrap())
+    }
+
+    #[test]
+    fn connect_is_off_and_dials_the_default_relay_by_default() {
+        let config = connect("").unwrap();
+
+        assert_eq!(config, ConnectConfig::default());
+        assert!(!config.enabled);
+        assert_eq!(config.relay.as_str(), format!("{DEFAULT_RELAY_URL}/"));
+    }
+
+    #[test_case(OWN_RELAY ; "own_relay")]
+    #[test_case(LOCAL_RELAY ; "plain_http_on_loopback")]
+    fn connect_reads_every_key(relay: &str) {
+        let config = connect(&format!("enabled = true\nrelay = \"{relay}\"")).unwrap();
+
+        assert!(config.enabled);
+        assert_eq!(config.relay.as_str(), relay);
+    }
+
+    #[test_case("http://relay.example.net" ; "plain_http_beyond_loopback")]
+    #[test_case("relay.example.net" ; "no_scheme")]
+    #[test_case("https://user@relay.example.net" ; "user_name")]
+    fn connect_refuses_a_relay_it_cannot_trust(relay: &str) {
+        assert_eq!(
+            connect(&format!("relay = \"{relay}\"")),
+            Err(ConnectConfigError(relay.to_owned()))
+        );
+    }
+
+    #[test]
+    fn connect_refuses_an_unknown_key() {
+        assert!(toml::from_str::<ConnectFileConfig>("zone = \"d.example.net\"").is_err());
+    }
+
+    #[test_case(None ; "a_new_file")]
+    #[test_case(Some(KEPT) ; "a_file_with_a_relay")]
+    fn enabling_writes_the_global_config_and_keeps_the_rest(contents: Option<&str>) {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(CONFIG_FILE);
+        if let Some(contents) = contents {
+            fs::write(&path, contents).unwrap();
+        }
+
+        set_connect_enabled(&path, true).unwrap();
+
+        let config = load_global_config(&path)
+            .unwrap()
+            .settings
+            .into_config(false)
+            .unwrap()
+            .connect;
+        assert!(config.enabled);
+        if contents.is_some() {
+            assert_eq!(config.relay.as_str(), OWN_RELAY);
+            assert!(fs::read_to_string(&path).unwrap().contains("# keep this"));
+        }
+    }
+}

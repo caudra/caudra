@@ -1,0 +1,677 @@
+//! The device's TLS certificates: a self-signed one from the moment connect
+//! starts, then one the relay orders from a CA for a CSR, renewed inside the
+//! CA's window. The TLS key never leaves the device, and a certificate kept
+//! across restarts is never ordered again while it is good, because the CA
+//! limits how often a name may be ordered.
+
+use std::fmt;
+use std::future::Future;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_connect::api::{CertificateOrder, CertificateState, CertificateStatus};
+use caudra_connect::{ConnectError, RelayClient};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use x509_parser::parse_x509_certificate;
+
+use super::store::{PendingOrder, SelfSigned, Store, StoredCertificate};
+use super::{ConnectFailure, provider};
+
+const NO_CHAIN: &str = "the relay issued a certificate without its chain";
+const BAD_CHAIN: &str = "the certificate chain the relay issued does not parse";
+const NO_REASON: &str = "the relay gave no reason";
+/// What the relay answers an order while another is in flight.
+const IN_FLIGHT: u16 = 409;
+
+/// The relay calls the certificate manager makes, so tests can stand in for
+/// the relay.
+pub(crate) trait Relay: Send + Sync {
+    fn order_certificate(
+        &self,
+        order: &CertificateOrder,
+    ) -> impl Future<Output = Result<CertificateStatus, ConnectError>> + Send;
+
+    fn certificate(&self) -> impl Future<Output = Result<CertificateStatus, ConnectError>> + Send;
+}
+
+impl Relay for RelayClient {
+    fn order_certificate(
+        &self,
+        order: &CertificateOrder,
+    ) -> impl Future<Output = Result<CertificateStatus, ConnectError>> + Send {
+        RelayClient::order_certificate(self, order)
+    }
+
+    fn certificate(&self) -> impl Future<Output = Result<CertificateStatus, ConnectError>> + Send {
+        RelayClient::certificate(self)
+    }
+}
+
+/// What the TLS acceptor presents: the CA certificate once there is one,
+/// the self-signed one until then. Installing either takes effect on the
+/// next handshake.
+#[derive(Default)]
+pub(crate) struct Certificates {
+    current: RwLock<Option<Installed>>,
+}
+
+#[derive(Clone)]
+struct Installed {
+    key: Arc<CertifiedKey>,
+    /// Unix seconds; `None` for the self-signed certificate.
+    valid_until: Option<u64>,
+}
+
+impl fmt::Debug for Certificates {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Certificates")
+            .field("valid_until", &self.valid_until())
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for Certificates {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.read()
+            .as_ref()
+            .map(|installed| Arc::clone(&installed.key))
+    }
+}
+
+impl Certificates {
+    /// When the CA certificate presented now expires, in unix seconds.
+    pub(crate) fn valid_until(&self) -> Option<u64> {
+        self.read()
+            .as_ref()
+            .and_then(|installed| installed.valid_until)
+    }
+
+    /// Presents `certificate` from the next handshake on.
+    pub(crate) fn install(&self, certificate: &StoredCertificate) -> Result<(), ConnectFailure> {
+        let key = certified_key(&certificate.chain_pem, &certificate.key_pem)?;
+        self.set(Some(Installed {
+            key,
+            valid_until: Some(certificate.not_after),
+        }));
+        Ok(())
+    }
+
+    /// Presents `certificate` until a CA certificate is installed.
+    pub(crate) fn install_self_signed(
+        &self,
+        certificate: &SelfSigned,
+    ) -> Result<(), ConnectFailure> {
+        let key = certified_key(&certificate.cert_pem, &certificate.key_pem)?;
+        let mut current = self.write();
+        if current
+            .as_ref()
+            .is_none_or(|installed| installed.valid_until.is_none())
+        {
+            *current = Some(Installed {
+                key,
+                valid_until: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&self) {
+        self.set(None);
+    }
+
+    fn set(&self, installed: Option<Installed>) {
+        *self.write() = installed;
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Option<Installed>> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Option<Installed>> {
+        self.current.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The self-signed certificate for `host`, made and kept the first time.
+pub(crate) fn self_signed(store: &Store, host: &str) -> Result<SelfSigned, ConnectFailure> {
+    if let Some(kept) = store.self_signed()?.filter(|kept| kept.host == host) {
+        return Ok(kept);
+    }
+    let key = KeyPair::generate()?;
+    let certificate = params(host)?.self_signed(&key)?;
+    let made = SelfSigned {
+        host: host.to_owned(),
+        key_pem: key.serialize_pem(),
+        cert_pem: certificate.pem(),
+    };
+    store.save_self_signed(&made)?;
+    Ok(made)
+}
+
+/// `host` as the only name and the common name, since the relay refuses a
+/// CSR with any other, such as rcgen's default.
+fn params(host: &str) -> Result<CertificateParams, rcgen::Error> {
+    let mut params = CertificateParams::new(vec![host.to_owned()])?;
+    let mut name = DistinguishedName::new();
+    name.push(DnType::CommonName, host);
+    params.distinguished_name = name;
+    Ok(params)
+}
+
+fn certified_key(chain_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, ConnectFailure> {
+    let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ConnectFailure::Certificate(BAD_CHAIN))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|_| ConnectFailure::Certificate(BAD_CHAIN))?;
+    let provider: Arc<CryptoProvider> = provider();
+    Ok(Arc::new(CertifiedKey::from_der(chain, key, &provider)?))
+}
+
+/// What the manager does next.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// Ask the relay again about the order in flight.
+    Poll,
+    /// Look again at this unix second, when the certificate is due.
+    At(u64),
+}
+
+/// Keeps a CA certificate for `host` in `store`, installed in `certificates`.
+pub(crate) struct CertificateManager<'a, R> {
+    pub relay: &'a R,
+    pub store: &'a Store,
+    pub certificates: &'a Certificates,
+    pub host: &'a str,
+}
+
+impl<R: Relay> CertificateManager<'_, R> {
+    /// Installs the certificate kept, and when none is good or it is due,
+    /// orders one or asks after the order in flight.
+    pub(crate) async fn advance(&self, now: u64) -> Result<Next, ConnectFailure> {
+        if let Some(order) = self.store.order()? {
+            return self.poll(order).await;
+        }
+        let kept = self.store.certificate()?;
+        if let Some(kept) = &kept {
+            if self.certificates.valid_until() != Some(kept.not_after) && now < kept.not_after {
+                self.certificates.install(kept)?;
+            }
+            if !kept.due(now) {
+                return Ok(Next::At(kept.renew_at()));
+            }
+        }
+        self.order(kept.and_then(|kept| kept.cert_id)).await
+    }
+
+    /// Orders with a fresh key, which the CSR's only name is `host` for. The
+    /// order is kept before it is sent, so a restart never orders twice.
+    async fn order(&self, replaces: Option<String>) -> Result<Next, ConnectFailure> {
+        let key = KeyPair::generate()?;
+        let csr = params(self.host)?.serialize_request(&key)?;
+        let order = PendingOrder {
+            key_pem: key.serialize_pem(),
+            csr: URL_SAFE_NO_PAD.encode(csr.der()),
+            replaces,
+            submitted: false,
+        };
+        self.store.save_order(Some(&order))?;
+        self.submit(order).await
+    }
+
+    /// Sends `order`. The relay refuses a second order while one is in
+    /// flight, which an order sent before a crash may be, so that one is
+    /// polled for rather than sent again.
+    async fn submit(&self, mut order: PendingOrder) -> Result<Next, ConnectFailure> {
+        let request = CertificateOrder {
+            csr: order.csr.clone(),
+            replaces: order.replaces.clone(),
+        };
+        let status = match self.relay.order_certificate(&request).await {
+            Err(ConnectError::Api {
+                status: IN_FLIGHT, ..
+            }) => None,
+            status => Some(status?),
+        };
+        order.submitted = true;
+        self.store.save_order(Some(&order))?;
+        match status {
+            Some(status) => self.settle(order, status),
+            None => Ok(Next::Poll),
+        }
+    }
+
+    async fn poll(&self, order: PendingOrder) -> Result<Next, ConnectFailure> {
+        if !order.submitted {
+            return self.submit(order).await;
+        }
+        let status = self.relay.certificate().await?;
+        self.settle(order, status)
+    }
+
+    /// Keeps and installs the certificate the relay issued for `order`'s key.
+    /// One for another key is the certificate this order replaces, so the
+    /// order is still in flight.
+    fn settle(
+        &self,
+        order: PendingOrder,
+        status: CertificateStatus,
+    ) -> Result<Next, ConnectFailure> {
+        match status.state {
+            CertificateState::Pending => Ok(Next::Poll),
+            CertificateState::Failed => {
+                self.store.save_order(None)?;
+                Err(ConnectFailure::Refused(
+                    status.error.unwrap_or_else(|| NO_REASON.to_owned()),
+                ))
+            }
+            CertificateState::Issued => {
+                let chain_pem = status
+                    .chain_pem
+                    .ok_or(ConnectFailure::Certificate(NO_CHAIN))?;
+                let leaf = Leaf::parse(&chain_pem)?;
+                let key = KeyPair::from_pem(&order.key_pem)?;
+                if leaf.public_key != key.subject_public_key_info() {
+                    return Ok(Next::Poll);
+                }
+                let issued = StoredCertificate {
+                    key_pem: order.key_pem,
+                    chain_pem,
+                    cert_id: status.cert_id,
+                    not_before: leaf.not_before,
+                    not_after: leaf.not_after,
+                    renewal: status.renewal,
+                };
+                self.store.save_certificate(Some(&issued))?;
+                self.store.save_order(None)?;
+                self.certificates.install(&issued)?;
+                Ok(Next::At(issued.renew_at()))
+            }
+        }
+    }
+}
+
+/// What the manager reads of the first certificate of a chain.
+struct Leaf {
+    public_key: Vec<u8>,
+    not_before: u64,
+    not_after: u64,
+}
+
+impl Leaf {
+    fn parse(chain_pem: &str) -> Result<Self, ConnectFailure> {
+        let bad = || ConnectFailure::Certificate(BAD_CHAIN);
+        let der = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+            .next()
+            .ok_or(ConnectFailure::Certificate(NO_CHAIN))?
+            .map_err(|_| bad())?;
+        let (_, leaf) = parse_x509_certificate(&der).map_err(|_| bad())?;
+        let seconds = |time: i64| u64::try_from(time).map_err(|_| bad());
+        Ok(Self {
+            public_key: leaf.public_key().raw.to_vec(),
+            not_before: seconds(leaf.validity().not_before.timestamp())?,
+            not_after: seconds(leaf.validity().not_after.timestamp())?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use caudra_connect::api::RenewalWindow;
+    use rcgen::{
+        BasicConstraints, CertificateSigningRequestParams, DnValue, IsCa, Issuer, SanType,
+        date_time_ymd,
+    };
+    use rustls::pki_types::CertificateSigningRequestDer;
+    use tempfile::TempDir;
+    use tokio::runtime::Builder;
+
+    use super::*;
+    use crate::connect::store::private_state;
+
+    const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const FIRST_ID: &str = "first-certificate";
+    const RENEWED_ID: &str = "renewed-certificate";
+    /// 2027-01-01 and 2027-04-01, the validity [`CertificateAuthority`] gives.
+    const NOT_BEFORE: u64 = 1_798_761_600;
+    const NOT_AFTER: u64 = 1_806_537_600;
+    const WINDOW_START: u64 = 1_804_000_000;
+    const BEFORE_WINDOW: u64 = WINDOW_START - 1;
+    const NO_MORE_ANSWERS: &str = "the test relay has no more answers";
+    const ORDER_REFUSED: &str = "rate limited";
+    const ORDER_IN_FLIGHT: &str = "an order is pending";
+
+    /// A CA that signs whatever CSR it is handed.
+    struct CertificateAuthority {
+        issuer: Issuer<'static, KeyPair>,
+    }
+
+    impl CertificateAuthority {
+        fn new() -> Self {
+            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            Self {
+                issuer: Issuer::new(params, KeyPair::generate().unwrap()),
+            }
+        }
+
+        fn sign(&self, csr_b64: &str) -> String {
+            let der = CertificateSigningRequestDer::from(URL_SAFE_NO_PAD.decode(csr_b64).unwrap());
+            let mut request = CertificateSigningRequestParams::from_der(&der).unwrap();
+            request.params.not_before = date_time_ymd(2027, 1, 1);
+            request.params.not_after = date_time_ymd(2027, 4, 1);
+            request.signed_by(&self.issuer).unwrap().pem()
+        }
+    }
+
+    /// What the fake relay answers an order: issue at once, or later.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Issue,
+        Pending,
+        Refuse,
+        InFlight,
+    }
+
+    /// A relay that answers each call from a script and records the orders.
+    struct FakeRelay {
+        authority: CertificateAuthority,
+        answers: Mutex<VecDeque<Answer>>,
+        orders: Mutex<Vec<CertificateOrder>>,
+        /// The chain issued last, which `certificate()` hands back.
+        issued: Mutex<Option<(String, String)>>,
+    }
+
+    impl FakeRelay {
+        fn new(answers: &[Answer]) -> Self {
+            Self {
+                authority: CertificateAuthority::new(),
+                answers: Mutex::new(answers.iter().copied().collect()),
+                orders: Mutex::default(),
+                issued: Mutex::default(),
+            }
+        }
+
+        fn orders(&self) -> Vec<CertificateOrder> {
+            self.orders.lock().unwrap().clone()
+        }
+
+        fn answer(&self) -> Result<CertificateStatus, ConnectError> {
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(ConnectError::Protocol(NO_MORE_ANSWERS))?;
+            let last_csr = self.orders().last().map(|order| order.csr.clone());
+            Ok(match answer {
+                Answer::InFlight => {
+                    return Err(ConnectError::Api {
+                        status: IN_FLIGHT,
+                        message: ORDER_IN_FLIGHT.to_owned(),
+                    });
+                }
+                Answer::Pending => status(CertificateState::Pending, None),
+                Answer::Refuse => CertificateStatus {
+                    error: Some(ORDER_REFUSED.to_owned()),
+                    ..status(CertificateState::Failed, None)
+                },
+                Answer::Issue => {
+                    let id = if self.orders().len() > 1 {
+                        RENEWED_ID
+                    } else {
+                        FIRST_ID
+                    };
+                    let chain = self.authority.sign(&last_csr.unwrap());
+                    *self.issued.lock().unwrap() = Some((chain.clone(), id.to_owned()));
+                    status(CertificateState::Issued, Some((chain, id.to_owned())))
+                }
+            })
+        }
+    }
+
+    fn status(state: CertificateState, issued: Option<(String, String)>) -> CertificateStatus {
+        let (chain_pem, cert_id) = issued.unzip();
+        CertificateStatus {
+            state,
+            renewal: chain_pem.as_ref().map(|_| RenewalWindow {
+                start: WINDOW_START,
+                end: NOT_AFTER,
+            }),
+            chain_pem,
+            cert_id,
+            error: None,
+        }
+    }
+
+    impl Relay for FakeRelay {
+        async fn order_certificate(
+            &self,
+            order: &CertificateOrder,
+        ) -> Result<CertificateStatus, ConnectError> {
+            self.orders.lock().unwrap().push(order.clone());
+            self.answer()
+        }
+
+        async fn certificate(&self) -> Result<CertificateStatus, ConnectError> {
+            self.answer()
+        }
+    }
+
+    struct Fixture {
+        _state: TempDir,
+        store: Store,
+        certificates: Certificates,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let state = private_state();
+            Self {
+                store: Store::new(state.path()),
+                _state: state,
+                certificates: Certificates::default(),
+            }
+        }
+
+        /// The manager as it starts again over the same state.
+        fn restart(&mut self) {
+            self.certificates = Certificates::default();
+        }
+
+        async fn advance(&self, relay: &FakeRelay, now: u64) -> Result<Next, ConnectFailure> {
+            CertificateManager {
+                relay,
+                store: &self.store,
+                certificates: &self.certificates,
+                host: HOST,
+            }
+            .advance(now)
+            .await
+        }
+
+        fn presented(&self) -> Vec<u8> {
+            self.certificates
+                .current
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .key
+                .cert[0]
+                .to_vec()
+        }
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn the_first_order_asks_for_the_host_alone() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Issue]);
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].replaces, None);
+        let der =
+            CertificateSigningRequestDer::from(URL_SAFE_NO_PAD.decode(&orders[0].csr).unwrap());
+        let request = CertificateSigningRequestParams::from_der(&der).unwrap();
+        assert_eq!(
+            request.params.subject_alt_names,
+            [SanType::DnsName(HOST.try_into().unwrap())]
+        );
+        let names: Vec<(&DnType, &DnValue)> = request.params.distinguished_name.iter().collect();
+        assert_eq!(
+            names,
+            [(&DnType::CommonName, &DnValue::Utf8String(HOST.to_owned()))]
+        );
+        assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    #[test]
+    fn an_order_the_relay_holds_already_is_polled_never_sent_again() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::InFlight, Answer::Issue]);
+        assert_eq!(
+            block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap(),
+            Next::Poll
+        );
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        assert_eq!(relay.orders().len(), 1);
+    }
+
+    #[test]
+    fn a_kept_certificate_survives_a_restart_without_an_order() {
+        let mut fixture = Fixture::new();
+        block_on(fixture.advance(&FakeRelay::new(&[Answer::Issue]), NOT_BEFORE)).unwrap();
+        fixture.restart();
+        let relay = FakeRelay::new(&[]);
+
+        let next = block_on(fixture.advance(&relay, BEFORE_WINDOW)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        assert!(relay.orders().is_empty());
+        assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    #[test]
+    fn an_order_in_flight_is_polled_after_a_restart_never_ordered_again() {
+        let mut fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Pending, Answer::Issue]);
+        assert_eq!(
+            block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap(),
+            Next::Poll
+        );
+        fixture.restart();
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        assert_eq!(relay.orders().len(), 1);
+    }
+
+    #[test]
+    fn renewal_inside_the_window_orders_with_a_new_key_and_replaces() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Issue, Answer::Issue]);
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+        let first = fixture.store.certificate().unwrap().unwrap();
+        let presented = fixture.presented();
+
+        let next = block_on(fixture.advance(&relay, WINDOW_START)).unwrap();
+
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[1].replaces.as_deref(), Some(FIRST_ID));
+        assert_ne!(orders[1].csr, orders[0].csr);
+        let renewed = fixture.store.certificate().unwrap().unwrap();
+        assert_eq!(renewed.cert_id.as_deref(), Some(RENEWED_ID));
+        assert_ne!(renewed.key_pem, first.key_pem);
+        assert_ne!(fixture.presented(), presented);
+        assert_eq!(next, Next::At(WINDOW_START));
+    }
+
+    #[test]
+    fn the_previous_certificate_answering_a_renewal_keeps_it_in_flight() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Issue, Answer::Pending]);
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+        block_on(fixture.advance(&relay, WINDOW_START)).unwrap();
+        let previous = relay.issued.lock().unwrap().clone().unwrap();
+        let polled = CertificateManager {
+            relay: &relay,
+            store: &fixture.store,
+            certificates: &fixture.certificates,
+            host: HOST,
+        };
+        let order = fixture.store.order().unwrap().unwrap();
+
+        let next = polled
+            .settle(order, status(CertificateState::Issued, Some(previous)))
+            .unwrap();
+
+        assert_eq!(next, Next::Poll);
+        assert!(fixture.store.order().unwrap().is_some());
+    }
+
+    #[test]
+    fn the_resolver_swaps_from_self_signed_to_the_ca_certificate_in_place() {
+        let fixture = Fixture::new();
+        let made = self_signed(&fixture.store, HOST).unwrap();
+        fixture.certificates.install_self_signed(&made).unwrap();
+        let self_signed_der = fixture.presented();
+        assert_eq!(fixture.certificates.valid_until(), None);
+
+        block_on(fixture.advance(&FakeRelay::new(&[Answer::Issue]), NOT_BEFORE)).unwrap();
+
+        assert_ne!(fixture.presented(), self_signed_der);
+        assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+        fixture.certificates.install_self_signed(&made).unwrap();
+        assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    #[test]
+    fn a_refused_order_is_dropped_and_reported() {
+        let fixture = Fixture::new();
+
+        let error =
+            block_on(fixture.advance(&FakeRelay::new(&[Answer::Refuse]), NOT_BEFORE)).unwrap_err();
+
+        assert!(matches!(error, ConnectFailure::Refused(reason) if reason == ORDER_REFUSED));
+        assert!(fixture.store.order().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_self_signed_certificate_is_kept_for_its_host() {
+        let fixture = Fixture::new();
+
+        let made = self_signed(&fixture.store, HOST).unwrap();
+
+        assert_eq!(self_signed(&fixture.store, HOST).unwrap(), made);
+        assert_ne!(
+            self_signed(&fixture.store, "other.d.caudra.net").unwrap(),
+            made
+        );
+    }
+}

@@ -7,6 +7,7 @@ mod assets;
 mod auth;
 mod browser;
 mod client;
+mod connect;
 mod detect_language;
 mod devices;
 mod docs;
@@ -63,6 +64,7 @@ use std::time::{Duration, Instant};
 use axum::serve::{Listener, ListenerExt, TapIo};
 use axum::{Extension, Router};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_config::ConnectConfig;
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
@@ -92,6 +94,7 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 
 use acp_socket::{SocketLimits, Sockets};
 use auth::{Auth, Hosts, Secret};
+use connect::Connect;
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
@@ -107,6 +110,12 @@ use take_over::TakeOvers;
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
+#[cfg(debug_assertions)]
+pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
+pub use connect::{
+    CONNECT_INTERFACE, RelayNetwork, connect_disable, connect_enable, connect_forget,
+    connect_status,
+};
 pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
@@ -344,6 +353,9 @@ pub enum ServeError {
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]
     LinkingUnavailable { reason: String },
+    /// The server's `caudra connect` did nothing, for the reason it answered.
+    #[error("{reason}")]
+    ConnectRefused { reason: String },
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -390,7 +402,7 @@ pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String 
     let mut lines = format!(
         "{PAIR_SCREEN_LINE}\n{} ({}): {}",
         link.interface,
-        link.address.ip(),
+        link.host(),
         link.url
     );
     if let Some(code) = qr::terminal(&link.url) {
@@ -410,7 +422,7 @@ pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String 
             "\n{marker} {}) {:<width$}  {}",
             index + 1,
             link.interface,
-            link.address.ip()
+            link.host()
         ));
     }
     lines.push_str(&format!("\n{PAIR_PROMPT}"));
@@ -422,7 +434,7 @@ pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String 
 pub fn no_interface_line(wanted: &str, links: &[PairChoice]) -> String {
     let choices: Vec<String> = links
         .iter()
-        .map(|link| format!("{} ({})", link.interface, link.address.ip()))
+        .map(|link| format!("{} ({})", link.interface, link.host()))
         .collect();
     format!(
         "{NO_INTERFACE}{wanted}. {CHOOSE_INTERFACE}{}",
@@ -460,12 +472,16 @@ pub struct Server {
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
-/// more names a browser may reach it under, and the origins of pages besides
-/// its own that may send it requests that change something.
+/// more names a browser may reach it under, the origins of pages besides
+/// its own that may send it requests that change something, and the
+/// `caudra connect` relay, `None` while the experiment is off, and how to
+/// reach it, from the environment when `None`.
 #[derive(Default)]
 pub struct Access {
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
+    pub connect: Option<ConnectConfig>,
+    pub connect_network: Option<RelayNetwork>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -538,6 +554,14 @@ impl Server {
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
         let links_at_stop = links.as_ref().ok().cloned();
+        let connect = Arc::new(Connect::new(
+            access.connect,
+            access
+                .connect_network
+                .unwrap_or_else(RelayNetwork::from_env),
+            state_dir.persistent_path(),
+            links.as_ref().ok().cloned(),
+        ));
         let listens_beyond_loopback = !bound.ip().is_loopback();
         let reachable = pair_interfaces
             .iter()
@@ -626,7 +650,9 @@ impl Server {
             allowed_origins: access.allowed_origins,
             pair_interfaces: pair_interfaces.clone(),
             listens_beyond_loopback,
+            connect: Arc::clone(&connect),
         });
+        connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
         }
@@ -712,7 +738,7 @@ impl Server {
         let links = self
             .auth
             .mint_login_code(Instant::now())?
-            .pair_choices(&others);
+            .pair_choices(&others, None);
         lines.push_str(&format!("\n{}", pair_lines(&links)));
         if qr_codes && let Some(code) = qr::terminal(&links[0].url) {
             lines.push_str(&format!(
@@ -972,12 +998,22 @@ impl LocalIp for UnixStream {
     }
 }
 
-/// Hands each request on a connection the [`Peer`] at its other end, and
-/// whether the connection runs over [`Tailnet`].
+/// How a connection reached the server: at one of its own listeners, or
+/// through the `caudra connect` tunnel, whose clients may be anyone on the
+/// internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ingress {
+    Direct,
+    Connect,
+}
+
+/// Hands each request on a connection the [`Peer`] at its other end,
+/// whether the connection runs over [`Tailnet`], and its [`Ingress`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
     tailnet: Tailnet,
+    ingress: Ingress,
 }
 
 impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> {
@@ -989,7 +1025,65 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
         let extensions = request.extensions_mut();
         extensions.insert(self.peer.clone());
         extensions.insert(self.tailnet);
+        extensions.insert(self.ingress);
         self.service.call(request)
+    }
+}
+
+/// Serves one connection with `router` until it ends, it reaches
+/// `lifetime`, or a stop, then lets it wind down within [`DRAIN_BUDGET`].
+pub(crate) async fn serve_connection<I>(
+    io: I,
+    router: Router,
+    peer: Peer,
+    tailnet: Tailnet,
+    ingress: Ingress,
+    lifetime: Duration,
+    stop: CancellationToken,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let lifetime = Lifetime::starting_now(lifetime);
+    let connection = http1::Builder::new()
+        .serve_connection(
+            io,
+            WithPeer {
+                service: TowerToHyperService::new(router.layer(Extension(lifetime.clone()))),
+                peer,
+                tailnet,
+                ingress,
+            },
+        )
+        .with_upgrades();
+    let mut connection = pin!(connection);
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        () = async {
+            tokio::select! {
+                () = lifetime.ended() => {}
+                () = stop.cancelled() => {}
+            }
+        } => {
+            connection.as_mut().graceful_shutdown();
+            let stopped = async {
+                stop.cancelled().await;
+                time::sleep(DRAIN_BUDGET).await;
+            };
+            let dropped = async {
+                tokio::select! {
+                    () = lifetime.drained(DRAIN_BUDGET) => {}
+                    () = stopped => {}
+                }
+                tracing::debug!("dropped a connection that did not wind down");
+            };
+            tokio::select! {
+                result = connection => result,
+                () = dropped => Ok(()),
+            }
+        }
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "connection ended with an error");
     }
 }
 
@@ -1072,7 +1166,6 @@ impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
     /// Takes a free slot before each accept, so a full pool leaves new
     /// connections in the listen backlog, until a stop is requested.
     async fn serve(&mut self, router: &Router, stop: &CancellationToken) {
-        let http = http1::Builder::new();
         loop {
             let accepted = async {
                 let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
@@ -1088,51 +1181,17 @@ impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
                     None => break,
                 },
             };
-            let lifetime = Lifetime::starting_now(self.limits.lifetime);
-            let connection = http
-                .serve_connection(
-                    TokioIo::new(stream),
-                    WithPeer {
-                        service: TowerToHyperService::new(
-                            router.clone().layer(Extension(lifetime.clone())),
-                        ),
-                        peer,
-                        tailnet,
-                    },
-                )
-                .with_upgrades();
-            let stop = stop.clone();
+            let connection = serve_connection(
+                TokioIo::new(stream),
+                router.clone(),
+                peer,
+                tailnet,
+                Ingress::Direct,
+                self.limits.lifetime,
+                stop.clone(),
+            );
             tokio::spawn(async move {
-                let mut connection = pin!(connection);
-                let result = tokio::select! {
-                    result = connection.as_mut() => result,
-                    () = async {
-                        tokio::select! {
-                            () = lifetime.ended() => {}
-                            () = stop.cancelled() => {}
-                        }
-                    } => {
-                        connection.as_mut().graceful_shutdown();
-                        let stopped = async {
-                            stop.cancelled().await;
-                            time::sleep(DRAIN_BUDGET).await;
-                        };
-                        let dropped = async {
-                            tokio::select! {
-                                () = lifetime.drained(DRAIN_BUDGET) => {}
-                                () = stopped => {}
-                            }
-                            tracing::debug!("dropped a connection that did not wind down");
-                        };
-                        tokio::select! {
-                            result = connection => result,
-                            () = dropped => Ok(()),
-                        }
-                    }
-                };
-                if let Err(error) = result {
-                    tracing::debug!(%error, "connection ended with an error");
-                }
+                connection.await;
                 drop(slot);
             });
         }
@@ -1623,7 +1682,7 @@ mod tests {
             assert_ne!(pair_code, own_code, "{SHARED_CODE}");
             assert_eq!(server.redeem(pair_code).status, StatusCode::OK);
             let code = LoginCode::try_from(pair_code.to_owned()).unwrap();
-            pair_lines(&code.pair_choices(&others))
+            pair_lines(&code.pair_choices(&others, None))
         };
         assert_eq!(pair.join("\n"), expected);
         assert_eq!(server.redeem(own_code).status, StatusCode::OK);

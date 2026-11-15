@@ -19,18 +19,21 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use url::Host;
 
-use crate::ServeError;
 use crate::acp_socket::single;
+use crate::connect::{CONNECT_INTERFACE, ConnectLink, HTTPS_SCHEME};
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
 use crate::node::Caller;
 use crate::routes::AppState;
 use crate::terminal::TerminalId;
+use crate::{Ingress, ServeError};
 
 const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
 const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. Run `caudra serve`, or `caudra serve pair` for another device, for a fresh one.\n";
 const CLI_ONLY: &str = "Only the command line may do this, with the secret in serve.json\n";
+pub(crate) const TOO_MANY_SIGN_INS: &str =
+    "Too many sign-ins through caudra connect. Wait a minute, then open the link again.\n";
 const UNKNOWN_HOST: &str = "This server answers only to localhost, to its own addresses, and to the names [serve] allowed_hosts lists\n";
 pub(crate) const FOREIGN_ORIGIN: &str =
     "Only a page this server served, or one [serve] allowed_origins lists, may do this\n";
@@ -147,16 +150,32 @@ impl LoginCode {
         format!("{server}{LOGIN_FRAGMENT}{}", self.0)
     }
 
+    pub(crate) fn connect_url(&self, connect: &ConnectLink) -> String {
+        format!("{}{LOGIN_FRAGMENT}{}", connect.url(), self.0)
+    }
+
     /// A link with this one code at each of `interfaces`, so whichever one
-    /// device opens first spends them all.
-    pub(crate) fn pair_choices(&self, interfaces: &[PairInterface]) -> Vec<PairChoice> {
-        interfaces
-            .iter()
-            .map(|interface| PairChoice {
+    /// device opens first spends them all, after the `connect` one while a
+    /// browser trusts its certificate.
+    pub(crate) fn pair_choices(
+        &self,
+        interfaces: &[PairInterface],
+        connect: Option<&ConnectLink>,
+    ) -> Vec<PairChoice> {
+        let connect = connect
+            .filter(|connect| connect.certified)
+            .map(|connect| PairChoice {
+                interface: CONNECT_INTERFACE.to_owned(),
+                address: connect.address(),
+                url: self.connect_url(connect),
+            });
+        connect
+            .into_iter()
+            .chain(interfaces.iter().map(|interface| PairChoice {
                 interface: interface.interface.clone(),
-                address: interface.address,
+                address: interface.address.to_string(),
                 url: self.login_url(&ServerUrl::from(interface.address)),
-            })
+            }))
             .collect()
     }
 }
@@ -277,12 +296,14 @@ pub(crate) enum LoginRefusal {
     Unknown,
     NoRandom,
     NotSaved,
+    TooMany,
 }
 
 impl IntoResponse for LoginRefusal {
     fn into_response(self) -> Response {
         match self {
             Self::Unknown => (StatusCode::UNAUTHORIZED, LOGIN_REFUSED),
+            Self::TooMany => (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_SIGN_INS),
             Self::NoRandom => (StatusCode::INTERNAL_SERVER_ERROR, NO_RANDOM),
             Self::NotSaved => (StatusCode::INTERNAL_SERVER_ERROR, DEVICE_NOT_SAVED),
         }
@@ -644,8 +665,19 @@ impl Hosts {
     }
 }
 
+/// How `request` reached the server. Only the tunnel's connections say
+/// [`Ingress::Connect`], so a request that says nothing came directly.
+fn ingress(request: &Request) -> Ingress {
+    request
+        .extensions()
+        .get::<Ingress>()
+        .copied()
+        .unwrap_or(Ingress::Direct)
+}
+
 /// A request with two Host fields could name a known host in the one this
-/// check reads and another host in the one a proxy or handler reads.
+/// check reads and another host in the one a proxy or handler reads. One
+/// through the `caudra connect` tunnel names its host and no other.
 pub(crate) async fn require_known_host(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -653,10 +685,14 @@ pub(crate) async fn require_known_host(
 ) -> Response {
     let mut hosts = request.headers().get_all(HOST).iter();
     let host = hosts.next();
+    let ingress = ingress(&request);
     if hosts.next().is_none()
         && host
             .and_then(|host| host.to_str().ok())
-            .is_some_and(|host| state.hosts.admits(host))
+            .is_some_and(|host| match ingress {
+                Ingress::Direct => state.hosts.admits(host),
+                Ingress::Connect => state.connect.admits_host(host),
+            })
     {
         return next.run(request).await;
     }
@@ -669,16 +705,21 @@ pub(crate) async fn require_known_host(
 
 /// A browser names the page that sends a request in its one Origin field. A
 /// page this server served has the origin of the Host it asked for, which
-/// the Host check admitted, and a page on another origin may stand in only
-/// when `allowed` lists it.
-fn same_origin(headers: &HeaderMap, allowed: &[String]) -> bool {
+/// the Host check admitted, over HTTPS when it came through the `caudra
+/// connect` tunnel, and a page on another origin may stand in only when
+/// `allowed` lists it.
+fn same_origin(headers: &HeaderMap, ingress: Ingress, allowed: &[String]) -> bool {
     let Some(origin) = single(headers, ORIGIN) else {
         return false;
+    };
+    let scheme = match ingress {
+        Ingress::Direct => HTTP_SCHEME,
+        Ingress::Connect => HTTPS_SCHEME,
     };
     allowed.iter().any(|allowed| allowed == origin)
         || single(headers, HOST).is_some_and(|host| {
             origin
-                .strip_prefix(HTTP_SCHEME)
+                .strip_prefix(scheme)
                 .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
         })
 }
@@ -716,7 +757,7 @@ fn admits_origin(state: &AppState, request: &Request) -> bool {
     let reads =
         matches!(*request.method(), Method::GET | Method::HEAD) && !headers.contains_key(UPGRADE);
     reads
-        || same_origin(headers, &state.allowed_origins)
+        || same_origin(headers, ingress(request), &state.allowed_origins)
         || (!headers.contains_key(ORIGIN) && state.auth.holds_secret(headers))
 }
 
@@ -806,6 +847,7 @@ mod tests {
     use super::*;
     use crate::Access;
     use crate::acp_socket::TICKET_PATH;
+    use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
     use crate::events::EVENTS_PATH;
@@ -858,12 +900,21 @@ mod tests {
     const SOCKETS_LEFT_OPEN: &str = "a signed-out device's sockets stayed open";
     const WEBSOCKET: &str = "websocket";
     const UPGRADE_TOKEN: &str = "Upgrade";
+    const CONNECT_HOST: &str = "quiet-otter.d.caudra.net";
+    const LAN_INTERFACE: &str = "eth0";
+    const LAN_PAIR_ADDRESS: &str = "10.0.58.22:22837";
+    /// 256 bits: out of reach of guessing, at any rate, from anywhere.
+    const INTERNET_CODE_BYTES: usize = 32;
     /// Every hub route under `/api` that a credential guards, each method it
     /// takes. Kept by hand, as axum lists no router's routes: every `/api`
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 55] = [
+    const HUB_ROUTES: [(Method, &str); 59] = [
+        (Method::GET, CONNECT_PATH),
+        (Method::POST, CONNECT_PATH),
+        (Method::DELETE, CONNECT_PATH),
+        (Method::POST, CONNECT_DISABLE_PATH),
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -1699,5 +1750,61 @@ mod tests {
     #[test_case("\u{1b}[2JAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ; "escape_sequence")]
     fn secret_is_only_what_a_server_writes(text: &str) {
         assert_eq!(Secret::try_from(text.to_owned()).err(), Some(NOT_A_SECRET));
+    }
+
+    /// A page through the tunnel came over HTTPS, and one directly over
+    /// plain HTTP, so neither origin stands in for the other.
+    #[test_case(Ingress::Direct, "http://quiet-otter.d.caudra.net", true ; "plain_page_directly")]
+    #[test_case(Ingress::Direct, "https://quiet-otter.d.caudra.net", false ; "https_page_directly")]
+    #[test_case(Ingress::Connect, "https://quiet-otter.d.caudra.net", true ; "https_page_through_connect")]
+    #[test_case(Ingress::Connect, "http://quiet-otter.d.caudra.net", false ; "plain_page_through_connect")]
+    #[test_case(Ingress::Connect, "https://elsewhere.example", false ; "another_site_through_connect")]
+    fn connect_pages_have_an_https_origin(ingress: Ingress, origin: &str, admitted: bool) {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, CONNECT_HOST.parse().unwrap());
+        headers.insert(ORIGIN, origin.parse().unwrap());
+
+        assert_eq!(same_origin(&headers, ingress, &[]), admitted);
+    }
+
+    /// A login code is offered to anyone on the internet once connect is
+    /// on, so guessing one must stay out of reach whatever the rate limit.
+    #[test]
+    fn login_code_is_unguessable_from_the_internet() {
+        let (_directory, auth) = auth();
+
+        let code = auth.mint_login_code(Instant::now()).unwrap();
+
+        assert!(URL_SAFE_NO_PAD.decode(&code.0).unwrap().len() >= INTERNET_CODE_BYTES);
+    }
+
+    #[test_case(true, &[CONNECT_INTERFACE, LAN_INTERFACE] ; "certified_comes_first")]
+    #[test_case(false, &[LAN_INTERFACE] ; "waiting_is_left_out")]
+    fn connect_link_signs_in_with_the_same_code(certified: bool, interfaces: &[&str]) {
+        let code = LoginCode(random_token().unwrap());
+        let lan = PairInterface {
+            interface: LAN_INTERFACE.to_owned(),
+            address: LAN_PAIR_ADDRESS.parse().unwrap(),
+        };
+        let connect = ConnectLink {
+            host: CONNECT_HOST.to_owned(),
+            certified,
+        };
+
+        let choices = code.pair_choices(&[lan], Some(&connect));
+
+        let names: Vec<&str> = choices
+            .iter()
+            .map(|choice| choice.interface.as_str())
+            .collect();
+        assert_eq!(names, interfaces);
+        if certified {
+            assert_eq!(
+                choices[0].url,
+                format!("https://{CONNECT_HOST}{LOGIN_FRAGMENT}{}", code.0)
+            );
+            assert_eq!(choices[0].host(), CONNECT_HOST);
+            assert!(!choices[0].is_loopback());
+        }
     }
 }

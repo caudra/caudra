@@ -18,8 +18,8 @@ use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
-    BrowserConfig, CodeIntelConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig,
-    WorktreesConfig, load_permissions,
+    BrowserConfig, CodeIntelConfig, ConnectConfig, Feature, FeatureFlags, LinkConfig,
+    ProviderConfig, ServeConfig, WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
@@ -302,6 +302,8 @@ pub(super) struct Served {
     pub code_intel: CodeIntelConfig,
     /// What a hub may do here, for `caudra node`.
     pub link: LinkConfig,
+    /// The relay `caudra serve` connects through, while the experiment is on.
+    pub connect: Option<ConnectConfig>,
     pub forks: HostForks,
 }
 
@@ -430,6 +432,11 @@ pub(super) fn prepare(
         browser: config.agent.browser.clone(),
         code_intel: config.agent.code_intel.clone(),
         link: config.link,
+        connect: cli
+            .startup
+            .features
+            .enabled(Feature::Connect)
+            .then_some(config.connect),
         forks,
     })
 }

@@ -14,11 +14,13 @@ caudra-agent = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-code-intel = { workspace = true }
 caudra-config = { workspace = true }
+caudra-connect = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-docs = { workspace = true }
 caudra-files = { workspace = true }
 caudra-integrations = { workspace = true }
 caudra-link = { workspace = true }
+caudra-proxy = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 alacritty_terminal = { workspace = true }
@@ -40,6 +42,10 @@ memchr = { workspace = true }
 piper = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
+rcgen = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
@@ -48,10 +54,12 @@ subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "signal"] }
 tokio-tungstenite = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = { workspace = true }
 url = { workspace = true }
 workcell-code-intel = { workspace = true }
+x509-parser = { workspace = true }
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -65,10 +73,6 @@ windows-sys = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-rcgen = { workspace = true }
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-reqwest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

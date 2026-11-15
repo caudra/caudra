@@ -144,6 +144,9 @@ pub struct Running {
     /// Whether it listens on an address besides loopback, which another
     /// device may reach once it has one.
     pub listens_beyond_loopback: bool,
+    /// What stands in for the `caudra connect` link while its browser
+    /// address waits for its certificate.
+    pub connect_waiting: Option<String>,
 }
 
 /// What a `caudra serve` finds when it asks to serve its state directory.
@@ -445,8 +448,14 @@ fn confirm(
     }
     Ok(Running {
         login_url: reply.code.login_url(&record.url),
-        pair_links: reply.code.pair_choices(&reply.interfaces),
+        pair_links: reply
+            .code
+            .pair_choices(&reply.interfaces, reply.connect.as_ref()),
         listens_beyond_loopback: reply.listens_beyond_loopback,
+        connect_waiting: reply
+            .connect
+            .filter(|connect| !connect.certified)
+            .map(|connect| connect.waiting_line()),
         record,
     })
 }

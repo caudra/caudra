@@ -90,6 +90,10 @@ version = 6
 # Type: bool.
 # serve = false
 
+# Turn on `caudra connect` and its relay tunnel.
+# Type: bool.
+# connect = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -1400,6 +1404,23 @@ version = 6
 # machine, through that server's socket.
 # Type: bool.
 # auto_local = true
+
+[connect]
+# Whether `caudra serve` keeps a tunnel to a relay open, so browsers and linked
+# nodes reach it from anywhere. It needs `connect = true` under [experimental].
+# Only the global caudra.toml may hold this table, and `caudra connect` writes
+# `enabled` there.
+
+# Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked
+# nodes reach the server from anywhere. `caudra connect` turns it on and
+# `caudra connect disable` off.
+# Type: bool.
+# enabled = false
+
+# The relay the tunnel dials, such as a relay you host yourself. It sees host
+# names, addresses, timing, and volume, never content.
+# Type: string.
+# relay = "https://relay.caudra.net"
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

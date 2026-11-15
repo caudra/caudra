@@ -28,6 +28,7 @@ use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, require_cli,
     require_credential, require_known_host, require_same_origin,
 };
+use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
@@ -41,7 +42,7 @@ use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::remote_media;
-use crate::{Peer, SIGNED_IN_LINE, print_line};
+use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
@@ -96,6 +97,9 @@ pub(crate) struct LoginCodeReply {
     /// only, as it did.
     #[serde(default)]
     pub listens_beyond_loopback: bool,
+    /// The browser address while `caudra connect` is on.
+    #[serde(default)]
+    pub connect: Option<ConnectLink>,
 }
 
 pub(crate) struct AppState {
@@ -112,6 +116,7 @@ pub(crate) struct AppState {
     /// Where a device signs in, the likeliest first and loopback last.
     pub pair_interfaces: Vec<PairInterface>,
     pub listens_beyond_loopback: bool,
+    pub connect: Arc<Connect>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -135,6 +140,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(integrations::routes())
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
+        .merge(connect::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -303,14 +309,23 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
 
 /// The one route without a credential: it trades a login code for a device
 /// token. Each sign-in shows on the server's terminal, so a code that leaked
-/// does not go unnoticed.
+/// does not go unnoticed. Through the `caudra connect` tunnel, sign-ins are
+/// limited per network and overall.
 async fn login(
     State(state): State<Arc<AppState>>,
     Extension(peer): Extension<Peer>,
+    Extension(ingress): Extension<Ingress>,
     Extension(lifetime): Extension<Lifetime>,
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginReply>, LoginRefusal> {
+    if ingress == Ingress::Connect
+        && let Peer::Network(addr) = &peer
+        && !state.connect.admits_sign_in(addr.ip())
+    {
+        tracing::warn!(%peer, "refused a sign-in through caudra connect past its limit");
+        return Err(LoginRefusal::TooMany);
+    }
     let label = device_label(&headers);
     let now = Instant::now();
     let auth = Arc::clone(&state.auth);
@@ -336,6 +351,7 @@ async fn login_code(
             code,
             interfaces: state.pair_interfaces.clone(),
             listens_beyond_loopback: state.listens_beyond_loopback,
+            connect: state.connect.link(),
         })),
         Err(error) => {
             tracing::error!(%error, "no login code");

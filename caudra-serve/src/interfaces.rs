@@ -36,17 +36,38 @@ pub(crate) struct PairInterface {
     pub address: SocketAddr,
 }
 
-/// A sign-in link at one of [`PairInterface`]'s addresses.
+/// A sign-in link at one of [`PairInterface`]'s addresses, or at the
+/// `caudra connect` host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairChoice {
     pub interface: String,
-    pub address: SocketAddr,
+    /// `host:port`, with an IPv6 host in brackets.
+    pub address: String,
     pub url: String,
 }
 
 impl PairChoice {
     pub fn is_loopback(&self) -> bool {
-        self.address.ip().is_loopback()
+        self.ip().is_some_and(|ip| ip.is_loopback())
+    }
+
+    /// The address without its port.
+    pub fn host(&self) -> String {
+        match self.ip() {
+            Some(ip) => ip.to_string(),
+            None => self
+                .address
+                .rsplit_once(':')
+                .map_or(self.address.as_str(), |(host, _)| host)
+                .to_owned(),
+        }
+    }
+
+    fn ip(&self) -> Option<IpAddr> {
+        self.address
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|address| address.ip())
     }
 }
 
@@ -58,7 +79,7 @@ pub fn find_interface(links: &[PairChoice], wanted: &str) -> Option<usize> {
         .position(|link| link.interface == wanted)
         .or_else(|| {
             let ip: IpAddr = wanted.parse().ok()?;
-            links.iter().position(|link| link.address.ip() == ip)
+            links.iter().position(|link| link.ip() == Some(ip))
         })
 }
 

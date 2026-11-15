@@ -375,6 +375,9 @@ impl Cli {
             .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
+            .mut_subcommand("connect", |command| {
+                command.hide(off(Feature::Serve) || off(Feature::Connect))
+            })
             .mut_subcommand("auth", |auth| {
                 auth.mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
                     .mut_subcommand("workcell", |command| command.hide(direct_off))
@@ -713,6 +716,12 @@ pub enum Command {
         /// What caudra link list calls the hub, its address by default
         #[arg(long, requires = "url")]
         label: Option<String>,
+    },
+    /// Reach this machine's Caudra server from anywhere through a relay, or
+    /// show, turn off, or forget that
+    Connect {
+        #[command(subcommand)]
+        action: Option<ConnectAction>,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt {
@@ -1112,6 +1121,18 @@ pub enum LinkAction {
         /// The hub's id or label, as caudra link list prints it
         hub: String,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ConnectAction {
+    /// Show whether the running server is online through the relay, its
+    /// address, and its certificate
+    Status,
+    /// Close the tunnel. The device keeps its name and certificate for
+    /// caudra connect to turn it on again
+    Disable,
+    /// Revoke this device at the relay and delete its keys and certificates
+    Forget,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -1960,6 +1981,26 @@ mod tests {
                 ..
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "connect"], None ; "enable")]
+    #[test_case(&["caudra", "connect", "status"], Some(ConnectAction::Status) ; "status")]
+    #[test_case(&["caudra", "connect", "disable"], Some(ConnectAction::Disable) ; "disable")]
+    #[test_case(&["caudra", "connect", "forget"], Some(ConnectAction::Forget) ; "forget")]
+    fn connect_actions_parse(args: &[&str], expected: Option<ConnectAction>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Connect { action }) if action == expected
+        ));
+    }
+
+    #[test]
+    fn connect_takes_no_unknown_action() {
+        let error = Cli::try_parse_from(["caudra", "connect", "enable"])
+            .err()
+            .expect("an unknown connect action is refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
     }
 
     #[test]

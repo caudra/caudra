@@ -104,6 +104,7 @@ pub mod browser;
 pub mod code_intel;
 pub mod config_file;
 pub mod config_version;
+pub mod connect;
 pub mod decision_features_file;
 pub mod decisions;
 pub mod example;
@@ -133,6 +134,7 @@ pub mod workcell;
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
+pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use link::{LinkConfig, LinkFileConfig, LinkService};
@@ -720,6 +722,8 @@ pub enum ConfigError {
     ProjectServe,
     #[error("invalid project config: [link] is global-only; move it to the global caudra.toml")]
     ProjectLink,
+    #[error("invalid project config: [connect] is global-only; move it to the global caudra.toml")]
+    ProjectConnect,
     #[error(
         "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
     )]
@@ -758,6 +762,8 @@ pub enum ConfigError {
     CodeIntel(#[from] code_intel::CodeIntelConfigError),
     #[error(transparent)]
     Link(#[from] link::LinkConfigError),
+    #[error(transparent)]
+    Connect(#[from] connect::ConnectConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
     InvalidSteering { field: String, message: String },
     #[error("invalid config: {section}.{field} = {value} is below minimum ({min})")]
@@ -903,6 +909,9 @@ pub struct RawConfig {
     pub project_link_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_connect_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -947,6 +956,9 @@ pub struct RawConfig {
     /// `Some` for any `[link]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub link: Option<LinkFileConfig>,
+    /// `Some` for any `[connect]` table, even an empty one, so a project
+    /// layer that holds one is refused.
+    pub connect: Option<ConnectFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -969,6 +981,8 @@ impl RawConfig {
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
         self.project_serve_override |= overlay.project_serve_override || overlay.serve.is_some();
         self.project_link_override |= overlay.project_link_override || overlay.link.is_some();
+        self.project_connect_override |=
+            overlay.project_connect_override || overlay.connect.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
@@ -1038,6 +1052,7 @@ impl RawConfig {
         self.project_web_override |= overlay.project_web_override;
         self.project_serve_override |= overlay.project_serve_override;
         self.project_link_override |= overlay.project_link_override;
+        self.project_connect_override |= overlay.project_connect_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
@@ -1061,6 +1076,9 @@ impl RawConfig {
         }
         if let Some(link) = overlay.link.take() {
             self.link.get_or_insert_default().merge(link);
+        }
+        if let Some(connect) = overlay.connect.take() {
+            self.connect.get_or_insert_default().merge(connect);
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
@@ -1112,6 +1130,9 @@ impl RawConfig {
         }
         if self.project_link_override {
             return Err(ConfigError::ProjectLink);
+        }
+        if self.project_connect_override {
+            return Err(ConfigError::ProjectConnect);
         }
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
@@ -1170,6 +1191,7 @@ impl RawConfig {
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
             link: LinkConfig::from_file(self.link.unwrap_or_default())?,
+            connect: ConnectConfig::from_file(self.connect.unwrap_or_default())?,
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins(self.plugins),
             websearch,
@@ -2474,6 +2496,7 @@ pub struct Config {
     pub web: WebConfig,
     pub serve: ServeConfig,
     pub link: LinkConfig,
+    pub connect: ConnectConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
     pub websearch: WebsearchConfig,
@@ -5442,6 +5465,27 @@ mod tests {
         assert!(matches!(error, ConfigError::ProjectLink), "{error}");
     }
 
+    #[test_case(""; "empty_table")]
+    #[test_case("enabled = true"; "enabled")]
+    fn project_layers_cannot_hold_connect(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[connect]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [connect] refused");
+        assert!(matches!(error, ConfigError::ProjectConnect), "{error}");
+    }
+
+    #[test]
+    fn global_layers_merge_connect_key_by_key() {
+        let mut raw: RawConfig = toml::from_str("[connect]\nenabled = true").unwrap();
+        raw.merge_global(toml::from_str("[connect]\nrelay = 'https://relay.example.net'").unwrap());
+        let connect = raw.into_config(false).unwrap().connect;
+        assert!(connect.enabled);
+        assert_eq!(connect.relay.as_str(), "https://relay.example.net/");
+    }
+
     #[test]
     fn global_layers_merge_link_key_by_key() {
         let mut raw: RawConfig = toml::from_str("[link]\nauto_local = false").unwrap();
@@ -6831,6 +6875,7 @@ mod tests {
             web: WebConfig::default(),
             serve: ServeConfig::default(),
             link: LinkConfig::default(),
+            connect: ConnectConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
             websearch: WebsearchConfig::default(),
