@@ -40,7 +40,9 @@ use attach::{Attached, Attachments, ForkedOnHost, Listed, Moved, RUNS_ELSEWHERE,
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
-use host_lua::{AdoptedFork, ForkAdoption, ForkAdoptions, TAB_CLOSED, TabLua};
+use host_lua::{
+    AdoptedFork, ForkAdoption, HostAsk, HostAsks, PlanAdoption, StartedPlan, TAB_CLOSED, TabLua,
+};
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
 use replies::{PendingReplies, TabReply, flash_refusal};
@@ -53,6 +55,7 @@ use worktree_removal::{
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use caudra_acp::native::HostPlanHandoff;
 use caudra_acp::{
     AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, STOP_WITHIN, SharedMcp, SharedMcpStart,
     TabAutomations, TabMcp, TabParams, TabWorkspace,
@@ -90,9 +93,9 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRequest,
-    RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt, VacateHook,
-    WorkspaceRebindTarget,
+    BEING_REMOVED, ControlError, Controller, HostImplemented, PlanImplementation, QueueControl,
+    QueueOutcome, QueuePrompt, QueueRequest, RunControl, SessionCommand as ControlRequest,
+    Transition, TransitionReceipt, VacateHook, WorkspaceRebindTarget,
 };
 use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
@@ -176,6 +179,7 @@ use crate::app::{
     App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
 };
 use crate::appearance::{self, AutoSwitch, Observation};
+use crate::chat::plan_source;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::session_picker::{SessionActivity, SessionRow};
@@ -1603,7 +1607,7 @@ struct SpawnCtx {
     releases: Releases,
     restore_holds: RestoreHolds,
     vacates: VacateAsks,
-    fork_adoptions: ForkAdoptions,
+    host_asks: HostAsks,
     replies: PendingReplies,
 }
 
@@ -1847,7 +1851,7 @@ impl SpawnCtx {
             host_lua: Some(Arc::new(TabLua {
                 session: app.state.session.id,
                 lua: self.lua_event_handle.clone(),
-                forks: self.fork_adoptions.requests.clone(),
+                asks: self.host_asks.requests.clone(),
             })),
             mcp: Some(TabMcp {
                 // The tab holds the servers it opens the session on, and lets them go as it moves.
@@ -2270,10 +2274,12 @@ enum OpenThen {
     },
     /// A busy tab's `/new`, then the actions that followed it.
     Fresh { source: CaudraId, rest: Vec<Action> },
-    /// A busy tab's plan, implemented in a session of its own.
+    /// A busy tab's plan, implemented in a session of its own, and, for a controller across a
+    /// link, who hears once it can reach that session.
     Plan {
         source: CaudraId,
         handoff: Box<PlanHandoff>,
+        started: Option<StartedPlan>,
     },
     /// A linked hub's fork, which hears once the tab opens.
     LinkedFork(Box<LinkedFork>),
@@ -2633,7 +2639,7 @@ enum Wake {
     RestoreHold(RestoreHoldRequest),
     RelocationReserved(Result<Vec<SessionTransition>, String>),
     Vacate(VacateAsk),
-    ForkAdoption(Box<ForkAdoption>),
+    HostAsk(HostAsk),
     Replied(TabReply),
 }
 
@@ -3001,7 +3007,7 @@ impl<'t> EventLoop<'t> {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
-            fork_adoptions: ForkAdoptions::default(),
+            host_asks: HostAsks::default(),
             replies: PendingReplies::default(),
         };
 
@@ -3447,9 +3453,8 @@ impl<'t> EventLoop<'t> {
                 res.ok().map(|listed| Wake::Listed(Box::new(listed)))
             });
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
-            sel = sel.recv(&self.ctx.fork_adoptions.received, |res| {
-                res.ok()
-                    .map(|adoption| Wake::ForkAdoption(Box::new(adoption)))
+            sel = sel.recv(&self.ctx.host_asks.received, |res| {
+                res.ok().map(Wake::HostAsk)
             });
         }
         for (i, rt) in self.sessions.iter().enumerate() {
@@ -3569,7 +3574,10 @@ impl<'t> EventLoop<'t> {
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
             Wake::RelocationReserved(reserved) => self.land_relocation_reserved(reserved),
             Wake::Vacate(ask) => self.hear_vacate(ask),
-            Wake::ForkAdoption(adoption) => self.adopt_fork(*adoption),
+            Wake::HostAsk(ask) => match ask {
+                HostAsk::Fork(adoption) => self.adopt_fork(*adoption),
+                HostAsk::Implement(adoption) => self.implement_for_link(*adoption),
+            },
             Wake::Replied(reply) => reply.land(&mut self.sessions),
         }
         Ok(())
@@ -4991,6 +4999,54 @@ impl<'t> EventLoop<'t> {
         let _ = reply.send(Ok(fork_id));
     }
 
+    /// Starts the plan a controller across a link asked a tab to implement in a session of its
+    /// own, as the tab's own Clear and implement does beside a busy session, never above the
+    /// link's cap. The tab's session keeps running either way.
+    fn implement_for_link(
+        &mut self,
+        PlanAdoption {
+            session,
+            handoff,
+            reply,
+        }: PlanAdoption,
+    ) {
+        let Some(index) = self.position(session) else {
+            let _ = reply.send(Err(TAB_CLOSED.to_owned()));
+            return;
+        };
+        let mut tab = match self.ctx.plan_tab(&self.sessions[index].app) {
+            Ok(tab) => tab,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let mode = handoff.permission_mode(self.ctx.permissions.mode());
+        tab.session.meta.permission_mode = Some(mode);
+        let HostPlanHandoff {
+            input,
+            plan:
+                PlanImplementation {
+                    target,
+                    content,
+                    header,
+                },
+            ..
+        } = handoff;
+        let then = OpenThen::Plan {
+            source: session,
+            handoff: Box::new(PlanHandoff {
+                input,
+                source: plan_source(&target),
+                content,
+                header,
+                target,
+            }),
+            started: Some(reply),
+        };
+        self.open_tab(tab, then, Vec::new(), LoadingScreen::idle());
+    }
+
     /// Opens the fork of the session at `idx` in a tab, or in the terminal host's when it has
     /// one. A fork a controller across a link asked for tells `adopted` its session once the
     /// controller can reach it.
@@ -5312,6 +5368,14 @@ impl<'t> EventLoop<'t> {
                 let _ = adopted.send(Err(error.clone()));
                 self.flash_tab(Some(source), error);
             }
+            OpenThen::Plan {
+                source,
+                started: Some(started),
+                ..
+            } => {
+                let _ = started.send(Err(error.clone()));
+                self.flash_tab(Some(source), error);
+            }
             OpenThen::Fork { source, .. }
             | OpenThen::Fresh { source, .. }
             | OpenThen::Plan { source, .. } => self.flash_tab(Some(source), error),
@@ -5368,26 +5432,49 @@ impl<'t> EventLoop<'t> {
                 );
                 self.dispatch(self.focused, rest);
             }
-            OpenThen::Plan { source, handoff } => {
+            OpenThen::Plan {
+                source,
+                handoff,
+                started,
+            } => {
                 let source = self.position(source);
                 let checked = source.map(|index| &*self.sessions[index].app);
                 let runtime = admit_plan_runtime(checked, runtime).inspect_err(|error| {
                     let tab = source.map(|index| self.sessions[index].id());
                     self.flash_tab(tab, error.clone());
+                    if let Some(started) = &started {
+                        let _ = started.send(Err(error.clone()));
+                    }
                 })?;
                 if let Some(index) = source {
                     self.sessions[index].app.consume_plan();
                 }
-                let child = self.push_runtime(runtime);
+                let (child, published) = if started.is_some() {
+                    let (published, answered) = flume::bounded(1);
+                    (self.place_adopted_fork(runtime, published), Some(answered))
+                } else {
+                    (self.push_runtime(runtime), None)
+                };
                 self.focused = child;
                 caudra_otel::emit::session_started(
                     caudra_otel::emit::START_FRESH,
                     Some(&id.to_string()),
                 );
                 let app = &mut self.sessions[child].app;
-                app.adopt_plan(&handoff);
+                let warning = app.adopt_plan(&handoff);
                 let actions = app.finish_plan_handoff(*handoff);
                 self.dispatch(child, actions);
+                if let Some((started, published)) = started.zip(published) {
+                    smol::spawn(async move {
+                        let session = published
+                            .recv_async()
+                            .await
+                            .unwrap_or_else(|_| Err(TAB_CLOSED.to_owned()));
+                        let _ = started
+                            .send(session.map(|session| HostImplemented { session, warning }));
+                    })
+                    .detach();
+                }
             }
             OpenThen::LinkedFork(fork) => return self.land_linked_fork(runtime, *fork),
         }
@@ -5685,6 +5772,7 @@ impl<'t> EventLoop<'t> {
                     let then = OpenThen::Plan {
                         source: self.sessions[idx].id(),
                         handoff: Box::new(handoff),
+                        started: None,
                     };
                     self.open_tab(tab, then, Vec::new(), LoadingScreen::idle());
                 }
@@ -7277,7 +7365,7 @@ mod tests {
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::history_search::HistoryStream;
-    use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
+    use caudra_storage::sessions::{PendingConversationRevert, PermissionMode, hold_lease_catalog};
     use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
@@ -7556,7 +7644,7 @@ mod tests {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
-            fork_adoptions: ForkAdoptions::default(),
+            host_asks: HostAsks::default(),
             replies: PendingReplies::default(),
         }
     }
@@ -10170,13 +10258,11 @@ mod tests {
         let lua = TabLua {
             session: event_loop.sessions[0].id(),
             lua: EventHandle::inert(),
-            forks: event_loop.ctx.fork_adoptions.requests.clone(),
+            asks: event_loop.ctx.host_asks.requests.clone(),
         };
         let adopting = lua.adopt_fork(forked(event_loop, id));
-        let adoption = event_loop.ctx.fork_adoptions.received.try_recv().unwrap();
-        event_loop
-            .handle_wake(Wake::ForkAdoption(Box::new(adoption)))
-            .unwrap();
+        let adoption = event_loop.ctx.host_asks.received.try_recv().unwrap();
+        event_loop.handle_wake(Wake::HostAsk(adoption)).unwrap();
         let adopted = smol::block_on(adopting);
         let lands = fork_lands(id);
         Box::new(move |event_loop| {
@@ -10224,6 +10310,59 @@ mod tests {
         })
     }
 
+    /// R-4HANDOFFOP: a plan a controller across a link asks tab 0 to implement reaches the loop
+    /// through the tab's Lua and starts in a session of its own, as the tab's own Clear and
+    /// implement does beside a busy session, in no higher a mode than the link's cap. The loop
+    /// answers that session once it opened.
+    fn plan_across_a_link(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+        let mut planner = plan_app();
+        plan_spawn_context(&mut planner);
+        let PlanHandoff {
+            input,
+            content,
+            header,
+            target,
+            ..
+        } = captured_plan_action(&mut planner);
+        busy_remote_tab(event_loop);
+        let lua = TabLua {
+            session: event_loop.sessions[0].id(),
+            lua: EventHandle::inert(),
+            asks: event_loop.ctx.host_asks.requests.clone(),
+        };
+        let implementing = lua.implement(HostPlanHandoff {
+            input,
+            plan: PlanImplementation {
+                target,
+                content,
+                header,
+            },
+            cwd: PathBuf::from(REMOTE_CWD),
+            max_permission_mode: Some(PermissionMode::Ask),
+        });
+        let ask = event_loop.ctx.host_asks.received.try_recv().unwrap();
+        event_loop.handle_wake(Wake::HostAsk(ask)).unwrap();
+        Box::new(move |event_loop| {
+            let implemented = smol::block_on(implementing);
+            assert_eq!(event_loop.sessions.len(), 2);
+            let child = &event_loop.sessions[1].app;
+            assert_eq!(
+                implemented,
+                Ok(HostImplemented {
+                    session: child.state.session.id,
+                    warning: None,
+                })
+            );
+            assert_eq!(child.state.mode, Mode::Build);
+            assert_eq!(child.status, Status::Streaming);
+            assert_eq!(
+                child.state.session.meta.permission_mode,
+                Some(PermissionMode::Ask)
+            );
+            drop(planner);
+        })
+    }
+
     /// A busy tab's plan, handed to a session of its own.
     fn busy_plan_handoff(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
         let mut planner = plan_app();
@@ -10250,6 +10389,7 @@ mod tests {
     #[test_case(fork_across_a_link; "fork_across_a_link")]
     #[test_case(busy_new_session; "busy_new_session")]
     #[test_case(busy_plan_handoff; "busy_plan_handoff")]
+    #[test_case(plan_across_a_link; "plan_across_a_link")]
     #[test_case(linked::tests::fork_for_hub; "linked_fork")]
     fn opening_a_remote_tab_never_waits_on_the_network(
         open: fn(&mut EventLoop<'_>, CaudraId) -> Landed,

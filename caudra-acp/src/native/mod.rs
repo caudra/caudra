@@ -28,8 +28,9 @@ pub use host::{
 };
 pub(crate) use intents::NodeSession;
 pub use intents::{
-    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, IMAGE_NOT_HELD, LOCAL_ON_REMOTE,
-    NO_HOST_LUA, NOT_ON_HOST, NodeIntents, PLAN_NOT_ON_HOST, REMOTE_ON_LOCAL,
+    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, HostPlanHandoff, IMAGE_NOT_HELD,
+    IMPLEMENT_INTENT, LOCAL_ON_REMOTE, NO_HOST_LUA, NOT_ON_HOST, NodeIntents, PLAN_NOT_ON_HOST,
+    REMOTE_ON_LOCAL,
 };
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{

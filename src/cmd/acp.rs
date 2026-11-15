@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use caudra_acp::native::{FORK_ADOPTION_INTENT, Resolving};
+use caudra_acp::native::{FORK_ADOPTION_INTENT, HostPlanHandoff, IMPLEMENT_INTENT, Resolving};
 use caudra_acp::{
     AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, ForkRunner, HostLua,
 };
@@ -15,7 +15,7 @@ use caudra_agent::headless;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::changes::ChangeStores;
-use caudra_agent::session::control::ForkedSession;
+use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
     BrowserConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig, WorktreesConfig,
@@ -39,6 +39,10 @@ use crate::startup::Startup;
 /// Why a host with no front end refuses a fork a controller across a link asked for, after
 /// the intent's name, unless it runs the fork itself.
 pub(super) const NO_FORK_FRONT_END: &str = "needs a front end on the host to open the fork in";
+/// Why a host with no front end refuses a plan's implementation a controller across a link
+/// asked for, after the intent's name, unless it runs fresh sessions itself.
+pub(super) const NO_IMPLEMENT_FRONT_END: &str =
+    "needs a front end on the host to open the fresh session in";
 
 /// What runs the forks a host's sessions adopt, once a host that runs them itself says so:
 /// `caudra serve`, whose clients open the fork it runs. `caudra acp` leaves it empty.
@@ -91,6 +95,15 @@ impl HostLua for SessionLua {
             Some(forks) => forks.run(fork),
             None => Box::pin(ready(Err(format!(
                 "{FORK_ADOPTION_INTENT} {NO_FORK_FRONT_END}"
+            )))),
+        }
+    }
+
+    fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
+        match self.forks.get() {
+            Some(forks) => forks.implement(handoff),
+            None => Box::pin(ready(Err(format!(
+                "{IMPLEMENT_INTENT} {NO_IMPLEMENT_FRONT_END}"
             )))),
         }
     }

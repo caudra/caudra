@@ -18,10 +18,11 @@ use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
-    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, ModeSelected,
-    QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand,
-    SessionControl, SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE,
-    TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
+    ControllerHold, ForkedSession, GoalRequest, HoldChange, HostImplemented, LiveCommand,
+    ModeModel, ModeSelected, PlanImplementation, QueueAdmission, QueuePrompt, QueueRequest,
+    QueuedMessage, Restored, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    SessionSettings, TASK_UNAVAILABLE, TaskGuideReceipt, TaskGuideState, Transition,
+    TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::transition::TransitionHold;
@@ -128,6 +129,9 @@ pub trait HostIntents: Send + Sync {
     fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+    /// Starts `plan`'s implementation on `input` in a fresh session the host runs, answering
+    /// the session it started.
+    fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented>;
     /// Runs `action` of the live buffer `buffer` names at `row`, held to the link's policy as
     /// what runs code is. `None` when the link was never sent the buffer it named. False when
     /// the host knows no such buffer or action.
@@ -560,15 +564,15 @@ impl HostRpc {
     /// The plan a controller names, once the link may name a file on the host and the host
     /// resolves it.
     fn planned(&self, plan: Option<PlanTarget>) -> Result<Option<PlanTarget>, WireControlError> {
-        let Some(plan) = plan else {
-            return Ok(None);
-        };
+        plan.map(|plan| self.hosted(plan)).transpose()
+    }
+
+    fn hosted(&self, plan: PlanTarget) -> Result<PlanTarget, WireControlError> {
         if let PlanTarget::Local(_) = plan {
             self.admit_code(Some(PLAN_IN_FILE.to_owned()))?;
         }
         self.intents
             .plan(plan)
-            .map(Some)
             .map_err(|message| WireControlError::Refused { message })
     }
 
@@ -662,6 +666,31 @@ impl HostRpc {
                         draft: draft.map(Into::into),
                         warning,
                     })
+                })
+            }
+            WireOperation::ClearAndImplement {
+                target,
+                content,
+                header,
+            } => {
+                let target = self.hosted(target)?;
+                let mut input = self
+                    .input(WirePrompt {
+                        text: format!("{header}\n\n{content}"),
+                        ..WirePrompt::default()
+                    })
+                    .await?;
+                input.mode = AgentMode::Build;
+                input.plan = Some(target.clone());
+                let plan = PlanImplementation {
+                    target,
+                    content,
+                    header,
+                };
+                let implementing = self.intents.implement(input, plan);
+                Box::pin(async move {
+                    let HostImplemented { session, warning } = resolved(implementing).await?;
+                    Ok(WireOutcome::Implemented { session, warning })
                 })
             }
             WireOperation::Transition { transition } => {
@@ -1795,6 +1824,7 @@ mod tests {
     const SNAPSHOT_REACHED: &str = "a snapshot read reached the session as a request";
     const REUSED_REACHED: &str = "a reused operation id reached the session";
     const NO_FORK: &str = "this host adopts no fork";
+    const NO_FRESH_SESSION: &str = "this host starts no fresh session";
     const TRANSITION_UNHELD: &str = "a link's transition hold must hold the session's tasks";
     const TRANSITION_HOLD_KEPT: &str =
         "a link must let go of its transition hold once released, moved or dropped";
@@ -2175,6 +2205,10 @@ mod tests {
 
         fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
             ready(Err(NO_FORK.into()))
+        }
+
+        fn implement(&self, _: AgentInput, _: PlanImplementation) -> Resolving<HostImplemented> {
+            ready(Err(NO_FRESH_SESSION.into()))
         }
 
         fn buffer_action(&self, buffer: Option<u64>, _: &str, _: usize) -> Resolving<bool> {

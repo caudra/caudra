@@ -1,5 +1,6 @@
 //! A native client joining a session the host already runs, beside whoever opened it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
@@ -15,11 +16,13 @@ use caudra_agent::native::{
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::choice::ModelChoice;
 use caudra_agent::session::control::{
-    ControlError, ControlReply, ForkedSession, SessionCommand, Transition, WorkspaceRebindTarget,
+    ControlError, ControlReply, ForkedSession, HostImplemented, SessionCommand, Transition,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
 };
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::{AgentEvent, BufferState, HOST_EVENT_RUN_ID, SharedBuf, SnapshotLine};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
 use caudra_automation::request::AutomationRequest;
@@ -38,18 +41,22 @@ use test_case::test_case;
 
 use super::automations::{automate, automating_host};
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
-use super::{Host, Reply, params};
+use super::{Host, Reply, Script, params};
 use crate::AcpParams;
 use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, LinkLimits, NO_HOST_LUA,
-    NativeLink, OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError,
-    WireOperation, WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
+    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, HostPlanHandoff, LinkControllers, LinkLimits,
+    NO_HOST_LUA, NativeLink, OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest,
+    WireResult,
 };
 use crate::owner::NativeAttachment;
-use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RUNS_CODE, RemotePolicy};
+use crate::policy::{
+    ABOVE_CAP, ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, PolicySource, RUNS_CODE,
+    RemotePolicy,
+};
 use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
@@ -107,6 +114,15 @@ const RESTART_ANNOUNCED: &str = "a runtime a move restarted announces nothing as
 const NOT_RESTARTED: &str = "a move restarts the session's automation runtime";
 const EVENT_UNSENT: &str =
     "a link sends each event the host's runtime announced, with the mirror after it";
+const NO_FRESH_SESSION: &str = "this tab's Lua starts no fresh session";
+const PLAN_FILE: &str = "PLAN.md";
+const PLAN: &str = "1. Rename foo to bar.";
+const PLAN_HEADER: &str = "Implement the plan from `PLAN.md`.";
+const NOT_IMPLEMENTED: &str =
+    "a plan a link hands over starts in a fresh session the host runs, with the plan as its prompt";
+const ABOVE_LINK_CAP: &str = "the fresh session a link starts runs no higher than the link's cap";
+const STARTED_REFUSED: &str = "a link refused a fresh session starts none";
+const STARTED_TWICE: &str = "a plan handed over again under the same id starts no second session";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -1044,6 +1060,10 @@ impl HostLua for TabLua {
         locked(&self.forks).push(session);
         Box::pin(future::ready(Ok(session)))
     }
+
+    fn implement(&self, _: HostPlanHandoff) -> Resolving<HostImplemented> {
+        Box::pin(future::ready(Err(NO_FRESH_SESSION.into())))
+    }
 }
 
 /// R-4RLUA: a buffer click and a fork across a link reach the Lua of the tab whose host runs
@@ -1325,6 +1345,10 @@ impl HostLua for RunsForks {
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
         self.0.run(fork)
     }
+
+    fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
+        self.0.implement(handoff)
+    }
 }
 
 /// R-4FORKSERVE: a fork across a link of a session a host without a front end runs, as
@@ -1358,6 +1382,186 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
         assert!(fork.is_some(), "{forked:?}");
         assert_ne!(fork, Some(source), "{forked:?}");
         assert_eq!(joined, fork.map(Ok));
+    });
+}
+
+/// A session of a host that runs its forks and fresh sessions itself, as `caudra serve` does,
+/// whose new sessions start in yolo. It runs in ask, which every cap admits.
+fn implementing_host() -> (Host, NativeAttachment, PathBuf, Script) {
+    let host = host(Serving::Spawned, |params| {
+        params.permission_mode = Some(PermissionMode::Yolo);
+    });
+    let client = host.connect();
+    let (cwd, script) = client.project(PROJECT);
+    let tab = TabParams {
+        host_lua: Some(Arc::new(RunsForks(host.host.fork_runner())) as Arc<dyn HostLua>),
+        ..TabParams::default()
+    };
+    let opener = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+    opener
+        .reads
+        .permissions
+        .set_session_mode(Some(PermissionMode::Ask));
+    (host, opener, cwd, script)
+}
+
+/// A link to a host that lets it start sessions as `allow_new_sessions` says, in `cwd` when
+/// `inside_root`, at most in `cap`.
+fn opening_policy(
+    allow_new_sessions: bool,
+    inside_root: bool,
+    cap: PermissionMode,
+    cwd: &Path,
+) -> PolicySource {
+    let roots = match inside_root {
+        true => vec![cwd.canonicalize().unwrap()],
+        false => Vec::new(),
+    };
+    Arc::new(move || RemotePolicy {
+        connection: ConnectionPolicy {
+            allow_new_sessions,
+            roots: roots.clone(),
+            max_permission_mode: cap.clone(),
+        },
+        paused: false,
+        enabled: true,
+    })
+}
+
+/// The Clear and implement of the plan written in `cwd`.
+fn clear_and_implement(cwd: &Path) -> WireOperation {
+    let plan = cwd.join(PLAN_FILE);
+    fs::write(&plan, PLAN).unwrap();
+    WireOperation::ClearAndImplement {
+        target: PlanTarget::Local(plan),
+        content: PLAN.into(),
+        header: PLAN_HEADER.into(),
+    }
+}
+
+fn implemented_session(implemented: &WireResult) -> Option<CaudraId> {
+    match implemented {
+        Ok(WireOutcome::Implemented { session, .. }) => Some(*session),
+        _ => None,
+    }
+}
+
+fn open_sessions(host: &Host) -> HashSet<CaudraId> {
+    smol::block_on(host.host.sessions())
+        .into_iter()
+        .map(|open| open.id)
+        .collect()
+}
+
+/// R-4HANDOFFOP: a plan a controller across a link hands to a fresh session, as a tab's Clear
+/// and implement does, starts on the host in a session of its own, never above the link's cap,
+/// and the host answers that session. The session the link joined runs on.
+#[test]
+fn a_plan_across_a_link_starts_in_a_fresh_session_on_the_host() {
+    super::isolated(|| {
+        let (host, opener, cwd, script) = implementing_host();
+        let source = session_of(&opener);
+        let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+        script.reply(Reply::Text(REPLY));
+
+        let implemented = ask(&mut hub, 1, clear_and_implement(&cwd));
+        script.requested();
+        let sent = script.last_sent();
+        let fresh = implemented_session(&implemented);
+        let mode = fresh.map(|fresh| join(&host, fresh).unwrap().reads.permissions.mode());
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(
+            fresh.is_some_and(|fresh| fresh != source),
+            "{NOT_IMPLEMENTED}: {implemented:?}"
+        );
+        assert!(
+            said(&sent)
+                .iter()
+                .any(|text| text.contains(PLAN_HEADER) && text.contains(PLAN)),
+            "{NOT_IMPLEMENTED}"
+        );
+        assert_eq!(mode, Some(PermissionMode::Auto), "{ABOVE_LINK_CAP}");
+        assert_eq!(open, HashSet::from_iter([source].into_iter().chain(fresh)));
+    });
+}
+
+/// R-4HANDOFFOP: a link that may not start a session, as `[link] allow_new_sessions` is off or
+/// the session works outside its roots, or whose cap runs no code a plan file needs, starts no
+/// session for a plan it hands over, and the session it joined runs on.
+#[test_case(false, true, PermissionMode::Auto, NEW_SESSIONS_OFF ; "new_sessions_off")]
+#[test_case(true, false, PermissionMode::Auto, OUTSIDE_ROOTS ; "outside_roots")]
+#[test_case(true, true, PermissionMode::Ask, RUNS_CODE ; "capped")]
+fn a_plan_a_link_may_not_start_starts_no_session(
+    allow_new_sessions: bool,
+    inside_root: bool,
+    cap: PermissionMode,
+    refusal: &str,
+) {
+    super::isolated(|| {
+        let (host, opener, cwd, _script) = implementing_host();
+        let source = session_of(&opener);
+        let policy = opening_policy(allow_new_sessions, inside_root, cap, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+
+        let implemented = ask(&mut hub, 1, clear_and_implement(&cwd));
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        let Err(WireControlError::Refused { message }) = implemented else {
+            panic!("{STARTED_REFUSED}: {implemented:?}");
+        };
+        assert!(message.contains(refusal), "{message}");
+        assert_eq!(open, HashSet::from([source]), "{STARTED_REFUSED}");
+    });
+}
+
+/// R-4HANDOFFOP: a controller that lost the reply to a plan it handed over and sends it again
+/// under the same id starts no second session, and the first one's status names the session it
+/// started.
+#[test]
+fn a_plan_handed_over_again_after_a_lost_reply_starts_no_second_session() {
+    super::isolated(|| {
+        let (host, opener, cwd, script) = implementing_host();
+        let source = session_of(&opener);
+        let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+        script.reply(Reply::Text(REPLY));
+        let implement = clear_and_implement(&cwd);
+
+        let implemented = ask(&mut hub, 1, implement.clone());
+        script.requested();
+        let again = ask(&mut hub, 1, implement);
+        let status = ask(&mut hub, 2, WireOperation::Status { of: OperationId(1) });
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        let fresh = implemented_session(&implemented);
+        assert!(fresh.is_some(), "{NOT_IMPLEMENTED}: {implemented:?}");
+        assert_eq!(
+            again,
+            Err(WireControlError::Duplicate { op: OperationId(1) }),
+            "{STARTED_TWICE}"
+        );
+        assert_eq!(
+            status,
+            Ok(WireOutcome::Status {
+                status: WireOperationStatus::Settled {
+                    result: Box::new(implemented),
+                },
+            }),
+            "{STARTED_TWICE}"
+        );
+        assert_eq!(
+            open,
+            HashSet::from_iter([source].into_iter().chain(fresh)),
+            "{STARTED_TWICE}"
+        );
     });
 }
 

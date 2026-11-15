@@ -633,7 +633,7 @@ pub(super) mod tests {
     };
     use crate::components::Action;
     use crate::event_loop::config_reload::tests::tab_roots_only;
-    use crate::event_loop::host_lua::ForkAdoption;
+    use crate::event_loop::host_lua::{ForkAdoption, HostAsk};
     use crate::event_loop::tests::{
         Landed, drive_while, forked, idle_runtime_configured, idle_runtime_with_context,
         quiet_event_loop, undrawn_terminal,
@@ -814,7 +814,7 @@ pub(super) mod tests {
         };
 
         event_loop
-            .handle_wake(Wake::ForkAdoption(Box::new(adoption)))
+            .handle_wake(Wake::HostAsk(HostAsk::Fork(Box::new(adoption))))
             .unwrap();
         if !matches!(tab, ForkTab::Nowhere) {
             assert!(replied.is_empty(), "{ANSWERED_BEFORE_SERVED}");
