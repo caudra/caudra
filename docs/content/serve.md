@@ -830,11 +830,13 @@ In a remote tab, `/link private` asks the host to hide the session from its brow
 
 If the connection to a session's host drops, its remote tab opens the session again in the same place and keeps what you were typing. If the host refuses, the tab says why. Run `/attach` with the same address to try again.
 
+The host runs at most 64 of one remote tab's requests at a time and holds at most 4 MiB of replies the tab has not read yet. At either limit it stops reading that tab's requests until the tab catches up. Other tabs on the session keep working.
+
 A fork in a remote tab asks the host to fork the session. A TUI host opens the fork in a new tab beside its own, and `caudra serve` runs the fork itself. The fork then opens in a new remote tab here, with the draft the fork hands back in the composer and any warning flashed. `caudra acp` and `caudra node` refuse, because they have no front end to open the fork in, and the tab says why.
 
-A remote session runs only its host's Lua, never yours. Its tools are the ones the host's plugins register, and a click in a plugin's live buffer runs the host's handler. A host that runs no Lua refuses the click. A running tool's output grows in the remote tab as it does in the host's tab.
+A remote session runs only its host's Lua, never yours. Its tools are the ones the host's plugins register, and a click in a plugin's live buffer runs the host's handler. A host that runs no Lua refuses the click. A running tool's output grows in the remote tab as it does in the host's tab, even for a tool that was already running when the tab opened or reconnected.
 
-A remote tab lists the host's MCP servers, prompts, and resources in its MCP picker, its commands, and its `@` mentions, and the host runs them.
+A remote tab lists the host's MCP servers, prompts, and resources in its MCP picker, its commands, and its `@` mentions, and the host runs them. The tab never sees the secrets in a server's command. The host shows `REDACTED` for the value after a flag, a `NAME=`, or a header such as `Authorization:` when its name contains `token`, `secret`, `password`, `passwd`, `apikey`, `credential`, `auth`, or `bearer`, or the word `key` (`--key`, `X-Api-Key`, `private_key`). In a URL it hides the user name, password, and query values. The host's own views show the whole command.
 
 `/messages`, `/topics`, and `/groups` act on the session's [messaging](/docs/messaging/) registration on its host, as in the host's own tab. The remote tab shows the session's handle and held messages, and each work notice once. Approving a held message, subscribing, catching up, joining a group, and retrying work can each start a turn, so the host refuses them whenever it would refuse a prompt from the tab.
 
