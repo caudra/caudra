@@ -544,7 +544,9 @@ pub fn risky_ip(address: IpAddr) -> bool {
     }
 }
 
-fn safe_review_url(value: &str) -> String {
+/// `value` with its user, password and query values redacted and its fragment dropped, for
+/// whoever reads a server's URL without connecting to it.
+pub(crate) fn safe_review_url(value: &str) -> String {
     let Ok(mut url) = Url::parse(value) else {
         return "<invalid URL>".into();
     };

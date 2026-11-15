@@ -14,7 +14,9 @@ use super::frame::NativeError;
 use super::project::Project;
 use super::unproject::FromWire;
 use crate::headless::Live;
-use crate::mcp::config::{McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus};
+use crate::mcp::config::{
+    McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus, safe_review_url,
+};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::protocol::{ListCapability, ServerCapabilities, ServerDiscovery, ServerInfo};
 use crate::mcp::resources::{Resource, ResourceLists, ResourceTemplate};
@@ -85,8 +87,8 @@ pub struct WireMcpServer {
 impl Project for McpServerInfo {
     type Wire = WireMcpServer;
 
-    /// The server's OAuth client and the addresses the host resolved stay on the host, which
-    /// alone connects to the server.
+    /// The server's OAuth client, the addresses the host resolved and the credentials its URL
+    /// carries stay on the host, which alone connects to the server.
     fn project(&self) -> WireMcpServer {
         let Self {
             name,
@@ -109,7 +111,7 @@ impl Project for McpServerInfo {
             prompt_count: *prompt_count,
             status: status.project(),
             config_path: config_path.clone(),
-            url: url.clone(),
+            url: url.as_deref().map(safe_review_url),
             review: review.project(),
             kind: kind.project(),
             discovery: discovery.project(),
@@ -413,6 +415,8 @@ mod tests {
     const RESOURCE: &str = "file:///notes.md";
     const NO_FRAME: &str = "the link owed the client the servers it runs on";
     const NO_CHANGE: &str = "the toggled server's snapshot never went out";
+    const CREDENTIAL_URL: &str = "https://user:secret@mcp.example.com/mcp?token=abc123#session";
+    const REDACTED_URL: &str = "https://REDACTED:REDACTED@mcp.example.com/mcp?token=REDACTED";
 
     fn listed() -> ResourceLists {
         ResourceLists {
@@ -544,6 +548,36 @@ mod tests {
             );
             mcp.shutdown().await;
         });
+    }
+
+    /// The server's URL reaches a link as its review does, with every credential it carries
+    /// redacted: they stay on the host, which alone connects.
+    #[test]
+    fn a_link_never_sends_the_credentials_in_a_server_url() {
+        let server = McpServerInfo {
+            name: SERVER.into(),
+            transport_kind: "http",
+            tool_count: 0,
+            prompt_count: 0,
+            status: McpServerStatus::Disabled,
+            config_path: PathBuf::new(),
+            url: Some(CREDENTIAL_URL.into()),
+            oauth: None,
+            resolved_addresses: Vec::new(),
+            review: McpReviewSummary {
+                command: None,
+                url: None,
+                config_source: McpConfigSource::Project,
+                environment_names: Vec::new(),
+                header_names: Vec::new(),
+            },
+            kind: None,
+            discovery: None,
+        };
+
+        let sent = server.project().url;
+
+        assert_eq!(sent.as_deref(), Some(REDACTED_URL));
     }
 
     #[test]
