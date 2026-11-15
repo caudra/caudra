@@ -70,7 +70,7 @@ fn spec(language: Language) -> LanguageSpec {
     match language {
         Language::Rust => rust::spec(),
         Language::Python => python::spec(),
-        Language::TypeScript | Language::JavaScript => typescript::spec(),
+        Language::TypeScript | Language::Tsx | Language::JavaScript => typescript::spec(),
         Language::Gleam => gleam::spec(),
         Language::Go => go::spec(),
         Language::Java => java::spec(),

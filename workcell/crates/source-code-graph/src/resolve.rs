@@ -775,7 +775,7 @@ fn is_method(definition: &Definition) -> bool {
 const fn bare_call_never_reaches_a_method(language: Language) -> bool {
     matches!(
         language,
-        Language::Go | Language::TypeScript | Language::JavaScript
+        Language::Go | Language::TypeScript | Language::Tsx | Language::JavaScript
     )
 }
 

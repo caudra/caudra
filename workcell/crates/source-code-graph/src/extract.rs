@@ -692,6 +692,7 @@ impl DocComments {
                 Self::Marked(SLASH_DOC_MARKERS)
             }
             Language::TypeScript
+            | Language::Tsx
             | Language::JavaScript
             | Language::Java
             | Language::Kotlin

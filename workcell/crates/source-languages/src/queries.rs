@@ -8,14 +8,15 @@ use crate::Language;
 
 /// Returns the vendored tags query source for a language.
 ///
-/// TypeScript and JavaScript share a query because they share a grammar. Bazel's three file shapes
+/// TypeScript, TSX, and JavaScript share a query because their grammars share the node kinds it
+/// matches. Bazel's three file shapes
 /// share Starlark's for the same reason. CUDA shares C++'s because its grammar extends C++'s.
 /// Objective-C's grammar extends C's, so its query is C's with the Objective-C layer appended.
 pub(crate) const fn source(language: Language) -> &'static str {
     match language {
         Language::Rust => include_str!("../queries/rust/tags.scm"),
         Language::Python => include_str!("../queries/python/tags.scm"),
-        Language::TypeScript | Language::JavaScript => {
+        Language::TypeScript | Language::Tsx | Language::JavaScript => {
             include_str!("../queries/typescript/tags.scm")
         }
         Language::Gleam => include_str!("../queries/gleam/tags.scm"),

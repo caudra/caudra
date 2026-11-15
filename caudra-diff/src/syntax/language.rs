@@ -4,7 +4,6 @@ use std::path::Path;
 use tree_sitter::Language as ParserLanguage;
 use workcell_source_languages::Language;
 
-const TSX_EXTENSION: &str = "tsx";
 const ASTRO_EXTENSION: &str = "astro";
 const DELIMITERS: &[&str] = &["(", ")", "[", "]", "{", "}", ",", ";", ":", "."];
 const MARKUP_DELIMITERS: &[&str] = &["<", ">", "</", "/>", "=", ",", ";", ":"];
@@ -237,6 +236,7 @@ const RULES: &[(Language, Support)] = &[
     (Language::Rust, RUST),
     (Language::Python, PYTHON),
     (Language::TypeScript, SCRIPT),
+    (Language::Tsx, SCRIPT),
     (Language::JavaScript, SCRIPT),
     (Language::Gleam, GLEAM),
     (Language::Go, GO),
@@ -293,12 +293,10 @@ const fn syntax(atoms: &'static [&'static str], punctuation: &'static [&'static 
     Support::Syntax(Rules { atoms, punctuation })
 }
 
-/// The grammar a file is diffed with. TSX is its own grammar because the
-/// shared language registry parses `.tsx` with plain TypeScript, and Astro
-/// because the registry, which also feeds the source-code tools, has none.
+/// The grammar a file is diffed with. Astro is its own because the language
+/// registry, which also feeds the source-code tools, has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Grammar {
-    Tsx,
     Astro,
     Language(Language),
 }
@@ -309,18 +307,13 @@ impl Grammar {
         if extension == Some(ASTRO_EXTENSION) {
             return Some(Self::Astro);
         }
-        let language = Language::from_path(path)?;
-        let grammar = match extension {
-            Some(TSX_EXTENSION) if language == Language::TypeScript => Self::Tsx,
-            _ => Self::Language(language),
-        };
+        let grammar = Self::Language(Language::from_path(path)?);
         grammar.rules().is_some().then_some(grammar)
     }
 
     /// The registry language whose tags query fits this grammar's trees.
     pub(super) fn language(self) -> Option<Language> {
         match self {
-            Self::Tsx => Some(Language::TypeScript),
             Self::Astro => None,
             Self::Language(language) => Some(language),
         }
@@ -328,9 +321,6 @@ impl Grammar {
 
     pub(super) fn parser(self) -> ParserLanguage {
         match self {
-            Self::Tsx | Self::Language(Language::JavaScript) => {
-                tree_sitter_typescript::LANGUAGE_TSX.into()
-            }
             Self::Astro => tree_sitter_astro_next::LANGUAGE.into(),
             Self::Language(language) => language.grammar(),
         }
@@ -359,6 +349,7 @@ impl Grammar {
             | Language::TlaPlus => true,
             Language::Rust
             | Language::TypeScript
+            | Language::Tsx
             | Language::JavaScript
             | Language::Gleam
             | Language::Go
@@ -403,7 +394,6 @@ impl Grammar {
 
     fn rules(self) -> Option<&'static Rules> {
         let language = match self {
-            Self::Tsx => Language::TypeScript,
             Self::Astro => return rules(&ASTRO),
             Self::Language(language) => language,
         };
@@ -436,7 +426,7 @@ mod tests {
 
     #[test_case("a.rs", Some(Grammar::Language(Language::Rust)); "rust")]
     #[test_case("a.ts", Some(Grammar::Language(Language::TypeScript)); "typescript")]
-    #[test_case("a.tsx", Some(Grammar::Tsx); "tsx")]
+    #[test_case("a.tsx", Some(Grammar::Language(Language::Tsx)); "tsx")]
     #[test_case("a.jsx", Some(Grammar::Language(Language::JavaScript)); "jsx")]
     #[test_case("a.TSX", None; "registry is case sensitive")]
     #[test_case("a.js", Some(Grammar::Language(Language::JavaScript)); "javascript")]

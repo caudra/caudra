@@ -624,7 +624,7 @@ mod tests {
     }
 
     #[test_case(RUST, "FFFF", 1; "rust")]
-    #[test_case(Engine::Syntax(Grammar::Tsx), "FFbFF", 1; "tsx with a blank")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Tsx)), "FFbFF", 1; "tsx with a blank")]
     #[test_case(RUST, "FFF", 0; "short run")]
     #[test_case(LINE, "FFFF", 0; "line engine")]
     #[test_case(Engine::Syntax(Grammar::Language(Language::Python)), "FFFF", 0; "python")]

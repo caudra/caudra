@@ -134,7 +134,7 @@ mod tests {
     #[test_case(Grammar::Language(Language::Rust), "fn f() { let name = value; }\n", "fn f() { let title = value; }\n", &["name"], &["title"]; "rename")]
     #[test_case(Grammar::Language(Language::Python), "sum(numbers)\n", "len(numbers)\n", &["sum"], &["len"]; "callee replacement")]
     #[test_case(Grammar::Language(Language::TypeScript), "const n = sum(numbers);\n", "const n = len(numbers);\n", &["sum"], &["len"]; "typescript callee")]
-    #[test_case(Grammar::Tsx, "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "tsx")]
+    #[test_case(Grammar::Language(Language::Tsx), "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "tsx")]
     #[test_case(Grammar::Language(Language::JavaScript), "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "jsx in javascript")]
     #[test_case(Grammar::Language(Language::Python), "\"\"\"A long documentation string with an old word.\"\"\"\n", "\"\"\"A long documentation string with an updated word.\"\"\"\n", &["old"], &["updated"]; "docstring word")]
     #[test_case(Grammar::Astro, "<a href=\"/docs\" title=\"old\">Docs</a>\n", "<a href=\"/docs\" title=\"new\">Docs</a>\n", &["old"], &["new"]; "astro attribute")]
