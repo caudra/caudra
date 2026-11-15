@@ -237,6 +237,7 @@ async fn run<T: Send + 'static>(
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/intel/status", get(intel::status))
+        .route("/worktrees/{id}/intel/file", get(intel::file))
         .route("/worktrees/{id}/intel/document-symbols", get(intel::query))
         .route("/worktrees/{id}/intel/workspace-symbols", get(intel::query))
         .route("/worktrees/{id}/intel/definition", get(intel::query))

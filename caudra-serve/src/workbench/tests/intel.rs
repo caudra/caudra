@@ -120,6 +120,18 @@ fn intel_queries_disk_with_utf16_positions(_: ()) {
     assert_eq!(completion["result"]["items"][0]["label"], "target");
 }
 
+#[test_case(SOURCE, true, true; "intel_file_indexed")]
+#[test_case("notes.unknown", false, false; "intel_file_unsupported")]
+fn intel_file_says_whether_it_can_be_analysed(path: &str, supported: bool, indexed: bool) {
+    let fixture = fixture();
+    fs::write(fixture.root.path().join("notes.unknown"), DISK).unwrap();
+    fixture.json("intel/workspace-symbols?query=");
+    assert_eq!(
+        fixture.json(&format!("intel/file?path={path}")),
+        json!({"supported": supported, "indexed": indexed})
+    );
+}
+
 #[test_case("../outside.rs"; "intel_parent_path")]
 #[test_case("/etc/passwd"; "intel_absolute_path")]
 #[test_case(".git/config"; "intel_git_metadata")]

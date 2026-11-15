@@ -26,4 +26,4 @@ pub use provider::{
     Capabilities, DocumentChange, GraphProvider, Provider, ProviderError, Query, Request, Response,
     Router, SnapshotSource, Timer, answer,
 };
-pub use snapshot::{Coverage, FileView, Snapshot};
+pub use snapshot::{Coverage, FileView, Snapshot, language_of};

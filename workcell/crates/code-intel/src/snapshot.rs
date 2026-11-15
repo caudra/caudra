@@ -266,6 +266,7 @@ fn name_hash(name: &str) -> u64 {
 }
 
 /// The language a path's extension or name implies.
-pub(crate) fn language_of(path: &str) -> Option<Language> {
+#[must_use]
+pub fn language_of(path: &str) -> Option<Language> {
     Language::from_path(Path::new(path))
 }

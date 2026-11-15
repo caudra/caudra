@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use workcell_code_intel::{
     Exactness, Position, PositionEncoding, ProviderId, Query as IntelQuery, QueryContext, Request,
-    Response,
+    Response, language_of,
 };
 
 use super::{Access, ApiError, run};
@@ -131,6 +131,29 @@ pub(super) async fn status(
     }
     let root = root(&state, &id, None).await?;
     Ok(Json(json!({"enabled": true, "status": root.status()})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct FileParameters {
+    path: String,
+}
+
+/// Whether the graph understands `path`'s language and whether the index holds it, so a client
+/// can tell a clean file from one it cannot analyse or has not reached yet.
+pub(super) async fn file(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(FileParameters { path }): Query<FileParameters>,
+) -> Result<Json<Value>, ApiError> {
+    let root = root(&state, &id, Some(path.clone())).await?;
+    let supported = language_of(&path).is_some();
+    let indexed = supported
+        && root
+            .file_view(&path, None, deadline())
+            .await
+            .map_err(failure)?
+            .is_some();
+    Ok(Json(json!({"supported": supported, "indexed": indexed})))
 }
 
 #[derive(Default, Deserialize)]
