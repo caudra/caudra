@@ -234,6 +234,7 @@ fn weigh(facts: &FileFacts) -> usize {
     const DEFINITION_OVERHEAD: usize = 128;
     const REFERENCE_OVERHEAD: usize = 64;
     const MENTION_OVERHEAD: usize = 24;
+    const SYNTAX_ERROR_OVERHEAD: usize = 48;
 
     let definitions: usize = facts
         .definitions
@@ -241,6 +242,7 @@ fn weigh(facts: &FileFacts) -> usize {
         .map(|definition| {
             DEFINITION_OVERHEAD
                 + definition.name.len()
+                + definition.signature.as_ref().map_or(0, String::len)
                 + definition.documentation.as_ref().map_or(0, String::len)
                 + definition.owner.as_ref().map_or(0, String::len)
         })
@@ -260,7 +262,7 @@ fn weigh(facts: &FileFacts) -> usize {
         .iter()
         .map(|mention| MENTION_OVERHEAD + mention.len())
         .sum();
-    definitions + references + mentions
+    definitions + references + mentions + facts.syntax_errors.len() * SYNTAX_ERROR_OVERHEAD
 }
 
 #[cfg(test)]

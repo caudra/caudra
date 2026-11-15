@@ -12,11 +12,14 @@ use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator as _, Tree};
 use workcell_source_languages::{CaptureRole, Language, LanguageFamily, ReferenceKind, SymbolKind};
 
-use crate::model::{ByteSpan, CallForm, LineSpan, Metrics};
+use crate::model::{ByteSpan, CallForm, LineSpan, Metrics, SyntaxError, SyntaxErrorKind};
 
 /// Path roots that are never this tree: the standard library's three crates.
 pub(crate) const STANDARD_CRATE_ROOTS: &[&str] = &["std", "core", "alloc"];
 const PATH_SEPARATOR: &str = "::";
+/// The grammar field most languages use to separate a definition's head from its body.
+const BODY_FIELD: &str = "body";
+const TRUNCATION_MARK: char = '…';
 
 /// Extraction limits. Host-owned; never accepted from model input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +36,10 @@ pub struct ExtractLimits {
     pub max_name_bytes: usize,
     /// Longest doc comment retained per definition.
     pub max_documentation_bytes: usize,
+    /// Longest signature retained per definition, after whitespace is collapsed.
+    pub max_signature_bytes: usize,
+    /// Most `ERROR` and `MISSING` nodes retained from one file.
+    pub max_syntax_errors_per_file: usize,
 }
 
 impl Default for ExtractLimits {
@@ -44,6 +51,8 @@ impl Default for ExtractLimits {
             max_references_per_file: 32_768,
             max_name_bytes: 256,
             max_documentation_bytes: 512,
+            max_signature_bytes: 256,
+            max_syntax_errors_per_file: 64,
         }
     }
 }
@@ -55,9 +64,13 @@ pub struct FileFacts {
     pub references: Vec<RawReference>,
     /// Type names, qualifiers and imported names the file spells, sorted and deduplicated.
     pub mentions: Vec<String>,
+    /// Whether the tree holds an error node anywhere, even past the syntax error ceiling.
     pub parse_error: bool,
+    /// The outermost `ERROR` and `MISSING` nodes in document order.
+    pub syntax_errors: Vec<SyntaxError>,
     pub definitions_truncated: bool,
     pub references_truncated: bool,
+    pub syntax_errors_truncated: bool,
 }
 
 /// A definition before it has a node id.
@@ -65,8 +78,9 @@ pub struct FileFacts {
 pub struct RawDefinition {
     pub name: String,
     pub kind: SymbolKind,
-    pub name_start: usize,
+    pub name_span: ByteSpan,
     pub span: ByteSpan,
+    pub signature: Option<String>,
     pub lines: LineSpan,
     pub metrics: Metrics,
     pub test_scope: bool,
@@ -84,6 +98,7 @@ pub struct RawReference {
     pub receiver: Option<String>,
     pub byte: usize,
     pub line: usize,
+    pub name_span: ByteSpan,
     /// Index into this file's definition list, resolved to a `NodeId` once ids are assigned.
     pub enclosing: Option<usize>,
 }
@@ -190,6 +205,13 @@ fn extract_from_tree(
         parse_error: tree.root_node().has_error(),
         ..FileFacts::default()
     };
+    if facts.parse_error {
+        facts.syntax_errors_truncated = collect_syntax_errors(
+            tree.root_node(),
+            limits.max_syntax_errors_per_file,
+            &mut facts.syntax_errors,
+        );
+    }
     let bytes = source.as_bytes();
     let query = language.tags_query();
     let capture_names = query.capture_names();
@@ -252,17 +274,15 @@ fn extract_from_tree(
                     facts.definitions_truncated = true;
                     continue;
                 }
-                let span = ByteSpan {
-                    start: node.start_byte(),
-                    end: node.end_byte(),
-                };
+                let span = span_of(node);
                 let metrics = measure(node, source, limits);
                 definitions.push((
                     RawDefinition {
                         name,
                         kind,
-                        name_start: name_node.start_byte(),
+                        name_span: span_of(name_node),
                         span,
+                        signature: signature(node, source, limits.max_signature_bytes),
                         lines: LineSpan {
                             start: node.start_position().row + 1,
                             end: node.end_position().row + 1,
@@ -321,6 +341,7 @@ fn extract_from_tree(
                         .map(str::to_owned),
                     byte: node.start_byte(),
                     line: node.start_position().row + 1,
+                    name_span: span_of(name_node),
                     enclosing: None,
                 });
             }
@@ -413,11 +434,11 @@ fn is_identifier(text: &str) -> bool {
 /// preserves the whole body when one pattern captured only the signature. A C declarator holds the
 /// parameter list its body capture cannot see, so the parameter count is the larger of the two.
 ///
-/// The result is sorted by `(span.start, name_start)`, which is the order node ids are assigned in.
+/// The result is sorted by `(span.start, name_span.start)`, which is the order node ids are assigned in.
 fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, ByteSpan)> {
     captured.sort_by(|left, right| {
-        (left.0.name_start, left.0.span.start, &left.0.name).cmp(&(
-            right.0.name_start,
+        (left.0.name_span.start, left.0.span.start, &left.0.name).cmp(&(
+            right.0.name_span.start,
             right.0.span.start,
             &right.0.name,
         ))
@@ -427,7 +448,7 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
     for (definition, span) in captured {
         match merged.last_mut() {
             Some((previous, previous_span))
-                if previous.name_start == definition.name_start
+                if previous.name_span.start == definition.name_span.start
                     && previous.name == definition.name =>
             {
                 if definition.kind > previous.kind {
@@ -442,6 +463,11 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
                     previous.span = span;
                     previous.lines = definition.lines;
                     previous.metrics = definition.metrics;
+                    if definition.signature.is_some() {
+                        previous.signature = definition.signature;
+                    }
+                } else if previous.signature.is_none() {
+                    previous.signature = definition.signature;
                 }
                 previous.metrics.parameters = parameters;
                 previous.test_scope |= definition.test_scope;
@@ -456,7 +482,7 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
         }
     }
 
-    merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_start));
+    merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_span.start));
     merged
 }
 
@@ -511,6 +537,88 @@ fn text_of(node: Node<'_>, bytes: &[u8], maximum: usize) -> Option<String> {
         boundary -= 1;
     }
     Some(trimmed[..boundary].to_owned())
+}
+
+fn span_of(node: Node<'_>) -> ByteSpan {
+    ByteSpan {
+        start: node.start_byte(),
+        end: node.end_byte(),
+    }
+}
+
+/// The definition's head: up to its `body` field, or its first line when it has none.
+///
+/// Whitespace runs collapse to one space, so a signature split over lines reads as one. The scan
+/// stops at `maximum`, so a pathological head costs no more than a short one.
+fn signature(node: Node<'_>, source: &str, maximum: usize) -> Option<String> {
+    let start = node.start_byte();
+    let head = match node.child_by_field_name(BODY_FIELD) {
+        Some(body) => source.get(start..body.start_byte())?,
+        None => source.get(start..node.end_byte())?.lines().next()?,
+    };
+    let mut signature = String::new();
+    for word in head.split_whitespace() {
+        let separator = usize::from(!signature.is_empty());
+        if signature.len() + separator + word.len() > maximum {
+            let room = maximum.saturating_sub(signature.len() + separator);
+            if room > 0 {
+                let mut cut = room.min(word.len());
+                while !word.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if separator > 0 {
+                    signature.push(' ');
+                }
+                signature.push_str(&word[..cut]);
+            }
+            signature.push(TRUNCATION_MARK);
+            return Some(signature);
+        }
+        if separator > 0 {
+            signature.push(' ');
+        }
+        signature.push_str(word);
+    }
+    (!signature.is_empty()).then_some(signature)
+}
+
+/// Appends the outermost `ERROR` and `MISSING` nodes in document order, and returns whether
+/// `maximum` cut the list short.
+///
+/// Descends only into nodes whose subtree holds an error, so a clean region costs one check.
+fn collect_syntax_errors(root: Node<'_>, maximum: usize, errors: &mut Vec<SyntaxError>) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        let kind = if node.is_error() {
+            Some(SyntaxErrorKind::Error)
+        } else if node.is_missing() {
+            Some(SyntaxErrorKind::Missing {
+                what: node.kind().to_owned(),
+            })
+        } else {
+            None
+        };
+        match kind {
+            Some(kind) => {
+                if errors.len() >= maximum {
+                    return true;
+                }
+                errors.push(SyntaxError {
+                    kind,
+                    span: span_of(node),
+                    line: node.start_position().row + 1,
+                });
+            }
+            None if node.has_error() && cursor.goto_first_child() => continue,
+            None => {}
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
 }
 
 /// Strips comment markers from a doc comment so the renderer does not have to.
@@ -1149,6 +1257,148 @@ fn branchy(value: u32) -> u32 {
             .expect("import");
         assert_eq!(import.kind, ReferenceKind::Import);
         assert_eq!(import.qualifier.as_deref(), Some("std"));
+    }
+
+    #[test_case(Language::Rust, "fn a() { let x = 1 }", ";" ; "rust_statement_without_semicolon")]
+    #[test_case(Language::Go, "package p\nfunc a() { b(1 }\n", ")" ; "go_unclosed_call")]
+    fn a_missing_token_is_reported_zero_width_by_name(
+        language: Language,
+        source: &str,
+        missing: &str,
+    ) {
+        let facts = facts(source, language);
+        assert!(facts.parse_error);
+        let error = facts
+            .syntax_errors
+            .iter()
+            .find(|error| matches!(&error.kind, SyntaxErrorKind::Missing { .. }))
+            .unwrap_or_else(|| panic!("no MISSING node in {:?}", facts.syntax_errors));
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::Missing {
+                what: missing.to_owned()
+            }
+        );
+        assert_eq!(error.kind.to_string(), format!("missing `{missing}`"));
+        assert!(error.span.is_empty());
+    }
+
+    #[test]
+    fn an_error_node_is_reported_with_its_span_and_line() {
+        const SOURCE: &str = "fn ok() {}\nfn broken() { let = ; }\n";
+        let facts = facts(SOURCE, Language::Rust);
+        assert!(facts.parse_error);
+        let error = facts
+            .syntax_errors
+            .iter()
+            .find(|error| error.kind == SyntaxErrorKind::Error)
+            .unwrap_or_else(|| panic!("no ERROR node in {:?}", facts.syntax_errors));
+        assert_eq!(error.line, 2);
+        assert!(!error.span.is_empty());
+        assert!(SOURCE[error.span.start..error.span.end].contains('='));
+    }
+
+    #[test]
+    fn a_clean_file_has_no_syntax_errors() {
+        let facts = facts("fn a() { let x = 1; }", Language::Rust);
+        assert!(!facts.parse_error);
+        assert!(facts.syntax_errors.is_empty());
+        assert!(!facts.syntax_errors_truncated);
+    }
+
+    #[test]
+    fn syntax_errors_stop_at_the_ceiling_and_say_so() {
+        let source = "fn a() { let x = 1 }\n".repeat(8);
+        let facts = extract(
+            &source,
+            Language::Rust,
+            ExtractLimits {
+                max_syntax_errors_per_file: 2,
+                ..ExtractLimits::default()
+            },
+        )
+        .expect("parses");
+        assert_eq!(facts.syntax_errors.len(), 2);
+        assert!(facts.syntax_errors_truncated);
+        assert!(facts.parse_error);
+    }
+
+    #[test_case(Language::Rust, "fn c(v: V) { v.render(); }", "render", "v" ; "rust_member_call")]
+    #[test_case(Language::Rust, "fn c() { crate::ui::Widget::open(); }", "open", "crate" ; "rust_path_call")]
+    #[test_case(Language::Python, "def c(obj):\n    obj.render()\n", "render", "obj" ; "python_member_call")]
+    #[test_case(Language::TypeScript, "function c(o: O) { o.render(); }", "render", "o" ; "typescript_member_call")]
+    fn a_reference_records_where_its_name_is_not_only_where_it_starts(
+        language: Language,
+        source: &str,
+        name: &str,
+        start: &str,
+    ) {
+        let facts = facts(source, language);
+        let reference = facts
+            .references
+            .iter()
+            .find(|reference| reference.name == name)
+            .expect("reference");
+        assert_eq!(
+            &source[reference.name_span.start..reference.name_span.end],
+            name
+        );
+        assert!(source[reference.byte..].starts_with(start));
+    }
+
+    #[test]
+    fn a_definition_records_its_name_span() {
+        const SOURCE: &str = "struct W;\nimpl W { pub fn render(&self) {} }";
+        let facts = facts(SOURCE, Language::Rust);
+        for definition in &facts.definitions {
+            assert_eq!(
+                &SOURCE[definition.name_span.start..definition.name_span.end],
+                definition.name
+            );
+        }
+    }
+
+    #[test_case(Language::Rust, "pub fn add(a: u32,\n        b: u32) -> u32 { a + b }", "add", "pub fn add(a: u32, b: u32) -> u32" ; "rust_multiline_function")]
+    #[test_case(Language::Rust, "pub struct Widget<T> { value: T }", "Widget", "pub struct Widget<T>" ; "rust_struct")]
+    #[test_case(Language::Rust, "const LIMIT: usize = 4;\n", "LIMIT", "const LIMIT: usize = 4;" ; "rust_const_without_body")]
+    #[test_case(Language::Python, "def area(w, h):\n    return w * h\n", "area", "def area(w, h):" ; "python_function")]
+    #[test_case(Language::Go, "package p\nfunc Area(w, h int) int {\n\treturn w * h\n}\n", "Area", "func Area(w, h int) int" ; "go_function")]
+    #[test_case(Language::TypeScript, "class Shape extends Base {\n  area(): number { return 1; }\n}\n", "area", "area(): number" ; "typescript_method")]
+    fn a_definition_records_its_signature_up_to_the_body(
+        language: Language,
+        source: &str,
+        name: &str,
+        signature: &str,
+    ) {
+        let facts = facts(source, language);
+        let definition = facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .expect("definition");
+        assert_eq!(definition.signature.as_deref(), Some(signature));
+    }
+
+    #[test]
+    fn a_long_signature_is_cut_on_a_character_boundary_and_marked() {
+        const MAXIMUM: usize = 8;
+        let facts = extract(
+            "fn größe_berechnen(eingabe: u32) -> u32 { eingabe }",
+            Language::Rust,
+            ExtractLimits {
+                max_signature_bytes: MAXIMUM,
+                ..ExtractLimits::default()
+            },
+        )
+        .expect("parses");
+        let signature = facts.definitions[0]
+            .signature
+            .as_deref()
+            .expect("signature");
+        let kept = signature
+            .strip_suffix(TRUNCATION_MARK)
+            .expect("a cut signature ends in the mark");
+        assert_eq!(kept, "fn grö");
     }
 
     #[test]
