@@ -7,6 +7,7 @@ const exactness = z.enum(["exact", "approximate", "nameOnly"])
 const provenance = { exactness, provider: z.string() }
 const kind = z.enum(["section", "function", "constant", "field", "module", "macro", "class", "interface", "method"])
 export const coverageSchema = z.object({ indexed: uint, skipped: uint, truncated: uint })
+export const fileInfoSchema = z.object({ supported: z.boolean(), indexed: z.boolean() })
 export const statusSchema = z.object({ state: z.enum(["indexing", "ready", "failed"]), failure: z.string().optional(), coverage: coverageSchema, complete: z.boolean(), generation: uint, watching: z.boolean() })
 export const capabilitiesSchema = z.object({ diagnostics: z.boolean(), documentSymbols: z.boolean(), workspaceSymbols: z.boolean(), definition: z.boolean(), references: z.boolean(), hover: z.boolean(), completion: z.boolean(), highlights: z.boolean(), callHierarchy: z.boolean() })
 export const diagnosticSchema = z.object({ range: rangeSchema, severity: z.enum(["error", "warning", "information", "hint"]), message: z.string(), source: z.string(), code: z.string(), ...provenance })

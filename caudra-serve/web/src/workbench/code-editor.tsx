@@ -9,6 +9,7 @@ import { getNonce } from "get-nonce"
 import { watchEditorSelection } from "@/chat/cite-source"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { configureIntel, intelSlot, updateDiagnostics, type IntelBinding } from "@/intel/extensions"
+import { positionAt } from "@/intel/positions"
 import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
 import { editing, reading } from "./editing"
@@ -76,7 +77,10 @@ export default function CodeEditor(props: Props) {
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
         find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
-        EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
+        EditorView.updateListener.of(update => {
+          if (update.docChanged) current.current.onChange?.(update.state.sliceDoc())
+          if (update.selectionSet || update.docChanged) current.current.intel?.cursor?.(positionAt(update.state.doc, update.state.selection.main.head))
+        }),
         editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), intelSlot.of([]), stickyScroll, conflictMarkers,
       ],
     }) })
@@ -91,7 +95,7 @@ export default function CodeEditor(props: Props) {
     return () => { if (focusing !== null) cancelAnimationFrame(focusing); unwatch(); unfollow(); view.current = null; editor.destroy() }
   }, [props.path])
   useEffect(() => {
-    if (view.current && props.onChange) configureIntel(view.current, props.path, props.intel && { ...props.intel, open: target => current.current.intel?.open(target) })
+    if (view.current && props.onChange) configureIntel(view.current, props.path, props.intel && { ...props.intel, open: target => current.current.intel?.open(target), references: position => current.current.intel?.references?.(position), problem: (position, direction) => current.current.intel?.problem?.(position, direction) })
   }, [props.path, props.intel?.runtime, props.intel?.state?.phase, props.intel?.state?.capabilities, props.intel?.state?.status?.state, props.intel?.preferences])
   useEffect(() => {
     const editor = view.current

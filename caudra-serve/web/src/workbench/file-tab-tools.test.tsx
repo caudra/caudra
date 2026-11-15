@@ -32,7 +32,7 @@ async function mount(path: string, draft: string, shown = document(path, draft))
   return { store, save, id }
 }
 
-const buttons = () => [...globalThis.document.querySelectorAll("button")].map(button => button.textContent)
+const buttons = () => [...globalThis.document.querySelectorAll('button:not([aria-label^="Problems,"]):not([aria-label="Code intelligence details"])')].map(button => button.textContent)
 const button = (label: string) => [...globalThis.document.querySelectorAll("button")].find(button => button.textContent === label)!
 
 test.each([[SAVED, [FIND]], ["edited", [FIND, SAVE]]])("a file with draft %p shows %p", async (draft, shown) => {

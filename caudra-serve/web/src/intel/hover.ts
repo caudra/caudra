@@ -6,8 +6,9 @@ import { references } from "./navigation"
 import { offsetAt, positionAt } from "./positions"
 import type { IntelRuntime } from "./runtime"
 import { copyText } from "@/lib/clipboard"
+import type { Position } from "./schema"
 
-export function intelHover(runtime: IntelRuntime, path: string) {
+export function intelHover(runtime: IntelRuntime, path: string, peek?: (position: Position) => void) {
   const lifetime = new AbortController()
   const load = async (view: EditorView, pos: number): Promise<Tooltip | null> => {
     const doc = view.state.doc
@@ -43,6 +44,10 @@ export function intelHover(runtime: IntelRuntime, path: string) {
           void references(runtime, path, positionAt(doc, pos), cancel.signal).then(result => {
             if (cancel.signal.aborted) return
             button.textContent = result?.kind === "references" ? `~${result.result.length}${result.truncated ? "+" : ""} references (approximate)` : "References unavailable"
+            if (result?.kind === "references" && peek) {
+              button.disabled = false
+              button.onclick = () => peek(positionAt(doc, pos))
+            }
           })
         }
         dom.append(button)

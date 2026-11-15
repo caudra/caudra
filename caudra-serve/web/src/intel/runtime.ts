@@ -10,6 +10,7 @@ const QUERY_TIMEOUT_MS = 8000
 const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024
 const MAX_DOCUMENTS = 16
+const DOCUMENT_LIMIT = "Some open files exceed the intelligence limits (16 files, 4 MiB each, 16 MiB total)."
 const runtimes = new Map<string, IntelRuntime>()
 export const intelRuntime = (key: string) => runtimes.get(key)
 
@@ -28,6 +29,9 @@ export class IntelRuntime {
   private listeners = new Set<() => void>()
   private requests = new Map<string, number>()
   private generation = 0
+  private supported = new Map<string, boolean>()
+  private checking = new Set<string>()
+  private supportLifetime = new AbortController()
 
   private client: IntelClient
   private publish: (state: IntelHostState) => void
@@ -61,6 +65,9 @@ export class IntelRuntime {
   }
 
   private reset(phase: IntelHostState["phase"], error?: string) {
+    this.supportLifetime.abort()
+    this.supportLifetime = new AbortController()
+    this.checking.clear()
     this.connection = undefined
     this.sequence = undefined
     this.sent.clear()
@@ -98,6 +105,7 @@ export class IntelRuntime {
 
   syncDocuments(documents: Record<string, Document>) {
     this.documents = new Map(Object.values(documents).filter(doc => doc.snapshot?.kind === "text").map(doc => [doc.path, doc]))
+    for (const path of this.supported.keys()) if (!this.documents.has(path)) this.supported.delete(path)
     if (this.stopped) return
     this.update({ ...this.state, overlays: Object.fromEntries([...this.documents].map(([path, doc]) => [path, doc.revision])) })
     clearTimeout(this.debounce)
@@ -110,15 +118,35 @@ export class IntelRuntime {
     if (this.socket?.readyState === 1) this.socket.send(JSON.stringify(input))
   }
 
+  private checkSupport(path: string) {
+    if (this.checking.has(path) || this.checking.size >= MAX_DOCUMENTS) return
+    this.checking.add(path)
+    const lifetime = this.supportLifetime.signal
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(QUERY_TIMEOUT_MS)])
+    void this.client.fileInfo(path, signal).then(info => {
+      if (signal.aborted || this.stopped) return
+      this.checking.delete(path)
+      if (this.documents.has(path)) this.supported.set(path, info.supported)
+      this.flush()
+      for (const listener of this.listeners) listener()
+    }, () => {
+      if (this.stopped || lifetime.aborted) return
+      this.socket?.close()
+    })
+  }
+
   flush() {
     clearTimeout(this.debounce)
     if (!this.connection) return
     let total = 0
+    let limited = false
     const eligible = new Map<string, Document>()
     const documents = [...this.documents.values()].sort((a, b) => Number(dirty(b)) - Number(dirty(a)))
     for (const document of documents) {
+      if (this.supported.get(document.path) === false) continue
       const bytes = new TextEncoder().encode(document.draft).length
-      if (bytes > MAX_DOCUMENT_BYTES || total + bytes > MAX_TOTAL_BYTES || eligible.size >= MAX_DOCUMENTS) continue
+      if (bytes > MAX_DOCUMENT_BYTES || total + bytes > MAX_TOTAL_BYTES || eligible.size >= MAX_DOCUMENTS) { limited = true; continue }
+      if (!this.supported.has(document.path)) { this.checkSupport(document.path); continue }
       total += bytes
       eligible.set(document.path, document)
     }
@@ -133,7 +161,8 @@ export class IntelRuntime {
       this.send(sent === undefined ? { op: "open", path, revision, text } : { op: "change", path, baseRevision: sent, revision, text })
       this.sent.set(path, revision)
     }
-    if (eligible.size < documents.length) this.update({ ...this.state, error: "Some open files exceed the intelligence limits (16 files, 4 MiB each, 16 MiB total)." })
+    if (limited && this.state.error !== DOCUMENT_LIMIT) this.update({ ...this.state, error: DOCUMENT_LIMIT })
+    else if (!limited && this.state.error === DOCUMENT_LIMIT) this.update({ ...this.state, error: undefined })
   }
 
   private resync() {
@@ -190,7 +219,7 @@ export class IntelRuntime {
     this.flush()
     return new Promise(resolve => {
       const check = () => {
-        const current = !signal.aborted && this.state.epoch === epoch && this.documents.get(path)?.revision === revision
+        const current = !signal.aborted && this.state.epoch === epoch && this.documents.get(path)?.revision === revision && this.supported.get(path) !== false
         if (current && this.acknowledged.get(path) !== revision) return
         this.listeners.delete(check)
         signal.removeEventListener("abort", check)
@@ -206,6 +235,7 @@ export class IntelRuntime {
     const epoch = this.state.epoch
     if (!epoch || !this.connection) return null
     const path = typeof parameters.path === "string" ? parameters.path : undefined
+    if (path !== undefined && this.supported.get(path) === false) return null
     const revision = path === undefined ? undefined : this.documents.get(path)?.revision
     const channel = options.channel ?? `${operation}:${path ?? ""}`
     const request = (this.requests.get(channel) ?? 0) + 1

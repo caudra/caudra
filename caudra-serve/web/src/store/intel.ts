@@ -2,7 +2,10 @@ import type { StateCreator } from "zustand/vanilla"
 import type { AppState } from "@/store"
 import type { TokenStorage } from "./shell"
 import { preferenceKeys, type IntelPreferences } from "@/intel/settings"
-import type { Capabilities, Diagnostics, Status } from "@/intel/schema"
+import type { Capabilities, Diagnostics, Position, Status } from "@/intel/schema"
+import type { WorktreeRef } from "@/center/model"
+
+export type IntelPanel = { kind: "problems"; worktree: WorktreeRef } | { kind: "references"; worktree: WorktreeRef; path: string; position: Position }
 
 export type IntelHostState = {
   phase: "connecting" | "connected" | "disconnected" | "disabled"
@@ -30,6 +33,10 @@ export function pathDiagnostics(state: IntelHostState | undefined, path: string)
 export interface IntelState {
   intel: Record<string, IntelHostState>
   intelPreferences: IntelPreferences
+  intelPanel: IntelPanel | null
+  intelCursors: Record<string, Position>
+  setIntelPanel: (panel: IntelPanel | null) => void
+  setIntelCursor: (id: string, position: Position | null) => void
   setIntelHost: (key: string, value: IntelHostState | null) => void
   setIntelPreferences: (preferences: Partial<IntelPreferences>) => void
 }
@@ -38,6 +45,17 @@ export function createIntelSlice(storage: TokenStorage): StateCreator<AppState, 
   const read = (key: string) => { try { return storage.getItem(key) !== "off" } catch { return true } }
   return (set, get) => ({
     intel: {},
+    intelPanel: null,
+    intelCursors: {},
+    setIntelPanel: intelPanel => set({ intelPanel }),
+    setIntelCursor: (id, position) => set(state => {
+      const previous = state.intelCursors[id]
+      if (position && previous?.line === position.line && previous.character === position.character) return state
+      const intelCursors = { ...state.intelCursors }
+      if (position) intelCursors[id] = position
+      else delete intelCursors[id]
+      return { intelCursors }
+    }),
     intelPreferences: { enabled: read(preferenceKeys.enabled), automaticCompletion: read(preferenceKeys.automaticCompletion) },
     setIntelHost: (key, value) => set(state => {
       const intel = { ...state.intel }

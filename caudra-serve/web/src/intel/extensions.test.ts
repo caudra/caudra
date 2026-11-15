@@ -14,7 +14,7 @@ const views: EditorView[] = []
 afterEach(() => { for (const view of views.splice(0)) view.destroy(); document.body.replaceChildren() })
 
 test("keyboard hover closes on Escape", async () => {
-  const runtime = new IntelRuntime({ status: async () => ({ enabled: false, state: "disabled" }), connect: () => new Promise(() => undefined), query: () => new Promise(() => undefined) }, () => undefined)
+  const runtime = new IntelRuntime({ fileInfo: async () => ({ supported: true, indexed: true }), status: async () => ({ enabled: false, state: "disabled" }), connect: () => new Promise(() => undefined), query: () => new Promise(() => undefined) }, () => undefined)
   spyOn(runtime, "matches").mockReturnValue(true)
   spyOn(runtime, "query").mockResolvedValue({ kind: "hover", indexGeneration: 1, exactness: "exact", provider: "graph", coverage: { indexed: 1, skipped: 0, truncated: 0 }, stale: false, truncated: false, result: { diagnostics: [], symbols: [{ name: "main", kind: "function", path: PATH, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 7 } }, exactness: "exact", provider: "graph" }] } })
   const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: TEXT, extensions: [editing({ path: PATH }), intelHover(runtime, PATH)] }) })
@@ -34,7 +34,7 @@ test("keyboard hover closes on Escape", async () => {
 })
 
 test("pushed syntax diagnostics clear in the same transaction as an edit", () => {
-  const runtime = new IntelRuntime({ status: async () => ({ enabled: false, state: "disabled" }), connect: () => new Promise(() => undefined), query: () => new Promise(() => undefined) }, () => undefined)
+  const runtime = new IntelRuntime({ fileInfo: async () => ({ supported: true, indexed: true }), status: async () => ({ enabled: false, state: "disabled" }), connect: () => new Promise(() => undefined), query: () => new Promise(() => undefined) }, () => undefined)
   runtime.syncDocuments({ [PATH]: { path: PATH, draft: TEXT, revision: 1, snapshot: { kind: "text", contents: TEXT, hash: "h" }, saving: false, issue: null, error: null } })
   const view = new EditorView({ parent: document.body, state: EditorState.create({ doc: TEXT, extensions: [EditorView.cspNonce.of("test-nonce"), editing({ path: PATH }), intelSlot.of([])] }) })
   views.push(view)

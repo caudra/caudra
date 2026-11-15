@@ -1,17 +1,17 @@
 import { Compartment, EditorState } from "@codemirror/state"
 import { lintGutter, setDiagnostics } from "@codemirror/lint"
-import type { EditorView } from "@codemirror/view"
+import { keymap, type EditorView } from "@codemirror/view"
 import { pathDiagnostics, type IntelHostState } from "@/store/intel"
 import { completion, completionSlot } from "@/workbench/editing"
 import { intelCompletion } from "./completion"
 import { intelHover } from "./hover"
 import { navigation } from "./navigation"
-import { visibleRange } from "./positions"
+import { positionAt, visibleRange } from "./positions"
 import type { IntelRuntime } from "./runtime"
 import type { IntelPreferences } from "./settings"
-import type { Symbol } from "./schema"
+import type { Position, Symbol } from "./schema"
 
-export type IntelBinding = { runtime?: IntelRuntime; state?: IntelHostState; preferences: IntelPreferences; revision: number; open: (target: Symbol) => void }
+export type IntelBinding = { runtime?: IntelRuntime; state?: IntelHostState; preferences: IntelPreferences; revision: number; open: (target: Symbol) => void; references?: (position: Position) => void; problem?: (position: Position, direction: 1 | -1) => void; cursor?: (position: Position) => void }
 export const intelSlot = new Compartment()
 
 export function configureIntel(view: EditorView, path: string, binding?: IntelBinding) {
@@ -20,8 +20,12 @@ export function configureIntel(view: EditorView, path: string, binding?: IntelBi
   const capabilities = ready ? binding.state?.capabilities : undefined
   const extensions = [
     capabilities?.diagnostics ? [lintGutter(), EditorState.transactionExtender.of(transaction => transaction.docChanged ? setDiagnostics(transaction.state, []) : null)] : [],
-    capabilities?.hover ? intelHover(runtime!, path) : [],
+    capabilities?.hover ? intelHover(runtime!, path, binding?.references) : [],
     capabilities?.definition ? navigation(runtime!, path, target => binding!.open(target)) : [],
+    keymap.of([
+      { key: "Shift-F12", run: view => { if (!capabilities?.references || !binding?.references) return false; binding.references(positionAt(view.state.doc, view.state.selection.main.head)); return true } },
+      ...([1, -1] as const).map(direction => ({ key: direction === 1 ? "F8" : "Shift-F8", run: (view: EditorView) => { if (!ready || !binding?.problem) return false; binding.problem(positionAt(view.state.doc, view.state.selection.main.head), direction); return true } })),
+    ]),
   ]
   view.dispatch({ effects: [intelSlot.reconfigure(extensions), completionSlot.reconfigure(completion(Boolean(ready && binding.preferences.automaticCompletion && binding.state?.status?.state === "ready" && capabilities?.completion), capabilities?.completion ? intelCompletion(runtime!, path) : undefined))] })
 }

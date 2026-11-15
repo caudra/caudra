@@ -26,6 +26,11 @@ import { INDEXING, Snippet } from "@/sessions/session-list"
 import { everyProject, useApp } from "@/store"
 import { useOpenInTab } from "@/workbench/open"
 import { useWorkbenchClient, useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
+import { activeTab, worktreeKey } from "@/center/model"
+import { intelRuntime } from "@/intel/runtime"
+import { searchSymbols, symbolQuery } from "@/intel/symbol-search"
+import { exactnessLabel } from "@/intel/completion"
+import type { Symbol } from "@/intel/schema"
 
 const SEARCH_DELAY = 180
 const GROUP_LIMIT = 20
@@ -61,6 +66,13 @@ export default function Palette({
   const [matches, setMatches] = useState<SessionMatch[]>([])
   const [docsHits, setDocsHits] = useState<DocsHit[]>([])
   const [paths, setPaths] = useState<string[]>([])
+  const [symbols, setSymbols] = useState<Symbol[]>([])
+  const tab = useApp(state => state.center.tabs[activeTab(state.center)])
+  const symbolWorktree = tab?.kind === "file" ? tab : worktree ? worktreeRefOf(worktree) : null
+  const symbolKey = symbolWorktree && worktreeKey(symbolWorktree)
+  const symbolPath = tab?.kind === "file" ? tab.path : null
+  const intel = useApp(state => symbolKey ? state.intel[symbolKey] : undefined)
+  const intelEnabled = useApp(state => state.intelPreferences.enabled)
   const [errors, setErrors] = useState<string[]>([])
   const [searching, setSearching] = useState(false)
   const [indexing, setIndexing] = useState(false)
@@ -88,11 +100,22 @@ export default function Palette({
     setMatches([])
     setDocsHits([])
     setPaths([])
+    setSymbols([])
     setErrors([])
     setSelection(0)
     setIndexing(false)
     setSearching(!actionQuery && query.trim().length > 0)
     if (actionQuery) return
+    const symbolSearch = symbolQuery(query)
+    if (symbolSearch) {
+      const cancel = new AbortController()
+      const runtime = symbolKey && intelRuntime(symbolKey)
+      if (!runtime || !intelEnabled || intel?.phase !== "connected") { setSearching(false); setErrors(["Code intelligence is unavailable"]); return }
+      const timer = setTimeout(() => {
+        void searchSymbols(runtime, symbolSearch, symbolPath, cancel.signal, GROUP_LIMIT).then(found => { if (!cancel.signal.aborted) { setSymbols(found); setSearching(false) } })
+      }, SEARCH_DELAY)
+      return () => { cancel.abort(); clearTimeout(timer) }
+    }
     const words = query.trim()
     const failed = (error: unknown) => {
       if (disposed) return
@@ -135,7 +158,7 @@ export default function Palette({
       disposed = true
       clearTimeout(timer)
     }
-  }, [query, actionQuery, api, manual, client, worktree?.id])
+  }, [query, actionQuery, api, manual, client, worktree?.id, symbolKey, symbolPath, intel?.epoch, intel?.status?.generation, intel?.overlays[symbolPath ?? ""], intelEnabled])
   const merged = [
     ...new Map([...allSessions, ...(listed ?? [])].map((row) => [row.id, row])).values(),
   ]
@@ -156,7 +179,10 @@ export default function Palette({
           ),
         },
       ]
-    : [
+    : symbolQuery(query) ? [{ label: symbolQuery(query)?.scope === "document" ? "Document symbols" : "Workspace symbols", results: symbols.map((symbol, index) => ({
+      id: `symbol-${index}`, label: symbol.name, detail: `${symbol.path}:${symbol.selectionRange.start.line + 1} · ${symbol.kind} · ${exactnessLabel(symbol.exactness) || "Exact"}`,
+      run: () => symbolWorktree && openInTab.file(symbolWorktree, symbol.path, { line: symbol.selectionRange.start.line + 1, column: symbol.selectionRange.start.character + 1, keep: true, side: false }),
+    })) }] : [
         { label: "Sessions", results: sessionResults },
         {
           label: "In messages",
@@ -229,7 +255,7 @@ export default function Palette({
         <DialogHeader>
           <DialogTitle>Go to anything</DialogTitle>
           <DialogDescription>
-            Sessions, messages, docs and files. Start with &gt; for actions.
+            Sessions, messages, docs and files. &gt; actions, @ document symbols, # workspace symbols.
           </DialogDescription>
         </DialogHeader>
         <Input
@@ -240,7 +266,7 @@ export default function Palette({
           aria-activedescendant={selected?.id}
           aria-autocomplete="list"
           aria-label="Search everything"
-          placeholder="Search, or > for actions"
+          placeholder="Search, > actions, @ symbols, # workspace"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           autoCapitalize="none"

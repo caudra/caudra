@@ -2,6 +2,8 @@ import { lazy, Suspense, useEffect, useState } from "react"
 
 import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
 import { intelRuntime } from "@/intel/runtime"
+import { nextProblem, problems } from "@/intel/problems"
+import type { Position, Symbol } from "@/intel/schema"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
@@ -16,6 +18,7 @@ const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("@/media/preview"))
 const BinaryFile = lazy(() => import("./binary-file"))
+const Breadcrumbs = lazy(() => import("@/intel/breadcrumbs"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
 type FileTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "file" }>; shown: boolean; focused: boolean }
@@ -29,6 +32,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const { path } = tab
   const intel = useApp(state => state.intel[worktreeKey(tab)])
   const preferences = useApp(state => state.intelPreferences)
+  const setIntelPanel = useApp(state => state.setIntelPanel)
+  const setCursor = useApp(state => state.setIntelCursor)
+  useEffect(() => () => setCursor(id, null), [id, setCursor])
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const reveal = useApp(state => state.reveal[id]) ?? NO_REVEAL
   const keep = useApp(state => state.keepCenterTab)
@@ -66,6 +72,16 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
       setComparison(next.contents)
     }).catch(error => setError(errorMessage(error)))
   }
+  const binding = document && {
+    runtime: intelRuntime(worktreeKey(tab)), state: intel, preferences, revision: document.revision,
+    open: (target: Symbol) => open.file(tab, target.path, { line: target.selectionRange.start.line + 1, column: target.selectionRange.start.character + 1, keep: true, side: false }),
+    references: (position: Position) => setIntelPanel({ kind: "references", worktree: tab, path, position }),
+    cursor: (position: Position) => setCursor(id, position),
+    problem: (position: Position, direction: 1 | -1) => {
+      const target = nextProblem(problems(intel), path, position, direction)
+      if (target) open.file(tab, target.path, { line: target.diagnostic.range.start.line + 1, column: target.diagnostic.range.start.character + 1, keep: true, side: false })
+    },
+  }
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
       <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : "The file changed on disk. Your unsaved edits have been kept."}</p>
@@ -89,7 +105,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
-        : <CodeEditor path={path} intel={{ runtime: intelRuntime(worktreeKey(tab)), state: intel, preferences, revision: document.revision, open: target => open.file(tab, target.path, { line: target.selectionRange.start.line + 1, column: target.selectionRange.start.character + 1, keep: true, side: false }) }} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} />}
+        : <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </>

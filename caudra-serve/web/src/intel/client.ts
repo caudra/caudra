@@ -1,12 +1,17 @@
 import type { workbenchClient } from "@/workbench/client"
 import { ticketSchema } from "@/workbench/schema"
-import { enabledSchema, eventSchema, replySchema, type IntelEvent } from "./schema"
+import { enabledSchema, eventSchema, fileInfoSchema, replySchema, type IntelEvent } from "./schema"
+
+export async function fileInfo(client: ReturnType<typeof workbenchClient>, path: string, signal?: AbortSignal) {
+  return fileInfoSchema.parse(await (await client.send(client.url("intel/file", { path }), { signal })).json())
+}
 
 export type Operation = "document-symbols" | "workspace-symbols" | "definition" | "references" | "hover" | "completion"
 export type Parameters = Record<string, string | number | boolean | undefined>
 
 export function intelClient(client: ReturnType<typeof workbenchClient>) {
   return {
+    fileInfo: (path: string, signal?: AbortSignal) => fileInfo(client, path, signal),
     async status() { return enabledSchema.parse(await (await client.send(client.url("intel/status"))).json()) },
     async query(operation: Operation, parameters: Parameters, signal?: AbortSignal) {
       return replySchema.parse(await (await client.send(client.url(`intel/${operation}`, parameters), { signal })).json())

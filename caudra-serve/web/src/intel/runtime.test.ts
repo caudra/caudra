@@ -24,6 +24,7 @@ async function setup(query: IntelClient["query"] = async () => reply()) {
   const called = mock(query)
   const connected = Promise.withResolvers<void>()
   const runtime = new IntelRuntime({
+    fileInfo: async path => ({ supported: path.endsWith(".rs"), indexed: true }),
     status: async () => ({ enabled: true, status: STATUS }),
     query: called,
     connect: async listener => { receive = listener; connected.resolve(); return socket },
@@ -35,6 +36,7 @@ async function setup(query: IntelClient["query"] = async () => reply()) {
   await Promise.resolve()
   const ready = (epoch = EPOCH) => { receive({ type: "ready", connection: "connection", epoch, status: STATUS, capabilities: CAPABILITIES }); receive({ type: "snapshot", seq: 0, status: STATUS, diagnostics: [] }) }
   ready()
+  await Promise.resolve()
   const ack = (revision = 1) => receive({ type: "ack", path: PATH, revision })
   return { runtime, frames, receive: (event: IntelEvent) => receive(event), ready, ack, called, socket }
 }
@@ -52,6 +54,17 @@ test("queries wait for the current ack and edits coalesce without racing baseRev
   ack(3)
   expect(await result).toEqual(reply(3))
   expect(called.mock.calls[0][1].connection).toBe("connection")
+})
+
+test("unsupported open text files never become overlays or disrupt supported files", async () => {
+  const { runtime, frames, called } = await setup()
+  runtime.syncDocuments({ [PATH]: document(), "notes.txt": document(1, "notes", "notes.txt") })
+  runtime.flush()
+  await Promise.resolve()
+  expect(frames.filter(frame => frame.op === "open").map(frame => frame.path)).toEqual([PATH])
+  expect(runtime.state.phase).toBe("connected")
+  expect(await runtime.query("document-symbols", { path: "notes.txt" })).toBeNull()
+  expect(called).not.toHaveBeenCalled()
 })
 
 test("edits invalidate a waiting query, and cancellation releases an ack waiter", async () => {
@@ -120,12 +133,15 @@ test("limits count UTF-8 bytes, prioritize drafts, and close before opening at c
   documents["huge.rs"] = document(1, "界".repeat(1_500_000), "huge.rs")
   runtime.syncDocuments(documents)
   runtime.flush()
+  await Promise.resolve()
+  await Promise.resolve()
   expect(frames.filter(frame => frame.op === "open" && frame.path !== PATH)).toHaveLength(16)
   expect(frames.some(frame => frame.op === "open" && frame.path === "huge.rs")).toBe(false)
   const before = frames.length
   documents["file-16.rs"] = document(2, "dirty", "file-16.rs")
   runtime.syncDocuments(documents)
   runtime.flush()
+  await Promise.resolve()
   expect(frames[before]).toEqual({ op: "close", path: "file-15.rs" })
   expect(frames[before + 1]).toMatchObject({ op: "open", path: "file-16.rs" })
 })
