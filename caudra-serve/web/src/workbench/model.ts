@@ -19,6 +19,7 @@ export type Document = {
   path: string
   snapshot: Snapshot | null
   draft: string
+  revision: number
   saving: boolean
   issue: "external" | "conflict" | "removed" | null
   error: string | null
@@ -118,7 +119,8 @@ export function receiveSnapshot(document: Document, next: Snapshot, reload = fal
   if (!reload && (dirty(document) || document.saving) && !(next.kind === "text" && next.contents === document.draft)) {
     return next.hash === document.snapshot?.hash ? document : { ...document, issue: document.issue === "conflict" ? "conflict" : "external" }
   }
-  return { ...document, snapshot: next, draft: next.kind === "text" ? next.contents : "", issue: null, error: null }
+  const draft = next.kind === "text" ? next.contents : ""
+  return { ...document, snapshot: next, draft, revision: document.revision + Number(draft !== document.draft), issue: null, error: null }
 }
 
 export function savedDocument(document: Document, contents: string, hash: string): Document {

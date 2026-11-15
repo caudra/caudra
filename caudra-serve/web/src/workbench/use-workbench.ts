@@ -37,6 +37,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const [watch, setWatch] = useState("Connecting to file watcher…")
   const [batch, setBatch] = useState(FIRST_BATCH)
   const docs = useRef(documents)
+  const revision = useRef(0)
   const tree = useRef(children)
   const generation = useRef(0)
   const ready = useRef(false)
@@ -50,7 +51,9 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   tree.current = children
   const update = useCallback((path: string, change: (document: Document) => Document) => {
     if (!Object.hasOwn(docs.current, path)) return
-    const next = { ...docs.current, [path]: change(docs.current[path]) }
+    const previous = docs.current[path]
+    const changed = change(previous)
+    const next = { ...docs.current, [path]: { ...changed, revision: previous.draft === changed.draft ? previous.revision : ++revision.current } }
     docs.current = next
     setDocuments(next)
   }, [])
@@ -72,7 +75,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
 
   const open = useCallback((path: string) => {
     if (Object.hasOwn(docs.current, path)) return
-    docs.current = { ...docs.current, [path]: { path, snapshot: null, draft: "", saving: false, issue: null, error: null } }
+    docs.current = { ...docs.current, [path]: { path, snapshot: null, draft: "", revision: ++revision.current, saving: false, issue: null, error: null } }
     setDocuments(docs.current)
     if (watched.current) void read(path)
   }, [read])

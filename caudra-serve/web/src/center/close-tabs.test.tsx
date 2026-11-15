@@ -40,7 +40,7 @@ afterEach(() => {
 })
 
 function draftOf(path: string, draft: string, saving = false): Document {
-  return { path, snapshot: { kind: "text", contents: "saved", hash: "h1" }, draft, saving, issue: null, error: null }
+  return { path, snapshot: { kind: "text", contents: "saved", hash: "h1" }, draft, revision: 0, saving, issue: null, error: null }
 }
 
 function setup(saves = true): { store: AppStore; discard: ReturnType<typeof mock>; save: ReturnType<typeof mock>; closeTerminal: ReturnType<typeof mock> } {

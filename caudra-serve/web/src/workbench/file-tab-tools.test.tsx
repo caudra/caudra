@@ -15,8 +15,8 @@ const NOTES = "notes.md"
 const IMAGE = "picture.png"
 const BLOB = "data.bin"
 const SAVED = "saved"
-const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, saving: false, issue: null, error: null })
-const binary = (path: string, contentType: string): Document => ({ path, snapshot: { kind: "binary", bytes: 4, contentType, hash: "h" }, draft: "", saving: false, issue: null, error: null })
+const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, revision: 0, saving: false, issue: null, error: null })
+const binary = (path: string, contentType: string): Document => ({ path, snapshot: { kind: "binary", bytes: 4, contentType, hash: "h" }, draft: "", revision: 0, saving: false, issue: null, error: null })
 
 afterEach(() => {
   unmountAll()

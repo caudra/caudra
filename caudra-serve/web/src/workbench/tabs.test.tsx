@@ -63,7 +63,7 @@ function onlineStore(): AppStore {
 }
 
 function host(draft: string, unserved = false) {
-  const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
+  const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, revision: 0, saving: false, issue: null, error: null }
   const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, save: async () => undefined, update: () => undefined, read: async () => undefined }
   const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
@@ -120,7 +120,7 @@ test.each<[string, string, "tracked" | "untracked" | "conflicts" | "truncated" |
   store.getState().setSourceOpen(FILE_ID, true)
   const status: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: kind === "truncated" }
   if (kind === "untracked" || kind === "conflicts") status[kind].push({ path: PATH, status: "M" })
-  const file: Document = { path: PATH, snapshot: { kind: "text", contents: old, hash: "h1" }, draft: "# Draft", saving: false, issue: null, error: null }
+  const file: Document = { path: PATH, snapshot: { kind: "text", contents: old, hash: "h1" }, draft: "# Draft", revision: 0, saving: false, issue: null, error: null }
   const diff = mock(async () => ({ etag: "v1", value: { path: PATH, old, new: old, binary: false, structure: fallbackStructure(old, old) } }))
   const tree = mock(async () => ({ entries: kind === "ignored" ? [] : [{ path: PATH, kind: "file", symlink: false, bytes: 0 }], truncated: false }))
   const client = { worktreeId: WORKTREE.worktree, diff, tree, previewDiff: () => new Promise(() => undefined) }
@@ -225,7 +225,7 @@ async function mountBinary(path: string, contentType: string, bytes: Uint8Array,
   const tab: Extract<WorktreeTab, { kind: "file" }> = { kind: "file", ...WORKTREE, path }
   store.getState().openFile(WORKTREE, path)
   store.getState().setSourceOpen(tabId(tab), sourceOpen)
-  const file: Document = { path, snapshot: { kind: "binary", bytes: bytes.length, contentType, hash: "h1" }, draft: "", saving: false, issue: null, error: null }
+  const file: Document = { path, snapshot: { kind: "binary", bytes: bytes.length, contentType, hash: "h1" }, draft: "", revision: 0, saving: false, issue: null, error: null }
   const send = mock(async (_url: string, init?: RequestInit) => {
     const [start, end] = new Headers(init?.headers).get("Range")!.slice("bytes=".length).split("-").map(Number)
     return new Response(bytes.slice(start, end + 1), { status: 206 })

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
-import type { TabId, WorktreeTab } from "@/center/model"
+import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
+import { intelRuntime } from "@/intel/runtime"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
@@ -26,6 +27,8 @@ export default function FileTab(props: FileTabProps) {
 
 function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: FileTabProps & { hosted: HostedWorkbench }) {
   const { path } = tab
+  const intel = useApp(state => state.intel[worktreeKey(tab)])
+  const preferences = useApp(state => state.intelPreferences)
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const reveal = useApp(state => state.reveal[id]) ?? NO_REVEAL
   const keep = useApp(state => state.keepCenterTab)
@@ -86,7 +89,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
-        : <CodeEditor path={path} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} />}
+        : <CodeEditor path={path} intel={{ runtime: intelRuntime(worktreeKey(tab)), state: intel, preferences, revision: document.revision, open: target => open.file(tab, target.path, { line: target.selectionRange.start.line + 1, column: target.selectionRange.start.character + 1, keep: true, side: false }) }} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </>

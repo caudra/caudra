@@ -1,7 +1,7 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completeAnyWord, type CompletionSource } from "@codemirror/autocomplete"
 import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { bracketMatching, indentOnInput } from "@codemirror/language"
-import { EditorState, type Extension } from "@codemirror/state"
+import { Compartment, EditorState, type Extension } from "@codemirror/state"
 import { EditorView, highlightSpecialChars, highlightTrailingWhitespace, keymap, type KeyBinding } from "@codemirror/view"
 
 import { indentation } from "./indentation"
@@ -33,13 +33,14 @@ const documentWords: CompletionSource = async context => {
   return result && { ...result, options: result.options.map(({ label }) => ({ label })) }
 }
 
-/** Opens on Ctrl-Space, never while typing, with the language's suggestions and the document's
- * words. Its keys take precedence only while the list is open, and Tab stays indentation. */
-const completion: Extension = [
-  autocompletion({ activateOnTyping: false, icons: false }),
-  EditorState.languageData.of(() => [{ autocomplete: documentWords }]),
-  completionTheme,
-]
+export const completionSlot = new Compartment()
+export function completion(automatic = false, source?: CompletionSource): Extension {
+  return [
+    autocompletion({ activateOnTyping: automatic, icons: false }),
+    EditorState.languageData.of(() => [{ autocomplete: documentWords }, ...source ? [{ autocomplete: source }] : []]),
+    completionTheme,
+  ]
+}
 
 /** Replaces a selection with typed text in a transaction, because native replacement copies
  * syntax colors into inline styles the CSP blocks. Input handlers see the text first, so
@@ -67,7 +68,7 @@ export function reading({ path }: ReadingOptions): Extension {
 export function editing({ path, save }: EditingOptions): Extension {
   const saveKey: KeyBinding[] = save ? [{ key: "Mod-s", run: () => { save(); return true } }] : []
   return [
-    reading({ path }), history(), multiCursor, typeOverSelection, indentOnInput(), closeBrackets(), completion,
+    reading({ path }), history(), multiCursor, typeOverSelection, indentOnInput(), closeBrackets(), completionSlot.of(completion()),
     keymap.of([...saveKey, ...closeBracketsKeymap, ...editorKeymap, ...historyKeymap, indentWithTab]),
   ]
 }

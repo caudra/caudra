@@ -19,7 +19,7 @@ const STORED_SPLIT = `react-resizable-panels:${OPEN_EDITORS_SPLIT}`
 const SAVED_SIZE = 50
 const BODY = "files body"
 const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
-const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: "saved", hash: "h" }, draft, saving: false, issue: null, error: null })
+const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: "saved", hash: "h" }, draft, revision: 0, saving: false, issue: null, error: null })
 
 let media: ReturnType<typeof spyOn> | undefined
 

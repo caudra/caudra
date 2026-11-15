@@ -77,7 +77,7 @@ type Fakes = { conflict: ReturnType<typeof mock>; resolve: ReturnType<typeof moc
 async function mount(conflict: FileConflict, resolve: (request: ResolveRequest) => Promise<void> = async () => undefined): Promise<{ store: AppStore } & Fakes> {
   const store = onlineStore()
   const text = conflict.result ?? ""
-  const file: Document = { path: PATH, snapshot: { kind: "text", contents: text, hash: "h" }, draft: text, saving: false, issue: null, error: null }
+  const file: Document = { path: PATH, snapshot: { kind: "text", contents: text, hash: "h" }, draft: text, revision: 0, saving: false, issue: null, error: null }
   const fakes: Fakes = {
     conflict: mock(async (_path: string) => conflict),
     resolve: mock(resolve),

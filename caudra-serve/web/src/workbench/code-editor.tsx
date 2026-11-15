@@ -8,6 +8,7 @@ import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { configureIntel, intelSlot, updateDiagnostics, type IntelBinding } from "@/intel/extensions"
 import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
 import { editing, reading } from "./editing"
@@ -30,7 +31,7 @@ const compareSlot = new Compartment()
  * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it.
  * `language` names the syntax to show over the one `path` suggests, and `onLanguage` hears the name of the one shown.
  * `autoFocus` takes the keyboard on mount. */
-type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges }
+type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding }
 
 export const editorTheme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--background)", color: "var(--foreground)" },
@@ -76,7 +77,7 @@ export default function CodeEditor(props: Props) {
         find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
         EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
-        editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), stickyScroll, conflictMarkers,
+        editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), intelSlot.of([]), stickyScroll, conflictMarkers,
       ],
     }) })
     view.current = editor
@@ -89,6 +90,9 @@ export default function CodeEditor(props: Props) {
     const unfollow = followTheme(editor, highlight)
     return () => { if (focusing !== null) cancelAnimationFrame(focusing); unwatch(); unfollow(); view.current = null; editor.destroy() }
   }, [props.path])
+  useEffect(() => {
+    if (view.current && props.onChange) configureIntel(view.current, props.path, props.intel && { ...props.intel, open: target => current.current.intel?.open(target) })
+  }, [props.path, props.intel?.runtime, props.intel?.state?.phase, props.intel?.state?.capabilities, props.intel?.state?.status?.state, props.intel?.preferences])
   useEffect(() => {
     const editor = view.current
     let disposed = false
@@ -114,6 +118,9 @@ export default function CodeEditor(props: Props) {
     const editor = view.current
     if (editor && editor.state.sliceDoc() !== props.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
   }, [props.value])
+  useEffect(() => {
+    if (view.current && props.intel) updateDiagnostics(view.current, props.path, props.intel)
+  }, [props.intel, props.path, props.value])
   useEffect(() => {
     view.current?.dispatch({ effects: setChanges.of(props.changes ?? null) })
   }, [props.changes, props.path])

@@ -139,6 +139,7 @@ export function workbenchClient(id: string, options: Options) {
     readUrl: (filePath: string, include_ignored = false) => path("read", { path: filePath, include_ignored }),
     /** A request on this worktree's node as this device, which throws the server's refusal. */
     send: request,
+    url: path,
     async write(path: string, contents: string, expected_hash: string, include_ignored = false) {
       return hashSchema.parse(await (await post("write", { path, contents, expected_hash, include_ignored })).json())
     },
