@@ -266,7 +266,8 @@ fn connect(
         config.agent.browser.executable.clone(),
         paths::cache_dir()?,
         config.agent.browser.allow_unsandboxed,
-    );
+    )
+    .with_code_intel(config.agent.code_intel.clone());
     Ok(LinkedProcess::tui(
         store,
         NodeParts {

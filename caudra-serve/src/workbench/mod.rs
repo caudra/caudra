@@ -3,6 +3,7 @@ mod conflict;
 mod diffs;
 mod files;
 mod git;
+pub(crate) mod intel;
 mod replace;
 mod streams;
 #[cfg(test)]
@@ -235,6 +236,14 @@ async fn run<T: Send + 'static>(
 
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .route("/worktrees/{id}/intel/status", get(intel::status))
+        .route("/worktrees/{id}/intel/file", get(intel::file))
+        .route("/worktrees/{id}/intel/document-symbols", get(intel::query))
+        .route("/worktrees/{id}/intel/workspace-symbols", get(intel::query))
+        .route("/worktrees/{id}/intel/definition", get(intel::query))
+        .route("/worktrees/{id}/intel/references", get(intel::query))
+        .route("/worktrees/{id}/intel/hover", get(intel::query))
+        .route("/worktrees/{id}/intel/completion", get(intel::query))
         .route("/worktrees/{id}/caudra", get(caudra::mounts))
         .route("/worktrees/{id}/tree", get(files::tree))
         .route("/worktrees/{id}/read", get(files::read))

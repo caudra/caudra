@@ -1544,7 +1544,7 @@ async fn every_extension_and_exact_filename_mapping_is_preserved() {
         ("py", "python"),
         ("pyi", "python"),
         ("ts", "typescript"),
-        ("tsx", "typescript"),
+        ("tsx", "tsx"),
         ("mts", "typescript"),
         ("cts", "typescript"),
         ("js", "javascript"),

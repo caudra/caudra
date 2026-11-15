@@ -4,6 +4,10 @@
 //! span, a name, an enclosing definition, and structural metrics. It never walks a language-specific
 //! AST shape, so a grammar bump changes a query file rather than this code.
 //!
+//! Documentation is the one exception, because no tags query can express "the comments directly
+//! above". It reads shapes every grammar shares: comment nodes by kind, the sibling order, and a
+//! short list of wrapper statements. Which comments count as documentation is a per-language table.
+//!
 //! The tree is dropped as soon as facts are extracted. A whole-repository parse that retained trees
 //! would not fit any bound worth committing to.
 
@@ -12,11 +16,44 @@ use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator as _, Tree};
 use workcell_source_languages::{CaptureRole, Language, LanguageFamily, ReferenceKind, SymbolKind};
 
-use crate::model::{ByteSpan, CallForm, LineSpan, Metrics};
+use crate::model::{ByteSpan, CallForm, LineSpan, Metrics, SyntaxError, SyntaxErrorKind};
 
 /// Path roots that are never this tree: the standard library's three crates.
 pub(crate) const STANDARD_CRATE_ROOTS: &[&str] = &["std", "core", "alloc"];
 const PATH_SEPARATOR: &str = "::";
+/// The grammar field most languages use to separate a definition's head from its body.
+const BODY_FIELD: &str = "body";
+const TRUNCATION_MARK: char = '…';
+/// Most lines of documentation retained per definition. The opening lines carry the summary.
+const MAX_DOCUMENTATION_LINES: usize = 40;
+/// Most comment nodes read above one definition, so a file-length comment block costs a bounded walk.
+const MAX_DOC_COMMENTS: usize = 128;
+/// Most wrapper statements climbed from a definition to the node its comments sit above.
+const MAX_DOC_WRAPPERS: usize = 3;
+/// Statements that wrap a definition without being one, so the comments above them document it:
+/// `export function`, a decorated Python `def`, `const f = () => …`, a Go `type` group.
+const DOC_WRAPPERS: &[&str] = &[
+    "export_statement",
+    "decorated_definition",
+    "lexical_declaration",
+    "variable_declaration",
+    "expression_statement",
+    "ambient_declaration",
+    "template_declaration",
+    "type_declaration",
+    "const_declaration",
+    "var_declaration",
+];
+/// Node kind fragments of the attributes, decorators and annotations a doc comment may sit above.
+const ANNOTATION_KINDS: &[&str] = &["attribute", "decorator", "annotation"];
+/// Line comment openers, longest first so `///` is not read as `//` and a stray `/`.
+const LINE_COMMENT_MARKERS: &[&str] = &["///", "//!", "//", "---", "--", "#", ";", "\\*"];
+const INDENTATION: [char; 2] = [' ', '\t'];
+const DOCSTRING_QUOTES: &[&str] = &["\"\"\"", "'''", "\"", "'"];
+const JSDOC_MARKERS: &[&str] = &["/**"];
+const SLASH_DOC_MARKERS: &[&str] = &["///", "/**"];
+const TRIPLE_SLASH_MARKERS: &[&str] = &["///"];
+const DOXYGEN_MARKERS: &[&str] = &["/**", "///", "/*!", "//!"];
 
 /// Extraction limits. Host-owned; never accepted from model input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +70,10 @@ pub struct ExtractLimits {
     pub max_name_bytes: usize,
     /// Longest doc comment retained per definition.
     pub max_documentation_bytes: usize,
+    /// Longest signature retained per definition, after whitespace is collapsed.
+    pub max_signature_bytes: usize,
+    /// Most `ERROR` and `MISSING` nodes retained from one file.
+    pub max_syntax_errors_per_file: usize,
 }
 
 impl Default for ExtractLimits {
@@ -43,7 +84,9 @@ impl Default for ExtractLimits {
             max_definitions_per_file: 8_192,
             max_references_per_file: 32_768,
             max_name_bytes: 256,
-            max_documentation_bytes: 512,
+            max_documentation_bytes: 2 * 1024,
+            max_signature_bytes: 256,
+            max_syntax_errors_per_file: 64,
         }
     }
 }
@@ -55,9 +98,13 @@ pub struct FileFacts {
     pub references: Vec<RawReference>,
     /// Type names, qualifiers and imported names the file spells, sorted and deduplicated.
     pub mentions: Vec<String>,
+    /// Whether the tree holds an error node anywhere, even past the syntax error ceiling.
     pub parse_error: bool,
+    /// The outermost `ERROR` and `MISSING` nodes in document order.
+    pub syntax_errors: Vec<SyntaxError>,
     pub definitions_truncated: bool,
     pub references_truncated: bool,
+    pub syntax_errors_truncated: bool,
 }
 
 /// A definition before it has a node id.
@@ -65,8 +112,9 @@ pub struct FileFacts {
 pub struct RawDefinition {
     pub name: String,
     pub kind: SymbolKind,
-    pub name_start: usize,
+    pub name_span: ByteSpan,
     pub span: ByteSpan,
+    pub signature: Option<String>,
     pub lines: LineSpan,
     pub metrics: Metrics,
     pub test_scope: bool,
@@ -84,6 +132,7 @@ pub struct RawReference {
     pub receiver: Option<String>,
     pub byte: usize,
     pub line: usize,
+    pub name_span: ByteSpan,
     /// Index into this file's definition list, resolved to a `NodeId` once ids are assigned.
     pub enclosing: Option<usize>,
 }
@@ -180,7 +229,10 @@ pub fn extract(source: &str, language: Language, limits: ExtractLimits) -> Optio
     Some(extract_from_tree(&tree, source, language, limits))
 }
 
-fn extract_from_tree(
+/// Extracts facts from a tree the caller parsed and keeps, such as an open editor document that
+/// reparses incrementally. `tree` must be `source` parsed with `language`'s grammar.
+#[must_use]
+pub fn extract_from_tree(
     tree: &Tree,
     source: &str,
     language: Language,
@@ -190,10 +242,20 @@ fn extract_from_tree(
         parse_error: tree.root_node().has_error(),
         ..FileFacts::default()
     };
+    if facts.parse_error {
+        facts.syntax_errors_truncated = collect_syntax_errors(
+            tree.root_node(),
+            limits.max_syntax_errors_per_file,
+            &mut facts.syntax_errors,
+        );
+    }
     let bytes = source.as_bytes();
     let query = language.tags_query();
     let capture_names = query.capture_names();
     let emits_calls = language.family() == LanguageFamily::Code;
+    let doc_comments = DocComments::of(language);
+    let docstrings = has_docstrings(language);
+    let mut comment_run: Vec<Node<'_>> = Vec::new();
 
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), bytes);
@@ -252,17 +314,15 @@ fn extract_from_tree(
                     facts.definitions_truncated = true;
                     continue;
                 }
-                let span = ByteSpan {
-                    start: node.start_byte(),
-                    end: node.end_byte(),
-                };
+                let span = span_of(node);
                 let metrics = measure(node, source, limits);
                 definitions.push((
                     RawDefinition {
                         name,
                         kind,
-                        name_start: name_node.start_byte(),
+                        name_span: span_of(name_node),
                         span,
+                        signature: signature(node, source, limits.max_signature_bytes),
                         lines: LineSpan {
                             start: node.start_position().row + 1,
                             end: node.end_position().row + 1,
@@ -270,8 +330,21 @@ fn extract_from_tree(
                         metrics,
                         test_scope: in_test_scope(node, bytes),
                         documentation: doc_node
-                            .and_then(|node| text_of(node, bytes, limits.max_documentation_bytes))
-                            .map(|text| clean_documentation(&text)),
+                            .and_then(|doc| {
+                                let mut text = DocText::default();
+                                text.comment(doc.utf8_text(bytes).ok()?);
+                                text.render(limits.max_documentation_bytes)
+                            })
+                            .or_else(|| {
+                                documentation(
+                                    node,
+                                    bytes,
+                                    &doc_comments,
+                                    docstrings,
+                                    limits.max_documentation_bytes,
+                                    &mut comment_run,
+                                )
+                            }),
                         owner: owner_node
                             .and_then(|node| node.utf8_text(bytes).ok())
                             .and_then(path_ends)
@@ -321,6 +394,7 @@ fn extract_from_tree(
                         .map(str::to_owned),
                     byte: node.start_byte(),
                     line: node.start_position().row + 1,
+                    name_span: span_of(name_node),
                     enclosing: None,
                 });
             }
@@ -413,11 +487,11 @@ fn is_identifier(text: &str) -> bool {
 /// preserves the whole body when one pattern captured only the signature. A C declarator holds the
 /// parameter list its body capture cannot see, so the parameter count is the larger of the two.
 ///
-/// The result is sorted by `(span.start, name_start)`, which is the order node ids are assigned in.
+/// The result is sorted by `(span.start, name_span.start)`, which is the order node ids are assigned in.
 fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, ByteSpan)> {
     captured.sort_by(|left, right| {
-        (left.0.name_start, left.0.span.start, &left.0.name).cmp(&(
-            right.0.name_start,
+        (left.0.name_span.start, left.0.span.start, &left.0.name).cmp(&(
+            right.0.name_span.start,
             right.0.span.start,
             &right.0.name,
         ))
@@ -427,7 +501,7 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
     for (definition, span) in captured {
         match merged.last_mut() {
             Some((previous, previous_span))
-                if previous.name_start == definition.name_start
+                if previous.name_span.start == definition.name_span.start
                     && previous.name == definition.name =>
             {
                 if definition.kind > previous.kind {
@@ -442,6 +516,11 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
                     previous.span = span;
                     previous.lines = definition.lines;
                     previous.metrics = definition.metrics;
+                    if definition.signature.is_some() {
+                        previous.signature = definition.signature;
+                    }
+                } else if previous.signature.is_none() {
+                    previous.signature = definition.signature;
                 }
                 previous.metrics.parameters = parameters;
                 previous.test_scope |= definition.test_scope;
@@ -456,7 +535,7 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
         }
     }
 
-    merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_start));
+    merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_span.start));
     merged
 }
 
@@ -513,27 +592,394 @@ fn text_of(node: Node<'_>, bytes: &[u8], maximum: usize) -> Option<String> {
     Some(trimmed[..boundary].to_owned())
 }
 
-/// Strips comment markers from a doc comment so the renderer does not have to.
-fn clean_documentation(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        let line = line
-            .strip_prefix("///")
-            .or_else(|| line.strip_prefix("//!"))
-            .or_else(|| line.strip_prefix("//"))
-            .or_else(|| line.strip_prefix("/**"))
-            .or_else(|| line.strip_prefix("*/"))
-            .or_else(|| line.strip_prefix('*'))
-            .or_else(|| line.strip_prefix("/*"))
-            .or_else(|| line.strip_prefix('#'))
-            .unwrap_or(line);
-        let line = line.trim();
-        if !line.is_empty() {
-            lines.push(line);
+fn span_of(node: Node<'_>) -> ByteSpan {
+    ByteSpan {
+        start: node.start_byte(),
+        end: node.end_byte(),
+    }
+}
+
+/// The definition's head: up to its `body` field, or its first line when it has none.
+///
+/// Whitespace runs collapse to one space, so a signature split over lines reads as one. The scan
+/// stops at `maximum`, so a pathological head costs no more than a short one.
+fn signature(node: Node<'_>, source: &str, maximum: usize) -> Option<String> {
+    let start = node.start_byte();
+    let head = match node.child_by_field_name(BODY_FIELD) {
+        Some(body) => source.get(start..body.start_byte())?,
+        None => source.get(start..node.end_byte())?.lines().next()?,
+    };
+    let mut signature = String::new();
+    for word in head.split_whitespace() {
+        let separator = usize::from(!signature.is_empty());
+        if signature.len() + separator + word.len() > maximum {
+            let room = maximum.saturating_sub(signature.len() + separator);
+            if room > 0 {
+                let mut cut = room.min(word.len());
+                while !word.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if separator > 0 {
+                    signature.push(' ');
+                }
+                signature.push_str(&word[..cut]);
+            }
+            signature.push(TRUNCATION_MARK);
+            return Some(signature);
+        }
+        if separator > 0 {
+            signature.push(' ');
+        }
+        signature.push_str(word);
+    }
+    (!signature.is_empty()).then_some(signature)
+}
+
+/// Appends the outermost `ERROR` and `MISSING` nodes in document order, and returns whether
+/// `maximum` cut the list short.
+///
+/// Descends only into nodes whose subtree holds an error, so a clean region costs one check.
+fn collect_syntax_errors(root: Node<'_>, maximum: usize, errors: &mut Vec<SyntaxError>) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        let kind = if node.is_error() {
+            Some(SyntaxErrorKind::Error)
+        } else if node.is_missing() {
+            Some(SyntaxErrorKind::Missing {
+                what: node.kind().to_owned(),
+            })
+        } else {
+            None
+        };
+        match kind {
+            Some(kind) => {
+                if errors.len() >= maximum {
+                    return true;
+                }
+                errors.push(SyntaxError {
+                    kind,
+                    span: span_of(node),
+                    line: node.start_position().row + 1,
+                });
+            }
+            None if node.has_error() && cursor.goto_first_child() => continue,
+            None => {}
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
         }
     }
-    lines.join(" ")
+}
+
+/// Which comments directly above a definition document it.
+enum DocComments {
+    /// The language has no comments, or none that document a definition.
+    None,
+    /// Any comment does, as in Go, Python and the `#` languages.
+    Any,
+    /// Only a comment opening with one of these markers does. A marker followed by its own last
+    /// character again (`////`, `/***`) is a plain comment or a banner.
+    Marked(&'static [&'static str]),
+}
+
+impl DocComments {
+    fn of(language: Language) -> Self {
+        match language {
+            Language::Rust | Language::CSharp | Language::Swift | Language::Dart => {
+                Self::Marked(SLASH_DOC_MARKERS)
+            }
+            Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Java
+            | Language::Kotlin
+            | Language::Scala
+            | Language::Php => Self::Marked(JSDOC_MARKERS),
+            Language::C | Language::Cpp | Language::Cuda | Language::ObjC => {
+                Self::Marked(DOXYGEN_MARKERS)
+            }
+            Language::Gleam | Language::Zig => Self::Marked(TRIPLE_SLASH_MARKERS),
+            Language::Go
+            | Language::Python
+            | Language::Ruby
+            | Language::Bash
+            | Language::Lua
+            | Language::Elixir
+            | Language::Nix
+            | Language::BazelBuild
+            | Language::BazelModule
+            | Language::BazelBzl
+            | Language::Toml
+            | Language::Yaml
+            | Language::Sql
+            | Language::Css
+            | Language::Hcl
+            | Language::Containerfile
+            | Language::Make
+            | Language::CMake
+            | Language::Protobuf
+            | Language::TlaPlus => Self::Any,
+            Language::Html | Language::Markdown | Language::Json | Language::Xml => Self::None,
+        }
+    }
+
+    fn documents(&self, comment: Node<'_>, bytes: &[u8]) -> bool {
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Marked(markers) => {
+                let text = &bytes[comment.start_byte()..comment.end_byte()];
+                markers.iter().any(|marker| {
+                    let marker = marker.as_bytes();
+                    text.starts_with(marker) && text.get(marker.len()) != marker.last()
+                })
+            }
+        }
+    }
+}
+
+/// Whether a bare string opening a definition's body is its documentation.
+fn has_docstrings(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Python | Language::BazelBzl | Language::BazelBuild | Language::BazelModule
+    )
+}
+
+/// The documentation written for the definition at `node`: its docstring where the language has
+/// them, else the doc comments directly above it.
+fn documentation<'tree>(
+    node: Node<'tree>,
+    bytes: &[u8],
+    comments: &DocComments,
+    docstrings: bool,
+    maximum: usize,
+    run: &mut Vec<Node<'tree>>,
+) -> Option<String> {
+    let mut text = DocText::default();
+    if docstrings
+        && let Some(string) = docstring(node)
+        && let Ok(literal) = string.utf8_text(bytes)
+    {
+        text.block(unquote(literal), false);
+        if let Some(rendered) = text.render(maximum) {
+            return Some(rendered);
+        }
+        text = DocText::default();
+    }
+    leading_comments(node, bytes, comments, run);
+    for comment in run.iter().rev() {
+        if !text.comment(comment.utf8_text(bytes).ok()?) {
+            break;
+        }
+    }
+    text.render(maximum)
+}
+
+/// The string literal a Python-style body opens with, when that is the whole first statement.
+fn docstring(node: Node<'_>) -> Option<Node<'_>> {
+    let statement = node.child_by_field_name(BODY_FIELD)?.named_child(0)?;
+    let string = statement.named_child(0)?;
+    (statement.kind() == "expression_statement"
+        && string.kind() == "string"
+        && statement.named_child_count() == 1)
+        .then_some(string)
+}
+
+fn unquote(literal: &str) -> &str {
+    let body = literal.trim_start_matches(|character: char| character.is_ascii_alphabetic());
+    DOCSTRING_QUOTES
+        .iter()
+        .find_map(|quote| {
+            body.strip_prefix(quote)
+                .map(|inner| inner.strip_suffix(quote).unwrap_or(inner))
+        })
+        .unwrap_or(body)
+}
+
+/// Gathers into `run`, nearest first, the comments directly above `node` that document it.
+///
+/// Attributes, decorators and annotations between a comment and its definition are stepped over.
+/// A blank line, a line of code, or a comment that trails code on its own line ends the run. A
+/// definition that opens the statement wrapping it (`export function`, a decorated `def`) reads the
+/// comments above that statement instead.
+///
+/// Each sibling step costs tree-sitter a scan of the parent's earlier children, so the walk stops
+/// at the first node that cannot belong to the run.
+fn leading_comments<'tree>(
+    node: Node<'tree>,
+    bytes: &[u8],
+    comments: &DocComments,
+    run: &mut Vec<Node<'tree>>,
+) {
+    run.clear();
+    if matches!(comments, DocComments::None) {
+        return;
+    }
+    let mut anchor = node;
+    for _ in 0..=MAX_DOC_WRAPPERS {
+        let mut below = anchor;
+        let mut previous = anchor.prev_named_sibling();
+        while let Some(sibling) = previous {
+            if below.start_position().row > last_row(sibling) + 1 {
+                return;
+            }
+            let kind = sibling.kind();
+            if kind.contains("comment") {
+                if run.len() >= MAX_DOC_COMMENTS || trails_code(sibling, bytes) {
+                    return;
+                }
+                if comments.documents(sibling, bytes) {
+                    run.push(sibling);
+                }
+            } else if !ANNOTATION_KINDS
+                .iter()
+                .any(|annotation| kind.contains(annotation))
+            {
+                return;
+            }
+            below = sibling;
+            previous = sibling.prev_named_sibling();
+        }
+        if !run.is_empty() {
+            return;
+        }
+        match anchor.parent() {
+            Some(parent) if DOC_WRAPPERS.contains(&parent.kind()) => anchor = parent,
+            _ => return,
+        }
+    }
+}
+
+/// The last row holding the node's text. A line comment that owns its newline ends at column 0 of
+/// the row below.
+fn last_row(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row - 1
+    } else {
+        end.row
+    }
+}
+
+fn trails_code(comment: Node<'_>, bytes: &[u8]) -> bool {
+    bytes[..comment.start_byte()]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|byte| !byte.is_ascii_whitespace())
+}
+
+/// Documentation lines on their way to one rendered body, at most [`MAX_DOCUMENTATION_LINES`].
+#[derive(Default)]
+struct DocText<'a> {
+    /// Each line, and whether it shares the indentation removed from its neighbours. The first line
+    /// of a block sits beside its opener, so it is trimmed alone instead.
+    lines: Vec<(&'a str, bool)>,
+    truncated: bool,
+}
+
+impl<'a> DocText<'a> {
+    /// Adds a line, and returns whether there is room for another.
+    fn push(&mut self, line: &'a str, indented: bool) -> bool {
+        if self.lines.len() >= MAX_DOCUMENTATION_LINES {
+            self.truncated = true;
+            return false;
+        }
+        if !self.lines.is_empty() || !line.trim().is_empty() {
+            self.lines.push((line, indented));
+        }
+        true
+    }
+
+    /// Adds a comment node's text with its markers stripped, and returns whether there is room for
+    /// another.
+    fn comment(&mut self, text: &'a str) -> bool {
+        let text = text.trim();
+        if let Some(body) = text.strip_prefix("/*") {
+            let body = body.strip_suffix("*/").unwrap_or(body);
+            return self.block(
+                body.trim_start_matches(['*', '!']).trim_end_matches('*'),
+                true,
+            );
+        }
+        text.lines().all(|line| {
+            let line = line.trim_start();
+            let content = LINE_COMMENT_MARKERS
+                .iter()
+                .find_map(|marker| line.strip_prefix(marker))
+                .unwrap_or(line);
+            self.push(content, true)
+        })
+    }
+
+    /// Adds a block comment's or a docstring's body. A block comment's continuation lines may open
+    /// with a `*` gutter, which is dropped.
+    fn block(&mut self, body: &'a str, starred: bool) -> bool {
+        let mut lines = body.lines();
+        if let Some(first) = lines.next()
+            && !self.push(first.trim(), false)
+        {
+            return false;
+        }
+        lines.all(|line| {
+            let content = starred
+                .then(|| line.trim_start().strip_prefix('*'))
+                .flatten()
+                .unwrap_or(line);
+            self.push(content, true)
+        })
+    }
+
+    /// Joins the lines as Markdown, without their shared indentation, cut at `maximum` bytes.
+    fn render(mut self, maximum: usize) -> Option<String> {
+        while self
+            .lines
+            .last()
+            .is_some_and(|(line, _)| line.trim().is_empty())
+        {
+            self.lines.pop();
+        }
+        if self.lines.is_empty() {
+            return None;
+        }
+        let indentation = self
+            .lines
+            .iter()
+            .filter(|(line, indented)| *indented && !line.trim().is_empty())
+            .map(|(line, _)| line.len() - line.trim_start_matches(INDENTATION).len())
+            .min()
+            .unwrap_or(0);
+        let mut rendered = String::new();
+        for (index, &(line, indented)) in self.lines.iter().enumerate() {
+            let line = if indented {
+                line.get(indentation..).unwrap_or_default().trim_end()
+            } else {
+                line.trim()
+            };
+            if index > 0 {
+                rendered.push('\n');
+            }
+            let room = maximum.saturating_sub(rendered.len());
+            if line.len() > room {
+                let mut cut = room;
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                rendered.push_str(&line[..cut]);
+                rendered.push(TRUNCATION_MARK);
+                return Some(rendered);
+            }
+            rendered.push_str(line);
+        }
+        if self.truncated {
+            rendered.push(TRUNCATION_MARK);
+        }
+        Some(rendered)
+    }
 }
 
 /// Node kinds that introduce a branch, for cyclomatic complexity.
@@ -1149,6 +1595,219 @@ fn branchy(value: u32) -> u32 {
             .expect("import");
         assert_eq!(import.kind, ReferenceKind::Import);
         assert_eq!(import.qualifier.as_deref(), Some("std"));
+    }
+
+    #[test_case(Language::Rust, "fn a() { let x = 1 }", ";" ; "rust_statement_without_semicolon")]
+    #[test_case(Language::Go, "package p\nfunc a() { b(1 }\n", ")" ; "go_unclosed_call")]
+    fn a_missing_token_is_reported_zero_width_by_name(
+        language: Language,
+        source: &str,
+        missing: &str,
+    ) {
+        let facts = facts(source, language);
+        assert!(facts.parse_error);
+        let error = facts
+            .syntax_errors
+            .iter()
+            .find(|error| matches!(&error.kind, SyntaxErrorKind::Missing { .. }))
+            .unwrap_or_else(|| panic!("no MISSING node in {:?}", facts.syntax_errors));
+        assert_eq!(
+            error.kind,
+            SyntaxErrorKind::Missing {
+                what: missing.to_owned()
+            }
+        );
+        assert_eq!(error.kind.to_string(), format!("missing `{missing}`"));
+        assert!(error.span.is_empty());
+    }
+
+    #[test]
+    fn an_error_node_is_reported_with_its_span_and_line() {
+        const SOURCE: &str = "fn ok() {}\nfn broken() { let = ; }\n";
+        let facts = facts(SOURCE, Language::Rust);
+        assert!(facts.parse_error);
+        let error = facts
+            .syntax_errors
+            .iter()
+            .find(|error| error.kind == SyntaxErrorKind::Error)
+            .unwrap_or_else(|| panic!("no ERROR node in {:?}", facts.syntax_errors));
+        assert_eq!(error.line, 2);
+        assert!(!error.span.is_empty());
+        assert!(SOURCE[error.span.start..error.span.end].contains('='));
+    }
+
+    #[test]
+    fn a_clean_file_has_no_syntax_errors() {
+        let facts = facts("fn a() { let x = 1; }", Language::Rust);
+        assert!(!facts.parse_error);
+        assert!(facts.syntax_errors.is_empty());
+        assert!(!facts.syntax_errors_truncated);
+    }
+
+    #[test]
+    fn syntax_errors_stop_at_the_ceiling_and_say_so() {
+        let source = "fn a() { let x = 1 }\n".repeat(8);
+        let facts = extract(
+            &source,
+            Language::Rust,
+            ExtractLimits {
+                max_syntax_errors_per_file: 2,
+                ..ExtractLimits::default()
+            },
+        )
+        .expect("parses");
+        assert_eq!(facts.syntax_errors.len(), 2);
+        assert!(facts.syntax_errors_truncated);
+        assert!(facts.parse_error);
+    }
+
+    #[test_case(Language::Rust, "fn c(v: V) { v.render(); }", "render", "v" ; "rust_member_call")]
+    #[test_case(Language::Rust, "fn c() { crate::ui::Widget::open(); }", "open", "crate" ; "rust_path_call")]
+    #[test_case(Language::Python, "def c(obj):\n    obj.render()\n", "render", "obj" ; "python_member_call")]
+    #[test_case(Language::TypeScript, "function c(o: O) { o.render(); }", "render", "o" ; "typescript_member_call")]
+    fn a_reference_records_where_its_name_is_not_only_where_it_starts(
+        language: Language,
+        source: &str,
+        name: &str,
+        start: &str,
+    ) {
+        let facts = facts(source, language);
+        let reference = facts
+            .references
+            .iter()
+            .find(|reference| reference.name == name)
+            .expect("reference");
+        assert_eq!(
+            &source[reference.name_span.start..reference.name_span.end],
+            name
+        );
+        assert!(source[reference.byte..].starts_with(start));
+    }
+
+    #[test]
+    fn a_definition_records_its_name_span() {
+        const SOURCE: &str = "struct W;\nimpl W { pub fn render(&self) {} }";
+        let facts = facts(SOURCE, Language::Rust);
+        for definition in &facts.definitions {
+            assert_eq!(
+                &SOURCE[definition.name_span.start..definition.name_span.end],
+                definition.name
+            );
+        }
+    }
+
+    #[test_case(Language::Rust, "pub fn add(a: u32,\n        b: u32) -> u32 { a + b }", "add", "pub fn add(a: u32, b: u32) -> u32" ; "rust_multiline_function")]
+    #[test_case(Language::Rust, "pub struct Widget<T> { value: T }", "Widget", "pub struct Widget<T>" ; "rust_struct")]
+    #[test_case(Language::Rust, "const LIMIT: usize = 4;\n", "LIMIT", "const LIMIT: usize = 4;" ; "rust_const_without_body")]
+    #[test_case(Language::Python, "def area(w, h):\n    return w * h\n", "area", "def area(w, h):" ; "python_function")]
+    #[test_case(Language::Go, "package p\nfunc Area(w, h int) int {\n\treturn w * h\n}\n", "Area", "func Area(w, h int) int" ; "go_function")]
+    #[test_case(Language::TypeScript, "class Shape extends Base {\n  area(): number { return 1; }\n}\n", "area", "area(): number" ; "typescript_method")]
+    fn a_definition_records_its_signature_up_to_the_body(
+        language: Language,
+        source: &str,
+        name: &str,
+        signature: &str,
+    ) {
+        let facts = facts(source, language);
+        let definition = facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .expect("definition");
+        assert_eq!(definition.signature.as_deref(), Some(signature));
+    }
+
+    #[test]
+    fn a_long_signature_is_cut_on_a_character_boundary_and_marked() {
+        const MAXIMUM: usize = 8;
+        let facts = extract(
+            "fn größe_berechnen(eingabe: u32) -> u32 { eingabe }",
+            Language::Rust,
+            ExtractLimits {
+                max_signature_bytes: MAXIMUM,
+                ..ExtractLimits::default()
+            },
+        )
+        .expect("parses");
+        let signature = facts.definitions[0]
+            .signature
+            .as_deref()
+            .expect("signature");
+        let kept = signature
+            .strip_suffix(TRUNCATION_MARK)
+            .expect("a cut signature ends in the mark");
+        assert_eq!(kept, "fn grö");
+    }
+
+    fn documentation_of(facts: &FileFacts, name: &str) -> Option<String> {
+        facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .expect("definition")
+            .documentation
+            .clone()
+    }
+
+    #[test_case(Language::Rust, "/// Adds two numbers.\n///\n/// Returns the sum.\n#[inline]\n#[must_use]\npub fn add(a: u32, b: u32) -> u32 { a + b }\n", "add", Some("Adds two numbers.\n\nReturns the sum.") ; "rust_line_doc_over_attributes")]
+    #[test_case(Language::Rust, "/** Block doc. */\nstruct Widget;\n", "Widget", Some("Block doc.") ; "rust_block_doc")]
+    #[test_case(Language::Rust, "impl W {\n    /// Draws it.\n    ///\n    ///     indented code\n    fn draw(&self) {}\n}\n", "draw", Some("Draws it.\n\n    indented code") ; "rust_method_keeps_relative_indentation")]
+    #[test_case(Language::Rust, "// Not documentation.\nfn plain() {}\n", "plain", None ; "rust_plain_comment")]
+    #[test_case(Language::Rust, "//// Not documentation either.\nfn banner() {}\n", "banner", None ; "rust_quadruple_slash")]
+    #[test_case(Language::Rust, "//! Module docs.\nfn first() {}\n", "first", None ; "rust_inner_doc")]
+    #[test_case(Language::Rust, "/// Orphaned.\n\nfn later() {}\n", "later", None ; "rust_blank_line_gap")]
+    #[test_case(Language::Rust, "/// Kept.\n// note\nfn noted() {}\n", "noted", Some("Kept.") ; "rust_plain_comment_inside_run")]
+    #[test_case(Language::TypeScript, "/**\n * Builds a widget.\n * @param name The name.\n */\nexport function build(name: string) {}\n", "build", Some("Builds a widget.\n@param name The name.") ; "typescript_jsdoc_on_export")]
+    #[test_case(Language::TypeScript, "/** Doubles it. */\nexport const double = (value: number) => value * 2;\n", "double", Some("Doubles it.") ; "typescript_exported_arrow")]
+    #[test_case(Language::JavaScript, "// Not JSDoc.\nfunction plain() {}\n", "plain", None ; "javascript_plain_comment")]
+    #[test_case(Language::Python, "def area(w, h):\n    \"\"\"Computes the area.\n\n    Width times height.\n    \"\"\"\n    return w * h\n", "area", Some("Computes the area.\n\nWidth times height.") ; "python_docstring")]
+    #[test_case(Language::Python, "class Shape:\n    '''A shape.'''\n", "Shape", Some("A shape.") ; "python_class_docstring")]
+    #[test_case(Language::Python, "# Squares it.\n@cache\ndef square(x):\n    return x * x\n", "square", Some("Squares it.") ; "python_comment_over_decorator")]
+    #[test_case(Language::Java, "class W {\n  /**\n   * Renders the widget.\n   */\n  @Override\n  public void render() {}\n}\n", "render", Some("Renders the widget.") ; "java_javadoc_over_annotation")]
+    #[test_case(Language::CSharp, "class W {\n  /// <summary>Renders.</summary>\n  public void Render() {}\n}\n", "Render", Some("<summary>Renders.</summary>") ; "csharp_xml_doc")]
+    #[test_case(Language::Go, "package p\n\n// Area computes the area.\nfunc Area() int { return 1 }\n", "Area", Some("Area computes the area.") ; "go_comment")]
+    #[test_case(Language::Go, "package p\n\nvar a = 1 // trailing\nfunc b() {}\n", "b", None ; "go_trailing_comment")]
+    #[test_case(Language::Ruby, "# Greets.\ndef greet\nend\n", "greet", Some("Greets.") ; "ruby_hash_comment")]
+    fn a_definition_records_the_documentation_above_it(
+        language: Language,
+        source: &str,
+        name: &str,
+        expected: Option<&str>,
+    ) {
+        let facts = facts(source, language);
+        assert!(!facts.parse_error);
+        assert_eq!(documentation_of(&facts, name).as_deref(), expected);
+    }
+
+    #[test]
+    fn long_documentation_is_cut_at_the_byte_limit_and_marked() {
+        const MAXIMUM: usize = 12;
+        let facts = extract(
+            "/// Größe berechnen, sorgfältig.\nfn size() {}\n",
+            Language::Rust,
+            ExtractLimits {
+                max_documentation_bytes: MAXIMUM,
+                ..ExtractLimits::default()
+            },
+        )
+        .expect("parses");
+        let documentation = documentation_of(&facts, "size").expect("documentation");
+        assert_eq!(documentation, format!("Größe bere{TRUNCATION_MARK}"));
+    }
+
+    #[test]
+    fn long_documentation_keeps_its_opening_lines() {
+        let source = format!(
+            "{}fn verbose() {{}}\n",
+            (0..MAX_DOCUMENTATION_LINES * 2)
+                .map(|line| format!("/// line {line}\n"))
+                .collect::<String>()
+        );
+        let documentation =
+            documentation_of(&facts(&source, Language::Rust), "verbose").expect("documentation");
+        assert!(documentation.starts_with("line 0\nline 1\n"));
+        assert_eq!(documentation.lines().count(), MAX_DOCUMENTATION_LINES);
+        assert!(documentation.ends_with(TRUNCATION_MARK));
     }
 
     #[test]

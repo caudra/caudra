@@ -1,0 +1,32 @@
+[package]
+name = "caudra-code-intel"
+description = "Caudra's process-wide code intelligence hub: one watched index per project root, shared by the web editor and agents."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+caudra-files.workspace = true
+flume.workspace = true
+serde.workspace = true
+smol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+workcell-code-intel.workspace = true
+workcell-mcp-files.workspace = true
+workcell-mcp-source-code-graph.workspace = true
+workcell-source-code-graph.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+test-case.workspace = true
+
+[lints]
+workspace = true

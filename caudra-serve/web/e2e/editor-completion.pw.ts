@@ -36,7 +36,20 @@ async function openEditor(page: Page) {
   return editor
 }
 
-test("Ctrl+Space completes a word from the file, and typing never opens the list", async ({ page }) => {
+test("completion opens while typing by default", async ({ page }) => {
+  const editor = await openEditor(page)
+  await expect(page.locator(".cm-gutter-lint")).toBeVisible()
+  await editor.locator(".cm-line").last().click()
+  await page.keyboard.type("zeb")
+  await expect(page.locator(COMPLETIONS).getByRole("option", { name: WORD, exact: false }).first()).toBeVisible()
+  await editor.press("Escape")
+  await editor.press("Tab")
+  await expect(editor.locator(".cm-line").last()).toContainText("zeb")
+  expect(await page.evaluate(() => (window as unknown as CspWindow).violations)).toEqual([])
+})
+
+test("the manual setting keeps Ctrl+Space completion without opening while typing", async ({ page, isMobile }) => {
+  await page.addInitScript(() => localStorage.setItem("caudra-editor-auto-completion", "off"))
   const editor = await openEditor(page)
   const list = page.locator(COMPLETIONS)
   await editor.locator(".cm-line").last().click()
@@ -44,12 +57,13 @@ test("Ctrl+Space completes a word from the file, and typing never opens the list
   await expect(list).toHaveCount(0)
 
   await editor.press("Control+Space")
-  const option = list.getByRole("option", { name: WORD })
+  const option = list.getByRole("option", { name: WORD, exact: false }).first()
   await expect(option).toBeVisible()
   const box = (await option.boundingBox())!
   expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest(".cm-tooltip-autocomplete") !== null, { x: box.x + box.width / 2, y: box.y + box.height / 2 })).toBe(true)
 
-  await editor.press("Enter")
+  if (isMobile) await option.tap()
+  else await option.click()
   await expect(list).toHaveCount(0)
   await expect.poll(() => editor.locator(".cm-line").last().textContent()).toBe(WORD)
   await editor.press("Enter")

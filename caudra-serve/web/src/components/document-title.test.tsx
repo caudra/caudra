@@ -71,7 +71,7 @@ async function mount(store: AppStore, needing = 0) {
 }
 
 function editedFile(draft: string): Document {
-  return { path: PATH, snapshot: { kind: "text", contents: "saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
+  return { path: PATH, snapshot: { kind: "text", contents: "saved", hash: "h1" }, draft, revision: 0, saving: false, issue: null, error: null }
 }
 
 test("a focused chat names its session and directory after the count", async () => {

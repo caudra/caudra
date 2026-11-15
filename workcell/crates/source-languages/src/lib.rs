@@ -23,8 +23,8 @@ use tree_sitter::Query;
 
 /// A language Workcell can parse.
 ///
-/// Bazel's three file shapes and TypeScript/JavaScript are separate variants even though each pair
-/// shares a grammar: detection has to name what it found, and the config lanes need to be
+/// Bazel's three file shapes share a grammar and are separate variants anyway, as are TSX and
+/// JavaScript: detection has to name what it found, and the config lanes need to be
 /// distinguishable from the code lanes when resolution asks whether two symbols can refer to each
 /// other.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -32,6 +32,7 @@ pub enum Language {
     Rust,
     Python,
     TypeScript,
+    Tsx,
     JavaScript,
     Gleam,
     Go,
@@ -95,6 +96,7 @@ pub const ALL: &[Language] = &[
     Language::Rust,
     Language::Python,
     Language::TypeScript,
+    Language::Tsx,
     Language::JavaScript,
     Language::Gleam,
     Language::Go,
@@ -190,7 +192,8 @@ impl Language {
         let language = match extension {
             "rs" => Self::Rust,
             "py" | "pyi" => Self::Python,
-            "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
+            "ts" | "mts" | "cts" => Self::TypeScript,
+            "tsx" => Self::Tsx,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
             "gleam" => Self::Gleam,
             "go" => Self::Go,
@@ -240,6 +243,7 @@ impl Language {
             Self::Rust => "rust",
             Self::Python => "python",
             Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
             Self::JavaScript => "javascript",
             Self::Gleam => "gleam",
             Self::Go => "go",
@@ -282,9 +286,10 @@ impl Language {
 
     /// The tree-sitter grammar for this language.
     ///
-    /// JavaScript is deliberately parsed with the TypeScript grammar: it is a superset for every
-    /// construct extraction cares about, and using one grammar keeps a `.js` and a `.ts` file
-    /// producing the same node kinds, which is what lets them share one tags query.
+    /// TSX and JavaScript are parsed with the TSX grammar, which reads JSX. Plain TypeScript keeps
+    /// the TypeScript grammar because TSX cannot read a `<Type>value` assertion. Both grammars
+    /// produce the same node kinds for every construct extraction cares about, so all three share
+    /// one tags query, compiled against each grammar.
     ///
     /// CUDA's grammar is generated as an extension of C++'s, so it shares the C++ tags query. It
     /// adds the execution-space and memory-space keywords and parses a `kernel<<<grid, block>>>(…)`
@@ -297,9 +302,8 @@ impl Language {
         match self {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::TypeScript | Self::JavaScript => {
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-            }
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx | Self::JavaScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Self::Gleam => tree_sitter_gleam::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
             Self::Html => tree_sitter_html::LANGUAGE.into(),
@@ -346,6 +350,7 @@ impl Language {
             Self::Rust
             | Self::Python
             | Self::TypeScript
+            | Self::Tsx
             | Self::JavaScript
             | Self::Gleam
             | Self::Go
@@ -385,8 +390,8 @@ impl Language {
 
     /// Whether a reference written in `self` may resolve to a definition written in `other`.
     ///
-    /// Same-language is always compatible. TypeScript and JavaScript are mutually compatible
-    /// because they share a grammar, a module system, and in practice a single project. C, C++,
+    /// Same-language is always compatible. TypeScript, TSX, and JavaScript are mutually compatible
+    /// because they share a module system and in practice a single project. C, C++,
     /// CUDA, and Objective-C are mutually compatible as well: they link into one symbol namespace,
     /// and every `.h` parses as C++, so a `.c`, `.cu`, or `.m` definition has to resolve against the
     /// prototype its header declares. Everything else is refused: a YAML key named `deploy` and a
@@ -397,8 +402,8 @@ impl Language {
         matches!(
             (self, other),
             (
-                Self::TypeScript | Self::JavaScript,
-                Self::TypeScript | Self::JavaScript
+                Self::TypeScript | Self::Tsx | Self::JavaScript,
+                Self::TypeScript | Self::Tsx | Self::JavaScript
             )
         ) || matches!(
             (self, other),
@@ -565,6 +570,26 @@ mod tests {
     fn typescript_and_javascript_resolve_each_other() {
         assert!(Language::TypeScript.compatible_with(Language::JavaScript));
         assert!(Language::JavaScript.compatible_with(Language::TypeScript));
+        assert!(Language::Tsx.compatible_with(Language::TypeScript));
+        assert!(Language::TypeScript.compatible_with(Language::Tsx));
         assert!(Language::BazelBuild.compatible_with(Language::BazelBzl));
+    }
+
+    #[test_case("view.tsx", "export const View = () => <div className=\"a\">{1}</div>;\n" ; "jsx in tsx")]
+    #[test_case("view.jsx", "export const View = () => <div className=\"a\">{1}</div>;\n" ; "jsx in jsx")]
+    #[test_case("view.js", "export const View = () => <div className=\"a\">{1}</div>;\n" ; "jsx in js")]
+    #[test_case("cast.ts", "const width = <number>value;\n" ; "angle bracket assertion in ts")]
+    fn each_extension_parses_with_a_grammar_that_accepts_its_syntax(path: &str, source: &str) {
+        let language = Language::from_path(Path::new(path)).expect("supported extension");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&language.grammar())
+            .expect("grammar loads");
+        let tree = parser.parse(source, None).expect("source parses");
+        assert!(
+            !tree.root_node().has_error(),
+            "{path}: {}",
+            tree.root_node().to_sexp()
+        );
     }
 }

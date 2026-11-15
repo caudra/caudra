@@ -97,6 +97,7 @@ members = [
   "caudra-agent",
   "caudra-automation",
   "caudra-browser",
+  "caudra-code-intel",
   "caudra-config",
   "caudra-decision",
   "caudra-sandbox",
@@ -130,6 +131,7 @@ members = [
   "caudra-workflow",
   "workcell",
   "workcell/crates/source-code-graph",
+  "workcell/crates/code-intel",
   "workcell/crates/environment",
   "workcell/crates/js-runtime",
   "workcell/crates/mcp-code",
@@ -173,6 +175,7 @@ proc-macro2 = "1"
 caudra-agent = { path = "caudra-agent" }
 caudra-acp = { path = "caudra-acp" }
 caudra-browser = { path = "caudra-browser" }
+caudra-code-intel = { path = "caudra-code-intel" }
 caudra-config = { path = "caudra-config" }
 caudra-decision = { path = "caudra-decision" }
 caudra-sandbox = { path = "caudra-sandbox" }
@@ -206,6 +209,7 @@ caudra-workspace = { path = "caudra-workspace" }
 caudra-workflow = { path = "caudra-workflow" }
 workcell = { path = "workcell/crates/workcell", default-features = false }
 workcell-source-code-graph = { path = "workcell/crates/source-code-graph", default-features = false }
+workcell-code-intel = { path = "workcell/crates/code-intel" }
 workcell-environment = { path = "workcell/crates/environment", default-features = false }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
 workcell-js-runtime = { path = "workcell/crates/js-runtime" }

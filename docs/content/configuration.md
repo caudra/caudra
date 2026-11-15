@@ -432,7 +432,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `bash` | 5 | `shell` |
 | `code` | 5 | `code` |
 | `task` | 12 | `task`, `task_control` |
-| `index` | 3 | `file_index`, `source_code_context`, `source_code_refs` |
+| `index` | 3 | `file_index`, `source_code_context`, `source_code_refs`, `code_intel` |
 | `grep` | 3 | `file_grep`, `file_glob` |
 | `read` | 3 | `file_read` |
 | `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan` |
@@ -722,6 +722,17 @@ Every field also has an environment variable, shown in the Env column, and the v
 | `directory` | string | `<data dir>/worktrees` | Where git-created worktrees go, as `<directory>/<repository>/<branch>`. A leading `~/` is your home directory |
 
 Inside a Herdr pane, `auto` asks Herdr to create and remove worktrees, so each one opens as a grouped Herdr workspace. Inside an Orca terminal, `auto` asks Orca, so each one appears in Orca's worktree list. `directory` applies only to worktrees git creates. See [Worktrees](/docs/worktrees/) for what `/worktree` does with each backend.
+
+### `[code_intel]`
+
+| Field | Type | Default | Min | Max | Description |
+|-------|------|---------|-----|-----|-------------|
+| `web` | bool | `true` | - | - | Syntax diagnostics, completion, hover and navigation in the editor of `caudra serve` |
+| `edit_feedback` | string | `off` | - | - | What `file_write`, `file_edit` and `file_apply_patch` tell the model about the code they changed, in local sessions: `syntax` reports the syntax errors an edit introduced, and `symbols` also the definitions it added, removed or changed |
+| `tool` | bool | `false` | - | - | Give the model the read-only `code_intel` tool in local sessions: diagnostics, definitions, references, hover and symbol search |
+| `max_files` | usize | `20000` | 1 | 200000 | Most source files to index per project. Past it, Caudra indexes part of the project and reports the coverage as incomplete |
+
+Code intelligence is built in and runs on this machine. It parses each file for syntax errors and matches definitions and references by name, without a language server. It stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote workspaces and sandboxes. See [Code intelligence](/docs/code-intelligence/).
 
 ### `[images]`
 

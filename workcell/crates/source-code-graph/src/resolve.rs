@@ -9,7 +9,10 @@
 //! What is not acceptable is a false edge that looks like a certain one, so every approximation
 //! here is either bounded by a rule that makes it sound, or disclosed.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use workcell_source_languages::{Language, ReferenceKind, SymbolKind};
 
@@ -430,19 +433,37 @@ impl NameIndex {
     }
 }
 
-/// What the tree says about Rust scopes, for the qualified-call and outside-import rules.
-struct RustScope<'facts> {
-    /// Every struct, enum, union, alias and trait name, and every `impl` self type.
-    types: HashSet<&'facts str>,
-    /// Inline `mod` names, and every file stem and directory a `.rs` path passes through, with
-    /// `-` read as `_` the way Cargo names a crate after its directory.
-    modules: HashSet<String>,
-    /// `(file, name)` for every name a file's `use` brings in from outside the crate.
-    outside_imports: HashSet<(FileId, &'facts str)>,
+/// A set of names read from one fact table, and from the wider tree it was drawn from, if any.
+struct Names(Vec<Arc<HashSet<String>>>);
+
+impl Names {
+    fn layered(own: HashSet<String>, wider: Option<&Self>) -> Self {
+        let mut layers = vec![Arc::new(own)];
+        layers.extend(wider.into_iter().flat_map(|wider| wider.0.iter().cloned()));
+        Self(layers)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|layer| layer.contains(name))
+    }
 }
 
-impl<'facts> RustScope<'facts> {
-    fn build(facts: &'facts Facts) -> Self {
+/// What the tree says about Rust scopes, for the qualified-call and outside-import rules.
+///
+/// Owns its strings rather than borrowing the facts, so a [`Resolver`] can live beside them.
+struct RustScope {
+    /// Every struct, enum, union, alias and trait name, and every `impl` self type.
+    types: Names,
+    /// Inline `mod` names, and every file stem and directory a `.rs` path passes through, with
+    /// `-` read as `_` the way Cargo names a crate after its directory.
+    modules: Names,
+    /// For every name some file's `use` brings in from outside the crate, those files, ascending.
+    outside_imports: HashMap<String, Vec<FileId>>,
+}
+
+impl RustScope {
+    /// `wider` is the scope of the tree `facts` were drawn from, whose types and modules also count.
+    fn build(facts: &Facts, wider: Option<&Self>) -> Self {
         let is_rust = |file: FileId| {
             facts
                 .file(file)
@@ -450,22 +471,25 @@ impl<'facts> RustScope<'facts> {
         };
         let mut types = HashSet::new();
         let mut modules = HashSet::new();
+        let mut add_type = |name: &str| {
+            if !types.contains(name) {
+                types.insert(name.to_owned());
+            }
+        };
         for definition in facts
             .definitions
             .iter()
             .filter(|definition| is_rust(definition.file))
         {
             match definition.kind {
-                SymbolKind::Class | SymbolKind::Interface => {
-                    types.insert(definition.name.as_str());
-                }
+                SymbolKind::Class | SymbolKind::Interface => add_type(&definition.name),
                 SymbolKind::Module => {
                     modules.insert(definition.name.clone());
                 }
                 _ => {}
             }
             if let Some(owner) = &definition.owner {
-                types.insert(owner.as_str());
+                add_type(owner);
             }
         }
         for file in facts
@@ -480,20 +504,34 @@ impl<'facts> RustScope<'facts> {
         }
 
         let mut scope = Self {
-            types,
-            modules,
-            outside_imports: HashSet::new(),
+            types: Names::layered(types, wider.map(|wider| &wider.types)),
+            modules: Names::layered(modules, wider.map(|wider| &wider.modules)),
+            outside_imports: HashMap::new(),
         };
-        scope.outside_imports = facts
+        let mut outside_imports: HashMap<String, Vec<FileId>> = HashMap::new();
+        for reference in facts
             .references
             .iter()
             .filter(|reference| reference.kind == ReferenceKind::Import && is_rust(reference.file))
-            .filter_map(|reference| {
-                let root = reference.qualifier.as_deref()?;
-                (!scope.reaches_this_tree(root))
-                    .then_some((reference.file, reference.name.as_str()))
-            })
-            .collect();
+        {
+            let Some(root) = reference.qualifier.as_deref() else {
+                continue;
+            };
+            if scope.reaches_this_tree(root) {
+                continue;
+            }
+            match outside_imports.get_mut(reference.name.as_str()) {
+                Some(files) => files.push(reference.file),
+                None => {
+                    outside_imports.insert(reference.name.clone(), vec![reference.file]);
+                }
+            }
+        }
+        for files in outside_imports.values_mut() {
+            files.sort_unstable();
+            files.dedup();
+        }
+        scope.outside_imports = outside_imports;
         scope
     }
 
@@ -515,24 +553,108 @@ impl<'facts> RustScope<'facts> {
     }
 
     fn imported_from_outside(&self, file: FileId, name: &str) -> bool {
-        self.outside_imports.contains(&(file, name))
+        self.outside_imports
+            .get(name)
+            .is_some_and(|files| files.binary_search(&file).is_ok())
     }
 }
 
-/// A definition a reference was bound to, and whether anything beyond its name supports it.
-struct Target {
-    node: NodeId,
-    /// False for a member call bound by name alone. Such an edge is listed but carries no rank.
-    proven: bool,
-}
-
-/// What resolution decided for one call reference.
-enum Selection {
-    Bound(ResolutionTier, Vec<Target>),
+/// What resolution decided for one reference.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Resolution {
+    /// Every candidate the chosen tier left, ascending. More than one is an ambiguity the resolver
+    /// does not break.
+    Bound {
+        tier: ResolutionTier,
+        targets: Vec<NodeId>,
+        /// A member call bound by its name alone: nothing in the calling file names the type that
+        /// owns a target. Such an edge is listed but carries no rank.
+        name_only: bool,
+    },
     /// The tree defines the name, but a scope rule showed none of those definitions is the target.
     Declined,
     /// The tree defines no compatible definition, or several it cannot choose between.
     Unresolved,
+}
+
+/// One reference that resolves to a given definition, from [`Resolver::references_to`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferenceMatch {
+    /// The index into [`Facts::references`].
+    pub reference: usize,
+    pub tier: ResolutionTier,
+    pub name_only: bool,
+}
+
+/// The name and scope indexes resolution reads, built once per fact table.
+///
+/// Owns everything it holds, so it can be kept beside the [`Facts`] it was built from. Every method
+/// must be given those same facts: node ids from another table would index unrelated symbols.
+pub struct Resolver {
+    names: NameIndex,
+    rust: RustScope,
+}
+
+impl Resolver {
+    #[must_use]
+    pub fn new(facts: &Facts) -> Self {
+        Self {
+            names: NameIndex::build(facts),
+            rust: RustScope::build(facts, None),
+        }
+    }
+
+    /// A resolver for `facts` drawn from part of the tree `tree` resolves: names bind only to
+    /// definitions in `facts`, while Rust types and modules count from the whole tree, so a
+    /// reference resolves as it would there whenever `facts` hold every definition of its name and
+    /// of its qualifier.
+    #[must_use]
+    pub fn within(facts: &Facts, tree: &Self) -> Self {
+        Self {
+            names: NameIndex::build(facts),
+            rust: RustScope::build(facts, Some(&tree.rust)),
+        }
+    }
+
+    /// Resolves one reference of any kind, at file scope or inside a definition.
+    ///
+    /// The scope rules were written for calls. A non-call reference goes through the same rules
+    /// with the call form its syntax gave it, so a type read as a bare name binds like a bare call.
+    #[must_use]
+    pub fn resolve_reference(&self, facts: &Facts, reference: &Reference) -> Resolution {
+        select(facts, &self.names, &self.rust, reference)
+    }
+
+    /// Every reference that resolves to `target`, of any kind, in [`Facts::references`] order.
+    ///
+    /// Scans the references that spell the target's name, so it costs one string comparison per
+    /// reference in the table.
+    #[must_use]
+    pub fn references_to(&self, facts: &Facts, target: NodeId) -> Vec<ReferenceMatch> {
+        let Some(definition) = facts.definition(target) else {
+            return Vec::new();
+        };
+        facts
+            .references
+            .iter()
+            .enumerate()
+            .filter(|(_, reference)| reference.name == definition.name)
+            .filter_map(
+                |(index, reference)| match self.resolve_reference(facts, reference) {
+                    Resolution::Bound {
+                        tier,
+                        targets,
+                        name_only,
+                    } if targets.binary_search(&target).is_ok() => Some(ReferenceMatch {
+                        reference: index,
+                        tier,
+                        name_only,
+                    }),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
 }
 
 /// Per-edge accumulation, before the weight formula runs.
@@ -553,8 +675,7 @@ struct Accumulated {
 /// edge from one would inflate every ranking.
 #[must_use]
 pub fn resolve(facts: &Facts) -> Graph {
-    let index = NameIndex::build(facts);
-    let rust = RustScope::build(facts);
+    let resolver = Resolver::new(facts);
     let node_count = facts.definitions.len();
     let mut diagnostics = ResolutionDiagnostics::default();
 
@@ -572,9 +693,13 @@ pub fn resolve(facts: &Facts) -> Graph {
             // it is simply not an edge between two symbols.
             continue;
         };
-        let (tier, targets) = match select(facts, &index, &rust, reference, source) {
-            Selection::Bound(tier, targets) => (tier, targets),
-            Selection::Declined => {
+        let (tier, targets, name_only) = match resolver.resolve_reference(facts, reference) {
+            Resolution::Bound {
+                tier,
+                targets,
+                name_only,
+            } => (tier, targets, name_only),
+            Resolution::Declined => {
                 diagnostics.declined += 1;
                 *diagnostics
                     .declined_by_name
@@ -582,7 +707,7 @@ pub fn resolve(facts: &Facts) -> Graph {
                     .or_default() += 1;
                 continue;
             }
-            Selection::Unresolved => {
+            Resolution::Unresolved => {
                 diagnostics.unresolved += 1;
                 continue;
             }
@@ -595,7 +720,7 @@ pub fn resolve(facts: &Facts) -> Graph {
         }
 
         let mut confidence = tier.confidence();
-        if index.candidates(&reference.name).len() >= OVER_COMMON_DEFINITIONS {
+        if resolver.names.candidates(&reference.name).len() >= OVER_COMMON_DEFINITIONS {
             confidence *= OVER_COMMON_DEBOOST;
         }
         if reference.name.starts_with('_') {
@@ -610,20 +735,20 @@ pub fn resolve(facts: &Facts) -> Graph {
         let contribution = confidence / split as f64;
 
         for target in targets {
-            if target.node == source {
+            if target == source {
                 // A self-loop is a rank sink in the Google matrix: it inflates the recursive node
                 // and steals mass from everything it should be pointing at.
                 diagnostics.self_loops_dropped += 1;
                 continue;
             }
-            let entry = accumulator.entry((source, target.node)).or_default();
+            let entry = accumulator.entry((source, target)).or_default();
             entry.references += 1;
-            if target.proven {
+            if !name_only {
                 entry.confidence += contribution;
                 entry.proven += 1;
             }
             sites.push((
-                target.node,
+                target,
                 source,
                 CallSite {
                     file: reference.file,
@@ -650,7 +775,7 @@ fn is_method(definition: &Definition) -> bool {
 const fn bare_call_never_reaches_a_method(language: Language) -> bool {
     matches!(
         language,
-        Language::Go | Language::TypeScript | Language::JavaScript
+        Language::Go | Language::TypeScript | Language::Tsx | Language::JavaScript
     )
 }
 
@@ -658,15 +783,9 @@ const fn bare_call_never_reaches_a_method(language: Language) -> bool {
 ///
 /// If nothing matches at any tier the edge is dropped: no phantom node is ever invented for a name
 /// the tree does not define.
-fn select(
-    facts: &Facts,
-    index: &NameIndex,
-    rust: &RustScope<'_>,
-    reference: &Reference,
-    source: NodeId,
-) -> Selection {
+fn select(facts: &Facts, index: &NameIndex, rust: &RustScope, reference: &Reference) -> Resolution {
     let Some(referring_file) = facts.file(reference.file) else {
-        return Selection::Unresolved;
+        return Resolution::Unresolved;
     };
     // Same-language only. A YAML key and a Go function that share a spelling are not the same
     // symbol, and joining them manufactures an edge out of a coincidence.
@@ -681,11 +800,11 @@ fn select(
         })
         .collect();
     if compatible.is_empty() {
-        return Selection::Unresolved;
+        return Resolution::Unresolved;
     }
 
     if referring_file.language == Language::Rust {
-        return select_rust(facts, rust, reference, source, referring_file, compatible);
+        return select_rust(facts, rust, reference, referring_file, compatible);
     }
 
     let compatible = if reference.call_form == CallForm::Bare
@@ -693,13 +812,13 @@ fn select(
     {
         let free = free_functions(&compatible);
         if free.is_empty() {
-            return Selection::Declined;
+            return Resolution::Declined;
         }
         free
     } else {
         compatible
     };
-    if let Some(precise) = select_precise(facts, &compatible, reference, source) {
+    if let Some(precise) = select_precise(facts, &compatible, reference) {
         return bound(ResolutionTier::Precise, &precise, true);
     }
     ladder(facts, reference, referring_file, &compatible, true)
@@ -712,19 +831,19 @@ fn select(
 /// call a method, and a path call a member of the scope it spells.
 fn select_rust(
     facts: &Facts,
-    rust: &RustScope<'_>,
+    rust: &RustScope,
     reference: &Reference,
-    source: NodeId,
     referring_file: &SourceFile,
     compatible: Vec<&Definition>,
-) -> Selection {
-    let caller_owner = facts
-        .definition(source)
+) -> Resolution {
+    let caller_owner = reference
+        .enclosing
+        .and_then(|caller| facts.definition(caller))
         .and_then(|definition| definition.owner.as_deref());
     match reference.call_form {
         CallForm::Bare => {
             if rust.imported_from_outside(reference.file, &reference.name) {
-                return Selection::Declined;
+                return Resolution::Declined;
             }
             free_ladder(facts, reference, referring_file, &compatible)
         }
@@ -752,7 +871,7 @@ fn select_rust(
                 }
                 let methods = methods(&compatible);
                 if methods.is_empty() {
-                    return Selection::Declined;
+                    return Resolution::Declined;
                 }
                 return ladder(facts, reference, referring_file, &methods, true);
             }
@@ -760,7 +879,7 @@ fn select_rust(
                 return free_ladder(facts, reference, referring_file, &compatible);
             }
             if rust.imported_from_outside(reference.file, qualifier) {
-                return Selection::Declined;
+                return Resolution::Declined;
             }
             if rust.types.contains(qualifier) {
                 let owned = owned_by(&compatible, qualifier);
@@ -773,7 +892,7 @@ fn select_rust(
             }
             // `Vec::new()`, `Arc::clone(&x)`, `std::mem::take(..)`: the path names a scope this tree
             // does not define, or a type none of whose members carries this name.
-            Selection::Declined
+            Resolution::Declined
         }
     }
 }
@@ -790,10 +909,10 @@ fn select_rust_member(
     facts: &Facts,
     referring_file: &SourceFile,
     compatible: Vec<&Definition>,
-) -> Selection {
+) -> Resolution {
     let methods = methods(&compatible);
     if methods.is_empty() {
-        return Selection::Declined;
+        return Resolution::Declined;
     }
     if reference.receiver.as_deref() == Some(SELF_VALUE)
         && let Some(owner) = caller_owner
@@ -820,7 +939,7 @@ fn select_rust_member(
         .binary_search(&reference.name.as_str())
         .is_ok()
     {
-        return Selection::Declined;
+        return Resolution::Declined;
     }
     ladder(facts, reference, referring_file, &methods, false)
 }
@@ -855,25 +974,20 @@ fn free_ladder(
     reference: &Reference,
     referring_file: &SourceFile,
     candidates: &[&Definition],
-) -> Selection {
+) -> Resolution {
     let free = free_functions(candidates);
     if free.is_empty() {
-        return Selection::Declined;
+        return Resolution::Declined;
     }
     ladder(facts, reference, referring_file, &free, true)
 }
 
-fn bound(tier: ResolutionTier, chosen: &[&Definition], proven: bool) -> Selection {
-    Selection::Bound(
+fn bound(tier: ResolutionTier, chosen: &[&Definition], proven: bool) -> Resolution {
+    Resolution::Bound {
         tier,
-        chosen
-            .iter()
-            .map(|definition| Target {
-                node: definition.node,
-                proven,
-            })
-            .collect(),
-    )
+        targets: chosen.iter().map(|definition| definition.node).collect(),
+        name_only: !proven,
+    }
 }
 
 /// Same file, then same directory, then the single candidate anywhere.
@@ -883,7 +997,7 @@ fn ladder(
     referring_file: &SourceFile,
     candidates: &[&Definition],
     proven: bool,
-) -> Selection {
+) -> Resolution {
     let same_file: Vec<&Definition> = candidates
         .iter()
         .copied()
@@ -913,7 +1027,7 @@ fn ladder(
     // More than one same-language global definition and nothing to choose between them. Splitting
     // across every candidate in the tree would spray weight over unrelated files, so this is a
     // deliberate ambiguity: the reference is recorded as unresolved rather than guessed.
-    Selection::Unresolved
+    Resolution::Unresolved
 }
 
 /// The precise tiers for languages without Rust's scope rules: qualified forms whose syntax names
@@ -927,10 +1041,9 @@ fn select_precise<'facts>(
     facts: &Facts,
     compatible: &[&'facts Definition],
     reference: &Reference,
-    source: NodeId,
 ) -> Option<Vec<&'facts Definition>> {
     let qualifier = reference.qualifier.as_deref()?;
-    let source_file = facts.definition(source).map(|definition| definition.file)?;
+    let source_file = reference.file;
 
     // `Self::helper()` names a sibling in the same enclosing type, which is the same file by
     // construction. This is the one qualifier that is sound without cross-file knowledge.
@@ -1609,6 +1722,155 @@ mod tests {
         let (facts, graph) = graph_of(&[("a.rs", "fn leaf() {}\nfn caller() { leaf(); }")]);
         assert!(graph.dangling[node(&facts, "leaf") as usize]);
         assert!(!graph.dangling[node(&facts, "caller") as usize]);
+    }
+
+    fn reference_named<'facts>(facts: &'facts Facts, path: &str, name: &str) -> &'facts Reference {
+        facts
+            .references
+            .iter()
+            .find(|reference| {
+                reference.name == name
+                    && facts.file(reference.file).map(|file| file.path.as_str()) == Some(path)
+            })
+            .unwrap_or_else(|| panic!("no reference to {name} in {path}"))
+    }
+
+    #[test_case("app.py", "def helper():\n    pass\n\nhelper()\n" ; "python_module_scope")]
+    #[test_case("app.ts", "function helper() {}\nhelper();\n" ; "typescript_module_scope")]
+    fn a_file_scope_reference_resolves_without_a_caller(path: &str, source: &str) {
+        let (facts, graph) = graph_of(&[(path, source)]);
+        let reference = reference_named(&facts, path, "helper");
+        assert_eq!(reference.enclosing, None);
+        assert_eq!(
+            graph.edge_count(),
+            0,
+            "a file-scope call is still not an edge"
+        );
+        assert_eq!(
+            Resolver::new(&facts).resolve_reference(&facts, reference),
+            Resolution::Bound {
+                tier: ResolutionTier::SameFile,
+                targets: vec![node(&facts, "helper")],
+                name_only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_member_guess_resolves_as_name_only() {
+        let (facts, _) = graph_of(&[
+            (
+                "src/w.rs",
+                "pub struct Widget;\nimpl Widget { pub fn render(&self) {} }",
+            ),
+            ("src/c.rs", "fn caller(x: Thing) { x.render(); }"),
+        ]);
+        let reference = reference_named(&facts, "src/c.rs", "render");
+        assert_eq!(
+            Resolver::new(&facts).resolve_reference(&facts, reference),
+            Resolution::Bound {
+                tier: ResolutionTier::SameDirectory,
+                targets: vec![owned(&facts, "Widget", "render")],
+                name_only: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_resolver_within_a_tree_reads_the_trees_modules() {
+        let caller = (
+            "app/src/main.rs",
+            "use my_lib::helper;\nfn caller() { helper(); }",
+        );
+        let helper = ("vendor/helper.rs", "pub fn helper() {}");
+        let (tree, _) = graph_of(&[caller, helper, ("crates/my-lib/src/lib.rs", "")]);
+        let (part, _) = graph_of(&[caller, helper]);
+        let reference = reference_named(&part, caller.0, "helper");
+
+        assert_eq!(
+            Resolver::new(&part).resolve_reference(&part, reference),
+            Resolution::Declined
+        );
+        assert_eq!(
+            Resolver::within(&part, &Resolver::new(&tree)).resolve_reference(&part, reference),
+            Resolution::Bound {
+                tier: ResolutionTier::UniqueGlobal,
+                targets: vec![node(&part, "helper")],
+                name_only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn every_edge_the_graph_holds_is_what_the_public_resolver_answers() {
+        let files = [
+            ("src/lib.rs", include_str!("lib.rs")),
+            ("src/resolve.rs", include_str!("resolve.rs")),
+            ("src/extract.rs", include_str!("extract.rs")),
+            ("src/ingest.rs", include_str!("ingest.rs")),
+        ];
+        let (facts, graph) = graph_of(&files);
+        let resolver = Resolver::new(&facts);
+        for reference in &facts.references {
+            let (ReferenceKind::Call, Some(source)) = (reference.kind, reference.enclosing) else {
+                continue;
+            };
+            if let Resolution::Bound { targets, .. } = resolver.resolve_reference(&facts, reference)
+            {
+                for target in targets.into_iter().filter(|&target| target != source) {
+                    assert!(
+                        graph
+                            .call_sites(source, target)
+                            .iter()
+                            .any(|site| site.byte == reference.byte),
+                        "{} at line {} has no edge",
+                        reference.name,
+                        reference.line
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn references_to_finds_calls_at_any_scope_and_skips_other_targets() {
+        let (facts, _) = graph_of(&[
+            (
+                "src/a.py",
+                "def target():\n    pass\n\ndef caller():\n    target()\n\ntarget()\n",
+            ),
+            ("lib/b.py", "def target():\n    pass\n\ntarget()\n"),
+        ]);
+        let local = facts
+            .definitions
+            .iter()
+            .find(|definition| {
+                definition.name == "target" && facts.path_of(definition.node) == Some("src/a.py")
+            })
+            .expect("local target")
+            .node;
+        let matches = Resolver::new(&facts).references_to(&facts, local);
+        let lines: Vec<usize> = matches
+            .iter()
+            .map(|found| facts.references[found.reference].line)
+            .collect();
+        assert_eq!(lines, [5, 7]);
+        assert!(
+            matches
+                .iter()
+                .all(|found| found.tier == ResolutionTier::SameFile && !found.name_only)
+        );
+    }
+
+    #[test_case(0, None ; "before_the_name")]
+    #[test_case(4, Some("open") ; "at_the_name_start")]
+    #[test_case(8, Some("open") ; "just_past_the_name")]
+    fn reference_at_finds_the_name_under_an_offset(offset: usize, expected: Option<&str>) {
+        let (facts, _) = graph_of(&[("a.py", "obj.open()\n")]);
+        let found = facts
+            .reference_at(0, offset)
+            .map(|index| facts.references[index].name.as_str());
+        assert_eq!(found, expected);
     }
 
     #[test]

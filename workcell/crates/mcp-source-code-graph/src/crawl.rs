@@ -218,15 +218,7 @@ pub async fn crawl(
 
         // Re-authorized here rather than trusted from the listing. Enumeration and resolution are
         // separate decisions, and a path that appeared in a traversal is not thereby readable.
-        let resource = match group.inspect_path(&path, FileResourceAccess::Read).await {
-            Ok(resource) => resource,
-            Err(_) => {
-                crawled.skipped.push((path, CrawlSkip::Unreadable));
-                continue;
-            }
-        };
-
-        match read_source(&resource.path, limits.max_source_bytes) {
+        match read_confined(group, &path, limits.max_source_bytes).await {
             Ok(source) => {
                 crawled.bytes_read = crawled.bytes_read.saturating_add(source.len());
                 crawled.inputs.push(SourceInput { path, source });
@@ -240,6 +232,20 @@ pub async fn crawl(
 
     crawled.skipped.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(crawled)
+}
+
+/// Reads one root-relative file through `group`'s resolver, as the crawl does, for a host that
+/// keeps an index current one file at a time.
+pub async fn read_confined(
+    group: &FileToolGroup,
+    path: &str,
+    max_bytes: usize,
+) -> Result<String, CrawlSkip> {
+    let resource = group
+        .inspect_path(path, FileResourceAccess::Read)
+        .await
+        .map_err(|_| CrawlSkip::Unreadable)?;
+    read_source(&resource.path, max_bytes)
 }
 
 /// Reads one file, refusing anything above `max_bytes` or not valid UTF-8.

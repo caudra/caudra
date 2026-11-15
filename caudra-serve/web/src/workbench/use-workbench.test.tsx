@@ -78,6 +78,21 @@ test("an inactive workbench opens no watch and reads nothing", async () => {
   expect(requests).toEqual([])
 })
 
+test("every text replacement advances the revision, including reopening a path", async () => {
+  const { client } = fakeClient()
+  const workbench = await render(client, true)
+  await open(workbench, DRAFT_PATH)
+  const first = workbench.current!.documents[DRAFT_PATH].revision
+  await act(async () => workbench.current!.update(DRAFT_PATH, document => ({ ...document, draft: EDITED })))
+  const second = workbench.current!.documents[DRAFT_PATH].revision
+  expect(second).toBeGreaterThan(first)
+  await act(async () => workbench.current!.update(DRAFT_PATH, document => ({ ...document, saving: true })))
+  expect(workbench.current!.documents[DRAFT_PATH].revision).toBe(second)
+  await act(async () => workbench.current!.close(DRAFT_PATH))
+  await open(workbench, DRAFT_PATH)
+  expect(workbench.current!.documents[DRAFT_PATH].revision).toBeGreaterThan(second)
+})
+
 test("the watch pushes the git status, so it is never read", async () => {
   const { client, requests, watch } = fakeClient()
   const workbench = await render(client, true)

@@ -85,6 +85,7 @@ fn node_parts(
         guards,
         serve: _,
         browser,
+        code_intel,
         link,
         forks: _,
     } = served;
@@ -112,7 +113,8 @@ fn node_parts(
         browser.executable,
         paths::cache_dir().context("resolve the cache directory")?,
         browser.allow_unsandboxed,
-    );
+    )
+    .with_code_intel(code_intel);
     let parts = NodeParts {
         state_dir: storage,
         acp: host,

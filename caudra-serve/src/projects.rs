@@ -26,6 +26,8 @@ use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
     self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
 };
+use caudra_code_intel::hub as code_intel_hub;
+use caudra_config::CodeIntelConfig;
 use caudra_files::fs::watch::{DirWatch, Heard};
 use caudra_files::scm::ops;
 use caudra_files::scm::remote::NamedWebRemote;
@@ -59,6 +61,7 @@ use crate::removals::{
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
 use crate::terminal::{TerminalId, Terminals, Unclaimed};
+use crate::workbench::intel::Intel;
 use crate::workbench::{CaudraDirs, RemoteRef};
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
@@ -1019,6 +1022,7 @@ pub(crate) enum Failing {
 
 /// Where projects come from and where worktrees go.
 pub struct Projects {
+    pub(crate) intel: Intel,
     storage: StateDir,
     backend: Backend,
     removals: Arc<Removals>,
@@ -1130,6 +1134,7 @@ impl Projects {
         let changes = NodeChanges::default();
         Self {
             browsers: Arc::new(Browsers::new(&storage).telling(changes.clone())),
+            intel: Intel::default(),
             storage,
             backend: backend.running_apart(changing.processes.clone()),
             removals: Arc::default(),
@@ -1156,6 +1161,11 @@ impl Projects {
 
     pub(crate) fn terminals(&self) -> Arc<Terminals> {
         Arc::clone(&self.terminals)
+    }
+
+    pub fn with_code_intel(mut self, config: CodeIntelConfig) -> Self {
+        self.intel.config = config;
+        self
     }
 
     /// Runs `executable` as each project's browser in place of the one discovery finds, without
@@ -1850,6 +1860,9 @@ impl Projects {
         let removed = Removal::prepare(&self.backend, &request)
             .and_then(|(removal, _)| removal.run(&self.backend));
         self.changes.projects();
+        if removed.is_ok() {
+            code_intel_hub().forget(&request.root);
+        }
         if let Err(error) = removed {
             if request.root.is_dir()
                 && let Err(forgetting) =

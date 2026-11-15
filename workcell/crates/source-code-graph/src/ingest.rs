@@ -32,6 +32,19 @@ pub struct SourceInput {
     pub source: String,
 }
 
+/// One file already extracted, offered to [`ingest_facts`].
+#[derive(Clone, Debug)]
+pub struct FactsInput {
+    /// Root-relative, forward-slash separated.
+    pub path: String,
+    pub language: Language,
+    /// The source's length in bytes.
+    pub bytes: usize,
+    /// The source's `str::lines` count.
+    pub lines: usize,
+    pub facts: Arc<FileFacts>,
+}
+
 /// Ingest limits. Host-owned; never accepted from model input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IngestLimits {
@@ -166,33 +179,66 @@ fn ingest_with(
     debug_assert_eq!(batch.len(), extracted.len());
     drop(batch);
 
+    let files = inputs.into_iter().zip(admitted).map(|(input, language)| {
+        let skip = |reason| SkippedFile {
+            extension: extension_of(&input.path),
+            path: input.path.clone(),
+            reason,
+        };
+        let language = language.map_err(skip)?;
+        let facts = extracted
+            .next()
+            .flatten()
+            .ok_or_else(|| skip(SkipReason::ParserTimeout))?;
+        Ok(FactsInput {
+            bytes: input.source.len(),
+            lines: input.source.lines().count(),
+            path: input.path,
+            language,
+            facts,
+        })
+    });
+    assemble(files, limits, truncation)
+}
+
+/// Builds the fact table from files already extracted, with no source text.
+///
+/// Identical output to [`ingest`] over the same files, except that skips are the caller's to
+/// record: every input here was admitted and extracted. Inputs may arrive in any order.
+#[must_use]
+pub fn ingest_facts(mut inputs: Vec<FactsInput>, limits: IngestLimits) -> Ingested {
+    inputs.sort_by(|left, right| left.path.cmp(&right.path));
+    inputs.dedup_by(|left, right| left.path == right.path);
+
+    let mut truncation = IngestTruncation::default();
+    if inputs.len() > limits.max_files {
+        truncation.files = true;
+        inputs.truncate(limits.max_files);
+    }
+    assemble(inputs.into_iter().map(Ok), limits, truncation)
+}
+
+/// Assigns file and node ids to files in sorted path order. The one assembly body behind
+/// [`ingest`], [`ingest_cached`] and [`ingest_facts`].
+fn assemble(
+    files: impl Iterator<Item = Result<FactsInput, SkippedFile>>,
+    limits: IngestLimits,
+    mut truncation: IngestTruncation,
+) -> Ingested {
     let mut facts = Facts::default();
     // Per-file extraction results, retained only until ids are assigned. The tree itself is already
     // gone: `extract` drops it before returning.
-    let mut per_file: Vec<(FileId, Arc<FileFacts>)> = Vec::with_capacity(inputs.len());
+    let mut per_file: Vec<(FileId, Arc<FileFacts>)> = Vec::with_capacity(files.size_hint().0);
 
-    for (input, language) in inputs.into_iter().zip(admitted) {
-        let path = input.path;
-        let language = match language {
-            Ok(language) => language,
-            Err(reason) => {
-                facts.skipped.push(SkippedFile {
-                    extension: extension_of(&path),
-                    path,
-                    reason,
-                });
+    for file in files {
+        let input = match file {
+            Ok(input) => input,
+            Err(skipped) => {
+                facts.skipped.push(skipped);
                 continue;
             }
         };
-        let Some(file_facts) = extracted.next().flatten() else {
-            facts.skipped.push(SkippedFile {
-                extension: extension_of(&path),
-                path,
-                reason: SkipReason::ParserTimeout,
-            });
-            continue;
-        };
-
+        let file_facts = input.facts;
         let id = FileId::try_from(facts.files.len()).unwrap_or(FileId::MAX);
         if file_facts.parse_error {
             facts.files_with_parse_errors += 1;
@@ -201,10 +247,10 @@ fn ingest_with(
         truncation.references |= file_facts.references_truncated;
         facts.files.push(SourceFile {
             id,
-            path,
-            language,
-            bytes: input.source.len(),
-            lines: input.source.lines().count(),
+            path: input.path,
+            language: input.language,
+            bytes: input.bytes,
+            lines: input.lines,
             mentions: file_facts.mentions.clone(),
         });
         per_file.push((id, file_facts));
@@ -225,8 +271,9 @@ fn ingest_with(
                 file: *file,
                 name: raw.name.clone(),
                 kind: raw.kind,
-                name_start: raw.name_start,
+                name_span: raw.name_span,
                 span: raw.span,
+                signature: raw.signature.clone(),
                 lines: raw.lines,
                 metrics: raw.metrics,
                 test_scope: raw.test_scope,
@@ -264,6 +311,7 @@ fn ingest_with(
                 receiver: raw.receiver.clone(),
                 byte: raw.byte,
                 line: raw.line,
+                name_span: raw.name_span,
                 enclosing,
             });
         }
@@ -383,6 +431,42 @@ mod tests {
             &mut cache,
         );
         assert_eq!(format!("{:?}", single.facts), format!("{:?}", cached.facts));
+    }
+
+    #[test]
+    fn ingesting_extracted_facts_matches_ingesting_their_sources() {
+        let sources = vec![
+            input("src/b.rs", "fn beta() { alpha(); }\nfn broken( {}"),
+            input("src/a.rs", "fn alpha() {}"),
+            input("app/main.py", "def main():\n    beta()\n"),
+        ];
+        let extracted: Vec<FactsInput> = sources
+            .iter()
+            .map(|source| {
+                let language = Language::from_path(std::path::Path::new(&source.path))
+                    .expect("known language");
+                FactsInput {
+                    path: source.path.clone(),
+                    language,
+                    bytes: source.source.len(),
+                    lines: source.source.lines().count(),
+                    facts: Arc::new(
+                        crate::extract::extract(&source.source, language, ExtractLimits::default())
+                            .expect("parses"),
+                    ),
+                }
+            })
+            .collect();
+
+        let from_sources = ingest(sources, IngestLimits::default());
+        let from_facts = ingest_facts(extracted, IngestLimits::default());
+
+        assert_eq!(
+            format!("{:?}", from_sources.facts),
+            format!("{:?}", from_facts.facts)
+        );
+        assert_eq!(from_sources.truncation, from_facts.truncation);
+        assert_eq!(from_facts.facts.files_with_parse_errors, 1);
     }
 
     #[test]

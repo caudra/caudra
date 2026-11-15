@@ -5,6 +5,7 @@ import { isWorktreeTab, worktreeKey, type WorktreeRef } from "@/center/model"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import type { Worktree } from "@/projects/api"
 import { useApp } from "@/store"
+import { useIntelHost } from "@/intel/host"
 import { publishWorkbench, retractWorkbench } from "./editors"
 import { dirty } from "./model"
 import { useWorkbench } from "./use-workbench"
@@ -51,6 +52,7 @@ function ListedHost({ hostKey, surfaces, inPanel, worktree }: HostProps & { work
   const visible = usePageVisible()
   const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
   const workbench = useWorkbench(hostKey, client, online && visible && (inPanel || tabShown))
+  useIntelHost(hostKey, client, workbench.documents, online)
   const paths = useApp(useShallow(state => Object.values(state.center.tabs).flatMap(tab => (tab.kind === "file" || tab.kind === "merge" || (tab.kind === "diff" && tab.target === "working")) && worktreeKey(tab) === hostKey ? [tab.path] : [])))
   const reconcile = useApp(state => state.reconcileCenterTabs)
   useEffect(() => {

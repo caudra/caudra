@@ -9,7 +9,7 @@ type Storage = Pick<globalThis.Storage, "getItem" | "setItem" | "removeItem">
 export function readDrafts(id: string, storage: Storage): Record<string, Document> {
   try {
     const drafts = draftSchema.parse(JSON.parse(storage.getItem(PREFIX + id) ?? "[]"))
-    return Object.fromEntries(drafts.map(draft => [draft.path, { ...draft, saving: false, issue: null, error: null }]))
+    return Object.fromEntries(drafts.map(draft => [draft.path, { ...draft, revision: 0, saving: false, issue: null, error: null }]))
   } catch { return {} }
 }
 

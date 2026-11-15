@@ -3,6 +3,11 @@
 //! These are plain data. Nothing here knows about the filesystem, a protocol, or a ranking, which
 //! is what lets each stage be tested on hand-built inputs rather than a real tree.
 
+use std::{
+    fmt::{self, Display, Formatter},
+    ops::Range,
+};
+
 use workcell_source_languages::{Language, ReferenceKind, SymbolKind};
 
 /// An index into the sorted file list.
@@ -47,6 +52,35 @@ impl ByteSpan {
 pub struct LineSpan {
     pub start: usize,
     pub end: usize,
+}
+
+/// What a tree-sitter error node says went wrong.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyntaxErrorKind {
+    /// Text the grammar could not place: an `ERROR` node.
+    Error,
+    /// A token the parser inserted to recover: a zero-width `MISSING` node, named by its grammar
+    /// kind (`;`, `)`, `identifier`).
+    Missing { what: String },
+}
+
+impl Display for SyntaxErrorKind {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error => formatter.write_str("syntax error"),
+            Self::Missing { what } => write!(formatter, "missing `{what}`"),
+        }
+    }
+}
+
+/// One `ERROR` or `MISSING` node, outermost only: nothing inside an `ERROR` node is reported again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyntaxError {
+    pub kind: SyntaxErrorKind,
+    /// Empty for a `MISSING` node: it marks where the token belongs.
+    pub span: ByteSpan,
+    /// The 1-based line of `span.start`.
+    pub line: usize,
 }
 
 /// One file admitted to the crawl.
@@ -110,10 +144,14 @@ pub struct Definition {
     pub file: FileId,
     pub name: String,
     pub kind: SymbolKind,
-    /// Byte offset of the name token. Half of the dedup identity.
-    pub name_start: usize,
+    /// The name token. Its start is half of the dedup identity.
+    pub name_span: ByteSpan,
     /// The definition's own span: signature through closing delimiter.
     pub span: ByteSpan,
+    /// The text from the span's start up to its `body` field, or its first line when the grammar
+    /// names no body, with whitespace runs collapsed to one space. Bounded by
+    /// [`crate::ExtractLimits::max_signature_bytes`]; a cut signature ends in `…`.
+    pub signature: Option<String>,
     pub lines: LineSpan,
     pub metrics: Metrics,
     /// Whether the definition sits inside test scaffolding.
@@ -122,7 +160,8 @@ pub struct Definition {
     /// in `#[cfg(test)] mod tests` inside a production file is test scaffolding; a production
     /// function in a file that happens to live under `tests/` is not.
     pub test_scope: bool,
-    /// A doc comment attached to the definition, already trimmed of comment markers.
+    /// The doc comment or docstring written for the definition, as Markdown without its comment
+    /// markers or shared indentation.
     pub documentation: Option<String>,
     /// The type this definition is a member of, as its last path segment without generics.
     ///
@@ -172,8 +211,12 @@ pub struct Reference {
     pub call_form: CallForm,
     /// The receiver of a member call, when it is a single identifier such as `self`.
     pub receiver: Option<String>,
+    /// Where the whole capture starts: `obj` in `obj.foo()`. Attribution and call sites key on it.
     pub byte: usize,
+    /// The 1-based line of `byte`.
     pub line: usize,
+    /// The name token alone: `foo` in `obj.foo()`.
+    pub name_span: ByteSpan,
     /// The definition this reference sits inside, if any.
     ///
     /// A reference at file scope has none. Attribution is by innermost enclosing span, which is why
@@ -259,6 +302,41 @@ impl Facts {
     pub fn path_of(&self, node: NodeId) -> Option<&str> {
         let definition = self.definition(node)?;
         Some(self.file(definition.file)?.path.as_str())
+    }
+
+    /// The file's definitions, ordered by span start. Their node ids are contiguous.
+    #[must_use]
+    pub fn definitions_in(&self, file: FileId) -> &[Definition] {
+        let start = self
+            .definitions
+            .partition_point(|definition| definition.file < file);
+        let end = self
+            .definitions
+            .partition_point(|definition| definition.file <= file);
+        &self.definitions[start..end]
+    }
+
+    /// The indices into [`Facts::references`] of the file's references, which are in extraction
+    /// order rather than byte order.
+    #[must_use]
+    pub fn reference_range(&self, file: FileId) -> Range<usize> {
+        self.references
+            .partition_point(|reference| reference.file < file)
+            ..self
+                .references
+                .partition_point(|reference| reference.file <= file)
+    }
+
+    /// The index into [`Facts::references`] of the reference whose name holds `offset`, counting
+    /// the offset just past a name as inside it. The narrowest wins when spans nest.
+    #[must_use]
+    pub fn reference_at(&self, file: FileId, offset: usize) -> Option<usize> {
+        self.reference_range(file)
+            .filter(|&index| {
+                let span = self.references[index].name_span;
+                span.start <= offset && offset <= span.end
+            })
+            .min_by_key(|&index| (self.references[index].name_span.len(), index))
     }
 }
 

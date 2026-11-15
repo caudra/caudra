@@ -6,7 +6,8 @@ use serde::{
 };
 
 use crate::{
-    CODE_REQUIRED, CODE_TOOL_NAME, INTERNAL_COMPANION_TOOL_NAMES, ToolKey, is_builtin_tool,
+    CODE_INTEL_TOOL_NAME, CODE_REQUIRED, CODE_TOOL_NAME, INTERNAL_COMPANION_TOOL_NAMES, ToolKey,
+    is_builtin_tool,
 };
 
 pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
@@ -25,7 +26,11 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
     ),
     (
         ToolPolicyGroup::SourceCode,
-        &["source_code_context", "source_code_refs"],
+        &[
+            "source_code_context",
+            "source_code_refs",
+            CODE_INTEL_TOOL_NAME,
+        ],
     ),
     (
         ToolPolicyGroup::Execution,
@@ -247,7 +252,7 @@ mod tests {
     use super::{
         LAZY_REMOVED, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, TOOL_POLICY_GROUPS,
     };
-    use crate::CODE_REQUIRED;
+    use crate::{CODE_INTEL_TOOL_NAME, CODE_REQUIRED};
     use std::collections::HashSet;
     use test_case::test_case;
 
@@ -291,6 +296,16 @@ mod tests {
     fn resolution(name: &str, source: ProfileToolSource, expected: ProfileToolExposure) {
         let policy: ProfileToolPolicy = serde_json::from_str(r#"{"default":"disabled","groups":{"files":"eager"},"overrides":{"file_read":"eager","github.*":"eager","github.delete":"disabled"}}"#).unwrap();
         assert_eq!(policy.exposure(name, source), Some(expected));
+    }
+
+    #[test_case(r#"{"groups":{"source_code":"disabled"}}"#, ProfileToolExposure::Disabled; "group_disabled")]
+    #[test_case(r#"{"default":"disabled","groups":{"source_code":"eager"}}"#, ProfileToolExposure::Eager; "group_eager")]
+    fn the_source_code_group_governs_code_intel(json: &str, expected: ProfileToolExposure) {
+        let policy: ProfileToolPolicy = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            policy.exposure(CODE_INTEL_TOOL_NAME, ProfileToolSource::Native),
+            Some(expected)
+        );
     }
 
     #[test]

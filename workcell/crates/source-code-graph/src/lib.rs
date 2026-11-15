@@ -29,17 +29,23 @@ pub mod resolve;
 pub mod retrieve;
 
 pub use cache::{CacheLimits, CacheStats, FactsCache};
-pub use extract::{ExtractLimits, FileFacts};
+pub use extract::{ExtractLimits, FileFacts, extract, extract_from_tree};
 #[cfg(feature = "git")]
 pub use git::{
     CoChange, History, HistoryLimits, Signals, Truncation, Unavailable, signals, teleport_for_paths,
 };
-pub use ingest::{IngestLimits, IngestTruncation, Ingested, SourceInput, ingest, ingest_cached};
+pub use ingest::{
+    FactsInput, IngestLimits, IngestTruncation, Ingested, SourceInput, ingest, ingest_cached,
+    ingest_facts,
+};
 pub use model::{
     ByteSpan, CallForm, Definition, Facts, FileId, LineSpan, Metrics, NodeId, Reference,
-    SkipReason, SkippedFile, SourceFile,
+    SkipReason, SkippedFile, SourceFile, SyntaxError, SyntaxErrorKind,
 };
 pub use rank::{Ranking, Teleport, pagerank, reaching, reaching_hops};
-pub use resolve::{CallSite, Edge, Graph, ResolutionDiagnostics, ResolutionTier, resolve};
+pub use resolve::{
+    CallSite, Edge, Graph, ReferenceMatch, Resolution, ResolutionDiagnostics, ResolutionTier,
+    Resolver, resolve,
+};
 pub use retrieve::{Confidence, QueryShape, Retrieval, Scored, retrieve, route, subtokens};
 pub use workcell_source_languages::{Language, LanguageFamily, ReferenceKind, SymbolKind};

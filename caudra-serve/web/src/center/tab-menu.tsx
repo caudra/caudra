@@ -59,6 +59,7 @@ import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
 import { MINIMAP } from "@/workbench/minimap-button"
 import { useMinimap } from "@/workbench/minimap-setting"
+import { useIntelPreferences } from "@/intel/settings"
 import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "@/workbench/open"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "@/workbench/use-worktree"
@@ -380,6 +381,7 @@ function EditorItems({ kind }: { kind: MenuKind }) {
   const Hint = kind === "context" ? ContextMenuShortcut : DropdownMenuShortcut
   const [wrap, setWrap] = useWordWrap()
   const [minimap, setMinimap] = useMinimap()
+  const [intel, setIntel] = useIntelPreferences()
   const [narrow] = useState(() => matchMedia(NO_MINIMAP).matches)
   return (
     <>
@@ -388,6 +390,8 @@ function EditorItems({ kind }: { kind: MenuKind }) {
         <Hint>{EDITOR_KEYS.wordWrap}</Hint>
       </Item>
       {!narrow && <Item checked={minimap} onCheckedChange={setMinimap}>{MINIMAP}</Item>}
+      <Item checked={intel.enabled} onCheckedChange={enabled => setIntel({ enabled })}>Code intelligence</Item>
+      <Item checked={intel.automaticCompletion} onCheckedChange={automaticCompletion => setIntel({ automaticCompletion })}>Automatic completion</Item>
     </>
   )
 }

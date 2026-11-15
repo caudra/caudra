@@ -247,6 +247,12 @@ pub const COMPACT_TOOLS: &[(&str, CompactTool)] = &[
     tool_row("python_execution", 'λ', COMPUTE, &["code", "timeoutSec"]),
     tool_row("source_code_context", '◇', LOCATE, &["task", "path"]),
     tool_row("source_code_refs", '◇', TRACE, &["symbol", "path"]),
+    tool_row(
+        "code_intel",
+        '◇',
+        LOCATE,
+        &["operation", "symbol", "query", "path", "line", "column"],
+    ),
     tool_row("execution_environment", '⌂', INSPECT, &[]),
     // `model` is what the caller asked for, often a short name; the header
     // names the model the subagent actually runs on instead.

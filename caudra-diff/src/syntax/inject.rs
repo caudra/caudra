@@ -181,7 +181,7 @@ fn hosts(grammar: Grammar) -> &'static [Host] {
     match grammar {
         Grammar::Astro => ASTRO,
         Grammar::Language(Language::Html) => HTML,
-        Grammar::Tsx | Grammar::Language(_) => &[],
+        Grammar::Language(_) => &[],
     }
 }
 

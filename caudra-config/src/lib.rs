@@ -101,6 +101,7 @@ static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub mod atomic_file;
 pub mod browser;
+pub mod code_intel;
 pub mod config_file;
 pub mod config_version;
 pub mod decision_features_file;
@@ -131,6 +132,7 @@ pub mod workcell;
 
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
+pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use link::{LinkConfig, LinkFileConfig, LinkService};
@@ -482,8 +484,12 @@ pub const WORKCELL_NATIVE_TOOL_NAMES: &[&str] = &[
     "shell",
     "source_code_context",
     "source_code_refs",
+    CODE_INTEL_TOOL_NAME,
     "execution_environment",
 ];
+
+/// Registered only for local sessions, and offered only when `[code_intel] tool` is on.
+pub const CODE_INTEL_TOOL_NAME: &str = "code_intel";
 
 /// Tools the agent reaches for on its own to page through an oversized result.
 /// They stay enabled whatever the filters say, or a truncated result becomes
@@ -749,6 +755,8 @@ pub enum ConfigError {
     #[error(transparent)]
     Serve(#[from] serve::ServeConfigError),
     #[error(transparent)]
+    CodeIntel(#[from] code_intel::CodeIntelConfigError),
+    #[error(transparent)]
     Link(#[from] link::LinkConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
     InvalidSteering { field: String, message: String },
@@ -917,6 +925,7 @@ pub struct RawConfig {
     pub storage: StorageFileConfig,
     pub telemetry: TelemetryConfig,
     pub worktrees: WorktreesConfig,
+    pub code_intel: CodeIntelFileConfig,
     /// `Some` for any `[images]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub images: Option<ImagesConfig>,
@@ -1072,6 +1081,7 @@ impl RawConfig {
         self.storage.merge(overlay.storage);
         self.telemetry.merge(overlay.telemetry);
         self.worktrees.merge(overlay.worktrees);
+        self.code_intel.merge(overlay.code_intel);
         for (name, plugin) in overlay.plugins {
             let entry = self.plugins.entry(name).or_default();
             if plugin.enabled.is_some() {
@@ -1140,6 +1150,7 @@ impl RawConfig {
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
                 browser: self.browser.take().unwrap_or_default(),
+                code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
                     self.agent,
                     no_rtk,
@@ -2778,7 +2789,12 @@ impl ToolOutputLines {
         ("task", &["task", "task_control"]),
         (
             "index",
-            &["file_index", "source_code_context", "source_code_refs"],
+            &[
+                "file_index",
+                "source_code_context",
+                "source_code_refs",
+                CODE_INTEL_TOOL_NAME,
+            ],
         ),
         ("grep", &["file_grep", "file_glob"]),
         ("read", &["file_read"]),
@@ -2865,7 +2881,11 @@ impl ToolOutputLines {
             "bash" | "shell" => self.bash,
             "code" => self.code,
             "task" | "task_control" => self.task,
-            "index" | "file_index" | "source_code_context" | "source_code_refs" => self.index,
+            "index"
+            | "file_index"
+            | "source_code_context"
+            | "source_code_refs"
+            | CODE_INTEL_TOOL_NAME => self.index,
             "file_grep" | "file_glob" | "grep" | "glob" => self.grep,
             "file_read" | "read" => self.read,
             "memory" | "plan" => self.write,
@@ -3127,6 +3147,11 @@ pub struct AgentConfig {
     #[config(skip, default = "BrowserConfig::default()")]
     pub browser: BrowserConfig,
 
+    /// `[code_intel]`, which the file tools, the `code_intel` tool and `caudra serve` read
+    /// through the agent config.
+    #[config(skip, default = "CodeIntelConfig::default()")]
+    pub code_intel: CodeIntelConfig,
+
     #[config(
         default = CacheWarmingMode::Off,
         ty = "string",
@@ -3275,6 +3300,7 @@ impl AgentConfig {
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
             images: ImagesConfig::default(),
             browser: BrowserConfig::default(),
+            code_intel: CodeIntelConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -5598,6 +5624,7 @@ mod tests {
     #[test_case("storage.retention", RetentionConfig::FIELDS; "storage_retention")]
     #[test_case("worktrees", WorktreesConfig::FIELDS; "worktrees")]
     #[test_case("link", LinkConfig::FIELDS; "link")]
+    #[test_case("code_intel", CodeIntelConfig::FIELDS; "code_intel")]
     fn every_listed_choice_parses_and_nothing_else(table: &str, fields: &[ConfigField]) {
         assert!(fields.iter().any(|field| !field.choices.is_empty()));
         for field in fields.iter().filter(|field| !field.choices.is_empty()) {

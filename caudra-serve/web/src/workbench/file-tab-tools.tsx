@@ -1,4 +1,5 @@
-import { worktreeKey, type TabId } from "@/center/model"
+import { lazy, Suspense } from "react"
+import { worktreeKey, type TabId, type WorktreeRef } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
 import { useApp } from "@/store"
@@ -6,6 +7,8 @@ import { useHostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
 import { dirty, type Document } from "./model"
 import type { Workbench } from "./use-workbench"
+
+const IntelStatus = lazy(() => import("@/intel/status"))
 
 export const SAVE = "Save"
 export const SAVING = "Saving…"
@@ -47,10 +50,10 @@ export function FileTabTools({ id }: { id: TabId }) {
     <Button variant="ghost" size="sm" className={TOOL} onClick={() => setSavingAs({ id })}>{SAVE_AS}</Button>
   </>
   if (!file || !hosted) return null
-  return <Tools id={id} path={file.path} workbench={hosted.workbench} worktreeId={hosted.client.worktreeId} />
+  return <Tools id={id} path={file.path} worktree={file} workbench={hosted.workbench} worktreeId={hosted.client.worktreeId} />
 }
 
-function Tools({ id, path, workbench, worktreeId }: { id: TabId; path: string; workbench: Workbench; worktreeId: string }) {
+function Tools({ id, path, worktree, workbench, worktreeId }: { id: TabId; path: string; worktree: WorktreeRef; workbench: Workbench; worktreeId: string }) {
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const setSourceOpen = useApp(state => state.setSourceOpen)
   const openFind = useApp(state => state.openFind)
@@ -63,6 +66,7 @@ function Tools({ id, path, workbench, worktreeId }: { id: TabId; path: string; w
   const textPreview = hasTextPreview(media)
   const editing = media === null || (textPreview && sourceOpen)
   return <>
+    {editing && <Suspense fallback={null}><IntelStatus worktree={worktree} path={path} /></Suspense>}
     {editing && <LanguageButton id={id} />}
     {editing && <Button variant="ghost" size="sm" className={`${TOOL} pointer-fine:hidden`} onClick={() => openFind(id)}>{FIND}</Button>}
     {(document.saving || dirty(document)) && <Button variant="ghost" size="sm" className={TOOL} disabled={document.saving} onClick={() => { void save() }}>{document.saving ? SAVING : SAVE}</Button>}

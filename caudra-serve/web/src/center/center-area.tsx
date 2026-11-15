@@ -2,6 +2,7 @@ import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef } fro
 import { createPortal } from "react-dom"
 import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
+import { useDefaultLayout } from "react-resizable-panels"
 
 import { useBrowserDiscovery } from "@/browser/discovery"
 import type { BrowserTab } from "@/browser/page"
@@ -12,10 +13,12 @@ import { TabGroupView } from "@/center/tab-group"
 import { ChatPane } from "@/chat/chat-pane"
 import { MainPane, NewChat } from "@/components/main-pane"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { useIntelKeys } from "@/intel/keys"
 import { nodeOf } from "@/lib/node"
 import { routedSession, useLeaveSession, useOpenSession } from "@/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
+const IntelSurfaces = lazy(() => import("@/intel/surfaces"))
 const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
 const BrowserPage = lazy(() => import("@/browser/page"))
 const FileTab = lazy(() => import("@/workbench/file-tab"))
@@ -200,6 +203,9 @@ function useChatRoute() {
  * in panes split and sized as this browser last left them. On a narrow
  * screen, `flat` shows every pane's tabs in one. */
 export function CenterArea({ flat = false }: { flat?: boolean }) {
+  const intelPanel = useApp(state => state.intelPanel)
+  const intelLayout = useDefaultLayout({ id: "caudra-intel-drawer" })
+  useIntelKeys()
   const online = useApp((state) => state.connection === "online")
   const root = useApp((state) => state.center.root)
   const ids = useApp(useShallow((state) => Object.keys(state.center.tabs)))
@@ -244,8 +250,15 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
             {error}
           </p>
         )}
-        {flat ? <TabGroupView group={null} /> : <LayoutView node={root} />}
+        {flat ? <TabGroupView group={null} /> : <ResizablePanelGroup orientation="vertical" defaultLayout={intelLayout.defaultLayout} onLayoutChanged={(layout, meta) => { if (intelPanel) intelLayout.onLayoutChanged(layout, meta) }}>
+          <ResizablePanel id="editors" minSize="160px" className="flex min-h-0 flex-col"><LayoutView node={root} /></ResizablePanel>
+          {intelPanel && <>
+            <ResizableHandle aria-label="Resize Problems and editor" />
+            <ResizablePanel id="intel" defaultSize="35%" minSize="180px" className="flex min-h-0 flex-col"><Suspense fallback={null}><IntelSurfaces panel={intelPanel} phone={false} /></Suspense></ResizablePanel>
+          </>}
+        </ResizablePanelGroup>}
       </div>
+      {flat && intelPanel && <Suspense fallback={null}><IntelSurfaces panel={intelPanel} phone /></Suspense>}
       {ids.map((id) => createPortal(<TabContent id={id} />, host(id), id))}
       <CloseTabsDialog />
       {choosingLanguage !== null && (

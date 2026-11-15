@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { lazy, Suspense, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import { ListXIcon, SaveAllIcon, XIcon } from "lucide-react"
 
@@ -14,6 +14,9 @@ import { hostedWorkbench, useHosted } from "./editors"
 import { dirty } from "./model"
 import { SectionStack } from "./section-stack"
 import { Action, ON_HOVER, ROW, Section, treeMove } from "./source-control/parts"
+import { useWorktree, worktreeRefOf } from "./use-worktree"
+
+const Outline = lazy(() => import("@/intel/outline"))
 
 /** The storage id of the split between Open Editors and the files under it. */
 export const OPEN_EDITORS_SPLIT = "caudra-open-editors-split"
@@ -40,10 +43,12 @@ function savable(tab: EditorTab): string | null {
  * or open on a phone with editor tabs to list, until the split is moved. */
 export function WithOpenEditors({ children }: { children: ReactNode }) {
   const phone = usePhoneLayout()
+  const worktree = useWorktree()
   const listed = useApp(state => Object.values(state.center.tabs).some(isEditor))
   return <SectionStack id={OPEN_EDITORS_SPLIT} sections={[
     { id: "open-editors", title: "Open Editors", defaultSize: PHONE_SIZE, defaultCollapsed: !phone || !listed, render: (open, toggle) => <OpenEditors open={open} toggle={toggle} /> },
     { id: "files-body", title: "Files", fixed: true, render: () => children },
+    ...worktree ? [{ id: "outline", title: "Outline", defaultSize: "25%", defaultCollapsed: true, render: (open: boolean, toggle: () => void) => <><button className="wb-action flex min-h-[22px] shrink-0 items-center px-2 text-left text-xs font-semibold pointer-coarse:min-h-11" aria-expanded={open} onClick={toggle}>Outline</button>{open && <Suspense fallback={null}><Outline worktree={worktreeRefOf(worktree)} /></Suspense>}</> }] : [],
   ]} />
 }
 

@@ -6,7 +6,7 @@ import type { Document } from "./model"
 const ORIGINAL = "original"
 const DRAFT = "draft"
 const HASH = "a".repeat(64)
-const doc: Document = { path: "a.txt", draft: DRAFT, snapshot: { kind: "text", contents: ORIGINAL, hash: HASH }, saving: true, issue: "conflict", error: null }
+const doc: Document = { path: "a.txt", draft: DRAFT, revision: 0, snapshot: { kind: "text", contents: ORIGINAL, hash: HASH }, saving: true, issue: "conflict", error: null }
 const storage = () => {
   const data = new Map<string, string>()
   return { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value) }, removeItem: (key: string) => { data.delete(key) } }

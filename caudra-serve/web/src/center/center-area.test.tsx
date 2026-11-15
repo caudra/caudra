@@ -87,6 +87,20 @@ test("one pane shows its tabs, and only the chosen one's content", async () => {
   expect(document.querySelector(SIGN_IN)!.closest("[hidden]")).toBeNull()
 })
 
+test("opening and closing Problems keeps the tab portal mounted", async () => {
+  const store = signedOutStore()
+  await mount(store)
+  const content = document.querySelector(SIGN_IN)
+  await act(async () => {
+    await import("@/intel/surfaces")
+    store.getState().setIntelPanel({ kind: "problems", worktree: { node: SELF_NODE, worktree: "w1" } })
+  })
+  expect(document.querySelector(SIGN_IN) === content).toBe(true)
+  expect(document.querySelector('[role="region"][aria-label="Problems"]')).not.toBeNull()
+  act(() => store.getState().setIntelPanel(null))
+  expect(document.querySelector(SIGN_IN) === content).toBe(true)
+})
+
 test("choosing a tab hides the chat without unmounting it", async () => {
   await mount(signedOutStore())
   const chat = document.querySelector(SIGN_IN)

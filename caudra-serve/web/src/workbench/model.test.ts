@@ -12,7 +12,7 @@ const EDITED = "edited\n"
 const EXTERNAL = "external\n"
 const FAILURE = "The disk is full"
 const text = (contents = ORIGINAL, hash = HASH) => ({ kind: "text" as const, contents, hash })
-const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, saving: false, issue: null, error: null })
+const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, revision: 0, saving: false, issue: null, error: null })
 const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0 })
 const tree = (...entries: TreeEntry[]): Tree => ({ entries, truncated: false })
 const EMPTY_STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
@@ -47,6 +47,12 @@ describe("file tree projection", () => {
 })
 
 describe("file drafts and save conflicts", () => {
+  test("disk replacements advance revisions without advancing for an unchanged save", () => {
+    const current = { ...doc(), revision: 7 }
+    expect(receiveSnapshot(current, text(EXTERNAL, NEXT_HASH)).revision).toBe(8)
+    expect(receiveSnapshot(current, text()).revision).toBe(7)
+    expect(savedDocument(current, ORIGINAL, NEXT_HASH).revision).toBe(7)
+  })
   test("refreshes clean files but never replaces an unsaved draft", () => {
     expect(receiveSnapshot(doc(), text(EXTERNAL, NEXT_HASH))).toMatchObject({ draft: EXTERNAL, issue: null })
     const current = doc(EDITED)

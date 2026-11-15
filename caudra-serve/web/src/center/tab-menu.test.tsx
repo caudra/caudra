@@ -115,6 +115,8 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     SEPARATOR,
     `${WRAP} (${EDITOR_KEYS.wordWrap})`,
     MINIMAP,
+    "Code intelligence",
+    "Automatic completion",
     SEPARATOR,
     "Pin tab (alt+shift+p)",
     SEPARATOR,
@@ -125,7 +127,7 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
   ])
 })
 
-test.each([WRAP, MINIMAP])("%s in a file tab's menu turns the setting over for every editor", async (label) => {
+test.each([WRAP, MINIMAP, "Code intelligence", "Automatic completion"])("%s in a file tab's menu turns the setting over for every editor", async (label) => {
   await openMenu(setup(), tabId(file(CHANGED)))
   const setting = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find((element) => element.textContent!.startsWith(label))!
   const before = setting().getAttribute("aria-checked")

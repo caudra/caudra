@@ -442,10 +442,21 @@ impl Auth {
         scope: &str,
         now: Instant,
     ) -> Option<CancellationToken> {
+        self.redeem_workbench_connection(ticket, scope, now)
+            .map(|(_, closed)| closed)
+    }
+
+    pub(crate) fn redeem_workbench_connection(
+        &self,
+        ticket: &str,
+        scope: &str,
+        now: Instant,
+    ) -> Option<(Principal, CancellationToken)> {
         let (minted_for, holder) = self.sign_in().workbench_tickets.redeem(ticket, now)?;
-        (minted_for == scope)
-            .then(|| self.closer(&holder))
-            .flatten()
+        if minted_for != scope {
+            return None;
+        }
+        self.closer(&holder).map(|closed| (holder, closed))
     }
 
     /// A ticket a media element sends with every request for the resource

@@ -268,7 +268,8 @@ version = 6
 # Type: usize, at least 1.
 # task = 12
 
-# Rows for `file_index`, `source_code_context`, `source_code_refs`.
+# Rows for `file_index`, `source_code_context`, `source_code_refs`,
+# `code_intel`.
 # Type: usize, at least 1.
 # index = 3
 
@@ -1025,6 +1026,33 @@ version = 6
 # leading `~/` is your home directory.
 # Type: string. Default: `<data dir>/worktrees`.
 # directory = <string>
+
+[code_intel]
+# Syntax diagnostics and name-based navigation, built in and always local. The
+# web editor uses them unless `web` is off. Agents get them only when
+# `edit_feedback` or `tool` asks.
+
+# Syntax diagnostics, completion, hover and navigation in the editor of
+# `caudra serve`.
+# Type: bool.
+# web = true
+
+# What `file_write`, `file_edit` and `file_apply_patch` tell the model about
+# the code they changed, in local sessions: `syntax` reports the syntax errors
+# an edit introduced, and `symbols` also the definitions it added, removed or
+# changed.
+# Type: string.
+# edit_feedback = "off"
+
+# Give the model the read-only `code_intel` tool in local sessions:
+# diagnostics, definitions, references, hover and symbol search.
+# Type: bool.
+# tool = false
+
+# Most source files to index per project. Past it, Caudra indexes part of the
+# project and reports the coverage as incomplete.
+# Type: usize, 1 to 200000.
+# max_files = 20000
 
 [images]
 # The model behind `image_generate`. Image endpoints of your own are

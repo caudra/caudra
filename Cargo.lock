@@ -1066,6 +1066,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-code-intel"
+version = "0.2.0-preview.17"
+dependencies = [
+ "arc-swap",
+ "caudra-files",
+ "flume",
+ "serde",
+ "smol",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "workcell-code-intel",
+ "workcell-mcp-files",
+ "workcell-mcp-source-code-graph",
+ "workcell-source-code-graph",
+ "workspace-hack",
+]
+
+[[package]]
 name = "caudra-config"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -1549,6 +1571,7 @@ dependencies = [
  "betlang",
  "caudra-agent",
  "caudra-browser",
+ "caudra-code-intel",
  "caudra-config",
  "caudra-diff",
  "caudra-docs",
@@ -1590,6 +1613,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows-sys 0.61.2",
+ "workcell-code-intel",
  "workspace-hack",
 ]
 
@@ -1763,6 +1787,7 @@ dependencies = [
  "async-trait",
  "caudra-agent",
  "caudra-automation",
+ "caudra-code-intel",
  "caudra-config",
  "caudra-decision",
  "caudra-proxy",
@@ -1790,6 +1815,7 @@ dependencies = [
  "tracing",
  "url",
  "workcell",
+ "workcell-code-intel",
  "workcell-tool-contract",
  "workspace-hack",
 ]
@@ -10695,6 +10721,22 @@ dependencies = [
  "workcell-tool-contract",
  "workcell-workspace-scm",
  "workcell-workspace-snapshot",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-code-intel"
+version = "0.2.0-preview.17"
+dependencies = [
+ "futures-lite",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "test-case",
+ "thiserror 2.0.21",
+ "tree-sitter",
+ "workcell-source-code-graph",
+ "workcell-source-languages",
  "workspace-hack",
 ]
 

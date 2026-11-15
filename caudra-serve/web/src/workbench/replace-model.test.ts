@@ -13,7 +13,7 @@ const PREVIEW: ReplacePreview = {
   files: ["clean.txt", "dirty.txt", "saving.txt", "__proto__"].map(path => ({ path, hash: HASH, matches: [{ line: 1, column: 1, before: ORIGINAL, after: REPLACEMENT }] })),
   limit: 1000, byte_limit: 1_048_576, truncated: false,
 }
-const document = (path: string, draft = ORIGINAL, saving = false): Document => ({ path, snapshot: { kind: "text", hash: HASH, contents: ORIGINAL }, draft, saving, issue: null, error: null })
+const document = (path: string, draft = ORIGINAL, saving = false): Document => ({ path, snapshot: { kind: "text", hash: HASH, contents: ORIGINAL }, draft, revision: 0, saving, issue: null, error: null })
 
 describe("replacement file selection", () => {
   test("excludes dirty and saving tabs, not unopened paths or clean tabs", () => {

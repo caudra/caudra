@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use caudra_config::CodeIntelConfig;
 use caudra_diff::diff_untimed;
 use caudra_diff::wire::Structure;
 use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES};
@@ -66,6 +67,7 @@ use crate::test_server::{Reply, TestServer, projects_of, self_path};
 mod caudra;
 mod conflict;
 mod hunk;
+mod intel;
 
 const FILE: &str = "hello.txt";
 const CLONE: &str = "clone";
@@ -173,6 +175,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_code_intel(CodeIntelConfig::default())
+    }
+
+    fn with_code_intel(config: CodeIntelConfig) -> Self {
         let root = TempDir::new().unwrap();
         git(root.path(), &["init", "-b", MAIN]);
         for (key, value) in [
@@ -195,7 +201,7 @@ impl Fixture {
         git(root.path(), &["commit", "-m", INITIAL]);
         let (sender, receiver) = mpsc::channel();
         let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
-            let projects = projects_of(state);
+            let projects = projects_of(state).with_code_intel(config);
             sender.send(projects.removals()).unwrap();
             projects
         });
@@ -2290,6 +2296,8 @@ async fn socket(fixture: &Fixture, stream: &str, ticket: &str) -> Socket {
 
 #[test_case("search", "watch"; "search_ticket_cannot_watch")]
 #[test_case("watch", "search"; "watch_ticket_cannot_search")]
+#[test_case("intel", "watch"; "intel_ticket_cannot_watch")]
+#[test_case("watch", "intel"; "watch_ticket_cannot_intel")]
 fn tickets_are_scoped_and_one_use(minted: &str, other: &str) {
     let fixture = Fixture::new();
     let ticket = fixture.ticket(minted);
@@ -2319,6 +2327,8 @@ fn tickets_are_scoped_and_one_use(minted: &str, other: &str) {
 #[test_case("watch", false; "watch_revocation")]
 #[test_case("search", true; "search_shutdown")]
 #[test_case("watch", true; "watch_shutdown")]
+#[test_case("intel", false; "intel_revocation")]
+#[test_case("intel", true; "intel_shutdown")]
 fn sockets_close_on_revocation_and_shutdown(stream: &str, shutdown: bool) {
     let fixture = Fixture::new();
     let ticket = fixture.ticket(stream);
