@@ -171,16 +171,17 @@ pub use query::{
     WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
     WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
 };
-pub use queue::{Asked, CopiedQueue, HostId, QueueAsk, QueueNotice};
+pub use queue::{Asked, CopiedQueue, HostId, QueueAsk, QueueNotice, RefusedTaskAsk, TaskAsk};
 pub use report::{
     TabReportChannels, TabReports, TabSections, WireAdopted, WireDeliveryReport,
     WireReconcileReport, WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry,
     WireStopLatch, WireTabReport, WireTabReportFrame, WireTabSections,
 };
 pub use snapshot::{
-    WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
-    WireQueueLane, WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
-    WireSnapshot,
+    WireBoundaryFrame, WireGuidanceAdmission, WireGuidanceEntry, WireOpenAside, WirePendingAsk,
+    WireQueueDelivery, WireQueueEntry, WireQueueFrame, WireQueueLane, WireQueueListing,
+    WireRunBoundary, WireSessionSnapshot, WireSessionState, WireSnapshot, WireTaskGuidanceListing,
+    WireTaskQueue,
 };
 pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,

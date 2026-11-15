@@ -127,6 +127,8 @@ const ADMISSION_FAILED: &str = "The continued task could not start.";
 const HELD_CALL: &str = "held-continuation";
 const ONE_CONTINUATION: &str = "the test admits one continuation";
 const NOT_CONTINUED: &str = "guidance to a failed task continues it";
+const UNFOLLOWED: &str =
+    "a remote tab must follow the continuation its host started with the tab's guidance";
 const DRAFT_KEPT: &str = "a continued run the tab lists late still drops the draft that started it";
 const RESUME_MAX_AGE_HOURS: u64 = 24;
 const RESUMED_HEADING: &str = "# Resumed after interruption: main turn";
@@ -4731,6 +4733,40 @@ fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
         assert!(fixture.app.task_continuation.is_none());
         assert_eq!(fixture.app.subagent_input_box.draft().text, RETRY_TASK);
         assert!(fixture.requests.is_empty());
+        fixture.close().await;
+    }));
+}
+
+/// A remote tab sent guidance to a task its host listed as running, which settled before the
+/// guidance reached it, so the host continues it.
+#[test]
+fn a_remote_guide_the_host_continues_is_followed_as_the_tabs_continuation() {
+    smol::block_on(bounded(async {
+        let mut fixture = Fixture::after_final().await;
+        let task = fixture.fail_child().await;
+        let (sender, outcome) = ContinuationOutcome::channel();
+        fixture.app.session_runtime = Some(Arc::new(CommandHook::held(
+            fixture.app.session_runtime.clone().unwrap(),
+            outcome,
+        )));
+        fixture.app.queue.remote = Some(super::remote_guidance::holding_task(&task.task_id));
+        fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+        fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+        let guided_remotely = !fixture.app.remote_guides.is_empty();
+
+        let _ = fixture.app.poll_remote_guides();
+        let followed = fixture
+            .app
+            .task_continuation
+            .as_ref()
+            .map(|pending| pending.task_id().to_owned());
+        sender.send(Err(ADMISSION_FAILED.into())).unwrap();
+        let _ = fixture.app.poll_task_continuation();
+
+        assert!(guided_remotely, "{UNFOLLOWED}");
+        assert_eq!(followed, Some(task.task_id), "{UNFOLLOWED}");
+        assert_eq!(fixture.app.status_bar.flash_text(), Some(ADMISSION_FAILED));
+        assert!(fixture.app.task_continuation.is_none());
         fixture.close().await;
     }));
 }

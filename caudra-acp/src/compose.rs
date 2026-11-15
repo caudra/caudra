@@ -597,7 +597,7 @@ mod tests {
         let mut test = TestServer::with_session();
         test.session_mut().remote = remote;
 
-        let meta = session_meta(test.session(), None);
+        let meta = session_meta(test.session(), None, false);
 
         meta[META_NAMESPACE][META_FEATURES]
             .as_array()

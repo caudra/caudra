@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
-use caudra_agent::native::{CopiedQueue, Project, QueueAsk, WirePeerCommand};
+use caudra_agent::native::{CopiedQueue, Project, QueueAsk, TaskAsk, WirePeerCommand};
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
@@ -573,6 +573,7 @@ impl RemoteControl {
                 Ok(Op::QueueBeginEdit {
                     id,
                     expected_revision,
+                    task_id: None,
                 }),
                 reply,
                 |outcome| match outcome {
@@ -590,6 +591,7 @@ impl RemoteControl {
                     id,
                     expected_revision,
                     prompt: queued_prompt(message),
+                    task_id: None,
                 }),
                 reply,
                 flag,
@@ -602,6 +604,7 @@ impl RemoteControl {
                 Ok(Op::QueueCancelEdit {
                     id,
                     expected_revision,
+                    task_id: None,
                 }),
                 reply,
                 flag,
@@ -616,6 +619,7 @@ impl RemoteControl {
                     id,
                     expected_revision,
                     up,
+                    task_id: None,
                 }),
                 reply,
                 flag,
@@ -628,6 +632,7 @@ impl RemoteControl {
                 Ok(Op::QueueRemove {
                     id,
                     expected_revision,
+                    task_id: None,
                 }),
                 reply,
                 |outcome| match outcome {
@@ -645,6 +650,7 @@ impl RemoteControl {
                     id,
                     expected_revision,
                     admission,
+                    task_id: None,
                 }),
                 reply,
                 flag,
@@ -660,6 +666,7 @@ impl RemoteControl {
                 Ok(Op::QueueSetDelivery {
                     together: delivery == QueueDelivery::TogetherNextTurn,
                     expected_revision,
+                    task_id: None,
                 }),
                 reply,
                 done,
@@ -1002,6 +1009,7 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
         QueueAsk::Remove(id) => Op::QueueRemove {
             id,
             expected_revision: None,
+            task_id: None,
         },
         QueueAsk::Hold(id) => Op::QueueHold {
             id,
@@ -1014,29 +1022,35 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
         QueueAsk::BeginEdit(id) => Op::QueueBeginEdit {
             id,
             expected_revision: None,
+            task_id: None,
         },
         QueueAsk::CancelEdit(id) => Op::QueueCancelEdit {
             id,
             expected_revision: None,
+            task_id: None,
         },
         QueueAsk::FinishEdit { id, message } => Op::QueueFinishEdit {
             id,
             expected_revision: None,
             prompt: queued_prompt(message),
+            task_id: None,
         },
         QueueAsk::Admission { id, admission } => Op::QueueSetAdmission {
             id,
             expected_revision: None,
             admission,
+            task_id: None,
         },
         QueueAsk::Move { id, up } => Op::QueueMove {
             id,
             expected_revision: None,
             up,
+            task_id: None,
         },
         QueueAsk::Delivery(delivery) => Op::QueueSetDelivery {
             together: delivery == QueueDelivery::TogetherNextTurn,
             expected_revision: None,
+            task_id: None,
         },
         QueueAsk::Submit {
             input,
@@ -1050,6 +1064,60 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
             displayed,
         },
         QueueAsk::Compact(_) => Op::Compact,
+        QueueAsk::Task { task_id, ask } => task_operation(task_id, ask),
+    }
+}
+
+/// The operation that asks the host what a copy's tab asked of the guidance waiting for the
+/// host's task `task_id`, naming the host's ids.
+pub(super) fn task_operation(task_id: String, ask: TaskAsk) -> WireOperation {
+    use WireOperation as Op;
+    let task_id = Some(task_id);
+    match ask {
+        TaskAsk::Remove(id) => Op::QueueRemove {
+            id,
+            expected_revision: None,
+            task_id,
+        },
+        TaskAsk::BeginEdit(id) => Op::QueueBeginEdit {
+            id,
+            expected_revision: None,
+            task_id,
+        },
+        TaskAsk::FinishEdit { id, text } => Op::QueueFinishEdit {
+            id,
+            expected_revision: None,
+            prompt: queued_prompt(QueuedMessage {
+                text,
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }),
+            task_id,
+        },
+        TaskAsk::CancelEdit(id) => Op::QueueCancelEdit {
+            id,
+            expected_revision: None,
+            task_id,
+        },
+        TaskAsk::Move { id, up } => Op::QueueMove {
+            id,
+            expected_revision: None,
+            up,
+            task_id,
+        },
+        TaskAsk::Promote(id) => Op::QueueSetAdmission {
+            id,
+            expected_revision: None,
+            admission: PromptAdmission::Interrupt,
+            task_id,
+        },
+        TaskAsk::Delivery(delivery) => Op::QueueSetDelivery {
+            together: delivery == QueueDelivery::TogetherNextTurn,
+            expected_revision: None,
+            task_id,
+        },
     }
 }
 
@@ -1122,11 +1190,13 @@ mod tests {
     use std::time::Instant;
 
     use caudra_agent::native::{FromWire, WireQueueListing};
-    use caudra_agent::session::control::{Leave, PlanChoice, QueuedMode};
+    use caudra_agent::session::control::{Leave, PlanChoice, QueueListing, QueuedMode};
     use caudra_agent::session::queue::queue;
     use caudra_agent::session::session_queue::SessionQueue;
     use caudra_agent::session::snapshot::SessionSnapshot;
+    use caudra_agent::task_guidance::TaskGuidanceListing;
     use caudra_agent::{AgentMode, QueueItemId};
+    use caudra_agent::{QueueChangeRefusal, SteeringQueueEntry};
     use caudra_providers::{DocumentSource, ImageMediaType, ImageSource, ThinkingConfig};
     use caudra_storage::id::CaudraId;
     use flume::Receiver;
@@ -1150,6 +1220,10 @@ mod tests {
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
     const TASK: &str = "task-1";
     const RUN_ID: u64 = 1;
+    const FIRST_GUIDANCE: &str = "check the parser";
+    const SECOND_GUIDANCE: &str = "and the lexer";
+    const HOST_IDS_UNNAMED: &str =
+        "a task ask must name the task and the host's id, and go out before a later guide";
     const CANCEL_FIRST: &str =
         "a cancel must reach the host behind every queue edit the tab asked before it";
 
@@ -1355,7 +1429,7 @@ mod tests {
         let read: WireQueueListing = serde_json::from_value(sent_listing).unwrap();
         control
             .queue
-            .install(1, QueueListing::from_wire(read).unwrap());
+            .install(1, QueueListing::from_wire(read).unwrap(), None);
         if resynced {
             host.submit(plan_with_image(), PromptAdmission::Queue, None)
                 .unwrap();
@@ -1522,6 +1596,152 @@ mod tests {
                 [WireOperation::QueueRemove { id, .. }, WireOperation::Run { .. }] if *id == waiting
             ),
             "{CANCEL_FIRST}: {operations:?}"
+        );
+    }
+
+    /// A change a remote tab makes to the guidance waiting for a task its host runs.
+    #[derive(Clone, Copy, Debug)]
+    enum TaskChange {
+        Remove,
+        BeginEdit,
+        FinishEdit,
+        CancelEdit,
+        Move,
+        Promote,
+        Delivery,
+    }
+
+    impl TaskChange {
+        fn make(self, queue: &CopiedQueue, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+            match self {
+                Self::Remove => queue.remove_task_item(TASK, id),
+                Self::BeginEdit => queue.begin_task_edit(TASK, id).map(drop),
+                Self::FinishEdit => queue.finish_task_edit(TASK, id, SAID.into()),
+                Self::CancelEdit => queue.cancel_task_edit(TASK, id),
+                Self::Move => queue.move_task_item(TASK, id, false),
+                Self::Promote => queue.promote_task_item(TASK, id),
+                Self::Delivery => queue.toggle_task_delivery(TASK).map(drop),
+            }
+        }
+
+        /// What the host hears asked of the guidance it lists as `id`.
+        fn asked(self, id: QueueItemId) -> WireOperation {
+            let task_id = Some(TASK.to_owned());
+            match self {
+                Self::Remove => WireOperation::QueueRemove {
+                    id,
+                    expected_revision: None,
+                    task_id,
+                },
+                Self::BeginEdit => WireOperation::QueueBeginEdit {
+                    id,
+                    expected_revision: None,
+                    task_id,
+                },
+                Self::FinishEdit => WireOperation::QueueFinishEdit {
+                    id,
+                    expected_revision: None,
+                    prompt: WirePrompt {
+                        text: SAID.into(),
+                        ..WirePrompt::default()
+                    },
+                    task_id,
+                },
+                Self::CancelEdit => WireOperation::QueueCancelEdit {
+                    id,
+                    expected_revision: None,
+                    task_id,
+                },
+                Self::Move => WireOperation::QueueMove {
+                    id,
+                    expected_revision: None,
+                    up: false,
+                    task_id,
+                },
+                Self::Promote => WireOperation::QueueSetAdmission {
+                    id,
+                    expected_revision: None,
+                    admission: PromptAdmission::Interrupt,
+                    task_id,
+                },
+                Self::Delivery => WireOperation::QueueSetDelivery {
+                    together: true,
+                    expected_revision: None,
+                    task_id,
+                },
+            }
+        }
+    }
+
+    fn waiting(id: QueueItemId, text: &str) -> SteeringQueueEntry {
+        SteeringQueueEntry {
+            id,
+            text: text.into(),
+            editing: false,
+            admission: PromptAdmission::Steer,
+            from_agent: false,
+        }
+    }
+
+    #[test_case(TaskChange::Remove ; "remove")]
+    #[test_case(TaskChange::BeginEdit ; "begin_edit")]
+    #[test_case(TaskChange::FinishEdit ; "finish_edit")]
+    #[test_case(TaskChange::CancelEdit ; "cancel_edit")]
+    #[test_case(TaskChange::Move ; "move")]
+    #[test_case(TaskChange::Promote ; "promote")]
+    #[test_case(TaskChange::Delivery ; "delivery")]
+    fn a_task_ask_names_the_task_and_host_id(change: TaskChange) {
+        let queue = CopiedQueue::default();
+        let (control, sent) = remote_listing(SessionSnapshot::default(), queue.clone());
+        let host = [QueueItemId::new(), QueueItemId::new()];
+        queue.install(
+            queue.read_listing(),
+            QueueListing {
+                revision: QUEUE_REVISION,
+                delivery: QueueDelivery::Separate,
+                entries: Vec::new(),
+            },
+            Some(vec![(
+                TASK.to_owned(),
+                TaskGuidanceListing {
+                    revision: QUEUE_REVISION,
+                    items: vec![
+                        waiting(host[0], FIRST_GUIDANCE),
+                        waiting(host[1], SECOND_GUIDANCE),
+                    ],
+                    delivery: QueueDelivery::Separate,
+                },
+            )]),
+        );
+        let shown = queue.task_listing(TASK).expect(HOST_IDS_UNNAMED).items[0].id;
+
+        change.make(&queue, shown).expect(HOST_IDS_UNNAMED);
+        control
+            .request(
+                SessionCommand::GuideTask {
+                    task_id: TASK.into(),
+                    message: QueuedMessage {
+                        text: SAID.into(),
+                        images: Vec::new(),
+                        mentions: Vec::new(),
+                        commits: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    },
+                    interrupt: false,
+                    reply: ControlReply::ignored(),
+                }
+                .into(),
+            )
+            .unwrap();
+
+        let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
+        assert_ne!(shown, host[0], "{HOST_IDS_UNNAMED}");
+        assert!(
+            matches!(
+                operations.as_slice(),
+                [asked, WireOperation::GuideTask { .. }] if *asked == change.asked(host[0])
+            ),
+            "{HOST_IDS_UNNAMED}: {operations:?}"
         );
     }
 }

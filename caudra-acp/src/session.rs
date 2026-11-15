@@ -28,6 +28,7 @@ use caudra_agent::session::{
     NativeSubscription, RunCancels, SelectedMode, SessionEvent, SessionResourceSlot,
     SessionSelection, SessionSnapshot, SessionStateChange,
 };
+use caudra_agent::task_guidance::TaskGuidanceChange;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
@@ -87,7 +88,7 @@ use crate::server::Incoming;
 use crate::structured::Stage;
 use crate::translate::{META_NAMESPACE, MessageCursor, OpenCalls};
 use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd};
-use crate::{AcpRuntimeGuard, locked, methods, structured, translate};
+use crate::{AcpRuntimeGuard, locked, methods, structured, task_queue, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
@@ -672,6 +673,12 @@ impl SessionState {
             updates: self.updates.clone(),
             child: ChildWork::new(self.child_tier, self.id(), self.children.clone(), ends),
             background,
+            task_queue_changes: (!self.remote).then(|| {
+                let registry = self.owner.task_guidance();
+                let changes = registry.changes();
+                self.outbound.attend_task_guidance(registry);
+                changes
+            }),
         }
     }
 
@@ -798,6 +805,9 @@ pub(crate) struct EventPump {
     /// The tasks to report: their transcript saves, and to a client that
     /// reads `_caudra/*` their shells and subagent ends too.
     pub(crate) background: Option<BackgroundTasks>,
+    /// The changes to the guidance waiting for the session's tasks, which a session whose agent
+    /// runs elsewhere never tells.
+    pub(crate) task_queue_changes: Option<Receiver<TaskGuidanceChange>>,
 }
 
 /// The session's side of what its pump reads besides its events.
@@ -875,6 +885,7 @@ impl EventPump {
             updates,
             mut child,
             mut background,
+            task_queue_changes,
         } = self;
         let render_outbound = outbound.clone();
         let _render_host = sid
@@ -897,6 +908,8 @@ impl EventPump {
             })
         };
         let mut task_watch = watch(&background, &ends);
+        let _task_queue_watch = task_queue_changes
+            .map(|changes| smol::spawn(task_queue::watch(changes, outbound.clone(), sid.clone())));
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
@@ -2336,6 +2349,7 @@ mod tests {
                 None,
             ),
             background: None,
+            task_queue_changes: None,
             session_id,
         }
     }

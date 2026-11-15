@@ -471,6 +471,7 @@ impl Owner {
         task_id: String,
         text: String,
         interrupt: bool,
+        author: CaudraId,
     ) -> OwnerFuture<TaskGuideReceipt> {
         let message = QueuedMessage {
             text,
@@ -479,8 +480,14 @@ impl Owner {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         };
-        let guiding = self.handle.guide_task(task_id, message, interrupt);
+        let guiding = self
+            .handle
+            .guide_task(task_id, message, interrupt, Some(author));
         Box::pin(async move { guiding.await.map_err(crate::tasks::refusal) })
+    }
+
+    pub(crate) fn task_guidance(&self) -> &TaskGuidance {
+        &self.handle.task_guidance
     }
 
     pub(crate) fn set_title(&self, title: String) -> OwnerFuture<()> {

@@ -25,6 +25,8 @@ export const QUEUE_REPLACE_FEATURE = "queue/replace"
 export const QUEUE_CONTENT_FEATURE = "queue/content"
 export const BTW_TASKS_FEATURE = "btw/tasks"
 export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
+/** Listed only to a client that announced `caudra/taskQueue`, so never an initialize feature. */
+export const TASK_QUEUE_FEATURE = "task/queue"
 
 export const WORKFLOW_CONTROL = "_caudra/workflow/control"
 export const AUTOMATION_CONTROL = "_caudra/automation/control"
@@ -40,6 +42,8 @@ export const SESSION_FORKED = "_caudra/session/forked"
 export const QUEUE_LIST = "_caudra/queue/list"
 export const QUEUE_CHANGED = "_caudra/queue/changed"
 export const QUEUE_GET = "_caudra/queue/get"
+export const TASK_QUEUE_LIST = "_caudra/task/queue/list"
+export const TASK_QUEUE_CHANGED = "_caudra/task/queue/changed"
 export const NATIVE_QUESTION = "_caudra/question"
 export const QUESTION_RESOLVED = "_caudra/question/resolved"
 export const PERMISSION_RESOLVED = "_caudra/permission/resolved"
@@ -196,6 +200,74 @@ export function queueOutcomeText(outcome: QueueOutcome): string | null {
     case "notApplied":
       if (outcome.reason == null) return null
       return isRefusal(outcome.reason) ? QUEUE_REFUSAL_TEXTS[outcome.reason] : QUEUE_UNCHANGED_TEXT
+  }
+}
+
+export const TASK_QUEUE_STALE_TEXT = "The waiting guidance changed first. The list now shows the latest, so try again."
+export const TASK_QUEUE_REFUSALS = ["fromAgent", "beingEdited", "gone", "otherLane"] as const
+export type TaskQueueRefusal = (typeof TASK_QUEUE_REFUSALS)[number]
+export const TASK_QUEUE_REFUSAL_TEXTS: Record<TaskQueueRefusal, string> = {
+  fromAgent: "The agent queued that guidance, so it stays as it is.",
+  beingEdited: "That guidance is open in the TUI editor, so it was left as it was.",
+  gone: "The subagent already read that guidance, or it stopped.",
+  otherLane: "That guidance cannot move there.",
+}
+
+const taskQueueItemSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  editing: z.boolean(),
+  lane: z.enum(["steer", "replacing"]),
+  fromAgent: z.boolean(),
+})
+export const taskQueueSchema = z.object({
+  taskId: z.string(),
+  revision: count,
+  delivery: z.enum(DELIVERIES),
+  items: z.array(taskQueueItemSchema),
+})
+export const taskQueueListSchema = z.object({ tasks: z.array(taskQueueSchema) })
+/** `ended` drops the task; `withdrawn` is guidance this page sent that the task never read. */
+export const taskQueueChangedSchema = taskQueueSchema.extend({
+  sessionId: z.string(),
+  ended: z.literal(true).optional(),
+  withdrawn: z.array(z.object({ id: z.string(), text: z.string() })).optional(),
+})
+export type TaskQueue = z.infer<typeof taskQueueSchema>
+export type TaskQueueItem = z.infer<typeof taskQueueItemSchema>
+export type TaskQueueChanged = z.infer<typeof taskQueueChangedSchema>
+
+const taskQueueOutcomeSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("applied") }),
+  z.object({ status: z.literal("notApplied"), reason: z.string(), id: z.string().optional() }),
+  z.object({ status: z.literal("stale"), expectedRevision: count, actualRevision: count }),
+])
+/** `queue` is null once the task holds no queue. */
+export const taskQueueMutationSchema = z.object({ outcome: taskQueueOutcomeSchema, queue: taskQueueSchema.nullable() })
+export type TaskQueueOutcome = z.infer<typeof taskQueueOutcomeSchema>
+export type TaskQueueMutation = z.infer<typeof taskQueueMutationSchema>
+
+/** Each is `_caudra/task/queue/<kind>`. `replace` makes the entry the one that replaces the task's turn. */
+export type TaskQueueChange =
+  | { kind: "edit"; id: string; text: string }
+  | { kind: "remove"; id: string }
+  | { kind: "move"; id: string; up: boolean }
+  | { kind: "replace"; id: string }
+  | { kind: "delivery"; delivery: QueueDelivery }
+
+function isTaskRefusal(reason: string): reason is TaskQueueRefusal {
+  return (TASK_QUEUE_REFUSALS as readonly string[]).includes(reason)
+}
+
+/** The one line a task queue change the owner did not apply shows, or null once it applied. */
+export function taskQueueOutcomeText(outcome: TaskQueueOutcome): string | null {
+  switch (outcome.status) {
+    case "applied":
+      return null
+    case "stale":
+      return TASK_QUEUE_STALE_TEXT
+    case "notApplied":
+      return isTaskRefusal(outcome.reason) ? TASK_QUEUE_REFUSAL_TEXTS[outcome.reason] : QUEUE_UNCHANGED_TEXT
   }
 }
 

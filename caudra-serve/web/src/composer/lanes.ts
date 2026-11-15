@@ -100,9 +100,18 @@ export interface QueueAbilities {
   content: boolean
 }
 
+/** A tray row: an owner queue entry, or task guidance, which stays where it
+ * waits when the agent queued it. */
+export type TrayItem = OwnerQueueItem & { fromAgent?: boolean }
+
+/** Whether no entry moves past `item`: a waiting `/compact`, or guidance the agent queued. */
+export function isBarrier(item: TrayItem): boolean {
+  return item.lane === "compact" || item.fromAgent === true
+}
+
 export interface TraySection {
   section: Section
-  items: OwnerQueueItem[]
+  items: TrayItem[]
 }
 
 export type DropTarget =
@@ -123,7 +132,7 @@ export function sectionOf(item: OwnerQueueItem): Section | null {
 
 /** The tray's sections that hold an entry, each in raw queue order, and
  * `open` even while it holds none, as a drop target. */
-export function traySections(items: readonly OwnerQueueItem[], open: Section | null = null): TraySection[] {
+export function traySections(items: readonly TrayItem[], open: Section | null = null): TraySection[] {
   return SECTIONS.flatMap((section) => {
     const held = items.filter((item) => sectionOf(item) === section)
     return held.length || section === open ? [{ section, items: held }] : []
@@ -154,15 +163,16 @@ export function offersTogether(items: readonly OwnerQueueItem[]): boolean {
 }
 
 /** The entries of `id`'s lane it can move among, in raw order: a waiting
- * `/compact` in any lane is a barrier nothing crosses. Empty for an entry that never moves. */
-export function runOf(items: readonly OwnerQueueItem[], id: number): OwnerQueueItem[] {
+ * `/compact` in any lane, or the agent's guidance, is a barrier nothing
+ * crosses. Empty for an entry that never moves. */
+export function runOf(items: readonly TrayItem[], id: number): TrayItem[] {
   const at = items.findIndex((item) => item.id === id)
   const entry = items[at]
-  if (!entry || entry.editing || !DRAGGABLE.has(entry.lane)) return []
+  if (!entry || entry.editing || isBarrier(entry) || !DRAGGABLE.has(entry.lane)) return []
   const run = [entry]
-  for (let index = at - 1; index >= 0 && items[index].lane !== "compact"; index--)
+  for (let index = at - 1; index >= 0 && !isBarrier(items[index]); index--)
     if (items[index].lane === entry.lane) run.unshift(items[index])
-  for (let index = at + 1; index < items.length && items[index].lane !== "compact"; index++)
+  for (let index = at + 1; index < items.length && !isBarrier(items[index]); index++)
     if (items[index].lane === entry.lane) run.push(items[index])
   return run
 }

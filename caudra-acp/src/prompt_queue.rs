@@ -42,10 +42,12 @@ pub(crate) const QUEUE_GET: &str = "_caudra/queue/get";
 /// Tells every connection attached to a session what its queue holds now.
 pub(crate) const QUEUE_CHANGED: &str = "_caudra/queue/changed";
 const EDIT_INTO_COMPACT: &str = "a queued prompt cannot be edited into /compact";
-const STATUS_APPLIED: &str = "applied";
-const STATUS_NOT_APPLIED: &str = "notApplied";
-const STATUS_STALE: &str = "stale";
-const REASON_BEING_EDITED: &str = "beingEdited";
+pub(crate) const STATUS_APPLIED: &str = "applied";
+pub(crate) const STATUS_NOT_APPLIED: &str = "notApplied";
+pub(crate) const STATUS_STALE: &str = "stale";
+pub(crate) const REASON_BEING_EDITED: &str = "beingEdited";
+pub(crate) const DELIVERY_SEPARATE: &str = "separate";
+pub(crate) const DELIVERY_BATCH: &str = "batch";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +108,7 @@ struct OwnerDelivery {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum DeliveryMode {
+pub(crate) enum DeliveryMode {
     Separate,
     Batch,
 }
@@ -257,8 +259,8 @@ pub(crate) fn queue_listing(listing: QueueListing) -> Value {
         })
         .collect();
     let delivery = match listing.delivery {
-        QueueDelivery::Separate => "separate",
-        QueueDelivery::TogetherNextTurn => "batch",
+        QueueDelivery::Separate => DELIVERY_SEPARATE,
+        QueueDelivery::TogetherNextTurn => DELIVERY_BATCH,
     };
     json!({"revision": listing.revision, "delivery": delivery, "items": items})
 }

@@ -1,10 +1,12 @@
-import { useReducer, useRef, useState, type ReactNode } from "react"
+import { useLayoutEffect, useReducer, useRef, useState, type ReactNode } from "react"
 
 import { SEND_KEYS, SEND_SHORTCUTS, sendActionOf } from "@/composer/send-keys"
+import { GUIDANCE_RETURNED_TEXT, RETURNED_SEPARATOR } from "@/composer/task-lanes"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { useApp } from "@/store"
+import { controlsOf, returnedOf, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
+import { GuidanceTray } from "./guidance-tray"
 import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, guidanceReason, guideTransition, type GuideTarget } from "./model"
 
 export function Guide({
@@ -25,12 +27,24 @@ export function Guide({
   actions?: ReactNode
 }) {
   const guide = useApp((state) => state.guideTask)
+  const returned = useApp((state) => returnedOf(state, sessionId, task.task_id))
+  const ended = useApp((state) => controlsOf(state, sessionId).endedTasks[task.task_id] === true)
+  const takeReturnedGuidance = useApp((state) => state.takeReturnedGuidance)
   const [text, setText] = useState("")
+  const [restored, setRestored] = useState(false)
   const [state, dispatch] = useReducer(guideTransition, { kind: "editing" })
   const submitting = useRef(false)
+  const field = useRef<HTMLTextAreaElement>(null)
   const reason = guidanceReason(task)
   const unavailable = disabled || !!reason
   const busy = state.kind === "sending"
+  useLayoutEffect(() => {
+    if (!returned?.length || ended || unavailable) return
+    const back = takeReturnedGuidance(sessionId, task.task_id)
+    if (back === null) return
+    setText((current) => (current.trim() ? `${current}${RETURNED_SEPARATOR}${back}` : back))
+    setRestored(true)
+  }, [returned, ended, unavailable, takeReturnedGuidance, sessionId, task.task_id])
   async function send(interrupt: boolean) {
     if (submitting.current || unavailable) return
     submitting.current = true
@@ -38,6 +52,7 @@ export function Guide({
       const result = await guide(sessionId, task.task_id, text, interrupt)
       dispatch({ type: "sent", guidance: result.guidance })
       setText("")
+      setRestored(false)
       refresh?.()
     } catch (error) {
       dispatch({ type: "failed", error: errorMessage(error) })
@@ -54,10 +69,12 @@ export function Guide({
   }
   return (
     <section className={compact ? "flex flex-col gap-2" : "flex flex-col gap-2 border-t pt-3"} aria-label={GUIDE_FIELD}>
+      <GuidanceTray sessionId={sessionId} taskId={task.task_id} ready={!unavailable} returnFocus={() => field.current?.focus()} />
       <label htmlFor={`guidance-${task.task_id}`} className={compact ? "sr-only" : "text-sm font-medium"}>
         {GUIDE_FIELD}
       </label>
       <Textarea
+        ref={field}
         id={`guidance-${task.task_id}`}
         value={text}
         disabled={unavailable || busy || state.kind === "confirming"}
@@ -65,6 +82,7 @@ export function Guide({
         placeholder="What should this subagent do next?"
         onChange={(event) => {
           setText(event.target.value)
+          setRestored(false)
           dispatch({ type: "edit" })
         }}
         onKeyDown={(event) => {
@@ -132,6 +150,11 @@ export function Guide({
           </Button>
           {actions}
         </div>
+      )}
+      {restored && (
+        <p role="status" className="text-sm" data-testid="guidance-returned">
+          {GUIDANCE_RETURNED_TEXT}
+        </p>
       )}
       {state.kind === "editing" && state.error && (
         <p role="alert" className="text-sm text-destructive">

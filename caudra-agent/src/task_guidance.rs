@@ -1,13 +1,15 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use caudra_storage::id::CaudraId;
 use flume::Receiver;
 
-use crate::background::GuidanceAttachments;
+use crate::background::{GuidanceAttachments, guidance_message};
 use crate::headless::Broadcast;
 use crate::{
     AgentEvent, AgentInput, Envelope, GuidanceOrigin, QueueChangeRefusal, QueueDelivery,
-    QueueItemId, Replacement, SteeringQueue, SteeringQueueEntry,
+    QueueItemId, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
 };
 
 /// What becomes of a user's guidance a task never read once the task ends.
@@ -41,6 +43,9 @@ pub struct WithdrawnGuidance {
     pub id: QueueItemId,
     pub text: String,
     pub attachments: GuidanceAttachments,
+    /// The controller that sent it, present as the task ended. `None` gives it to the host's
+    /// own front end.
+    pub to: Option<CaudraId>,
 }
 
 #[derive(Clone)]
@@ -48,12 +53,55 @@ pub struct TaskGuidanceChange {
     pub task_id: String,
     pub listing: TaskGuidanceListing,
     pub withdrawn: Vec<WithdrawnGuidance>,
+    /// The task stopped reading guidance, and its queue is no longer held.
+    pub ended: bool,
+}
+
+/// Why a change to a task's waiting guidance was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GuidanceRefusal {
+    #[error("the task's queue is at revision {actual}, not {expected}")]
+    Stale { expected: u64, actual: u64 },
+    #[error(transparent)]
+    Refused(#[from] QueueChangeRefusal),
+}
+
+impl GuidanceRefusal {
+    /// The refusal of a change made without an expected revision, which is never stale.
+    pub fn unfenced(self) -> QueueChangeRefusal {
+        match self {
+            Self::Refused(refusal) => refusal,
+            Self::Stale { .. } => QueueChangeRefusal::Gone,
+        }
+    }
+}
+
+/// Counts a controller present while it lives, so a user's guidance it sent that a task ends
+/// without reading comes back to it.
+#[must_use]
+pub struct GuidancePresence {
+    registry: TaskGuidance,
+    controller: CaudraId,
+}
+
+impl Drop for GuidancePresence {
+    fn drop(&mut self) {
+        let mut tasks = self.registry.lock();
+        if let Entry::Occupied(mut present) = tasks.present.entry(self.controller) {
+            *present.get_mut() -= 1;
+            if *present.get() == 0 {
+                present.remove();
+            }
+        }
+    }
 }
 
 /// The steering queue each running task's guidance reaches, by task id, so guidance follows
 /// a task across its invocations and its end settles what it never read.
 ///
-/// Its lock comes after the background state's and before a queue's and the change broadcast's.
+/// Its lock comes after the background state's and an ACP session audience's, which counts
+/// presence and drops a [`GuidancePresence`] under its own lock, and before a queue's and the
+/// change broadcast's.
 /// A change is published under it, so they arrive in the order their revisions moved.
 #[derive(Clone, Default)]
 pub struct TaskGuidance(Arc<Inner>);
@@ -71,11 +119,16 @@ struct Registry {
     /// The tool calls whose invocation closed, so a late event of one never reopens its queue.
     /// It grows by one id per closed invocation for the session's life, which is accepted.
     closed: HashSet<String>,
+    /// The controllers present, each counted once per guard it holds.
+    present: HashMap<CaudraId, usize>,
 }
 
 struct Held {
     queue: SteeringQueue,
     opener: Opener,
+    /// Who sent a user's guidance, where a controller did, across the task's invocations. It
+    /// grows by one entry per authored guide for the task's life, which is accepted.
+    authors: HashMap<QueueItemId, CaudraId>,
 }
 
 enum Opener {
@@ -92,6 +145,24 @@ impl Registry {
             .get(task_id)
             .map(|held| &held.queue)
             .filter(|queue| !queue.is_closed())
+    }
+
+    /// Records `author` as who sent `id` onto `queue`, while `task_id` holds it.
+    fn author(
+        &mut self,
+        task_id: &str,
+        queue: &SteeringQueue,
+        id: QueueItemId,
+        author: Option<CaudraId>,
+    ) {
+        if let Some(author) = author
+            && let Some(held) = self
+                .held
+                .get_mut(task_id)
+                .filter(|held| held.queue.same(queue))
+        {
+            held.authors.insert(id, author);
+        }
     }
 }
 
@@ -119,9 +190,40 @@ impl TaskGuidance {
         self.0.changes.subscribe()
     }
 
+    /// Counts `controller` present until the guard drops.
+    pub fn present(&self, controller: CaudraId) -> GuidancePresence {
+        *self.lock().present.entry(controller).or_default() += 1;
+        GuidancePresence {
+            registry: self.clone(),
+            controller,
+        }
+    }
+
     /// What waits for `task_id`, `None` unless it holds a queue its task still reads.
     pub fn listing(&self, task_id: &str) -> Option<TaskGuidanceListing> {
         self.lock().read(task_id).map(listing)
+    }
+
+    /// What waits for every task holding a queue its task still reads, by task id.
+    pub fn listings(&self) -> Vec<(String, TaskGuidanceListing)> {
+        let tasks = self.lock();
+        let mut listings: Vec<_> = tasks
+            .held
+            .keys()
+            .filter_map(|task_id| Some((task_id.clone(), listing(tasks.read(task_id)?))))
+            .collect();
+        listings.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        listings
+    }
+
+    /// The revisions of the queues [`Self::listings`] lists, which move on a claim too.
+    pub fn revisions(&self) -> Vec<QueueRevision> {
+        let tasks = self.lock();
+        tasks
+            .held
+            .keys()
+            .filter_map(|task_id| Some(tasks.read(task_id)?.revision()))
+            .collect()
     }
 
     /// Makes `queue`, read by a task the background runtime admitted, the one `task_id`'s
@@ -150,22 +252,29 @@ impl TaskGuidance {
                 parent_tool_use_id: parent_tool_use_id.to_owned(),
             },
         };
-        let previous = tasks.held.insert(
+        let authors = tasks
+            .held
+            .remove(task_id)
+            .map(|previous| {
+                if self.0.end == GuidanceEnd::Withdraw {
+                    previous.queue.carry_into(queue);
+                }
+                previous.authors
+            })
+            .unwrap_or_default();
+        tasks.held.insert(
             task_id.to_owned(),
             Held {
                 queue: queue.clone(),
                 opener,
+                authors,
             },
         );
-        if self.0.end == GuidanceEnd::Withdraw
-            && let Some(previous) = previous
-        {
-            previous.queue.carry_into(queue);
-        }
         self.publish(&tasks, change(task_id, queue, Vec::new()));
     }
 
-    /// Sends `input` from `origin` onto `queue`, `task_id`'s.
+    /// Sends `input` from `origin`, sent by `author` where a controller sent it, onto `queue`,
+    /// `task_id`'s.
     pub(crate) fn send(
         &self,
         task_id: &str,
@@ -173,28 +282,40 @@ impl TaskGuidance {
         origin: GuidanceOrigin,
         input: AgentInput,
         interrupt: bool,
+        author: Option<CaudraId>,
     ) -> Replacement {
-        let tasks = self.lock();
+        let mut tasks = self.lock();
         let sent = queue.send(origin, input, interrupt);
+        tasks.author(task_id, queue, sent.id, author);
         self.publish(&tasks, change(task_id, queue, Vec::new()));
         sent
     }
 
-    /// Sends a user's `input` to the queue `task_id` holds open, `None` when it holds none. A
-    /// held queue nobody reads any more counts as none, and its task ends.
-    pub fn guide(&self, task_id: &str, input: AgentInput, interrupt: bool) -> Option<Replacement> {
-        self.guide_from(task_id, GuidanceOrigin::User, input, interrupt)
-    }
-
-    /// Sends `input` as the agent's own guidance, as a test of a front end stages it.
-    #[cfg(debug_assertions)]
-    pub fn guide_as_agent(
+    /// Sends a user's `input`, sent by `author` where a controller sent it, to the queue
+    /// `task_id` holds open, `None` when it holds none. A held queue nobody reads any more
+    /// counts as none. Its task ends there when only its events opened it, while the
+    /// background runtime ends its own, knowing whether Caudra is shutting down.
+    pub fn guide(
         &self,
         task_id: &str,
         input: AgentInput,
         interrupt: bool,
+        author: Option<CaudraId>,
     ) -> Option<Replacement> {
-        self.guide_from(task_id, GuidanceOrigin::Agent, input, interrupt)
+        self.guide_from(task_id, GuidanceOrigin::User, input, interrupt, author)
+    }
+
+    /// Sends `input` as the agent's own guidance, wrapped as `task_control` wraps it, as a test
+    /// of a front end stages it.
+    #[cfg(debug_assertions)]
+    pub fn guide_as_agent(
+        &self,
+        task_id: &str,
+        mut input: AgentInput,
+        interrupt: bool,
+    ) -> Option<Replacement> {
+        input.message = GuidanceOrigin::Agent.text(&input.message);
+        self.guide_from(task_id, GuidanceOrigin::Agent, input, interrupt, None)
     }
 
     /// Follows `envelope` as the session's run loop does, as a test of a front end stages it.
@@ -209,14 +330,19 @@ impl TaskGuidance {
         origin: GuidanceOrigin,
         input: AgentInput,
         interrupt: bool,
+        author: Option<CaudraId>,
     ) -> Option<Replacement> {
         let mut tasks = self.lock();
-        let queue = tasks.held.get(task_id)?.queue.clone();
+        let held = tasks.held.get(task_id)?;
+        let queue = held.queue.clone();
         if queue.is_closed() {
-            self.settle(&mut tasks, task_id);
+            if matches!(held.opener, Opener::Observed { .. }) {
+                self.settle(&mut tasks, task_id, Ending::Observed);
+            }
             return None;
         }
         let sent = queue.send(origin, input, interrupt);
+        tasks.author(task_id, &queue, sent.id, author);
         self.publish(&tasks, change(task_id, &queue, Vec::new()));
         Some(sent)
     }
@@ -226,18 +352,25 @@ impl TaskGuidance {
         self.lock().read(task_id).is_some()
     }
 
-    /// Takes a user's waiting `id` off `task_id`'s queue.
-    pub fn remove(&self, task_id: &str, id: QueueItemId) -> Result<AgentInput, QueueChangeRefusal> {
-        self.change_item(task_id, id, |queue| {
+    /// Takes a user's waiting `id` off `task_id`'s queue, while it stands at `expected`, the
+    /// revision a controller last read, where one names it.
+    pub fn remove(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        expected: Option<u64>,
+    ) -> Result<AgentInput, GuidanceRefusal> {
+        self.change_item(task_id, id, expected, |queue| {
             queue.remove(id).ok_or(QueueChangeRefusal::Gone)
         })
     }
 
     /// Starts editing a user's waiting `id`, answering its text.
     pub fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<String, QueueChangeRefusal> {
-        self.change_item(task_id, id, |queue| {
+        self.change_item(task_id, id, None, |queue| {
             queue.begin_edit(id).ok_or(QueueChangeRefusal::BeingEdited)
         })
+        .map_err(GuidanceRefusal::unfenced)
     }
 
     /// Lands the edit of `id` on the queue `task_id` holds now, which may be a later
@@ -248,14 +381,33 @@ impl TaskGuidance {
         id: QueueItemId,
         text: String,
     ) -> Result<(), QueueChangeRefusal> {
-        self.change_item(task_id, id, |queue| {
+        self.change_item(task_id, id, None, |queue| {
             applied(queue.finish_edit(id, text), QueueChangeRefusal::Gone)
         })
+        .map_err(GuidanceRefusal::unfenced)
     }
 
     pub fn cancel_edit(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
-        self.change_item(task_id, id, |queue| {
+        self.change_item(task_id, id, None, |queue| {
             applied(queue.cancel_edit(id), QueueChangeRefusal::Gone)
+        })
+        .map_err(GuidanceRefusal::unfenced)
+    }
+
+    /// Gives a user's waiting `id` the text `text` in one change, keeping what it carries
+    /// beside its text, refused while an editor holds it open.
+    pub fn edit(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        text: String,
+        expected: Option<u64>,
+    ) -> Result<(), GuidanceRefusal> {
+        self.change_item(task_id, id, expected, |queue| {
+            queue
+                .begin_edit(id)
+                .ok_or(QueueChangeRefusal::BeingEdited)?;
+            applied(queue.finish_edit(id, text), QueueChangeRefusal::Gone)
         })
     }
 
@@ -266,8 +418,9 @@ impl TaskGuidance {
         task_id: &str,
         id: QueueItemId,
         up: bool,
-    ) -> Result<(), QueueChangeRefusal> {
-        self.change_item(task_id, id, |queue| {
+        expected: Option<u64>,
+    ) -> Result<(), GuidanceRefusal> {
+        self.change_item(task_id, id, expected, |queue| {
             if lane_neighbour(&queue.entries(), id, up).is_some_and(|entry| entry.from_agent) {
                 return Err(QueueChangeRefusal::FromAgent);
             }
@@ -285,8 +438,9 @@ impl TaskGuidance {
         &self,
         task_id: &str,
         id: QueueItemId,
-    ) -> Result<Option<QueueItemId>, QueueChangeRefusal> {
-        self.change_item(task_id, id, |queue| {
+        expected: Option<u64>,
+    ) -> Result<Option<QueueItemId>, GuidanceRefusal> {
+        self.change_item(task_id, id, expected, |queue| {
             queue.promote(id).ok_or(QueueChangeRefusal::BeingEdited)
         })
     }
@@ -305,23 +459,43 @@ impl TaskGuidance {
         Ok(delivery)
     }
 
+    /// Makes `delivery` the one in force for `task_id`'s waiting guidance, publishing a change
+    /// only when it was not already.
+    pub fn set_delivery(
+        &self,
+        task_id: &str,
+        delivery: QueueDelivery,
+        expected: Option<u64>,
+    ) -> Result<(), GuidanceRefusal> {
+        let tasks = self.lock();
+        let queue = tasks.read(task_id).ok_or(QueueChangeRefusal::Gone)?;
+        fence(queue, expected)?;
+        if queue.delivery() != delivery {
+            queue.set_delivery(delivery);
+            self.publish(&tasks, change(task_id, queue, Vec::new()));
+        }
+        Ok(())
+    }
+
     /// Applies `apply` to a user's waiting `id` on `task_id`'s queue and publishes the change
-    /// it made, refusing guidance the agent sent.
+    /// it made, refusing guidance the agent sent and a queue no longer at `expected`.
     fn change_item<T>(
         &self,
         task_id: &str,
         id: QueueItemId,
+        expected: Option<u64>,
         apply: impl FnOnce(&SteeringQueue) -> Result<T, QueueChangeRefusal>,
-    ) -> Result<T, QueueChangeRefusal> {
+    ) -> Result<T, GuidanceRefusal> {
         let tasks = self.lock();
         let queue = &tasks
             .held
             .get(task_id)
             .ok_or(QueueChangeRefusal::Gone)?
             .queue;
+        fence(queue, expected)?;
         match queue.origin(id) {
-            None => return Err(QueueChangeRefusal::Gone),
-            Some(GuidanceOrigin::Agent) => return Err(QueueChangeRefusal::FromAgent),
+            None => return Err(QueueChangeRefusal::Gone.into()),
+            Some(GuidanceOrigin::Agent) => return Err(QueueChangeRefusal::FromAgent.into()),
             Some(GuidanceOrigin::User) => {}
         }
         let applied = apply(queue)?;
@@ -329,17 +503,27 @@ impl TaskGuidance {
         Ok(applied)
     }
 
-    /// Ends `task_id` when `queue` is still the one it holds, settling what waits as the end
-    /// rule says.
-    pub(crate) fn end(&self, task_id: &str, queue: &SteeringQueue) {
+    /// Ends the invocation of `task_id` that reads `queue`, settling a user's guidance it never
+    /// read as [`Self::settle`] does and answering everything else still waiting, which goes
+    /// back to the agent with its result. A queue `task_id` no longer holds only gives up what
+    /// waits on it.
+    pub(crate) fn end(
+        &self,
+        task_id: &str,
+        queue: &SteeringQueue,
+        shutting_down: bool,
+    ) -> Vec<AgentInput> {
         let mut tasks = self.lock();
-        if tasks
+        let unread = if tasks
             .held
             .get(task_id)
             .is_some_and(|held| held.queue.same(queue))
         {
-            self.settle(&mut tasks, task_id);
-        }
+            self.settle(&mut tasks, task_id, Ending::Managed { shutting_down })
+        } else {
+            queue.drain()
+        };
+        unread.into_iter().map(|(_, input)| input).collect()
     }
 
     /// Follows the live subagents a session's events announce, which no runtime manages. A
@@ -359,7 +543,7 @@ impl TaskGuidance {
                 .get(task_id)
                 .is_some_and(|held| held.observed_under(closing))
             {
-                self.settle(&mut tasks, task_id);
+                self.settle(&mut tasks, task_id, Ending::Observed);
             }
         } else if let Some(task) = &envelope.subagent
             && let Some(queue) = &task.steer_tx
@@ -368,21 +552,53 @@ impl TaskGuidance {
         }
     }
 
-    /// Removes `task_id`'s queue, withdrawing what a user sent that still waits on it under
-    /// [`GuidanceEnd::Withdraw`].
-    fn settle(&self, tasks: &mut Tasks<'_>, task_id: &str) {
-        let Some(Held { queue, .. }) = tasks.held.remove(task_id) else {
-            return;
+    /// Removes `task_id`'s queue and decides, once, what becomes of each of a user's items its
+    /// task never read: unless Caudra is shutting down, one whose author is present goes back
+    /// to it, and any other comes off for the host's front end under
+    /// [`GuidanceEnd::Withdraw`]. The rest stays, for the agent, and a managed end takes it
+    /// off too, answering it. One change tells the end.
+    fn settle(
+        &self,
+        tasks: &mut Tasks<'_>,
+        task_id: &str,
+        ending: Ending,
+    ) -> Vec<(QueueItemId, AgentInput)> {
+        let Some(Held { queue, authors, .. }) = tasks.held.remove(task_id) else {
+            return Vec::new();
         };
-        let withdrawn = match self.0.end {
-            GuidanceEnd::HandBack => Vec::new(),
-            GuidanceEnd::Withdraw => queue
-                .withdraw(GuidanceOrigin::User)
-                .into_iter()
-                .map(withdrawn)
-                .collect(),
+        let present = |id: &QueueItemId| {
+            authors
+                .get(id)
+                .copied()
+                .filter(|author| tasks.present.contains_key(author))
         };
-        self.publish(tasks, change(task_id, &queue, withdrawn));
+        let withdraws = !matches!(
+            ending,
+            Ending::Managed {
+                shutting_down: true
+            }
+        );
+        let withdrawn = queue
+            .withdraw(|id, origin| {
+                withdraws
+                    && origin == GuidanceOrigin::User
+                    && (self.0.end == GuidanceEnd::Withdraw || present(&id).is_some())
+            })
+            .into_iter()
+            .map(|(id, input)| withdrawn(id, input, present(&id)))
+            .collect();
+        let unread = match ending {
+            Ending::Managed { .. } => queue.drain(),
+            Ending::Observed => Vec::new(),
+        };
+        self.publish(
+            tasks,
+            TaskGuidanceChange {
+                ended: true,
+                ..change(task_id, &queue, withdrawn)
+            },
+        );
+        unread
     }
 
     /// Publishes `change` under the map lock `_tasks` proves held. The broadcast takes only its
@@ -396,12 +612,30 @@ impl TaskGuidance {
     }
 }
 
+/// How a task stopped reading its queue.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// The background runtime ended its invocation, which hands back what stays.
+    Managed { shutting_down: bool },
+    /// Its events closed it, or nobody reads its queue any more.
+    Observed,
+}
+
+/// Refuses a change to `queue` once it no longer stands at `expected`.
+fn fence(queue: &SteeringQueue, expected: Option<u64>) -> Result<(), GuidanceRefusal> {
+    let actual = queue.revision().get();
+    match expected {
+        Some(expected) if expected != actual => Err(GuidanceRefusal::Stale { expected, actual }),
+        _ => Ok(()),
+    }
+}
+
 fn applied(changed: bool, refusal: QueueChangeRefusal) -> Result<(), QueueChangeRefusal> {
     changed.then_some(()).ok_or(refusal)
 }
 
 /// The entry `id` would swap places with moving up, or down, within its lane.
-fn lane_neighbour(
+pub(crate) fn lane_neighbour(
     entries: &[SteeringQueueEntry],
     id: QueueItemId,
     up: bool,
@@ -416,11 +650,23 @@ fn lane_neighbour(
     }
 }
 
+/// What waits on `queue` as every front end shows it: the agent's guidance as the agent wrote
+/// it, without the prefix that tells the task who sent it.
 fn listing(queue: &SteeringQueue) -> TaskGuidanceListing {
     let revision = queue.revision().get();
+    let items = queue
+        .entries()
+        .into_iter()
+        .map(|mut entry| {
+            if entry.from_agent {
+                entry.text = guidance_message(&entry.text).to_owned();
+            }
+            entry
+        })
+        .collect();
     TaskGuidanceListing {
         revision,
-        items: queue.entries(),
+        items,
         delivery: queue.delivery(),
     }
 }
@@ -434,12 +680,14 @@ fn change(
         task_id: task_id.to_owned(),
         listing: listing(queue),
         withdrawn,
+        ended: false,
     }
 }
 
-fn withdrawn((id, input): (QueueItemId, AgentInput)) -> WithdrawnGuidance {
+fn withdrawn(id: QueueItemId, input: AgentInput, to: Option<CaudraId>) -> WithdrawnGuidance {
     WithdrawnGuidance {
         id,
+        to,
         text: input.message,
         attachments: GuidanceAttachments {
             images: input.images,
@@ -456,6 +704,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::background::guidance_text;
     use crate::editable_queue::input;
     use crate::{PromptAdmission, SteeringQueueReceiver, SubagentInfo, steering_queue};
 
@@ -471,15 +720,19 @@ mod tests {
     }
 
     impl PanelChange {
-        fn apply(self, registry: &TaskGuidance, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+        fn apply(self, registry: &TaskGuidance, id: QueueItemId) -> Result<(), GuidanceRefusal> {
             match self {
-                Self::Remove => registry.remove(TASK, id).map(drop),
-                Self::BeginEdit => registry.begin_edit(TASK, id).map(drop),
-                Self::FinishEdit => registry.finish_edit(TASK, id, EDITED.into()),
-                Self::CancelEdit => registry.cancel_edit(TASK, id),
-                Self::MoveUp => registry.move_item(TASK, id, true),
-                Self::Promote => registry.promote(TASK, id).map(drop),
-                Self::ToggleDelivery => registry.toggle_delivery(TASK).map(drop),
+                Self::Remove => registry.remove(TASK, id, None).map(drop),
+                Self::BeginEdit => registry.begin_edit(TASK, id).map(drop).map_err(Into::into),
+                Self::FinishEdit => registry
+                    .finish_edit(TASK, id, EDITED.into())
+                    .map_err(Into::into),
+                Self::CancelEdit => registry.cancel_edit(TASK, id).map_err(Into::into),
+                Self::MoveUp => registry.move_item(TASK, id, true, None),
+                Self::Promote => registry.promote(TASK, id, None).map(drop),
+                Self::ToggleDelivery => {
+                    registry.toggle_delivery(TASK).map(drop).map_err(Into::into)
+                }
             }
         }
 
@@ -503,6 +756,11 @@ mod tests {
     const EDITED: &str = "edited";
     const ONE_PANEL_CHANGE: &str = "a panel change must publish exactly one change";
     const REOPENED: &str = "a late event of a closed invocation must not reopen its queue";
+    const CLAIM_UNWATCHED: &str = "a claim must move a revision the guidance watch reads";
+    const UNHELD: &str = "unheld";
+    const LAST_CHANGE: &str = "a managed end must tell an empty queue that ended";
+    const HANDED_BACK: &str = "guidance that came back to a controller must not go to the agent";
+    const UNTOLD_END: &str = "the change a task's end publishes must say it ended";
     const PUBLISHERS: usize = 4;
     const SENDS_EACH: usize = 50;
 
@@ -515,7 +773,7 @@ mod tests {
 
     fn guided(registry: &TaskGuidance, text: &str, interrupt: bool) -> QueueItemId {
         registry
-            .guide(TASK, input(text), interrupt)
+            .guide(TASK, input(text), interrupt, None)
             .expect(NO_QUEUE_HELD)
             .id
     }
@@ -544,7 +802,7 @@ mod tests {
         queue.begin_edit(first);
         let changes = registry.changes();
 
-        registry.end(TASK, &queue);
+        registry.end(TASK, &queue, false);
 
         let changes = changes.try_iter().collect::<Vec<_>>();
         assert_eq!(changes.len(), 1, "{ONE_CHANGE}");
@@ -557,8 +815,36 @@ mod tests {
     }
 
     #[test]
-    fn ending_a_task_leaves_agent_guidance_queued() {
+    fn ending_a_task_hands_the_agents_guidance_back() {
         let (registry, queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        registry.send(
+            TASK,
+            &queue,
+            GuidanceOrigin::Agent,
+            input(FROM_AGENT),
+            false,
+            None,
+        );
+        let user = guided(&registry, FIRST, false);
+        let changes = registry.changes();
+
+        let unread = registry.end(TASK, &queue, false);
+
+        let change = changes.try_recv().unwrap();
+        assert_eq!(withdrawn_texts(&change), [(user, FIRST)]);
+        assert_eq!(messages(&unread), [FROM_AGENT]);
+        assert!(
+            change.ended && change.listing.items.is_empty(),
+            "{LAST_CHANGE}"
+        );
+        assert!(queue.entries().is_empty());
+    }
+
+    #[test]
+    fn an_observed_end_leaves_agent_guidance_queued() {
+        let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+        let (queue, _receiver) = steering_queue();
+        registry.observe(&announced(&queue, EARLIER_CALL));
         let agent = registry
             .send(
                 TASK,
@@ -566,12 +852,13 @@ mod tests {
                 GuidanceOrigin::Agent,
                 input(FROM_AGENT),
                 false,
+                None,
             )
             .id;
         let user = guided(&registry, FIRST, false);
         let changes = registry.changes();
 
-        registry.end(TASK, &queue);
+        registry.observe(&closed(EARLIER_CALL));
 
         let change = changes.try_recv().unwrap();
         assert_eq!(withdrawn_texts(&change), [(user, FIRST)]);
@@ -581,18 +868,15 @@ mod tests {
     }
 
     #[test]
-    fn ending_under_the_hand_back_rule_removes_nothing() {
+    fn ending_under_the_hand_back_rule_hands_everything_back() {
         let (registry, queue, _receiver) = opened(GuidanceEnd::HandBack);
-        let sent = guided(&registry, FIRST, false);
+        guided(&registry, FIRST, false);
         let changes = registry.changes();
 
-        registry.end(TASK, &queue);
+        let unread = registry.end(TASK, &queue, false);
 
         assert!(changes.try_recv().unwrap().withdrawn.is_empty());
-        assert_eq!(
-            waiting(&queue.entries()),
-            [(sent, PromptAdmission::Steer, false)]
-        );
+        assert_eq!(messages(&unread), [FIRST]);
         assert_eq!(registry.listing(TASK), None);
     }
 
@@ -604,7 +888,7 @@ mod tests {
         let sent = guided(&registry, FIRST, false);
         let changes = registry.changes();
 
-        registry.end(TASK, &earlier);
+        registry.end(TASK, &earlier, false);
 
         assert!(changes.try_recv().is_err());
         assert_eq!(
@@ -656,7 +940,7 @@ mod tests {
         let before = queue.revision().get();
         let changes = registry.changes();
 
-        registry.end(TASK, &queue);
+        registry.end(TASK, &queue, false);
 
         let revision = changes.try_recv().unwrap().listing.revision;
         assert!(
@@ -707,7 +991,7 @@ mod tests {
 
     fn reaches(registry: &TaskGuidance, queue: &SteeringQueue) -> bool {
         let before = queue.entries().len();
-        registry.guide(TASK, input(FIRST), false).is_some() && queue.entries().len() > before
+        registry.guide(TASK, input(FIRST), false, None).is_some() && queue.entries().len() > before
     }
 
     #[test_case(true; "a_managed_queue_is_held")]
@@ -726,7 +1010,7 @@ mod tests {
         registry.observe(&announced(&observed, EARLIER_CALL));
 
         assert_eq!(
-            registry.guide(TASK, input(FIRST), false).is_some(),
+            registry.guide(TASK, input(FIRST), false, None).is_some(),
             managed_held
         );
         assert!(observed.entries().is_empty());
@@ -778,7 +1062,7 @@ mod tests {
         drop(receiver);
         let changes = registry.changes();
 
-        assert_eq!(registry.guide(TASK, input(SECOND), false), None);
+        assert_eq!(registry.guide(TASK, input(SECOND), false, None), None);
 
         assert_eq!(registry.listing(TASK), None);
         assert_eq!(
@@ -829,6 +1113,7 @@ mod tests {
                 GuidanceOrigin::Agent,
                 input(FROM_AGENT),
                 false,
+                None,
             )
             .id;
         let before = registry.listing(TASK);
@@ -836,7 +1121,7 @@ mod tests {
 
         assert_eq!(
             panel.apply(&registry, agent),
-            Err(QueueChangeRefusal::FromAgent)
+            Err(QueueChangeRefusal::FromAgent.into())
         );
 
         assert!(changes.try_recv().is_err());
@@ -854,13 +1139,14 @@ mod tests {
             GuidanceOrigin::Agent,
             input(FROM_AGENT),
             false,
+            None,
         );
         let last = guided(&registry, SECOND, false);
         let before = registry.listing(TASK);
 
-        let moved = registry.move_item(TASK, if up { last } else { first }, up);
+        let moved = registry.move_item(TASK, if up { last } else { first }, up, None);
 
-        assert_eq!(moved, Err(QueueChangeRefusal::FromAgent));
+        assert_eq!(moved, Err(QueueChangeRefusal::FromAgent.into()));
         assert_eq!(registry.listing(TASK), before);
     }
 
@@ -890,6 +1176,77 @@ mod tests {
         assert_eq!(
             registry.listing(TASK).map(|listing| listing.delivery),
             Some(delivery)
+        );
+    }
+
+    #[test]
+    fn agent_guidance_lists_as_the_agent_wrote_it_and_reads_wrapped() {
+        let (registry, queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        registry.send(
+            TASK,
+            &queue,
+            GuidanceOrigin::Agent,
+            input(&guidance_text(FROM_AGENT)),
+            false,
+            None,
+        );
+        guided(&registry, &guidance_text(FIRST), false);
+        let changes = registry.changes();
+        registry.toggle_delivery(TASK).unwrap();
+
+        let shown = [FROM_AGENT.to_owned(), guidance_text(FIRST)];
+        let texts = |listing: TaskGuidanceListing| -> Vec<String> {
+            listing.items.into_iter().map(|item| item.text).collect()
+        };
+        assert_eq!(texts(registry.listing(TASK).unwrap()), shown);
+        assert_eq!(texts(registry.listings().remove(0).1), shown);
+        assert_eq!(texts(changes.try_recv().unwrap().listing), shown);
+        assert_eq!(queue.entries()[0].text, guidance_text(FROM_AGENT));
+    }
+
+    #[test]
+    fn a_claim_moves_the_guidance_watch() {
+        let (registry, _queue, receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, true);
+        let watched = registry.revisions();
+        let seen: Vec<u64> = watched.iter().map(QueueRevision::get).collect();
+        let changes = registry.changes();
+
+        receiver.take_replacement();
+
+        assert!(changes.try_recv().is_err());
+        let moved: Vec<u64> = watched.iter().map(QueueRevision::get).collect();
+        assert!(
+            seen.len() == 1 && moved != seen,
+            "{CLAIM_UNWATCHED}: {seen:?} then {moved:?}"
+        );
+        let listed = registry.listings();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].0.as_str(), listed[0].1.revision),
+            (TASK, moved[0])
+        );
+        assert!(listed[0].1.items.is_empty());
+    }
+
+    #[test]
+    fn set_delivery_publishes_one_change() {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let changes = registry.changes();
+
+        for _ in 0..2 {
+            registry
+                .set_delivery(TASK, QueueDelivery::TogetherNextTurn, None)
+                .unwrap();
+        }
+
+        let changes = changes.try_iter().collect::<Vec<_>>();
+        assert_eq!(changes.len(), 1, "{ONE_PANEL_CHANGE}");
+        assert_eq!(changes[0].listing.delivery, QueueDelivery::TogetherNextTurn);
+        assert_eq!(
+            registry.set_delivery(UNHELD, QueueDelivery::Separate, None),
+            Err(QueueChangeRefusal::Gone.into())
         );
     }
 
@@ -929,5 +1286,270 @@ mod tests {
             revisions.is_sorted_by(|earlier, later| earlier < later),
             "{OUT_OF_ORDER}"
         );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FencedChange {
+        Edit,
+        Remove,
+        MoveUp,
+        Replace,
+        Delivery,
+    }
+
+    impl FencedChange {
+        fn apply(
+            self,
+            registry: &TaskGuidance,
+            id: QueueItemId,
+            expected: Option<u64>,
+        ) -> Result<(), GuidanceRefusal> {
+            match self {
+                Self::Edit => registry.edit(TASK, id, EDITED.into(), expected),
+                Self::Remove => registry.remove(TASK, id, expected).map(drop),
+                Self::MoveUp => registry.move_item(TASK, id, true, expected),
+                Self::Replace => registry.promote(TASK, id, expected).map(drop),
+                Self::Delivery => {
+                    registry.set_delivery(TASK, QueueDelivery::TogetherNextTurn, expected)
+                }
+            }
+        }
+    }
+
+    fn messages(inputs: &[AgentInput]) -> Vec<&str> {
+        inputs.iter().map(|input| input.message.as_str()).collect()
+    }
+
+    fn authored(registry: &TaskGuidance, text: &str, author: CaudraId) -> QueueItemId {
+        registry
+            .guide(TASK, input(text), false, Some(author))
+            .expect(NO_QUEUE_HELD)
+            .id
+    }
+
+    fn withdrawn_to(change: &TaskGuidanceChange) -> Vec<(QueueItemId, Option<CaudraId>)> {
+        change
+            .withdrawn
+            .iter()
+            .map(|guidance| (guidance.id, guidance.to))
+            .collect()
+    }
+
+    #[test_case(FencedChange::Edit; "edit")]
+    #[test_case(FencedChange::Remove; "remove")]
+    #[test_case(FencedChange::MoveUp; "move")]
+    #[test_case(FencedChange::Replace; "replace")]
+    #[test_case(FencedChange::Delivery; "delivery")]
+    fn a_fenced_change_at_an_older_revision_is_stale(fenced: FencedChange) {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let older = registry.listing(TASK).unwrap().revision;
+        let second = guided(&registry, SECOND, false);
+        let before = registry.listing(TASK).unwrap();
+        let changes = registry.changes();
+
+        let refused = fenced.apply(&registry, second, Some(older));
+
+        assert_eq!(
+            refused,
+            Err(GuidanceRefusal::Stale {
+                expected: older,
+                actual: before.revision
+            })
+        );
+        assert!(changes.try_recv().is_err());
+        assert_eq!(registry.listing(TASK).as_ref(), Some(&before));
+        assert_eq!(
+            fenced.apply(&registry, second, Some(before.revision)),
+            Ok(())
+        );
+    }
+
+    #[test_case(FencedChange::Edit; "edit")]
+    #[test_case(FencedChange::Remove; "remove")]
+    #[test_case(FencedChange::MoveUp; "move")]
+    #[test_case(FencedChange::Replace; "replace")]
+    #[test_case(FencedChange::Delivery; "delivery")]
+    fn an_unfenced_change_ignores_the_revision(unfenced: FencedChange) {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let second = guided(&registry, SECOND, false);
+        let before = registry.listing(TASK);
+        let changes = registry.changes();
+
+        assert_eq!(unfenced.apply(&registry, second, None), Ok(()));
+
+        assert_eq!(changes.try_iter().count(), 1, "{ONE_PANEL_CHANGE}");
+        assert_ne!(registry.listing(TASK), before);
+    }
+
+    #[test_case(GuidanceEnd::HandBack; "hand_back")]
+    #[test_case(GuidanceEnd::Withdraw; "withdraw")]
+    fn guidance_returns_to_its_present_author_when_the_task_ends(end: GuidanceEnd) {
+        let (registry, queue, _receiver) = opened(end);
+        let author = CaudraId::generate();
+        let _present = registry.present(author);
+        let sent = authored(&registry, FIRST, author);
+        let changes = registry.changes();
+
+        let unread = registry.end(TASK, &queue, false);
+
+        assert_eq!(
+            withdrawn_to(&changes.try_recv().unwrap()),
+            [(sent, Some(author))]
+        );
+        assert!(unread.is_empty(), "{HANDED_BACK}");
+    }
+
+    #[test_case(GuidanceEnd::HandBack; "hand_back")]
+    #[test_case(GuidanceEnd::Withdraw; "withdraw")]
+    fn an_absent_authors_guidance_follows_the_runtimes_rule(end: GuidanceEnd) {
+        let (registry, queue, _receiver) = opened(end);
+        let present = CaudraId::generate();
+        let _present = registry.present(present);
+        let sent = authored(&registry, FIRST, CaudraId::generate());
+        let changes = registry.changes();
+
+        let unread = registry.end(TASK, &queue, false);
+
+        let withdrawn = withdrawn_to(&changes.try_recv().unwrap());
+        match end {
+            GuidanceEnd::HandBack => {
+                assert!(withdrawn.is_empty());
+                assert_eq!(messages(&unread), [FIRST]);
+            }
+            GuidanceEnd::Withdraw => {
+                assert_eq!(withdrawn, [(sent, None)]);
+                assert!(unread.is_empty(), "{HANDED_BACK}");
+            }
+        }
+    }
+
+    #[test_case(1, false; "its_only_guard")]
+    #[test_case(2, true; "one_of_two_guards")]
+    fn a_presence_ends_when_its_guard_drops(guards: usize, still_present: bool) {
+        let (registry, queue, _receiver) = opened(GuidanceEnd::HandBack);
+        let author = CaudraId::generate();
+        let mut presences: Vec<_> = (0..guards).map(|_| registry.present(author)).collect();
+        authored(&registry, FIRST, author);
+        presences.pop();
+        let changes = registry.changes();
+
+        let unread = registry.end(TASK, &queue, false);
+
+        assert_eq!(
+            !changes.try_recv().unwrap().withdrawn.is_empty(),
+            still_present
+        );
+        assert_eq!(unread.is_empty(), still_present);
+    }
+
+    #[test_case(GuidanceEnd::HandBack; "hand_back")]
+    #[test_case(GuidanceEnd::Withdraw; "withdraw")]
+    fn shutting_down_hands_every_users_guidance_back(end: GuidanceEnd) {
+        let (registry, queue, _receiver) = opened(end);
+        let author = CaudraId::generate();
+        let _present = registry.present(author);
+        authored(&registry, FIRST, author);
+        guided(&registry, SECOND, false);
+        let changes = registry.changes();
+
+        let unread = registry.end(TASK, &queue, true);
+
+        assert!(changes.try_recv().unwrap().withdrawn.is_empty());
+        assert_eq!(messages(&unread), [FIRST, SECOND]);
+    }
+
+    /// A guide that meets the closed queue of a task the runtime manages leaves its end to the
+    /// runtime, so a shutdown still hands a present author's guidance back.
+    #[test_case(GuidanceEnd::HandBack; "hand_back")]
+    #[test_case(GuidanceEnd::Withdraw; "withdraw")]
+    fn a_late_guide_leaves_a_managed_tasks_end_to_the_runtime(end: GuidanceEnd) {
+        let (registry, queue, receiver) = opened(end);
+        let author = CaudraId::generate();
+        let _present = registry.present(author);
+        authored(&registry, FIRST, author);
+        drop(receiver);
+
+        let late = registry.guide(TASK, input(SECOND), false, Some(author));
+        let changes = registry.changes();
+        let unread = registry.end(TASK, &queue, true);
+
+        assert!(late.is_none());
+        assert!(changes.try_recv().unwrap().withdrawn.is_empty());
+        assert_eq!(messages(&unread), [FIRST]);
+    }
+
+    #[test_case(true; "managed")]
+    #[test_case(false; "observed")]
+    fn an_ended_change_says_so_without_a_revision_move(managed: bool) {
+        let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+        let (queue, _receiver) = steering_queue();
+        match managed {
+            true => registry.open(TASK, &queue),
+            false => registry.observe(&announced(&queue, EARLIER_CALL)),
+        }
+        let before = queue.revision().get();
+        let changes = registry.changes();
+
+        match managed {
+            true => drop(registry.end(TASK, &queue, false)),
+            false => registry.observe(&closed(EARLIER_CALL)),
+        }
+
+        let change = changes.try_recv().unwrap();
+        assert!(change.ended, "{UNTOLD_END}");
+        assert_eq!(change.listing.revision, before);
+        assert!(change.listing.items.is_empty());
+    }
+
+    #[test]
+    fn a_change_while_the_task_runs_is_not_an_end() {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        let changes = registry.changes();
+
+        guided(&registry, FIRST, false);
+
+        assert!(!changes.try_recv().unwrap().ended);
+    }
+
+    #[test]
+    fn an_author_survives_a_new_invocation() {
+        let (registry, _earlier, _earlier_receiver) = opened(GuidanceEnd::Withdraw);
+        let author = CaudraId::generate();
+        let _present = registry.present(author);
+        let sent = authored(&registry, FIRST, author);
+        let (next, _next_receiver) = steering_queue();
+        registry.open(TASK, &next);
+        let changes = registry.changes();
+
+        registry.end(TASK, &next, false);
+
+        assert_eq!(
+            withdrawn_to(&changes.try_recv().unwrap()),
+            [(sent, Some(author))]
+        );
+    }
+
+    #[test]
+    fn edit_lands_in_one_change_and_refuses_an_open_editor() {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        let sent = guided(&registry, FIRST, false);
+        let changes = registry.changes();
+
+        registry.edit(TASK, sent, EDITED.into(), None).unwrap();
+
+        assert_eq!(changes.try_iter().count(), 1, "{ONE_PANEL_CHANGE}");
+        let edited = &registry.listing(TASK).unwrap().items[0];
+        assert_eq!((edited.text.as_str(), edited.editing), (EDITED, false));
+        registry.begin_edit(TASK, sent).unwrap();
+        let open = registry.listing(TASK);
+        let changes = registry.changes();
+        assert_eq!(
+            registry.edit(TASK, sent, SECOND.into(), None),
+            Err(QueueChangeRefusal::BeingEdited.into())
+        );
+        assert!(changes.try_recv().is_err());
+        assert_eq!(registry.listing(TASK), open);
     }
 }

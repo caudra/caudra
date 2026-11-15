@@ -332,7 +332,8 @@ impl TranscriptSaves {
 impl Server {
     /// Answered once the task's queue holds the guidance. Every structured
     /// connection attached to the session hears it as `task_guidance_queued`,
-    /// as it hears the model's.
+    /// as it hears the model's. Guidance the task never reads goes back to this
+    /// connection while it is present.
     pub(crate) fn guide_task(&self, caller: Caller, raw: &Value) {
         let guide = match parse_params::<Guide>(raw) {
             Ok(guide) => guide,
@@ -342,9 +343,10 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        let author = state.outbound.controller(caller.connection).id;
         let guiding = state
             .owner
-            .guide_task(guide.task_id, guide.message, guide.interrupt);
+            .guide_task(guide.task_id, guide.message, guide.interrupt, author);
         let outbound = state.outbound.clone();
         state.owner.dispatch(async move {
             let result = guiding

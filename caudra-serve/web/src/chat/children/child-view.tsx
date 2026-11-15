@@ -18,6 +18,7 @@ import { BackgroundChild } from "./background-child"
 import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
 import { earlierThan } from "./reconcile"
 import { childTranscript, ParentContext, useParent, useStanding, useSubagent } from "./source"
+import { UnreadGuidance } from "./unread-guidance"
 import { BACK_TO_MAIN, CLOSE_CONVERSATION, conversationLabel, LOAD_EARLIER, LOADING_EARLIER, STOP_CHILD, STOP_FAILED, STOPPING_CHILD, TASK_CONTROLS } from "./words"
 
 /** How wide the pane must be to show a child's conversation beside its parent's. */
@@ -240,6 +241,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessio
         <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} running={subagent?.state === "working"} />
       </ServicesContext>
       {seat !== undefined && <div className="child-bar">{seat}</div>}
+      <UnreadGuidance sessionId={sessionId} taskId={subagentId} />
       {subagent?.state === "working" && (
         <>
           <ChildPrefill subagentId={subagentId} />

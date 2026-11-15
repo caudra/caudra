@@ -25,10 +25,14 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::transition::TransitionHold;
+use caudra_agent::task_guidance::{GuidanceRefusal, TaskGuidance};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
 use caudra_agent::workflow::WorkflowHandle;
-use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
+use caudra_agent::{
+    AgentInput, AgentMode, McpCommand, PromptAdmission, QueueChangeRefusal, QueueDelivery,
+    SettingsChange,
+};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
@@ -44,9 +48,10 @@ use smol::lock::RwLock;
 use super::peer::PeerReviews;
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
-    WireChunk, WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
-    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireQueryAnswer,
-    WireRead, WireReply, WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
+    WireChunk, WireClientSpend, WireControlError, WireDraft, WireHold, WireImplementOpening,
+    WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery,
+    WireQueryAnswer, WireQueueRemoval, WireRead, WireReply, WireRequest, WireRestored, WireResult,
+    WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -298,6 +303,9 @@ pub struct HostRpc {
     /// Read by each pick the link asked until the session answered it, so a prompt the link
     /// asks after a pick resolves in what it picked.
     picks: Arc<RwLock<()>>,
+    /// The steering queue each of the session's running tasks reads, which the link's task
+    /// queue operations change.
+    task_guidance: Option<TaskGuidance>,
     /// The review tokens of the session's peer the link's client names by id.
     reviews: Arc<PeerReviews>,
 }
@@ -318,6 +326,7 @@ impl HostRpc {
         intents: Arc<dyn HostIntents>,
         operations: Arc<OperationRegistry>,
         chunks: Arc<dyn ChunkSource>,
+        task_guidance: Option<TaskGuidance>,
     ) -> Self {
         Self {
             control,
@@ -329,6 +338,7 @@ impl HostRpc {
             holds_for_removal: AtomicBool::new(false),
             transition: Arc::default(),
             picks: Arc::default(),
+            task_guidance,
             reviews: Arc::default(),
         }
     }
@@ -476,6 +486,25 @@ impl HostRpc {
         outcome: impl FnOnce(T) -> WireOutcome + Send + 'static,
     ) -> Pending {
         self.ask(|reply| SessionCommand::Queue(request(reply)), outcome)
+    }
+
+    /// Answers at once with what `change` made of the guidance waiting for one of the
+    /// session's tasks, `None` once refused or while the session holds no task guidance.
+    fn guidance<T>(
+        &self,
+        change: impl FnOnce(&TaskGuidance) -> Result<T, QueueChangeRefusal>,
+        outcome: impl FnOnce(Option<T>) -> WireOutcome,
+    ) -> Pending {
+        let changed = self
+            .task_guidance
+            .as_ref()
+            .ok_or(QueueChangeRefusal::Gone)
+            .and_then(change)
+            .inspect_err(|refusal| {
+                tracing::debug!(%refusal, controller = %self.controller.id, "a link's change of task guidance was refused");
+            })
+            .ok();
+        Box::pin(future::ready(Ok(outcome(changed))))
     }
 
     fn stamped(&self) -> Option<Controller> {
@@ -938,7 +967,22 @@ impl HostRpc {
             }
             WireOperation::QueueBeginEdit {
                 id,
+                task_id: Some(task_id),
+                ..
+            } => self.guidance(
+                |guidance| guidance.begin_edit(&task_id, id),
+                |text| WireOutcome::QueueDraft {
+                    draft: text.map(|text| WireDraft {
+                        text,
+                        images: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    }),
+                },
+            ),
+            WireOperation::QueueBeginEdit {
+                id,
                 expected_revision,
+                task_id: None,
             } => self.queue(
                 |reply| QueueRequest::BeginEdit {
                     id,
@@ -951,8 +995,18 @@ impl HostRpc {
             ),
             WireOperation::QueueFinishEdit {
                 id,
+                prompt,
+                task_id: Some(task_id),
+                ..
+            } => self.guidance(
+                |guidance| guidance.finish_edit(&task_id, id, prompt.text),
+                changed,
+            ),
+            WireOperation::QueueFinishEdit {
+                id,
                 expected_revision,
                 prompt,
+                task_id: None,
             } => {
                 let message = self.queued(prompt).await?;
                 self.queue(
@@ -967,7 +1021,13 @@ impl HostRpc {
             }
             WireOperation::QueueCancelEdit {
                 id,
+                task_id: Some(task_id),
+                ..
+            } => self.guidance(|guidance| guidance.cancel_edit(&task_id, id), changed),
+            WireOperation::QueueCancelEdit {
+                id,
                 expected_revision,
+                task_id: None,
             } => self.queue(
                 |reply| QueueRequest::CancelEdit {
                     id,
@@ -978,8 +1038,22 @@ impl HostRpc {
             ),
             WireOperation::QueueMove {
                 id,
+                up,
+                task_id: Some(task_id),
+                ..
+            } => self.guidance(
+                |guidance| {
+                    guidance
+                        .move_item(&task_id, id, up, None)
+                        .map_err(GuidanceRefusal::unfenced)
+                },
+                changed,
+            ),
+            WireOperation::QueueMove {
+                id,
                 expected_revision,
                 up,
+                task_id: None,
             } => self.queue(
                 |reply| QueueRequest::Move {
                     id,
@@ -991,7 +1065,25 @@ impl HostRpc {
             ),
             WireOperation::QueueRemove {
                 id,
+                task_id: Some(task_id),
+                ..
+            } => self.guidance(
+                |guidance| {
+                    guidance
+                        .remove(&task_id, id, None)
+                        .map_err(GuidanceRefusal::unfenced)
+                },
+                |removed| WireOutcome::QueueRemoved {
+                    removed: removed.map(|_| WireQueueRemoval {
+                        id,
+                        message_id: None,
+                    }),
+                },
+            ),
+            WireOperation::QueueRemove {
+                id,
                 expected_revision,
+                task_id: None,
             } => self.queue(
                 |reply| QueueRequest::Remove {
                     id,
@@ -1004,8 +1096,26 @@ impl HostRpc {
             ),
             WireOperation::QueueSetAdmission {
                 id,
+                admission,
+                task_id: Some(task_id),
+                ..
+            } => self.guidance(
+                |guidance| match admission {
+                    PromptAdmission::Interrupt => guidance
+                        .promote(&task_id, id, None)
+                        .map(drop)
+                        .map_err(GuidanceRefusal::unfenced),
+                    PromptAdmission::Queue | PromptAdmission::Steer => {
+                        Err(QueueChangeRefusal::OtherLane)
+                    }
+                },
+                changed,
+            ),
+            WireOperation::QueueSetAdmission {
+                id,
                 expected_revision,
                 admission,
+                task_id: None,
             } => self.queue(
                 |reply| QueueRequest::SetAdmission {
                     id,
@@ -1021,18 +1131,32 @@ impl HostRpc {
             WireOperation::QueueSetDelivery {
                 together,
                 expected_revision,
-            } => self.queue(
-                |reply| QueueRequest::SetDelivery {
-                    delivery: if together {
-                        QueueDelivery::TogetherNextTurn
-                    } else {
-                        QueueDelivery::Separate
-                    },
-                    expected_revision,
-                    reply,
-                },
-                done,
-            ),
+                task_id,
+            } => {
+                let delivery = if together {
+                    QueueDelivery::TogetherNextTurn
+                } else {
+                    QueueDelivery::Separate
+                };
+                match task_id {
+                    Some(task_id) => self.guidance(
+                        |guidance| {
+                            guidance
+                                .set_delivery(&task_id, delivery, None)
+                                .map_err(GuidanceRefusal::unfenced)
+                        },
+                        |set| set.map_or(WireOutcome::Flag { value: false }, done),
+                    ),
+                    None => self.queue(
+                        |reply| QueueRequest::SetDelivery {
+                            delivery,
+                            expected_revision,
+                            reply,
+                        },
+                        done,
+                    ),
+                }
+            }
             WireOperation::QueueHold {
                 id,
                 expected_revision,
@@ -1446,6 +1570,10 @@ fn flag(value: bool) -> WireOutcome {
     WireOutcome::Flag { value }
 }
 
+fn changed(changed: Option<()>) -> WireOutcome {
+    flag(changed.is_some())
+}
+
 fn peer_answer(answer: Result<PeerAnswer, String>) -> WireOutcome {
     WireOutcome::Peer {
         result: answer.map(|answer| Box::new(WirePeerAnswer::from(answer))),
@@ -1587,20 +1715,24 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use caudra_agent::SteeringQueueReceiver;
+    use caudra_agent::native::TaskAsk;
     use caudra_agent::session::queue::queue;
     use caudra_agent::session::session_queue::SessionQueue;
+    use caudra_agent::task_guidance::GuidanceEnd;
 
     use super::*;
     use caudra_storage::permission_state::PermissionLifetime;
 
     use crate::native::intents::PLAN_NOT_ON_HOST;
+    use crate::native::proxy::task_operation;
     use crate::native::rpc::{
         WireComposedRow, WirePermissionAnswer, WireRestoreMode, WireRowGrant, WireTaskOperation,
         WireTaskTarget,
     };
     use crate::native::{OperationLedger, Settled};
     use crate::policy::RUNS_CODE;
-    use crate::test_support::OFFLINE_SPEC;
+    use crate::test_support::{OFFLINE_SPEC, guidance_input, hold_task};
     use caudra_agent::native::{WirePeerDecision, WireValueChunk, WireValueRef, WireWorkAction};
     use caudra_agent::peers::{PeerCommand, PeerDecision, PeerReviewToken, STALE_REVIEW};
     use caudra_agent::session::control::WorkspaceRebindTarget;
@@ -1645,6 +1777,17 @@ mod tests {
     const PLAN_REFERENCE: &str = "plan-test";
     const MCP_PROMPT: &str = "github:review";
     const MCP_ARGUMENT: &str = "focus";
+    const GUIDED_TASK: &str = "guided-task";
+    const FIRST_GUIDANCE: &str = "check the parser";
+    const SECOND_GUIDANCE: &str = "and the lexer";
+    const AGENTS_GUIDANCE: &str = "the agent's own note";
+    const EDITED_GUIDANCE: &str = "check the parser twice";
+    const GUIDANCE_HELD: &str = "the registry holds the task";
+    const UNLIKE_IN_PROCESS: &str =
+        "a link's change of task guidance must land as the host's own tab's does";
+    const TASK_CHANGE_REACHED_SESSION: &str =
+        "a change of a task's guidance must never reach the session's queue";
+    const AGENT_GUIDANCE_CHANGED: &str = "a link must never change the agent's guidance";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1834,34 +1977,41 @@ mod tests {
             Kind::BeginEdit => Row::Remote(Op::QueueBeginEdit {
                 id,
                 expected_revision,
+                task_id: None,
             }),
             Kind::FinishEdit => Row::Remote(Op::QueueFinishEdit {
                 id,
                 expected_revision,
                 prompt: prompt(),
+                task_id: None,
             }),
             Kind::CancelEdit => Row::Remote(Op::QueueCancelEdit {
                 id,
                 expected_revision,
+                task_id: None,
             }),
             Kind::Move => Row::Remote(Op::QueueMove {
                 id,
                 expected_revision,
                 up: true,
+                task_id: None,
             }),
             Kind::Remove => Row::Remote(Op::QueueRemove {
                 id,
                 expected_revision,
+                task_id: None,
             }),
             Kind::SetAdmission => Row::Remote(Op::QueueSetAdmission {
                 id,
                 expected_revision,
                 admission: PromptAdmission::Interrupt,
+                task_id: None,
             }),
             Kind::Pause => Row::Remote(Op::QueuePause { paused: false }),
             Kind::SetDelivery => Row::Remote(Op::QueueSetDelivery {
                 together: true,
                 expected_revision,
+                task_id: None,
             }),
             Kind::Hold => Row::Remote(Op::QueueHold {
                 id,
@@ -2068,10 +2218,14 @@ mod tests {
 
         /// A host whose link's policy lets it run code unless `capped`.
         fn linked(capped: bool) -> Self {
-            Self::serving(capped, None)
+            Self::serving(capped, None, None)
         }
 
-        fn serving(capped: bool, tasks: Option<BackgroundTasks>) -> Self {
+        fn serving(
+            capped: bool,
+            tasks: Option<BackgroundTasks>,
+            guidance: Option<TaskGuidance>,
+        ) -> Self {
             let (control, session) = SessionController::channel(ControlCapabilities::all());
             let controller = controller();
             let rpc = Arc::new(HostRpc::new(
@@ -2084,6 +2238,7 @@ mod tests {
                 }),
                 Arc::default(),
                 Arc::new(Held(tasks)),
+                guidance,
             ));
             Self {
                 rpc,
@@ -2965,7 +3120,7 @@ mod tests {
         smol::block_on(async {
             let temp = tempfile::tempdir().unwrap();
             let tasks = task_runtime(&temp).await;
-            let host = Host::serving(false, Some(tasks.clone()));
+            let host = Host::serving(false, Some(tasks.clone()), None);
             let query = task_reads()[index].clone();
             let expected = match read_in_process(&tasks, index).await {
                 Ok(answer) => Ok(WireOutcome::Query {
@@ -3413,7 +3568,7 @@ mod tests {
         smol::block_on(async {
             let temp = tempfile::tempdir().unwrap();
             let tasks = task_runtime(&temp).await;
-            let host = Host::serving(false, Some(tasks.clone()));
+            let host = Host::serving(false, Some(tasks.clone()), None);
             let link = host.link();
             let mut ledger = OperationLedger::default();
             link.requests
@@ -3860,5 +4015,196 @@ mod tests {
                 "{OTHER_REQUEST}"
             );
         });
+    }
+
+    /// A change of the guidance waiting for a task, as a link asks for it and as the host's own
+    /// tab makes it on the registry.
+    #[derive(Clone, Copy, Debug)]
+    enum GuidanceChange {
+        Remove,
+        BeginEdit,
+        FinishEdit,
+        CancelEdit,
+        Move,
+        Promote,
+        Delivery,
+    }
+
+    impl GuidanceChange {
+        fn ask(self, id: QueueItemId) -> TaskAsk {
+            match self {
+                Self::Remove => TaskAsk::Remove(id),
+                Self::BeginEdit => TaskAsk::BeginEdit(id),
+                Self::FinishEdit => TaskAsk::FinishEdit {
+                    id,
+                    text: EDITED_GUIDANCE.into(),
+                },
+                Self::CancelEdit => TaskAsk::CancelEdit(id),
+                Self::Move => TaskAsk::Move { id, up: false },
+                Self::Promote => TaskAsk::Promote(id),
+                Self::Delivery => TaskAsk::Delivery(QueueDelivery::TogetherNextTurn),
+            }
+        }
+
+        fn apply(self, registry: &TaskGuidance, id: QueueItemId) {
+            let applied = match self {
+                Self::Remove => registry.remove(GUIDED_TASK, id, None).map(drop),
+                Self::BeginEdit => registry
+                    .begin_edit(GUIDED_TASK, id)
+                    .map(drop)
+                    .map_err(Into::into),
+                Self::FinishEdit => registry
+                    .finish_edit(GUIDED_TASK, id, EDITED_GUIDANCE.into())
+                    .map_err(Into::into),
+                Self::CancelEdit => registry.cancel_edit(GUIDED_TASK, id).map_err(Into::into),
+                Self::Move => registry.move_item(GUIDED_TASK, id, false, None),
+                Self::Promote => registry.promote(GUIDED_TASK, id, None).map(drop),
+                Self::Delivery => registry
+                    .toggle_delivery(GUIDED_TASK)
+                    .map(drop)
+                    .map_err(Into::into),
+            };
+            applied.expect(GUIDANCE_HELD);
+        }
+
+        fn edits_first(self) -> bool {
+            matches!(self, Self::FinishEdit | Self::CancelEdit)
+        }
+
+        fn applied(self, id: QueueItemId) -> WireOutcome {
+            match self {
+                Self::Remove => WireOutcome::QueueRemoved {
+                    removed: Some(WireQueueRemoval {
+                        id,
+                        message_id: None,
+                    }),
+                },
+                Self::BeginEdit => WireOutcome::QueueDraft {
+                    draft: Some(WireDraft {
+                        text: FIRST_GUIDANCE.into(),
+                        images: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    }),
+                },
+                Self::Delivery => WireOutcome::Done,
+                Self::FinishEdit | Self::CancelEdit | Self::Move | Self::Promote => {
+                    WireOutcome::Flag { value: true }
+                }
+            }
+        }
+
+        fn refused(self) -> WireOutcome {
+            match self {
+                Self::Remove => WireOutcome::QueueRemoved { removed: None },
+                Self::BeginEdit => WireOutcome::QueueDraft { draft: None },
+                _ => WireOutcome::Flag { value: false },
+            }
+        }
+    }
+
+    /// A registry holding [`GUIDED_TASK`], whose queue the returned reader keeps read, with the
+    /// user's [`FIRST_GUIDANCE`] and [`SECOND_GUIDANCE`], then the agent's, waiting.
+    fn guided() -> (TaskGuidance, SteeringQueueReceiver, [QueueItemId; 3]) {
+        let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+        let (_, reader) = hold_task(&registry, GUIDED_TASK);
+        let sent = |text: &str, from_agent: bool| {
+            let input = guidance_input(text);
+            let sent = if from_agent {
+                registry.guide_as_agent(GUIDED_TASK, input, false)
+            } else {
+                registry.guide(GUIDED_TASK, input, false, None)
+            };
+            sent.expect(GUIDANCE_HELD).id
+        };
+        let ids = [
+            sent(FIRST_GUIDANCE, false),
+            sent(SECOND_GUIDANCE, false),
+            sent(AGENTS_GUIDANCE, true),
+        ];
+        (registry, reader, ids)
+    }
+
+    /// What `registry` lists waiting for [`GUIDED_TASK`], leaving out the ids.
+    fn guidance_shown(
+        registry: &TaskGuidance,
+    ) -> (Vec<(String, PromptAdmission, bool)>, QueueDelivery) {
+        let listing = registry.listing(GUIDED_TASK).expect(GUIDANCE_HELD);
+        (
+            listing
+                .items
+                .into_iter()
+                .map(|item| (item.text, item.admission, item.editing))
+                .collect(),
+            listing.delivery,
+        )
+    }
+
+    /// Has a link ask `host` for `change` of the guidance `id` names, answering the result the
+    /// link got without the session hearing of it.
+    fn asked(host: &Host, change: GuidanceChange, id: QueueItemId) -> WireResult {
+        smol::block_on(async {
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let request = ledger.begin(task_operation(GUIDED_TASK.into(), change.ask(id)));
+            link.requests
+                .send(request.clone())
+                .expect("the host listens");
+            let reply = link.replies.recv_async().await.expect("the host replies");
+            assert!(host.session.is_empty(), "{TASK_CHANGE_REACHED_SESSION}");
+            match ledger.settle(reply) {
+                Some(Settled::Answered { op, result }) if op == request.op => result,
+                settled => panic!("the reply settled {settled:?}, not {:?}", request.op),
+            }
+        })
+    }
+
+    #[test_case(GuidanceChange::Remove ; "remove")]
+    #[test_case(GuidanceChange::BeginEdit ; "begin_edit")]
+    #[test_case(GuidanceChange::FinishEdit ; "finish_edit")]
+    #[test_case(GuidanceChange::CancelEdit ; "cancel_edit")]
+    #[test_case(GuidanceChange::Move ; "move")]
+    #[test_case(GuidanceChange::Promote ; "promote")]
+    #[test_case(GuidanceChange::Delivery ; "delivery")]
+    fn a_task_queue_operation_reaches_the_registry(change: GuidanceChange) {
+        let (registry, _reader, [first, ..]) = guided();
+        let (in_process, _in_process_reader, [in_process_first, ..]) = guided();
+        if change.edits_first() {
+            GuidanceChange::BeginEdit.apply(&registry, first);
+            GuidanceChange::BeginEdit.apply(&in_process, in_process_first);
+        }
+        change.apply(&in_process, in_process_first);
+        let host = Host::serving(false, None, Some(registry.clone()));
+
+        let result = asked(&host, change, first);
+
+        assert_eq!(result, Ok(change.applied(first)));
+        assert_eq!(
+            guidance_shown(&registry),
+            guidance_shown(&in_process),
+            "{UNLIKE_IN_PROCESS}"
+        );
+    }
+
+    #[test_case(GuidanceChange::Remove, true ; "remove")]
+    #[test_case(GuidanceChange::BeginEdit, true ; "begin_edit")]
+    #[test_case(GuidanceChange::FinishEdit, true ; "finish_edit")]
+    #[test_case(GuidanceChange::CancelEdit, true ; "cancel_edit")]
+    #[test_case(GuidanceChange::Promote, true ; "promote")]
+    #[test_case(GuidanceChange::Move, true ; "move")]
+    #[test_case(GuidanceChange::Remove, false ; "without_task_guidance")]
+    #[test_case(GuidanceChange::Delivery, false ; "delivery_without_task_guidance")]
+    fn a_task_operation_naming_agent_guidance_is_refused(change: GuidanceChange, held: bool) {
+        let (registry, _reader, [.., agents]) = guided();
+        let before = guidance_shown(&registry);
+        let host = Host::serving(false, None, held.then(|| registry.clone()));
+
+        let result = asked(&host, change, agents);
+
+        assert_eq!(result, Ok(change.refused()), "{AGENT_GUIDANCE_CHANGED}");
+        assert_eq!(
+            guidance_shown(&registry),
+            before,
+            "{AGENT_GUIDANCE_CHANGED}"
+        );
     }
 }

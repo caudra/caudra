@@ -460,12 +460,13 @@ impl Server {
                         .get(&caller.connection)
                         .map(|connection| connection.outbound.clone());
                     let specs = self.model_specs.get().to_vec();
+                    let task_queue = self.keeps_task_queues(caller.connection);
                     let state = self.opened_tab(&caller, &sid)?;
                     if let Some(connection) = connection {
                         state.outbound.join(&connection);
                     }
                     let response = methods::new_session_response(&sid.0)
-                        .meta(methods::session_meta(state, None))
+                        .meta(methods::session_meta(state, None, task_queue))
                         .config_options(state.hand_over_options(&specs));
                     state.announce_commands();
                     Ok(AgentResponse::NewSessionResponse(response))
@@ -482,8 +483,9 @@ impl Server {
                     if !self.forks_from(&parent, &outbound) {
                         return Err(request_cancelled());
                     }
+                    let task_queue = self.keeps_task_queues(caller.connection);
                     let state = self.opened_tab(&caller, &sid)?;
-                    Ok(fork_response(state, &parent, &outbound, offer))
+                    Ok(fork_response(state, &parent, &outbound, offer, task_queue))
                 });
                 self.respond(caller, result);
             }

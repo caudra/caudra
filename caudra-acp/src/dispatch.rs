@@ -62,7 +62,9 @@ use crate::server::{Connection, Incoming, Queued, Server, SessionSlot};
 use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
-use crate::{btw, changes, compose, controls, locked, mcp_resources, rename, rewind, tasks};
+use crate::{
+    btw, changes, compose, controls, locked, mcp_resources, rename, rewind, task_queue, tasks,
+};
 
 pub(crate) const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -288,6 +290,7 @@ impl Server {
             | QUEUE_GET
             | tasks::TASK_LIST
             | tasks::TASK_TRANSCRIPT
+            | task_queue::TASK_QUEUE_LIST
             | changes::SESSION_CHANGES
             | changes::SESSION_CHANGES_DIFF
             | changes::DIFF
@@ -379,6 +382,12 @@ impl Server {
             | controls::LIVE_SWITCH
             | controls::RETRY_NOW => self.control_request(method, caller, &raw),
             tasks::TASK_GUIDE => self.guide_task(caller, &raw),
+            task_queue::TASK_QUEUE_LIST
+            | task_queue::TASK_QUEUE_EDIT
+            | task_queue::TASK_QUEUE_REMOVE
+            | task_queue::TASK_QUEUE_MOVE
+            | task_queue::TASK_QUEUE_REPLACE
+            | task_queue::TASK_QUEUE_DELIVERY => self.task_queue_request(method, caller, &raw),
             tasks::TASK_LIST => self.list_tasks(caller, &raw),
             tasks::TASK_TRANSCRIPT => self.task_transcript(caller, &raw),
             btw::BTW_ASK => self.ask_btw(caller, &raw),
@@ -544,6 +553,7 @@ impl Server {
                     return;
                 };
                 let plan_choice = connection.makes_plan_choice();
+                let task_queue = connection.keeps_task_queues();
                 let connection = &connection.outbound;
                 let result = match how {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
@@ -552,7 +562,8 @@ impl Server {
                     }
                     Reopen::Resume => state.outbound.join_served(connection).map(|unsent| {
                         cancel_unsent(state, &unsent);
-                        let mut response = resume_for(leaves_notice)(state, self.model_specs.get());
+                        let mut response =
+                            resume_for(leaves_notice)(state, self.model_specs.get(), task_queue);
                         if plan_choice {
                             hand_over_in_force(state, &mut response);
                         }
@@ -703,6 +714,7 @@ impl Server {
             return;
         };
         let plan_choice = current.makes_plan_choice();
+        let task_queue = current.keeps_task_queues();
         let queued = mem::take(&mut replaying.queued);
         drop(reserved);
         let result = match self.sessions.get_mut(&session) {
@@ -712,7 +724,7 @@ impl Server {
                 result.and_then(|ReplaySnapshot { updates, through }| {
                     let unsent = reading.attach(&connection, &session, updates, through)?;
                     cancel_unsent(state, &unsent);
-                    let mut response = load_response(state, self.model_specs.get());
+                    let mut response = load_response(state, self.model_specs.get(), task_queue);
                     if plan_choice {
                         hand_over_in_force(state, &mut response);
                     }
@@ -834,9 +846,10 @@ impl Server {
             Err(error) => return self.respond(caller, Err(error)),
         };
         if !matches!(self.ownership, SessionOwnership::Spawned) {
+            let task_queue = self.keeps_task_queues(caller.connection);
             return self.respond(
                 caller,
-                self.list_served(&request)
+                self.list_served(&request, task_queue)
                     .map(AgentResponse::ListSessionsResponse),
             );
         }

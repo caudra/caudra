@@ -208,6 +208,7 @@ impl ToolInvocation for ControlCall {
                             GuidanceAttachments::default(),
                             self.interrupt,
                             GuidanceOrigin::Agent,
+                            None,
                         )
                         .await?;
                     ctx.event_tx.try_send(guidance_queued(

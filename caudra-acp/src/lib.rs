@@ -37,6 +37,7 @@ mod server;
 mod session;
 mod structured;
 mod tabs;
+mod task_queue;
 mod tasks;
 #[cfg(all(test, unix))]
 mod test_link;

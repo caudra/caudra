@@ -163,9 +163,10 @@ pub(crate) fn fork_response(
     parent: &SessionId,
     outbound: &Outbound,
     offer: Value,
+    task_queue: bool,
 ) -> AgentResponse {
     let sid = state.id();
-    let mut meta = methods::session_meta(state, None);
+    let mut meta = methods::session_meta(state, None, task_queue);
     meta.entry(META_NAMESPACE.to_owned())
         .or_insert_with(|| json!({}))["fork"] = offer.clone();
     outbound.notify_ext(

@@ -37,6 +37,7 @@ use crate::outbound::{
     AskCaps, AskKind, Outbound, PendingState, Rendering, Undeliverable, next_request_id,
 };
 use crate::session::SessionState;
+use crate::task_queue::CLIENT_TASK_QUEUE;
 use crate::translate::OpenCalls;
 use crate::{elicitation, locked, permissions};
 
@@ -81,6 +82,9 @@ pub(crate) struct ClientProfile {
     /// Whether the client makes the Plan choice the TUI asks a person, so a prompt that needs
     /// one is refused until it carries it.
     pub(crate) plan_choice: bool,
+    /// Whether the structured client announced `caudra/taskQueue`: it reads and changes the
+    /// guidance waiting for a session's tasks, and takes back what a task ends without reading.
+    pub(crate) task_queue: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -98,6 +102,7 @@ impl ClientProfile {
             url: self.elicits_url,
             questions_as_permission: self.asks_via_permission,
             plan_choice: self.plan_choice,
+            task_queue: self.task_queue,
         }
     }
 
@@ -117,13 +122,14 @@ impl ClientProfile {
             .client_info
             .as_ref()
             .is_some_and(|info| info.name == PERMISSION_QUESTION_CLIENT);
+        let structured = capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(crate::structured::CAPABILITY))
+            .and_then(Value::as_u64)
+            == Some(1);
         Self {
-            structured: capabilities
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get(crate::structured::CAPABILITY))
-                .and_then(Value::as_u64)
-                == Some(1),
+            structured,
             updates: ClientUpdates {
                 compaction: session.is_some_and(|session| session.compaction.is_some()),
                 notices: session.is_some_and(|session| session.notices.is_some()),
@@ -137,6 +143,7 @@ impl ClientProfile {
             child_tier: ChildTier::of(capabilities),
             terminal_auth: capabilities.auth.terminal,
             plan_choice: flag(CLIENT_PLAN_CHOICE),
+            task_queue: structured && flag(CLIENT_TASK_QUEUE),
         }
     }
 
@@ -924,6 +931,7 @@ mod tests {
 
     use super::*;
     use crate::outbound::{Answer, CANCEL_REQUEST_METHOD, ConnectionId};
+    use crate::structured::CAPABILITY as STRUCTURED_OUTPUT;
     use crate::test_support::{
         ADVISORY_PROBABILITY, ANSWERED_ID, CAUDRA_REQUEST_ID, DELETE_CAUTION, MCP_TOOL_CALL,
         TestServer, advisory_request, allow_once, mcp_form, permission_manager,
@@ -1458,6 +1466,14 @@ mod tests {
         let profile = ClientProfile::from_initialize(&serde_json::from_value(request).unwrap());
         let (_, tools) = profile.question_tools(&Outbound::channel().0, &PendingState::default());
         tools.contains_key(QUESTION_TOOL_NAME)
+    }
+
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_TASK_QUEUE: true}}) => true ; "a_structured_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_TASK_QUEUE: true}}) => false ; "a_plain_client_that_announced_it")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1}}) => false ; "a_structured_client_that_never_did")]
+    fn only_a_structured_client_keeps_task_queues(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap()).task_queue
     }
 
     const SECRET_NAME: &str = "GH_TOKEN";

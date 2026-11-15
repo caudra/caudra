@@ -464,29 +464,43 @@ pub enum WireOperation {
     QueueBeginEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
+        /// The running task whose guidance this and the other queue operations naming one
+        /// change, in place of the session's queue. Their `expected_revision` is not checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueFinishEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
         prompt: WirePrompt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueCancelEdit {
         id: QueueItemId,
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueMove {
         id: QueueItemId,
         expected_revision: Option<u64>,
         up: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueRemove {
         id: QueueItemId,
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueSetAdmission {
         id: QueueItemId,
         expected_revision: Option<u64>,
         admission: PromptAdmission,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueuePause {
         paused: bool,
@@ -494,6 +508,8 @@ pub enum WireOperation {
     QueueSetDelivery {
         together: bool,
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
     QueueHold {
         id: QueueItemId,

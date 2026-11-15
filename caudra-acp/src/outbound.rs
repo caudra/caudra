@@ -16,6 +16,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::control::Controller;
+use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::BlockKind;
 #[cfg(test)]
@@ -36,6 +37,7 @@ use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{PAUSED, PAUSED_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{self, OutputCache, OutputRequest};
+use crate::task_queue::{self, TASK_QUEUE_CHANGED};
 use crate::turn::{CancelSignal, Turns};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
@@ -170,6 +172,9 @@ pub(crate) struct AskCaps {
     /// Whether the connection makes the Plan choice, and so hears which mode stays in force
     /// while a move into Plan waits.
     pub(crate) plan_choice: bool,
+    /// Whether the connection keeps task guidance queues, and so is told how they change and
+    /// counts present to the sessions it attaches to.
+    pub(crate) task_queue: bool,
 }
 
 impl AskCaps {
@@ -244,6 +249,12 @@ struct Member {
     replayed_at: Option<u64>,
     /// The newest queue revision an announcement showed this connection.
     queue_revision: Option<u64>,
+    /// The newest revision of each task's guidance queue this connection was told, and whether
+    /// it was told the task ended there, kept past the end so nothing older shows it again.
+    task_revisions: HashMap<String, (u64, bool)>,
+    /// Counts the connection's controller present to the session's tasks while it is attached,
+    /// where it keeps task guidance queues.
+    presence: Option<GuidancePresence>,
 }
 
 struct ReplayLine {
@@ -290,6 +301,18 @@ impl Member {
             boundary: false,
             replayed_at: None,
             queue_revision: None,
+            task_revisions: HashMap::new(),
+            presence: None,
+        }
+    }
+
+    /// Counts this connection present to `registry`, where it keeps task guidance queues.
+    fn attend(&mut self, registry: Option<&TaskGuidance>) {
+        if self.asks.task_queue
+            && self.presence.is_none()
+            && let Some(registry) = registry
+        {
+            self.presence = Some(registry.present(self.controller.id));
         }
     }
 
@@ -404,6 +427,9 @@ struct Audience {
     /// How often the session was released, each release ending the audience
     /// the replay reads begun before it were admitted to.
     releases: u64,
+    /// The session's task guidance, which each connection keeping task guidance queues is
+    /// present to while it is attached.
+    task_guidance: Option<TaskGuidance>,
 }
 
 /// Which connections a queue announcement is for.
@@ -835,6 +861,7 @@ impl Outbound {
             url: true,
             questions_as_permission: true,
             plan_choice: false,
+            task_queue: false,
         });
         (outbound, frames.queue)
     }
@@ -1536,6 +1563,90 @@ impl Outbound {
         }
     }
 
+    /// Counts each connection keeping task guidance queues present to `registry`, the
+    /// session's, while it is attached, those attaching later too.
+    pub(crate) fn attend_task_guidance(&self, registry: &TaskGuidance) {
+        let mut audience = locked(&self.0);
+        for member in audience.members.values_mut() {
+            member.attend(Some(registry));
+        }
+        audience.task_guidance = Some(registry.clone());
+    }
+
+    /// Tells each connection keeping task guidance queues how `change` left a task's queue of
+    /// session `sid`, unless it was told that revision or a newer one. An end is told at the
+    /// revision last told too. What a task ended without reading of a user's goes only to the
+    /// connection whose controller sent it, and is logged when that controller detached
+    /// after the end took it, since nothing else can take it back.
+    pub(crate) fn notify_task_queue(&self, sid: &SessionId, change: &TaskGuidanceChange) {
+        let revision = (change.listing.revision, change.ended);
+        let mut audience = locked(&self.0);
+        let keepers = || {
+            audience
+                .members
+                .iter()
+                .filter(|(_, member)| member.asks.task_queue)
+        };
+        let unheard: Vec<String> = change
+            .withdrawn
+            .iter()
+            .filter(|guidance| {
+                guidance
+                    .to
+                    .is_some_and(|to| keepers().all(|(_, member)| member.controller.id != to))
+            })
+            .map(|guidance| guidance.id.to_string())
+            .collect();
+        if !unheard.is_empty() {
+            warn!(
+                session_id = %sid,
+                task_id = %change.task_id,
+                withdrawn = ?unheard,
+                "dropped guidance a task ended without reading, whose author detached"
+            );
+        }
+        let told: Vec<(ConnectionId, Option<CaudraId>)> = keepers()
+            .filter(|(_, member)| {
+                member
+                    .task_revisions
+                    .get(&change.task_id)
+                    .is_none_or(|shown| *shown < revision)
+            })
+            .map(|(&id, member)| {
+                let controller = member.controller.id;
+                let author = change
+                    .withdrawn
+                    .iter()
+                    .any(|guidance| guidance.to == Some(controller));
+                (id, author.then_some(controller))
+            })
+            .collect();
+        let mut lines: Vec<(Option<CaudraId>, Line)> = Vec::new();
+        for &(_, to) in &told {
+            if lines.iter().any(|(shown, _)| *shown == to) {
+                continue;
+            }
+            let Some(line) = frame(Notification {
+                method: Arc::from(TASK_QUEUE_CHANGED),
+                params: Some(task_queue::changed(sid, change, to)),
+            }) else {
+                return;
+            };
+            lines.push((to, line));
+        }
+        for (id, to) in told {
+            let Some((_, line)) = lines.iter().find(|(shown, _)| *shown == to) else {
+                continue;
+            };
+            if let Some(member) = audience.members.get_mut(&id) {
+                member
+                    .task_revisions
+                    .insert(change.task_id.clone(), revision);
+            }
+            audience.deliver(line, false, |member, _| member == id);
+        }
+    }
+
     /// Sends `update`, the `frame` of `subagent`, as
     /// [`Self::show_child`] does.
     pub(crate) fn child_update(
@@ -2055,6 +2166,7 @@ impl Outbound {
 /// it could not be sent that no connection was sent and no other that
 /// renders it and still reads could be, which nobody can answer.
 fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i64> {
+    member.attend(audience.task_guidance.as_ref());
     member.strangers = audience.unkept_children();
     member.waiting_children = audience.session_children.clone();
     audience.joined = true;
@@ -2179,6 +2291,9 @@ mod tests {
         ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
         ToolCallUpdateFields,
     };
+    use caudra_agent::background::GuidanceAttachments;
+    use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidanceListing, WithdrawnGuidance};
+    use caudra_agent::{QueueDelivery, QueueItemId};
     use serde_json::json;
     use smol::future;
     use test_case::test_case;
@@ -2190,6 +2305,7 @@ mod tests {
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
     use crate::errors::{NOT_SERVED, session_ended};
+    use crate::test_support::{guidance_input, hold_task, logged};
     use crate::{permissions, translate};
 
     const SESSION: &str = "session";
@@ -2231,6 +2347,10 @@ mod tests {
     const OVERFLOWING_CHUNKS: usize = 2;
     const QUEUE_NOTICE: &str = "_caudra/queue/changed";
     const QUEUE_REVISION: &str = "revision";
+    const GUIDED_TASK: &str = "toolu_guided";
+    const AUTHORED_GUIDANCE: &str = "Skip the generated files.";
+    const HOSTS_GUIDANCE: &str = "Then run the tests.";
+    const REVISION: u64 = 5;
     /// Too short for a long call id, long enough for its stand-in.
     const BROWSER_LINE: usize = 1024;
     const BIG_BROWSER_LINE: usize = 64 * 1024;
@@ -2247,6 +2367,7 @@ mod tests {
         url: false,
         questions_as_permission: false,
         plan_choice: false,
+        task_queue: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -2289,6 +2410,218 @@ mod tests {
             revisions(structured_frames.queue.drain().collect()),
             [json!(1), json!(2), json!(3)]
         );
+    }
+
+    /// A connection that keeps task guidance queues where `task_queue`, and what reaches it.
+    fn keeping_task_queues(task_queue: bool) -> (ConnectionId, Outbound, Receiver<Frame>) {
+        let id = ConnectionId::next();
+        let (outbound, frames) = Outbound::connection(id, usize::MAX, usize::MAX);
+        outbound.structured(true);
+        outbound.renders(&AskCaps {
+            task_queue,
+            ..AskCaps::default()
+        });
+        (id, outbound, frames.queue)
+    }
+
+    fn task_change(
+        revision: u64,
+        ended: bool,
+        withdrawn: Vec<WithdrawnGuidance>,
+    ) -> TaskGuidanceChange {
+        TaskGuidanceChange {
+            task_id: GUIDED_TASK.into(),
+            listing: TaskGuidanceListing {
+                revision,
+                items: Vec::new(),
+                delivery: QueueDelivery::Separate,
+            },
+            withdrawn,
+            ended,
+        }
+    }
+
+    fn withdrawn_to(text: &str, to: Option<CaudraId>) -> WithdrawnGuidance {
+        WithdrawnGuidance {
+            id: QueueItemId::new(),
+            text: text.into(),
+            attachments: GuidanceAttachments::default(),
+            to,
+        }
+    }
+
+    /// The `_caudra/task/queue/changed` params that reached `frames`.
+    fn told_task_queues(frames: &Receiver<Frame>) -> Vec<Value> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter(|message| message["method"] == TASK_QUEUE_CHANGED)
+            .map(|mut message| message["params"].take())
+            .collect()
+    }
+
+    /// Each revision of a task's queue reaches every connection keeping task queues once,
+    /// whichever path tells it first, a late older one none, and a plain connection nothing.
+    #[test]
+    fn a_task_queue_change_reaches_each_capable_connection_once_per_revision() {
+        let (_, plain, plain_frames) = keeping_task_queues(false);
+        let audience = plain.session();
+        let keepers = [true, true].map(|_| {
+            let (_, keeper, frames) = keeping_task_queues(true);
+            audience.join(&keeper);
+            frames
+        });
+
+        for revision in [1, 1, 2, 1, 3] {
+            audience.notify_task_queue(
+                &SessionId::from(SESSION),
+                &task_change(revision, false, Vec::new()),
+            );
+        }
+
+        assert!(told_task_queues(&plain_frames).is_empty());
+        for frames in &keepers {
+            let revisions: Vec<Value> = told_task_queues(frames)
+                .into_iter()
+                .map(|params| params[QUEUE_REVISION].clone())
+                .collect();
+            assert_eq!(revisions, [json!(1), json!(2), json!(3)]);
+        }
+    }
+
+    /// Guidance a task handed back to an author that detached before it was told is logged
+    /// by its id, since no connection can take it back any more.
+    #[test_case(false => false ; "attached")]
+    #[test_case(true => true ; "detached")]
+    fn withdrawn_guidance_whose_author_detached_is_logged(detaches: bool) -> bool {
+        let (_, host, _) = keeping_task_queues(true);
+        let audience = host.session();
+        let (author, keeper, _) = keeping_task_queues(true);
+        audience.join(&keeper);
+        let authored = withdrawn_to(AUTHORED_GUIDANCE, Some(audience.controller(author).id));
+        if detaches {
+            audience.detach(|connection| connection == author);
+        }
+
+        let logs = logged(|| {
+            audience.notify_task_queue(
+                &SessionId::from(SESSION),
+                &task_change(REVISION, true, vec![authored.clone()]),
+            );
+        });
+
+        logs.contains(&format!("withdrawn=[{:?}]", authored.id.to_string()))
+            && logs.contains(GUIDED_TASK)
+    }
+
+    /// What a task ended without reading reaches only the connection whose controller sent
+    /// it, and the host's own share reaches no connection.
+    #[test]
+    fn withdrawn_guidance_reaches_only_its_author() {
+        let (author, first, author_frames) = keeping_task_queues(true);
+        let audience = first.session();
+        let (_, other, other_frames) = keeping_task_queues(true);
+        audience.join(&other);
+        let to = audience.controller(author).id;
+        let authored = withdrawn_to(AUTHORED_GUIDANCE, Some(to));
+
+        audience.notify_task_queue(
+            &SessionId::from(SESSION),
+            &task_change(
+                REVISION,
+                true,
+                vec![authored.clone(), withdrawn_to(HOSTS_GUIDANCE, None)],
+            ),
+        );
+
+        let [told] = told_task_queues(&author_frames).try_into().unwrap();
+        assert_eq!(
+            told["withdrawn"],
+            json!([{"id": authored.id.to_string(), "text": AUTHORED_GUIDANCE}])
+        );
+        let [others] = told_task_queues(&other_frames).try_into().unwrap();
+        assert!(others.get("withdrawn").is_none(), "{others}");
+        for told in [told, others] {
+            assert_eq!(told["ended"], true);
+            assert_eq!(told["items"], json!([]));
+        }
+    }
+
+    /// A task's end reaches a connection at the revision it was last told, once, and nothing
+    /// older reaches it after.
+    #[test]
+    fn an_ended_task_is_told_at_the_same_revision() {
+        let (_, keeper, frames) = keeping_task_queues(true);
+        let audience = keeper.session();
+        let sid = SessionId::from(SESSION);
+
+        for (revision, ended) in [
+            (REVISION, false),
+            (REVISION, true),
+            (REVISION, true),
+            (REVISION, false),
+            (REVISION - 1, true),
+        ] {
+            audience.notify_task_queue(&sid, &task_change(revision, ended, Vec::new()));
+        }
+
+        let told: Vec<(Value, bool)> = told_task_queues(&frames)
+            .into_iter()
+            .map(|params| {
+                (
+                    params[QUEUE_REVISION].clone(),
+                    params.get("ended").is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(told, [(json!(REVISION), false), (json!(REVISION), true)]);
+    }
+
+    /// A connection keeping task queues counts present to the session's tasks from when it
+    /// attaches, joining before or after the session's guidance is attended, until it detaches.
+    #[test_case(false, false => Some(true) ; "joined_before")]
+    #[test_case(true, false => Some(true) ; "joined_after")]
+    #[test_case(false, true => Some(false) ; "detached")]
+    fn a_connection_keeping_task_queues_is_present_while_attached(
+        joins_late: bool,
+        detaches: bool,
+    ) -> Option<bool> {
+        let registry = TaskGuidance::new(GuidanceEnd::HandBack);
+        let (_, host, _) = keeping_task_queues(false);
+        let audience = host.session();
+        let (author, keeper, _) = keeping_task_queues(true);
+        if !joins_late {
+            audience.join(&keeper);
+        }
+        audience.attend_task_guidance(&registry);
+        if joins_late {
+            audience.join(&keeper);
+        }
+        let to = audience.controller(author).id;
+        if detaches {
+            audience.detach(|connection| connection == author);
+        }
+        let changes = registry.changes();
+        let (queue, reader) = hold_task(&registry, GUIDED_TASK);
+        registry
+            .guide(
+                GUIDED_TASK,
+                guidance_input(AUTHORED_GUIDANCE),
+                false,
+                Some(to),
+            )
+            .unwrap();
+        drop(reader);
+
+        registry.guide(GUIDED_TASK, guidance_input(HOSTS_GUIDANCE), false, None);
+
+        drop(queue);
+        changes.drain().find(|change| change.ended).map(|ended| {
+            ended
+                .withdrawn
+                .iter()
+                .any(|guidance| guidance.to == Some(to))
+        })
     }
 
     #[test_case(false; "event_stream_ended")]

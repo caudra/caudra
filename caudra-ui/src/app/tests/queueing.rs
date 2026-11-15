@@ -1260,9 +1260,9 @@ fn a_settling_task_leaves_agent_guidance_queued_for_the_agent() {
         steer_queue
             .entries()
             .into_iter()
-            .map(|entry| entry.text)
+            .map(|entry| entry.from_agent && entry.text.ends_with(AGENT_GUIDANCE))
             .collect::<Vec<_>>(),
-        [AGENT_GUIDANCE]
+        [true]
     );
     assert_eq!(
         app.unsent_subagent_steers[TASK_ID]
@@ -1344,6 +1344,60 @@ fn saving_an_edit_before_the_withdrawal_arrives_keeps_the_edit() {
 
     assert_eq!(unsent_steers(&app), [(id, EDITED_GUIDANCE)]);
     assert_eq!(app.status_bar.flash_text(), Some(STEER_NOT_CONSUMED_MSG));
+}
+
+const WEB_GUIDANCE: &str = "also check the headers";
+
+/// A tab whose task holds the tab's own guidance, then a present web controller's, and the
+/// change that ended the task without reading either.
+fn ended_with_web_guidance() -> (App, QueueItemId, CaudraId, TaskGuidanceChange) {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let own = steer_queue.entries()[0].id;
+    let registry = app.task_guidance.clone().expect(REGISTRY_HELD);
+    let web = CaudraId::generate();
+    let _present = registry.present(web);
+    let mut input = app.continuation_input();
+    input.message = WEB_GUIDANCE.into();
+    registry
+        .guide(TASK_ID, input, false, Some(web))
+        .expect(REGISTRY_HELD);
+    let changes = registry.changes();
+
+    registry.observe_as_session(&subagent_closed(TASK_ID));
+
+    let ended = changes
+        .try_iter()
+        .find(|change| change.ended)
+        .expect("the task's end is published");
+    (app, own, web, ended)
+}
+
+#[test]
+fn a_tab_keeps_only_guidance_it_owns_when_a_task_ends() {
+    let (mut app, own, _, ended) = ended_with_web_guidance();
+
+    app.hear_task_guidance(ended);
+
+    assert_eq!(unsent_steers(&app), [(own, TASK_GUIDANCE)]);
+}
+
+#[test]
+fn guidance_the_web_sent_in_a_tab_session_returns_to_the_web() {
+    let (_, own, web, ended) = ended_with_web_guidance();
+
+    let withdrawn: Vec<(&str, Option<CaudraId>)> = ended
+        .withdrawn
+        .iter()
+        .map(|guidance| (guidance.text.as_str(), guidance.to))
+        .collect();
+
+    assert_eq!(
+        withdrawn,
+        [(TASK_GUIDANCE, None), (WEB_GUIDANCE, Some(web))]
+    );
+    assert_eq!(ended.withdrawn[0].id, own);
 }
 
 #[test]

@@ -3,7 +3,7 @@ import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Subagent } from "@/chat/types"
-import { StoreContext } from "@/store"
+import { StoreContext, taskWaiting, useApp } from "@/store"
 
 import { delegatedAt } from "./session"
 import { childAsking, childStanding, DELEGATING_TOOL, type Standing } from "./standing"
@@ -54,7 +54,9 @@ export function useSubagent(subagentId: string): Subagent | undefined {
 export function useStanding(subagentId: string): Standing {
   const subagent = useSubagent(subagentId)
   const asking = useParent((session) => childAsking(session, subagentId))
-  return useMemo(() => childStanding(subagent, asking), [subagent, asking])
+  const sessionId = useContext(ParentContext)?.sessionId
+  const waiting = useApp((state) => (sessionId === undefined ? null : taskWaiting(state, sessionId, subagentId)))
+  return useMemo(() => childStanding(subagent, asking, waiting), [subagent, asking, waiting])
 }
 
 /** The conversation of the child `subagentId`, as a transcript its rows read. */

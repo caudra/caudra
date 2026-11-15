@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::compose::COMPOSE_FEATURE;
 use crate::session::SessionState;
+use crate::task_queue::TASK_QUEUE_FEATURE;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
 
@@ -101,22 +102,30 @@ const SESSION_CONTROLS: [&str; 12] = [
     "btw/tasks",
 ];
 
-pub(crate) fn session_meta(state: &SessionState, meta: Option<Meta>) -> Meta {
+/// `meta` with the features of session `state` in `_meta.caudra`, as a connection that
+/// announced `caudra/taskQueue` or not, by `task_queue`, is offered them.
+pub(crate) fn session_meta(state: &SessionState, meta: Option<Meta>, task_queue: bool) -> Meta {
     let mut meta = meta.unwrap_or_default();
     meta.entry(META_NAMESPACE.to_owned())
         .or_insert_with(|| json!({}))[META_FEATURES] = json!(session_features(
         state,
-        &state.owner.control().capabilities()
+        &state.owner.control().capabilities(),
+        task_queue
     ));
     meta
 }
 
 /// The features of session `state` whose control offers `capabilities`.
-fn session_features(state: &SessionState, capabilities: &ControlCapabilities) -> Vec<&'static str> {
+fn session_features(
+    state: &SessionState,
+    capabilities: &ControlCapabilities,
+    task_queue: bool,
+) -> Vec<&'static str> {
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
         .chain([BTW_NEW_THREAD_FEATURE])
+        .chain(task_queue.then_some(TASK_QUEUE_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
                 "queue" | "queue/messageId" | "queue/lanes" | "queue/details" => {
@@ -152,7 +161,8 @@ fn session_features(state: &SessionState, capabilities: &ControlCapabilities) ->
                 {
                     return false;
                 }
-                COMPOSE_FEATURE if state.remote => return false,
+                COMPOSE_FEATURE | TASK_QUEUE_FEATURE if state.remote => return false,
+                TASK_QUEUE_FEATURE => &[UnsupportedControl::TaskGuidance],
                 COMPOSE_FEATURE => &[UnsupportedControl::ClientSpend],
                 _ => &[],
             };
@@ -430,7 +440,7 @@ mod tests {
             reads_queued_prompts || *capability != UnsupportedControl::QueuedPrompts
         });
 
-        let features = session_features(test.session(), &capabilities);
+        let features = session_features(test.session(), &capabilities, false);
 
         let offered = QUEUED_PROMPT_FEATURES.map(|feature| features.contains(&feature));
         assert!(features.contains(&"queue"));
@@ -446,7 +456,28 @@ mod tests {
             holds_plan_choice || *capability != UnsupportedControl::PlanChoice
         });
 
-        session_features(test.session(), &capabilities).contains(&PLAN_CHOICE_FEATURE)
+        session_features(test.session(), &capabilities, false).contains(&PLAN_CHOICE_FEATURE)
+    }
+
+    #[test_case(true, false, true => true ; "a_client_that_announced_it")]
+    #[test_case(false, false, true => false ; "a_client_that_never_did")]
+    #[test_case(true, true, true => false ; "a_session_whose_agent_runs_elsewhere")]
+    #[test_case(true, false, false => false ; "a_session_without_task_guidance")]
+    fn task_queue_is_listed_only_to_a_client_that_announced_it(
+        task_queue: bool,
+        remote: bool,
+        guides_tasks: bool,
+    ) -> bool {
+        let mut test = TestServer::with_session();
+        test.session_mut().remote = remote;
+        let capabilities = ControlCapabilities::matching(|capability| {
+            guides_tasks || *capability != UnsupportedControl::TaskGuidance
+        });
+
+        let features = session_features(test.session(), &capabilities, task_queue);
+
+        assert!(!FEATURES.contains(&TASK_QUEUE_FEATURE));
+        features.contains(&TASK_QUEUE_FEATURE)
     }
 
     #[test]
@@ -455,6 +486,7 @@ mod tests {
         let features = session_features(
             test.session(),
             &test.session().owner.control().capabilities(),
+            false,
         );
         assert!(features.contains(&"session/rename"));
         assert!(features.contains(&"session/rewind"));

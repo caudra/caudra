@@ -308,6 +308,8 @@ mod queueing;
 #[cfg(unix)]
 mod remote_automations;
 #[cfg(unix)]
+mod remote_guidance;
+#[cfg(unix)]
 mod remote_queue;
 #[cfg(unix)]
 mod remote_restart;
@@ -2074,7 +2076,7 @@ fn kickoff_notices(app: &App) -> usize {
         .count()
 }
 
-const AGENT_GUIDANCE: &str = "[Guidance from the agent] cover the session cookies too";
+const AGENT_GUIDANCE: &str = "cover the session cookies too";
 
 const REGISTRY_HELD: &str = "the tab's registry must hold the task";
 

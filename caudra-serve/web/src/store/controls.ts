@@ -13,6 +13,9 @@ import {
   RETRY_NOW,
   SESSION_REVERT,
   SESSION_UNREVERT,
+  TASK_QUEUE_FEATURE,
+  TASK_QUEUE_REFUSAL_TEXTS,
+  TASK_QUEUE_STALE_TEXT,
   WORKFLOW_CONTROL,
   applyRuntimeEvent,
   autopilotReceiptSchema,
@@ -25,15 +28,21 @@ import {
   restoreOutcomeSchema,
   restoreText,
   sessionFeatureList,
+  taskQueueOutcomeText,
   type ControlResult,
   type OwnerQueue,
   type OwnerQueueChange,
   type OwnerQueueItem,
   type QueueMutation,
   type RuntimeState,
+  type TaskQueue,
+  type TaskQueueChange,
+  type TaskQueueChanged,
+  type TaskQueueMutation,
 } from "@/acp/controls"
 import { EMPTY_DRAFT, draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import { editedEntry, MOVE_CHAIN_LIMIT, moved, placeOf, stepPlace, stillApplies, type QueueMove } from "@/composer/lanes"
+import { asTray, guidanceIdOf, stepOf } from "@/composer/task-lanes"
 import type { AppState } from "@/store"
 import { explained, sessionFeatures } from "@/store/chat"
 
@@ -75,9 +84,32 @@ export interface SessionControls {
   /** Moves waiting for the owner, the first in flight, which the tray shows as made. */
   queueMoves: PendingMove[]
   queueEdit: QueueEdit | null
+  /** Each task's waiting guidance by task id, for a session with `task/queue`. */
+  taskQueues: Record<string, TaskQueue>
+  /** Each task's moves waiting for the owner, as `queueMoves`. */
+  taskMoves: Record<string, PendingMove[]>
+  /** The guidance open for editing in its row. */
+  taskEdit: TaskEdit | null
+  /** Why the last change to a task's guidance did not apply. */
+  taskNotice: TaskNotice | null
+  /** The tasks the owner said stopped reading guidance, whose later listings
+   * are answers that crossed that word on the way. */
+  endedTasks: Record<string, true>
   runtime: RuntimeState
   /** What the owner warned of when it forked this session off another. */
   forkWarning: string | null
+}
+
+/** Guidance open for editing in its row: what it said then, and what the person typed since. */
+export interface TaskEdit {
+  taskId: string
+  id: string
+  original: string
+  text: string
+}
+
+export interface TaskNotice extends QueueNotice {
+  taskId: string
 }
 
 export const NO_CONTROLS: SessionControls = {
@@ -87,6 +119,11 @@ export const NO_CONTROLS: SessionControls = {
   queueNotice: null,
   queueMoves: [],
   queueEdit: null,
+  taskQueues: {},
+  taskMoves: {},
+  taskEdit: null,
+  taskNotice: null,
+  endedTasks: {},
   runtime: NO_RUNTIME,
   forkWarning: null,
 }
@@ -137,6 +174,26 @@ export interface ControlsState {
    * no longer waits or the owner refused, which the tray then says. */
   saveQueueEdit: (sessionId: string) => Promise<boolean>
   cancelQueueEdit: (sessionId: string) => void
+  /** Takes in the session's listing of task guidance: the newer of each, and
+   * none for a task it leaves out. */
+  receiveTaskQueues: (sessionId: string, tasks: readonly TaskQueue[]) => void
+  /** Takes in one task's change: the newer listing, none once it ended, and
+   * guidance it gave back to this page's message box. */
+  receiveTaskQueue: (changed: TaskQueueChanged) => void
+  /** Sends `change` to task `taskId`'s guidance at the listed revision, once
+   * more when that was stale and its entry still waits. False when the owner
+   * did not apply it, which the tray then says. */
+  changeTaskQueue: (sessionId: string, taskId: string, change: TaskQueueChange) => Promise<boolean>
+  /** Shows `move` at once and sends it as steps, after the task's moves
+   * before it, as `moveQueued` does. */
+  moveTaskGuidance: (sessionId: string, taskId: string, move: QueueMove) => Promise<boolean>
+  editTaskGuidance: (sessionId: string, taskId: string, id: string) => void
+  setTaskEditText: (sessionId: string, text: string) => void
+  /** Saves the typed text over the guidance open for editing. Once that
+   * guidance leaves the listing, read or with its task ended, the editor
+   * closes and changed text goes back to the person. */
+  saveTaskEdit: (sessionId: string) => Promise<boolean>
+  cancelTaskEdit: (sessionId: string) => void
   workflowControl: (sessionId: string, request: WorkflowRequest) => Promise<ControlResult>
   automationControl: (sessionId: string, request: AutomationRequest) => Promise<ControlResult>
   setGoal: (sessionId: string, condition: string) => Promise<string>
@@ -170,6 +227,68 @@ export function shownQueue(controls: SessionControls): OwnerQueue | null {
 
 export function movesFull(controls: SessionControls): boolean {
   return controls.queueMoves.length >= MOVE_CHAIN_LIMIT
+}
+
+const shownTaskMoves = new WeakMap<PendingMove[], { tray: OwnerQueue; shown: OwnerQueue }>()
+
+/** Task `taskId`'s guidance as its tray draws it, every waiting move made,
+ * as `shownQueue` draws the owner's. Null while the task holds none. */
+export function shownTaskQueue(controls: SessionControls, taskId: string): OwnerQueue | null {
+  const queue = controls.taskQueues[taskId]
+  if (!queue) return null
+  const tray = asTray(queue)
+  const moves = controls.taskMoves[taskId]
+  if (!moves?.length) return tray
+  const cached = shownTaskMoves.get(moves)
+  if (cached?.tray === tray) return cached.shown
+  const shown = moves.reduce((order, { move, sent }) => moved(order, sent ?? move), tray)
+  shownTaskMoves.set(moves, { tray, shown })
+  return shown
+}
+
+export function taskMovesFull(controls: SessionControls, taskId: string): boolean {
+  return (controls.taskMoves[taskId]?.length ?? 0) >= MOVE_CHAIN_LIMIT
+}
+
+/** How much guidance task `taskId` has waiting, or null for a session
+ * without `task/queue`, whose count only its guide events tell. */
+export function taskWaiting(state: Parameters<typeof sessionFeatures>[0], sessionId: string, taskId: string): number | null {
+  if (!sessionFeatures(state, sessionId).includes(TASK_QUEUE_FEATURE)) return null
+  return controlsOf(state, sessionId).taskQueues[taskId]?.items.length ?? 0
+}
+
+/** `controls` with only the tasks in `listed` keeping guidance, moves, or a
+ * notice. An open editor stays for `keepEditedText` to settle. */
+function onlyTasks(controls: SessionControls, listed: ReadonlySet<string>): Partial<SessionControls> {
+  const kept = <T,>(byTask: Record<string, T>) => Object.fromEntries(Object.entries(byTask).filter(([taskId]) => listed.has(taskId)))
+  return {
+    taskQueues: kept(controls.taskQueues),
+    taskMoves: kept(controls.taskMoves),
+    ...(controls.taskNotice !== null && !listed.has(controls.taskNotice.taskId) && { taskNotice: null }),
+  }
+}
+
+/** `controls` without task `taskId`'s guidance, moves, or notice. */
+function withoutTask(controls: SessionControls, taskId: string): Partial<SessionControls> {
+  const { [taskId]: _queue, ...taskQueues } = controls.taskQueues
+  const { [taskId]: _moves, ...taskMoves } = controls.taskMoves
+  return { taskQueues, taskMoves, ...(controls.taskNotice?.taskId === taskId && { taskNotice: null }) }
+}
+
+/** The listing `queue` makes of task `taskId`'s: the newer one, none once the
+ * task holds no queue, and nothing for a task that ended. */
+function withTask(controls: SessionControls, taskId: string, queue: TaskQueue | null): Partial<SessionControls> {
+  if (controls.endedTasks[taskId]) return {}
+  if (queue === null) return withoutTask(controls, taskId)
+  return { taskQueues: { ...controls.taskQueues, [taskId]: newerOf(controls.taskQueues[taskId], queue) } }
+}
+
+function newerOf(current: TaskQueue | undefined, queue: TaskQueue): TaskQueue {
+  return current !== undefined && current.revision > queue.revision ? current : queue
+}
+
+function taskNoticeOf(taskId: string, text: string | null): TaskNotice | null {
+  return text === null ? null : { taskId, text }
 }
 
 /** What the owner is sent for `move` against `items`, or null for a step its lane's end stops. */
@@ -213,8 +332,21 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
     /** The listing the owner holds now, once an answer said ours was stale. */
     const latest = (sessionId: string) => controlsOf(get(), sessionId).queue!
 
-    /** Each session's moves, chained so one goes out once the one before it is answered, until the chain drains. */
+    /** Each queue's moves, chained so one goes out once the one before it is answered, until the chain drains. */
     const moveChains = new Map<string, Promise<void>>()
+
+    function chained(key: string, work: () => Promise<boolean>): Promise<boolean> {
+      const turn = (moveChains.get(key) ?? Promise.resolve()).then(work)
+      const chain = turn.then(
+        () => undefined,
+        () => undefined
+      )
+      moveChains.set(key, chain)
+      void chain.then(() => {
+        if (moveChains.get(key) === chain) moveChains.delete(key)
+      })
+      return turn
+    }
 
     /** Sends `move` against the listing current at its turn, and takes it off
      * the waiting moves in the same change that takes in the answer, so the
@@ -256,6 +388,81 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         const text = outcome.status === "stale" && gone(queue.items) ? QUEUE_REFUSAL_TEXTS.gone : queueOutcomeText(outcome)
         done((controls) => ({ ...newer(controls, queue), queueNotice: noticeOf(text) ?? controls.queueNotice }))
         return outcome.status === "applied"
+      }
+    }
+
+    /** Closes the guidance editor once its guidance left the listing, read or
+     * with its task ended, and gives back the text typed over it. */
+    function keepEditedText(sessionId: string) {
+      const { taskEdit, taskQueues } = controlsOf(get(), sessionId)
+      if (taskEdit === null || taskQueues[taskEdit.taskId]?.items.some((item) => item.id === taskEdit.id)) return
+      patch(sessionId, { taskEdit: null })
+      if (taskEdit.text.trim() && taskEdit.text !== taskEdit.original)
+        get().returnGuidance(sessionId, taskEdit.taskId, [{ id: taskEdit.id, text: taskEdit.text, edited: true }])
+    }
+
+    async function sendTaskChange(sessionId: string, taskId: string, revision: number, change: TaskQueueChange): Promise<TaskQueueMutation> {
+      const answer = await explained(get().readyChannel(sessionId).changeTaskQueue(sessionId, taskId, revision, change))
+      patch(sessionId, (controls) => withTask(controls, taskId, answer.queue))
+      keepEditedText(sessionId)
+      return answer
+    }
+
+    /** Sends `move` one step at a time, as the owner moves guidance, each at
+     * the revision listed then. A step resolves into the place it asks for
+     * against the listing at its turn, which the tray shows until the last
+     * step lands. A stale answer retries a step once while the place still applies. */
+    async function sendTaskMove(sessionId: string, taskId: string, { move }: PendingMove): Promise<boolean> {
+      const movesOf = (controls: SessionControls) => controls.taskMoves[taskId] ?? []
+      const setMoves = (controls: SessionControls, moves: PendingMove[]) => ({ taskMoves: { ...controls.taskMoves, [taskId]: moves } })
+      if (!movesOf(controlsOf(get(), sessionId)).some((pending) => pending.move === move)) return false
+      const done = (text: string | null) =>
+        patch(sessionId, (controls) => ({
+          ...setMoves(controls, movesOf(controls).filter((pending) => pending.move !== move)),
+          taskNotice: taskNoticeOf(taskId, text) ?? controls.taskNotice,
+        }))
+      let place: Extract<QueueMove, { kind: "place" }> | null = null
+      let applied = false
+      const most = controlsOf(get(), sessionId).taskQueues[taskId]?.items.length ?? 0
+      for (let retried = false, sends = 0; ; sends++) {
+        const listed = controlsOf(get(), sessionId).taskQueues[taskId]
+        const items = listed ? asTray(listed).items : []
+        if (!listed || !items.some((item) => item.id === move.id)) {
+          done(applied ? null : TASK_QUEUE_REFUSAL_TEXTS.gone)
+          return applied
+        }
+        if (sends > most) {
+          done(null)
+          return applied
+        }
+        place ??= placeOf(items, move)
+        if (place === null || !stillApplies(items, place)) {
+          done(place === null ? null : TASK_QUEUE_STALE_TEXT)
+          return applied
+        }
+        const up = stepOf(items, place)
+        if (up === null) {
+          done(null)
+          return true
+        }
+        const sent = place
+        patch(sessionId, (controls) => setMoves(controls, movesOf(controls).map((pending) => (pending.move === move ? { move, sent } : pending))))
+        let answer: TaskQueueMutation
+        try {
+          answer = await sendTaskChange(sessionId, taskId, listed.revision, { kind: "move", id: guidanceIdOf(move.id)!, up })
+        } catch (error) {
+          patch(sessionId, (controls) => setMoves(controls, []))
+          throw error
+        }
+        const { outcome } = answer
+        if (outcome.status === "applied") {
+          applied = true
+          retried = false
+        } else if (outcome.status === "stale" && !retried) retried = true
+        else {
+          done(taskQueueOutcomeText(outcome))
+          return false
+        }
       }
     }
 
@@ -302,16 +509,7 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         if (movesFull(controls)) return Promise.resolve(false)
         const pending: PendingMove = { move: { ...move }, sent: null }
         patch(sessionId, { queueMoves: [...controls.queueMoves, pending], ...(controls.queueMoves.length === 0 && { queueNotice: null }) })
-        const turn = (moveChains.get(sessionId) ?? Promise.resolve()).then(() => sendMove(sessionId, pending))
-        const chain = turn.then(
-          () => undefined,
-          () => undefined
-        )
-        moveChains.set(sessionId, chain)
-        void chain.then(() => {
-          if (moveChains.get(sessionId) === chain) moveChains.delete(sessionId)
-        })
-        return turn
+        return chained(sessionId, () => sendMove(sessionId, pending))
       },
       editQueued: async (sessionId, id) => {
         const controls = controlsOf(get(), sessionId)
@@ -352,6 +550,60 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         const edit = controlsOf(get(), sessionId).queueEdit
         if (edit !== null) finishEdit(sessionId, edit.stash)
       },
+      receiveTaskQueues: (sessionId, tasks) => {
+        patch(sessionId, (controls) => {
+          const live = tasks.filter((queue) => !controls.endedTasks[queue.taskId])
+          return {
+            ...onlyTasks(controls, new Set(live.map((queue) => queue.taskId))),
+            taskQueues: Object.fromEntries(live.map((queue) => [queue.taskId, newerOf(controls.taskQueues[queue.taskId], queue)])),
+          }
+        })
+        keepEditedText(sessionId)
+      },
+      receiveTaskQueue: ({ sessionId, taskId, ended, withdrawn, ...listing }) => {
+        patch(sessionId, (controls) =>
+          ended
+            ? { ...withoutTask(controls, taskId), endedTasks: { ...controls.endedTasks, [taskId]: true } }
+            : withTask(controls, taskId, { taskId, ...listing })
+        )
+        get().returnGuidance(sessionId, taskId, (withdrawn ?? []).map(({ id, text }) => ({ id, text, edited: false })))
+        keepEditedText(sessionId)
+      },
+      changeTaskQueue: async (sessionId, taskId, change) => {
+        patch(sessionId, { taskNotice: null })
+        for (let retried = false; ; retried = true) {
+          const listed = controlsOf(get(), sessionId).taskQueues[taskId]
+          if (!listed) return false
+          const { outcome, queue } = await sendTaskChange(sessionId, taskId, listed.revision, change)
+          if (controlsOf(get(), sessionId).endedTasks[taskId]) return false
+          const waits = !("id" in change) || queue?.items.some((item) => item.id === change.id) === true
+          if (outcome.status === "stale" && !retried && waits) continue
+          const taskNotice = taskNoticeOf(taskId, outcome.status === "stale" && !waits ? TASK_QUEUE_REFUSAL_TEXTS.gone : taskQueueOutcomeText(outcome))
+          patch(sessionId, { taskNotice })
+          return taskNotice === null
+        }
+      },
+      moveTaskGuidance: (sessionId, taskId, move) => {
+        const controls = controlsOf(get(), sessionId)
+        if (taskMovesFull(controls, taskId)) return Promise.resolve(false)
+        const pending: PendingMove = { move: { ...move }, sent: null }
+        const moves = controls.taskMoves[taskId] ?? []
+        patch(sessionId, { taskMoves: { ...controls.taskMoves, [taskId]: [...moves, pending] }, ...(moves.length === 0 && { taskNotice: null }) })
+        return chained(JSON.stringify([sessionId, taskId]), () => sendTaskMove(sessionId, taskId, pending))
+      },
+      editTaskGuidance: (sessionId, taskId, id) => {
+        const original = controlsOf(get(), sessionId).taskQueues[taskId]?.items.find((item) => item.id === id)?.text
+        if (original !== undefined) patch(sessionId, { taskEdit: { taskId, id, original, text: original }, taskNotice: null })
+      },
+      setTaskEditText: (sessionId, text) => patch(sessionId, ({ taskEdit }) => (taskEdit === null ? {} : { taskEdit: { ...taskEdit, text } })),
+      saveTaskEdit: async (sessionId) => {
+        const edit = controlsOf(get(), sessionId).taskEdit
+        if (edit === null) return false
+        const applied = await get().changeTaskQueue(sessionId, edit.taskId, { kind: "edit", id: edit.id, text: edit.text })
+        if (applied) patch(sessionId, ({ taskEdit }) => (taskEdit?.taskId === edit.taskId && taskEdit.id === edit.id ? { taskEdit: null } : {}))
+        return applied
+      },
+      cancelTaskEdit: (sessionId) => patch(sessionId, { taskEdit: null }),
       workflowControl: async (sessionId, request) =>
         controlResultSchema.parse(await control(sessionId, WORKFLOW_CONTROL, { request })),
       automationControl: async (sessionId, request) =>
