@@ -1336,7 +1336,7 @@ mod tests {
     use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
     use caudra_providers::{
         ContentBlock, DOCUMENT_UNREADABLE_PREFIX, DocumentSource, HistoryItemKind, Message,
-        PDF_MEDIA_TYPE, ThinkingConfig,
+        PDF_MEDIA_TYPE, ThinkingConfig, TokenUsage,
     };
     use caudra_storage::StateDir;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
@@ -1389,7 +1389,9 @@ mod tests {
     };
     use crate::prompt_queue::{QUEUE_ADMISSION, QUEUE_CHANGED};
     use crate::restore::replay_stored;
-    use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
+    use crate::server::{
+        AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Open, Server, TabParams,
+    };
     use crate::session::{BINARY_RESOURCE, META_IN_FORCE};
     use crate::task_queue::{
         CLIENT_TASK_QUEUE, TASK_QUEUE_CHANGED, TASK_QUEUE_FEATURE, TASK_QUEUE_LIST,
@@ -1407,6 +1409,10 @@ mod tests {
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
     const PROJECT: &str = "project";
+    const SIDE_SPEND_GOAL: &str = "Finish the change";
+    const SIDE_QUESTIONS: u64 = 2;
+    const SIDE_SPEND_COUNTED: &str =
+        "each ACP side question counts once toward the goal and autopilot";
     const OTHER_PROJECT: &str = "other";
     const LINKED_PROJECT: &str = "linked";
     const NESTED_DIR: &str = "src/nested";
@@ -3022,6 +3028,77 @@ mod tests {
             let spend = btw_spend(&storage).unwrap();
             assert_eq!(spend.turns, 2);
             assert_eq!(spend.input, 2 * INPUT_TOKENS);
+        });
+    }
+
+    #[test]
+    fn acp_side_questions_count_once_toward_goal_autopilot_and_the_usage_ledger() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let sid = prompted(&mut client, &cwd, &script);
+            let attachment = smol::block_on(host.host.open_native(
+                Open::Running {
+                    session: sid.as_str().unwrap().parse().unwrap(),
+                },
+                TabParams::default(),
+            ))
+            .unwrap();
+            let goal = &attachment.reads.goal;
+            let autopilot = attachment.reads.autopilot.as_ref().unwrap();
+            goal.set(SIDE_SPEND_GOAL).unwrap();
+            autopilot.engage(false, None);
+            let usage = TokenUsage {
+                input: INPUT_TOKENS,
+                output: OUTPUT_TOKENS,
+                ..TokenUsage::default()
+            };
+            let cost = Model::from_spec(SELECTED_SPEC)
+                .unwrap()
+                .billed_cost(&usage, false)
+                .unwrap();
+            assert!(cost > 0.0, "{SIDE_SPEND_COUNTED}");
+
+            for questions in 1..=SIDE_QUESTIONS {
+                script.reply(Reply::Text(BTW_ANSWER));
+                let (asked, early) = ask_btw(&mut client, &sid, BTW_QUESTION);
+                assert!(asked.get("error").is_none(), "{asked}");
+                btw_ended(&client, early);
+                let counted = goal.snapshot().unwrap();
+                assert_eq!(
+                    (
+                        counted.usage.input,
+                        counted.usage.output,
+                        counted.cost,
+                        autopilot.stored().unwrap().cost_usd
+                    ),
+                    (
+                        questions * INPUT_TOKENS,
+                        questions * OUTPUT_TOKENS,
+                        Some(questions as f64 * cost),
+                        questions as f64 * cost
+                    ),
+                    "{SIDE_SPEND_COUNTED}",
+                );
+            }
+            host.shutdown();
+            let ledgered = btw_spend(&StateDir::resolve().unwrap()).unwrap();
+            assert_eq!(
+                (
+                    ledgered.turns,
+                    ledgered.input,
+                    ledgered.tokens,
+                    ledgered.cost
+                ),
+                (
+                    SIDE_QUESTIONS,
+                    SIDE_QUESTIONS * INPUT_TOKENS,
+                    SIDE_QUESTIONS * (INPUT_TOKENS + OUTPUT_TOKENS),
+                    SIDE_QUESTIONS as f64 * cost
+                ),
+                "{SIDE_SPEND_COUNTED}",
+            );
         });
     }
 
