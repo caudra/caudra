@@ -109,6 +109,51 @@ test("Problems filters, Enter, F8 and disk edits keep diagnostics current", asyn
   await expect(problem).toHaveCount(0)
 })
 
+test("Problems copy as Markdown for one problem, one file and the shown list", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers the clipboard")
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  const { root, editor } = await setup(page, "copy-problems")
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  await editor.press("Control+Shift+m")
+  const drawer = page.getByRole("region", { name: "Problems", exact: true })
+  const problem = drawer.getByRole("treeitem").filter({ hasText: "Syntax" })
+  await expect(problem).toHaveCount(2)
+  const mainProblem = "- main.rs:4:24: error (syntax/missing): missing `;`"
+  const otherProblem = "- other.rs:2:20: error (syntax/missing): missing `;`"
+
+  await problem.first().click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Copy problem", exact: true }).click()
+  await expect.poll(clipboard).toContain(mainProblem)
+  const single = await clipboard()
+  expect(single).toContain(`## Syntax problems in \`${root}\``)
+  expect(single).toContain("1 problem in 1 file.")
+  expect(single).toContain(`  4 |     let value = total()\n    | ${" ".repeat("    let value = total()".length)}^\n`)
+  expect(single).toContain("Checked from the file on disk.")
+  expect(single).not.toContain("other.rs")
+
+  await drawer.getByRole("treeitem", { name: "other.rs (1)", exact: true }).click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Copy problems in other.rs", exact: true }).click()
+  await expect.poll(clipboard).toContain(otherProblem)
+  expect(await clipboard()).not.toContain("main.rs")
+
+  await drawer.getByRole("button", { name: "Copy all problems", exact: true }).click()
+  await expect.poll(clipboard).toContain("2 problems in 2 files.")
+  expect(await clipboard()).toContain(otherProblem)
+
+  await drawer.getByRole("textbox", { name: "Filter problem paths" }).fill("other")
+  await drawer.getByRole("button", { name: "Copy shown problems", exact: true }).click()
+  await expect.poll(clipboard).toContain("1 of 2 problems (filtered) in 1 file.")
+
+  await drawer.getByRole("textbox", { name: "Filter problem paths" }).fill("")
+  const tree = drawer.getByRole("tree", { name: "Problems", exact: true })
+  await tree.focus()
+  await tree.press("Home")
+  await tree.press("ArrowDown")
+  await page.evaluate(() => navigator.clipboard.writeText(""))
+  await tree.press("Control+c")
+  await expect.poll(clipboard).toBe(single)
+})
+
 test("references, outline, symbol palette and coverage work on desktop and phone", async ({ page }, info) => {
   const phone = info.project.name === "phone"
   const { root, editor } = await setup(page, `symbols-${info.project.name}`)

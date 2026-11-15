@@ -28,7 +28,7 @@ use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use crate::asks::{ClientProfile, cancel_unsent, settle};
+use crate::asks::{ClientProfile, cancel_unsent, permission_answer, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
 use crate::child_work::{
@@ -36,9 +36,10 @@ use crate::child_work::{
     agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
 };
 use crate::errors::{
-    INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, control_paused,
-    internal, invalid_params, invalid_request, not_served, params, parse_params, request_cancelled,
-    session_ended, still_replaying, still_stopping, unknown_session,
+    INITIALIZE_FIRST, PAUSED, PAUSED_KIND, POLICY_DENIED_KIND, SHUTTING_DOWN, being_removed,
+    busy_starting, control_error, control_paused, internal, invalid_params, invalid_request,
+    not_served, params, parse_params, request_cancelled, session_ended, still_replaying,
+    still_stopping, unknown_session,
 };
 #[cfg(test)]
 use crate::lifecycle::StartStep;
@@ -48,8 +49,10 @@ use crate::lifecycle::{
 };
 use crate::listing::list_sessions;
 use crate::methods;
+use crate::native::SAVE_PERMISSION_RULE;
 use crate::outbound::{
-    Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
+    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead,
+    ReservedReplay,
 };
 use crate::ownership::SessionOwnership;
 use crate::policy::ConnectionPolicy;
@@ -309,7 +312,9 @@ impl Server {
         };
         for slot in self.sessions.values() {
             if let SessionSlot::Active(state) = slot
-                && state.outbound.refuse_answer(&state.id(), id, from)
+                && state
+                    .outbound
+                    .refuse_answer(&state.id(), id, from, PAUSED_KIND, PAUSED)
             {
                 return;
             }
@@ -1360,6 +1365,23 @@ impl Server {
             if !crate::asks::accepts_response(&state.pending, id, raw) {
                 return;
             }
+            let writes_rule = matches!(
+                locked(&state.pending).asks.get(&id),
+                Some(AskKind::Permission { exact_project_deny, .. })
+                    if permission_answer(raw, *exact_project_deny).writes_rule()
+            );
+            if writes_rule
+                && let Some(policy) = self
+                    .connections
+                    .get(&from)
+                    .and_then(|connection| connection.policy.as_ref())
+                && let Err(message) = policy.admit_code(SAVE_PERMISSION_RULE)
+            {
+                state
+                    .outbound
+                    .refuse_answer(&state.id(), id, from, POLICY_DENIED_KIND, &message);
+                return;
+            }
             match state.outbound.answer(&state.pending, id, from) {
                 Answer::First { kind, replaced } => {
                     let by = Answerer::Controller {
@@ -1600,7 +1622,8 @@ mod tests {
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
-        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, StoredSession, ToolOutput,
+        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, QueuePosition, StoredSession,
+        ToolOutput,
     };
     use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
@@ -1637,7 +1660,7 @@ mod tests {
         AskKind, BOUNDARY_METHOD, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED,
         REQUEST_RESOLVED_METHOD, Rendering,
     };
-    use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RemotePolicy};
+    use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RUNS_CODE, RemotePolicy};
     use crate::prompt_queue::QUEUE_CHANGED;
     use crate::server::Hosting;
     use crate::session::{EventPump, LINK_OUTSIDE_TREE, META_IN_FORCE};
@@ -1694,6 +1717,97 @@ mod tests {
     const LINKED_DIRECTORY: &str = "project";
     const PERMISSION_COMMAND: &str = "cargo test";
     const PERMISSION_PROGRESS: &str = "permission progress";
+    const ALLOW_ONCE_OPTION: &str = "allow_once";
+    const ALLOW_CONVERSATION_OPTION: &str = "allow_always";
+    const REJECT_ONCE_OPTION: &str = "reject_once";
+    const REJECT_PROJECT_OPTION: &str = "reject_always";
+
+    #[test_case(Some(PermissionMode::Ask), REJECT_PROJECT_OPTION, false; "ask_refuses_project_rule")]
+    #[test_case(Some(PermissionMode::Auto), REJECT_PROJECT_OPTION, true; "auto_accepts_project_rule")]
+    #[test_case(Some(PermissionMode::Yolo), REJECT_PROJECT_OPTION, true; "yolo_accepts_project_rule")]
+    #[test_case(Some(PermissionMode::Ask), ALLOW_ONCE_OPTION, true; "ask_accepts_once")]
+    #[test_case(Some(PermissionMode::Ask), ALLOW_CONVERSATION_OPTION, true; "ask_accepts_conversation")]
+    #[test_case(Some(PermissionMode::Ask), REJECT_ONCE_OPTION, true; "ask_accepts_deny")]
+    #[test_case(None, REJECT_PROJECT_OPTION, true; "stdio_accepts_project_rule")]
+    fn permission_answers_respect_the_link_rule_cap(
+        cap: Option<PermissionMode>,
+        option: &str,
+        accepted: bool,
+    ) {
+        smol::block_on(async {
+            let project = TempDir::new().unwrap();
+            let storage = TempDir::new().unwrap();
+            let state_dir = StateDir::from_path(storage.path().to_path_buf());
+            let manager = Arc::new(PermissionManager::new_persistent_in(
+                Default::default(),
+                project.path().to_path_buf(),
+                Arc::default(),
+                state_dir.clone(),
+            ));
+            let mut test = TestServer::with_asks(Arc::clone(&manager), HashMap::new());
+            if let Some(cap) = cap {
+                locked(&live_policy(&mut test, false))
+                    .connection
+                    .max_permission_mode = cap;
+            }
+            let (call, events) =
+                pending_permission(Arc::clone(&manager), CAUDRA_REQUEST_ID, PERMISSION_COMMAND);
+            let event = settled(PERMISSION_PROGRESS, events.recv_async())
+                .await
+                .unwrap()
+                .event;
+            let AgentEvent::PermissionRequest(request) = event else {
+                panic!("expected a permission request, got {event:?}");
+            };
+            let asker = PermissionAsker {
+                outbound: &test.session().outbound,
+                pending: &test.session().pending,
+                permissions: &manager,
+            };
+            ask_permission(
+                &asker,
+                &test.sid,
+                CAUDRA_REQUEST_ID.to_owned(),
+                *request,
+                None,
+            );
+            let opener = test.next_message();
+            let id = opener["id"].as_i64().unwrap();
+            test.server.handle_message(selected_permission(id, option));
+
+            assert_eq!(manager.pending_count(), usize::from(!accepted));
+            if !accepted {
+                let refused = test.next_message();
+                assert_eq!(refused["method"], REQUEST_REFUSED);
+                assert_eq!(
+                    refused["params"],
+                    json!({
+                        "sessionId": test.sid,
+                        "requestId": id,
+                        "kind": POLICY_DENIED_KIND,
+                        "message": format!("{SAVE_PERMISSION_RULE} {RUNS_CODE}"),
+                    })
+                );
+                assert_eq!(test.next_message(), opener);
+                assert!(locked(&test.session().pending).asks.contains_key(&id));
+                test.server.handle_message(allow_once(id));
+            }
+            assert_eq!(
+                settled(PERMISSION_PROGRESS, call).await,
+                !accepted || matches!(option, ALLOW_ONCE_OPTION | ALLOW_CONVERSATION_OPTION)
+            );
+            let reloaded = PermissionManager::new_persistent_in(
+                Default::default(),
+                project.path().to_path_buf(),
+                Arc::default(),
+                state_dir,
+            );
+            assert_eq!(
+                reloaded.structured_rule_inventory().unwrap().len(),
+                usize::from(accepted && option == REJECT_PROJECT_OPTION)
+            );
+        });
+    }
 
     fn live_policy(test: &mut TestServer, paused: bool) -> Arc<Mutex<RemotePolicy>> {
         let policy = Arc::new(Mutex::new(RemotePolicy {
@@ -2380,7 +2494,7 @@ mod tests {
 
             test.server.handle_message(cancel(&test.sid));
 
-            assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
+            assert_eq!(stops.try_recv().map(drop), Ok(()), "the agent is stopped");
             assert!(!settled("the cancelled permission", asked).await);
             let answered = events.drain().find(|envelope| {
                 matches!(
@@ -2496,7 +2610,7 @@ mod tests {
     }
 
     /// Replaces the stub agent's stop channel with one the test can read.
-    fn agent_stops(test: &mut TestServer) -> Receiver<()> {
+    fn agent_stops(test: &mut TestServer) -> Receiver<QueuePosition> {
         let (cancel_tx, stops) = flume::unbounded();
         test.session_mut().headless_mut().cancel_tx = cancel_tx;
         stops
@@ -2521,7 +2635,7 @@ mod tests {
 
         test.server.handle_message(cancelling);
 
-        assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
+        assert_eq!(stops.try_recv().map(drop), Ok(()), "the agent is stopped");
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
         let answered = test.awaited_message();
         assert_eq!(answered["id"], PROMPT_ID);

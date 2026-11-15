@@ -409,10 +409,15 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       draft.turns.end(event.error !== null ? "failed" : event.stopReason === "cancelled" ? "cancelled" : "finished", draft.now)
       return
     }
-    case "ask":
-      session.asks = [...session.asks.filter((ask) => ask.requestId !== event.ask.requestId), event.ask]
-      if (event.ask.childSessionId === undefined) put(draft, { type: "ask", key: `ask:${event.ask.requestId}`, ask: event.ask, settled: false })
+    case "ask": {
+      const previous = session.asks.find((ask) => ask.requestId === event.ask.requestId)
+      const ask = event.ask.kind === "permission" && previous?.kind === "permission" && previous.policyDenied !== undefined
+        ? { ...event.ask, policyDenied: previous.policyDenied }
+        : event.ask
+      session.asks = [...session.asks.filter((pending) => pending.requestId !== ask.requestId), ask]
+      if (ask.childSessionId === undefined) put(draft, { type: "ask", key: `ask:${ask.requestId}`, ask, settled: false })
       return
+    }
     case "ask-settled": {
       session.asks = session.asks.filter((ask) => ask.requestId !== event.requestId)
       const item = draft.entities[`ask:${event.requestId}`]
@@ -422,8 +427,11 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
     case "ask-refused": {
       const item = draft.entities[`ask:${event.requestId}`]
       if (item?.type !== "ask") return
-      session.asks = [...session.asks.filter((ask) => ask.requestId !== event.requestId), item.ask]
-      put(draft, { ...item, settled: false })
+      const ask = event.kind === "policy_denied" && item.ask.kind === "permission"
+        ? { ...item.ask, policyDenied: event.message }
+        : item.ask
+      session.asks = [...session.asks.filter((pending) => pending.requestId !== event.requestId), ask]
+      put(draft, { ...item, ask, settled: false })
       put(draft, { type: "notice", key: `ask-refused:${event.requestId}`, text: event.message })
       return
     }

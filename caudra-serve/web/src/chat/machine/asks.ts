@@ -72,7 +72,7 @@ export function handleAsk(ctx: Ctx, msg: Msg): boolean {
       const sessionId = childOf(ctx, msg.sessionId)?.parent ?? msg.sessionId
       const settled = ctx.m.settledAsks[sessionId]
       if (settled?.[askKey(requestId)]) ctx.m.settledAsks = { ...ctx.m.settledAsks, [sessionId]: without(settled, askKey(requestId)) }
-      deliverFrom(ctx, msg.key, sessionId, { type: "ask-refused", requestId, message: msg.message })
+      deliverFrom(ctx, msg.key, sessionId, { type: "ask-refused", requestId, kind: msg.kind, message: msg.message })
       return true
     }
     case "QuestionResolved": {

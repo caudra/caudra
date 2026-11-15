@@ -18,7 +18,7 @@ test("a refused answer reopens the pending card and shows why until its native a
   const ask: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
   const answered = reduce(emptySession(SESSION, DIR), [{ type: "ask", ask }, { type: "ask-settled", requestId: REQUEST }])
 
-  const refused = reduce(answered, [{ type: "ask-refused", requestId: REQUEST, message: PAUSED }])
+  const refused = reduce(answered, [{ type: "ask-refused", requestId: REQUEST, kind: "paused", message: PAUSED }])
 
   expect(answered.asks).toEqual([])
   expect(refused.asks).toEqual([ask])

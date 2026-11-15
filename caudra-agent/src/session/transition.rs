@@ -10,6 +10,7 @@ use caudra_storage::id::CaudraId;
 use tracing::warn;
 
 use super::control::TransitionReceipt;
+use super::session_queue::SessionQueue;
 use super::sidecars::SessionSidecars;
 use super::turn::{ModelSlot, TurnAssembler};
 use super::{EnvelopeSender, RunCancels, SessionEvents};
@@ -69,6 +70,7 @@ pub struct LiveSession<'a> {
     pub history: &'a mut History,
     pub code: &'a mut CodeSession,
     pub cancels: &'a RunCancels,
+    pub queue: &'a SessionQueue,
     pub events: &'a SessionEvents,
     pub errors: EnvelopeSender,
 }
@@ -78,8 +80,15 @@ impl LiveSession<'_> {
     /// it. A restart that fails leaves the session on what it swapped in,
     /// with the instructions it had, and reports why under the boundary.
     pub async fn transition(&mut self, swap: Swap) -> TransitionReceipt {
-        let boundary = self.cancels.open_boundary();
+        let boundary = self.open_boundary();
         self.apply(boundary, swap).await
+    }
+
+    /// Ends the runs before a new boundary, with what waits moved past them first, as a tab's
+    /// queue follows a boundary.
+    pub fn open_boundary(&self) -> u64 {
+        self.queue.move_past_running();
+        self.cancels.open_boundary()
     }
 
     /// Takes up `swap` with the recorder and runtimes its sender handed over.

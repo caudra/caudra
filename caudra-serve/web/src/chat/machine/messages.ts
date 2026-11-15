@@ -1,6 +1,6 @@
 import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentclientprotocol/sdk"
 
-import type { AskAnswer } from "@/acp/connection"
+import type { AskAnswer, DeliveryNotice, RequestRefusalKind } from "@/acp/connection"
 import type { ChatPlacement } from "@/center/model"
 import type { CancelOutcome, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
@@ -80,11 +80,12 @@ export type Inbound = Over &
     | { type: "ReceivedUpdate"; sessionId: string; update: SessionUpdate; meta?: unknown }
     | { type: "ReceivedStructured"; notification: StructuredNotification }
     | { type: "ReceivedTask"; report: TaskReport }
+    | { type: "ReceivedDelivery"; notice: DeliveryNotice }
     | { type: "ReceivedSubagent"; report: SubagentReport }
     | { type: "AskArrived"; sessionId: string; ask: Ask }
     | { type: "AskAborted"; requestId: RequestId }
     | { type: "RequestResolved"; requestId: RequestId }
-    | { type: "RequestRefused"; sessionId: string; requestId: RequestId; message: string }
+    | { type: "RequestRefused"; sessionId: string; requestId: RequestId; kind: RequestRefusalKind; message: string }
     | { type: "QuestionResolved"; resolved: QuestionResolved }
     | { type: "PermissionResolved"; resolved: Omit<QuestionResolved, "status"> }
     | { type: "TurnStarted"; sessionId: string; promptId: string | null }

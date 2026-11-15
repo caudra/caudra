@@ -37,6 +37,7 @@ const SAID_FIRST = "Let me check the build."
 const PICKED = questionReply([["Yes"]])
 const REFUSED = "That question is no longer open."
 const PAUSED = "Remote control is paused in this process"
+const POLICY_DENIED = "Saving a permission rule needs a higher link cap"
 const STOOD_IN = "[message, 9.0 MiB, not shown in the browser]"
 const EDIT = "edit"
 const RELEASE = "release-1"
@@ -82,7 +83,7 @@ test("a refused answer opens the question again", () => {
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
     message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
     effects.ignore(),
-    message({ type: "RequestRefused", key: SELF, channel: 1, sessionId: SESSION, requestId: ASKED, message: REFUSED }),
+    message({ type: "RequestRefused", key: SELF, channel: 1, sessionId: SESSION, requestId: ASKED, kind: "paused", message: REFUSED }),
     model((current) => expect(current.settledAsks[SESSION]).toEqual({})),
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
     model((current) => expect(Object.keys(current.pendingAsks)).toEqual([ASKED])),
@@ -208,7 +209,7 @@ test("a paused answer is reopened by refusal and can be answered once after resu
     effects.expect("AnswerAsk", { requestId: ASKED, answer: ALLOWED }),
     message({ type: "FlushDue" }),
     asks(0),
-    message({ type: "RequestRefused", key: SELF, channel: 1, sessionId: SESSION, requestId: ASKED, message: PAUSED }),
+    message({ type: "RequestRefused", key: SELF, channel: 1, sessionId: SESSION, requestId: ASKED, kind: "paused", message: PAUSED }),
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
     effects.expectNo("AnswerAsk"),
     message({ type: "FlushDue" }),
@@ -223,6 +224,35 @@ test("a paused answer is reopened by refusal and can be answered once after resu
   )
 
   expect(itemsOf(final.sessions[SESSION]!).some((item) => item.type === "notice" && item.text === PAUSED)).toBe(true)
+})
+
+test("a policy refusal stays on the re-sent permission card and permits another answer", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
+    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
+    effects.ignore(),
+    message({ type: "RequestRefused", key: SELF, channel: 1, sessionId: SESSION, requestId: ASKED, kind: "policy_denied", message: POLICY_DENIED }),
+    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
+    effects.expectNo("AnswerAsk"),
+    message({ type: "FlushDue" }),
+    model((current) => {
+      const [ask] = current.sessions[SESSION]!.asks
+      if (ask?.kind !== "permission") throw new Error("a permission")
+      const card = document.createElement("div")
+      card.innerHTML = renderToStaticMarkup(createElement(PermissionCard, { ask, answer: () => undefined }))
+      expect(card.textContent).toContain(POLICY_DENIED)
+      const buttons = [...card.querySelectorAll("button")]
+      expect(buttons).toHaveLength(1)
+      expect(buttons.every((button) => !button.disabled)).toBe(true)
+    }),
+    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
+    effects.expect("AnswerAsk", { requestId: ASKED, answer: ALLOWED }),
+    message({ type: "FlushDue" }),
+    model((current) => expect(current.sessions[SESSION]!.asks).toEqual([])),
+    effects.ignore("ScheduleFlush")
+  )
 })
 
 test.each([true, false])("a stand-in that crosses the answer to its permission shows no card and waits on nothing (resolved: %s)", (resolved) => {

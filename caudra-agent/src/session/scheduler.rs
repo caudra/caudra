@@ -19,6 +19,9 @@ const DELIVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
 pub const DELIVERY_RETRY_MAX: Duration = Duration::from_secs(30);
 /// The failed attempt after which a retrying delivery tells the user.
 pub const DELIVERY_NOTICE_AFTER: u32 = 3;
+pub const DELIVERY_RETRY_NOTICE: &str = "Background results could not be saved; retrying. Automatic continuation resumes when a save succeeds.";
+pub const DELIVERY_RECOVERED_NOTICE: &str =
+    "Saving background results recovered; automatic continuation resumes.";
 
 /// Why automatic wakes were suppressed, for the log line and the saved session.
 pub const WAKES_SUPPRESSED_RUN_CANCELLED: &str = "run_cancelled";

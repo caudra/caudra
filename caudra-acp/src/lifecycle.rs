@@ -1625,6 +1625,8 @@ fn interactive_params(
                         events: ctx.events.downgrade(),
                         session: SessionId::from(start.session.to_string()),
                     })),
+                    #[cfg(test)]
+                    pick_hold: params.pick_hold.clone(),
                     ..TabRuntime::default()
                 },
             )

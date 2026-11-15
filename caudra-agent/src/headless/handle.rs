@@ -21,7 +21,7 @@ use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::{DirectoryNavigation, WorkspaceCursor, WorkspaceSession};
-use flume::{Receiver, SendError, TrySendError};
+use flume::{Receiver, SendError};
 use futures_lite::future::Boxed;
 #[cfg(debug_assertions)]
 use serde_json::Value;
@@ -110,7 +110,7 @@ use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
 use crate::{
     AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl, Envelope,
     EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueChangeRefusal,
-    QueueItemId, Replacement, SettingsChange, TaskCard, ThinkingConfig,
+    QueueItemId, QueuePosition, Replacement, SettingsChange, TaskCard, ThinkingConfig,
 };
 
 /// A controller's answer to the permission request `request_id`: true once answered, false when
@@ -226,8 +226,8 @@ pub struct InteractiveHandle {
     pub(super) prompted_plan: Arc<ArcSwapOption<PlanTarget>>,
     pub(super) choices: SessionChoices,
     /// Tells the session's loop to stop its deferred work, as every cancel
-    /// that was not stale does.
-    pub cancel_tx: flume::Sender<()>,
+    /// that was not stale does. Each stop carries how far queueing had come when it was sent.
+    pub cancel_tx: flume::Sender<QueuePosition>,
     /// The session's subagents by task id, so a host can stop one without
     /// stopping the run that waits on it.
     pub subagent_cancels: Arc<CancelMap<String>>,
@@ -341,12 +341,15 @@ impl TaskControl for InteractiveHandle {
 impl InteractiveHandle {
     /// Opens the switch's boundary at once, as a tab running the session in process does, and
     /// leaves the loop to take `profile` up before its next run. Asking the loop instead would
-    /// keep the asker waiting for the run the boundary ends, and for a pick it holds.
+    /// keep the asker waiting for the run the boundary ends, and for a pick it holds. What waits
+    /// moves past that run first, so a steer it has not taken yet runs next instead of ending
+    /// with it.
     fn switch_profile(
         &self,
         name: String,
         profile: Option<Arc<SystemPromptProfile>>,
     ) -> Result<TransitionReceipt, ControlError> {
+        self.queue.move_past_running();
         let boundary = self.cancels.open_boundary();
         self.transition_tx
             .send(TransitionRequest::Profile {
@@ -1921,12 +1924,12 @@ impl InteractiveHandle {
         }
     }
 
-    /// A stop already waiting covers this one.
-    fn stop_work(&self) -> Result<(), ControlError> {
-        match self.cancel_tx.try_send(()) {
-            Err(TrySendError::Disconnected(())) => Err(ControlError::Closed),
-            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
-        }
+    /// Stops the run going now, or with none the session's work. It never reaches a run whose
+    /// input was queued after it was sent.
+    pub fn stop_work(&self) -> Result<(), ControlError> {
+        self.cancel_tx
+            .send(QueuePosition::now())
+            .map_err(|_| ControlError::Closed)
     }
 
     /// Runs `command` on the session's peer registration as its own tab does. One that starts
@@ -3254,7 +3257,7 @@ mod tests {
 
         control.run_command(AgentCommand::CancelAll).unwrap();
 
-        assert_eq!(cancel.try_recv(), Ok(()));
+        assert_eq!(cancel.try_recv().map(drop), Ok(()));
         assert!(token.is_cancelled());
     }
 
@@ -4609,7 +4612,7 @@ mod tests {
                 .unwrap();
             let background = handle.background.as_ref().unwrap();
             background.fail_for_test(BACKGROUND_FAILED);
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             let latched = within(LATCH_KEPT, async {
                 loop {
                     if let Some(refusal) = handle.work_stop.latch.refusal() {
@@ -7702,7 +7705,7 @@ mod tests {
             let session = tab_session(TabRuntime::default());
             let handle = session.spawn(true).await;
             handle.runtimes().abandon_workflow();
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             handle.queue.sender().request_adoption(AgentInput {
                 thinking: ThinkingConfig::Adaptive,
                 ..prompt(PROMPT)
@@ -7906,7 +7909,7 @@ mod tests {
             let session = tab_session(TabRuntime::default());
             let handle = session.spawn(true).await;
             handle.runtimes().retire_workflow().await;
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             let _ = handle.rewind(None).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let errors: Vec<String> = ended_events(handle)
@@ -7933,7 +7936,7 @@ mod tests {
             let session = tab_session(TabRuntime::default());
             let handle = session.spawn(true).await;
             handle.runtimes().abandon_workflow();
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             // The loop takes a stop before it answers a transition.
             let _ = handle.rewind(None).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();

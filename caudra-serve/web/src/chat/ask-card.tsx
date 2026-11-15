@@ -79,6 +79,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
           <ToolContent key={index} content={content} />
         ))}
         <RawInput input={toolCall.rawInput} open={command === null && diff === null} />
+        {ask.policyDenied && <p role="alert" className="text-sm text-destructive">{ask.policyDenied}</p>}
       </CardContent>
       <CardFooter className="flex flex-wrap gap-2">
         {options.map((option, index) => (

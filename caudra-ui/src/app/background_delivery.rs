@@ -5,7 +5,10 @@ use std::time::Instant;
 use caudra_agent::AgentEvent;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
-use caudra_agent::session::scheduler::{DeliveryReport, DeliveryRetry, ScheduledRetry, StopLatch};
+use caudra_agent::session::scheduler::{
+    DELIVERY_RECOVERED_NOTICE, DELIVERY_RETRY_NOTICE, DeliveryReport, DeliveryRetry,
+    ScheduledRetry, StopLatch,
+};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -16,9 +19,6 @@ use super::tasks::{
 use crate::components::{DisplayMessage, DisplayRole, Status};
 
 pub(crate) const DELIVERY_RETRY_FLASH: &str = "Background results could not be saved, retrying";
-pub(crate) const DELIVERY_RETRY_NOTICE: &str = "Background results could not be saved; retrying. Automatic continuation resumes when a save succeeds.";
-pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
-    "Saving background results recovered; automatic continuation resumes.";
 pub(crate) const DELIVERY_HALTED_NOTICE: &str = "Background tasks stopped";
 pub(crate) const DELIVERY_HALTED_RECOVERY: &str = "Restart Caudra to recover.";
 const HALTED_CLAIM_SITE: &str = "background_claim";

@@ -536,6 +536,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         start_stack: None,
         stopped: None,
         joining: None,
+        pick_hold: None,
     }
 }
 
@@ -1326,6 +1327,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
+    use caudra_agent::headless::PickHold;
     use caudra_agent::prompt::PLAN_MODE_MARKER;
     use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::persist::SessionWriter;
@@ -1336,7 +1338,7 @@ mod tests {
     use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
     use caudra_providers::{
         ContentBlock, DOCUMENT_UNREADABLE_PREFIX, DocumentSource, HistoryItemKind, Message,
-        PDF_MEDIA_TYPE, ThinkingConfig,
+        PDF_MEDIA_TYPE, ThinkingConfig, TokenUsage,
     };
     use caudra_storage::StateDir;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
@@ -1373,7 +1375,7 @@ mod tests {
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
     };
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
-    use crate::dispatch::SESSION_SET_MODE;
+    use crate::dispatch::{SESSION_CANCEL_FENCED, SESSION_SET_MODE};
     use crate::errors::{
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
         TRY_AGAIN_ERROR_CODE,
@@ -1389,7 +1391,9 @@ mod tests {
     };
     use crate::prompt_queue::{QUEUE_ADMISSION, QUEUE_CHANGED};
     use crate::restore::replay_stored;
-    use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
+    use crate::server::{
+        AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Open, Server, TabParams,
+    };
     use crate::session::{BINARY_RESOURCE, META_IN_FORCE};
     use crate::task_queue::{
         CLIENT_TASK_QUEUE, TASK_QUEUE_CHANGED, TASK_QUEUE_FEATURE, TASK_QUEUE_LIST,
@@ -1402,11 +1406,16 @@ mod tests {
     use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
     use crate::turn::{
-        DELIVERY_INTERRUPT, DELIVERY_QUEUE, META_DELIVERY, META_PLAN_CHOICE, PLAN_CHOICE_STOP,
+        DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PLAN_CHOICE,
+        META_RUN_ID, PLAN_CHOICE_STOP,
     };
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
     const PROJECT: &str = "project";
+    const SIDE_SPEND_GOAL: &str = "Finish the change";
+    const SIDE_QUESTIONS: u64 = 2;
+    const SIDE_SPEND_COUNTED: &str =
+        "each ACP side question counts once toward the goal and autopilot";
     const OTHER_PROJECT: &str = "other";
     const LINKED_PROJECT: &str = "linked";
     const NESTED_DIR: &str = "src/nested";
@@ -2370,6 +2379,100 @@ mod tests {
         });
     }
 
+    const PROMPT_AFTER_CANCEL_CANCELLED: &str =
+        "a prompt sent right after a cancel of an idle session must run, never be cancelled";
+
+    /// A client that cancels its idle session and prompts at once has the prompt run, though the
+    /// session's loop, held once it found no stop waiting, hears the cancel only after the
+    /// prompt was queued.
+    #[test]
+    fn a_prompt_sent_right_after_an_idle_cancel_runs() {
+        isolated(|| {
+            let hold = Arc::new(PickHold::default());
+            let mut client = Client::serving(|models| {
+                let mut held = params(SELECTED_SPEC, models);
+                held.pick_hold = Some(Arc::clone(&hold));
+                held
+            });
+            client.initialize();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            let (held, release) = hold.arm_claim();
+            // The loop takes this stop at rest, then looks at its queue.
+            client.cancel(&sid);
+            held.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            client.cancel(&sid);
+            script.reply(Reply::Text(REPLY));
+            let mut queued = prompt_params(&sid, PROMPT);
+            queued["_meta"] = json!({"caudra": {META_DELIVERY: DELIVERY_QUEUE}});
+            let prompted = client.request(methods::SESSION_PROMPT, queued);
+            client.until(|frame| frame["method"] == QUEUE_CHANGED);
+            release.send(()).unwrap();
+
+            let answered = client.response(prompted);
+            assert_eq!(
+                answered["result"]["stopReason"], END_TURN,
+                "{PROMPT_AFTER_CANCEL_CANCELLED}: {answered}"
+            );
+        });
+    }
+
+    const STEER_ENDED_WITH_THE_CANCEL: &str =
+        "a steer another client sent that the cancelled turn had not taken must run next";
+
+    /// One client cancels its turn while the turn, held as it looks for steers, has not taken
+    /// the steer another client sent: the steer waits on and runs as the next turn.
+    #[test]
+    fn a_steer_another_client_sent_runs_after_the_turn_a_cancel_ends() {
+        isolated(|| {
+            let hold = Arc::new(PickHold::default());
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut held = params(SELECTED_SPEC, models);
+                held.pick_hold = Some(Arc::clone(&hold));
+                held
+            });
+            let mut canceller = host.connect();
+            let mut steerer = host.connect();
+            let (cwd, script) = canceller.project(PROJECT);
+            let (sid, _) = canceller.open(&cwd);
+            steerer.load(&sid, &cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            canceller.prompt(&sid, PROMPT);
+            let asked = canceller
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+            let shown = steerer
+                .until(|frame| update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK))
+                .pop()
+                .unwrap();
+            let run_id = shown["params"]["_meta"][META_NAMESPACE][META_RUN_ID].clone();
+            let mut steer = prompt_params(&sid, STEER);
+            steer["_meta"] = json!({META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}});
+            let steered = steerer.request(methods::SESSION_PROMPT, steer);
+            steerer.until(|frame| frame["method"] == QUEUE_CHANGED);
+            let (held, release) = hold.arm_steers();
+            canceller.answer(&asked, ALLOW_ONCE);
+            held.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            let cancel = canceller.request(
+                SESSION_CANCEL_FENCED,
+                json!({"sessionId": sid, "_meta": {META_NAMESPACE: {META_RUN_ID: run_id}}}),
+            );
+            canceller.response(cancel);
+            script.reply(Reply::Text(REPLY));
+            release.send(()).unwrap();
+
+            let answered = steerer.response(steered);
+            assert_eq!(
+                answered["result"]["stopReason"], END_TURN,
+                "{STEER_ENDED_WITH_THE_CANCEL}: {answered}"
+            );
+            host.shutdown();
+        });
+    }
+
     /// Whether `frame` is about the call `id`: an update to it, or an ask for it.
     fn names_call(frame: &Value, id: &str) -> bool {
         let params = &frame["params"];
@@ -3022,6 +3125,77 @@ mod tests {
             let spend = btw_spend(&storage).unwrap();
             assert_eq!(spend.turns, 2);
             assert_eq!(spend.input, 2 * INPUT_TOKENS);
+        });
+    }
+
+    #[test]
+    fn acp_side_questions_count_once_toward_goal_autopilot_and_the_usage_ledger() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let sid = prompted(&mut client, &cwd, &script);
+            let attachment = smol::block_on(host.host.open_native(
+                Open::Running {
+                    session: sid.as_str().unwrap().parse().unwrap(),
+                },
+                TabParams::default(),
+            ))
+            .unwrap();
+            let goal = &attachment.reads.goal;
+            let autopilot = attachment.reads.autopilot.as_ref().unwrap();
+            goal.set(SIDE_SPEND_GOAL).unwrap();
+            autopilot.engage(false, None);
+            let usage = TokenUsage {
+                input: INPUT_TOKENS,
+                output: OUTPUT_TOKENS,
+                ..TokenUsage::default()
+            };
+            let cost = Model::from_spec(SELECTED_SPEC)
+                .unwrap()
+                .billed_cost(&usage, false)
+                .unwrap();
+            assert!(cost > 0.0, "{SIDE_SPEND_COUNTED}");
+
+            for questions in 1..=SIDE_QUESTIONS {
+                script.reply(Reply::Text(BTW_ANSWER));
+                let (asked, early) = ask_btw(&mut client, &sid, BTW_QUESTION);
+                assert!(asked.get("error").is_none(), "{asked}");
+                btw_ended(&client, early);
+                let counted = goal.snapshot().unwrap();
+                assert_eq!(
+                    (
+                        counted.usage.input,
+                        counted.usage.output,
+                        counted.cost,
+                        autopilot.stored().unwrap().cost_usd
+                    ),
+                    (
+                        questions * INPUT_TOKENS,
+                        questions * OUTPUT_TOKENS,
+                        Some(questions as f64 * cost),
+                        questions as f64 * cost
+                    ),
+                    "{SIDE_SPEND_COUNTED}",
+                );
+            }
+            host.shutdown();
+            let ledgered = btw_spend(&StateDir::resolve().unwrap()).unwrap();
+            assert_eq!(
+                (
+                    ledgered.turns,
+                    ledgered.input,
+                    ledgered.tokens,
+                    ledgered.cost
+                ),
+                (
+                    SIDE_QUESTIONS,
+                    SIDE_QUESTIONS * INPUT_TOKENS,
+                    SIDE_QUESTIONS * (INPUT_TOKENS + OUTPUT_TOKENS),
+                    SIDE_QUESTIONS as f64 * cost
+                ),
+                "{SIDE_SPEND_COUNTED}",
+            );
         });
     }
 

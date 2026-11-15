@@ -89,6 +89,15 @@ impl NextInput {
         )
     }
 
+    /// The newest item the queue handed over for this, `None` when it handed over nothing.
+    pub(super) fn newest_item(&self) -> Option<QueueItemId> {
+        match self {
+            Self::Prompt(prompts) => prompts.taken.iter().map(|(id, _)| *id).max(),
+            Self::Compact { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     /// The run id the client queued what the session claimed under: the last prompt's, when
     /// one run takes several.
     fn queued_run(&self) -> Option<u64> {

@@ -23,6 +23,9 @@ use caudra_agent::session::control::{
     AutomationControl, CancelOutcome, CancelTarget, PlanChoice, SessionModel, UnsupportedControl,
 };
 use caudra_agent::session::restore_guard::TurnHold;
+use caudra_agent::session::scheduler::{
+    DELIVERY_RECOVERED_NOTICE, DELIVERY_RETRY_NOTICE, DeliveryReport,
+};
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
     NativeSubscription, RunCancels, SelectedMode, SessionEvent, SessionResourceSlot,
@@ -74,8 +77,8 @@ use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
-    AUTH_REQUIRED_DETAILS, agent_failure, auth_required, invalid_params, invalid_target,
-    session_ended,
+    AUTH_REQUIRED_DETAILS, STOP_FAILED_KIND, agent_failure, auth_required, invalid_params,
+    invalid_target, session_ended,
 };
 use crate::methods::SessionSettings;
 use crate::outbound::{
@@ -97,6 +100,9 @@ const FILE_SCHEME: &str = "file";
 const EVENT_TYPE: &str = "type";
 pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
 pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
+const DELIVERY_METHOD: &str = "_caudra/session/delivery";
+const DELIVERY_RETRYING: &str = "retrying";
+const DELIVERY_RECOVERED: &str = "recovered";
 const ABSORBED: &str = "absorbed";
 pub(crate) const META_IN_FORCE: &str = "inForce";
 /// The agent reads a prompt's text, images and PDFs and would drop any other
@@ -477,13 +483,15 @@ impl SessionState {
     /// automations until the next prompt.
     fn cancel(&self, connection: ConnectionId) {
         self.stop_turn(true, Some(connection), |handle| {
-            let _ = handle.cancel_tx.try_send(());
+            let _ = handle.stop_work();
         });
     }
 
     /// What [`Self::cancel`] does, with `stop` reaching the agent. Without
     /// `prompted`, no prompt ends with the run. Only `canceller`'s retry and
-    /// queued prompts leave, and every other prompt waits on.
+    /// queued prompts leave, and every other prompt waits on, moved past the
+    /// run as a stop in the TUI moves it, so the run never takes a steer that
+    /// waits.
     fn stop_turn(
         &self,
         prompted: bool,
@@ -504,6 +512,7 @@ impl SessionState {
                 handle.queue.withdraw_controller(controller);
             }
         }
+        handle.queue.move_past_running();
         stop(handle);
         handle.end_autopilot(AutopilotStopper::Interrupt);
         handle.automation_signal(SessionSignal::Pause {
@@ -547,6 +556,9 @@ impl SessionState {
         announced: Option<u64>,
     ) -> CancelOutcome {
         let prompted = !handle.cancels.automatic(run_id);
+        if announced == Some(run_id) {
+            handle.queue.move_past_running();
+        }
         let outcome = handle.cancel_run(CancelTarget::Run(run_id));
         if announced == Some(run_id) && outcome == (CancelOutcome::Cancelled { run_id }) {
             self.stop_turn(prompted, Some(connection), |_| {});
@@ -686,6 +698,7 @@ impl SessionState {
         let handle = self.owner.handle();
         PumpSource {
             runs: handle.run_rx.clone(),
+            delivery_reports: handle.tab_reports().delivery.subscribe(),
             cancels: Arc::clone(&handle.cancels),
             queue: handle.queue.clone(),
             resources: handle.resources.clone(),
@@ -766,9 +779,27 @@ fn automation_notice(event: &AutomationEvent) -> Option<Value> {
     }
 }
 
+fn delivery_notice(outbound: &Outbound, sid: &SessionId, report: &DeliveryReport) {
+    let (kind, message) = match report {
+        DeliveryReport::Retrying { retry, .. } if retry.notice => {
+            (DELIVERY_RETRYING, DELIVERY_RETRY_NOTICE)
+        }
+        DeliveryReport::Recovered(recovered) if recovered.noticed => {
+            (DELIVERY_RECOVERED, DELIVERY_RECOVERED_NOTICE)
+        }
+        DeliveryReport::StopFailed(error) => (STOP_FAILED_KIND, error.as_str()),
+        _ => return,
+    };
+    outbound.notify_structured(
+        DELIVERY_METHOD,
+        json!({"sessionId": sid, "kind": kind, "message": message}),
+    );
+}
+
 /// What wakes the event pump other than an agent event.
 enum Wake {
     Boundary(SessionSnapshot),
+    Delivery(DeliveryReport),
     /// The client cancelled the owed prompt, so its drain wait starts.
     Cancelled,
     /// The cancelled turn did not end within the drain wait.
@@ -813,6 +844,7 @@ pub(crate) struct EventPump {
 /// The session's side of what its pump reads besides its events.
 pub(crate) struct PumpSource {
     runs: Receiver<InteractiveRun>,
+    delivery_reports: Receiver<DeliveryReport>,
     cancels: Arc<RunCancels>,
     pub(crate) queue: SessionQueue,
     /// Where the session's background tasks are found, which a boundary may replace.
@@ -954,13 +986,21 @@ impl EventPump {
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
-                async {
-                    match events.recv_event_async().await {
-                        Ok(SessionEvent::Envelope(event)) => Ok(event.into_envelope()),
-                        Ok(SessionEvent::Boundary(snapshot)) => Err(Wake::Boundary(snapshot)),
-                        Err(_) => Err(Wake::Ended),
-                    }
-                },
+                future::or(
+                    async {
+                        match events.recv_event_async().await {
+                            Ok(SessionEvent::Envelope(event)) => Ok(event.into_envelope()),
+                            Ok(SessionEvent::Boundary(snapshot)) => Err(Wake::Boundary(snapshot)),
+                            Err(_) => Err(Wake::Ended),
+                        }
+                    },
+                    async {
+                        match source.delivery_reports.recv_async().await {
+                            Ok(report) => Err(Wake::Delivery(report)),
+                            Err(_) => future::pending().await,
+                        }
+                    },
+                ),
                 future::or(
                     async {
                         cancelled.raised().await;
@@ -1025,6 +1065,10 @@ impl EventPump {
                     continue;
                 }
                 Ok(envelope) => envelope,
+                Err(Wake::Delivery(report)) => {
+                    delivery_notice(&outbound, &sid, &report);
+                    continue;
+                }
                 Err(Wake::Boundary(snapshot)) => {
                     if let Some(moved) = snapshot.cwd.as_ref().filter(|moved| **moved != cwd) {
                         cwd.clone_from(moved);
@@ -2096,12 +2140,14 @@ mod tests {
     use std::fs;
     use std::iter;
     use std::path::Path;
+    use std::pin::pin;
     use std::sync::Mutex;
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
+    use caudra_agent::session::scheduler::{DELIVERY_NOTICE_AFTER, DeliveryRetry};
     use caudra_agent::session::{
         EnvelopeSender, SessionEvents, SessionGoal, SessionReadResources,
         SessionState as RuntimeState,
@@ -2155,6 +2201,7 @@ mod tests {
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
     const PLAN_CONTENT: &str = "# Plan\nShip it.";
+    const DELIVERY_ERROR: &str = "Could not stop the running task";
     const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
     const VIEW_IMAGE_CALL: &str = "view-image-call";
     const READ_KIND: &str = "read";
@@ -2314,12 +2361,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delivery_reports_reach_each_structured_client_once_and_never_plain_clients() {
+        smol::block_on(async {
+            let mut test = TestServer::with_session();
+            let (structured, frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            structured.structured(true);
+            let (other, other_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            other.structured(true);
+            test.session().outbound.join(&structured);
+            test.session().outbound.join(&other);
+            let reports = test.session().owner.handle().tab_reports().delivery.clone();
+            let tui = reports.subscribe();
+            let (_publisher, _, events) = SessionEvents::channel(Default::default());
+            let mut pump = pin!(
+                EventPump {
+                    events,
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run()
+            );
+            let mut retry = DeliveryRetry::default();
+            let now = Instant::now();
+            let mut published = vec![
+                DeliveryReport::Retrying {
+                    retry: retry.fail(now),
+                    error: DELIVERY_ERROR.into(),
+                },
+                DeliveryReport::Recovered(retry.recover().unwrap()),
+            ];
+            for _ in 0..=DELIVERY_NOTICE_AFTER {
+                published.push(DeliveryReport::Retrying {
+                    retry: retry.fail(now),
+                    error: DELIVERY_ERROR.into(),
+                });
+            }
+            published.push(DeliveryReport::Recovered(retry.recover().unwrap()));
+            published.push(DeliveryReport::StopFailed(DELIVERY_ERROR.into()));
+            for report in &published {
+                reports.publish(report);
+            }
+            assert!(future::poll_once(&mut pump).await.is_none());
+            assert_eq!(tui.drain().collect::<Vec<_>>(), published);
+            assert!(test.frames.is_empty());
+            let expected = [
+                json!({"jsonrpc": "2.0", "method": DELIVERY_METHOD, "params": {"sessionId": test.sid, "kind": "retrying", "message": DELIVERY_RETRY_NOTICE}}),
+                json!({"jsonrpc": "2.0", "method": DELIVERY_METHOD, "params": {"sessionId": test.sid, "kind": "recovered", "message": DELIVERY_RECOVERED_NOTICE}}),
+                json!({"jsonrpc": "2.0", "method": DELIVERY_METHOD, "params": {"sessionId": test.sid, "kind": crate::errors::STOP_FAILED_KIND, "message": DELIVERY_ERROR}}),
+            ];
+            assert_eq!(
+                frames
+                    .queue
+                    .drain()
+                    .map(|frame| frame.message())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                other_frames
+                    .queue
+                    .drain()
+                    .map(|frame| frame.message())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        });
+    }
+
     fn test_pump(events: NativeSubscription, outbound: Outbound) -> EventPump {
         let session_id = SessionId::from(SessionRef::generate().to_string());
         EventPump {
             events,
             source: PumpSource {
                 runs: flume::unbounded().1,
+                delivery_reports: flume::unbounded().1,
                 cancels: Arc::default(),
                 queue: AgentQueue::detached().queue,
                 resources: SessionResourceSlot::new(SessionReadResources {
