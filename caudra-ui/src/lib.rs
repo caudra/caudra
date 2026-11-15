@@ -71,6 +71,7 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, SessionCursor, SessionLease, SessionRelocation,
+    StoredMode,
 };
 use caudra_storage::version::UpdateChannel;
 use caudra_workspace::WorkspaceSession;
@@ -80,7 +81,7 @@ use flume::Receiver;
 use ratatui::buffer::Buffer;
 use ratatui::widgets::Block;
 
-use event_loop::Handoff;
+use event_loop::{Handoff, ShutdownReport};
 use loading_screen::{LoadProgress, LoadingScreen};
 
 #[cfg(test)]
@@ -336,6 +337,7 @@ pub enum RunOutcome {
     Update {
         tabs: Vec<SessionTab>,
         focused: usize,
+        attached: Vec<SessionAddress>,
         channel: UpdateChannel,
     },
     Relocate {
@@ -441,37 +443,41 @@ pub fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Resul
         );
         el.run(initial_prompt)?
     };
+    Ok(finish_run(report, default_mode))
+}
+
+fn finish_run(report: ShutdownReport, default_mode: StoredMode) -> RunOutcome {
     match report.relocation {
         Some(Handoff::Relocation(relocation)) => {
-            return Ok(RunOutcome::Relocate {
+            return RunOutcome::Relocate {
                 tabs: report.tabs,
                 focused: report.focused,
                 relocation,
-            });
+            };
         }
         Some(Handoff::Worktree(request)) => {
-            return Ok(RunOutcome::Worktree {
+            return RunOutcome::Worktree {
                 tabs: report.tabs,
                 focused: report.focused,
                 request,
-            });
+            };
         }
         None => {}
     }
     if let Some(attachment) = report.sandbox {
-        return Ok(RunOutcome::Sandbox {
+        return RunOutcome::Sandbox {
             tabs: report.tabs,
             attachment,
-        });
+        };
     }
     if let Some(control) = report.sandbox_control {
-        return Ok(RunOutcome::SandboxControl {
+        return RunOutcome::SandboxControl {
             tabs: report.tabs,
             focused: report.focused,
             control,
-        });
+        };
     }
-    Ok(match report.exit {
+    match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload {
             tabs: report.tabs,
             focused: report.focused,
@@ -480,6 +486,7 @@ pub fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Resul
         components::ExitRequest::Update(channel) => RunOutcome::Update {
             tabs: report.tabs,
             focused: report.focused,
+            attached: report.attached,
             channel,
         },
         exit => {
@@ -510,5 +517,5 @@ pub fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Resul
                 code: exit.code(),
             }
         }
-    })
+    }
 }

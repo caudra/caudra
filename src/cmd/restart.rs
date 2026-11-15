@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use caudra_ui::SessionAddress;
 use clap::CommandFactory;
 use clap::parser::ValueSource;
 
@@ -102,9 +103,11 @@ impl From<ExitCode> for Finish {
 pub(super) fn restart_command(
     binary: &Path,
     argv: impl IntoIterator<Item = OsString>,
+    attached: &[SessionAddress],
 ) -> Result<Command, clap::Error> {
     let mut command = Command::new(binary);
     command.args(forwarded_args(argv)?);
+    command.args(attached.iter().map(|address| format!("--attach={address}")));
     Ok(command)
 }
 

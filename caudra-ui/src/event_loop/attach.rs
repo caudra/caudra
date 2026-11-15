@@ -734,6 +734,7 @@ mod tests {
 
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::slice;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -757,23 +758,25 @@ mod tests {
     use caudra_providers::Message;
     use caudra_providers::provider::Provider;
     use caudra_storage::id::CaudraId;
+    use caudra_storage::sessions::StoredMode;
+    use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
     use flume::Sender;
     use test_case::test_case;
 
     use super::{
-        ATTACH_USAGE, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR, FORK_FAILED,
-        ForkedOnHost, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_LISTED, NOT_REMOTE,
-        REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher, completions,
+        ATTACH_FAILED, ATTACH_USAGE, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR,
+        FORK_FAILED, ForkedOnHost, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_LISTED,
+        NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
+        completions,
     };
-    use crate::TabOpener;
     use crate::agent::AgentHandles;
     use crate::app::tests::{PendingProvider, plan_app, test_app};
     use crate::app::{App, Msg};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
-    use crate::components::{Action, key, test_model};
+    use crate::components::{Action, ExitRequest, key, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::tests::{
         captured_plan_action, drive_while, idle_runtime_with_context, plan_spawn_context,
@@ -783,6 +786,7 @@ mod tests {
     use crate::test_host::{
         RemoteLinks, Tab, host_tab_on, remote_opener, remote_opener_cut, serving_host,
     };
+    use crate::{RunOutcome, TabOpener, finish_run};
 
     const NODE: &str = "node-key";
     const HOSTED_PROMPT: &str = "what the host's session holds";
@@ -806,6 +810,9 @@ mod tests {
     const GUIDED_TASK: &str = "guided-task";
     const GUIDANCE: &str = "check the parser too";
     const GUIDANCE_UNLISTED: &str = "a remote tab must list its host's task guidance once it opens";
+    const RESTART_LOST_ATTACHMENTS: &str =
+        "an update must retain the current remote session addresses";
+    const NODE_UNREACHABLE: &str = "node is unreachable";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -1193,6 +1200,66 @@ mod tests {
                 .collect::<Vec<_>>(),
             [own]
         );
+        hosted.stop();
+    }
+
+    #[test_case(false; "reattaches_to_host")]
+    #[test_case(true; "unreachable_node_never_becomes_local")]
+    fn update_restart_restores_attached_tabs(unreachable: bool) {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let (runtime, mut ctx) = idle_runtime_with_context();
+        ctx.attachments = Attachments::new(Some(hosted.attacher()), None, None);
+        let own = runtime.id();
+        let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        attach(&mut event_loop, &address);
+        event_loop.focused_app().exit_request = ExitRequest::Update(UpdateChannel::Stable);
+        let report = event_loop.shutdown(PaneState::Idle).unwrap();
+        let RunOutcome::Update { tabs, attached, .. } = finish_run(report, StoredMode::Build)
+        else {
+            panic!("{RESTART_LOST_ATTACHMENTS}");
+        };
+        assert_eq!(
+            tabs.iter().map(|tab| tab.session.id).collect::<Vec<_>>(),
+            [own]
+        );
+        assert_eq!(
+            attached.as_slice(),
+            slice::from_ref(&address),
+            "{RESTART_LOST_ATTACHMENTS}"
+        );
+        drop(tabs);
+
+        let attacher: TabAttacher = if unreachable {
+            Arc::new(|_, _| Box::pin(async { Err(NODE_UNREACHABLE.into()) }))
+        } else {
+            hosted.attacher()
+        };
+        with_loop(Some(attacher), None, |event_loop| {
+            let local = event_loop.sessions[0].id();
+            for address in attached {
+                event_loop.attach_session(0, address);
+            }
+            drive_while(event_loop, |event_loop| {
+                event_loop.sessions.len() == 1 && flashed(event_loop, 0).is_none()
+            });
+            assert_eq!(event_loop.sessions[0].id(), local);
+            if unreachable {
+                assert_eq!(event_loop.sessions.len(), 1);
+                assert_eq!(
+                    flashed(event_loop, 0),
+                    Some(format!("{ATTACH_FAILED} {address}: {NODE_UNREACHABLE}"))
+                );
+            } else {
+                assert_eq!(event_loop.sessions.len(), 2, "{NEVER_LANDED}");
+                assert_eq!(event_loop.sessions[1].remote.as_ref(), Some(&address));
+                assert!(Hosted::transcript(&event_loop.sessions[1].app).contains(HOSTED_PROMPT));
+            }
+            let stored = event_loop.workspace_tabs_snapshot().unwrap().tabs;
+            assert_eq!(stored.open, [local]);
+        });
         hosted.stop();
     }
 

@@ -2203,31 +2203,35 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             RunOutcome::Update {
                 tabs: stopped,
                 focused: stopped_focus,
+                attached,
                 channel,
-            } => match install_update(channel, &mut warnings) {
-                Updated::Current => (stopped, stopped_focus, None, None),
-                finished => {
-                    drop(stopped);
-                    drop(sweeper);
-                    drop(stack);
-                    teardown.join();
-                    if let Some(reporter) = host_reporter.take() {
-                        reporter.release();
-                    }
-                    return Ok(match finished {
-                        Updated::Installed(binary) if !storage.is_ephemeral() => {
-                            match restart::restart_command(&binary, env::args_os()) {
-                                Ok(command) => Finish::Restart(command),
-                                Err(error) => {
-                                    eprintln!("{UPDATE_NO_RESTART}: {error}");
-                                    ExitCode::SUCCESS.into()
+            } => {
+                attach = attached;
+                match install_update(channel, &mut warnings) {
+                    Updated::Current => (stopped, stopped_focus, None, None),
+                    finished => {
+                        drop(stopped);
+                        drop(sweeper);
+                        drop(stack);
+                        teardown.join();
+                        if let Some(reporter) = host_reporter.take() {
+                            reporter.release();
+                        }
+                        return Ok(match finished {
+                            Updated::Installed(binary) if !storage.is_ephemeral() => {
+                                match restart::restart_command(&binary, env::args_os(), &attach) {
+                                    Ok(command) => Finish::Restart(command),
+                                    Err(error) => {
+                                        eprintln!("{UPDATE_NO_RESTART}: {error}");
+                                        ExitCode::SUCCESS.into()
+                                    }
                                 }
                             }
-                        }
-                        _ => ExitCode::SUCCESS.into(),
-                    });
+                            _ => ExitCode::SUCCESS.into(),
+                        });
+                    }
                 }
-            },
+            }
             RunOutcome::Relocate {
                 tabs: reloaded,
                 focused: f,
@@ -2468,8 +2472,11 @@ mod tests {
     };
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
+    use caudra_ui::SessionAddress;
     use caudra_workcell::{PatternObligationCount, PatternOmissionReason};
+    use clap::Parser;
     use color_eyre::eyre::eyre;
+    use std::ffi::OsString;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -2498,6 +2505,8 @@ mod tests {
     const SANDBOX_TEST_PHASE: &str = "reconnecting Workcell and verifying identity";
     const SANDBOX_TEST_FAILURE: &str = "injected sandbox failure";
     const RESTART_ACTION: &str = "Restart";
+    const RESTART_NODE: &str = "restart-node";
+    const RESTART_BINARY: &str = "caudra";
     const RESTART_LEASE: LeaseSeconds = LeaseSeconds::new(300);
     const PAUSE_ROUTE: &str = "/pause";
     #[cfg(unix)]
@@ -4262,6 +4271,65 @@ mod tests {
                 .last_opened_at,
             None
         );
+    }
+
+    #[test_case(false; "current_attachment_replaces_launch_attachment")]
+    #[test_case(true; "detached_launch_attachment_stays_closed")]
+    fn update_restart_restores_local_tabs_and_current_remote_addresses(detached: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let local = save_test_session(&storage, &workspace);
+        write_workspace_tabs(
+            &storage,
+            &workspace,
+            &WorkspaceTabs {
+                open: vec![local],
+                focused: Some(local),
+            },
+        )
+        .unwrap();
+        let launched = SessionAddress {
+            node: RESTART_NODE.into(),
+            session: CaudraId::generate(),
+        };
+        let current = SessionAddress {
+            node: RESTART_NODE.into(),
+            session: CaudraId::generate(),
+        };
+        let attached = if detached { Vec::new() } else { vec![current] };
+        let command = restart::restart_command(
+            Path::new(RESTART_BINARY),
+            [
+                OsString::from(RESTART_BINARY),
+                OsString::from(format!("--attach={launched}")),
+            ],
+            &attached,
+        )
+        .unwrap();
+        let resumed =
+            Cli::try_parse_from(std::iter::once(command.get_program()).chain(command.get_args()))
+                .unwrap();
+        let restored = resolve_sessions(
+            resumed.continue_session,
+            resumed.session.as_deref(),
+            TEST_MODEL,
+            &workspace,
+            &storage,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            restored
+                .tabs
+                .iter()
+                .map(|tab| tab.session.id)
+                .collect::<Vec<_>>(),
+            [local]
+        );
+        assert_eq!(resumed.attach, attached);
+        assert!(restored.warnings.is_empty());
     }
 
     #[test]
