@@ -1,28 +1,18 @@
-use std::{
-    future::Future,
-    path::Path,
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{future::Future, path::Path, sync::Arc, time::Instant};
 
 use flume::{Receiver, Sender};
-use smol::{Timer as AsyncTimer, future};
+use smol::{Timer, future};
 use workcell_code_intel::{
-    DiagnosticReport, FileView, GraphProvider, OverlayOwner, PositionEncoding, ProviderError,
-    QueryContext, Request, Router, Snapshot, SnapshotSource, Timer, query,
+    DiagnosticReport, FileView, OverlayOwner, PositionEncoding, ProviderError, Request, Snapshot,
+    View, answer, answer_file, query,
 };
 
 use crate::{
     error::IntelError,
-    model::{Ack, Answer, DiagnosticsState, Freshness, Sequenced, Status},
+    model::{Ack, Answer, DiagnosticsState, Freshness, IndexState, Sequenced, Status},
     paths::{normal, relative_to},
     worker::{Command, Shared},
 };
-
-/// How long the router gives the graph provider before it falls back or gives up.
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
-const GRAPH_PRIORITY: i32 = 0;
 
 pub(crate) struct Root {
     pub(crate) shared: Arc<Shared>,
@@ -36,33 +26,13 @@ pub struct RootHandle {
     root: Arc<Root>,
 }
 
-/// The snapshot one query was answered from.
-struct Served(Arc<Snapshot>);
-
-impl SnapshotSource for Served {
-    fn snapshot(
-        &self,
-        _context: &QueryContext,
-    ) -> Pin<Box<dyn Future<Output = Option<Arc<Snapshot>>> + Send + 'static>> {
-        Box::pin(future::ready(Some(Arc::clone(&self.0))))
-    }
-}
-
-fn timer() -> Timer {
-    Arc::new(|duration| {
-        Box::pin(async move {
-            AsyncTimer::after(duration).await;
-        })
-    })
-}
-
 /// `work`'s output, or [`IntelError::Timeout`] once `deadline` passes.
 async fn before<T>(
     deadline: Instant,
     work: impl Future<Output = Result<T, IntelError>>,
 ) -> Result<T, IntelError> {
     future::or(work, async {
-        AsyncTimer::at(deadline).await;
+        Timer::at(deadline).await;
         Err(IntelError::Timeout)
     })
     .await
@@ -186,64 +156,111 @@ impl RootHandle {
         .await
     }
 
-    /// A snapshot of `owner`'s view, and whether it lags the index. With [`Freshness::Wait`] it
-    /// waits until `deadline` for the crawl and the rebuild to finish.
+    /// The snapshot of the files on disk, and whether it lags the index. With [`Freshness::Wait`]
+    /// it waits until `deadline` for the crawl and the rebuild to finish.
     pub async fn snapshot(
         &self,
         owner: Option<&OverlayOwner>,
         freshness: Freshness,
         deadline: Instant,
     ) -> Result<(Option<Arc<Snapshot>>, bool), IntelError> {
+        let (view, stale) = self.view(owner, freshness, deadline).await?;
+        Ok((view.map(|view| Arc::clone(view.disk())), stale))
+    }
+
+    /// What `owner` sees: the disk snapshot under its open overlays, and whether the disk part
+    /// lags the index. With [`Freshness::Wait`] it waits until `deadline` for the crawl and the
+    /// rebuild to finish; a root that failed answers at once.
+    pub async fn view(
+        &self,
+        owner: Option<&OverlayOwner>,
+        freshness: Freshness,
+        deadline: Instant,
+    ) -> Result<(Option<View>, bool), IntelError> {
         let owner = owner.cloned();
         let wait = freshness == Freshness::Wait;
         let reply = self
-            .ask(deadline, |reply| Command::Snapshot { owner, wait, reply })
+            .ask(deadline, |reply| Command::View { owner, wait, reply })
             .await?;
-        Ok(match reply.fresh {
-            None => (reply.last, false),
-            Some(fresh) if wait => match receive(fresh, deadline).await {
-                Ok(snapshot) => (Some(snapshot), false),
-                Err(_) => (reply.last, true),
-            },
-            Some(_) => (reply.last, true),
-        })
+        let fresh = match reply.fresh {
+            Some(fresh) => receive(fresh, deadline).await.ok(),
+            None => None,
+        };
+        let stale = reply.stale && fresh.is_none();
+        let Some(disk) = fresh.or(reply.last) else {
+            return Ok((None, stale));
+        };
+        let generation = if stale {
+            disk.generation()
+        } else {
+            disk.generation().max(reply.generation)
+        };
+        Ok((Some(View::new(disk, reply.overlays, generation)), stale))
     }
 
-    /// Answers a query from a snapshot of `request.context.owner`'s view. The answer is computed
-    /// off the caller's executor, since ranking a large tree takes seconds the first time.
+    /// Answers a query from `request.context.owner`'s view, off the caller's executor.
     pub async fn query(
         &self,
         request: Request,
         freshness: Freshness,
         deadline: Instant,
     ) -> Result<Answer, IntelError> {
-        let (snapshot, stale) = self
-            .snapshot(request.context.owner.as_ref(), freshness, deadline)
+        let (view, stale) = self
+            .view(request.context.owner.as_ref(), freshness, deadline)
             .await?;
-        let Some(snapshot) = snapshot else {
-            return Ok(Answer {
-                response: Err(ProviderError::NotReady),
-                generation: 0,
-                stale,
-                coverage: self.status().coverage,
-            });
+        let Some(view) = view else {
+            return self.before_first_snapshot(request, stale, deadline).await;
         };
-        let generation = snapshot.generation();
-        let coverage = snapshot.coverage();
-        let response = smol::unblock(move || {
-            let mut router = Router::new(PROVIDER_TIMEOUT, timer());
-            router.add(
-                GRAPH_PRIORITY,
-                Arc::new(GraphProvider::new(Arc::new(Served(snapshot)))),
-            );
-            future::block_on(router.query(request))
+        let generation = view.generation();
+        let coverage = view.disk().coverage();
+        let revision = request
+            .query
+            .path()
+            .and_then(|path| view.overlay(path))
+            .and_then(|overlay| overlay.revision);
+        let response = before(deadline, async {
+            Ok(smol::unblock(move || answer(&view, &request)).await)
         })
-        .await;
+        .await?;
         Ok(Answer {
             response,
             generation,
+            revision,
             stale,
             coverage,
+        })
+    }
+
+    /// A query about one file reads that file as the index holds it, which is current, reading it
+    /// from disk first when the crawl has not reached it yet; any other is not ready until the
+    /// first snapshot.
+    async fn before_first_snapshot(
+        &self,
+        request: Request,
+        stale: bool,
+        deadline: Instant,
+    ) -> Result<Answer, IntelError> {
+        let owner = request.context.owner.as_ref();
+        let file = match request.query.path() {
+            Some(path) => match self.file_view(path, owner, deadline).await? {
+                None if self.status().state == IndexState::Indexing => {
+                    self.refresh([path], deadline).await?;
+                    self.file_view(path, owner, deadline).await?
+                }
+                file => file,
+            },
+            None => None,
+        };
+        let response = file
+            .as_ref()
+            .and_then(|file| answer_file(file, None, &request))
+            .ok_or(ProviderError::NotReady);
+        Ok(Answer {
+            stale: stale && response.is_err(),
+            response,
+            generation: 0,
+            revision: file.and_then(|file| file.revision),
+            coverage: self.status().coverage,
         })
     }
 

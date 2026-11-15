@@ -103,15 +103,23 @@ impl CodeIntelHub {
         Ok(RootHandle::new(root))
     }
 
-    /// Stops keeping `path` indexed. Its worker stops once the last handle to it is dropped.
+    /// Stops keeping `path`, and every root under it, indexed. Each worker stops once the last
+    /// handle to it is dropped. `path` may already be gone.
     pub fn forget(&self, path: &Path) -> bool {
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.roots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .leases
-            .remove(&canonical)
-            .is_some()
+        let canonical = fs::canonicalize(path)
+            .ok()
+            .or_else(|| {
+                Some(
+                    fs::canonicalize(path.parent()?)
+                        .ok()?
+                        .join(path.file_name()?),
+                )
+            })
+            .unwrap_or_else(|| path.to_path_buf());
+        let mut roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = roots.leases.len();
+        roots.leases.retain(|root, _| !root.starts_with(&canonical));
+        roots.leases.len() < held
     }
 
     fn start(&self, root: PathBuf, max_files: usize) -> Result<Root, IntelError> {

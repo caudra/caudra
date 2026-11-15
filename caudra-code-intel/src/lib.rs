@@ -19,4 +19,5 @@ pub use model::{
     Ack, Answer, DiagnosticsState, Event, Freshness, IndexState, Scope, ScopedReport, Sequenced,
     Status,
 };
+pub use paths::relative_to;
 pub use root::RootHandle;

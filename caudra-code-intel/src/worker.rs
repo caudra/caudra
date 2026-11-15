@@ -1,9 +1,11 @@
 //! The thread that owns one root's index. It applies disk changes and overlays in the order they
-//! arrive, builds snapshots on a thread of its own, and tells subscribers what changed.
+//! arrive, builds disk snapshots on a thread of its own, and tells subscribers what changed.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs, io,
+    fs, io, mem,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -17,8 +19,8 @@ use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use workcell_code_intel::{
-    Diagnostic, FileView, Index, IndexError, OverlayOwner, PositionEncoding, Snapshot, Upsert,
-    query,
+    Diagnostic, FileView, Index, IndexError, OverlayOwner, PositionEncoding, Snapshot, SnapshotJob,
+    Upsert, query,
 };
 use workcell_mcp_files::{FileToolGroup, FilesystemLimits};
 use workcell_mcp_source_code_graph::{
@@ -39,6 +41,8 @@ const RUNTIME_WORKERS: usize = 1;
 const CRAWL_BATCH: usize = 128;
 /// How often the watch is drained when nothing else wakes the worker.
 const WATCH_POLL: Duration = Duration::from_millis(100);
+/// How often the worker checks that the root is still the directory it crawled.
+const IDENTITY_POLL: Duration = Duration::from_secs(1);
 
 /// What the worker publishes for callers to read without asking it.
 pub(crate) struct Shared {
@@ -47,10 +51,17 @@ pub(crate) struct Shared {
     pub(crate) published: ArcSwapOption<Snapshot>,
 }
 
-pub(crate) struct SnapshotReply {
-    /// The last snapshot of the asker's view, else of disk.
+pub(crate) struct ViewReply {
+    /// The last disk snapshot.
     pub(crate) last: Option<Arc<Snapshot>>,
-    /// Set when `last` predates a change; answers once a snapshot that covers it is built.
+    /// The asker's open overlays.
+    pub(crate) overlays: Vec<FileView>,
+    /// The index generation when the asker was answered.
+    pub(crate) generation: u64,
+    /// `last` predates a change on disk.
+    pub(crate) stale: bool,
+    /// For an asker that waits on a stale `last`: answers once a snapshot that covers the change
+    /// is built.
     pub(crate) fresh: Option<Receiver<Arc<Snapshot>>>,
 }
 
@@ -86,10 +97,10 @@ pub(crate) enum Command {
     CloseOwner {
         owner: OverlayOwner,
     },
-    Snapshot {
+    View {
         owner: Option<OverlayOwner>,
         wait: bool,
-        reply: Sender<SnapshotReply>,
+        reply: Sender<ViewReply>,
     },
     Subscribe {
         owner: Option<OverlayOwner>,
@@ -105,10 +116,7 @@ pub(crate) enum Command {
 
 enum Internal {
     Crawled(Result<Crawled, String>),
-    Built {
-        requested: Option<OverlayOwner>,
-        snapshot: Arc<Snapshot>,
-    },
+    Built(Arc<Snapshot>),
 }
 
 enum Message {
@@ -127,8 +135,7 @@ enum Disk {
 struct Waiter {
     /// The index generation when the query arrived.
     wanted: u64,
-    /// `None` for a caller that answered from the last snapshot and only wants a rebuild.
-    reply: Option<Sender<Arc<Snapshot>>>,
+    reply: Sender<Arc<Snapshot>>,
 }
 
 struct Subscriber {
@@ -197,19 +204,28 @@ pub(crate) struct Worker {
     commands: Receiver<Command>,
     internal: Receiver<Internal>,
     internal_sender: Sender<Internal>,
+    builds: Sender<SnapshotJob>,
     runtime: Option<Runtime>,
     files: Option<Arc<FileToolGroup>>,
     limits: SourceCodeGraphLimits,
     debounce: Duration,
     index: Index,
     watch: Option<Watch>,
+    /// The root directory's identity when it was last crawled, to notice it replaced.
+    identity: Option<Identity>,
+    identity_checked: Instant,
     state: IndexState,
     failure: Option<String>,
     crawl: Option<Crawl>,
+    /// The tree changed in ways the running crawl may have missed.
+    recrawl: bool,
     crawl_truncated: bool,
     disk_changed_at: Option<Instant>,
     building: bool,
-    waiters: HashMap<Option<OverlayOwner>, Vec<Waiter>>,
+    /// A caller answered from a stale snapshot, so the next one is built without waiting out the
+    /// debounce.
+    rebuild: bool,
+    waiters: Vec<Waiter>,
     /// Diagnostics subscribers were last told, in UTF-8 positions. Disk files appear only while
     /// they have some; open overlays appear even when clean.
     reported: HashMap<(Scope, String), Vec<Diagnostic>>,
@@ -224,10 +240,60 @@ pub(crate) fn spawn(
     max_files: usize,
     debounce: Duration,
 ) -> io::Result<()> {
+    let (internal_sender, internal) = flume::unbounded();
+    let (builds, jobs) = flume::unbounded::<SnapshotJob>();
+    let built = internal_sender.clone();
+    thread::Builder::new()
+        .name(BUILD_THREAD_NAME.to_owned())
+        .spawn(move || {
+            for job in jobs {
+                if built.send(Internal::Built(Arc::new(job.build()))).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let channels = Channels {
+        commands,
+        internal,
+        internal_sender,
+        builds,
+    };
     thread::Builder::new()
         .name(WORKER_THREAD_NAME.to_owned())
-        .spawn(move || Worker::start(shared, commands, max_files, debounce).run())
+        .spawn(move || Worker::start(shared, channels, max_files, debounce).run())
         .map(drop)
+}
+
+/// The worker's ends of its channels.
+struct Channels {
+    commands: Receiver<Command>,
+    internal: Receiver<Internal>,
+    internal_sender: Sender<Internal>,
+    builds: Sender<SnapshotJob>,
+}
+
+/// A directory's device and inode, which change when it is deleted and made again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+fn identity(root: &Path) -> Option<Identity> {
+    fs::metadata(root).ok().map(|metadata| Identity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+/// Without inodes, only a root that vanished or came back is noticed.
+#[cfg(not(unix))]
+fn identity(root: &Path) -> Option<Identity> {
+    fs::metadata(root).ok().map(|_| Identity {
+        device: 0,
+        inode: 0,
+    })
 }
 
 fn limits(max_files: usize) -> SourceCodeGraphLimits {
@@ -282,29 +348,33 @@ const fn skip_reason(skip: CrawlSkip) -> Option<SkipReason> {
 impl Worker {
     fn start(
         shared: Arc<Shared>,
-        commands: Receiver<Command>,
+        channels: Channels,
         max_files: usize,
         debounce: Duration,
     ) -> Self {
         let limits = limits(max_files);
-        let (internal_sender, internal) = flume::unbounded();
         let mut worker = Self {
-            commands,
-            internal,
-            internal_sender,
+            commands: channels.commands,
+            internal: channels.internal,
+            internal_sender: channels.internal_sender,
+            builds: channels.builds,
             runtime: None,
             files: None,
             limits,
             debounce,
             index: Index::new(limits.ingest),
             watch: None,
+            identity: identity(&shared.root),
+            identity_checked: Instant::now(),
             state: IndexState::Indexing,
             failure: None,
             crawl: None,
+            recrawl: false,
             crawl_truncated: false,
             disk_changed_at: None,
             building: false,
-            waiters: HashMap::new(),
+            rebuild: false,
+            waiters: Vec::new(),
             reported: HashMap::new(),
             subscribers: Vec::new(),
             seq: 0,
@@ -335,6 +405,10 @@ impl Worker {
                 Some(Message::Stop) => break,
                 None => {}
             }
+            while let Ok(command) = self.commands.try_recv() {
+                self.handle(command);
+            }
+            self.check_identity();
             self.drain_watch();
             self.index_batch();
             self.schedule_build();
@@ -422,8 +496,8 @@ impl Worker {
                     self.clear(scope.clone(), path);
                 }
             }
-            Command::Snapshot { owner, wait, reply } => {
-                let _ = reply.send(self.snapshot(owner.as_ref(), wait));
+            Command::View { owner, wait, reply } => {
+                let _ = reply.send(self.view(owner.as_ref(), wait));
             }
             Command::Subscribe {
                 owner,
@@ -457,10 +531,7 @@ impl Worker {
     fn absorb(&mut self, internal: Internal) {
         match internal {
             Internal::Crawled(crawled) => self.crawled(crawled),
-            Internal::Built {
-                requested,
-                snapshot,
-            } => {
+            Internal::Built(snapshot) => {
                 self.building = false;
                 self.index.adopt(Arc::clone(&snapshot));
                 let newer = self
@@ -469,20 +540,16 @@ impl Worker {
                     .load()
                     .as_ref()
                     .is_none_or(|published| published.generation() < snapshot.generation());
-                if snapshot.owner().is_none() && newer {
+                if newer {
                     self.shared.published.store(Some(Arc::clone(&snapshot)));
                 }
-                if let Some(waiters) = self.waiters.get_mut(&requested) {
-                    waiters.retain(|waiter| {
-                        if snapshot.generation() < waiter.wanted {
-                            return true;
-                        }
-                        if let Some(reply) = &waiter.reply {
-                            let _ = reply.send(Arc::clone(&snapshot));
-                        }
-                        false
-                    });
-                }
+                self.waiters.retain(|waiter| {
+                    if snapshot.generation() < waiter.wanted {
+                        return true;
+                    }
+                    let _ = waiter.reply.send(Arc::clone(&snapshot));
+                    false
+                });
             }
         }
     }
@@ -502,24 +569,31 @@ impl Worker {
         })
     }
 
-    fn snapshot(&mut self, owner: Option<&OverlayOwner>, wait: bool) -> SnapshotReply {
-        let view = self.index.view_owner(owner);
-        let last = self.index.last_snapshot(view.as_ref());
+    /// What `owner` sees. A failed root answers at once from what it has, since no rebuild will
+    /// come.
+    fn view(&mut self, owner: Option<&OverlayOwner>, wait: bool) -> ViewReply {
+        let last = self.index.last_snapshot();
+        let generation = self.index.generation();
         let current = self.state == IndexState::Ready
             && last
                 .as_ref()
-                .is_some_and(|snapshot| self.index.is_current(snapshot, view.as_ref()));
-        if current {
-            return SnapshotReply { last, fresh: None };
-        }
-        let (reply, fresh) = flume::bounded(1);
-        self.waiters.entry(view).or_default().push(Waiter {
-            wanted: self.index.generation(),
-            reply: wait.then_some(reply),
+                .is_some_and(|snapshot| self.index.is_current(snapshot));
+        let waits = wait && !current && self.state != IndexState::Failed;
+        let fresh = waits.then(|| {
+            let (reply, fresh) = flume::bounded(1);
+            self.waiters.push(Waiter {
+                wanted: generation,
+                reply,
+            });
+            fresh
         });
-        SnapshotReply {
+        self.rebuild |= !current && !waits;
+        ViewReply {
             last,
-            fresh: Some(fresh),
+            overlays: self.index.overlays(owner),
+            generation,
+            stale: !current,
+            fresh,
         }
     }
 
@@ -552,6 +626,7 @@ impl Worker {
                     self.state = IndexState::Failed;
                     self.failure = Some(failure);
                 }
+                self.recrawl_if_pending();
                 return;
             }
         };
@@ -610,6 +685,7 @@ impl Worker {
         }
         self.crawl_truncated = crawl.truncated;
         self.state = IndexState::Ready;
+        self.failure = None;
         info!(
             root = %self.shared.root.display(),
             indexed = self.index.coverage().indexed,
@@ -617,6 +693,56 @@ impl Worker {
             crawl_ms = crawl.started.elapsed().as_millis() as u64,
             "code intel index ready"
         );
+        self.recrawl_if_pending();
+    }
+
+    fn recrawl_if_pending(&mut self) {
+        if mem::take(&mut self.recrawl) {
+            self.start_crawl();
+        }
+    }
+
+    /// Crawls again now, or once the running crawl settles, since it may already have passed
+    /// what changed.
+    fn recrawl(&mut self) {
+        if self.crawl.is_some() {
+            self.recrawl = true;
+        } else {
+            self.start_crawl();
+        }
+    }
+
+    /// Starts over when the root was deleted and made again, or came back after it vanished: the
+    /// watch and the open directory follow the old one.
+    fn check_identity(&mut self) {
+        if self.identity_checked.elapsed() < IDENTITY_POLL {
+            return;
+        }
+        self.identity_checked = Instant::now();
+        let identity = identity(&self.shared.root);
+        if identity == self.identity {
+            return;
+        }
+        info!(root = %self.shared.root.display(), present = identity.is_some(), "code intel root replaced");
+        self.identity = identity;
+        self.watch = None;
+        if identity.is_none() {
+            return;
+        }
+        if let Some(runtime) = &self.runtime {
+            match runtime.block_on(FileToolGroup::new(
+                &self.shared.root,
+                false,
+                Some(filesystem_limits(&self.limits)),
+            )) {
+                Ok(files) => self.files = Some(Arc::new(files)),
+                Err(error) => {
+                    warn!(root = %self.shared.root.display(), %error, "code intel could not reopen the root")
+                }
+            }
+        }
+        self.watch = Watch::start_with_ignored(&self.shared.root, false, Reach::Tree);
+        self.recrawl();
     }
 
     fn drain_watch(&mut self) {
@@ -624,8 +750,8 @@ impl Worker {
             return;
         };
         let changes = watch.drain();
-        if changes.overflow && self.crawl.is_none() {
-            self.start_crawl();
+        if changes.overflow {
+            self.recrawl();
         }
         let paths: Vec<String> = changes
             .files
@@ -802,40 +928,19 @@ impl Worker {
     }
 
     fn schedule_build(&mut self) {
+        self.waiters
+            .retain(|waiter| !waiter.reply.is_disconnected());
         if self.building || self.state != IndexState::Ready {
             return;
         }
-        self.waiters.retain(|_, waiters| {
-            waiters.retain(|waiter| {
-                waiter
-                    .reply
-                    .as_ref()
-                    .is_none_or(|reply| !reply.is_disconnected())
-            });
-            !waiters.is_empty()
-        });
-        let requested = match self.waiters.keys().next() {
-            Some(owner) => owner.clone(),
-            None if self.disk_due() => None,
-            None => return,
-        };
-        let job = self.index.snapshot_job(requested.as_ref());
-        if job.owner().is_none() {
-            self.disk_changed_at = None;
+        if self.waiters.is_empty() && !self.rebuild && !self.disk_due() {
+            return;
         }
-        let sender = self.internal_sender.clone();
-        let spawned = thread::Builder::new()
-            .name(BUILD_THREAD_NAME.to_owned())
-            .spawn(move || {
-                let snapshot = Arc::new(job.build());
-                let _ = sender.send(Internal::Built {
-                    requested,
-                    snapshot,
-                });
-            });
-        match spawned {
-            Ok(_) => self.building = true,
-            Err(error) => warn!(%error, "code intel could not start a snapshot build"),
+        self.rebuild = false;
+        self.disk_changed_at = None;
+        match self.builds.send(self.index.snapshot_job()) {
+            Ok(()) => self.building = true,
+            Err(_) => warn!("code intel lost its snapshot build thread"),
         }
     }
 
@@ -859,5 +964,89 @@ impl Worker {
         }
         self.shared.status.store(Arc::new(status.clone()));
         self.emit(&Scope::Disk, |_| Event::Status(status.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(60);
+    const MAX_FILES: usize = 100;
+    const NEVER: Duration = Duration::from_secs(3600);
+    const LIB: &str = "lib.rs";
+    const SOURCE: &str = "pub fn alpha() {}\n";
+
+    fn project() -> TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(LIB), SOURCE).unwrap();
+        root
+    }
+
+    /// A worker that is driven by the test rather than by its own loop.
+    fn worker(root: &Path) -> Worker {
+        let shared = Arc::new(Shared {
+            root: fs::canonicalize(root).unwrap(),
+            status: ArcSwap::from_pointee(Status::default()),
+            published: ArcSwapOption::empty(),
+        });
+        let (internal_sender, internal) = flume::unbounded();
+        let channels = Channels {
+            commands: flume::unbounded().1,
+            internal,
+            internal_sender,
+            builds: flume::unbounded().0,
+        };
+        Worker::start(shared, channels, MAX_FILES, NEVER)
+    }
+
+    fn settle(worker: &mut Worker) {
+        let crawled = worker.internal.recv_timeout(WAIT).unwrap();
+        worker.absorb(crawled);
+        while worker.state != IndexState::Ready {
+            worker.index_batch();
+        }
+    }
+
+    #[test]
+    fn an_overflow_during_a_crawl_crawls_again_once_it_settles() {
+        let dir = project();
+        let mut worker = worker(dir.path());
+        worker.recrawl();
+        assert!(worker.recrawl);
+
+        settle(&mut worker);
+        assert_eq!(worker.index.coverage().indexed, 1);
+        assert!(!worker.recrawl);
+        assert!(
+            worker
+                .crawl
+                .as_ref()
+                .is_some_and(|crawl| crawl.listed.is_none())
+        );
+    }
+
+    #[test]
+    fn a_failed_root_answers_at_once_and_keeps_no_waiter() {
+        let dir = project();
+        let mut worker = worker(dir.path());
+        worker.state = IndexState::Failed;
+        let reply = worker.view(None, true);
+        assert!(reply.fresh.is_none());
+        assert!(reply.stale);
+        assert!(worker.waiters.is_empty());
+    }
+
+    #[test]
+    fn a_waiter_that_gave_up_is_dropped_before_the_crawl_ends() {
+        let dir = project();
+        let mut worker = worker(dir.path());
+        let reply = worker.view(None, true);
+        assert_eq!(worker.waiters.len(), 1);
+        drop(reply);
+        worker.schedule_build();
+        assert!(worker.waiters.is_empty());
     }
 }

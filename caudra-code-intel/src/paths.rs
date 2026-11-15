@@ -7,7 +7,7 @@ use std::{
 
 /// `path` relative to `root`, which is canonical. A path whose parent is spelled through a symlink
 /// is resolved through its parent, so a deleted file still maps.
-pub(crate) fn relative_to(root: &Path, path: &Path) -> Option<String> {
+pub fn relative_to(root: &Path, path: &Path) -> Option<String> {
     if !path.is_absolute() {
         return normal(path);
     }

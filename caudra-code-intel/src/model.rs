@@ -103,8 +103,10 @@ pub enum Freshness {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answer {
     pub response: Result<Response, ProviderError>,
-    /// The index generation the answering snapshot reflects.
+    /// The index generation the answer reflects.
     pub generation: u64,
+    /// The revision of the query file's overlay the answer read, `None` for the bytes on disk.
+    pub revision: Option<u64>,
     /// The answer predates changes the index already holds.
     pub stale: bool,
     pub coverage: Coverage,
