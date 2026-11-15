@@ -1,7 +1,7 @@
-//! Native protocol v2 is frozen: each crate's `wire-v2.json` holds one sample of every
-//! variant of every type it puts on the native wire, and each must read back as it is
-//! written. Any wire change moves [`NATIVE_PROTOCOL_VERSION`] and records the new version's
-//! samples beside these, and the tests fail until it does.
+//! Each crate's `wire-v1.json` holds one sample of every variant of every type it puts on the
+//! native wire, and each must read back as it is written. Until a release ships the native
+//! channel, a wire change updates these samples in place. From then on it moves
+//! [`NATIVE_PROTOCOL_VERSION`] and records the new version's samples beside these.
 
 use std::collections::BTreeSet;
 
@@ -12,9 +12,8 @@ use serde_json::Value;
 use super::NATIVE_PROTOCOL_VERSION;
 
 /// The version the recorded samples are of.
-pub const FROZEN_VERSION: u32 = 2;
-pub const MOVE_THE_VERSION: &str =
-    "the native v2 wire changed: move NATIVE_PROTOCOL_VERSION and record its samples";
+pub const FROZEN_VERSION: u32 = 1;
+pub const MOVE_THE_VERSION: &str = "the native v1 wire changed: update its samples, or move NATIVE_PROTOCOL_VERSION once a release shipped it";
 
 /// Fails once [`NATIVE_PROTOCOL_VERSION`] moved past the recorded samples.
 pub fn assert_frozen_version() {
@@ -80,7 +79,7 @@ mod tests {
     use super::super::{WireEvent, WireFrame};
     use super::*;
 
-    const FROZEN: &str = include_str!("wire-v2.json");
+    const FROZEN: &str = include_str!("wire-v1.json");
     const RETIRED_HOST_SECTIONS: &str =
         r#"{"queue_generation": 7, "task_epoch": 3, "btw_ready": true}"#;
     const RETIRED_PEER_SECTION: &str = r#"{"peer": {"registration": {"session_id": "CgvcNK4trPyzzTFvaHx9k",
