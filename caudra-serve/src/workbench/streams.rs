@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::git::{self, StatusReply};
+use super::intel;
 use super::{Access, ApiError, run, watch_reach};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
 use crate::auth::Principal;
@@ -42,13 +43,14 @@ const MAX_WATCH_PATHS: usize = 1000;
 const MAX_QUERY_BYTES: usize = 4096;
 const WATCH_UNAVAILABLE: &str = "The filesystem watcher could not start";
 
-type Socket = WebSocketStream<TokioIo<Upgraded>>;
+pub(super) type Socket = WebSocketStream<TokioIo<Upgraded>>;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum StreamKind {
     Search,
     Watch,
+    Intel,
 }
 
 impl StreamKind {
@@ -58,6 +60,7 @@ impl StreamKind {
             match self {
                 Self::Search => "search",
                 Self::Watch => "watch",
+                Self::Intel => "intel",
             }
         )
     }
@@ -139,6 +142,9 @@ pub(super) async fn ticket(
     Path((id, kind)): Path<(String, StreamKind)>,
     Extension(holder): Extension<Principal>,
 ) -> Result<Json<TicketReply>, ApiError> {
+    if matches!(kind, StreamKind::Intel) {
+        state.projects.intel.enabled()?;
+    }
     run(Arc::clone(&state), id.clone(), Access::Read, |_, _| Ok(())).await?;
     let ticket = state
         .auth
@@ -153,10 +159,19 @@ pub(super) async fn connect(
     Query(query): Query<WatchQuery>,
     mut request: Request,
 ) -> Response {
+    if matches!(kind, StreamKind::Intel)
+        && let Err(error) = state.projects.intel.enabled()
+    {
+        return error.into_response();
+    }
+    let mut holder = None;
     let accepted = match accept(&mut request, &HANDSHAKE, |ticket| {
-        state
-            .auth
-            .redeem_workbench_ticket(ticket, &kind.scope(&id), Instant::now())
+        let (principal, closed) =
+            state
+                .auth
+                .redeem_workbench_connection(ticket, &kind.scope(&id), Instant::now())?;
+        holder = Some(principal);
+        Some(closed)
     }) {
         Ok(accepted) => accepted,
         Err(refusal) => return *refusal,
@@ -173,12 +188,20 @@ pub(super) async fn connect(
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
     let closed = accepted.closed;
+    let Some(holder) = holder else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     task::spawn(async move {
         if let Ok(upgraded) = accepted.upgrading.await {
+            let (input_limit, frame_limit) = if matches!(kind, StreamKind::Intel) {
+                (intel::MAX_INPUT, intel::MAX_FRAME)
+            } else {
+                (MAX_INPUT, MAX_FRAME)
+            };
             let config = WebSocketConfig::default()
-                .max_message_size(Some(MAX_INPUT))
-                .max_frame_size(Some(MAX_INPUT))
-                .max_write_buffer_size(MAX_FRAME * 2);
+                .max_message_size(Some(input_limit))
+                .max_frame_size(Some(input_limit))
+                .max_write_buffer_size(frame_limit * 2);
             let mut socket = WebSocketStream::from_raw_socket(
                 TokioIo::new(upgraded),
                 Role::Server,
@@ -188,7 +211,13 @@ pub(super) async fn connect(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = serve(&mut socket, &state, &id, kind, root, query) => (),
+                _ = async {
+                    if matches!(kind, StreamKind::Intel) {
+                        intel::stream::serve(&mut socket, &state, &id, holder, closed.clone()).await;
+                    } else {
+                        serve(&mut socket, &state, &id, kind, root, query).await;
+                    }
+                } => (),
             }
         }
         drop(slot);
@@ -214,6 +243,7 @@ async fn serve(
     match kind {
         StreamKind::Search => search(socket, state, id).await,
         StreamKind::Watch => watch(socket, state, id, root, query.include_ignored).await,
+        StreamKind::Intel => (),
     }
 }
 

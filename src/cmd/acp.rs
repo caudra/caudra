@@ -18,8 +18,8 @@ use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::ForkedSession;
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
-    BrowserConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig, WorktreesConfig,
-    load_permissions,
+    BrowserConfig, CodeIntelConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig,
+    WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
@@ -286,6 +286,7 @@ pub(super) struct Served {
     /// Whom `caudra serve` answers besides its own addresses.
     pub serve: ServeConfig,
     pub browser: BrowserConfig,
+    pub code_intel: CodeIntelConfig,
     /// What a hub may do here, for `caudra node`.
     pub link: LinkConfig,
     pub forks: HostForks,
@@ -414,6 +415,7 @@ pub(super) fn prepare(
         },
         serve: config.serve,
         browser: config.agent.browser.clone(),
+        code_intel: config.agent.code_intel.clone(),
         link: config.link,
         forks,
     })

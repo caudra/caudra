@@ -281,6 +281,7 @@ fn components(path: &str, windows: bool) -> Option<Vec<&str>> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::LinkService;
     use caudra_link::control::ProcessKind;
     use test_case::test_case;
 
@@ -292,6 +293,34 @@ mod tests {
 
     const ROOT: &str = "/work/project";
     const TERMINAL: &str = "terminal";
+
+    #[test_case("status", false; "intel_status_read")]
+    #[test_case("definition", false; "intel_definition_read")]
+    #[test_case("ticket", true; "intel_ticket_mutation")]
+    #[test_case("connect", true; "intel_upgrade_mutation")]
+    fn intel_is_a_workbench_service_and_respects_pause(operation: &str, mutation: bool) {
+        let selection =
+            Selection::default().for_http(&format!("/worktrees/tree/intel/{operation}"), mutation);
+        assert_eq!(selection.service, Some(LinkService::Workbench));
+        let policy = PolicyView {
+            revision: 1,
+            paused: true,
+            allow_new_sessions: false,
+            roots: vec![ROOT.to_owned()],
+            max_permission_mode: String::new(),
+            services: [LinkService::Workbench.name().to_owned()].into(),
+        };
+        assert_eq!(
+            selection.reason(&policy),
+            mutation.then(|| CONTROL_PAUSED.to_owned())
+        );
+        let denied = PolicyView {
+            paused: false,
+            services: Default::default(),
+            ..policy
+        };
+        assert!(selection.reason(&denied).is_some());
+    }
 
     #[test_case(false; "one_candidate")]
     #[test_case(true; "several_candidates")]

@@ -86,6 +86,9 @@ use crate::test_server::{
 };
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
+const INTEL_SOURCE: &str = "intel.rs";
+const INTEL_TEXT: &str = "fn linked_symbol() {}\n";
+
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
 const WAIT: Duration = Duration::from_secs(20);
@@ -954,6 +957,29 @@ fn paired_node_lists_and_adds_projects_through_the_hub() {
         projects[0][WORKTREES_FIELD][0][ID_FIELD],
         Value::from(worktree)
     );
+}
+
+#[test_case((); "intel_node_instance_route")]
+fn paired_node_serves_intel_for_the_selected_instance(_: ()) {
+    let linked = Linked::start(Arc::default());
+    let worktree = linked.add_project();
+    fs::write(
+        linked
+            .node
+            .root()
+            .join(PROJECT_DIRECTORY)
+            .join(INTEL_SOURCE),
+        INTEL_TEXT,
+    )
+    .unwrap();
+    let path = linked.path(&format!(
+        "/worktrees/{worktree}/intel/document-symbols?path={INTEL_SOURCE}&instance={}",
+        linked.node.instance
+    ));
+    let reply = linked.rig.send(Method::GET, &path, None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let reply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(reply["result"][0]["name"], "linked_symbol");
 }
 
 #[test]
