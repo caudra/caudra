@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use workcell_source_code_graph::{
-    ByteSpan, Definition, FileId, NodeId, ReferenceKind, Resolution, ResolutionTier,
+    ByteSpan, Definition, FileId, Language, NodeId, ReferenceKind, Resolution, ResolutionTier,
     SyntaxErrorKind, subtokens,
 };
 
@@ -19,6 +19,7 @@ use crate::{
     },
     position::{Position, PositionEncoding},
     snapshot::{FileView, Snapshot},
+    view::View,
 };
 
 const SYNTAX_SOURCE: &str = "syntax";
@@ -134,22 +135,7 @@ pub fn highlights(
 ) -> Vec<Highlight> {
     let offset = view.line_index.offset(position, encoding);
     let facts = &view.facts;
-    let name = facts
-        .definitions
-        .iter()
-        .filter(|definition| holds(definition.name_span, offset))
-        .min_by_key(|definition| definition.name_span.len())
-        .map(|definition| definition.name.as_str())
-        .or_else(|| {
-            facts
-                .references
-                .iter()
-                .filter(|reference| holds(reference.name_span, offset))
-                .min_by_key(|reference| reference.name_span.len())
-                .map(|reference| reference.name.as_str())
-        })
-        .or_else(|| word_at(&view.text, offset).map(|span| &view.text[span.start..span.end]));
-    let Some(name) = name else {
+    let Some((name, _)) = name_at(view, offset) else {
         return Vec::new();
     };
 
@@ -179,13 +165,36 @@ pub fn highlights(
         .collect()
 }
 
+/// The name at `offset` in `file` and the qualifier it is spelled with: a definition's name, else
+/// a reference's, else the identifier there.
+pub(crate) fn name_at(file: &FileView, offset: usize) -> Option<(&str, Option<&str>)> {
+    let facts = &file.facts;
+    if let Some(definition) = facts
+        .definitions
+        .iter()
+        .filter(|definition| holds(definition.name_span, offset))
+        .min_by_key(|definition| definition.name_span.len())
+    {
+        return Some((&definition.name, None));
+    }
+    if let Some(reference) = facts
+        .references
+        .iter()
+        .filter(|reference| holds(reference.name_span, offset))
+        .min_by_key(|reference| reference.name_span.len())
+    {
+        return Some((&reference.name, reference.qualifier.as_deref()));
+    }
+    word_at(&file.text, offset).map(|span| (&file.text[span.start..span.end], None))
+}
+
 /// Names that start with the word before `position`: this file's definitions first, then names
-/// this file uses or imports, then definitions elsewhere in `snapshot` once a prefix is typed. A
+/// this file uses or imports, then definitions elsewhere in `workspace` once a prefix is typed. A
 /// prefix match on known names, never a type-aware member list.
 #[must_use]
 pub fn completion<'a>(
     view: &'a FileView,
-    snapshot: Option<&'a Snapshot>,
+    workspace: Option<&'a View>,
     position: Position,
     encoding: PositionEncoding,
     limit: usize,
@@ -228,13 +237,30 @@ pub fn completion<'a>(
             detail: None,
         });
     }
-    if let Some(snapshot) = snapshot.filter(|_| !prefix.is_empty()) {
-        let facts = snapshot.facts();
-        let others = facts.files.iter().filter(|file| {
-            *file.path != *view.path && file.language.compatible_with(view.language)
+    if let Some(workspace) = workspace.filter(|_| !prefix.is_empty()) {
+        let elsewhere = |path: &str, language: Language| {
+            *path != *view.path && language.compatible_with(view.language)
+        };
+        let facts = workspace.disk().facts();
+        let on_disk = facts.files.iter().filter(|file| {
+            elsewhere(&file.path, file.language) && workspace.overlay(&file.path).is_none()
         });
-        for file in others {
+        for file in on_disk {
             for definition in facts.definitions_in(file.id) {
+                offer(Candidate {
+                    source: CompletionSource::Workspace,
+                    name: &definition.name,
+                    kind: Some(definition.kind.into()),
+                    detail: definition.signature.as_ref(),
+                });
+            }
+        }
+        let overlays = workspace
+            .overlays()
+            .iter()
+            .filter(|overlay| elsewhere(&overlay.path, overlay.language));
+        for overlay in overlays {
+            for definition in &overlay.facts.definitions {
                 offer(Candidate {
                     source: CompletionSource::Workspace,
                     name: &definition.name,
@@ -281,10 +307,10 @@ struct Candidate<'a> {
 }
 
 /// Definitions whose names match `query`: exact, prefix, substring, subtokens in order, then any
-/// subsequence, each tier ordered by rank when one is already computed and by name otherwise.
+/// subsequence, each tier ordered by name, then path and position.
 #[must_use]
 pub fn workspace_symbols(
-    snapshot: &Snapshot,
+    workspace: &View,
     query: &str,
     limit: usize,
     encoding: PositionEncoding,
@@ -292,34 +318,42 @@ pub fn workspace_symbols(
     let query = query.trim().to_lowercase();
     let query_tokens = subtokens(&query);
     let compact: String = query_tokens.concat();
-    let ranking = snapshot.ranking_if_ready();
-    let score = |node: NodeId| {
-        ranking
-            .and_then(|ranking| ranking.scores.get(node as usize))
-            .copied()
-            .unwrap_or_default()
-    };
-
-    let mut matched: Vec<(u8, &Definition)> = snapshot
+    let disk = workspace.disk().as_ref();
+    let overlaid = (!workspace.overlays().is_empty()).then(|| workspace.overlaid());
+    let on_disk = disk
         .facts()
         .definitions
         .iter()
-        .filter_map(|definition| {
+        .filter(|definition| workspace.overlay(disk.path(definition.file)).is_none())
+        .map(|definition| (disk, definition));
+    let in_overlays = overlaid.iter().flat_map(|snapshot| {
+        snapshot
+            .facts()
+            .definitions
+            .iter()
+            .map(move |definition| (snapshot, definition))
+    });
+
+    let mut matched: Vec<(u8, &Snapshot, &Definition)> = on_disk
+        .chain(in_overlays)
+        .filter_map(|(snapshot, definition)| {
             match_tier(&definition.name, &query, &compact, &query_tokens)
-                .map(|tier| (tier, definition))
+                .map(|tier| (tier, snapshot, definition))
         })
         .collect();
-    matched.sort_by(|(left_tier, left), (right_tier, right)| {
-        left_tier
-            .cmp(right_tier)
-            .then_with(|| score(right.node).total_cmp(&score(left.node)))
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.node.cmp(&right.node))
-    });
+    matched.sort_by(
+        |(left_tier, left_in, left), (right_tier, right_in, right)| {
+            left_tier
+                .cmp(right_tier)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left_in.path(left.file).cmp(right_in.path(right.file)))
+                .then_with(|| left.span.start.cmp(&right.span.start))
+        },
+    );
     matched
         .into_iter()
         .take(limit)
-        .map(|(_, definition)| symbol(snapshot, definition, Exactness::Exact, encoding))
+        .map(|(_, snapshot, definition)| symbol(snapshot, definition, Exactness::Exact, encoding))
         .collect()
 }
 
@@ -806,8 +840,10 @@ mod tests {
     use super::*;
     use crate::{
         index::Index,
-        model::OverlayOwner,
+        model::{OverlayOwner, QueryContext},
         position::{LineIndex, Range},
+        provider::{Query, Request, Response, answer},
+        view::Reach,
     };
 
     const UTF16: PositionEncoding = PositionEncoding::Utf16;
@@ -832,7 +868,7 @@ mod tests {
     }
 
     fn rust_tree() -> Arc<Snapshot> {
-        index(&[(LIB, LIB_SOURCE), (UTIL, UTIL_SOURCE)]).snapshot(None)
+        index(&[(LIB, LIB_SOURCE), (UTIL, UTIL_SOURCE)]).snapshot()
     }
 
     /// The position of the `occurrence`th `needle` in `text`, `shift` bytes into it.
@@ -843,6 +879,23 @@ mod tests {
             .map(|(offset, _)| offset)
             .unwrap_or_else(|| panic!("{needle} #{occurrence} not in text"));
         LineIndex::new(text).position(offset + shift, UTF16)
+    }
+
+    fn definition_in(view: &View, path: &str, position: Position) -> Vec<Symbol> {
+        let request = Request {
+            context: QueryContext {
+                owner: None,
+                encoding: UTF16,
+            },
+            query: Query::Definition {
+                path: path.to_owned(),
+                position,
+            },
+        };
+        match answer(view, &request) {
+            Ok(Response::Definition(found)) => found,
+            other => panic!("expected definitions: {other:?}"),
+        }
     }
 
     fn names_and_paths(symbols: &[Symbol]) -> Vec<(&str, &str)> {
@@ -878,8 +931,7 @@ mod tests {
 
     #[test]
     fn definition_crosses_typescript_files() {
-        let snapshot =
-            index(&[(GREETER, GREETER_SOURCE), (MAIN_TS, MAIN_TS_SOURCE)]).snapshot(None);
+        let snapshot = index(&[(GREETER, GREETER_SOURCE), (MAIN_TS, MAIN_TS_SOURCE)]).snapshot();
         let found = definition(
             &snapshot,
             MAIN_TS,
@@ -892,7 +944,7 @@ mod tests {
     #[test]
     fn unknown_name_falls_back_to_spelling() {
         let source = "fn caller() {\n    let value = helper;\n}\n";
-        let snapshot = index(&[(LIB, source), (UTIL, UTIL_SOURCE)]).snapshot(None);
+        let snapshot = index(&[(LIB, source), (UTIL, UTIL_SOURCE)]).snapshot();
         let found = definition(&snapshot, LIB, at(source, "helper", 0, 1), UTF16);
         assert_eq!(names_and_paths(&found), [("helper", UTIL)]);
     }
@@ -974,7 +1026,7 @@ mod tests {
         );
 
         let broken = "fn main() {\n    let x = 1\n}\n";
-        let snapshot = index(&[(LIB, broken)]).snapshot(None);
+        let snapshot = index(&[(LIB, broken)]).snapshot();
         let hovered = hover(&snapshot, LIB, Position::new(1, 13), UTF16).unwrap();
         assert_eq!(hovered.diagnostics[0].message, MISSING_SEMICOLON);
     }
@@ -1011,11 +1063,11 @@ mod tests {
         let mut index = index(&[("src/other.rs", other), (LIB, "")]);
         let owner = OverlayOwner("editor".to_owned());
         index.open(&owner, LIB, draft, 1).unwrap();
-        let snapshot = index.snapshot(Some(&owner));
+        let workspace = index.view(Some(&owner));
         let view = index.file(LIB, Some(&owner)).unwrap();
         let position = at(draft, "alp\n", 0, 3);
 
-        let list = completion(&view, Some(&snapshot), position, UTF16, 10);
+        let list = completion(&view, Some(&workspace), position, UTF16, 10);
         let labels: Vec<(&str, CompletionSource)> = list
             .items
             .iter()
@@ -1037,9 +1089,9 @@ mod tests {
             }
         );
         assert!(!list.incomplete);
-        assert!(completion(&view, Some(&snapshot), position, UTF16, 1).incomplete);
+        assert!(completion(&view, Some(&workspace), position, UTF16, 1).incomplete);
 
-        let untyped = completion(&view, Some(&snapshot), Position::new(3, 4), UTF16, 10);
+        let untyped = completion(&view, Some(&workspace), Position::new(3, 4), UTF16, 10);
         assert!(!untyped.items.is_empty());
         assert!(
             untyped
@@ -1060,21 +1112,80 @@ mod tests {
             .unwrap();
         let position = at(caller, "drafted", 0, 1);
 
-        let mine = definition(
-            &index.snapshot(Some(&author)),
-            "src/caller.rs",
-            position,
-            UTF16,
-        );
+        let mine = definition_in(&index.view(Some(&author)), "src/caller.rs", position);
         assert_eq!(names_and_paths(&mine), [("drafted", UTIL)]);
         assert_eq!(mine[0].selection_range.start, Position::new(2, 7));
-        let theirs = definition(
-            &index.snapshot(Some(&reader)),
-            "src/caller.rs",
-            position,
-            UTF16,
-        );
+        let theirs = definition_in(&index.view(Some(&reader)), "src/caller.rs", position);
         assert!(theirs.is_empty());
+    }
+
+    #[test]
+    fn a_draft_resolves_names_in_itself_and_on_disk_from_a_focused_snapshot() {
+        let draft = "use crate::util::helper;\n\nfn drafted() {}\n\nfn caller() {\n    drafted();\n    helper(1);\n}\n";
+        let mut index = index(&[
+            (LIB, ""),
+            (UTIL, UTIL_SOURCE),
+            ("src/unrelated.rs", "pub fn unrelated() {}\n"),
+        ]);
+        let author = OverlayOwner("author".to_owned());
+        index.open(&author, LIB, draft, 1).unwrap();
+        let view = index.view(Some(&author));
+
+        let own = definition_in(&view, LIB, at(draft, "drafted()", 1, 1));
+        assert_eq!(names_and_paths(&own), [("drafted", LIB)]);
+        assert_ne!(own[0].exactness, Exactness::NameOnly);
+        let elsewhere = definition_in(&view, LIB, at(draft, "helper(1)", 0, 1));
+        assert_eq!(names_and_paths(&elsewhere), [("helper", UTIL)]);
+
+        let offset = LineIndex::new(draft).offset(at(draft, "helper(1)", 0, 1), UTF16);
+        let focused = view.focus(LIB, offset, Reach::Definitions).unwrap();
+        let paths: Vec<&str> = focused
+            .facts()
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(paths, [LIB, UTIL]);
+        assert!(Arc::ptr_eq(view.disk(), &index.snapshot()));
+    }
+
+    #[test]
+    fn references_from_a_draft_include_its_own_uses_and_the_disks() {
+        let draft =
+            "pub fn helper(value: i32) -> i32 {\n    value\n}\n\nfn again() {\n    helper(2);\n}\n";
+        let mut index = index(&[(LIB, LIB_SOURCE), (UTIL, UTIL_SOURCE)]);
+        let author = OverlayOwner("author".to_owned());
+        index.open(&author, UTIL, draft, 1).unwrap();
+        let request = Request {
+            context: QueryContext {
+                owner: Some(author.clone()),
+                encoding: UTF16,
+            },
+            query: Query::References {
+                path: UTIL.to_owned(),
+                position: at(draft, "helper", 0, 0),
+                include_declaration: true,
+            },
+        };
+        let Ok(Response::References(found)) = answer(&index.view(Some(&author)), &request) else {
+            panic!("expected references");
+        };
+        let lines: Vec<(&str, u32)> = found
+            .iter()
+            .map(|location| (location.path.as_str(), location.range.start.line))
+            .collect();
+        assert_eq!(lines, [(LIB, 1), (LIB, 4), (UTIL, 0), (UTIL, 5)]);
+    }
+
+    #[test]
+    fn workspace_symbols_read_drafts_over_the_disk() {
+        let mut index = index(&[(LIB, LIB_SOURCE), (UTIL, UTIL_SOURCE)]);
+        let author = OverlayOwner("author".to_owned());
+        index
+            .open(&author, UTIL, "pub fn helper_renamed() {}\n", 1)
+            .unwrap();
+        let found = workspace_symbols(&index.view(Some(&author)), "helper", 10, UTF16);
+        assert_eq!(names_and_paths(&found), [("helper_renamed", UTIL)]);
     }
 
     #[test]
@@ -1106,8 +1217,12 @@ mod tests {
     #[test_case("ad on", &["add_one"] ; "subtokens")]
     #[test_case("cntr", &["Counter"] ; "subsequence")]
     fn workspace_symbols_match_by_tier(query: &str, expected: &[&str]) {
-        let snapshot = rust_tree();
-        let found = workspace_symbols(&snapshot, query, 10, UTF16);
+        let found = workspace_symbols(
+            &index(&[(LIB, LIB_SOURCE), (UTIL, UTIL_SOURCE)]).view(None),
+            query,
+            10,
+            UTF16,
+        );
         let names: Vec<&str> = found.iter().map(|symbol| symbol.name.as_str()).collect();
         assert_eq!(&names[..expected.len()], expected);
     }

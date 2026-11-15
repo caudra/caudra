@@ -9,7 +9,10 @@
 //! What is not acceptable is a false edge that looks like a certain one, so every approximation
 //! here is either bounded by a rule that makes it sound, or disclosed.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use workcell_source_languages::{Language, ReferenceKind, SymbolKind};
 
@@ -430,21 +433,37 @@ impl NameIndex {
     }
 }
 
+/// A set of names read from one fact table, and from the wider tree it was drawn from, if any.
+struct Names(Vec<Arc<HashSet<String>>>);
+
+impl Names {
+    fn layered(own: HashSet<String>, wider: Option<&Self>) -> Self {
+        let mut layers = vec![Arc::new(own)];
+        layers.extend(wider.into_iter().flat_map(|wider| wider.0.iter().cloned()));
+        Self(layers)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|layer| layer.contains(name))
+    }
+}
+
 /// What the tree says about Rust scopes, for the qualified-call and outside-import rules.
 ///
 /// Owns its strings rather than borrowing the facts, so a [`Resolver`] can live beside them.
 struct RustScope {
     /// Every struct, enum, union, alias and trait name, and every `impl` self type.
-    types: HashSet<String>,
+    types: Names,
     /// Inline `mod` names, and every file stem and directory a `.rs` path passes through, with
     /// `-` read as `_` the way Cargo names a crate after its directory.
-    modules: HashSet<String>,
+    modules: Names,
     /// For every name some file's `use` brings in from outside the crate, those files, ascending.
     outside_imports: HashMap<String, Vec<FileId>>,
 }
 
 impl RustScope {
-    fn build(facts: &Facts) -> Self {
+    /// `wider` is the scope of the tree `facts` were drawn from, whose types and modules also count.
+    fn build(facts: &Facts, wider: Option<&Self>) -> Self {
         let is_rust = |file: FileId| {
             facts
                 .file(file)
@@ -485,8 +504,8 @@ impl RustScope {
         }
 
         let mut scope = Self {
-            types,
-            modules,
+            types: Names::layered(types, wider.map(|wider| &wider.types)),
+            modules: Names::layered(modules, wider.map(|wider| &wider.modules)),
             outside_imports: HashMap::new(),
         };
         let mut outside_imports: HashMap<String, Vec<FileId>> = HashMap::new();
@@ -581,7 +600,19 @@ impl Resolver {
     pub fn new(facts: &Facts) -> Self {
         Self {
             names: NameIndex::build(facts),
-            rust: RustScope::build(facts),
+            rust: RustScope::build(facts, None),
+        }
+    }
+
+    /// A resolver for `facts` drawn from part of the tree `tree` resolves: names bind only to
+    /// definitions in `facts`, while Rust types and modules count from the whole tree, so a
+    /// reference resolves as it would there whenever `facts` hold every definition of its name and
+    /// of its qualifier.
+    #[must_use]
+    pub fn within(facts: &Facts, tree: &Self) -> Self {
+        Self {
+            names: NameIndex::build(facts),
+            rust: RustScope::build(facts, Some(&tree.rust)),
         }
     }
 
@@ -1741,6 +1772,31 @@ mod tests {
                 tier: ResolutionTier::SameDirectory,
                 targets: vec![owned(&facts, "Widget", "render")],
                 name_only: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_resolver_within_a_tree_reads_the_trees_modules() {
+        let caller = (
+            "app/src/main.rs",
+            "use my_lib::helper;\nfn caller() { helper(); }",
+        );
+        let helper = ("vendor/helper.rs", "pub fn helper() {}");
+        let (tree, _) = graph_of(&[caller, helper, ("crates/my-lib/src/lib.rs", "")]);
+        let (part, _) = graph_of(&[caller, helper]);
+        let reference = reference_named(&part, caller.0, "helper");
+
+        assert_eq!(
+            Resolver::new(&part).resolve_reference(&part, reference),
+            Resolution::Declined
+        );
+        assert_eq!(
+            Resolver::within(&part, &Resolver::new(&tree)).resolve_reference(&part, reference),
+            Resolution::Bound {
+                tier: ResolutionTier::UniqueGlobal,
+                targets: vec![node(&part, "helper")],
+                name_only: false,
             }
         );
     }

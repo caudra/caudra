@@ -18,7 +18,8 @@ use crate::{
     },
     position::Position,
     query,
-    snapshot::{Snapshot, language_of},
+    snapshot::{FileView, language_of},
+    view::{Reach, View},
 };
 
 /// What one query asks.
@@ -215,20 +216,20 @@ pub trait Provider: Send + Sync {
     fn query(&self, request: Request) -> BoxFuture<'static, Result<Response, ProviderError>>;
 }
 
-/// Where the graph provider gets the snapshot for a query's view. The hub decides whether to wait
-/// for a rebuild or answer from the last snapshot it published.
-pub trait SnapshotSource: Send + Sync {
-    fn snapshot(&self, context: &QueryContext) -> BoxFuture<'static, Option<Arc<Snapshot>>>;
+/// Where the graph provider gets the view a query reads. The hub decides whether to wait for a
+/// rebuild of the disk snapshot or answer from the last one it published.
+pub trait ViewSource: Send + Sync {
+    fn view(&self, context: &QueryContext) -> BoxFuture<'static, Option<Arc<View>>>;
 }
 
-/// The built-in provider: every query answered from a [`Snapshot`].
+/// The built-in provider: every query answered from a [`View`].
 pub struct GraphProvider {
-    source: Arc<dyn SnapshotSource>,
+    source: Arc<dyn ViewSource>,
 }
 
 impl GraphProvider {
     #[must_use]
-    pub fn new(source: Arc<dyn SnapshotSource>) -> Self {
+    pub fn new(source: Arc<dyn ViewSource>) -> Self {
         Self { source }
     }
 }
@@ -245,48 +246,47 @@ impl Provider for GraphProvider {
     fn document_changed(&self, _change: &DocumentChange) {}
 
     fn query(&self, request: Request) -> BoxFuture<'static, Result<Response, ProviderError>> {
-        let snapshot = self.source.snapshot(&request.context);
+        let view = self.source.view(&request.context);
         async move {
-            let snapshot = snapshot.await.ok_or(ProviderError::NotReady)?;
-            answer(&snapshot, &request)
+            let view = view.await.ok_or(ProviderError::NotReady)?;
+            answer(&view, &request)
         }
         .boxed()
     }
 }
 
-/// Answers a request from one snapshot, synchronously.
-pub fn answer(snapshot: &Snapshot, request: &Request) -> Result<Response, ProviderError> {
+/// Answers a request from one view, synchronously. A query about one file reads only that file; a
+/// query that resolves a name reads a snapshot focused on the files that name involves.
+pub fn answer(view: &View, request: &Request) -> Result<Response, ProviderError> {
     let encoding = request.context.encoding;
-    let view = |path: &str| {
-        snapshot
+    let not_indexed = |path: &str| ProviderError::NotIndexed {
+        path: path.to_owned(),
+    };
+    let focus = |path: &str, position: Position, reach: Reach| {
+        let offset = view
             .file(path)
-            .map(|(_, view)| view)
-            .ok_or_else(|| ProviderError::NotIndexed {
-                path: path.to_owned(),
-            })
+            .ok_or_else(|| not_indexed(path))?
+            .line_index
+            .offset(position, encoding);
+        view.focus(path, offset, reach)
+            .ok_or_else(|| not_indexed(path))
     };
     Ok(match &request.query {
-        Query::Diagnostics { path } => {
-            Response::Diagnostics(query::diagnostics(view(path)?, encoding))
-        }
-        Query::DocumentSymbols { path } => {
-            Response::DocumentSymbols(query::document_symbols(view(path)?, encoding))
-        }
         Query::WorkspaceSymbols { query, limit } => {
-            Response::WorkspaceSymbols(query::workspace_symbols(snapshot, query, *limit, encoding))
+            Response::WorkspaceSymbols(query::workspace_symbols(view, query, *limit, encoding))
         }
         Query::Definition { path, position } => {
-            view(path)?;
-            Response::Definition(query::definition(snapshot, path, *position, encoding))
+            let snapshot = focus(path, *position, Reach::Definitions)?;
+            Response::Definition(query::definition(&snapshot, path, *position, encoding))
         }
         Query::References {
             path,
             position,
             include_declaration,
         } => {
-            view(path)?;
+            let snapshot = focus(path, *position, Reach::Uses)?;
             Response::References(query::references(
-                snapshot,
+                &snapshot,
                 path,
                 *position,
                 *include_declaration,
@@ -294,33 +294,56 @@ pub fn answer(snapshot: &Snapshot, request: &Request) -> Result<Response, Provid
             ))
         }
         Query::Hover { path, position } => {
-            view(path)?;
-            Response::Hover(query::hover(snapshot, path, *position, encoding))
-        }
-        Query::Completion {
-            path,
-            position,
-            limit,
-        } => Response::Completion(query::completion(
-            view(path)?,
-            Some(snapshot),
-            *position,
-            encoding,
-            *limit,
-        )),
-        Query::Highlights { path, position } => {
-            Response::Highlights(query::highlights(view(path)?, *position, encoding))
+            let snapshot = focus(path, *position, Reach::Definitions)?;
+            Response::Hover(query::hover(&snapshot, path, *position, encoding))
         }
         Query::CallHierarchy {
             path,
             position,
             direction,
         } => {
-            view(path)?;
+            let snapshot = focus(path, *position, Reach::Calls)?;
             Response::CallHierarchy(query::call_hierarchy(
-                snapshot, path, *position, *direction, encoding,
+                &snapshot, path, *position, *direction, encoding,
             ))
         }
+        Query::Diagnostics { path }
+        | Query::DocumentSymbols { path }
+        | Query::Completion { path, .. }
+        | Query::Highlights { path, .. } => {
+            let file = view.file(path).ok_or_else(|| not_indexed(path))?;
+            answer_file(file, Some(view), request).ok_or(ProviderError::Unsupported)?
+        }
+    })
+}
+
+/// Answers a query about one file from that file alone, with `workspace` adding completion's
+/// names from elsewhere, or `None` for a query that resolves names across files.
+#[must_use]
+pub fn answer_file(
+    file: &FileView,
+    workspace: Option<&View>,
+    request: &Request,
+) -> Option<Response> {
+    let encoding = request.context.encoding;
+    Some(match &request.query {
+        Query::Diagnostics { .. } => Response::Diagnostics(query::diagnostics(file, encoding)),
+        Query::DocumentSymbols { .. } => {
+            Response::DocumentSymbols(query::document_symbols(file, encoding))
+        }
+        Query::Completion {
+            position, limit, ..
+        } => Response::Completion(query::completion(
+            file, workspace, *position, encoding, *limit,
+        )),
+        Query::Highlights { position, .. } => {
+            Response::Highlights(query::highlights(file, *position, encoding))
+        }
+        Query::WorkspaceSymbols { .. }
+        | Query::Definition { .. }
+        | Query::References { .. }
+        | Query::Hover { .. }
+        | Query::CallHierarchy { .. } => return None,
     })
 }
 
@@ -512,10 +535,10 @@ mod tests {
         }
     }
 
-    struct Fixed(Arc<Snapshot>);
+    struct Fixed(Arc<View>);
 
-    impl SnapshotSource for Fixed {
-        fn snapshot(&self, _context: &QueryContext) -> BoxFuture<'static, Option<Arc<Snapshot>>> {
+    impl ViewSource for Fixed {
+        fn view(&self, _context: &QueryContext) -> BoxFuture<'static, Option<Arc<View>>> {
             ready(Some(Arc::clone(&self.0))).boxed()
         }
     }
@@ -523,7 +546,9 @@ mod tests {
     fn graph() -> Arc<dyn Provider> {
         let mut index = Index::new(IngestLimits::default());
         index.upsert_file(PATH, SOURCE);
-        Arc::new(GraphProvider::new(Arc::new(Fixed(index.snapshot(None)))))
+        Arc::new(GraphProvider::new(Arc::new(Fixed(Arc::new(
+            index.view(None),
+        )))))
     }
 
     /// A timer that fires at once, so a provider that is not already done times out.

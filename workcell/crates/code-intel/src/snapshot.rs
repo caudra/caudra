@@ -1,19 +1,19 @@
-//! One view's fact table, resolver and file texts, frozen at a generation.
+//! A fact table, resolver and file texts, frozen at a generation.
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
 use workcell_source_code_graph::{
-    Definition, Facts, FactsInput, FileFacts, FileId, IngestLimits, IngestTruncation, Ranking,
-    Reference, Resolver, Teleport, ingest_facts, pagerank, resolve,
+    Definition, ExtractLimits, Facts, FactsInput, FileFacts, FileId, IngestLimits,
+    IngestTruncation, Reference, Resolver, extract, ingest_facts,
 };
 use workcell_source_languages::Language;
 
-use crate::{model::OverlayOwner, position::LineIndex};
+use crate::position::LineIndex;
 
 /// One file's text and facts as some view sees it: the bytes on disk, or an owner's overlay.
 ///
@@ -51,6 +51,20 @@ impl FileView {
             revision,
         }
     }
+
+    /// `text` parsed on its own as the bytes on disk at `path`, under the default extraction
+    /// limits, or `None` when no grammar covers `path`, the text is over the limit, or the parser
+    /// gives up.
+    #[must_use]
+    pub fn parse(path: &str, text: String) -> Option<Self> {
+        let limits = ExtractLimits::default();
+        let language = language_of(path)?;
+        if text.len() > limits.max_source_bytes {
+            return None;
+        }
+        let facts = extract(&text, language, limits)?;
+        Some(Self::new(path, language, Arc::from(text), facts, None))
+    }
 }
 
 /// How much of the tree an index holds.
@@ -73,21 +87,20 @@ impl Coverage {
 
 /// The cross-file state queries read.
 ///
-/// Built from one view: the files on disk, or the files on disk under one owner's overlays.
-/// Immutable once built and `Send + Sync`, so a hub can hand `Arc<Snapshot>` to any thread while its
-/// index moves on. The ranking is computed on first use: most queries never need it.
+/// Built from the files on disk, or from a few of them under one owner's overlays (see
+/// [`crate::View`]). Immutable once built and `Send + Sync`, so a hub can hand `Arc<Snapshot>` to
+/// any thread while its index moves on.
 pub struct Snapshot {
     generation: u64,
-    owner: Option<OverlayOwner>,
     facts: Facts,
     truncation: IngestTruncation,
     coverage: Coverage,
+    limits: IngestLimits,
     resolver: Resolver,
     /// By [`FileId`], which is path order.
     views: Vec<FileView>,
     definitions_by_name: NameIndex,
     references_by_name: NameIndex,
-    ranking: OnceLock<Ranking>,
 }
 
 impl Snapshot {
@@ -95,10 +108,38 @@ impl Snapshot {
     #[must_use]
     pub fn build(
         generation: u64,
-        owner: Option<OverlayOwner>,
+        views: Vec<FileView>,
+        limits: IngestLimits,
+        coverage: Coverage,
+    ) -> Self {
+        Self::assemble(generation, views, limits, coverage, None)
+    }
+
+    /// A snapshot of `views`, drawn from `tree` and from overlays on it, whose resolver reads the
+    /// whole tree's scope. Its counts and generation are the tree's. `views` may come in any order
+    /// but must not repeat a path.
+    #[must_use]
+    pub fn within(tree: &Self, mut views: Vec<FileView>) -> Self {
+        views.sort_by(|left, right| left.path.cmp(&right.path));
+        let limits = IngestLimits {
+            max_files: views.len(),
+            ..tree.limits
+        };
+        Self::assemble(
+            tree.generation,
+            views,
+            limits,
+            tree.coverage,
+            Some(&tree.resolver),
+        )
+    }
+
+    fn assemble(
+        generation: u64,
         mut views: Vec<FileView>,
         limits: IngestLimits,
         coverage: Coverage,
+        tree: Option<&Resolver>,
     ) -> Self {
         let inputs = views
             .iter()
@@ -113,7 +154,10 @@ impl Snapshot {
         let ingested = ingest_facts(inputs, limits);
         let facts = ingested.facts;
         views.truncate(facts.files.len());
-        let resolver = Resolver::new(&facts);
+        let resolver = match tree {
+            Some(tree) => Resolver::within(&facts, tree),
+            None => Resolver::new(&facts),
+        };
         let definitions_by_name = NameIndex::new(
             facts
                 .definitions
@@ -128,15 +172,14 @@ impl Snapshot {
         );
         Self {
             generation,
-            owner,
             truncation: ingested.truncation,
             coverage,
+            limits,
             resolver,
             views,
             definitions_by_name,
             references_by_name,
             facts,
-            ranking: OnceLock::new(),
         }
     }
 
@@ -144,12 +187,6 @@ impl Snapshot {
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
-    }
-
-    /// The owner whose overlays this snapshot includes, or `None` for disk alone.
-    #[must_use]
-    pub const fn owner(&self) -> Option<&OverlayOwner> {
-        self.owner.as_ref()
     }
 
     #[must_use]
@@ -208,18 +245,6 @@ impl Snapshot {
             .candidates(name)
             .map(|index| (index, &self.facts.references[index]))
             .filter(move |(_, reference)| reference.name == name)
-    }
-
-    /// The tree-wide rank, computed on first use.
-    pub fn ranking(&self) -> &Ranking {
-        self.ranking
-            .get_or_init(|| pagerank(&resolve(&self.facts), &Teleport::Uniform))
-    }
-
-    /// The rank if some earlier query already paid for it.
-    #[must_use]
-    pub fn ranking_if_ready(&self) -> Option<&Ranking> {
-        self.ranking.get()
     }
 
     /// Whether two files' symbols can refer to each other.

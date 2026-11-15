@@ -2,7 +2,7 @@
 //! the provider contract an external language server will plug into.
 //!
 //! Protocol-neutral and runtime-neutral. Nothing here reads a file, watches a tree, or speaks HTTP:
-//! a host feeds [`Index`] the text it read, owns it on one thread, and hands [`Snapshot`]s to
+//! a host feeds [`Index`] the text it read, owns it on one thread, and hands [`View`]s to
 //! whoever answers queries.
 //!
 //! Every answer is syntactic or name-based. Each item says how far it can be trusted with an
@@ -14,6 +14,7 @@ mod position;
 mod provider;
 pub mod query;
 mod snapshot;
+mod view;
 
 pub use index::{Index, IndexError, SnapshotJob, Upsert};
 pub use model::{
@@ -24,6 +25,7 @@ pub use model::{
 pub use position::{LineIndex, Position, PositionEncoding, Range};
 pub use provider::{
     Capabilities, DocumentChange, GraphProvider, Provider, ProviderError, Query, Request, Response,
-    Router, SnapshotSource, Timer, answer,
+    Router, Timer, ViewSource, answer, answer_file,
 };
 pub use snapshot::{Coverage, FileView, Snapshot, language_of};
+pub use view::View;

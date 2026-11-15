@@ -17,6 +17,7 @@ use workcell_source_languages::Language;
 use crate::{
     model::OverlayOwner,
     snapshot::{Coverage, FileView, Snapshot, language_of},
+    view::View,
 };
 
 const LINE_FEED: u8 = b'\n';
@@ -66,10 +67,9 @@ struct Document {
     tree: Tree,
 }
 
-/// One view's files at one generation, detached from the [`Index`] that produced it.
+/// The files on disk at one generation, detached from the [`Index`] that produced them.
 pub struct SnapshotJob {
     generation: u64,
-    owner: Option<OverlayOwner>,
     views: Vec<FileView>,
     limits: IngestLimits,
     coverage: Coverage,
@@ -82,27 +82,16 @@ impl SnapshotJob {
     }
 
     #[must_use]
-    pub const fn owner(&self) -> Option<&OverlayOwner> {
-        self.owner.as_ref()
-    }
-
-    #[must_use]
     pub fn build(self) -> Snapshot {
-        Snapshot::build(
-            self.generation,
-            self.owner,
-            self.views,
-            self.limits,
-            self.coverage,
-        )
+        Snapshot::build(self.generation, self.views, self.limits, self.coverage)
     }
 }
 
-/// The files on disk under one root, every owner's overlays, and the snapshots built from them.
+/// The files on disk under one root, every owner's overlays, and the disk snapshot built from them.
 ///
 /// Plain data with no locks: one thread owns it and publishes `Arc<Snapshot>` to the rest. Every
-/// change bumps [`Index::generation`]; a snapshot is rebuilt only when a query asks for a view that
-/// changed since its last build.
+/// change bumps [`Index::generation`]. Only a change on disk makes the snapshot stale: an overlay
+/// joins it in a [`View`] at query time, so editing never rebuilds the tree.
 pub struct Index {
     limits: IngestLimits,
     files: BTreeMap<String, FileView>,
@@ -110,8 +99,7 @@ pub struct Index {
     overlays: HashMap<OverlayOwner, BTreeMap<String, Document>>,
     generation: u64,
     disk_changed: u64,
-    owner_changed: HashMap<OverlayOwner, u64>,
-    snapshots: HashMap<Option<OverlayOwner>, Arc<Snapshot>>,
+    snapshot: Option<Arc<Snapshot>>,
 }
 
 impl Index {
@@ -124,8 +112,7 @@ impl Index {
             overlays: HashMap::new(),
             generation: 0,
             disk_changed: 0,
-            owner_changed: HashMap::new(),
-            snapshots: HashMap::new(),
+            snapshot: None,
         }
     }
 
@@ -258,7 +245,7 @@ impl Index {
             .entry(owner.clone())
             .or_default()
             .insert(path.to_owned(), Document { view, tree });
-        self.owner_bumped(owner);
+        self.bump();
         Ok(())
     }
 
@@ -294,7 +281,7 @@ impl Index {
             view: FileView::new(path, language, Arc::from(text), facts, Some(revision)),
             tree,
         };
-        self.owner_bumped(owner);
+        self.bump();
         Ok(())
     }
 
@@ -304,17 +291,20 @@ impl Index {
         };
         let closed = documents.remove(path).is_some();
         if documents.is_empty() {
-            self.forget_owner(owner);
-        } else if closed {
-            self.owner_bumped(owner);
+            self.overlays.remove(owner);
+        }
+        if closed {
+            self.bump();
         }
         closed
     }
 
     /// Drops every overlay `owner` holds, as when its connection ends.
     pub fn close_owner(&mut self, owner: &OverlayOwner) -> bool {
-        let closed = self.overlays.contains_key(owner);
-        self.forget_owner(owner);
+        let closed = self.overlays.remove(owner).is_some();
+        if closed {
+            self.bump();
+        }
         closed
     }
 
@@ -336,95 +326,70 @@ impl Index {
             .map(String::as_str)
     }
 
-    /// The snapshot `owner` sees, rebuilt first if anything in its view changed.
-    pub fn snapshot(&mut self, owner: Option<&OverlayOwner>) -> Arc<Snapshot> {
-        let key = self.view_owner(owner);
-        if let Some(snapshot) = self.snapshots.get(&key)
-            && snapshot.generation() >= self.changed_at(key.as_ref())
+    /// `owner`'s open overlays.
+    #[must_use]
+    pub fn overlays(&self, owner: Option<&OverlayOwner>) -> Vec<FileView> {
+        owner
+            .and_then(|owner| self.overlays.get(owner))
+            .map(|documents| {
+                documents
+                    .values()
+                    .map(|document| document.view.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The snapshot of the files on disk, rebuilt first if any changed.
+    pub fn snapshot(&mut self) -> Arc<Snapshot> {
+        if let Some(snapshot) = &self.snapshot
+            && self.is_current(snapshot)
         {
             return Arc::clone(snapshot);
         }
-        let snapshot = Arc::new(self.snapshot_job(key.as_ref()).build());
-        self.snapshots.insert(key, Arc::clone(&snapshot));
+        let snapshot = Arc::new(self.snapshot_job().build());
+        self.snapshot = Some(Arc::clone(&snapshot));
         snapshot
     }
 
-    /// What the snapshot of `owner`'s view is built from, so another thread can build it while this
-    /// index takes changes. Hand the result back with [`Index::adopt`].
+    /// What `owner` sees now, rebuilding the disk snapshot first if any file changed.
+    pub fn view(&mut self, owner: Option<&OverlayOwner>) -> View {
+        View::new(self.snapshot(), self.overlays(owner), self.generation)
+    }
+
+    /// What the disk snapshot is built from, so another thread can build it while this index
+    /// takes changes. Hand the result back with [`Index::adopt`].
     #[must_use]
-    pub fn snapshot_job(&self, owner: Option<&OverlayOwner>) -> SnapshotJob {
-        let owner = self.view_owner(owner);
-        let mut views: BTreeMap<&str, &FileView> = self
-            .files
-            .iter()
-            .map(|(path, view)| (path.as_str(), view))
-            .collect();
-        if let Some(documents) = owner.as_ref().and_then(|owner| self.overlays.get(owner)) {
-            views.extend(
-                documents
-                    .iter()
-                    .map(|(path, document)| (path.as_str(), &document.view)),
-            );
-        }
+    pub fn snapshot_job(&self) -> SnapshotJob {
         SnapshotJob {
             generation: self.generation,
-            owner,
-            views: views.into_values().cloned().collect(),
+            views: self.files.values().cloned().collect(),
             limits: self.limits,
             coverage: self.coverage(),
         }
     }
 
-    /// Keeps a snapshot built from a [`SnapshotJob`] as its view's last, unless a newer one is kept
-    /// or its owner has closed every overlay since.
+    /// Keeps a snapshot built from a [`SnapshotJob`] as the last, unless a newer one is kept.
     pub fn adopt(&mut self, snapshot: Arc<Snapshot>) {
-        let key = snapshot.owner().cloned();
-        if key
-            .as_ref()
-            .is_some_and(|owner| !self.overlays.contains_key(owner))
-        {
-            return;
-        }
         let newer = self
-            .snapshots
-            .get(&key)
+            .snapshot
+            .as_ref()
             .is_none_or(|kept| kept.generation() < snapshot.generation());
         if newer {
-            self.snapshots.insert(key, snapshot);
+            self.snapshot = Some(snapshot);
         }
     }
 
-    /// The last snapshot built for `owner`'s view, or for disk when that view has none, without
-    /// rebuilding. Check it with [`Index::is_current`].
+    /// The last disk snapshot built, without rebuilding. Check it with [`Index::is_current`].
     #[must_use]
-    pub fn last_snapshot(&self, owner: Option<&OverlayOwner>) -> Option<Arc<Snapshot>> {
-        self.snapshots
-            .get(&self.view_owner(owner))
-            .or_else(|| self.snapshots.get(&None))
-            .cloned()
+    pub fn last_snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.clone()
     }
 
-    /// Whether `snapshot` is what [`Index::snapshot`] would return for `owner` now.
+    /// Whether `snapshot` holds every change made on disk so far.
     #[must_use]
-    pub fn is_current(&self, snapshot: &Snapshot, owner: Option<&OverlayOwner>) -> bool {
-        let key = self.view_owner(owner);
-        snapshot.owner() == key.as_ref() && snapshot.generation() >= self.changed_at(key.as_ref())
-    }
-
-    /// Whose view `owner` reads: its own while it has an overlay open, else disk's (`None`).
-    #[must_use]
-    pub fn view_owner(&self, owner: Option<&OverlayOwner>) -> Option<OverlayOwner> {
-        owner
-            .filter(|owner| self.overlays.contains_key(*owner))
-            .cloned()
-    }
-
-    fn changed_at(&self, owner: Option<&OverlayOwner>) -> u64 {
-        let owner_changed = owner
-            .and_then(|owner| self.owner_changed.get(owner))
-            .copied()
-            .unwrap_or_default();
-        self.disk_changed.max(owner_changed)
+    pub const fn is_current(&self, snapshot: &Snapshot) -> bool {
+        snapshot.generation() >= self.disk_changed
     }
 
     fn admit(&self, path: &str, text: &str) -> Result<Language, IndexError> {
@@ -446,18 +411,6 @@ impl Index {
     fn record_skip(&mut self, path: &str, skip: Skip) -> bool {
         self.skipped.insert(path.to_owned(), skip);
         self.files.remove(path).is_some()
-    }
-
-    fn owner_bumped(&mut self, owner: &OverlayOwner) {
-        let generation = self.bump();
-        self.owner_changed.insert(owner.clone(), generation);
-    }
-
-    fn forget_owner(&mut self, owner: &OverlayOwner) {
-        self.overlays.remove(owner);
-        self.owner_changed.remove(owner);
-        self.snapshots.remove(&Some(owner.clone()));
-        self.bump();
     }
 
     fn bump(&mut self) -> u64 {
@@ -565,11 +518,11 @@ mod tests {
         assert_eq!(mine.revision, Some(1));
 
         assert_eq!(
-            snapshot_names(&index.snapshot(Some(&owner(OWNER_A)))),
+            definition_names(index.view(Some(&owner(OWNER_A))).file(PATH).unwrap()),
             ["in_draft"]
         );
         assert_eq!(
-            snapshot_names(&index.snapshot(Some(&owner(OWNER_B)))),
+            definition_names(index.view(Some(&owner(OWNER_B))).file(PATH).unwrap()),
             ["on_disk"]
         );
     }
@@ -578,19 +531,19 @@ mod tests {
     fn snapshot_is_stale_until_rebuilt() {
         let mut index = Index::new(IngestLimits::default());
         index.upsert_file(PATH, "fn first() {}\n");
-        let before = index.snapshot(None);
-        assert!(index.is_current(&before, None));
-        assert!(Arc::ptr_eq(&before, &index.snapshot(None)));
+        let before = index.snapshot();
+        assert!(index.is_current(&before));
+        assert!(Arc::ptr_eq(&before, &index.snapshot()));
 
         let generation = index.generation();
         index.upsert_file(PATH, "fn second() {}\n");
         assert!(index.generation() > generation);
-        assert!(!index.is_current(&before, None));
-        let last = index.last_snapshot(None).unwrap();
+        assert!(!index.is_current(&before));
+        let last = index.last_snapshot().unwrap();
         assert!(Arc::ptr_eq(&last, &before));
 
-        let after = index.snapshot(None);
-        assert!(index.is_current(&after, None));
+        let after = index.snapshot();
+        assert!(index.is_current(&after));
         assert_eq!(snapshot_names(&after), ["second"]);
         assert_eq!(after.generation(), index.generation());
     }
@@ -605,19 +558,20 @@ mod tests {
     }
 
     #[test]
-    fn overlay_change_leaves_the_disk_snapshot_current() {
+    fn overlay_changes_never_rebuild_the_disk_snapshot() {
         let mut index = Index::new(IngestLimits::default());
         index.upsert_file(PATH, "fn on_disk() {}\n");
-        let disk = index.snapshot(None);
-        index
-            .open(&owner(OWNER_A), PATH, "fn draft() {}\n", 1)
-            .unwrap();
-        assert!(index.is_current(&disk, None));
-        assert!(index.is_current(&disk, Some(&owner(OWNER_B))));
-        assert!(!index.is_current(&disk, Some(&owner(OWNER_A))));
+        let disk = index.snapshot();
+        let author = owner(OWNER_A);
+        index.open(&author, PATH, "fn draft() {}\n", 1).unwrap();
+        index.change(&author, PATH, "fn redraft() {}\n", 2).unwrap();
+        let view = index.view(Some(&author));
 
-        assert!(index.close_owner(&owner(OWNER_A)));
-        assert!(index.is_current(&disk, Some(&owner(OWNER_A))));
+        assert!(Arc::ptr_eq(view.disk(), &disk));
+        assert_eq!(definition_names(view.file(PATH).unwrap()), ["redraft"]);
+        assert_eq!(view.generation(), index.generation());
+        assert!(index.close_owner(&author));
+        assert!(Arc::ptr_eq(&index.snapshot(), &disk));
     }
 
     #[test]
@@ -710,28 +664,17 @@ mod tests {
     fn an_adopted_job_is_the_current_snapshot_until_a_change() {
         let mut index = Index::new(IngestLimits::default());
         index.upsert_file(PATH, "fn first() {}\n");
-        let job = index.snapshot_job(None);
+        let job = index.snapshot_job();
         index.upsert_file(PATH, "fn second() {}\n");
         let early = Arc::new(job.build());
         index.adopt(Arc::clone(&early));
-        assert!(!index.is_current(&early, None));
+        assert!(!index.is_current(&early));
 
-        let current = Arc::new(index.snapshot_job(None).build());
+        let current = Arc::new(index.snapshot_job().build());
         index.adopt(Arc::clone(&current));
         index.adopt(early);
-        assert!(Arc::ptr_eq(&index.last_snapshot(None).unwrap(), &current));
-        assert!(Arc::ptr_eq(&index.snapshot(None), &current));
-    }
-
-    #[test]
-    fn a_closed_owners_snapshot_is_not_adopted() {
-        let mut index = Index::new(IngestLimits::default());
-        let author = owner(OWNER_A);
-        index.open(&author, PATH, "fn draft() {}\n", 1).unwrap();
-        let job = index.snapshot_job(Some(&author));
-        index.close_owner(&author);
-        index.adopt(Arc::new(job.build()));
-        assert!(index.last_snapshot(Some(&author)).is_none());
+        assert!(Arc::ptr_eq(&index.last_snapshot().unwrap(), &current));
+        assert!(Arc::ptr_eq(&index.snapshot(), &current));
     }
 
     #[test]
@@ -739,6 +682,7 @@ mod tests {
         fn shareable<T: Send + Sync>() {}
         fn movable<T: Send>() {}
         shareable::<Arc<Snapshot>>();
+        shareable::<View>();
         movable::<Index>();
     }
 }
