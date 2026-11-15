@@ -704,8 +704,9 @@ impl Worker {
         self.report(Scope::Disk, path);
     }
 
-    /// Tells subscribers about `path`'s diagnostics in `scope` when they differ from what they
-    /// were last told.
+    /// Tells subscribers about `path`'s diagnostics in `scope`: on disk only when they differ
+    /// from what they were last told, for an overlay on every accepted revision, which a client
+    /// matches against its draft.
     fn report(&mut self, scope: Scope, path: &str) {
         let Some(view) = self.index.file(path, scope.owner()) else {
             self.clear(scope, path.to_owned());
@@ -719,12 +720,13 @@ impl Worker {
         } else {
             self.reported.insert(key, items.clone())
         };
-        if previous.map_or(forgets_clean, |previous| previous == items) {
+        if scope == Scope::Disk && previous.map_or(forgets_clean, |previous| previous == items) {
             return;
         }
         self.emit(&scope, |encoding| {
             Event::Diagnostics(ScopedReport {
                 scope: scope.clone(),
+                revision: view.revision,
                 report: query::diagnostics(&view, encoding),
             })
         });
@@ -779,6 +781,7 @@ impl Worker {
                 let view = self.index.file(path, scope.owner())?;
                 Some(ScopedReport {
                     scope: scope.clone(),
+                    revision: view.revision,
                     report: query::diagnostics(&view, encoding),
                 })
             })

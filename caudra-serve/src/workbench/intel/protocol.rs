@@ -55,13 +55,13 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
-    pub fn new(report: ScopedReport, revision: Option<u64>) -> Self {
+    pub fn new(report: ScopedReport) -> Self {
         Self {
             path: report.report.path,
             scope: report.scope.into(),
             items: report.report.items,
             truncated: report.report.truncated,
-            revision,
+            revision: report.revision,
         }
     }
 }

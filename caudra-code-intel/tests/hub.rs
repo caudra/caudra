@@ -241,6 +241,41 @@ fn an_overlay_is_seen_only_by_its_owner() {
 }
 
 #[test]
+fn every_overlay_revision_is_reported_with_the_revision_it_analysed() {
+    let dir = project(&[(LIB, CLEAN)]);
+    let root = hub().root(dir.path(), MAX_FILES).unwrap();
+    ready(&root);
+    let author = owner(OWNER_A);
+    let events = root.subscribe(Some(author.clone()), PositionEncoding::Utf8, CAPACITY);
+    let still_broken = format!("{BROKEN}\n");
+
+    smol::block_on(async {
+        root.open(&author, LIB, BROKEN.to_owned(), 1, deadline())
+            .await
+            .unwrap();
+        root.change(&author, LIB, still_broken, 2, deadline())
+            .await
+            .unwrap();
+    });
+
+    let overlay = Scope::Overlay(author);
+    let reports: Vec<(Option<u64>, Vec<String>)> = (0..2)
+        .map(|_| {
+            let event = next_until(&events, |event| matches!(event, Event::Diagnostics(_)));
+            let Event::Diagnostics(scoped) = &event else {
+                unreachable!()
+            };
+            (
+                scoped.revision,
+                diagnostics_of(&event, &overlay, LIB).unwrap(),
+            )
+        })
+        .collect();
+    let missing = vec![MISSING_SEMICOLON.to_owned()];
+    assert_eq!(reports, [(Some(1), missing.clone()), (Some(2), missing)]);
+}
+
+#[test]
 fn a_query_waits_for_changes_unless_it_asks_for_the_latest() {
     let dir = project(&[(LIB, CLEAN)]);
     let root = hub().root(dir.path(), MAX_FILES).unwrap();

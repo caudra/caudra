@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use caudra_code_intel::{Event, RootHandle, Scope, ScopedReport};
+use caudra_code_intel::{Event, RootHandle};
 use futures_util::StreamExt;
 use http::StatusCode;
 use tokio::sync::Mutex;
@@ -133,7 +133,7 @@ pub(in crate::workbench) async fn serve(
                 seq = event.seq;
                 let output = match event.event {
                     Event::Status(status) => Output::Status { seq, status },
-                    Event::Diagnostics(report) => Output::Diagnostics { seq, report: diagnostics(connection, report).await },
+                    Event::Diagnostics(report) => Output::Diagnostics { seq, report: Diagnostics::new(report) },
                     Event::Cleared { scope, path } => Output::Cleared { seq, path, scope: scope.into() },
                     Event::Resync => continue,
                 };
@@ -179,19 +179,6 @@ pub(in crate::workbench) async fn serve(
     }
 }
 
-async fn diagnostics(connection: &Connection, report: ScopedReport) -> Diagnostics {
-    let revision = match report.scope {
-        Scope::Disk => None,
-        Scope::Overlay(_) => connection
-            .documents
-            .lock()
-            .await
-            .get(&report.report.path)
-            .map(|document| document.revision),
-    };
-    Diagnostics::new(report, revision)
-}
-
 async fn snapshot(socket: &mut Socket, connection: &Connection) -> Option<u64> {
     let state = match connection
         .root
@@ -204,10 +191,7 @@ async fn snapshot(socket: &mut Socket, connection: &Connection) -> Option<u64> {
             return None;
         }
     };
-    let mut reports = Vec::with_capacity(state.reports.len());
-    for report in state.reports {
-        reports.push(diagnostics(connection, report).await);
-    }
+    let reports: Vec<Diagnostics> = state.reports.into_iter().map(Diagnostics::new).collect();
     emit(
         socket,
         &Output::Snapshot {

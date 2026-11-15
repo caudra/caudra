@@ -48,6 +48,8 @@ impl Scope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScopedReport {
     pub scope: Scope,
+    /// The overlay revision the report analysed, `None` on disk.
+    pub revision: Option<u64>,
     pub report: DiagnosticReport,
 }
 
