@@ -139,11 +139,13 @@ use crate::workflow::{KeepRecord, WorkflowHandle};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
     ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
-    McpSession, OpenTurn, PermissionsConfig, SessionMailbox, SettingsChange, SharedHistory,
-    StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
-    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
-    record_tool_call, template,
+    McpSession, OpenTurn, PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox,
+    SettingsChange, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
+    SubagentTaskSpec, ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines, commits,
+    mentions, open_stored_session_with_cursor, record_tool_call, template,
 };
+#[cfg(debug_assertions)]
+use crate::{ExtractedCommand, InterruptSource};
 
 mod handle;
 mod next_input;
@@ -3091,16 +3093,14 @@ impl Drop for CloseAnswers {
     }
 }
 
-/// Holds the loop between picking the next run, prompted or not, and arming it, so a test acts
-/// inside that window.
+/// One place the loop stops at once when a test armed it, until the test lets it go.
 #[cfg(debug_assertions)]
 #[derive(Default)]
-pub struct PickHold(StdMutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>);
+struct HoldPoint(StdMutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>);
 
 #[cfg(debug_assertions)]
-impl PickHold {
-    /// Holds the next pick: the receiver hears it held, and the sender lets it go.
-    pub fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+impl HoldPoint {
+    fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
         let (held_tx, held_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((held_tx, release_rx));
@@ -3113,6 +3113,64 @@ impl PickHold {
             let _ = held.send(());
             let _ = release.recv();
         }
+    }
+}
+
+/// Holds the loop between picking the next run, prompted or not, and arming it, between
+/// finding no stop waiting and claiming from the queue, or as a run looks for steers, so a test
+/// acts inside that window.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+pub struct PickHold {
+    pick: HoldPoint,
+    claim: HoldPoint,
+    steers: HoldPoint,
+}
+
+#[cfg(debug_assertions)]
+impl PickHold {
+    /// Holds the next pick: the receiver hears it held, and the sender lets it go.
+    pub fn arm(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+        self.pick.arm()
+    }
+
+    /// Holds the loop's next look at its queue, which comes after it found no stop waiting and
+    /// before it takes the queue's dispatch lock, as [`Self::arm`] holds a pick.
+    pub fn arm_claim(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+        self.claim.arm()
+    }
+
+    fn hold(&self) {
+        self.pick.hold();
+    }
+
+    /// Holds the running run's next look for steers, before it takes any, as [`Self::arm`]
+    /// holds a pick.
+    pub fn arm_steers(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+        self.steers.arm()
+    }
+
+    fn hold_claim(&self) {
+        self.claim.hold();
+    }
+}
+
+/// The queue a run takes its steers from, held where a test armed [`PickHold::arm_steers`].
+#[cfg(debug_assertions)]
+struct HeldSteers {
+    queue: Arc<QueueReceiver>,
+    hold: Arc<PickHold>,
+}
+
+#[cfg(debug_assertions)]
+impl InterruptSource for HeldSteers {
+    fn poll(&self) -> Option<ExtractedCommand> {
+        self.hold.steers.hold();
+        self.queue.poll()
+    }
+
+    fn has_pending_input(&self) -> bool {
+        self.queue.has_pending_input()
     }
 }
 
@@ -5395,22 +5453,28 @@ async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
         .unwrap_or_default()
 }
 
-/// Puts the session's stop signal on `run` until the returned task is
-/// cancelled. It names the run, so a stop meant for it never reaches a later one.
+/// Puts the session's stop signal on `run`, which took `queued` from the queue, until the
+/// returned task is cancelled. It names the run, so a stop meant for it never reaches a later
+/// one. A stop sent before `queued` was queued was meant for the idle session, so it never
+/// cancels the run.
 fn cancel_on_stop(
     cancels: &Arc<RunCancels>,
     run: &ArmedRun,
-    stops: &flume::Receiver<()>,
+    stops: &flume::Receiver<QueuePosition>,
+    queued: Option<QueueItemId>,
 ) -> smol::Task<bool> {
     let cancels = Arc::clone(cancels);
     let stops = stops.clone();
     let run_id = run.run_id();
     smol::spawn(async move {
-        let stopped = stops.recv_async().await.is_ok();
-        if stopped {
+        while let Ok(seen) = stops.recv_async().await {
+            if queued.is_some_and(|item| item.queued_since(seen)) {
+                continue;
+            }
             cancels.cancel(CancelTarget::Run(run_id));
+            return true;
         }
-        stopped
+        false
     })
 }
 
@@ -5938,6 +6002,28 @@ mod tests {
     const FIRST_TODO: &str = "draft the schema";
 
     const REVISED_TODO: &str = "backfill the rows";
+
+    /// A stop that reaches a run late, though it was sent before the run's input was queued,
+    /// leaves the run alone, and one sent after cancels it.
+    #[test_case(false ; "sent_before_the_input_was_queued")]
+    #[test_case(true ; "sent_after_the_input_was_queued")]
+    fn a_stop_cancels_a_run_only_when_sent_after_its_input_was_queued(after: bool) {
+        smol::block_on(async {
+            let cancels = Arc::new(RunCancels::default());
+            let run = cancels.arm(FIRST_RUN);
+            let before = QueuePosition::now();
+            let queued = QueueItemId::new();
+            let (stops, stopped) = flume::unbounded();
+            let stop = cancel_on_stop(&cancels, &run, &stopped, Some(queued));
+            stops
+                .send(if after { QueuePosition::now() } else { before })
+                .unwrap();
+            drop(stops);
+
+            assert_eq!(stop.await, after);
+            assert_eq!(run.token().is_cancelled(), after);
+        });
+    }
 
     #[test]
     fn print_session_is_saved_before_it_can_hold_outputs() {

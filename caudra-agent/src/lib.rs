@@ -123,7 +123,7 @@ pub use caudra_providers::{
 pub use caudra_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
 pub use editable_queue::{
     EditableQueue, EditableQueueReceiver, PromptAdmission, QueueChangeRefusal, QueueDelivery,
-    QueueItemId, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
+    QueueItemId, QueuePosition, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
     SteeringQueueReceiver, editable_queue, steering_queue,
 };
 pub use types::{

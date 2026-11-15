@@ -536,6 +536,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         start_stack: None,
         stopped: None,
         joining: None,
+        pick_hold: None,
     }
 }
 
@@ -1326,6 +1327,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
+    use caudra_agent::headless::PickHold;
     use caudra_agent::prompt::PLAN_MODE_MARKER;
     use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::persist::SessionWriter;
@@ -1373,7 +1375,7 @@ mod tests {
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
     };
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
-    use crate::dispatch::SESSION_SET_MODE;
+    use crate::dispatch::{SESSION_CANCEL_FENCED, SESSION_SET_MODE};
     use crate::errors::{
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
         TRY_AGAIN_ERROR_CODE,
@@ -1404,7 +1406,8 @@ mod tests {
     use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
     use crate::turn::{
-        DELIVERY_INTERRUPT, DELIVERY_QUEUE, META_DELIVERY, META_PLAN_CHOICE, PLAN_CHOICE_STOP,
+        DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PLAN_CHOICE,
+        META_RUN_ID, PLAN_CHOICE_STOP,
     };
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
@@ -2373,6 +2376,100 @@ mod tests {
             for answered in client.responses(&[first, waiting]) {
                 assert_eq!(answered["result"]["stopReason"], CANCELLED, "{answered}");
             }
+        });
+    }
+
+    const PROMPT_AFTER_CANCEL_CANCELLED: &str =
+        "a prompt sent right after a cancel of an idle session must run, never be cancelled";
+
+    /// A client that cancels its idle session and prompts at once has the prompt run, though the
+    /// session's loop, held once it found no stop waiting, hears the cancel only after the
+    /// prompt was queued.
+    #[test]
+    fn a_prompt_sent_right_after_an_idle_cancel_runs() {
+        isolated(|| {
+            let hold = Arc::new(PickHold::default());
+            let mut client = Client::serving(|models| {
+                let mut held = params(SELECTED_SPEC, models);
+                held.pick_hold = Some(Arc::clone(&hold));
+                held
+            });
+            client.initialize();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            let (held, release) = hold.arm_claim();
+            // The loop takes this stop at rest, then looks at its queue.
+            client.cancel(&sid);
+            held.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            client.cancel(&sid);
+            script.reply(Reply::Text(REPLY));
+            let mut queued = prompt_params(&sid, PROMPT);
+            queued["_meta"] = json!({"caudra": {META_DELIVERY: DELIVERY_QUEUE}});
+            let prompted = client.request(methods::SESSION_PROMPT, queued);
+            client.until(|frame| frame["method"] == QUEUE_CHANGED);
+            release.send(()).unwrap();
+
+            let answered = client.response(prompted);
+            assert_eq!(
+                answered["result"]["stopReason"], END_TURN,
+                "{PROMPT_AFTER_CANCEL_CANCELLED}: {answered}"
+            );
+        });
+    }
+
+    const STEER_ENDED_WITH_THE_CANCEL: &str =
+        "a steer another client sent that the cancelled turn had not taken must run next";
+
+    /// One client cancels its turn while the turn, held as it looks for steers, has not taken
+    /// the steer another client sent: the steer waits on and runs as the next turn.
+    #[test]
+    fn a_steer_another_client_sent_runs_after_the_turn_a_cancel_ends() {
+        isolated(|| {
+            let hold = Arc::new(PickHold::default());
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut held = params(SELECTED_SPEC, models);
+                held.pick_hold = Some(Arc::clone(&hold));
+                held
+            });
+            let mut canceller = host.connect();
+            let mut steerer = host.connect();
+            let (cwd, script) = canceller.project(PROJECT);
+            let (sid, _) = canceller.open(&cwd);
+            steerer.load(&sid, &cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            canceller.prompt(&sid, PROMPT);
+            let asked = canceller
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+            let shown = steerer
+                .until(|frame| update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK))
+                .pop()
+                .unwrap();
+            let run_id = shown["params"]["_meta"][META_NAMESPACE][META_RUN_ID].clone();
+            let mut steer = prompt_params(&sid, STEER);
+            steer["_meta"] = json!({META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}});
+            let steered = steerer.request(methods::SESSION_PROMPT, steer);
+            steerer.until(|frame| frame["method"] == QUEUE_CHANGED);
+            let (held, release) = hold.arm_steers();
+            canceller.answer(&asked, ALLOW_ONCE);
+            held.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            let cancel = canceller.request(
+                SESSION_CANCEL_FENCED,
+                json!({"sessionId": sid, "_meta": {META_NAMESPACE: {META_RUN_ID: run_id}}}),
+            );
+            canceller.response(cancel);
+            script.reply(Reply::Text(REPLY));
+            release.send(()).unwrap();
+
+            let answered = steerer.response(steered);
+            assert_eq!(
+                answered["result"]["stopReason"], END_TURN,
+                "{STEER_ENDED_WITH_THE_CANCEL}: {answered}"
+            );
+            host.shutdown();
         });
     }
 

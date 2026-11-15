@@ -170,7 +170,8 @@ pub struct TabRuntime {
     /// What becomes of a user's guidance a task never read: a front end that lists what it
     /// withdraws takes it back, and anything else hands it back to the agent.
     pub guidance_end: GuidanceEnd,
-    /// The hold a test arms to act between the session picking its next run and arming it.
+    /// The hold a test arms to act between the session picking its next run and arming it, or
+    /// before the session claims from its queue.
     #[cfg(debug_assertions)]
     pub pick_hold: Option<Arc<PickHold>>,
     /// The hold a test arms before the session starts, to stage a run while

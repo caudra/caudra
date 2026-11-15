@@ -52,7 +52,7 @@ use super::{
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
 #[cfg(debug_assertions)]
-use super::{PickHold, Refusable, refused, spawn_apart};
+use super::{HeldSteers, PickHold, Refusable, refused, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{
@@ -108,7 +108,8 @@ use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, CancelToken,
     DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, InterruptSource, McpHandle,
-    McpSession, PromptAdmission, QueueItemId, SessionMailbox, SharedHistory, ThinkingConfig,
+    McpSession, PromptAdmission, QueueItemId, QueuePosition, SessionMailbox, SharedHistory,
+    ThinkingConfig,
 };
 
 /// How often a move into plan looks again at a workflow's results waiting for delivery, which
@@ -400,7 +401,8 @@ pub(super) async fn spawn_prepared_session(
     let (open, closed) = flume::bounded::<()>(0);
     let answers = Arc::new(AnswerBroker::default());
     let answer_rx = Arc::clone(&answers);
-    let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
+    let (cancel_tx, cancel_rx) = flume::unbounded::<QueuePosition>();
+    let stops_owed = cancel_tx.clone();
     let cancels = Arc::new(if params.tab.model.is_some() {
         RunCancels::issued_by_client()
     } else {
@@ -1255,6 +1257,7 @@ pub(super) async fn spawn_prepared_session(
                 selection_news,
                 session_queue,
                 sidecars,
+                stops_owed,
                 store,
                 subagent_cancels,
                 swap_ledger,
@@ -1502,7 +1505,7 @@ struct RunLoop<StartAt> {
     autopilot_fallback: Option<(ModeResolver, bool)>,
     background: Option<BackgroundTasks>,
     background_enabled: bool,
-    cancel_rx: Receiver<()>,
+    cancel_rx: Receiver<QueuePosition>,
     cancels: Arc<RunCancels>,
     changes: SessionChanges,
     closed: Receiver<()>,
@@ -1548,6 +1551,8 @@ struct RunLoop<StartAt> {
     selection_news: SelectionNews,
     session_queue: SessionQueue,
     sidecars: SessionSidecars,
+    /// Puts back the stops a pick took that the run it claimed must still hear.
+    stops_owed: Sender<QueuePosition>,
     store: Arc<Mutex<Option<SessionStore>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     swap_ledger: Arc<SwapLedger>,
@@ -1599,6 +1604,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let mode_route = Arc::clone(&self.mode_route);
         let admission = mode_route.admission.lock().await;
         let _turn = mode_route.turn.lock().await;
+        let queued = next.newest_item();
+        if self.took_raced_stops(queued) {
+            self.stop().await;
+        }
         // While a move into plan waits, a plan prompt adopts it in `plan_start` once the work
         // stops, and a prompt stamped otherwise leaves it waiting.
         if !(mode_route.plan_pending() && matches!(next, NextInput::Prompt(_))) {
@@ -1718,7 +1727,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let Some(run) = armed else {
             return ControlFlow::Break(Cut::NextTurn);
         };
-        let stop = cancel_on_stop(&self.cancels, &run, &self.cancel_rx);
+        let stop = cancel_on_stop(&self.cancels, &run, &self.cancel_rx, queued);
         let cancel = run.token().clone();
         drop(admission);
 
@@ -2499,7 +2508,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                             // Until the swap behind the boundary the client opened last
                             // is taken up, no run starts, and a boundary opened before
                             // the claimed run is armed comes after it.
-                            || reserve().then(|| generations.current()),
+                            || {
+                                #[cfg(debug_assertions)]
+                                pick_hold.hold_claim();
+                                reserve().then(|| generations.current())
+                            },
                             release,
                         )
                         .await;
@@ -2640,6 +2653,24 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 self.goal.take_kickoff();
             }
         }
+    }
+
+    /// Takes the stops that raced the pick of `queued`: sent before it was queued, they were
+    /// meant for the idle session, and the run that takes it must never hear them. Says whether
+    /// any did. The rest wait for that run.
+    fn took_raced_stops(&self, queued: Option<QueueItemId>) -> bool {
+        let Some(queued) = queued.filter(|_| !self.cancel_rx.is_empty()) else {
+            return false;
+        };
+        let mut raced = false;
+        for seen in self.cancel_rx.drain() {
+            if queued.queued_since(seen) {
+                raced = true;
+            } else {
+                let _ = self.stops_owed.send(seen);
+            }
+        }
+        raced
     }
 
     /// Stops the session's work between runs, and holds its wakes.
@@ -2833,7 +2864,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         if let Some(message_id) = message_id {
             let _ = event_tx.send(AgentEvent::QueueCompactStarted { id, message_id });
         }
-        let stop = cancel_on_stop(cancels, &compaction, cancel_rx);
+        let stop = cancel_on_stop(cancels, &compaction, cancel_rx, Some(id));
         let cache_warmer = sidecars.cache_warmer();
         let compacted = compact_between_runs(
             assembler,
@@ -3040,6 +3071,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             peer,
             permissions,
             remote_workspace,
+            session_queue,
             sidecars,
             store,
             subagent_cancels,
@@ -3128,6 +3160,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             history,
             code,
             cancels,
+            queue: session_queue,
             events,
             errors: agent_tx.clone().into(),
         };
@@ -3260,7 +3293,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 reply.send(receipt);
             }
             Transition::Profile { name, profile } => {
-                let boundary = live.cancels.open_boundary();
+                let boundary = live.open_boundary();
                 reply.send(Ok(switch_profile(
                     &mut live, store, boundary, &name, profile,
                 )
@@ -3802,6 +3835,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             run_end,
             sidecars,
             run_id,
+            #[cfg(debug_assertions)]
+            pick_hold,
             ..
         } = self;
         // A client that hands over its model slot records every pick there, so a switch
@@ -3809,10 +3844,17 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         if params.tab.model.is_some() {
             drop(cancels.control().live.take_pending());
         }
+        #[cfg(debug_assertions)]
+        let interrupts = Arc::new(HeldSteers {
+            queue: Arc::clone(queue_rx),
+            hold: Arc::clone(pick_hold),
+        }) as Arc<dyn InterruptSource>;
+        #[cfg(not(debug_assertions))]
+        let interrupts = Arc::clone(queue_rx) as Arc<dyn InterruptSource>;
         let wiring = TurnWiring {
             event_tx,
             answers: Some(Arc::clone(answer_rx)),
-            interrupts: Some(Arc::clone(queue_rx) as Arc<dyn InterruptSource>),
+            interrupts: Some(interrupts),
             cancel: cancel.clone(),
             goal: goal.clone(),
             code: code.clone(),
@@ -4220,7 +4262,7 @@ mod tests {
         EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, GoalRequest, LeaveOrder,
         LiveCommand, ModeModel, ModeSelected, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING,
         QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
-        RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand,
+        RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, RunControl, SessionCommand,
         SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
     };
     use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
@@ -6064,13 +6106,149 @@ mod tests {
             tasks.stop().await.unwrap();
             assert_eq!(tasks.active_count(), 0);
             assert!(!tasks.has_pending());
-            handle.cancel_tx.send(()).unwrap();
-            loop_rested(&handle).await;
+            handle.stop_work().unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             assert_eq!(session.provider.user_prompts(), vec![PROMPT, SECOND_PROMPT]);
             assert!(handle.run_rx.try_iter().all(|run| !run.automatic));
             shutdown_interactive(handle).await;
+        });
+    }
+
+    const PROMPT_AFTER_STOP_CANCELLED: &str =
+        "a prompt sent after an idle stop must run, never be cancelled by that stop";
+
+    const STOP_NEVER_HELD: &str = "the loop must reach its queue after an idle stop";
+
+    const RACED_STOP_LEFT_WORK: &str =
+        "an idle stop that raced the next prompt must still stop the session's work";
+
+    const STOPPED_CHILD: &str = "stopped-child";
+
+    /// The ordering of an idle stop racing the next prompt: the loop found no stop waiting and
+    /// is about to claim when the stop and then the prompt arrive.
+    #[test_case(|handle| assert_eq!(handle.cancel_run(CancelTarget::Current), CancelOutcome::Idle) ; "a_tabs_stop_while_idle")]
+    #[test_case(|handle| handle.run_command(AgentCommand::CancelAll).unwrap() ; "cancelling_every_run")]
+    fn a_prompt_sent_right_after_an_idle_stop_runs(stop: fn(&InteractiveHandle)) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let _child = background_child(tasks, STOPPED_CHILD).await;
+            let (held, release) = handle.pick_hold.arm_claim();
+            handle.queue.sender().wake_dispatch();
+            within(STOP_NEVER_HELD, held.recv_async()).await.unwrap();
+            stop(&handle);
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            release.send(()).unwrap();
+            let reason = run_ended(&handle.event_rx).await;
+            assert_eq!(
+                (reason, session.provider.user_prompts()),
+                (DoneReason::EndTurn, vec![PROMPT.to_owned()]),
+                "{PROMPT_AFTER_STOP_CANCELLED}"
+            );
+            assert_eq!(tasks.active_count(), 0, "{RACED_STOP_LEFT_WORK}");
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// The loop found no stop waiting and is about to claim when the prompt and then a stop
+    /// arrive: the stop came after the prompt, so it stops the prompt's run.
+    #[test]
+    fn a_stop_sent_after_a_prompt_was_queued_cancels_its_run() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let (held, release) = handle.pick_hold.arm_claim();
+            handle.queue.sender().wake_dispatch();
+            within(STOP_NEVER_HELD, held.recv_async()).await.unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            handle.stop_work().unwrap();
+            release.send(()).unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::Cancelled);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_stop_sent_during_a_run_cancels_that_run() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let (_responses, answers) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answers);
+            let handle = session.spawn(true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.stop_work().unwrap();
+            assert_eq!(run_ended(&handle.event_rx).await, DoneReason::Cancelled);
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    const STEERS_NEVER_HELD: &str = "the run must look for steers after its answer";
+
+    const STEER_ENDED_WITH_THE_RUN: &str =
+        "a steer the run had not taken when a boundary ended it must run next, never end with it";
+
+    const BOUNDARY_LEFT_THE_QUEUE: &str =
+        "a restore must move the queue past the run before it, as a tab's boundary does";
+
+    /// The run, held as it looks for steers once its answer is in, hears a profile switch end
+    /// it before it takes the steer waiting: the steer waits for the next run.
+    #[test]
+    fn a_steer_waiting_when_a_profile_switch_ends_the_run_runs_next() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, answers) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answers);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.steer(prompt(SECOND_PROMPT)).unwrap();
+            let (held, release) = handle.pick_hold.arm_steers();
+            responses.send(text_answer()).unwrap();
+            within(STEERS_NEVER_HELD, held.recv_async()).await.unwrap();
+
+            transition(&handle, profile_switch()).await.unwrap();
+            release.send(()).unwrap();
+            responses.send(text_answer()).unwrap();
+            let ended = run_ended(&handle.event_rx).await;
+            let next = within(STEER_ENDED_WITH_THE_RUN, run_ended(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (ended, next, session.provider.user_prompts()),
+                (
+                    DoneReason::Cancelled,
+                    DoneReason::EndTurn,
+                    vec![PROMPT.to_owned(), SECOND_PROMPT.to_owned()]
+                ),
+                "{STEER_ENDED_WITH_THE_RUN}"
+            );
+        });
+    }
+
+    #[test_case(RestoreKind::Rewind; "rewind")]
+    #[test_case(RestoreKind::Revert; "revert")]
+    fn a_restore_moves_the_queue_past_the_run_before_it(kind: RestoreKind) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, message) = spawn_after_a_prompt(&session).await;
+            let item = stored_prompt_item(&session.state_dir, message);
+            let ran = handle.queue.generations().current();
+
+            let outcome = restore_now(&handle, kind, item).await;
+            let waits_under = handle.queue.generations().current();
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(RestoreOutcome::Rewound(_) | RestoreOutcome::Applied)
+                ),
+                "{outcome:?}"
+            );
+            assert!(waits_under > ran, "{BOUNDARY_LEFT_THE_QUEUE}");
         });
     }
 
@@ -6263,11 +6441,11 @@ mod tests {
             let handle = session.spawn_session(false, None, true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
             shutdown_interactive(handle).await;
 
@@ -6299,7 +6477,7 @@ mod tests {
             let handle = session.spawn_session(false, None, true).await;
             for _ in 0..2 {
                 loop_rested(&handle).await;
-                handle.cancel_tx.send(()).unwrap();
+                handle.stop_work().unwrap();
             }
             loop_rested(&handle).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -12534,9 +12712,8 @@ mod tests {
             let handle = session.spawn(AutomationsConfig::default()).await;
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
 
-            handle.cancel_tx.send_async(()).await.unwrap();
-            // A bounded channel of one takes the second stop once the loop took the first.
-            handle.cancel_tx.send_async(()).await.unwrap();
+            handle.stop_work().unwrap();
+            loop_rested(&handle).await;
             eof(handle).await;
 
             let controls = StoredSession::load(session_id(), &session.session.state_dir)
@@ -13589,7 +13766,7 @@ mod tests {
             responses.send(text_answer()).unwrap();
             let owed = next_report().await.unwrap();
             handle.runtimes().abandon_workflow();
-            handle.cancel_tx.send(()).unwrap();
+            handle.stop_work().unwrap();
             let stop_failed = next_report().await.unwrap();
             let (held, release) = handle.pick_hold.arm();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();

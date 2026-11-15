@@ -14,12 +14,28 @@ use crate::{AgentInput, CancelTrigger, ExtractedCommand, GuidanceOrigin, Interru
 static NEXT_QUEUE_ITEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct QueueItemId(u64);
 
 impl QueueItemId {
     pub fn new() -> Self {
         Self(NEXT_QUEUE_ITEM_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Whether the item was queued at `position` or later.
+    pub fn queued_since(self, position: QueuePosition) -> bool {
+        self.0 >= position.0
+    }
+}
+
+/// How far queueing had come at some moment: every item queued after it was seen has an id at
+/// or past it, and every item queued before has one below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuePosition(u64);
+
+impl QueuePosition {
+    pub fn now() -> Self {
+        Self(NEXT_QUEUE_ITEM_ID.load(Ordering::Relaxed))
     }
 }
 

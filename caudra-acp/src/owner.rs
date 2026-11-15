@@ -457,7 +457,7 @@ impl Owner {
             handle, run, guard, ..
         } = self;
         handle.queue.fence_for_stop();
-        let _ = handle.cancel_tx.try_send(());
+        let _ = handle.stop_work();
         let session_lease = Arc::clone(&handle.session_lease);
         let events = handle.events.clone();
         drop(handle);

@@ -74,6 +74,8 @@ use caudra_workspace::WorkspaceSession;
 use flume::Sender;
 
 #[cfg(test)]
+use caudra_agent::headless::PickHold;
+#[cfg(test)]
 use lifecycle::{StartHook, ThreadHook};
 #[cfg(test)]
 use server::JoinHook;
@@ -121,6 +123,9 @@ pub struct AcpParams {
     /// Runs off the loop as a native client's admitted join of a session is about to subscribe.
     #[cfg(test)]
     pub(crate) joining: Option<JoinHook>,
+    /// Holds each session's loop where a test armed it.
+    #[cfg(test)]
+    pub(crate) pick_hold: Option<Arc<PickHold>>,
 }
 
 pub type AcpRuntimeResolver = Arc<

@@ -483,13 +483,15 @@ impl SessionState {
     /// automations until the next prompt.
     fn cancel(&self, connection: ConnectionId) {
         self.stop_turn(true, Some(connection), |handle| {
-            let _ = handle.cancel_tx.try_send(());
+            let _ = handle.stop_work();
         });
     }
 
     /// What [`Self::cancel`] does, with `stop` reaching the agent. Without
     /// `prompted`, no prompt ends with the run. Only `canceller`'s retry and
-    /// queued prompts leave, and every other prompt waits on.
+    /// queued prompts leave, and every other prompt waits on, moved past the
+    /// run as a stop in the TUI moves it, so the run never takes a steer that
+    /// waits.
     fn stop_turn(
         &self,
         prompted: bool,
@@ -510,6 +512,7 @@ impl SessionState {
                 handle.queue.withdraw_controller(controller);
             }
         }
+        handle.queue.move_past_running();
         stop(handle);
         handle.end_autopilot(AutopilotStopper::Interrupt);
         handle.automation_signal(SessionSignal::Pause {
@@ -553,6 +556,9 @@ impl SessionState {
         announced: Option<u64>,
     ) -> CancelOutcome {
         let prompted = !handle.cancels.automatic(run_id);
+        if announced == Some(run_id) {
+            handle.queue.move_past_running();
+        }
         let outcome = handle.cancel_run(CancelTarget::Run(run_id));
         if announced == Some(run_id) && outcome == (CancelOutcome::Cancelled { run_id }) {
             self.stop_turn(prompted, Some(connection), |_| {});

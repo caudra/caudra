@@ -1622,7 +1622,8 @@ mod tests {
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
-        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, StoredSession, ToolOutput,
+        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, QueuePosition, StoredSession,
+        ToolOutput,
     };
     use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
@@ -2493,7 +2494,7 @@ mod tests {
 
             test.server.handle_message(cancel(&test.sid));
 
-            assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
+            assert_eq!(stops.try_recv().map(drop), Ok(()), "the agent is stopped");
             assert!(!settled("the cancelled permission", asked).await);
             let answered = events.drain().find(|envelope| {
                 matches!(
@@ -2609,7 +2610,7 @@ mod tests {
     }
 
     /// Replaces the stub agent's stop channel with one the test can read.
-    fn agent_stops(test: &mut TestServer) -> Receiver<()> {
+    fn agent_stops(test: &mut TestServer) -> Receiver<QueuePosition> {
         let (cancel_tx, stops) = flume::unbounded();
         test.session_mut().headless_mut().cancel_tx = cancel_tx;
         stops
@@ -2634,7 +2635,7 @@ mod tests {
 
         test.server.handle_message(cancelling);
 
-        assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
+        assert_eq!(stops.try_recv().map(drop), Ok(()), "the agent is stopped");
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
         let answered = test.awaited_message();
         assert_eq!(answered["id"], PROMPT_ID);
