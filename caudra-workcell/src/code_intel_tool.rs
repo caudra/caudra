@@ -31,11 +31,11 @@ use crate::{shown_of, source_code_graph_result, subtree_search_intent};
 pub(crate) const CODE_INTEL_CONTRACT: &str = "code_intel.v1";
 const DESCRIPTION: &str = "Syntax diagnostics and name-based navigation over this project's source files, from a tree-sitter index that follows the files as they change.
 
-- `diagnostics`: syntax errors (a missing or unexpected token) in `path`, or in every indexed file without it. Type errors, lints and failing builds are out of reach: run the build or the tests for those.
+- `diagnostics`: syntax errors (a missing or unexpected token) in `path`, or in every indexed file without it. It finds no type errors, lint warnings or failing builds, so run the build or the tests for those.
 - `definition`, `hover`, `references`: the name at `path`, `line` and `column`, both 1-based with the column counting characters, or every definition spelled `symbol`, optionally only under `path`. `hover` gives signatures and doc comments. `references` lists uses, and the definition too with `includeDeclaration`.
 - `symbols`: definitions whose names match `query`, exact matches first, optionally only under `path`.
 
-Each row says how far to trust it. `exact`: read from the syntax, or bound through an import or a qualifier. `approximate`: chosen by scope (same file, same directory, the only candidate) or one of several. `name-only`: matched by spelling alone, so it may be another symbol of that name. Nothing here knows types: calls through a typed receiver, dynamic dispatch and macros are matched by name or missed, so a reference list is a lower bound to check, not a complete set.
+Each row says how far to trust it. `exact`: read from the syntax, or bound through an import or a qualifier. `approximate`: chosen by scope (same file, same directory, the only candidate) or one of several. `name-only`: matched by spelling alone, so it may be another symbol of that name. Nothing here knows types: calls through a typed receiver, dynamic dispatch and macros are matched by name or missed, so treat a reference list as a lower bound and check it.
 
 Use `source_code_context` to find code from a prose description, `source_code_refs` for callers and callees several hops away and the tests that reach a symbol, and `file_index` for a file's outline.";
 const OPERATION_FIELD: &str = "operation";
@@ -74,8 +74,8 @@ const BASIS: &str = "tree-sitter syntax and name matching, not types";
 const FOOTER_SEPARATOR: &str = "; ";
 const STILL_INDEXING: &str = "still indexing, so files may be missing";
 const STALE: &str = "may predate the latest changes";
-const NOT_READY: &str = "The index is still being built; try again shortly.";
-const NO_DEFINITION: &str = "No definition has that name; `symbols` finds partial matches.";
+const NOT_READY: &str = "The index is still being built. Try again shortly.";
+const NO_DEFINITION: &str = "No definition has that name. `symbols` finds partial matches.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -36,8 +36,7 @@ const MAX_SYMBOLS: usize = 20;
 const MAX_SNIPPET_CHARS: usize = 80;
 const ELLIPSIS: char = '…';
 const SYNTAX_HEADER: &str = "Code intel (syntax only, tree-sitter):";
-const SYMBOLS_HEADER: &str =
-    "Code intel (syntax and definitions, tree-sitter; references matched by name, not types):";
+const SYMBOLS_HEADER: &str = "Code intel (syntax and definitions from tree-sitter, references matched by name rather than by type):";
 const SYMBOLS_LABEL: &str = "Definitions:";
 const ERROR_NOUN: &str = "syntax error";
 const SYMBOL_NOUN: &str = "definition";

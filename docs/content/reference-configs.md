@@ -1061,8 +1061,8 @@ version = 6
 # Type: bool.
 # tool = false
 
-# Most source files indexed per project. A larger project is indexed in part,
-# and says so.
+# Most source files to index per project. Past it, Caudra indexes part of the
+# project and reports the coverage as incomplete.
 # Type: usize, 1 to 200000.
 # max_files = 20000
 

@@ -23,7 +23,7 @@ export default function IntelStatus({ worktree, path }: { worktree: WorktreeRef;
         <strong>{label}</strong>
         <p>Syntax checks and approximate, name-based navigation. No type checking.</p>
         {coverage && <p>{coverage.indexed} indexed · {coverage.skipped} skipped · {coverage.truncated} truncated</p>}
-        <p>{state?.status?.complete ? "Index coverage complete" : "Index coverage incomplete"} · {state?.status?.watching ? "Watching disk changes" : "Disk changes may be stale"}</p>
+        <p>{state?.status?.complete ? "Index coverage complete" : "Index coverage incomplete"} · {state?.status?.watching ? "Watching disk changes" : "Not watching disk changes"}</p>
         {state?.error && <p role="status">{state.error}</p>}
         <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={preferences.enabled} onChange={event => setPreferences({ enabled: event.target.checked })} />Code intelligence</label>
         <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={preferences.automaticCompletion} onChange={event => setPreferences({ automaticCompletion: event.target.checked })} />Automatic completion</label>

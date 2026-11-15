@@ -120,7 +120,7 @@ impl CodeIntelConfig {
             max: Some(MAX_MAX_FILES as u64),
             env: None,
             choices: &[],
-            description: "Most source files indexed per project. A larger project is indexed in part, and says so",
+            description: "Most source files to index per project. Past it, Caudra indexes part of the project and reports the coverage as incomplete",
         },
     ];
 

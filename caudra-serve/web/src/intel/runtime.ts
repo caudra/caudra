@@ -10,7 +10,7 @@ const QUERY_TIMEOUT_MS = 8000
 const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024
 const MAX_DOCUMENTS = 16
-const DOCUMENT_LIMIT = "Some open files exceed the intelligence limits (16 files, 4 MiB each, 16 MiB total)."
+const DOCUMENT_LIMIT = "Code intelligence checks at most 16 open files, 4 MiB each and 16 MiB in all."
 const runtimes = new Map<string, IntelRuntime>()
 export const intelRuntime = (key: string) => runtimes.get(key)
 
