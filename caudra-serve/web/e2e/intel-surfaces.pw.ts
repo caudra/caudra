@@ -49,6 +49,11 @@ test("Problems filters, Enter, F8 and disk edits keep diagnostics current", asyn
   const drawer = page.getByRole(phone ? "dialog" : "region", { name: "Problems", exact: true })
   await expect(drawer).toBeVisible()
   if (!phone) {
+    await drawer.press("Control+Shift+m")
+    await expect(drawer).toBeHidden()
+    await expect(editor).toBeFocused()
+    await editor.press("Control+Shift+m")
+    await expect(drawer).toBeVisible()
     const resize = page.getByRole("separator", { name: "Resize Problems and editor" })
     await resize.focus()
     await resize.press("ArrowUp")

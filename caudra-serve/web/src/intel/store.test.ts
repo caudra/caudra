@@ -30,7 +30,7 @@ test("preferences default on, persist as browser switches, and host state stores
   expect(values.get(INTEL_KEY)).toBe("off")
   expect(values.get(AUTO_COMPLETION_KEY)).toBe("on")
   store.getState().setIntelHost("worktree", emptyIntelHost())
-  expect(Object.keys(store.getState().intel.worktree)).toEqual(["phase", "diagnostics", "overlays"])
+  expect(Object.keys(store.getState().intel.worktree)).toEqual(["phase", "diagnostics", "overlays", "drafts", "unavailable"])
   store.getState().setIntelHost("worktree", null)
   expect(store.getState().intel).toEqual({})
 })

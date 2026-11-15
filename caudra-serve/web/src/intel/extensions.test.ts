@@ -4,6 +4,7 @@ import { EditorView } from "@codemirror/view"
 import { diagnosticCount } from "@codemirror/lint"
 import { completionStatus, startCompletion } from "@codemirror/autocomplete"
 import { editing } from "@/workbench/editing"
+import { emptyIntelHost } from "@/store/intel"
 import { configureIntel, intelSlot, updateDiagnostics, type IntelBinding } from "./extensions"
 import { IntelRuntime } from "./runtime"
 import { intelHover } from "./hover"
@@ -40,7 +41,7 @@ test("pushed syntax diagnostics clear in the same transaction as an edit", () =>
   views.push(view)
   const binding: IntelBinding = {
     runtime, revision: 1, open: () => undefined, preferences: { enabled: true, automaticCompletion: true },
-    state: { phase: "connected", overlays: { [PATH]: 1 }, capabilities: { diagnostics: true, definition: false, references: false, hover: false, completion: false, documentSymbols: false, workspaceSymbols: false, highlights: false, callHierarchy: false }, diagnostics: {
+    state: { ...emptyIntelHost(), phase: "connected", overlays: { [PATH]: 1 }, capabilities: { diagnostics: true, definition: false, references: false, hover: false, completion: false, documentSymbols: false, workspaceSymbols: false, highlights: false, callHierarchy: false }, diagnostics: {
       [PATH]: { overlay: { path: PATH, scope: "overlay", revision: 1, truncated: false, items: [{ message: "missing ;", code: "missing", source: "syntax", severity: "error", exactness: "exact", provider: "graph", range: { start: { line: 0, character: 20 }, end: { line: 0, character: 20 } } }] } },
     } },
   }

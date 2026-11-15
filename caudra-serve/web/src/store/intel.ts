@@ -15,8 +15,10 @@ export type IntelHostState = {
   error?: string
   diagnostics: Record<string, Partial<Record<"disk" | "overlay", Diagnostics>>>
   overlays: Record<string, number>
+  drafts: Record<string, number>
+  unavailable: Record<string, string>
 }
-export const emptyIntelHost = (): IntelHostState => ({ phase: "disconnected", diagnostics: {}, overlays: {} })
+export const emptyIntelHost = (): IntelHostState => ({ phase: "disconnected", diagnostics: {}, overlays: {}, drafts: {}, unavailable: {} })
 
 export function putDiagnostics(state: IntelHostState, report: Diagnostics): IntelHostState {
   if (report.scope === "overlay" && (!Object.hasOwn(state.overlays, report.path) || state.overlays[report.path] !== report.revision)) return state
@@ -27,6 +29,7 @@ export function putDiagnostics(state: IntelHostState, report: Diagnostics): Inte
 export function pathDiagnostics(state: IntelHostState | undefined, path: string): Diagnostics | undefined {
   const reports = state && Object.hasOwn(state.diagnostics, path) ? state.diagnostics[path] : undefined
   if (state && Object.hasOwn(state.overlays, path)) return reports?.overlay?.revision === state.overlays[path] ? reports.overlay : undefined
+  if (state && Object.hasOwn(state.drafts, path)) return undefined
   return reports?.disk
 }
 

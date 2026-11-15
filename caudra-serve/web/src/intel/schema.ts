@@ -40,7 +40,7 @@ export const eventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("status"), seq: uint, status: statusSchema }),
   z.object({ type: z.literal("cleared"), seq: uint, path: z.string(), scope: z.enum(["disk", "overlay"]) }),
   z.object({ type: z.literal("resync") }),
-  z.object({ type: z.literal("error"), code: z.string(), message: z.string() }),
+  z.object({ type: z.literal("error"), code: z.string(), message: z.string(), path: z.string().optional() }),
 ])
 export const inputSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("open"), path: z.string(), revision: uint, text: z.string() }),

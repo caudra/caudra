@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input"
 import { useApp } from "@/store"
 import { pathDiagnostics } from "@/store/intel"
 import { useOpenInTab } from "@/workbench/open"
-import { DEFAULT_FILTER, SEVERITIES, filterProblems, intelStatus, problems, type ProblemFilter } from "./problems"
+import { DEFAULT_FILTER, SEVERITIES, filterProblems, intelStatus, problemCounts, problems, type ProblemFilter } from "./problems"
 import { ResultList } from "./result-list"
 import { useFileInfo } from "./file-info"
 
@@ -14,23 +14,30 @@ const ICONS = { error: CircleAlertIcon, warning: TriangleAlertIcon, information:
 
 export default function ProblemsDrawer({ worktree, revealed }: { worktree: WorktreeRef; revealed: () => void }) {
   const key = worktreeKey(worktree)
-  const state = useApp(state => state.intel[key])
-  const enabled = useApp(state => state.intelPreferences.enabled)
+  const status = useApp(state => intelStatus(state.intel[key], state.intelPreferences.enabled))
+  const complete = useApp(state => state.intel[key]?.status?.complete)
+  const truncated = useApp(state => Object.values(state.intel[key]?.diagnostics ?? {}).some(reports => reports.disk?.truncated || reports.overlay?.truncated))
+  const all = useApp(state => problems(state.intel[key]))
+  const counts = useApp(state => problemCounts(state.intel[key]))
   const center = useApp(state => state.center)
   const tab = center.tabs[activeTab(center)]
   const active = tab?.kind === "file" && worktreeKey(tab) === key ? tab.path : null
+  const report = useApp(state => active ? pathDiagnostics(state.intel[key], active) : undefined)
+  const unavailable = useApp(state => active && Object.hasOwn(state.intel[key]?.unavailable ?? {}, active) ? state.intel[key].unavailable[active] : undefined)
   const info = useFileInfo(key, active)
   const [filter, setFilter] = useState(DEFAULT_FILTER)
-  const all = useMemo(() => problems(state), [state])
-  const openPaths = new Set(Object.values(center.tabs).flatMap(tab => tab.kind === "file" && worktreeKey(tab) === key ? [tab.path] : []))
-  const filtered = filterProblems(all, filter, active, openPaths)
+  const openPaths = useMemo(() => new Set(Object.values(center.tabs).flatMap(tab => tab.kind === "file" && worktreeKey(tab) === key ? [tab.path] : [])), [center.tabs, key])
+  const filtered = useMemo(() => filterProblems(all, filter, active, openPaths), [all, filter, active, openPaths])
   const open = useOpenInTab()
   const [announcement, setAnnouncement] = useState("")
   useEffect(() => { const timer = setTimeout(() => setAnnouncement(`${filtered.length} problems shown, ${all.length} total`), ANNOUNCE_MS); return () => clearTimeout(timer) }, [filtered.length, all.length])
   const update = (change: Partial<ProblemFilter>) => setFilter(previous => ({ ...previous, ...change }))
-  const status = intelStatus(state, enabled)
-  const pending = filter.scope === "active" && active && !pathDiagnostics(state, active) && !info?.indexed
-  const empty = status !== "Ready" ? status === "Unsupported" ? "Unsupported language" : status : filter.scope === "active" && info?.supported === false ? "Unsupported language" : pending ? "Not indexed yet" : all.length ? "No problems match these filters" : "No problems"
+  const pending = filter.scope === "active" && active && !report && !info?.indexed
+  const empty = status !== "Ready" ? status === "Unsupported" ? "Unsupported language" : status : filter.scope === "active" && unavailable ? unavailable : filter.scope === "active" && info?.supported === false ? "Unsupported language" : pending ? "Not indexed yet" : all.length ? "No problems match these filters" : "No problems"
+  const items = useMemo(() => filtered.map(({ path, diagnostic }, index) => ({
+    id: `${path}:${index}`, path, label: `${SEVERITIES[diagnostic.severity]} · Syntax: ${diagnostic.message}`, detail: `Line ${diagnostic.range.start.line + 1}, column ${diagnostic.range.start.character + 1}`,
+    reveal: () => { open.file(worktree, path, { line: diagnostic.range.start.line + 1, column: diagnostic.range.start.character + 1, keep: true, side: false }); revealed() },
+  })), [filtered, open, worktree, revealed])
   return <>
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b p-2">
       <Input aria-label="Filter problem text" placeholder="Filter messages" value={filter.text} onChange={event => update({ text: event.target.value })} className="h-9 w-40 pointer-coarse:h-11" />
@@ -40,14 +47,11 @@ export default function ProblemsDrawer({ worktree, revealed }: { worktree: Workt
       </select>
       {(Object.keys(SEVERITIES) as (keyof typeof SEVERITIES)[]).map(severity => {
         const Icon = ICONS[severity]
-        return <button key={severity} className="wb-action flex items-center gap-1 text-xs aria-pressed:bg-accent" aria-pressed={filter.severities.includes(severity)} onClick={() => update({ severities: filter.severities.includes(severity) ? filter.severities.filter(value => value !== severity) : [...filter.severities, severity] })}><Icon aria-hidden className="size-4" />{SEVERITIES[severity]} ({all.filter(item => item.diagnostic.severity === severity).length})</button>
+        return <button key={severity} className="wb-action flex items-center gap-1 text-xs aria-pressed:bg-accent" aria-pressed={filter.severities.includes(severity)} onClick={() => update({ severities: filter.severities.includes(severity) ? filter.severities.filter(value => value !== severity) : [...filter.severities, severity] })}><Icon aria-hidden className="size-4" />{SEVERITIES[severity]} ({counts[severity]})</button>
       })}
     </div>
-    <p className="px-3 py-1 text-xs text-muted-foreground">{filtered.length} problems · {state?.status?.complete ? "Indexed worktree" : "Partial index"}{Object.values(state?.diagnostics ?? {}).some(reports => reports.disk?.truncated || reports.overlay?.truncated) ? " · Diagnostics truncated" : ""}</p>
+    <p className="px-3 py-1 text-xs text-muted-foreground">{filtered.length} problems · {complete ? "Indexed worktree" : "Partial index"}{truncated ? " · Diagnostics truncated" : ""}</p>
     <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
-    {filtered.length ? <ResultList label="Problems" items={filtered.map(({ path, diagnostic }, index) => ({
-      id: `${path}:${index}`, path, label: `${SEVERITIES[diagnostic.severity]} · Syntax: ${diagnostic.message}`, detail: `Line ${diagnostic.range.start.line + 1}, column ${diagnostic.range.start.character + 1}`,
-      reveal: () => { open.file(worktree, path, { line: diagnostic.range.start.line + 1, column: diagnostic.range.start.character + 1, keep: true, side: false }); revealed() },
-    }))} /> : <p className="p-4 text-sm text-muted-foreground">{empty}</p>}
+    {filtered.length ? <ResultList label="Problems" items={items} /> : <p className="p-4 text-sm text-muted-foreground">{empty}</p>}
   </>
 }

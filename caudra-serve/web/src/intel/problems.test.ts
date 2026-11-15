@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { emptyIntelHost, putDiagnostics } from "@/store/intel"
-import { DEFAULT_FILTER, filterProblems, groupByPath, intelStatus, nextProblem, problems } from "./problems"
+import { DEFAULT_FILTER, filterProblems, groupByPath, intelStatus, nextProblem, problemCounts, problems } from "./problems"
 import type { Diagnostic, Diagnostics } from "./schema"
 
 const MESSAGE = "missing ;"
@@ -43,4 +43,18 @@ test("disabled and disconnected states do not claim there are no problems", () =
   expect(intelStatus(undefined, false)).toBe("Disabled")
   expect(intelStatus(emptyIntelHost(), true)).toBe("Disconnected")
   expect(intelStatus({ ...emptyIntelHost(), phase: "connecting" }, true)).toBe("Indexing")
+})
+
+test("unrelated revisions preserve aggregate, count and unchanged problem row identities", () => {
+  const state = host()
+  const items = problems(state)
+  const counts = problemCounts(state)
+  const revised = { ...state, overlays: { "other.rs": 2 }, drafts: { "other.rs": 2 } }
+  expect(problems(revised)).toBe(items)
+  expect(problemCounts(revised)).toBe(counts)
+  const changed = putDiagnostics(revised, report("z.rs", [diagnostic(4)]))
+  expect(problems(changed)[0]).toBe(items[0])
+  expect(problems(changed)[1]).toBe(items[1])
+  expect(problems(changed)[2]).not.toBe(items[2])
+  expect(problems({ ...revised, overlays: { "a.rs": 2 } })).toEqual([items[2]])
 })

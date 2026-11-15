@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react"
+import { useLayoutEffect, useRef } from "react"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import { useApp } from "@/store"
@@ -11,10 +11,18 @@ export default function IntelSurfaces({ panel, phone }: { panel: IntelPanel; pho
   const trigger = useRef(document.activeElement)
   const returnFocus = useFocusReturn(phone)
   const region = useRef<HTMLDivElement>(null)
-  const restore = () => { if (trigger.current instanceof HTMLElement && trigger.current.isConnected) trigger.current.focus() }
-  const close = () => { setPanel(null); if (!phone) restore() }
+  const close = () => setPanel(null)
   const title = panel.kind === "problems" ? "Problems" : "References"
-  useEffect(() => { if (!phone) region.current?.focus() }, [phone])
+  useLayoutEffect(() => {
+    if (phone) return
+    const element = region.current
+    element?.focus()
+    return () => {
+      const focused = document.activeElement
+      if (focused !== document.body && !element?.contains(focused)) return
+      if (trigger.current instanceof HTMLElement && trigger.current.isConnected) trigger.current.focus()
+    }
+  }, [phone])
   const body = panel.kind === "problems" ? <ProblemsDrawer worktree={panel.worktree} revealed={() => { if (phone) setPanel(null) }} /> : <ReferencesPeek request={panel} revealed={() => { if (phone) setPanel(null) }} />
   if (phone) return <Sheet open onOpenChange={open => { if (!open) close() }}><SheetContent side="bottom" className="h-[80dvh]! gap-0 pb-[env(safe-area-inset-bottom)]" onCloseAutoFocus={returnFocus}>
     <SheetHeader><SheetTitle>{title}</SheetTitle><SheetDescription>Syntax checks and approximate navigation</SheetDescription></SheetHeader>{body}
