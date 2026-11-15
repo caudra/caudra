@@ -1571,6 +1571,7 @@ dependencies = [
  "betlang",
  "caudra-agent",
  "caudra-browser",
+ "caudra-code-intel",
  "caudra-config",
  "caudra-diff",
  "caudra-docs",
@@ -1612,6 +1613,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows-sys 0.61.2",
+ "workcell-code-intel",
  "workspace-hack",
 ]
 
@@ -1785,6 +1787,7 @@ dependencies = [
  "async-trait",
  "caudra-agent",
  "caudra-automation",
+ "caudra-code-intel",
  "caudra-config",
  "caudra-decision",
  "caudra-proxy",
@@ -1812,6 +1815,7 @@ dependencies = [
  "tracing",
  "url",
  "workcell",
+ "workcell-code-intel",
  "workcell-tool-contract",
  "workspace-hack",
 ]
