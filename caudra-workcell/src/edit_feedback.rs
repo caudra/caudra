@@ -157,8 +157,7 @@ fn deadline(ctx: &ToolContext, mode: EditFeedback, files: usize) -> Option<Insta
         EditFeedback::Off | EditFeedback::Syntax => SYNTAX_BUDGET_PER_FILE,
     };
     let budget = per_file.saturating_mul(u32::try_from(files).unwrap_or(u32::MAX));
-    let remaining = ctx.deadline.remaining().ok()?;
-    Some(Instant::now() + remaining.map_or(budget, |remaining| remaining.min(budget)))
+    Some(capped(ctx.deadline.remaining().ok()?, budget))
 }
 
 /// Each target parsed from disk, `None` for one that is missing or unparseable, or `None` for all
@@ -288,7 +287,7 @@ impl Feedback {
             match earlier.get_mut(&(error.message.clone(), error.snippet.clone())) {
                 Some(count) if *count > 0 => *count -= 1,
                 _ => self.introduced.push(SyntaxError {
-                    snippet: shortened(&error.snippet),
+                    snippet: shortened(&error.snippet, MAX_SNIPPET_CHARS),
                     ..error
                 }),
             }
@@ -391,7 +390,7 @@ impl Feedback {
             if symbol.change == Change::Changed
                 && let Some(signature) = &symbol.signature
             {
-                let _ = write!(text, " `{}`", shortened(signature));
+                let _ = write!(text, " `{}`", shortened(signature, MAX_SNIPPET_CHARS));
             }
             if let Some(references) = symbol.references {
                 let _ = write!(text, ", {} {BY_NAME}", counted(references, REFERENCE_NOUN));
@@ -485,13 +484,18 @@ fn references(snapshot: &Snapshot, after: &FileView, name: &str) -> usize {
     elsewhere + here
 }
 
-fn shortened(text: &str) -> String {
-    if text.chars().count() <= MAX_SNIPPET_CHARS {
+pub(crate) fn shortened(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
         return text.to_owned();
     }
-    let mut shown: String = text.chars().take(MAX_SNIPPET_CHARS).collect();
+    let mut shown: String = text.chars().take(max_chars).collect();
     shown.push(ELLIPSIS);
     shown
+}
+
+/// `cap` from now, or sooner when the call's own deadline is nearer.
+pub(crate) fn capped(remaining: Option<Duration>, cap: Duration) -> Instant {
+    Instant::now() + remaining.map_or(cap, |remaining| remaining.min(cap))
 }
 
 pub(crate) const fn kind_label(kind: SymbolKind) -> &'static str {

@@ -25,7 +25,7 @@ use workcell_code_intel::{
     Query, QueryContext, Request, Response, Symbol, query,
 };
 
-use crate::edit_feedback::kind_label;
+use crate::edit_feedback::{capped, kind_label, shortened};
 use crate::{shown_of, source_code_graph_result, subtree_search_intent};
 
 pub(crate) const CODE_INTEL_CONTRACT: &str = "code_intel.v1";
@@ -60,7 +60,6 @@ const MAX_SCAN: usize = 2_000;
 /// How long a query waits for the index to take in changes, or for a first crawl.
 const QUERY_WAIT: Duration = Duration::from_secs(10);
 const MAX_DETAIL_CHARS: usize = 160;
-const ELLIPSIS: char = '…';
 const DETAIL_SEPARATOR: &str = " | ";
 const DOC_SEPARATOR: &str = " — ";
 const SYNTAX_ERROR_KIND: &str = "syntax error";
@@ -583,8 +582,7 @@ impl CodeIntelCall {
             .deadline
             .remaining()
             .map_err(|message| ToolError::new(ToolFailure::Timeout, message))?;
-        let deadline =
-            Instant::now() + remaining.map_or(QUERY_WAIT, |remaining| remaining.min(QUERY_WAIT));
+        let deadline = capped(remaining, QUERY_WAIT);
         let mut session = Session {
             root: &root,
             deadline,
@@ -1029,7 +1027,9 @@ fn located(mut row: Row, view: Option<&FileView>) -> Row {
             row.detail = Some(text.trim().to_owned());
         }
     }
-    row.detail = row.detail.map(|detail| shortened(&detail));
+    row.detail = row
+        .detail
+        .map(|detail| shortened(&detail, MAX_DETAIL_CHARS));
     row.line += 1;
     row.col += 1;
     row.end_line += 1;
@@ -1043,15 +1043,6 @@ fn within(path: &str, under: Option<&str>) -> bool {
                 .strip_prefix(under)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
-}
-
-fn shortened(text: &str) -> String {
-    if text.chars().count() <= MAX_DETAIL_CHARS {
-        return text.to_owned();
-    }
-    let mut shown: String = text.chars().take(MAX_DETAIL_CHARS).collect();
-    shown.push(ELLIPSIS);
-    shown
 }
 
 #[cfg(test)]
