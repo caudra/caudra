@@ -1066,6 +1066,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-code-intel"
+version = "0.2.0-preview.17"
+dependencies = [
+ "arc-swap",
+ "caudra-files",
+ "flume",
+ "serde",
+ "smol",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "workcell-code-intel",
+ "workcell-mcp-files",
+ "workcell-mcp-source-code-graph",
+ "workcell-source-code-graph",
+ "workspace-hack",
+]
+
+[[package]]
 name = "caudra-config"
 version = "0.2.0-preview.17"
 dependencies = [

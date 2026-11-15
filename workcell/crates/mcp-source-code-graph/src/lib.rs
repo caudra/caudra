@@ -34,7 +34,9 @@ pub use bound::{RAW_RESULT_CEILING_BYTES, Shrinkable, fit};
 #[cfg(feature = "mcp")]
 pub use catalog::catalog;
 pub use catalog::specs;
-pub use crawl::{CrawlSkip, CrawlTruncation, Crawled, crawl, crawl_filesystem_limits};
+pub use crawl::{
+    CrawlSkip, CrawlTruncation, Crawled, crawl, crawl_filesystem_limits, read_confined,
+};
 pub use engine::{SourceCodeGraph, estimate_tokens};
 pub use error::SourceCodeGraphError;
 pub use group::{PreparedSourceCodeContext, PreparedSourceCodeRefs, SourceCodeGraphToolGroup};

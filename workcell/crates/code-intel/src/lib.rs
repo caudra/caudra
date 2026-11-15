@@ -15,7 +15,7 @@ mod provider;
 pub mod query;
 mod snapshot;
 
-pub use index::{Index, IndexError, Upsert};
+pub use index::{Index, IndexError, SnapshotJob, Upsert};
 pub use model::{
     Call, CallDirection, CallHierarchy, CompletionItem, CompletionList, CompletionSource,
     Diagnostic, DiagnosticReport, DocumentSymbol, Exactness, Highlight, HighlightKind, Hover,
