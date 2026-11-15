@@ -1038,6 +1038,33 @@ version = 6
 # Type: string. Default: `<data dir>/worktrees`.
 # directory = <string>
 
+[code_intel]
+# Syntax diagnostics and name-based navigation, built in and always local. The
+# web editor uses them unless `web` is off. Agents get them only when
+# `edit_feedback` or `tool` asks.
+
+# Syntax diagnostics, completion, hover and navigation in the editor of
+# `caudra serve`.
+# Type: bool.
+# web = true
+
+# What `file_write`, `file_edit` and `file_apply_patch` tell the model about
+# the code they changed, in local sessions: `syntax` reports the syntax errors
+# an edit introduced, and `symbols` also the definitions it added, removed or
+# changed.
+# Type: string.
+# edit_feedback = "off"
+
+# Give the model the read-only `code_intel` tool in local sessions:
+# diagnostics, definitions, references, hover and symbol search.
+# Type: bool.
+# tool = false
+
+# Most source files indexed per project. A larger project is indexed in part,
+# and says so.
+# Type: usize, 1 to 200000.
+# max_files = 20000
+
 [images]
 # The model behind `image_generate`. Image endpoints of your own are
 # `[images.<name>]` tables in the global providers.toml. Only the global

@@ -22,7 +22,7 @@ use caudra_config::steering::{SteeringRule, SteeringRulesConfig};
 use caudra_config::websearch::{WebsearchBackendName, WebsearchConfig};
 use caudra_config::workcell::WORKCELL_FORMAT;
 use caudra_config::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, ConfigValue,
+    AgentConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES, DecisionsConfig,
     Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
     NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig,
@@ -541,6 +541,18 @@ fn write_worktrees_section(out: &mut String) {
          each one appears in Orca's worktree list. `directory` applies only to worktrees git \
          creates. See [Worktrees](/docs/worktrees/) for what `/worktree` does with each \
          backend.\n"
+    )
+    .unwrap();
+}
+
+fn write_code_intel_section(out: &mut String) {
+    write_section(out, "[code_intel]", CodeIntelConfig::FIELDS);
+    writeln!(
+        out,
+        "Code intelligence is built in and runs on this machine: it parses each file for syntax \
+         errors and matches definitions and references by name, without a language server. It \
+         stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote \
+         workspaces and sandboxes.\n"
     )
     .unwrap();
 }
@@ -1465,6 +1477,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_snapshots_section(&mut out);
     write_telemetry_section(&mut out);
     write_worktrees_section(&mut out);
+    write_code_intel_section(&mut out);
     write_images_section(&mut out);
     write_websearch_section(&mut out);
     write_decisions_section(&mut out);

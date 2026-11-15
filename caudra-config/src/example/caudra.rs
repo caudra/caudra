@@ -1,4 +1,5 @@
 use crate::browser::{BROWSER_TABLE, BrowserConfig};
+use crate::code_intel::{CODE_INTEL_TABLE, CodeIntelConfig};
 use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig, FeatureMode};
 use crate::experimental::{Feature, FeatureFlags};
@@ -75,6 +76,9 @@ const LINK_ABOUT: &str = "What a hub this process links to may do here: `caudra 
      a machine of its own, or the TUI. A session a hub starts, the files it reads, and the \
      terminals it opens stay inside `roots`. Only the global caudra.toml may hold this table, and \
      a change applies when the process starts.";
+const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
+     always local. The web editor uses them unless `web` is off. Agents get them only when \
+     `edit_feedback` or `tool` asks.";
 const BROWSER_ABOUT: &str = "The browser `caudra serve` runs for each project. Only the global \
      caudra.toml may hold this table, because it names a program Caudra runs, and a change \
      applies when the server starts.";
@@ -160,6 +164,11 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed("telemetry".into()), TelemetryConfig::FIELDS)
             .about(TELEMETRY_ABOUT),
         Table::of(Header::Fixed("worktrees".into()), WorktreesConfig::FIELDS),
+        Table::of(
+            Header::Fixed(CODE_INTEL_TABLE.into()),
+            CodeIntelConfig::FIELDS,
+        )
+        .about(CODE_INTEL_ABOUT),
         Table::of(Header::Fixed(IMAGES_TABLE.into()), ImagesConfig::FIELDS).about(IMAGES_ABOUT),
         Table::of(Header::Fixed("decisions".into()), DecisionsConfig::FIELDS)
             .about(DECISIONS_ABOUT),
