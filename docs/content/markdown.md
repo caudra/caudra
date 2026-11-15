@@ -229,6 +229,27 @@ Set `ui.mermaid = "off"` to leave every mermaid block as code.
 mermaid = "off"
 ```
 
+## Task lists
+
+The experimental [web UI](/docs/serve/#web-ui) draws a checkbox for each task
+list item. Besides `[ ]` for open and `[x]` for done, it reads two more states:
+
+| Marker | State | Drawn as |
+| --- | --- | --- |
+| `[o]` or `[/]` | In progress | A checkbox marked with a dash |
+| `[-]` | Cancelled | An empty checkbox, with the item struck through |
+
+```markdown
+- [x] Write the parser
+- [o] Write the tests
+- [-] Port the old fixtures
+```
+
+This works in replies, Markdown file previews, and pull request and issue
+text. Where you can tick `[ ]` and `[x]` boxes, such as a pull request
+description, the in-progress and cancelled boxes stay read-only. The terminal
+UI shows every marker as text.
+
 ## Links
 
 Explicit Markdown links, HTTP(S) autolinks, and bare HTTP(S) URLs are underlined. Hover a link to show its target. Supporting terminals receive OSC 8 hyperlink metadata, and a click can use an available local desktop or WSL opener.

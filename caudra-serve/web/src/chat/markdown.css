@@ -81,6 +81,10 @@
     margin: 0 0.2em 0.25em -1.4em;
     vertical-align: middle;
   }
+  .markdown li[data-task-state="cancelled"] {
+    color: var(--muted-foreground);
+    text-decoration: line-through;
+  }
 
   .markdown :not(pre) > code {
     padding: 0.2em 0.4em;

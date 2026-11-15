@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { CANCELLED_LABEL, DOING_LABEL } from "../src/chat/task-states"
 import { chooseTheme } from "./settings"
 
 const ORIGINAL = "export const greeting = 'Hello workbench'\n"
@@ -50,7 +51,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   const git = async (...args: string[]) => (await exec("git", args, { cwd: root, env: runtime.env })).stdout.trim()
   await mkdir(join(root, "src", "app"), { recursive: true })
   await writeFile(join(root, "src", "app", "main.ts"), ORIGINAL)
-  await writeFile(join(root, "README.md"), "# Workbench fixture\n\nA local project for browser checks.\n\n- Files\n  - Markdown previews\n")
+  await writeFile(join(root, "README.md"), "# Workbench fixture\n\nA local project for browser checks.\n\n- Files\n  - Markdown previews\n\n## Tasks\n\n- [o] Draw task states\n- [-] Drop old markers\n")
   await writeFile(join(root, ".gitignore"), "ignored.txt\n")
   await writeFile(join(root, "ignored.txt"), "hidden by default\n")
   await writeFile(join(root, "image.bin"), new Uint8Array([0, 1, 2, 3]))
@@ -156,8 +157,10 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   const markdown = page.getByRole("article", { name: "Markdown preview", exact: true })
   await expect(markdown.locator("h1")).toHaveCSS("font-size", "28px")
   await expect(markdown.locator("p")).toHaveCSS("font-size", "14px")
-  await expect(markdown.locator(".markdown > ul")).toHaveCSS("list-style-type", "disc")
+  await expect(markdown.locator(".markdown > ul:not(.contains-task-list)")).toHaveCSS("list-style-type", "disc")
   await expect(markdown.locator("ul ul")).toHaveCSS("list-style-type", "circle")
+  await expect(markdown.getByRole("checkbox", { name: DOING_LABEL, exact: true })).toHaveJSProperty("indeterminate", true)
+  await expect(markdown.locator("li").filter({ has: page.getByRole("checkbox", { name: CANCELLED_LABEL, exact: true }) })).toHaveCSS("text-decoration-line", "line-through")
   await page.getByRole("button", { name: "Source", exact: true }).click()
   await expect(page.getByRole("textbox", { name: "Editor for README.md", exact: true })).toBeVisible()
   await page.getByTestId("center-pane").getByRole("button", { name: "Preview", exact: true }).click()

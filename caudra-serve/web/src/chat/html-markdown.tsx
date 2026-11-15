@@ -4,11 +4,13 @@ import ReactMarkdown, { type Options } from "react-markdown"
 import rehypeRaw from "rehype-raw"
 import rehypeSanitize, { defaultSchema, type Options as Schema } from "rehype-sanitize"
 
-import { COMPONENTS, MarkdownPlugins, REMARK_PLUGINS } from "@/chat/markdown"
+import { COMPONENTS, MarkdownPlugins, REMARK_PLUGINS, TaskBox } from "@/chat/markdown"
+import { rehypeTaskStates } from "@/chat/task-states"
 
 const UNPREFIXED_IDS = { clobberPrefix: "" }
 const MATH_CLASSES = ["math-inline", "math-display"]
 const TaskOffset = createContext<number | null>(null)
+export const TOGGLE_TASK = "Toggle task"
 
 /** GitHub's allow-list, with the classes remark-math gives `code` and ids
  * under `prefix`. */
@@ -42,7 +44,7 @@ function prefixFootnoteLinks(prefix: string) {
 export default function HtmlMarkdown({ text, prefix, onTaskToggle }: { text: string; prefix: string; onTaskToggle?: (offset: number) => void }) {
   const extraPlugins = useContext(MarkdownPlugins)
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(
-    () => [rehypeRaw, [rehypeSanitize, schemaFor(prefix)], prefixFootnoteLinks(prefix), ...extraPlugins],
+    () => [rehypeRaw, [rehypeSanitize, schemaFor(prefix)], prefixFootnoteLinks(prefix), rehypeTaskStates, ...extraPlugins],
     [prefix, extraPlugins]
   )
   return (
@@ -60,7 +62,7 @@ export default function HtmlMarkdown({ text, prefix, onTaskToggle }: { text: str
         },
         input: function TaskInput({ node: _node, ...props }) {
           const offset = useContext(TaskOffset)
-          return <input {...props} disabled={offset === null} aria-label="Toggle task" className="pointer-coarse:min-h-11 pointer-coarse:min-w-11" onChange={() => { if (offset !== null) onTaskToggle(offset) }} />
+          return <TaskBox {...props} disabled={offset === null} aria-label={props["aria-label"] ?? TOGGLE_TASK} className="pointer-coarse:min-h-11 pointer-coarse:min-w-11" onChange={() => { if (offset !== null) onTaskToggle(offset) }} />
         },
       } : COMPONENTS}
     >
