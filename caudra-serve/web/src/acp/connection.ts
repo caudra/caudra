@@ -41,6 +41,7 @@ import {
   REQUEST_REFUSED,
   SESSION_CLOSE,
   SESSION_CLOSED,
+  SESSION_DELIVERY,
   SESSION_UNSHOWN,
   STEER_DELIVERY,
   TURN_ENDED,
@@ -65,6 +66,7 @@ import {
   QUESTION_RESOLVED,
   SESSION_BOUNDARY,
   SESSION_CANCEL,
+  STOP_FAILED_KIND,
   TASK_QUEUE_CHANGED,
   TASK_QUEUE_LIST,
   boundarySchema,
@@ -102,13 +104,16 @@ const renamedSchema = z.object({ sessionId: z.string(), title: z.string() })
 const renameResultSchema = z.object({ title: z.string() })
 const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().optional() })
 export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.enum(["paused", "policy_denied"]), message: z.string() })
+const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
 export type RequestRefusalKind = z.infer<typeof refusedRequestSchema>["kind"]
+export type DeliveryNotice = z.infer<typeof deliveryNoticeSchema>
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
+  delivery?: (notice: DeliveryNotice) => void
   rewound?: (sessionId: string, messageId: string) => void
   features?: (features: string[]) => void
   sessionRenamed?: (params: RenameParams) => void
@@ -227,6 +232,10 @@ function identity(params: unknown): unknown {
 export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   let features: string[] = []
   const app = client({ name: CLIENT_NAME })
+    .onNotification(SESSION_DELIVERY, identity, ({ params }) => {
+      const parsed = deliveryNoticeSchema.safeParse(params)
+      if (parsed.success) events.delivery?.(parsed.data)
+    })
     .onNotification("_caudra/event", identity, ({ params }) => {
       const seen = runSeenSchema.safeParse(params)
       if (seen.success && seen.data.runId != null) events.runSeen?.(seen.data.sessionId, seen.data.runId)

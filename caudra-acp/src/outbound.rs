@@ -1538,6 +1538,16 @@ impl Outbound {
         locked(&self.0).deliver(&line, false, |_, _| true);
     }
 
+    pub(crate) fn notify_structured(&self, method: &str, params: Value) {
+        let Some(line) = frame(Notification {
+            method: Arc::from(method),
+            params: Some(params),
+        }) else {
+            return;
+        };
+        locked(&self.0).deliver(&line, false, |_, member| member.queue.is_structured());
+    }
+
     /// Sends what [`Self::notify_ext`] does to the connections `reach` names, except those an
     /// announcement already showed `revision` or a newer one, so each change reaches a client
     /// once however many paths announce it, and a late one never shows an older queue. Every

@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test"
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
-import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
+import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELIVERY, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
 import { activeTab, tabId } from "@/center/model"
 import {
   CLOSED_REFUSAL,
@@ -26,6 +28,8 @@ import { heldPath, sessionPath, takeOverPath } from "@/sessions/api"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
 import { itemsOf } from "@/chat/reducer"
+import { NoticeRow } from "@/chat/timeline-row"
+import { STOP_FAILED_KIND } from "@/acp/controls"
 
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
@@ -86,6 +90,12 @@ const CHOSEN_MODEL = "local/qwen"
  * drops with no close frame. */
 const NORMAL_CLOSE = 1000
 const DROPPED_CLOSE = 1006
+const DELIVERY_BARRIER = "Delivery notice handled"
+const DELIVERY_NOTICES = [
+  ["retrying", "Background results could not be saved; retrying. Automatic continuation resumes when a save succeeds."],
+  ["recovered", "Saving background results recovered; automatic continuation resumes."],
+  [STOP_FAILED_KIND, "Could not stop the running task"],
+] as const
 
 type Request = { id: number; method: string; params: Record<string, unknown> }
 type Listed = { sessionId: string; cwd: string; title?: string; _meta?: unknown }
@@ -346,6 +356,27 @@ test("new sessions open on the server's default or the chosen model, and prompts
   expect(first!.sessionId).toBe(SECOND_SESSION)
   expect(first!._meta).toEqual({ promptId: expect.any(String), caudra: { messageId } })
   expect(steer!._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })
+})
+
+test.each(DELIVERY_NOTICES)("a %s delivery notification renders once as a chat notice", async (kind, message) => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await store.getState().newSession(DIR)
+  const progressed = new Promise<void>((resolve) => {
+    const unsubscribe = store.subscribe((state) => {
+      if (!itemsOf(state.sessions[SESSION]!).some((item) => item.type === "message" && item.text === DELIVERY_BARRIER)) return
+      unsubscribe()
+      resolve()
+    })
+  })
+  agent.push({ jsonrpc: "2.0", method: SESSION_DELIVERY, params: { sessionId: SESSION, kind, message } })
+  agent.push(chunk(SESSION, "agent_message_chunk", DELIVERY_BARRIER))
+  await progressed
+  const notices = itemsOf(store.getState().sessions[SESSION]!).filter((item) => item.type === "notice")
+  expect(notices).toHaveLength(1)
+  expect(notices[0]!.text).toBe(message)
+  expect(notices[0]!.ended).toBe(kind === STOP_FAILED_KIND ? "error" : undefined)
+  expect(renderToStaticMarkup(createElement(NoticeRow, { item: notices[0]! }))).toContain(message)
 })
 
 test("a permission asked again with a change shows the change, the answer goes to each time it was asked, and one the agent withdraws leaves", async () => {

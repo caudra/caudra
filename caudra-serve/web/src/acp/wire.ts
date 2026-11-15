@@ -11,6 +11,7 @@ export const TURN_ENDED = "_caudra/turn/ended"
 export const REQUEST_RESOLVED = "_caudra/request/resolved"
 export const REQUEST_REFUSED = "_caudra/request/refused"
 export const SESSION_CLOSED = "_caudra/session/closed"
+export const SESSION_DELIVERY = "_caudra/session/delivery"
 /** Part of a session's turn was too long to route to the browser. */
 export const SESSION_UNSHOWN = "_caudra/session/unshown"
 /** What a restart cut off in a session no longer describes it: a run started. */

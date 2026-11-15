@@ -1,4 +1,4 @@
-import { controllerOf } from "@/acp/controls"
+import { STOP_FAILED_KIND, controllerOf } from "@/acp/controls"
 import { splitChildSession } from "@/chat/children/session"
 import { UNSHOWN_TEXT } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
@@ -48,6 +48,9 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
     }
     case "ReceivedTask":
       deliverFrom(ctx, msg.key, msg.report.sessionId, { type: "background-task", report: msg.report })
+      return true
+    case "ReceivedDelivery":
+      deliverOwn(ctx, msg.key, msg.notice.sessionId, { type: "notice", text: msg.notice.message, ...(msg.notice.kind === STOP_FAILED_KIND ? { ended: "error" } : {}) })
       return true
     case "ReceivedSubagent":
       deliverFrom(ctx, msg.key, msg.report.sessionId, { type: "subagent", report: msg.report })
