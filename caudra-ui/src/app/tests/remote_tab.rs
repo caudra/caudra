@@ -18,7 +18,7 @@ use caudra_storage::sessions::PermissionMode;
 use smol::{LocalExecutor, Timer, future};
 use test_case::test_case;
 
-use super::background_runtime::controller_prompt;
+use super::background_runtime::{CommandHook, controller_prompt};
 use super::*;
 use crate::agent::AgentHandles;
 use crate::components::audit_log::PanelTab;
@@ -229,11 +229,21 @@ fn a_remote_tab_shows_and_reads_what_the_hosts_tab_does() {
     remote.attach_app(&mut remote_app);
     let counted = context_counted(&local);
 
+    let runtime = remote_app.session_runtime.clone().unwrap();
+    let (relay, relayed) = flume::unbounded();
+    remote_app.session_runtime = Some(Arc::new(CommandHook::queries_relayed(
+        Arc::clone(&runtime),
+        relay,
+    )));
     let _ = remote_app.poll_main_context();
     remote_app.follow_session(SessionQuery::RequestPrefix(None));
     remote_app.follow_session(SessionQuery::PendingRequest(REQUEST_ID.into()));
     let asked = remote_app.take_pending_answers();
     let asks = asked.len();
+    remote_app.session_runtime = Some(runtime);
+    for (reply, answer) in relayed.drain() {
+        reply.send(answer.recv().unwrap());
+    }
     for landing in asked {
         smol::block_on(landing)(&mut remote_app);
     }
