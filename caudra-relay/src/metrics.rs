@@ -17,10 +17,12 @@ pub enum Outcome {
     Invalid,
     Timeout,
     Failed,
+    /// A CA's TLS-ALPN-01 validation handshake, closed once it completed.
+    Validation,
 }
 
 impl Outcome {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Api,
         Self::Spliced,
         Self::Offline,
@@ -30,6 +32,7 @@ impl Outcome {
         Self::Invalid,
         Self::Timeout,
         Self::Failed,
+        Self::Validation,
     ];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +46,7 @@ impl Outcome {
             Self::Invalid => "invalid",
             Self::Timeout => "timeout",
             Self::Failed => "failed",
+            Self::Validation => "validation",
         }
     }
 }
@@ -54,8 +58,7 @@ pub struct Metrics {
     bytes_from_clients: AtomicU64,
     bytes_to_clients: AtomicU64,
     tunnels_admitted: AtomicU64,
-    certificates_issued: AtomicU64,
-    certificates_failed: AtomicU64,
+    tunnels_kicked: AtomicU64,
 }
 
 /// Counts a stream as open until dropped.
@@ -85,20 +88,20 @@ impl Metrics {
         self.tunnels_admitted.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn certificate(&self, issued: bool) {
-        let counter = if issued {
-            &self.certificates_issued
-        } else {
-            &self.certificates_failed
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+    /// Counts a tunnel the relay closed because its device lost admission or reconnected.
+    pub fn tunnel_kicked(&self) {
+        self.tunnels_kicked.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn render(&self, tunnels_online: usize, tracked_nonces: usize, draining: bool) -> String {
+    #[cfg(test)]
+    pub fn tunnels_kicked(&self) -> u64 {
+        self.tunnels_kicked.load(Ordering::Relaxed)
+    }
+
+    pub fn render(&self, tunnels_online: usize, draining: bool) -> String {
         let mut text = String::new();
-        let mut metric = |name: &str, kind: &str, value: u64| {
-            let _ = writeln!(text, "# TYPE {name} {kind}\n{name} {value}");
-        };
+        let mut metric =
+            |name: &str, kind: &str, value: u64| write_metric(&mut text, name, kind, value);
         metric(
             "caudra_relay_streams_open",
             "gauge",
@@ -108,11 +111,6 @@ impl Metrics {
             "caudra_relay_tunnels_online",
             "gauge",
             tunnels_online as u64,
-        );
-        metric(
-            "caudra_relay_tracked_nonces",
-            "gauge",
-            tracked_nonces as u64,
         );
         metric("caudra_relay_draining", "gauge", u64::from(draining));
         for (name, counter) in [
@@ -128,14 +126,7 @@ impl Metrics {
                 "caudra_relay_tunnels_admitted_total",
                 &self.tunnels_admitted,
             ),
-            (
-                "caudra_relay_certificates_issued_total",
-                &self.certificates_issued,
-            ),
-            (
-                "caudra_relay_certificates_failed_total",
-                &self.certificates_failed,
-            ),
+            ("caudra_relay_tunnels_kicked_total", &self.tunnels_kicked),
         ] {
             metric(name, "counter", counter.load(Ordering::Relaxed));
         }
@@ -152,6 +143,10 @@ impl Metrics {
     }
 }
 
+pub(crate) fn write_metric(text: &mut String, name: &str, kind: &str, value: u64) {
+    let _ = writeln!(text, "# TYPE {name} {kind}\n{name} {value}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Metrics, Outcome};
@@ -161,14 +156,14 @@ mod tests {
         let metrics = Metrics::default();
         metrics.connection(Outcome::Spliced, 3, 5);
         let open = metrics.stream_opened();
-        let text = metrics.render(1, 0, false);
+        let text = metrics.render(1, false);
         assert!(text.contains("caudra_relay_connections_total{outcome=\"spliced\"} 1\n"));
         assert!(text.contains("caudra_relay_bytes_from_clients_total 3\n"));
         assert!(text.contains("caudra_relay_streams_open 1\n"));
         drop(open);
         assert!(
             metrics
-                .render(1, 0, false)
+                .render(1, false)
                 .contains("caudra_relay_streams_open 0\n")
         );
     }

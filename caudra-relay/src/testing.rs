@@ -1,5 +1,5 @@
-//! An in-process relay on 127.0.0.1 with a fake DNS and a local CA, for integration tests here
-//! and in the crates that dial it.
+//! An in-process relay on 127.0.0.1 with a fake DNS and a local CA, its device authority in
+//! process or in an issuer of its own, for integration tests here and in the crates that dial it.
 
 use std::{
     future, io,
@@ -29,7 +29,7 @@ use rustls::{
 use tempfile::TempDir;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{Notify, watch},
     task::JoinHandle,
 };
 use tokio_rustls::TlsConnector;
@@ -37,12 +37,18 @@ use tokio_tungstenite::client_async_with_config;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[cfg(test)]
+use crate::relay::{SyncError, sync_mirror};
 use crate::{
     Limits, Registry, RelayConfig, RelayError,
+    authority::{Authority, AuthorityConfig},
     certificates::{issue, key_and_csr, parse_leaf},
-    issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, TxtRecord},
+    forward::{DeviceAuthority, RemoteIssuer},
+    identity::{CertPin, Identity},
+    issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, Revoker, TxtRecord},
+    issuer_server::IssuerServer,
     registry::RelayCertificate,
-    relay::{Relay, Shared},
+    relay::{OwnCertificate, Relay, Shared},
     throttle::ClientKey,
     tls::crypto_provider,
     unix_now,
@@ -51,6 +57,9 @@ use crate::{
 pub const TEST_RELAY_HOST: &str = "relay.test";
 pub const TEST_DEVICE_ZONE: &str = "d.test";
 const DB_FILE: &str = "relay.db";
+const ISSUER_DB_FILE: &str = "issuer.db";
+const ISSUER_NAME: &str = "caudra-issuer";
+const RELAY_NAME: &str = "caudra-relay";
 const ROOT_NAME: &str = "caudra-relay test root";
 const CHALLENGE_PREFIX: &str = "_acme-challenge";
 const CHALLENGE_VALUE: &str = "local-issuer";
@@ -65,11 +74,51 @@ pub struct LocalIssuer {
     ca: rcgen::Issuer<'static, KeyPair>,
     root_pem: String,
     dns: Arc<dyn DnsProvider>,
-    revoked: Mutex<Vec<String>>,
+    revoked: watch::Sender<Vec<String>>,
     held: AtomicBool,
     renew_at_once: AtomicBool,
     fail_before_ordering: AtomicBool,
     renewal_info_down: AtomicBool,
+    revocations_down: AtomicBool,
+    orders: Gate,
+    revocations: Gate,
+}
+
+/// Holds the calls that reach it while a test holds it, until the test releases it.
+pub struct Gate {
+    held: watch::Sender<bool>,
+    arrived: Notify,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            held: watch::channel(false).0,
+            arrived: Notify::new(),
+        }
+    }
+}
+
+impl Gate {
+    pub fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    pub fn release(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// Resolves once a call has reached the gate while held.
+    pub async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    async fn pass(&self) {
+        if *self.held.borrow() {
+            self.arrived.notify_one();
+            let _ = self.held.subscribe().wait_for(|held| !held).await;
+        }
+    }
 }
 
 impl LocalIssuer {
@@ -86,12 +135,39 @@ impl LocalIssuer {
             ca: rcgen::Issuer::new(params, key),
             root_pem,
             dns,
-            revoked: Mutex::new(Vec::new()),
+            revoked: watch::channel(Vec::new()).0,
             held: AtomicBool::new(false),
             renew_at_once: AtomicBool::new(false),
             fail_before_ordering: AtomicBool::new(false),
             renewal_info_down: AtomicBool::new(false),
+            revocations_down: AtomicBool::new(false),
+            orders: Gate::default(),
+            revocations: Gate::default(),
         })
+    }
+
+    /// Where orders wait, after signing, while a test holds it.
+    pub fn orders(&self) -> &Gate {
+        &self.orders
+    }
+
+    /// Where revocations wait, before they count, while a test holds it.
+    pub fn revocations(&self) -> &Gate {
+        &self.revocations
+    }
+
+    /// Fails every revocation while `down`, as a CA that does not answer.
+    pub fn take_revocations_down(&self, down: bool) {
+        self.revocations_down.store(down, Ordering::Relaxed);
+    }
+
+    /// Resolves once the issuer revoked `cert_id`.
+    pub async fn revoked_soon(&self, cert_id: &str) {
+        let _ = self
+            .revoked
+            .subscribe()
+            .wait_for(|revoked| revoked.iter().any(|revoked| revoked == cert_id))
+            .await;
     }
 
     /// Keeps every order from now on pending, as at a CA that takes its time.
@@ -122,10 +198,7 @@ impl LocalIssuer {
 
     /// ARI ids of the certificates revoked so far.
     pub fn revoked(&self) -> Vec<String> {
-        self.revoked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.revoked.borrow().clone()
     }
 }
 
@@ -170,6 +243,7 @@ impl Issuer for LocalIssuer {
             public_key: request.public_key,
         }
         .signed_by(&self.ca)?;
+        self.orders.pass().await;
         Ok(leaf.pem())
     }
 
@@ -186,13 +260,21 @@ impl Issuer for LocalIssuer {
                 end: now + VALIDITY.as_secs(),
             }))
     }
+}
 
+#[async_trait]
+impl Revoker for LocalIssuer {
     async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError> {
         let cert_id = parse_leaf(leaf_der)?.cert_id;
-        self.revoked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(cert_id);
+        self.revocations.pass().await;
+        if self.revocations_down.load(Ordering::Relaxed) {
+            return Err(IssueError::Unavailable);
+        }
+        self.revoked.send_modify(|revoked| {
+            if !revoked.contains(&cert_id) {
+                revoked.push(cert_id);
+            }
+        });
         Ok(())
     }
 }
@@ -252,21 +334,112 @@ impl DnsProvider for FakeDns {
     }
 }
 
+/// Where a test relay's device authority runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Topology {
+    /// In the relay's process, over its registry.
+    Local,
+    /// In an issuer of its own on 127.0.0.1, over mutual TLS with both identities pinned.
+    Split,
+}
+
+/// The issuer of a [`Topology::Split`] relay, with its own registry and CA account.
+pub struct SplitIssuer {
+    addr: SocketAddr,
+    url: Url,
+    authority: Arc<Authority>,
+    pub(crate) issuer_identity: Identity,
+    pub(crate) relay_identity: Identity,
+    /// The issuer certificate the relay trusts, its pin unless a test swaps it.
+    relay_trusts: CertPin,
+    serving: Option<(CancellationToken, JoinHandle<()>)>,
+    _db: TempDir,
+}
+
+impl SplitIssuer {
+    async fn start(
+        config: &RelayConfig,
+        issuer: Arc<LocalIssuer>,
+        relay_trusts: Option<CertPin>,
+    ) -> Result<Self, RelayError> {
+        let db = TempDir::new()?;
+        let registry = Registry::open(&db.path().join(ISSUER_DB_FILE))?;
+        let authority = Authority::start(AuthorityConfig::from(config), registry, issuer).await?;
+        let (issuer_identity, _) = Identity::generate(ISSUER_NAME).map_err(io::Error::other)?;
+        let (relay_identity, _) = Identity::generate(RELAY_NAME).map_err(io::Error::other)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let mut split = Self {
+            url: Url::parse(&format!("https://{addr}")).map_err(io::Error::other)?,
+            addr,
+            authority,
+            relay_trusts: relay_trusts.unwrap_or_else(|| issuer_identity.pin()),
+            issuer_identity,
+            relay_identity,
+            serving: None,
+            _db: db,
+        };
+        split.serve(listener)?;
+        Ok(split)
+    }
+
+    fn serve(&mut self, listener: TcpListener) -> Result<(), RelayError> {
+        let server = IssuerServer::new(
+            Arc::clone(&self.authority),
+            &self.issuer_identity,
+            self.relay_identity.pin(),
+            Duration::ZERO,
+        )
+        .map_err(io::Error::other)?;
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(server.serve(listener, stop.clone().cancelled_owned()));
+        self.serving = Some((stop, serving));
+        Ok(())
+    }
+
+    /// `https://127.0.0.1:<port>`, as the relay dials it.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    fn remote(&self) -> Result<RemoteIssuer, RelayError> {
+        RemoteIssuer::new(self.url.clone(), &self.relay_identity, self.relay_trusts)
+            .map_err(|error| io::Error::other(error).into())
+    }
+
+    /// Stops the issuer and returns once it accepts no more connections.
+    pub async fn stop(&mut self) {
+        if let Some((stop, serving)) = self.serving.take() {
+            stop.cancel();
+            let _ = serving.await;
+        }
+    }
+
+    /// Starts the stopped issuer again at the same address.
+    pub async fn restart(&mut self) -> Result<(), RelayError> {
+        let listener = TcpListener::bind(self.addr).await?;
+        self.serve(listener)
+    }
+}
+
 /// A relay serving [`TEST_RELAY_HOST`] and devices under [`TEST_DEVICE_ZONE`] on 127.0.0.1,
 /// with its registry in a temporary directory. Clients reach both names at [`TestRelay::addr`]
 /// and trust [`TestRelay::root_pem`].
 pub struct TestRelay {
     addr: SocketAddr,
     relay_url: Url,
+    config: RelayConfig,
     issuer: Arc<LocalIssuer>,
     /// The issuer a relay started with an unreachable CA orders through.
     deferred: Option<Arc<DeferredIssuer>>,
+    split: Option<SplitIssuer>,
     dns: Arc<FakeDns>,
     client_config: Arc<ClientConfig>,
     stop: CancellationToken,
     listening: watch::Receiver<bool>,
     serving: JoinHandle<()>,
     shared: Arc<Shared>,
+    authority: Arc<Authority>,
     db: TempDir,
 }
 
@@ -276,22 +449,53 @@ impl TestRelay {
     }
 
     pub async fn start_with(limits: Limits) -> Result<Self, RelayError> {
-        Self::launch(limits, false).await
+        Self::start_in(Topology::Local, limits).await
+    }
+
+    pub async fn start_in(topology: Topology, limits: Limits) -> Result<Self, RelayError> {
+        Self::launch(limits, false, topology, None).await
+    }
+
+    /// A split relay that trusts `pin` for its issuer instead of the issuer's own.
+    pub async fn start_split_trusting(pin: CertPin) -> Result<Self, RelayError> {
+        Self::launch(Limits::default(), false, Topology::Split, Some(pin)).await
     }
 
     /// A relay whose CA does not answer until [`TestRelay::reach_ca`], started over a
     /// registry that already holds the relay certificate the local CA issued.
     pub async fn start_with_unreachable_ca(limits: Limits) -> Result<Self, RelayError> {
-        Self::launch(limits, true).await
+        Self::launch(limits, true, Topology::Local, None).await
     }
 
-    async fn launch(limits: Limits, unreachable_ca: bool) -> Result<Self, RelayError> {
-        let db = TempDir::new()?;
+    async fn launch(
+        limits: Limits,
+        unreachable_ca: bool,
+        topology: Topology,
+        relay_trusts: Option<CertPin>,
+    ) -> Result<Self, RelayError> {
         let dns = Arc::new(FakeDns::default());
         let issuer = Arc::new(LocalIssuer::new(dns.clone()).map_err(IssueError::from)?);
-        let registry = Registry::open(&db.path().join(DB_FILE))?;
         let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
         config.limits = limits;
+        let split = match topology {
+            Topology::Local => None,
+            Topology::Split => {
+                Some(SplitIssuer::start(&config, Arc::clone(&issuer), relay_trusts).await?)
+            }
+        };
+        Self::launch_relay(config, issuer, dns, split, unreachable_ca).await
+    }
+
+    /// Starts the relay over a fresh registry, as a host that lost its disk does.
+    async fn launch_relay(
+        config: RelayConfig,
+        issuer: Arc<LocalIssuer>,
+        dns: Arc<FakeDns>,
+        split: Option<SplitIssuer>,
+        unreachable_ca: bool,
+    ) -> Result<Self, RelayError> {
+        let db = TempDir::new()?;
+        let registry = Registry::open(&db.path().join(DB_FILE))?;
         let deferred = match unreachable_ca {
             true => {
                 let (key_pkcs8, csr) = key_and_csr(TEST_RELAY_HOST).map_err(IssueError::from)?;
@@ -310,7 +514,32 @@ impl TestRelay {
             Some(deferred) => deferred.clone(),
             None => issuer.clone(),
         };
-        let relay = Relay::start(config, registry, relay_issuer).await?;
+        let (relay, authority) = match &split {
+            None => {
+                let authority = Authority::start(
+                    AuthorityConfig::from(&config),
+                    registry.clone(),
+                    Arc::clone(&relay_issuer),
+                )
+                .await?;
+                let own = OwnCertificate {
+                    issuer: relay_issuer,
+                    challenges: None,
+                };
+                let local = DeviceAuthority::Local(Arc::clone(&authority));
+                let relay = Relay::start(config.clone(), registry, local, own).await?;
+                (relay, authority)
+            }
+            Some(split) => {
+                let own = OwnCertificate {
+                    issuer: relay_issuer,
+                    challenges: Some(Arc::default()),
+                };
+                let remote = DeviceAuthority::Remote(split.remote()?);
+                let relay = Relay::start(config.clone(), registry, remote, own).await?;
+                (relay, Arc::clone(&split.authority))
+            }
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let relay_url = Url::parse(&format!("https://{TEST_RELAY_HOST}:{}", addr.port()))
@@ -320,6 +549,7 @@ impl TestRelay {
         let stop = CancellationToken::new();
         let serving = tokio::spawn(relay.serve(vec![listener], stop.clone().cancelled_owned()));
         let _ = listening.wait_for(|listening| *listening).await;
+        let _ = shared.ready.subscribe().wait_for(|ready| *ready).await;
         let mut roots = RootCertStore::empty();
         roots.add(
             CertificateDer::from_pem_slice(issuer.root_pem().as_bytes())
@@ -332,14 +562,17 @@ impl TestRelay {
         Ok(Self {
             addr,
             relay_url,
+            config,
             issuer,
             deferred,
+            split,
             dns,
             client_config: Arc::new(client_config),
             stop,
             listening,
             serving,
             shared,
+            authority,
             db,
         })
     }
@@ -402,14 +635,58 @@ impl TestRelay {
             .await;
     }
 
-    /// How many request nonces the relay remembers.
+    /// The device authority, in process or in the split issuer.
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.authority
+    }
+
+    /// Mirrors the devices the authority changed since the relay's last sync, as the relay does
+    /// every minute.
     #[cfg(test)]
-    pub(crate) fn tracked_nonces(&self) -> usize {
-        self.shared.verifier.tracked()
+    pub(crate) async fn sync_mirror(&self) -> Result<(), SyncError> {
+        sync_mirror(&self.shared, false).await
+    }
+
+    /// How many tunnels the relay closed because their device lost admission or reconnected.
+    #[cfg(test)]
+    pub(crate) fn tunnels_kicked(&self) -> u64 {
+        self.shared.metrics.tunnels_kicked()
     }
 
     pub fn issuer(&self) -> &LocalIssuer {
         &self.issuer
+    }
+
+    /// The issuer of a [`Topology::Split`] relay.
+    pub fn split(&mut self) -> Option<&mut SplitIssuer> {
+        self.split.as_mut()
+    }
+
+    /// Resolves once the relay has mirrored every device its authority binds `times` times.
+    pub async fn mirrored(&self, times: u64) {
+        let _ = self
+            .shared
+            .synced
+            .subscribe()
+            .wait_for(|synced| *synced >= times)
+            .await;
+    }
+
+    /// Stops the relay and starts another over an empty registry with the same CA and
+    /// authority, as a relay host replaced after losing its disk.
+    pub async fn replace(mut self) -> Result<Self, RelayError> {
+        self.shutdown().await;
+        self.shared.closing.cancel();
+        let Self {
+            config,
+            issuer,
+            dns,
+            split,
+            serving,
+            ..
+        } = self;
+        let _ = serving.await;
+        Self::launch_relay(config, issuer, dns, split, false).await
     }
 
     pub fn dns(&self) -> &FakeDns {

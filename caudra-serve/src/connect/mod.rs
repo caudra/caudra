@@ -69,6 +69,10 @@ const POLL_LAST: Duration = Duration::from_secs(60);
 /// A CA that refused stays refused for a while, so retries back off far.
 const CERTIFICATE_RETRY_FIRST: Duration = Duration::from_secs(30);
 const CERTIFICATE_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
+/// A relay that answered with a certificate for another key or name is
+/// misbehaving, and each fresh order costs the CA's budget, so it is asked
+/// again only after this.
+const MISMATCH_RETRY: Duration = Duration::from_secs(60 * 60);
 /// A monotonic clock may stand still while the machine sleeps, so a
 /// renewal weeks away is looked at again within this.
 const RECHECK_AT_MOST: Duration = Duration::from_secs(60 * 60);
@@ -102,6 +106,8 @@ pub(crate) enum ConnectFailure {
     Key(#[from] rcgen::Error),
     #[error("{0}")]
     Certificate(&'static str),
+    #[error("{0}")]
+    Mismatch(&'static str),
     #[error("TLS failed: {0}")]
     Tls(#[from] rustls::Error),
     #[error("the relay could not issue a certificate: {0}")]
@@ -267,6 +273,39 @@ impl Backoff {
 
     fn reset(&mut self) {
         self.next = self.first;
+    }
+}
+
+/// How long the certificate manager waits after each advance.
+struct CertificateWaits {
+    poll: Backoff,
+    retry: Backoff,
+}
+
+impl Default for CertificateWaits {
+    fn default() -> Self {
+        Self {
+            poll: Backoff::new(POLL_FIRST, POLL_LAST),
+            retry: Backoff::new(CERTIFICATE_RETRY_FIRST, CERTIFICATE_RETRY_LAST),
+        }
+    }
+}
+
+impl CertificateWaits {
+    fn after(&mut self, result: &Result<Next, ConnectFailure>, now: u64) -> Duration {
+        match result {
+            Ok(Next::Poll) => {
+                self.retry.reset();
+                self.poll.next()
+            }
+            Ok(Next::At(at)) => {
+                self.poll.reset();
+                self.retry.reset();
+                Duration::from_secs(at.saturating_sub(now)).min(RECHECK_AT_MOST)
+            }
+            Err(ConnectFailure::Mismatch(_)) => MISMATCH_RETRY,
+            Err(_) => self.retry.next(),
+        }
     }
 }
 
@@ -618,26 +657,14 @@ impl Connect {
             certificates: &self.certificates,
             host: &session.device.host,
         };
-        let mut poll = Backoff::new(POLL_FIRST, POLL_LAST);
-        let mut retry = Backoff::new(CERTIFICATE_RETRY_FIRST, CERTIFICATE_RETRY_LAST);
+        let mut waits = CertificateWaits::default();
         loop {
             let result = manager.advance(now()).await;
             let error = result.as_ref().err().map(ToString::to_string);
-            let wait = match result {
-                Ok(Next::Poll) => {
-                    retry.reset();
-                    poll.next()
-                }
-                Ok(Next::At(at)) => {
-                    poll.reset();
-                    retry.reset();
-                    Duration::from_secs(at.saturating_sub(now())).min(RECHECK_AT_MOST)
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "connect certificate failed; retrying");
-                    retry.next()
-                }
-            };
+            if let Err(error) = &result {
+                tracing::warn!(%error, "connect certificate failed; retrying");
+            }
+            let wait = waits.after(&result, now());
             let valid_until = self.certificates.valid_until().map(milliseconds);
             self.status
                 .send_if_modified(|status| status.certificate_progress(valid_until, error));
@@ -699,6 +726,7 @@ async fn stopped(wait: Duration, stop: &CancellationToken) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use caudra_config::ConnectConfig;
     use caudra_config::config_file::{CONFIG_FILE, load_global_config};
@@ -710,7 +738,8 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        Connect, ConnectLink, ConnectRefusal, ConnectState, GONE, NOT_FOUND, RelayNetwork,
+        CERTIFICATE_RETRY_FIRST, CertificateWaits, Connect, ConnectFailure, ConnectLink,
+        ConnectRefusal, ConnectState, GONE, MISMATCH_RETRY, NOT_FOUND, RelayNetwork,
         WRONG_DEVICE_HOST,
         store::{CONNECT_DIRECTORY, StoredDevice, private_state},
     };
@@ -723,6 +752,7 @@ mod tests {
     const TUNNEL_ERROR: &str = "tunnel disconnected";
     const LOOPBACK: &str = "127.0.0.1:0";
     const VALID_UNTIL: u64 = 1;
+    const NOW: u64 = 0;
 
     fn connect(state: ConnectState) -> (TempDir, Connect) {
         let directory = private_state();
@@ -742,6 +772,17 @@ mod tests {
             status.host = Some(HOST.to_owned());
         });
         (directory, connect)
+    }
+
+    #[test_case(ConnectFailure::Mismatch(CERTIFICATE_ERROR), MISMATCH_RETRY ; "a_misbehaving_relay")]
+    #[test_case(ConnectFailure::Certificate(CERTIFICATE_ERROR), CERTIFICATE_RETRY_FIRST ; "any_other_failure")]
+    fn a_certificate_mismatch_waits_long_from_the_first_retry(
+        failure: ConnectFailure,
+        expected: Duration,
+    ) {
+        let mut waits = CertificateWaits::default();
+
+        assert_eq!(waits.after(&Err(failure), NOW), expected);
     }
 
     #[test_case(ConnectState::Online, HOST, true ; "its_host")]

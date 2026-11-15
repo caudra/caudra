@@ -11,7 +11,7 @@ use std::{
 };
 
 use axum::{Extension, Router, http::StatusCode, routing::get};
-use caudra_connect::{ConnectError, Verifier, api::PATH_HEALTH, wire::StreamOpen};
+use caudra_connect::{ConnectError, api::PATH_HEALTH, wire::StreamOpen};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -21,7 +21,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::{Instant, interval, sleep, timeout},
 };
@@ -31,15 +31,17 @@ use tracing::{info, warn};
 
 use crate::{
     api::{self, ClientAddr},
+    authority::{Authority, AuthorityConfig},
     certificates::{Issued, issue, key_and_csr},
     config::RelayConfig,
+    forward::{DeviceAuthority, IssuerLink, Unreachable},
     issuer::{IssueError, Issuer},
     metrics::{Metrics, Outcome},
     registry::{Registry, RegistryError, RelayCertificate},
     sni::{ClientHello, read_client_hello},
     splice::{Traffic, splice},
     throttle::{ClientKey, RateLimit, Slot, Slots},
-    tls::{CertificateSlot, certified_key, server_config},
+    tls::{ALPN_ACME_TLS, AlpnChallenges, CertificateSlot, certified_key, server_config},
     tunnels::{Route, Tunnels},
     unix_now,
 };
@@ -56,13 +58,16 @@ const MAX_TUNNEL_HANDSHAKES: usize = 256;
 /// per IPv6 /48.
 pub(crate) const MAX_TUNNEL_HANDSHAKES_PER_ADDRESS: usize = 4;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
-const EXPIRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the relay mirrors the devices its authority changed.
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the relay reports the devices online and mirrors every device its authority binds.
+const FULL_SYNC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const SYNC_RETRY_FIRST: Duration = Duration::from_secs(5);
 const BUCKET_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const CERTIFICATE_RETRY_FIRST: Duration = Duration::from_secs(10);
 const CERTIFICATE_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
-const RESTARTED: &str = "the relay restarted before the order finished";
 const PATH_METRICS: &str = "/metrics";
 const HEALTHY: &str = "ok";
 const NO_CERTIFICATE: &str = "waiting for the relay certificate";
@@ -87,9 +92,10 @@ pub(crate) struct Throttles {
 
 pub(crate) struct Shared {
     pub config: RelayConfig,
+    /// The mirror of the devices the authority binds, and the relay's own certificate.
     pub registry: Registry,
-    pub issuer: Arc<dyn Issuer>,
-    pub verifier: Verifier,
+    /// Where device requests go, and where the mirror comes from.
+    pub link: IssuerLink,
     pub tunnels: Tunnels,
     pub metrics: Metrics,
     pub throttles: Throttles,
@@ -102,6 +108,10 @@ pub(crate) struct Shared {
     pub handshake_clients: Arc<Slots>,
     /// True once the relay holds a certificate for its own host.
     pub ready: watch::Sender<bool>,
+    /// How many times the mirror took the authority's changes.
+    pub synced: watch::Sender<u64>,
+    /// The authority's cursor as of the mirror's last sync, held while a sync runs.
+    pub mirror_cursor: AsyncMutex<u64>,
     /// Client connections and certificate orders, which a shutdown drains.
     pub tasks: TaskTracker,
     /// Stops accepting connections and winds down idle API connections.
@@ -110,25 +120,56 @@ pub(crate) struct Shared {
     pub closing: CancellationToken,
 }
 
+/// Who issues the relay host's own certificate. With `challenges`, the issuer validates the
+/// relay host over TLS-ALPN-01, so the listener accepts the CA's `acme-tls/1` handshakes
+/// before the relay holds a certificate, and nothing else.
+pub struct OwnCertificate {
+    pub issuer: Arc<dyn Issuer>,
+    pub challenges: Option<Arc<AlpnChallenges>>,
+}
+
 pub struct Relay {
     shared: Arc<Shared>,
     acceptor: TlsAcceptor,
     api: Router,
     listening: watch::Sender<bool>,
     background: JoinSet<()>,
+    /// Accepts before the relay holds its certificate, for TLS-ALPN-01 validation.
+    bootstrap: bool,
 }
 
 impl Relay {
-    /// Loads the relay host's certificate from the registry and starts obtaining or renewing
-    /// it through `issuer` in the background, retrying while the CA is unreachable, and
-    /// expiring inactive devices. Needs nothing but the registry to return.
-    pub async fn start(
+    /// A single-host relay: `issuer` orders device certificates and the relay's own, and the
+    /// authority runs in process over the same registry.
+    pub async fn start_local(
         config: RelayConfig,
         registry: Registry,
         issuer: Arc<dyn Issuer>,
     ) -> Result<Self, RelayError> {
-        registry.fail_pending_orders(RESTARTED).await?;
-        let slot = Arc::new(CertificateSlot::default());
+        let authority = Authority::start(
+            AuthorityConfig::from(&config),
+            registry.clone(),
+            Arc::clone(&issuer),
+        )
+        .await?;
+        let own = OwnCertificate {
+            issuer,
+            challenges: None,
+        };
+        Self::start(config, registry, DeviceAuthority::Local(authority), own).await
+    }
+
+    /// Loads the relay host's certificate from the registry and starts obtaining or renewing
+    /// it in the background, retrying while the CA is unreachable, and mirroring the devices
+    /// `authority` binds. Needs nothing but the registry to return.
+    pub async fn start(
+        config: RelayConfig,
+        registry: Registry,
+        authority: DeviceAuthority,
+        own: OwnCertificate,
+    ) -> Result<Self, RelayError> {
+        let bootstrap = own.challenges.is_some();
+        let slot = Arc::new(CertificateSlot::new(own.challenges.unwrap_or_default()));
         let stored = registry
             .relay_certificate(config.relay_host.clone())
             .await?
@@ -157,10 +198,11 @@ impl Relay {
             handshakes: Arc::new(Semaphore::new(MAX_TUNNEL_HANDSHAKES)),
             handshake_clients: Slots::new(MAX_TUNNEL_HANDSHAKES_PER_ADDRESS),
             ready: watch::channel(current.is_some()).0,
+            synced: watch::channel(0).0,
+            mirror_cursor: AsyncMutex::new(0),
             config,
             registry,
-            issuer,
-            verifier: Verifier::new(),
+            link: IssuerLink::from(authority),
             tunnels: Tunnels::default(),
             metrics: Metrics::default(),
             tasks: TaskTracker::new(),
@@ -170,17 +212,22 @@ impl Relay {
         let mut background = JoinSet::new();
         background.spawn(maintain_relay_certificate(
             Arc::clone(&shared),
+            own.issuer,
             slot,
             current,
         ));
-        background.spawn(expire_devices(Arc::clone(&shared)));
+        background.spawn(keep_mirror(Arc::clone(&shared)));
         background.spawn(sweep_buckets(Arc::clone(&shared)));
+        if let Some(authority) = shared.link.local() {
+            background.spawn(Arc::clone(authority).maintain());
+        }
         Ok(Self {
             api: api::router(Arc::clone(&shared)),
             shared,
             acceptor,
             listening: watch::channel(false).0,
             background,
+            bootstrap,
         })
     }
 
@@ -192,11 +239,13 @@ impl Relay {
             .route(
                 PATH_METRICS,
                 get(move || async move {
-                    metrics.metrics.render(
-                        metrics.tunnels.len(),
-                        metrics.verifier.tracked(),
-                        metrics.draining.is_cancelled(),
-                    )
+                    let mut text = metrics
+                        .metrics
+                        .render(metrics.tunnels.len(), metrics.draining.is_cancelled());
+                    if let Some(authority) = metrics.link.local() {
+                        text.push_str(&authority.render_metrics());
+                    }
+                    text
                 }),
             )
             .route(
@@ -220,17 +269,18 @@ impl Relay {
         self.listening.subscribe()
     }
 
-    /// Starts accepting once the relay holds its certificate, serves until `shutdown`
-    /// resolves, then stops accepting and waits up to the configured drain for open streams
-    /// and orders before closing what is left.
+    /// Starts accepting once the relay holds its certificate, or at once to answer
+    /// TLS-ALPN-01 validation, serves until `shutdown` resolves, then stops accepting and waits
+    /// up to the configured drain for open streams and orders before closing what is left.
     pub async fn serve(mut self, listeners: Vec<TcpListener>, shutdown: impl Future<Output = ()>) {
         let mut shutdown = pin!(shutdown);
         let mut ready = self.shared.ready.subscribe();
         let mut accepting = JoinSet::new();
-        let ready_first = tokio::select! {
-            ready = ready.wait_for(|ready| *ready) => ready.is_ok(),
-            () = shutdown.as_mut() => false,
-        };
+        let ready_first = self.bootstrap
+            || tokio::select! {
+                ready = ready.wait_for(|ready| *ready) => ready.is_ok(),
+                () = shutdown.as_mut() => false,
+            };
         if ready_first {
             for listener in listeners {
                 accepting.spawn(accept(
@@ -253,10 +303,13 @@ impl Relay {
         while accepting.join_next().await.is_some() {}
         self.listening.send_replace(false);
         shared.tasks.close();
-        if timeout(shared.config.drain, shared.tasks.wait())
-            .await
-            .is_err()
-        {
+        let drained = async {
+            shared.tasks.wait().await;
+            if let Some(authority) = shared.link.local() {
+                authority.drain().await;
+            }
+        };
+        if timeout(shared.config.drain, drained).await.is_err() {
             warn!(
                 open = shared.tasks.len(),
                 "drain deadline passed, closing what is still open"
@@ -282,6 +335,7 @@ async fn obtain_relay_certificate(
 /// with backoff while the CA fails.
 async fn maintain_relay_certificate(
     shared: Arc<Shared>,
+    issuer: Arc<dyn Issuer>,
     slot: Arc<CertificateSlot>,
     mut current: Option<Issued>,
 ) {
@@ -298,8 +352,7 @@ async fn maintain_relay_certificate(
             .filter(|issued| issued.not_after > unix_now())
             .map(|issued| issued.cert_id.as_str());
         let obtained = async {
-            let certificate =
-                obtain_relay_certificate(shared.issuer.as_ref(), host, replaces).await?;
+            let certificate = obtain_relay_certificate(issuer.as_ref(), host, replaces).await?;
             let key = certified_key(&certificate.issued.chain_pem, &certificate.key_pkcs8)?;
             shared
                 .registry
@@ -337,28 +390,68 @@ async fn sweep_buckets(shared: Arc<Shared>) {
     }
 }
 
-async fn expire_devices(shared: Arc<Shared>) {
-    let mut ticks = interval(EXPIRY_INTERVAL);
+/// Mirrors every device the authority binds at start and hourly, reporting the devices online,
+/// and the devices it changed every minute in between, retrying with backoff while the
+/// authority does not answer.
+async fn keep_mirror(shared: Arc<Shared>) {
+    let mut retry = SYNC_RETRY_FIRST;
+    let mut last_full: Option<Instant> = None;
     loop {
-        ticks.tick().await;
-        let now = unix_now();
-        let cutoff = now.saturating_sub(shared.config.inactive_after.as_secs());
-        let expired = async {
-            shared.registry.touch(shared.tunnels.devices(), now).await?;
-            shared.registry.expire(cutoff, now).await
-        };
-        match expired.await {
-            Ok(names) => {
-                for name in &names {
-                    shared.tunnels.kick(name);
+        let full = last_full.is_none_or(|at| at.elapsed() >= FULL_SYNC_INTERVAL);
+        match sync_mirror(&shared, full).await {
+            Ok(()) => {
+                if full {
+                    last_full = Some(Instant::now());
                 }
-                if !names.is_empty() {
-                    info!(expired = names.len(), "retired inactive devices");
-                }
+                retry = SYNC_RETRY_FIRST;
+                sleep(SYNC_INTERVAL).await;
             }
-            Err(error) => warn!(%error, "expiring inactive devices failed"),
+            Err(error) => {
+                warn!(%error, full, retry_secs = retry.as_secs(), "mirroring the authority's devices failed");
+                sleep(retry).await;
+                retry = (retry * 2).min(SYNC_INTERVAL);
+            }
         }
     }
+}
+
+/// Mirrors the devices the authority changed since the last sync, or with `full` every device
+/// it binds, which also reports the devices online. Tunnels of devices the authority revoked or
+/// no longer knows close. One sync runs at a time.
+pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncError> {
+    let mut cursor = shared.mirror_cursor.lock().await;
+    let (since, seen) = match full {
+        true => (0, shared.tunnels.devices()),
+        false => (*cursor, Vec::new()),
+    };
+    let changes = shared.link.sync(seen, since).await?;
+    let changed = changes.changes.len();
+    let lost = shared
+        .registry
+        .apply_changes(changes.changes, full.then_some(changes.cursor))
+        .await?;
+    for name in &lost {
+        shared.tunnels.kick(name);
+    }
+    *cursor = changes.cursor;
+    if full || !lost.is_empty() {
+        info!(
+            full,
+            changed,
+            closed = lost.len(),
+            "mirrored the authority's devices"
+        );
+    }
+    shared.synced.send_modify(|count| *count += 1);
+    Ok(())
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum SyncError {
+    #[error(transparent)]
+    Unreachable(#[from] Unreachable),
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
 }
 
 /// Takes one of the relay's connection permits before each accept, so a flood waits in the
@@ -490,6 +583,9 @@ async fn route(
     if sni == shared.config.relay_host {
         return serve_api(shared, Replay::new(hello, stream), acceptor, api).await;
     }
+    if !*shared.ready.borrow() {
+        return Outcome::Offline;
+    }
     let Some(name) = shared.config.device_name(&sni) else {
         return Outcome::UnknownHost;
     };
@@ -519,6 +615,9 @@ async fn serve_api(
         Ok(Err(_)) => return Outcome::Failed,
         Err(_) => return Outcome::Timeout,
     };
+    if tls.get_ref().1.alpn_protocol() == Some(ALPN_ACME_TLS) {
+        return Outcome::Validation;
+    }
     let service = TowerToHyperService::new(api);
     let mut connection = pin!(
         http1::Builder::new()

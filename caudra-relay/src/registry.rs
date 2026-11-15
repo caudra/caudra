@@ -1,6 +1,7 @@
 //! The relay's SQLite registry: devices, retired names, certificates and quota events.
 
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -11,6 +12,7 @@ use caudra_connect::{
     api::{CertificateState, CertificateStatus, RenewalWindow},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::{JoinError, spawn_blocking};
 
@@ -28,6 +30,10 @@ const ISSUANCE_KEY: &str = "relay";
 const STATE_PENDING: &str = "pending";
 const STATE_ISSUED: &str = "issued";
 const STATE_FAILED: &str = "failed";
+const STATE_REVOKED: &str = "revoked";
+/// The quota key that counts registrations from every client together.
+const ALL_CLIENTS: &str = "*";
+const REVOKED_DURING_ORDER: &str = "the device was revoked while its order ran";
 /// Each entry upgrades the schema by one version, in order.
 const MIGRATIONS: &[&str] = &[
     "
@@ -91,6 +97,44 @@ const MIGRATIONS: &[&str] = &[
         created INTEGER NOT NULL
     );
 ",
+    "
+    CREATE TABLE mirror (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        public_key TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        updated INTEGER NOT NULL
+    );
+    INSERT INTO mirror (id, name, public_key, revoked, updated)
+        SELECT id, name, public_key, revoked, last_seen FROM devices;
+",
+    "
+    CREATE TABLE ca_revocations (
+        cert_id TEXT PRIMARY KEY,
+        device TEXT NOT NULL,
+        chain TEXT NOT NULL,
+        not_after INTEGER NOT NULL,
+        queued INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+    );
+    CREATE TABLE device_changes (
+        version INTEGER PRIMARY KEY AUTOINCREMENT,
+        device TEXT NOT NULL UNIQUE
+    );
+    INSERT INTO device_changes (device) SELECT id FROM devices ORDER BY created, id;
+    ALTER TABLE mirror RENAME TO mirror_before;
+    CREATE TABLE mirror (
+        id TEXT PRIMARY KEY,
+        name TEXT UNIQUE,
+        public_key TEXT,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL
+    );
+    INSERT INTO mirror (id, name, public_key, revoked, version)
+        SELECT id, name, public_key, revoked, 0 FROM mirror_before;
+    DROP TABLE mirror_before;
+",
 ];
 
 #[derive(Debug, Error)]
@@ -109,6 +153,8 @@ pub enum RegistryError {
     Key(String),
     #[error("too many devices registered from this address today")]
     RegistrationQuota,
+    #[error("the authority registered as many devices today as it allows")]
+    RegistrationBudget,
     #[error("too many new certificate orders for this device this week")]
     OrderQuota,
     #[error("device was revoked")]
@@ -121,13 +167,16 @@ pub enum RegistryError {
     NotCurrent,
     #[error("the current certificate is not due for renewal yet")]
     TooEarly,
+    #[error("the certificate replaces names was revoked")]
+    CertificateRevoked,
     #[error("the relay ordered as many new certificates this week as its CA allows")]
     IssuanceBudget,
 }
 
 type Result<T, E = RegistryError> = std::result::Result<T, E>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A device as its authority binds it, and as the relay mirrors it for tunnels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub id: String,
     pub name: String,
@@ -135,8 +184,58 @@ pub struct DeviceRecord {
     pub revoked: bool,
 }
 
+/// A name and key the authority binds to a device id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub name: String,
+    pub public_key: PublicKey,
+}
+
+/// What the authority holds for a device id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    Bound(Binding),
+    Revoked,
+    /// Never registered, or expired.
+    Unknown,
+}
+
+/// The state of one device as of `version`, which grows with every change the authority makes
+/// to any device, so a mirror applies a change only over an older one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceChange {
+    pub version: u64,
+    pub id: String,
+    pub state: DeviceState,
+}
+
+/// The changes after a cursor, and the cursor to ask from next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    pub changes: Vec<DeviceChange>,
+    pub cursor: u64,
+}
+
+/// A certificate marked revoked whose revocation the CA has not confirmed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedRevocation {
+    pub cert_id: String,
+    pub device: String,
+    pub chain_pem: String,
+}
+
+/// How many devices may register in any 24 hours.
+#[derive(Debug, Clone, Copy)]
+pub struct RegistrationLimits {
+    /// From one IPv4 address or IPv6 /64, and four times as many from one IPv6 /48.
+    pub per_ip: u32,
+    /// From every client together, by the addresses the relay reported.
+    pub total: u32,
+}
+
 /// How many orders without `replaces` fit in any 7 days.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct OrderLimits {
     pub per_device: u32,
     /// Across all devices.
@@ -202,16 +301,16 @@ impl Registry {
     }
 
     /// Registers `public_key` under a fresh name, or returns its existing device. Only new
-    /// devices count against `client`'s daily quota.
+    /// devices count against `client`'s and the authority's daily quotas.
     pub async fn register(
         &self,
         public_key: PublicKey,
         client: ClientKey,
-        limit: u32,
+        limits: RegistrationLimits,
         now: u64,
     ) -> Result<DeviceRecord> {
-        let since = sql_time(now.saturating_sub(DAY_SECS));
-        let now = sql_time(now);
+        let since = sql_int(now.saturating_sub(DAY_SECS));
+        let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let id = public_key.device_id();
@@ -226,16 +325,18 @@ impl Registry {
                 transaction.commit()?;
                 return Ok(device);
             }
-            check_registration_quota(&transaction, &client, limit, since)?;
+            check_registration_quota(&transaction, &client, limits, since)?;
             let name = fresh_name(&transaction)?;
             transaction.execute(
                 "INSERT INTO devices (id, name, public_key, created, last_seen)
                  VALUES (?1, ?2, ?3, ?4, ?4)",
                 params![id, name, public_key.to_string(), now],
             )?;
-            for (key, _) in client.limits(limit) {
+            record_change(&transaction, &id)?;
+            for (key, _) in client.limits(limits.per_ip) {
                 record_quota(&transaction, SCOPE_REGISTRATION, key, now)?;
             }
+            record_quota(&transaction, SCOPE_REGISTRATION, ALL_CLIENTS, now)?;
             transaction.commit()?;
             Ok(DeviceRecord {
                 id,
@@ -254,15 +355,15 @@ impl Registry {
         &self,
         id: String,
         client: ClientKey,
-        limit: u32,
+        limits: RegistrationLimits,
         now: u64,
     ) -> Result<()> {
-        let since = sql_time(now.saturating_sub(DAY_SECS));
+        let since = sql_int(now.saturating_sub(DAY_SECS));
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             match device(&transaction, &id)? {
                 Some(_) => Ok(()),
-                None => check_registration_quota(&transaction, &client, limit, since),
+                None => check_registration_quota(&transaction, &client, limits, since),
             }
         })
         .await
@@ -272,8 +373,26 @@ impl Registry {
         self.call(move |connection| device(connection, &id)).await
     }
 
+    /// The device whose id or name is `target`.
+    pub async fn find(&self, target: String) -> Result<Option<DeviceRecord>> {
+        self.call(move |connection| {
+            let id = connection
+                .query_row(
+                    "SELECT id FROM devices WHERE id = ?1 OR name = ?1",
+                    [&target],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(match id {
+                Some(id) => device(connection, &id)?,
+                None => None,
+            })
+        })
+        .await
+    }
+
     pub async fn touch(&self, ids: Vec<String>, now: u64) -> Result<()> {
-        let now = sql_time(now);
+        let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             for id in ids {
@@ -288,25 +407,22 @@ impl Registry {
         .await
     }
 
-    /// Revokes the device and retires its name. Returns the chain of its unexpired certificate,
-    /// which the caller revokes with the CA.
-    pub async fn revoke(&self, id: String, now: u64) -> Result<Option<String>> {
-        let now = sql_time(now);
+    /// Revokes the device and retires its name, fails its pending orders, and marks its
+    /// unexpired certificates revoked and queues them for the CA. Returns how many it queued.
+    pub async fn revoke(&self, id: String, now: u64) -> Result<usize> {
+        let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             transaction.execute("UPDATE devices SET revoked = 1 WHERE id = ?1", [&id])?;
             retire_name(&transaction, &id, now)?;
-            let chain = transaction
-                .query_row(
-                    "SELECT chain FROM certificates
-                     WHERE device = ?1 AND state = ?2 AND not_after > ?3
-                     ORDER BY id DESC LIMIT 1",
-                    params![id, STATE_ISSUED, now],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            record_change(&transaction, &id)?;
+            transaction.execute(
+                "UPDATE certificates SET state = ?2, error = ?3 WHERE device = ?1 AND state = ?4",
+                params![id, STATE_FAILED, REVOKED_DURING_ORDER, STATE_PENDING],
+            )?;
+            let queued = revoke_issued(&transaction, &id, false, now)?;
             transaction.commit()?;
-            Ok(chain)
+            Ok(queued)
         })
         .await
     }
@@ -314,8 +430,8 @@ impl Registry {
     /// Removes devices unseen since `cutoff`, retiring their names for good, and forgets quota
     /// events no window looks at any more. Returns the retired names.
     pub async fn expire(&self, cutoff: u64, now: u64) -> Result<Vec<String>> {
-        let quota_cutoff = sql_time(now.saturating_sub(WEEK_SECS));
-        let (cutoff, now) = (sql_time(cutoff), sql_time(now));
+        let quota_cutoff = sql_int(now.saturating_sub(WEEK_SECS));
+        let (cutoff, now) = (sql_int(cutoff), sql_int(now));
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let expired: Vec<(String, String)> = transaction
@@ -324,6 +440,7 @@ impl Registry {
                 .collect::<rusqlite::Result<_>>()?;
             for (id, _) in &expired {
                 retire_name(&transaction, id, now)?;
+                record_change(&transaction, id)?;
                 transaction.execute(
                     "UPDATE certificates SET chain = NULL WHERE device = ?1",
                     [id],
@@ -347,10 +464,18 @@ impl Registry {
         limits: OrderLimits,
         now: u64,
     ) -> Result<i64> {
-        let since = sql_time(now.saturating_sub(WEEK_SECS));
-        let now = sql_time(now);
+        let since = sql_int(now.saturating_sub(WEEK_SECS));
+        let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
+            let bound: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1 AND revoked = 0)",
+                [&order.device],
+                |row| row.get(0),
+            )?;
+            if !bound {
+                return Err(RegistryError::Revoked);
+            }
             let pending: bool = transaction.query_row(
                 "SELECT EXISTS (SELECT 1 FROM certificates WHERE device = ?1 AND state = ?2)",
                 params![order.device, STATE_PENDING],
@@ -370,6 +495,15 @@ impl Registry {
             }
             match &order.replaces {
                 Some(replaces) => {
+                    let revoked: bool = transaction.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM certificates
+                         WHERE device = ?1 AND cert_id = ?2 AND state = ?3)",
+                        params![order.device, replaces, STATE_REVOKED],
+                        |row| row.get(0),
+                    )?;
+                    if revoked {
+                        return Err(RegistryError::CertificateRevoked);
+                    }
                     let Some((current, renewal_start)) =
                         current_certificate(&transaction, &order.device)?
                     else {
@@ -416,24 +550,59 @@ impl Registry {
     }
 
     /// Records how the order in `row` ended. A new order that failed before reaching the CA
-    /// gives back what it took of the device's and the relay's weekly quotas.
-    pub async fn finish_order(&self, row: i64, outcome: Result<Issued, FailedOrder>) -> Result<()> {
+    /// gives back what it took of the device's and the relay's weekly quotas. A certificate
+    /// issued for a device revoked meanwhile is recorded revoked and queued for the CA, and
+    /// then this returns true.
+    pub async fn finish_order(
+        &self,
+        row: i64,
+        outcome: Result<Issued, FailedOrder>,
+        now: u64,
+    ) -> Result<bool> {
+        let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
+            let mut queued = false;
             match outcome {
-                Ok(issued) => transaction.execute(
-                    "UPDATE certificates SET state = ?2, cert_id = ?3, chain = ?4, not_after = ?5,
-                     renewal_start = ?6, renewal_end = ?7 WHERE id = ?1",
-                    params![
-                        row,
-                        STATE_ISSUED,
-                        issued.cert_id,
-                        issued.chain_pem,
-                        sql_time(issued.not_after),
-                        sql_time(issued.renewal.start),
-                        sql_time(issued.renewal.end)
-                    ],
-                )?,
+                Ok(issued) => {
+                    let (device, still_wanted): (String, bool) = transaction.query_row(
+                        "SELECT certificates.device,
+                         certificates.state = ?2 AND COALESCE(devices.revoked = 0, 0)
+                         FROM certificates LEFT JOIN devices ON devices.id = certificates.device
+                         WHERE certificates.id = ?1",
+                        params![row, STATE_PENDING],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let not_after = sql_int(issued.not_after);
+                    transaction.execute(
+                        "UPDATE certificates SET state = ?2, cert_id = ?3, chain = ?4,
+                         not_after = ?5, renewal_start = ?6, renewal_end = ?7 WHERE id = ?1",
+                        params![
+                            row,
+                            if still_wanted {
+                                STATE_ISSUED
+                            } else {
+                                STATE_REVOKED
+                            },
+                            issued.cert_id,
+                            issued.chain_pem,
+                            not_after,
+                            sql_int(issued.renewal.start),
+                            sql_int(issued.renewal.end)
+                        ],
+                    )?;
+                    if !still_wanted {
+                        queue_revocation(
+                            &transaction,
+                            &issued.cert_id,
+                            &device,
+                            &issued.chain_pem,
+                            not_after,
+                            now,
+                        )?;
+                        queued = true;
+                    }
+                }
                 Err(failed) => {
                     if !failed.reached_ca {
                         refund_order(&transaction, row)?;
@@ -441,11 +610,11 @@ impl Registry {
                     transaction.execute(
                         "UPDATE certificates SET state = ?2, error = ?3 WHERE id = ?1",
                         params![row, STATE_FAILED, failed.error],
-                    )?
+                    )?;
                 }
-            };
+            }
             transaction.commit()?;
-            Ok(())
+            Ok(queued)
         })
         .await
     }
@@ -464,8 +633,8 @@ impl Registry {
                 params![
                     device,
                     cert_id,
-                    sql_time(window.start),
-                    sql_time(window.end),
+                    sql_int(window.start),
+                    sql_int(window.end),
                     STATE_ISSUED
                 ],
             )?;
@@ -498,8 +667,8 @@ impl Registry {
                         let state: String = row.get(0)?;
                         let renewal = match (row.get(3)?, row.get(4)?) {
                             (Some(start), Some(end)) => Some(RenewalWindow {
-                                start: unix_time(start),
-                                end: unix_time(end),
+                                start: unix_int(start),
+                                end: unix_int(end),
                             }),
                             _ => None,
                         };
@@ -507,6 +676,7 @@ impl Registry {
                             state: match state.as_str() {
                                 STATE_ISSUED => CertificateState::Issued,
                                 STATE_PENDING => CertificateState::Pending,
+                                STATE_REVOKED => CertificateState::Revoked,
                                 _ => CertificateState::Failed,
                             },
                             chain_pem: row.get(1)?,
@@ -521,9 +691,219 @@ impl Registry {
         .await
     }
 
+    /// Marks the device's newest unexpired issued certificate revoked, so its status tells the
+    /// device to order a fresh one, and queues it for the CA. False when it holds none.
+    pub async fn revoke_certificate(&self, device: String, now: u64) -> Result<bool> {
+        let now = sql_int(now);
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let queued = revoke_issued(&transaction, &device, true, now)?;
+            transaction.commit()?;
+            Ok(queued > 0)
+        })
+        .await
+    }
+
+    /// The certificates waiting for the CA to confirm their revocation, every device's or only
+    /// `device`'s, oldest first. Forgets those that expired meanwhile, which need none.
+    pub async fn queued_revocations(
+        &self,
+        device: Option<String>,
+        now: u64,
+    ) -> Result<Vec<QueuedRevocation>> {
+        let now = sql_int(now);
+        self.call(move |connection| {
+            connection.execute("DELETE FROM ca_revocations WHERE not_after <= ?1", [now])?;
+            Ok(connection
+                .prepare(
+                    "SELECT cert_id, device, chain FROM ca_revocations
+                     WHERE ?1 IS NULL OR device = ?1 ORDER BY queued, cert_id",
+                )?
+                .query_map([device], |row| {
+                    Ok(QueuedRevocation {
+                        cert_id: row.get(0)?,
+                        device: row.get(1)?,
+                        chain_pem: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// Forgets a queued revocation the CA confirmed.
+    pub async fn revocation_confirmed(&self, cert_id: String) -> Result<()> {
+        self.call(move |connection| {
+            connection.execute("DELETE FROM ca_revocations WHERE cert_id = ?1", [cert_id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Keeps a queued revocation the CA did not confirm, with why, for the next attempt.
+    pub async fn revocation_failed(&self, cert_id: String, error: String) -> Result<()> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE ca_revocations SET attempts = attempts + 1, error = ?2 WHERE cert_id = ?1",
+                params![cert_id, error],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Every device changed after version `since`, as of one moment. Since 0, that is every
+    /// device the authority ever bound.
+    pub async fn changes(&self, since: u64) -> Result<Changes> {
+        let since = sql_int(since);
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let cursor: i64 = transaction.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM device_changes",
+                [],
+                |row| row.get(0),
+            )?;
+            let changes = transaction
+                .prepare(
+                    "SELECT device_changes.version, device_changes.device, devices.name,
+                     devices.public_key, devices.revoked
+                     FROM device_changes LEFT JOIN devices ON devices.id = device_changes.device
+                     WHERE device_changes.version > ?1 ORDER BY device_changes.version",
+                )?
+                .query_map([since], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<bool>>(4)?,
+                    ))
+                })?
+                .map(|row| {
+                    let (version, id, name, public_key, revoked) = row?;
+                    Ok(DeviceChange {
+                        version: unix_int(version),
+                        state: device_state(&id, name, public_key, revoked.unwrap_or_default())?,
+                        id,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            Ok(Changes {
+                changes,
+                cursor: unix_int(cursor),
+            })
+        })
+        .await
+    }
+
+    /// The relay's mirror of the device, which admits its tunnel.
+    pub async fn mirrored(&self, id: String) -> Result<DeviceState> {
+        self.call(move |connection| {
+            let row = connection
+                .query_row(
+                    "SELECT name, public_key, revoked FROM mirror WHERE id = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match row {
+                Some((name, public_key, revoked)) => device_state(&id, name, public_key, revoked),
+                None => Ok(DeviceState::Unknown),
+            }
+        })
+        .await
+    }
+
+    /// Mirrors each change over an older version of its device, keeping a row for a device the
+    /// authority no longer knows so no older answer brings it back. With `full`, the cursor of
+    /// the authority's whole list, it also drops rows the list lacks that are not newer. Returns
+    /// the names of devices that were admitted before and no longer are.
+    pub async fn apply_changes(
+        &self,
+        changes: Vec<DeviceChange>,
+        full: Option<u64>,
+    ) -> Result<Vec<String>> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let mut lost = Vec::new();
+            for change in &changes {
+                let before: Option<(Option<String>, bool, i64)> = transaction
+                    .query_row(
+                        "SELECT name, revoked, version FROM mirror WHERE id = ?1",
+                        [&change.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let version = sql_int(change.version);
+                if before
+                    .as_ref()
+                    .is_some_and(|(_, _, mirrored)| *mirrored >= version)
+                {
+                    continue;
+                }
+                let admitted = before.and_then(|(name, revoked, _)| name.filter(|_| !revoked));
+                let (name, public_key, revoked) = match &change.state {
+                    DeviceState::Bound(binding) => (
+                        Some(binding.name.as_str()),
+                        Some(binding.public_key.to_string()),
+                        false,
+                    ),
+                    DeviceState::Revoked => (None, None, true),
+                    DeviceState::Unknown => (None, None, false),
+                };
+                if let Some(name) = name {
+                    let taken: Option<(String, bool)> = transaction
+                        .query_row(
+                            "DELETE FROM mirror WHERE name = ?1 AND id != ?2 RETURNING name, revoked",
+                            params![name, change.id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((taken, false)) = taken {
+                        lost.push(taken);
+                    }
+                }
+                transaction.execute(
+                    "INSERT INTO mirror (id, name, public_key, revoked, version)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+                     public_key = excluded.public_key, revoked = excluded.revoked,
+                     version = excluded.version",
+                    params![change.id, name, public_key, revoked, version],
+                )?;
+                if let Some(admitted) = admitted
+                    && name != Some(admitted.as_str())
+                {
+                    lost.push(admitted);
+                }
+            }
+            if let Some(cursor) = full {
+                let listed: HashSet<&str> = changes.iter().map(|change| change.id.as_str()).collect();
+                let older: Vec<(String, Option<String>, bool)> = transaction
+                    .prepare("SELECT id, name, revoked FROM mirror WHERE version <= ?1")?
+                    .query_map([sql_int(cursor)], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                let unlisted = older
+                    .into_iter()
+                    .filter(|(id, _, _)| !listed.contains(id.as_str()));
+                for (id, name, revoked) in unlisted {
+                    transaction.execute("DELETE FROM mirror WHERE id = ?1", [id])?;
+                    if let Some(name) = name.filter(|_| !revoked) {
+                        lost.push(name);
+                    }
+                }
+            }
+            transaction.commit()?;
+            Ok(lost)
+        })
+        .await
+    }
+
     /// Remembers a DNS-01 challenge record before it is created.
     pub async fn add_challenge_intent(&self, name: String, value: String, now: u64) -> Result<i64> {
-        let now = sql_time(now);
+        let now = sql_int(now);
         self.call(move |connection| {
             connection.execute(
                 "INSERT INTO challenge_intents (name, value, created) VALUES (?1, ?2, ?3)",
@@ -537,7 +917,7 @@ impl Registry {
     /// Replaces the intent `intent` with the record the provider created for it, so one an
     /// interrupted order leaves behind is removed at the next start.
     pub async fn record_challenge(&self, intent: i64, record: TxtRecord, now: u64) -> Result<()> {
-        let now = sql_time(now);
+        let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             transaction.execute(
@@ -611,10 +991,10 @@ impl Registry {
                             issued: Issued {
                                 chain_pem: row.get(1)?,
                                 cert_id: row.get(2)?,
-                                not_after: unix_time(row.get(3)?),
+                                not_after: unix_int(row.get(3)?),
                                 renewal: RenewalWindow {
-                                    start: unix_time(row.get(4)?),
-                                    end: unix_time(row.get(5)?),
+                                    start: unix_int(row.get(4)?),
+                                    end: unix_int(row.get(5)?),
                                 },
                             },
                         })
@@ -641,9 +1021,9 @@ impl Registry {
                     certificate.key_pkcs8,
                     issued.chain_pem,
                     issued.cert_id,
-                    sql_time(issued.not_after),
-                    sql_time(issued.renewal.start),
-                    sql_time(issued.renewal.end)
+                    sql_int(issued.not_after),
+                    sql_int(issued.renewal.start),
+                    sql_int(issued.renewal.end)
                 ],
             )?;
             Ok(())
@@ -652,12 +1032,13 @@ impl Registry {
     }
 }
 
-/// SQLite stores signed integers; unix seconds fit until long after anyone reads this.
-fn sql_time(unix: u64) -> i64 {
-    i64::try_from(unix).unwrap_or(i64::MAX)
+/// SQLite stores signed integers. Unix seconds and change versions fit until long after anyone
+/// reads this.
+fn sql_int(unsigned: u64) -> i64 {
+    i64::try_from(unsigned).unwrap_or(i64::MAX)
 }
 
-fn unix_time(sql: i64) -> u64 {
+fn unix_int(sql: i64) -> u64 {
     u64::try_from(sql).unwrap_or_default()
 }
 
@@ -699,16 +1080,40 @@ fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
             },
         )
         .optional()?;
-    row.map(|(name, public_key, revoked)| {
-        Ok(DeviceRecord {
-            id: id.to_owned(),
+    row.map(|(name, public_key, revoked)| device_record(id.to_owned(), name, &public_key, revoked))
+        .transpose()
+}
+
+fn device_record(
+    id: String,
+    name: String,
+    public_key: &str,
+    revoked: bool,
+) -> Result<DeviceRecord> {
+    let public_key = PublicKey::parse(public_key).map_err(|_| RegistryError::Key(id.clone()))?;
+    Ok(DeviceRecord {
+        id,
+        name,
+        public_key,
+        revoked,
+    })
+}
+
+fn device_state(
+    id: &str,
+    name: Option<String>,
+    public_key: Option<String>,
+    revoked: bool,
+) -> Result<DeviceState> {
+    Ok(match (name, public_key) {
+        _ if revoked => DeviceState::Revoked,
+        (Some(name), Some(public_key)) => DeviceState::Bound(Binding {
             name,
             public_key: PublicKey::parse(&public_key)
                 .map_err(|_| RegistryError::Key(id.to_owned()))?,
-            revoked,
-        })
+        }),
+        _ => DeviceState::Unknown,
     })
-    .transpose()
 }
 
 fn fresh_name(transaction: &Transaction<'_>) -> Result<String> {
@@ -750,18 +1155,76 @@ fn current_certificate(
         .optional()?)
 }
 
-/// Checks the quota of the client's address and, for IPv6, of its /48.
+/// Checks the quota of the client's address and, for IPv6, of its /48, then the authority's.
 fn check_registration_quota(
     transaction: &Transaction<'_>,
     client: &ClientKey,
-    limit: u32,
+    limits: RegistrationLimits,
     since: i64,
 ) -> Result<()> {
-    for (key, limit) in client.limits(limit) {
+    for (key, limit) in client.limits(limits.per_ip) {
         if quota_used(transaction, SCOPE_REGISTRATION, key, since)? >= limit {
             return Err(RegistryError::RegistrationQuota);
         }
     }
+    if quota_used(transaction, SCOPE_REGISTRATION, ALL_CLIENTS, since)? >= limits.total {
+        return Err(RegistryError::RegistrationBudget);
+    }
+    Ok(())
+}
+
+/// Gives the device the next change version, which the relay's mirror asks for.
+fn record_change(transaction: &Transaction<'_>, id: &str) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO device_changes (device) VALUES (?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Marks the device's unexpired issued certificates revoked, all of them or only the newest,
+/// and queues them for revocation with the CA. Returns how many it queued.
+fn revoke_issued(
+    transaction: &Transaction<'_>,
+    device: &str,
+    newest_only: bool,
+    now: i64,
+) -> Result<usize> {
+    let issued: Vec<(i64, String, String, i64)> = transaction
+        .prepare(
+            "SELECT id, cert_id, chain, not_after FROM certificates
+             WHERE device = ?1 AND state = ?2 AND not_after > ?3
+             AND cert_id IS NOT NULL AND chain IS NOT NULL
+             ORDER BY id DESC",
+        )?
+        .query_map(params![device, STATE_ISSUED, now], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .take(if newest_only { 1 } else { usize::MAX })
+        .collect::<rusqlite::Result<_>>()?;
+    for (row, cert_id, chain, not_after) in &issued {
+        transaction.execute(
+            "UPDATE certificates SET state = ?2 WHERE id = ?1",
+            params![row, STATE_REVOKED],
+        )?;
+        queue_revocation(transaction, cert_id, device, chain, *not_after, now)?;
+    }
+    Ok(issued.len())
+}
+
+fn queue_revocation(
+    transaction: &Transaction<'_>,
+    cert_id: &str,
+    device: &str,
+    chain: &str,
+    not_after: i64,
+    now: i64,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO ca_revocations (cert_id, device, chain, not_after, queued)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![cert_id, device, chain, not_after, now],
+    )?;
     Ok(())
 }
 
@@ -813,8 +1276,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ChallengeIntent, DAY_SECS, DeviceRecord, FailedOrder, OrderLimits, OrderRequest, Registry,
-        RegistryError, RenewalWindow, Result, WEEK_SECS,
+        Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState, FailedOrder,
+        OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError, RenewalWindow,
+        Result, WEEK_SECS,
     };
     use crate::{
         certificates::Issued,
@@ -832,6 +1296,10 @@ mod tests {
         per_device: LIMIT,
         total: 2 * LIMIT,
     };
+    const REGISTRATIONS: RegistrationLimits = RegistrationLimits {
+        per_ip: LIMIT,
+        total: 8 * LIMIT,
+    };
     const KEY_HASH: &str = "key-hash";
     const CERT_ID: &str = "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE";
     const RENEWAL_START: u64 = NOW + DAY_SECS;
@@ -840,6 +1308,7 @@ mod tests {
     const RESTARTED: &str = "restarted";
     const DB_FILE: &str = "relay.db";
     const OTHER_KEY_HASH: &str = "other-key-hash";
+    const MIRRORED_NAME: &str = "quiet-otter-7f3k";
 
     fn registry() -> (TempDir, Registry) {
         let directory = TempDir::new().unwrap();
@@ -876,7 +1345,7 @@ mod tests {
         now: u64,
     ) -> Result<DeviceRecord> {
         let key = DeviceKey::generate().unwrap().public_key();
-        registry.register(key, client, LIMIT, now).await
+        registry.register(key, client, REGISTRATIONS, now).await
     }
 
     #[tokio::test]
@@ -939,7 +1408,7 @@ mod tests {
             .await
             .unwrap();
         registry
-            .finish_order(row, Err(failed(reached_ca)))
+            .finish_order(row, Err(failed(reached_ca)), NOW)
             .await
             .unwrap();
         let again = registry
@@ -956,7 +1425,7 @@ mod tests {
         assert_eq!(retired, vec![device.name.clone()]);
         assert_eq!(registry.device(device.id.clone()).await.unwrap(), None);
         let again = registry
-            .register(device.public_key, client(), LIMIT, NOW + 2)
+            .register(device.public_key, client(), REGISTRATIONS, NOW + 2)
             .await
             .unwrap();
         assert_ne!(again.name, device.name);
@@ -968,12 +1437,12 @@ mod tests {
         let device = register(&registry, NOW).await.unwrap();
         registry.revoke(device.id.clone(), NOW).await.unwrap();
         registry
-            .check_registration(device.id.clone(), client(), LIMIT, NOW)
+            .check_registration(device.id.clone(), client(), REGISTRATIONS, NOW)
             .await
             .unwrap();
         assert!(matches!(
             registry
-                .register(device.public_key, client(), LIMIT, NOW)
+                .register(device.public_key, client(), REGISTRATIONS, NOW)
                 .await,
             Err(RegistryError::Revoked)
         ));
@@ -990,7 +1459,10 @@ mod tests {
                 replaces: None,
             };
             let row = registry.begin_order(order, LIMITS, NOW).await.unwrap();
-            registry.finish_order(row, Err(failed(true))).await.unwrap();
+            registry
+                .finish_order(row, Err(failed(true)), NOW)
+                .await
+                .unwrap();
         }
         let order = OrderRequest {
             device: device.id,
@@ -1049,7 +1521,7 @@ mod tests {
             .begin_order(order(&device, KEY_HASH, None), LIMITS, NOW)
             .await
             .unwrap();
-        registry.finish_order(row, Ok(issued())).await.unwrap();
+        registry.finish_order(row, Ok(issued()), NOW).await.unwrap();
         let renewal = order(&device, OTHER_KEY_HASH, Some(CERT_ID));
         let begun = registry.begin_order(renewal, LIMITS, now).await;
         assert_eq!(matches!(begun, Err(RegistryError::TooEarly)), too_early);
@@ -1071,7 +1543,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            registry.finish_order(row, Err(failed(true))).await.unwrap();
+            registry
+                .finish_order(row, Err(failed(true)), NOW)
+                .await
+                .unwrap();
         }
         let device = register(&registry, NOW + WEEK_SECS).await.unwrap();
         assert!(matches!(
@@ -1092,7 +1567,7 @@ mod tests {
         let key = DeviceKey::generate().unwrap().public_key();
         for _ in 0..LIMIT {
             registry
-                .check_registration(key.device_id(), client(), LIMIT, NOW)
+                .check_registration(key.device_id(), client(), REGISTRATIONS, NOW)
                 .await
                 .unwrap();
         }
@@ -1100,12 +1575,12 @@ mod tests {
         let device = register(&registry, NOW).await.unwrap();
         assert!(matches!(
             registry
-                .check_registration(key.device_id(), client(), LIMIT, NOW)
+                .check_registration(key.device_id(), client(), REGISTRATIONS, NOW)
                 .await,
             Err(RegistryError::RegistrationQuota)
         ));
         registry
-            .check_registration(device.id, client(), LIMIT, NOW)
+            .check_registration(device.id, client(), REGISTRATIONS, NOW)
             .await
             .unwrap();
     }
@@ -1140,5 +1615,232 @@ mod tests {
             .await
             .unwrap();
         assert!(registry.challenge_records().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registrations_from_every_address_share_one_daily_budget() {
+        let (_directory, registry) = registry();
+        for index in 0..REGISTRATIONS.total {
+            let address = Ipv4Addr::from(u32::from(CLIENT) + index);
+            register_from(&registry, ClientKey::new(IpAddr::V4(address)), NOW)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            register_from(&registry, subnet(0), NOW).await,
+            Err(RegistryError::RegistrationBudget)
+        ));
+        register_from(&registry, subnet(0), NOW + DAY_SECS + 1)
+            .await
+            .unwrap();
+    }
+
+    async fn issue_to(registry: &Registry, device: &DeviceRecord) {
+        let row = registry
+            .begin_order(order(device, KEY_HASH, None), LIMITS, NOW)
+            .await
+            .unwrap();
+        registry.finish_order(row, Ok(issued()), NOW).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_revoked_device_orders_nothing_and_an_order_it_began_is_revoked() {
+        let (_directory, registry) = registry();
+        let device = register(&registry, NOW).await.unwrap();
+        let row = registry
+            .begin_order(order(&device, KEY_HASH, None), LIMITS, NOW)
+            .await
+            .unwrap();
+        registry.revoke(device.id.clone(), NOW).await.unwrap();
+        assert!(matches!(
+            registry
+                .begin_order(order(&device, OTHER_KEY_HASH, None), LIMITS, NOW)
+                .await,
+            Err(RegistryError::Revoked)
+        ));
+
+        assert!(registry.finish_order(row, Ok(issued()), NOW).await.unwrap());
+
+        let status = registry
+            .certificate(device.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, CertificateState::Revoked);
+        let queued = registry.queued_revocations(None, NOW).await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            (queued[0].cert_id.as_str(), queued[0].device.as_str()),
+            (CERT_ID, device.id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_revocation_stays_until_the_ca_confirms_or_it_expires() {
+        let (_directory, registry) = registry();
+        let device = register(&registry, NOW).await.unwrap();
+        issue_to(&registry, &device).await;
+        assert!(
+            registry
+                .revoke_certificate(device.id.clone(), NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !registry
+                .revoke_certificate(device.id.clone(), NOW)
+                .await
+                .unwrap()
+        );
+        registry
+            .revocation_failed(CERT_ID.into(), FAILED.into())
+            .await
+            .unwrap();
+        let queued = registry
+            .queued_revocations(Some(device.id.clone()), NOW)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        let expired = registry
+            .queued_revocations(None, issued().not_after)
+            .await
+            .unwrap();
+        assert!(expired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_revocation_leaves_the_queue() {
+        let (_directory, registry) = registry();
+        let device = register(&registry, NOW).await.unwrap();
+        issue_to(&registry, &device).await;
+        registry.revoke(device.id.clone(), NOW).await.unwrap();
+        registry.revocation_confirmed(CERT_ID.into()).await.unwrap();
+        assert!(
+            registry
+                .queued_revocations(None, NOW)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_carry_each_device_after_the_cursor_with_a_growing_version() {
+        let (_directory, registry) = registry();
+        let device = register(&registry, NOW).await.unwrap();
+        let first = registry.changes(0).await.unwrap();
+        assert_eq!(
+            first.changes,
+            vec![DeviceChange {
+                version: first.cursor,
+                id: device.id.clone(),
+                state: DeviceState::Bound(Binding {
+                    name: device.name.clone(),
+                    public_key: device.public_key.clone(),
+                }),
+            }]
+        );
+        registry.revoke(device.id.clone(), NOW).await.unwrap();
+        let second = registry.changes(first.cursor).await.unwrap();
+        assert_eq!(
+            second.changes,
+            vec![DeviceChange {
+                version: second.cursor,
+                id: device.id,
+                state: DeviceState::Revoked,
+            }]
+        );
+        assert!(second.cursor > first.cursor);
+    }
+
+    fn bound(version: u64, key: &DeviceKey) -> DeviceChange {
+        DeviceChange {
+            version,
+            id: key.public_key().device_id(),
+            state: DeviceState::Bound(Binding {
+                name: MIRRORED_NAME.into(),
+                public_key: key.public_key(),
+            }),
+        }
+    }
+
+    fn tombstone(version: u64, key: &DeviceKey, state: DeviceState) -> DeviceChange {
+        DeviceChange {
+            version,
+            id: key.public_key().device_id(),
+            state,
+        }
+    }
+
+    #[test_case(DeviceState::Revoked, true ; "revoked_newer_first")]
+    #[test_case(DeviceState::Revoked, false ; "revoked_older_first")]
+    #[test_case(DeviceState::Unknown, true ; "removed_newer_first")]
+    #[test_case(DeviceState::Unknown, false ; "removed_older_first")]
+    #[tokio::test]
+    async fn an_older_change_never_undoes_a_newer_tombstone(state: DeviceState, newer_first: bool) {
+        let (_directory, registry) = registry();
+        let key = DeviceKey::generate().unwrap();
+        let older = bound(1, &key);
+        let newer = tombstone(2, &key, state.clone());
+        let (first, second) = match newer_first {
+            true => (newer, older),
+            false => (older, newer),
+        };
+        registry.apply_changes(vec![first], None).await.unwrap();
+        let lost = registry.apply_changes(vec![second], None).await.unwrap();
+
+        let expected_lost = match newer_first {
+            true => Vec::<String>::new(),
+            false => vec![MIRRORED_NAME.to_owned()],
+        };
+        assert_eq!(lost, expected_lost);
+        assert_eq!(
+            registry
+                .mirrored(key.public_key().device_id())
+                .await
+                .unwrap(),
+            state
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_full_list_neither_restores_nor_drops_a_newer_change() {
+        let (_directory, registry) = registry();
+        let revoked = DeviceKey::generate().unwrap();
+        let added = DeviceKey::generate().unwrap();
+        registry
+            .apply_changes(vec![bound(1, &revoked)], None)
+            .await
+            .unwrap();
+        registry
+            .apply_changes(
+                vec![
+                    tombstone(3, &revoked, DeviceState::Revoked),
+                    bound(4, &added),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+
+        registry
+            .apply_changes(vec![bound(1, &revoked)], Some(2))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registry
+                .mirrored(revoked.public_key().device_id())
+                .await
+                .unwrap(),
+            DeviceState::Revoked
+        );
+        assert!(matches!(
+            registry
+                .mirrored(added.public_key().device_id())
+                .await
+                .unwrap(),
+            DeviceState::Bound(_)
+        ));
     }
 }

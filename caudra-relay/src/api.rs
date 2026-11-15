@@ -1,13 +1,19 @@
-//! The signed HTTP API and the tunnel endpoint on the relay host.
+//! The relay host's HTTP API: device requests forwarded to the device authority, and the tunnel
+//! endpoint.
 
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Extension, Json, Router,
     body::{Body, Bytes, to_bytes},
-    extract::{FromRequest, MatchedPath, Path, Request, State},
+    extract::{FromRequest, MatchedPath, Request, State},
     http::{
-        HeaderMap, Method, StatusCode, Uri,
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{
             AsHeaderName, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
             SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
@@ -18,13 +24,13 @@ use axum::{
     routing::{get, post},
 };
 use caudra_connect::{
-    ConnectError, PublicKey, RelayTunnel, RequestParts, SignedHeaders, VerifyError,
+    ConnectError, PublicKey, RelayTunnel, RequestParts, SignedHeaders, Verifier, VerifyError,
     api::{
-        CertificateOrder, CertificateState, CertificateStatus, Device, ErrorBody, ErrorCode,
-        PATH_DEVICES, PATH_HEALTH, PATH_TUNNEL, RegisterRequest, certificate_path, device_path,
+        ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH, PATH_TUNNEL, RegisterRequest,
+        certificate_path, device_path,
     },
     relay_side,
-    signing::HEADER_DEVICE,
+    signing::{HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP},
     wire::{Ready, RefuseCode, SUBPROTOCOL, offers_subprotocol, websocket_config},
 };
 use hyper::upgrade::OnUpgrade;
@@ -43,19 +49,18 @@ use tokio_tungstenite::{
 use tracing::{error, info, warn};
 
 use crate::{
-    certificates::{CsrError, check_csr, decode_csr, issue, leaf},
-    registry::{DeviceRecord, FailedOrder, OrderLimits, OrderRequest, RegistryError},
-    relay::{Admission, AdmissionCell, Shared},
+    authority::HEADER_CLIENT,
+    certificates::CsrError,
+    forward::Answer,
+    registry::{DeviceRecord, DeviceState, RegistryError},
+    relay::{Admission, AdmissionCell, Shared, SyncError, sync_mirror},
     throttle::{ClientKey, Slot},
-    unix_now,
 };
 
 /// Large enough for any CSR the device sends, small enough to refuse floods early.
 const MAX_BODY: usize = 16 * 1024;
 /// How long a client may take to send a request body once its headers arrived.
 const BODY_DEADLINE: Duration = Duration::from_secs(10);
-/// How long an order request waits for a fast CA before it answers `pending`.
-const ORDER_ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// How long a device tunnel may take from the upgrade to its admission, well under the
 /// handshake's own deadline, so a client that never authenticates frees its handshake soon.
 const TUNNEL_AUTH_DEADLINE: Duration = Duration::from_secs(5);
@@ -67,6 +72,14 @@ const UNKNOWN_DEVICE: &str = "no device is registered with this key";
 const REVOKED: &str = "device was revoked";
 const REGISTRY_FAILED: &str = "relay registry is unavailable";
 const INTERNAL: &str = "internal relay error";
+/// The headers of a device request the authority reads. Nothing else is forwarded.
+const FORWARDED_HEADERS: [&str; 5] = [
+    "content-type",
+    HEADER_DEVICE,
+    HEADER_TIMESTAMP,
+    HEADER_NONCE,
+    HEADER_SIGNATURE,
+];
 
 /// The client's address on the relay listener, for per-address quotas and logs.
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +103,8 @@ pub enum ApiError {
     Overloaded,
     #[error("the relay cannot reach its certificate authority yet; try again later")]
     IssuerUnavailable,
+    #[error("the relay cannot reach its certificate issuer; try again later")]
+    IssuerUnreachable,
     #[error(transparent)]
     Csr(#[from] CsrError),
     #[error("no certificate was ordered")]
@@ -117,7 +132,8 @@ impl ApiError {
             ErrorCode::KeyReused
             | ErrorCode::OrderPending
             | ErrorCode::NotCurrent
-            | ErrorCode::TooEarly => StatusCode::CONFLICT,
+            | ErrorCode::TooEarly
+            | ErrorCode::CertificateRevoked => StatusCode::CONFLICT,
             ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Internal | ErrorCode::Other => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -126,22 +142,26 @@ impl ApiError {
     fn code(&self) -> ErrorCode {
         match self {
             Self::Signature(VerifyError::Saturated) | Self::Throttled => ErrorCode::RateLimited,
-            Self::Signature(VerifyError::Busy) | Self::Overloaded | Self::IssuerUnavailable => {
-                ErrorCode::Busy
-            }
+            Self::Signature(VerifyError::Busy)
+            | Self::Overloaded
+            | Self::IssuerUnavailable
+            | Self::IssuerUnreachable => ErrorCode::Busy,
             Self::Signature(_) => ErrorCode::Unauthorized,
             Self::UnknownDevice => ErrorCode::UnknownDevice,
             Self::Revoked | Self::Registry(RegistryError::Revoked) => ErrorCode::Revoked,
             Self::Body(_) | Self::BodyTimeout | Self::Upgrade => ErrorCode::InvalidRequest,
             Self::Csr(_) => ErrorCode::InvalidCsr,
             Self::NoCertificate => ErrorCode::NoCertificate,
-            Self::Registry(RegistryError::RegistrationQuota) => ErrorCode::RegistrationQuota,
+            Self::Registry(
+                RegistryError::RegistrationQuota | RegistryError::RegistrationBudget,
+            ) => ErrorCode::RegistrationQuota,
             Self::Registry(RegistryError::OrderQuota) => ErrorCode::OrderQuota,
             Self::Registry(RegistryError::IssuanceBudget) => ErrorCode::IssuanceBudget,
             Self::Registry(RegistryError::KeyReused) => ErrorCode::KeyReused,
             Self::Registry(RegistryError::OrderPending) => ErrorCode::OrderPending,
             Self::Registry(RegistryError::NotCurrent) => ErrorCode::NotCurrent,
             Self::Registry(RegistryError::TooEarly) => ErrorCode::TooEarly,
+            Self::Registry(RegistryError::CertificateRevoked) => ErrorCode::CertificateRevoked,
             Self::Registry(_) => ErrorCode::Internal,
         }
     }
@@ -163,9 +183,9 @@ impl IntoResponse for ApiError {
 
 pub(crate) fn router(shared: Arc<Shared>) -> Router {
     Router::new()
-        .route(PATH_DEVICES, post(register))
-        .route(&device_path(ID), get(device).delete(forget))
-        .route(&certificate_path(ID), post(order).get(certificate))
+        .route(PATH_DEVICES, post(forward))
+        .route(&device_path(ID), get(forward).delete(forward))
+        .route(&certificate_path(ID), post(forward).get(forward))
         .route(PATH_TUNNEL, get(tunnel))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&shared),
@@ -176,8 +196,8 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .with_state(shared)
 }
 
-/// Refuses addresses over their request rate before the handler verifies a signature or
-/// touches the registry. Registration attempts count against a stricter rate as well.
+/// Refuses addresses over their request rate before the request is forwarded or touches the
+/// registry. Registration attempts count against a stricter rate as well.
 async fn throttle(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
     let Some(ClientAddr(peer)) = request.extensions().get::<ClientAddr>().copied() else {
         return next.run(request).await;
@@ -196,7 +216,7 @@ async fn throttle(State(shared): State<Arc<Shared>>, request: Request, next: Nex
     next.run(request).await
 }
 
-async fn log_request(request: Request, next: Next) -> Response {
+pub(crate) async fn log_request(request: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = request.method().clone();
     let route = request
@@ -220,8 +240,8 @@ async fn log_request(request: Request, next: Next) -> Response {
     response
 }
 
-/// A request whose signature the handler checks once it knows the device's key.
-struct SignedRequest {
+/// A request whose signature the authority checks once it knows the device's key.
+pub(crate) struct SignedRequest {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -247,243 +267,126 @@ impl<S: Send + Sync> FromRequest<S> for SignedRequest {
 }
 
 impl SignedRequest {
-    fn verify(&self, shared: &Shared, key: &PublicKey) -> Result<(), ApiError> {
+    fn path_and_query(&self) -> &str {
+        self.uri
+            .path_and_query()
+            .map_or(self.uri.path(), |path| path.as_str())
+    }
+
+    pub fn verify(&self, verifier: &Verifier, key: &PublicKey) -> Result<(), ApiError> {
         let headers = SignedHeaders::from_headers(&self.headers)?;
         let parts = RequestParts {
             method: self.method.as_str(),
-            path_and_query: self
-                .uri
-                .path_and_query()
-                .map_or(self.uri.path(), |path| path.as_str()),
+            path_and_query: self.path_and_query(),
             body: &self.body,
         };
-        Ok(shared.verifier.verify(key, &parts, &headers)?)
+        Ok(verifier.verify(key, &parts, &headers)?)
     }
 
-    fn json<T: DeserializeOwned>(&self) -> Result<T, ApiError> {
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, ApiError> {
         serde_json::from_slice(&self.body).map_err(|error| ApiError::Body(error.to_string()))
     }
 
-    /// The device named in the path, once this request proves to be signed by its key.
-    async fn device(&self, shared: &Shared, id: String) -> Result<DeviceRecord, ApiError> {
-        let device = shared
-            .registry
-            .device(id)
-            .await?
-            .ok_or(ApiError::UnknownDevice)?;
-        self.verify(shared, &device.public_key)?;
-        if device.revoked {
-            return Err(ApiError::Revoked);
-        }
-        shared
-            .registry
-            .touch(vec![device.id.clone()], unix_now())
-            .await?;
-        Ok(device)
+    /// The device id in a `/v1/devices/{id}` path.
+    fn path_device(&self) -> Option<&str> {
+        self.uri
+            .path()
+            .strip_prefix(PATH_DEVICES)?
+            .strip_prefix('/')?
+            .split('/')
+            .next()
+            .filter(|id| !id.is_empty())
     }
-}
 
-fn device_json(shared: &Shared, device: DeviceRecord) -> Json<Device> {
-    Json(Device {
-        host: shared.config.device_host(&device.name),
-        id: device.id,
-        name: device.name,
-    })
-}
-
-async fn register(
-    State(shared): State<Arc<Shared>>,
-    Extension(client): Extension<ClientAddr>,
-    request: SignedRequest,
-) -> Result<Json<Device>, ApiError> {
-    let body: RegisterRequest = request.json()?;
-    let client = ClientKey::new(client.0.ip());
-    let limit = shared.config.limits.registrations_per_ip_per_day;
-    shared
-        .registry
-        .check_registration(
-            body.public_key.device_id(),
-            client.clone(),
-            limit,
-            unix_now(),
-        )
-        .await?;
-    request.verify(&shared, &body.public_key)?;
-    let device = shared
-        .registry
-        .register(body.public_key, client, limit, unix_now())
-        .await?;
-    Ok(device_json(&shared, device))
-}
-
-async fn device(
-    State(shared): State<Arc<Shared>>,
-    Path(id): Path<String>,
-    request: SignedRequest,
-) -> Result<Json<Device>, ApiError> {
-    let device = request.device(&shared, id).await?;
-    Ok(device_json(&shared, device))
-}
-
-async fn forget(
-    State(shared): State<Arc<Shared>>,
-    Path(id): Path<String>,
-    request: SignedRequest,
-) -> Result<StatusCode, ApiError> {
-    let device = request.device(&shared, id).await?;
-    let chain = shared
-        .registry
-        .revoke(device.id.clone(), unix_now())
-        .await?;
-    shared.tunnels.kick(&device.name);
-    if let Some(chain) = chain {
-        let revoked = match leaf(&chain) {
-            Ok(leaf) => shared
-                .issuer
-                .revoke(&leaf.der)
-                .await
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
-        if let Err(error) = revoked {
-            warn!(
-                device = device.id,
-                error, "revoking the device certificate failed"
-            );
-        }
-    }
-    info!(device = device.id, name = device.name, "device revoked");
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn order(
-    State(shared): State<Arc<Shared>>,
-    Path(id): Path<String>,
-    request: SignedRequest,
-) -> Result<(StatusCode, Json<CertificateStatus>), ApiError> {
-    let device = request.device(&shared, id).await?;
-    let order: CertificateOrder = request.json()?;
-    let csr = decode_csr(&order.csr)?;
-    let host = shared.config.device_host(&device.name);
-    let key_hash = check_csr(&csr, &host)?;
-    if !shared.issuer.ready() {
-        return Err(ApiError::IssuerUnavailable);
-    }
-    let request = OrderRequest {
-        device: device.id.clone(),
-        key_hash,
-        replaces: order.replaces.clone(),
-    };
-    let limits = OrderLimits {
-        per_device: shared.config.limits.orders_per_week,
-        total: shared.config.limits.new_certificates_per_week,
-    };
-    let row = match shared
-        .registry
-        .begin_order(request.clone(), limits, unix_now())
-        .await
-    {
-        Err(RegistryError::TooEarly) => {
-            let replaces = order.replaces.as_deref().unwrap_or_default();
-            if !renewal_moved_earlier(&shared, &device.id, replaces).await? {
-                return Err(RegistryError::TooEarly.into());
+    /// The request as the authority receives it: method, path and query, and body exactly as
+    /// the device signed them, its signing headers, and the client address the relay saw.
+    fn forwarded(&self, client: IpAddr) -> Result<Request<Bytes>, ApiError> {
+        let mut headers = HeaderMap::new();
+        for name in FORWARDED_HEADERS {
+            if let Some(value) = self.headers.get(name) {
+                headers.insert(name, value.clone());
             }
-            shared
-                .registry
-                .begin_order(request, limits, unix_now())
-                .await?
         }
-        begun => begun?,
-    };
-    let ordering = shared.tasks.spawn(run_order(
-        Arc::clone(&shared),
-        row,
-        device.id.clone(),
-        host,
-        csr,
-        order.replaces,
-    ));
-    let _ = timeout(ORDER_ANSWER_WAIT, ordering).await;
-    let status = shared
-        .registry
-        .certificate(device.id)
-        .await?
-        .ok_or(ApiError::NoCertificate)?;
-    let code = match status.state {
-        CertificateState::Pending => StatusCode::ACCEPTED,
-        CertificateState::Issued | CertificateState::Failed => StatusCode::OK,
-    };
-    Ok((code, Json(status)))
-}
-
-async fn run_order(
-    shared: Arc<Shared>,
-    row: i64,
-    device: String,
-    host: String,
-    csr: Vec<u8>,
-    replaces: Option<String>,
-) {
-    let started = Instant::now();
-    let outcome = issue(shared.issuer.as_ref(), &host, &csr, replaces.as_deref()).await;
-    shared.metrics.certificate(outcome.is_ok());
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let renewal = replaces.is_some();
-    match &outcome {
-        Ok(issued) => info!(
-            device,
-            cert_id = issued.cert_id,
-            renewal,
-            duration_ms,
-            "certificate issued"
-        ),
-        Err(error) => warn!(device, %error, renewal, duration_ms, "certificate order failed"),
-    }
-    let outcome = outcome.map_err(|error| FailedOrder {
-        reached_ca: error.reached_ca(),
-        error: error.to_string(),
-    });
-    let finished = shared.registry.finish_order(row, outcome).await;
-    if let Err(error) = finished {
-        error!(device, %error, "recording the certificate order failed");
+        let client = HeaderValue::try_from(client.to_string())
+            .map_err(|error| ApiError::Body(error.to_string()))?;
+        headers.insert(HEADER_CLIENT, client);
+        let mut request = Request::new(self.body.clone());
+        *request.method_mut() = self.method.clone();
+        *request.uri_mut() = self
+            .path_and_query()
+            .parse()
+            .map_err(|_| ApiError::Body(self.uri.to_string()))?;
+        *request.headers_mut() = headers;
+        Ok(request)
     }
 }
 
-/// Asks the CA for the current certificate's renewal window, which it may have moved earlier
-/// than the one stored at issuance, and stores it. Without an answer the stored one stands.
-async fn renewal_moved_earlier(
-    shared: &Shared,
-    device: &str,
-    cert_id: &str,
-) -> Result<bool, ApiError> {
-    let window = match shared.issuer.renewal_window(cert_id).await {
-        Ok(Some(window)) => window,
-        Ok(None) => return Ok(false),
-        Err(error) => {
-            warn!(device, %error, "asking the CA for the renewal window failed");
-            return Ok(false);
-        }
-    };
-    let due = window.start <= unix_now();
-    shared
-        .registry
-        .update_renewal(device.to_owned(), cert_id.to_owned(), window)
-        .await?;
-    Ok(due)
-}
-
-async fn certificate(
+/// Forwards a device request to the authority as it came, with the client address added, and
+/// mirrors what the answer says about the device for its tunnel.
+async fn forward(
     State(shared): State<Arc<Shared>>,
-    Path(id): Path<String>,
+    Extension(ClientAddr(client)): Extension<ClientAddr>,
     request: SignedRequest,
-) -> Result<Json<CertificateStatus>, ApiError> {
-    let device = request.device(&shared, id).await?;
-    let status = shared
-        .registry
-        .certificate(device.id)
-        .await?
-        .ok_or(ApiError::NoCertificate)?;
-    Ok(Json(status))
+) -> Result<Answer, ApiError> {
+    let answer = shared
+        .link
+        .send(request.forwarded(client.ip())?)
+        .await
+        .map_err(|error| {
+            warn!(%error, "the issuer did not answer a forwarded request");
+            ApiError::IssuerUnreachable
+        })?;
+    if let Err(error) = mirror_answer(&shared, &request, &answer).await {
+        warn!(%error, "mirroring the issuer's answer failed");
+    }
+    Ok(answer)
+}
+
+/// Syncs the mirror at once when the answer says the authority registered, revoked or no longer
+/// knows a device the mirror holds otherwise, so a new device's tunnel is admitted and a revoked
+/// one's closes. The sync carries each change with its version, so no answer that arrives late
+/// undoes a newer change.
+async fn mirror_answer(
+    shared: &Shared,
+    request: &SignedRequest,
+    answer: &Answer,
+) -> Result<(), SyncError> {
+    let registering = request.uri.path() == PATH_DEVICES;
+    let id = match registering {
+        true => request
+            .json::<RegisterRequest>()
+            .ok()
+            .map(|body| body.public_key.device_id()),
+        false => request.path_device().map(str::to_owned),
+    };
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let code = || {
+        serde_json::from_slice::<ErrorBody>(&answer.body)
+            .ok()
+            .map(|body| body.code)
+    };
+    let admitted = async {
+        Ok::<_, RegistryError>(matches!(
+            shared.registry.mirrored(id).await?,
+            DeviceState::Bound(_)
+        ))
+    };
+    let stale = match answer.status {
+        StatusCode::NO_CONTENT => request.method == Method::DELETE,
+        StatusCode::OK if registering => !admitted.await?,
+        StatusCode::GONE | StatusCode::NOT_FOUND
+            if matches!(code(), Some(ErrorCode::Revoked | ErrorCode::UnknownDevice)) =>
+        {
+            admitted.await?
+        }
+        _ => false,
+    };
+    if stale {
+        sync_mirror(shared, false).await?;
+    }
+    Ok(())
 }
 
 fn header_is(headers: &HeaderMap, name: impl AsHeaderName, token: &str) -> bool {
@@ -650,24 +553,22 @@ where
         &shared.config.limits,
     );
     let revoked_meanwhile = !matches!(
-        shared.registry.device(record.id.clone()).await,
-        Ok(Some(DeviceRecord { revoked: false, .. }))
+        shared.registry.mirrored(record.id.clone()).await,
+        Ok(DeviceState::Bound(binding)) if binding.name == record.name
     );
     if revoked_meanwhile {
         shared.tunnels.remove(&record.name, registration.generation);
         return TunnelEnd::Revoked;
     }
-    let _ = shared
-        .registry
-        .touch(vec![record.id.clone()], unix_now())
-        .await;
     let end = tokio::select! {
         () = registration.tunnel.closed() => TunnelEnd::Closed,
-        () = registration.kicked.cancelled() => TunnelEnd::Kicked,
+        () = registration.kicked.cancelled() => {
+            shared.metrics.tunnel_kicked();
+            TunnelEnd::Kicked
+        }
         () = shared.closing.cancelled() => TunnelEnd::Shutdown,
     };
     shared.tunnels.remove(&record.name, registration.generation);
-    let _ = shared.registry.touch(vec![record.id], unix_now()).await;
     end
 }
 
@@ -689,13 +590,19 @@ where
         Err(_) => return Err(TunnelEnd::HandshakeFailed),
     };
     *device_log = Some(pending.device().to_owned());
-    let record = match shared.registry.device(pending.device().to_owned()).await {
-        Ok(Some(record)) if !record.revoked => record,
-        Ok(Some(_)) => {
+    let id = pending.device().to_owned();
+    let record = match shared.registry.mirrored(id.clone()).await {
+        Ok(DeviceState::Bound(binding)) => DeviceRecord {
+            id,
+            name: binding.name,
+            public_key: binding.public_key,
+            revoked: false,
+        },
+        Ok(DeviceState::Revoked) => {
             let _ = pending.refuse(RefuseCode::Revoked, REVOKED).await;
             return Err(TunnelEnd::Revoked);
         }
-        Ok(None) => {
+        Ok(DeviceState::Unknown) => {
             let _ = pending
                 .refuse(RefuseCode::UnknownDevice, UNKNOWN_DEVICE)
                 .await;
@@ -735,7 +642,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
         let config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
-        let relay = Relay::start(config, registry, Arc::new(DeferredIssuer::default()))
+        let relay = Relay::start_local(config, registry, Arc::new(DeferredIssuer::default()))
             .await
             .unwrap();
         let shared = relay.shared();

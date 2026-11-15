@@ -1,5 +1,5 @@
-//! Orders certificates from an ACME CA through the relay's one account, answering DNS-01
-//! challenges through a [`DnsProvider`].
+//! Orders certificates from an ACME CA through one account, answering DNS-01 challenges
+//! through a [`DnsProvider`] or TLS-ALPN-01 challenges on the relay's own listener.
 
 use std::{
     borrow::Cow,
@@ -27,17 +27,21 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::{
-    issuer::{DeferredIssuer, DnsProvider, IssueError, Issuer, TxtRecord},
+    issuer::{DeferredIssuer, DnsProvider, IssueError, Issuer, Revoker, TxtRecord},
     registry::{ChallengeIntent, Registry},
+    tls::AlpnChallenges,
     unix_now,
 };
 
 pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 const CHALLENGE_PREFIX: &str = "_acme-challenge";
 const MAILTO: &str = "mailto:";
+const NO_DNS_01: &str = "no DNS-01 challenge offered";
+const NO_TLS_ALPN_01: &str = "no TLS-ALPN-01 challenge offered";
 const ORDER_POLLING: RetryPolicy = RetryPolicy::new().timeout(Duration::from_secs(180));
 const OPEN_RETRY_FIRST: Duration = Duration::from_secs(5);
 const OPEN_RETRY_LAST: Duration = Duration::from_secs(5 * 60);
+const ALREADY_REVOKED: &str = "urn:ietf:params:acme:error:alreadyRevoked";
 #[cfg(unix)]
 const KEY_FILE_MODE: u32 = 0o600;
 
@@ -142,9 +146,23 @@ pub struct AcmeAccount {
     pub contact: Option<String>,
 }
 
+/// How an account proves control of the names it orders.
+pub enum Solver {
+    /// DNS-01 records through a DNS provider: device names, and a local relay's own host.
+    Dns(Challenges),
+    /// TLS-ALPN-01 certificates the relay presents on its own listener, for its own host.
+    TlsAlpn(Arc<AlpnChallenges>),
+}
+
+/// A challenge an order put in place, removed again once the order ends.
+enum Placed {
+    Txt(TxtRecord),
+    Alpn(String),
+}
+
 pub struct AcmeIssuer {
     account: Account,
-    challenges: Challenges,
+    solver: Solver,
 }
 
 impl AcmeIssuer {
@@ -152,20 +170,27 @@ impl AcmeIssuer {
     /// retrying with backoff until the CA answers. The issuer fails fast until then.
     pub fn spawn(
         account: AcmeAccount,
-        challenges: Challenges,
+        solver: Solver,
         http: reqwest::Client,
     ) -> Arc<DeferredIssuer> {
         let deferred = Arc::new(DeferredIssuer::default());
         let opened = Arc::clone(&deferred);
         tokio::spawn(async move {
-            challenges.reconcile().await;
+            if let Solver::Dns(challenges) = &solver {
+                challenges.reconcile().await;
+            }
             let mut retry = OPEN_RETRY_FIRST;
             loop {
                 match Self::open_account(&account, http.clone()).await {
                     Ok(acme) => {
+                        if let Solver::Dns(challenges) = &solver {
+                            let dns = Arc::clone(&challenges.dns);
+                            let account_url = acme.id().to_owned();
+                            tokio::spawn(async move { dns.check_caa(&account_url).await });
+                        }
                         opened.set(Arc::new(Self {
                             account: acme,
-                            challenges,
+                            solver,
                         }));
                         return;
                     }
@@ -217,7 +242,7 @@ impl AcmeIssuer {
     async fn authorize(
         &self,
         order: &mut instant_acme::Order,
-        records: &mut Vec<TxtRecord>,
+        placed: &mut Vec<Placed>,
     ) -> Result<(), IssueError> {
         let mut authorizations = order.authorizations();
         while let Some(authorization) = authorizations.next().await {
@@ -229,20 +254,50 @@ impl AcmeIssuer {
                     return Err(IssueError::Refused(format!("authorization is {status:?}")));
                 }
             }
-            let mut challenge = authorization
-                .challenge(ChallengeType::Dns01)
-                .ok_or_else(|| IssueError::Refused("no DNS-01 challenge offered".into()))?;
-            let name = format!("{CHALLENGE_PREFIX}.{}", challenge.identifier());
-            let value = challenge.key_authorization().dns_value();
-            records.push(self.challenges.set(&name, &value).await?);
-            if let Err(error) = self.challenges.dns.wait_visible(&name, &value).await {
-                warn!(name, %error, "asking the CA to validate anyway");
+            match &self.solver {
+                Solver::Dns(challenges) => {
+                    let mut challenge = authorization
+                        .challenge(ChallengeType::Dns01)
+                        .ok_or_else(|| IssueError::Refused(NO_DNS_01.into()))?;
+                    let name = format!("{CHALLENGE_PREFIX}.{}", challenge.identifier());
+                    let value = challenge.key_authorization().dns_value();
+                    placed.push(Placed::Txt(challenges.set(&name, &value).await?));
+                    if let Err(error) = challenges.dns.wait_visible(&name, &value).await {
+                        warn!(name, %error, "asking the CA to validate anyway");
+                    }
+                    challenge.set_ready().await?;
+                }
+                Solver::TlsAlpn(challenges) => {
+                    let mut challenge = authorization
+                        .challenge(ChallengeType::TlsAlpn01)
+                        .ok_or_else(|| IssueError::Refused(NO_TLS_ALPN_01.into()))?;
+                    let host = challenge.identifier().to_string();
+                    let digest = challenge.key_authorization().digest();
+                    let digest = digest
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| IssueError::Refused(NO_TLS_ALPN_01.into()))?;
+                    challenges.insert(&host, digest)?;
+                    placed.push(Placed::Alpn(host));
+                    challenge.set_ready().await?;
+                }
             }
-            challenge.set_ready().await?;
         }
         match order.poll_ready(&ORDER_POLLING).await? {
             OrderStatus::Ready => Ok(()),
             status => Err(IssueError::Refused(format!("order is {status:?}"))),
+        }
+    }
+
+    async fn remove(&self, placed: Placed) {
+        match (&self.solver, placed) {
+            (Solver::Dns(challenges), Placed::Txt(record)) => {
+                if let Err(error) = challenges.remove(&record).await {
+                    warn!(name = record.name, %error, "removing a challenge record failed");
+                }
+            }
+            (Solver::TlsAlpn(challenges), Placed::Alpn(host)) => challenges.remove(&host),
+            _ => {}
         }
     }
 }
@@ -266,12 +321,10 @@ impl Issuer for AcmeIssuer {
             Err(error) if no_order_created(&error) => return Err(not_ordered(error.into())),
             Err(error) => return Err(error.into()),
         };
-        let mut records = Vec::new();
-        let authorized = self.authorize(&mut order, &mut records).await;
-        for record in &records {
-            if let Err(error) = self.challenges.remove(record).await {
-                warn!(name = record.name, %error, "removing a challenge record failed");
-            }
+        let mut placed = Vec::new();
+        let authorized = self.authorize(&mut order, &mut placed).await;
+        for placed in placed {
+            self.remove(placed).await;
         }
         authorized?;
         order.finalize_csr(csr_der).await?;
@@ -293,16 +346,49 @@ impl Issuer for AcmeIssuer {
             Err(error) => Err(error.into()),
         }
     }
+}
 
+#[async_trait]
+impl Revoker for AcmeIssuer {
     async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError> {
-        let certificate = CertificateDer::from(leaf_der);
-        self.account
-            .revoke(&RevocationRequest {
-                certificate: &certificate,
-                reason: None,
-            })
-            .await?;
-        Ok(())
+        revoke_leaf(&self.account, leaf_der).await
+    }
+}
+
+/// An existing ACME account that only revokes, for an operator's revocation.
+pub struct AcmeRevoker(Account);
+
+impl AcmeRevoker {
+    /// Opens the account whose key `account` names. Refuses a missing key file rather than
+    /// create an account, which could revoke nothing.
+    pub async fn open(account: &AcmeAccount, http: reqwest::Client) -> Result<Self, IssueError> {
+        fs::metadata(&account.key_file)?;
+        Ok(Self(AcmeIssuer::open_account(account, http).await?))
+    }
+}
+
+#[async_trait]
+impl Revoker for AcmeRevoker {
+    async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError> {
+        revoke_leaf(&self.0, leaf_der).await
+    }
+}
+
+/// Revokes with no reason given. Let's Encrypt accepts `keyCompromise` only when the
+/// certificate's own key signs the request, which the issuer never holds.
+async fn revoke_leaf(account: &Account, leaf_der: &[u8]) -> Result<(), IssueError> {
+    let certificate = CertificateDer::from(leaf_der);
+    let revoked = account
+        .revoke(&RevocationRequest {
+            certificate: &certificate,
+            reason: None,
+        })
+        .await;
+    match revoked {
+        Err(AcmeError::Api(problem)) if problem.r#type.as_deref() == Some(ALREADY_REVOKED) => {
+            Ok(())
+        }
+        revoked => Ok(revoked?),
     }
 }
 

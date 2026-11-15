@@ -92,7 +92,7 @@ The relay sees:
 
 A link between a node and its hub stays private even from a relay operator who turns malicious. The Noise keys both sides pinned when they paired authenticate the link, and the link does not rely on TLS.
 
-Browsers rely on TLS and the public certificate authorities. Whoever runs the relay controls DNS for the device names and the account that orders their certificates. They could obtain a certificate for your server's name and then read and change that browser traffic, as with other hosted tunnels. If that is more trust than you want to give, [run your own relay](#run-your-own-relay) or reach the server over a tailnet.
+Browsers rely on TLS and the public certificate authorities. The default relay keeps the account that orders certificates and the DNS token for the device names on a separate issuer host, which the internet cannot reach. That issuer binds each name to the key of the server that registered it, checks every request signature itself, and never moves a name to another key. Someone who takes over the relay host can therefore see traffic metadata and turn servers away, but cannot get a certificate for your server's name. Whoever runs the issuer controls DNS for the device names and that account. They could obtain a certificate for your server's name and then read and change that browser traffic, as with other hosted tunnels. If that is more trust than you want to give, [run your own relay](#run-your-own-relay) or reach the server over a tailnet.
 
 Certificate Transparency logs publish every certificate, so anyone can learn your server's name. The name is random and says nothing about you.
 
@@ -106,15 +106,18 @@ Each sign-in prints a line in the server's terminal with the browser and the add
 
 From the moment it registers, the server presents a self-signed certificate, which linked nodes accept and browsers refuse. It then makes a TLS key and sends the relay a certificate request, and the relay orders a certificate for the server's name. The relay never receives the TLS key. The server keeps the certificate across restarts and renews it with a fresh key inside the window the certificate authority sets.
 
+Before the server presents a certificate and shows its browser link, it checks that the certificate holds its own TLS key and names its own address and nothing else. When the relay hands it any other certificate, the server waits an hour before it asks again. The server asks the relay about its certificate every hour. When the relay reports it revoked, the server orders a new one with a fresh key at once, and keeps presenting the old one until the new one arrives.
+
 The default relay orders from Let's Encrypt, which limits how many new certificates one domain gets each week. Renewals do not count. In a week when many new servers register, a new name may wait for its certificate. `caudra connect status` says so, and linked nodes work meanwhile. While the relay cannot reach the certificate authority, it turns orders away without counting them, and the server tries again later.
 
 ## Limits
 
-`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. A network is one IPv4 address or one IPv6 /64. Each IPv6 /48 also gets four times a network's limit, which covers all the /64s inside it.
+`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. A network is one IPv4 address or one IPv6 /64. Each IPv6 /48 also gets four times a network's limit, which covers all the /64s inside it.
 
 | Limit | Default | Flag |
 |---|---|---|
 | New servers from one network | 10 a day | `--registrations-per-ip` |
+| New servers from all networks together | 1000 a day | `--registrations-per-day` |
 | Registration attempts from one network, refused ones included | 30 an hour | `--registration-attempts-per-ip` |
 | API requests from one network | 120 a minute | `--api-requests-per-ip` |
 | Certificate orders per server, renewals excluded | 3 a week | `--orders-per-week` |
@@ -183,13 +186,60 @@ Each flag also reads the variable beside it:
 | `--acme-account` | `CAUDRA_RELAY_ACME_ACCOUNT` | required | The ACME account key, PEM, created on first start |
 | `--acme-directory` | `CAUDRA_RELAY_ACME_DIRECTORY` | Let's Encrypt | The certificate authority's ACME directory URL |
 | `--acme-contact` | `CAUDRA_RELAY_ACME_CONTACT` | none | The email address of the ACME account |
-| `--cloudflare-token` | `CAUDRA_RELAY_CLOUDFLARE_TOKEN` | required | A Cloudflare API token that may edit DNS in the zone |
-| `--cloudflare-zone-id` | `CAUDRA_RELAY_CLOUDFLARE_ZONE_ID` | required | The Cloudflare zone that holds the relay's name and the device zone |
+| `--cloudflare-token` | `CAUDRA_RELAY_CLOUDFLARE_TOKEN` | required with a local issuer | A Cloudflare API token that may edit DNS in the zone. A relay with a separate issuer refuses to start with one |
+| `--cloudflare-zone-id` | `CAUDRA_RELAY_CLOUDFLARE_ZONE_ID` | required with a local issuer | The Cloudflare zone that holds the relay's name and the device zone |
+| `--issuer` | `CAUDRA_RELAY_ISSUER_URL` | `local` | `local` runs the issuer in the relay. An `https://` URL with no path sends server registrations and certificate orders to a [separate issuer](#run-the-issuer-on-a-host-of-its-own) |
+| `--issuer-cert-sha256` | `CAUDRA_RELAY_ISSUER_CERT_SHA256` | required with a separate issuer | The SHA-256 of the issuer's certificate, 64 hexadecimal characters |
+| `--identity` | `CAUDRA_RELAY_IDENTITY` | required with a separate issuer | The relay's certificate and key toward the issuer, one PEM file, created on first start |
 | `--listen` | - | `0.0.0.0:443` and `[::]:443` | An address to accept clients on. Give it once per address. On a host without IPv6, pass `--listen 0.0.0.0:443` |
 | `--metrics` | - | `127.0.0.1:9090` | The address of Prometheus `/metrics` and `/healthz` |
 | `--drain-secs` | `CAUDRA_RELAY_DRAIN_SECS` | `80`, at most `90` | How long `SIGTERM` waits for open connections |
 
-[Limits](#limits) lists the quota flags. The relay logs JSON to standard output, one event per connection without its content, and `RUST_LOG` sets the level, `info` by default.
+[Limits](#limits) lists the quota flags. The relay logs JSON to standard output, one event per connection without its content, and `RUST_LOG` sets the level, `info` by default. `caudra-relay` and `caudra-relay relay` both run the relay.
+
+### Run the issuer on a host of its own
+
+The issuer holds what can obtain a certificate for a server's name: the ACME account, the Cloudflare token, and the registry that binds each name to its server's key. Run it as `caudra-relay issuer` on a second host that only the relay can reach, such as over a private network, so that someone who takes over the relay host cannot obtain a certificate for an existing name.
+
+The relay passes each server's signed request on unchanged with the client address it saw, and the issuer checks the signature itself. The relay keeps a copy of each server's name, key, and revoked flag to admit tunnels. It asks the issuer for changes every minute, and at once when an answer shows its copy is out of date, and fetches the whole list every hour. A server the issuer revokes loses its tunnel within a minute. While the issuer does not answer, the relay answers registrations and orders with `503`, and the issuer counts nothing against any quota.
+
+The issuer trusts the client address the relay reports and the servers the relay says it saw. Someone who takes over the relay host can therefore report false addresses, which spends other networks' registration quota, and report idle servers as seen, which keeps their names from being retired. Neither gets them a certificate. The daily limit on new servers from all networks together caps how many names such a relay can register.
+
+The two hosts prove themselves to each other with self-signed certificates, each pinned by its SHA-256. Each host creates its certificate on first start, then logs its SHA-256 as `pin`. The same value comes from `openssl x509 -in identity.pem -outform DER | sha256sum`. A pin of 64 zeros lets a host start and log its own pin while it admits no peer. Start both hosts that way, copy each pin to the other host, and restart them.
+
+With a separate issuer, the relay holds no Cloudflare token and gets its own certificate for `relay.example.net` with the TLS-ALPN-01 challenge on port 443, under an ACME account of its own. Until it has that certificate, port 443 answers only the certificate authority's challenge, and `/healthz` answers `503`. The issuer answers DNS challenges for the device zone only, and its token needs no access to the relay's name.
+
+Run the issuer with these flags, each of which also reads the variable beside it:
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--listen` | `CAUDRA_ISSUER_LISTEN` | required | The address the relay reaches the issuer at |
+| `--peer-cert-sha256` | `CAUDRA_ISSUER_PEER_CERT_SHA256` | required | The SHA-256 of the relay's certificate, 64 hexadecimal characters |
+| `--identity` | `CAUDRA_ISSUER_IDENTITY` | required | The issuer's certificate and key toward the relay, one PEM file, created on first start |
+| `--db` | `CAUDRA_ISSUER_DB` | required | The SQLite registry of servers, retired names, certificates, and quotas |
+| `--device-zone` | `CAUDRA_ISSUER_DEVICE_ZONE` | `d.caudra.net` | The zone under which each server gets `<name>.<zone>` |
+| `--acme-account` | `CAUDRA_ISSUER_ACME_ACCOUNT` | required | The ACME account key that orders server certificates, created on first start |
+| `--acme-directory` | `CAUDRA_ISSUER_ACME_DIRECTORY` | Let's Encrypt | The certificate authority's ACME directory URL |
+| `--acme-contact` | `CAUDRA_ISSUER_ACME_CONTACT` | none | The email address of the ACME account |
+| `--cloudflare-token` | `CAUDRA_ISSUER_CLOUDFLARE_TOKEN` | required | A Cloudflare API token that may edit DNS in the zone |
+| `--cloudflare-zone-id` | `CAUDRA_ISSUER_CLOUDFLARE_ZONE_ID` | required | The Cloudflare zone that holds the device zone |
+| `--metrics` | - | `127.0.0.1:9091` | The address of Prometheus `/metrics` and `/healthz`, which answer as soon as the issuer listens |
+| `--drain-secs` | `CAUDRA_ISSUER_DRAIN_SECS` | `80`, at most `90` | How long `SIGTERM` waits for requests and orders in flight |
+| `--inactive-days` | `CAUDRA_ISSUER_INACTIVE_DAYS` | `90` | Days without contact before the issuer retires a server's name |
+| `--registrations-per-ip` | `CAUDRA_ISSUER_REGISTRATIONS_PER_IP` | `10` | New servers from one network a day, by the address the relay saw |
+| `--registrations-per-day` | `CAUDRA_ISSUER_REGISTRATIONS_PER_DAY` | `1000` | New servers from all networks together a day |
+| `--orders-per-week` | `CAUDRA_ISSUER_ORDERS_PER_WEEK` | `3` | Certificate orders per server a week, renewals excluded |
+| `--new-certificates-per-week` | `CAUDRA_ISSUER_NEW_CERTIFICATES_PER_WEEK` | `40` | New certificates across all servers a week, renewals excluded |
+
+CAA records limit which certificate authority, account, and challenge may issue for each name. For Let's Encrypt, give the device zone `0 issue "letsencrypt.org; accounturi=<issuer account URL>; validationmethods=dns-01"` and `0 issuewild ";"`, and the relay's name `0 issue "letsencrypt.org; validationmethods=tls-alpn-01"`. Put no CAA record on the domain itself, since the relay's name would inherit it. Without the device zone's record, someone who takes over the relay host could answer the TLS-ALPN-01 challenge for a server's name under an account of their own. The issuer looks up the device zone's CAA records when its account opens, and logs a warning unless they bind issuance to that account and DNS-01.
+
+### Revoke a server
+
+`caudra-relay issuer revoke <id or name>` marks a server's current certificate revoked in the registry, then asks the certificate authority to revoke it. Within the hour, the server sees it revoked and orders a new certificate with a fresh key under the same name. Add `--device` to revoke the server itself. Its orders in flight fail, every certificate it holds is revoked, its name is never given out again, and the relay drops its tunnel within a minute.
+
+The registry keeps each certificate it marked revoked until the certificate authority confirms the revocation or the certificate expires. When the certificate authority does not confirm one, the command fails and says so. Run the same command again. It finishes the certificates the certificate authority has not confirmed and marks nothing new. The issuer also retries them every 5 minutes. The command opens the ACME account before it changes anything, so a missing or unreadable account key leaves the registry as it was.
+
+The command reads `--db`, `--acme-account`, and `--acme-directory` from the same variables as the issuer, and runs beside a running issuer. For a relay with the issuer built in, pass the relay's `--db` and `--acme-account` instead.
 
 ### Point Caudra at it
 

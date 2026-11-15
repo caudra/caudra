@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_config::ConnectConfig;
-use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay};
+use caudra_relay::Limits;
+use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay, Topology};
 use http::header::{HOST, ORIGIN};
 use http::{Method, StatusCode};
 use reqwest::{Client, RequestBuilder};
@@ -50,12 +51,18 @@ pub(crate) struct LocalRelay {
 
 impl LocalRelay {
     pub(crate) fn start() -> Self {
+        Self::start_in(Topology::Local)
+    }
+
+    fn start_in(topology: Topology) -> Self {
         let runtime = Builder::new_multi_thread()
             .worker_threads(RELAY_THREADS)
             .enable_all()
             .build()
             .unwrap();
-        let relay = runtime.block_on(TestRelay::start()).unwrap();
+        let relay = runtime
+            .block_on(TestRelay::start_in(topology, Limits::default()))
+            .unwrap();
         Self { relay, runtime }
     }
 
@@ -169,9 +176,10 @@ fn sign_in(relay: &LocalRelay, host: &str, origin: &str, code: &str) -> Reply {
     relay.browse(request).unwrap()
 }
 
-#[test]
-fn a_browser_reaches_the_server_through_the_relay_under_a_ca_certificate() {
-    let relay = LocalRelay::start();
+#[test_case(Topology::Local ; "local_issuer")]
+#[test_case(Topology::Split ; "split_issuer")]
+fn a_browser_reaches_the_server_through_the_relay_under_a_ca_certificate(topology: Topology) {
+    let relay = LocalRelay::start_in(topology);
     let hub = TestServer::start_with_access(relay.access());
     let host = relay.certified(&hub);
 

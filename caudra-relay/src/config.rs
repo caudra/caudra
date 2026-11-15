@@ -6,6 +6,7 @@ pub const DEFAULT_DRAIN: Duration = Duration::from_secs(80);
 pub const MAX_DRAIN: Duration = Duration::from_secs(90);
 pub const DEFAULT_INACTIVE_AFTER: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const DEFAULT_REGISTRATIONS_PER_IP_PER_DAY: u32 = 10;
+const DEFAULT_REGISTRATIONS_PER_DAY: u32 = 1000;
 const DEFAULT_ORDERS_PER_WEEK: u32 = 3;
 /// Let's Encrypt allows 50 new certificates per registered domain per week; this leaves room
 /// for the relay's own certificate and orders that fail late.
@@ -24,6 +25,9 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub struct Limits {
     /// New devices one IPv4 address or IPv6 /64 may register in any 24 hours.
     pub registrations_per_ip_per_day: u32,
+    /// New devices from every address together in any 24 hours, by the addresses the relay
+    /// reports, so a relay that invents addresses still registers no more.
+    pub registrations_per_day: u32,
     /// Certificate orders that do not renew the current certificate, per device in any 7 days.
     /// Renewals are exempt, as Let's Encrypt exempts ARI renewals.
     pub orders_per_week: u32,
@@ -53,6 +57,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             registrations_per_ip_per_day: DEFAULT_REGISTRATIONS_PER_IP_PER_DAY,
+            registrations_per_day: DEFAULT_REGISTRATIONS_PER_DAY,
             orders_per_week: DEFAULT_ORDERS_PER_WEEK,
             new_certificates_per_week: DEFAULT_NEW_CERTIFICATES_PER_WEEK,
             api_requests_per_ip_per_minute: DEFAULT_API_REQUESTS_PER_IP_PER_MINUTE,

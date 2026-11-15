@@ -18,6 +18,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
 
 use super::store::{PendingOrder, SelfSigned, Store, StoredCertificate};
@@ -26,6 +27,8 @@ use super::{ConnectFailure, provider};
 const NO_CHAIN: &str = "the relay issued a certificate without its chain";
 const BAD_CHAIN: &str = "the certificate chain the relay issued does not parse";
 const NO_REASON: &str = "the relay gave no reason";
+const OTHER_NAME: &str = "the certificate the relay issued is not for this device's host alone";
+const OTHER_KEY: &str = "the relay answered the order in flight with a certificate for another key";
 
 /// The relay calls the certificate manager makes, so tests can stand in for
 /// the relay.
@@ -197,16 +200,42 @@ impl<R: Relay> CertificateManager<'_, R> {
         if let Some(order) = self.store.order()? {
             return self.poll(order).await;
         }
-        let kept = self.store.certificate()?;
-        if let Some(kept) = &kept {
-            if self.certificates.valid_until() != Some(kept.not_after) && now < kept.not_after {
-                self.certificates.install(kept)?;
+        let replaces = match self.store.certificate()? {
+            None => None,
+            Some(kept) => {
+                if self.certificates.valid_until() != Some(kept.not_after) && now < kept.not_after {
+                    self.certificates.install(&kept)?;
+                }
+                match kept.due(now) {
+                    true => kept.cert_id,
+                    false if self.revoked(&kept).await? => None,
+                    false => return Ok(Next::At(kept.renew_at())),
+                }
             }
-            if !kept.due(now) {
-                return Ok(Next::At(kept.renew_at()));
-            }
+        };
+        self.order(replaces).await
+    }
+
+    /// Whether the relay revoked the kept certificate, which is then dropped
+    /// so a fresh order replaces nothing. A relay that does not answer leaves
+    /// it kept.
+    async fn revoked(&self, kept: &StoredCertificate) -> Result<bool, ConnectFailure> {
+        let Ok(status) = self.relay.certificate().await else {
+            return Ok(false);
+        };
+        let revoked = status.state == CertificateState::Revoked && status.cert_id == kept.cert_id;
+        if revoked {
+            self.drop_revoked()?;
         }
-        self.order(kept.and_then(|kept| kept.cert_id)).await
+        Ok(revoked)
+    }
+
+    /// Forgets the revoked certificate and any order for it, so the next
+    /// advance orders with a fresh key. The revoked one stays presented
+    /// until its replacement is installed.
+    fn drop_revoked(&self) -> Result<(), ConnectFailure> {
+        self.store.save_certificate(None)?;
+        self.store.save_order(None)
     }
 
     /// Orders with a fresh key, which the CSR's only name is `host` for. The
@@ -258,6 +287,13 @@ impl<R: Relay> CertificateManager<'_, R> {
             }) => {
                 self.forget_replaced()?;
                 self.store.save_order(None)?;
+                return Ok(Next::Poll);
+            }
+            Err(ConnectError::Api {
+                code: ErrorCode::CertificateRevoked,
+                ..
+            }) => {
+                self.drop_revoked()?;
                 return Ok(Next::Poll);
             }
             status => Some(status?),
@@ -314,16 +350,22 @@ impl<R: Relay> CertificateManager<'_, R> {
         self.settle(order, status)
     }
 
-    /// Keeps and installs the certificate the relay issued for `order`'s key.
-    /// One for another key is the certificate this order replaces, so the
-    /// order is still in flight.
+    /// Keeps and installs the certificate the relay issued for `order`'s key,
+    /// as long as `host` is its only name. A certificate for another key or
+    /// another name means the relay misbehaves, so the caller waits long
+    /// before it asks again. The order is kept for another key and dropped
+    /// for another name.
     fn settle(
         &self,
         order: PendingOrder,
         status: CertificateStatus,
     ) -> Result<Next, ConnectFailure> {
         match status.state {
-            CertificateState::Pending => Ok(Next::Poll),
+            CertificateState::Pending | CertificateState::Unknown => Ok(Next::Poll),
+            CertificateState::Revoked => {
+                self.drop_revoked()?;
+                Ok(Next::Poll)
+            }
             CertificateState::Failed => {
                 self.store.save_order(None)?;
                 Err(ConnectFailure::Refused(
@@ -337,7 +379,12 @@ impl<R: Relay> CertificateManager<'_, R> {
                 let leaf = Leaf::parse(&chain_pem)?;
                 let key = KeyPair::from_pem(&order.key_pem)?;
                 if leaf.public_key != key.subject_public_key_info() {
-                    return Ok(Next::Poll);
+                    return Err(ConnectFailure::Mismatch(OTHER_KEY));
+                }
+                if !matches!(leaf.names.as_slice(), [Some(name)] if name.eq_ignore_ascii_case(self.host))
+                {
+                    self.store.save_order(None)?;
+                    return Err(ConnectFailure::Mismatch(OTHER_NAME));
                 }
                 let issued = StoredCertificate {
                     key_pem: order.key_pem,
@@ -359,6 +406,8 @@ impl<R: Relay> CertificateManager<'_, R> {
 /// What the manager reads of the first certificate of a chain.
 struct Leaf {
     public_key: Vec<u8>,
+    /// Every subject alternative name, a name of another kind as `None`.
+    names: Vec<Option<String>>,
     not_before: u64,
     not_after: u64,
 }
@@ -372,8 +421,24 @@ impl Leaf {
             .map_err(|_| bad())?;
         let (_, leaf) = parse_x509_certificate(&der).map_err(|_| bad())?;
         let seconds = |time: i64| u64::try_from(time).map_err(|_| bad());
+        let names = leaf
+            .subject_alternative_name()
+            .map_err(|_| bad())?
+            .map(|extension| {
+                extension
+                    .value
+                    .general_names
+                    .iter()
+                    .map(|name| match name {
+                        GeneralName::DNSName(name) => Some((*name).to_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             public_key: leaf.public_key().raw.to_vec(),
+            names,
             not_before: seconds(leaf.validity().not_before.timestamp())?,
             not_after: seconds(leaf.validity().not_after.timestamp())?,
         })
@@ -384,6 +449,7 @@ impl Leaf {
 mod tests {
     use std::collections::VecDeque;
     use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
 
     use base64::Engine;
@@ -401,11 +467,15 @@ mod tests {
     use test_case::test_case;
     use tokio::runtime::Builder;
 
-    use super::{CertificateManager, Certificates, Next, Relay, self_signed};
+    use super::{
+        CertificateManager, Certificates, Next, OTHER_KEY, OTHER_NAME, Relay, self_signed,
+    };
     use crate::connect::ConnectFailure;
     use crate::connect::store::{Store, private_state};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const OTHER_HOST: &str = "loud-heron-2q9z.d.caudra.net";
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const FIRST_ID: &str = "first-certificate";
     const RENEWED_ID: &str = "renewed-certificate";
     /// 2027-01-01 and 2027-04-01, the validity [`CertificateAuthority`] gives.
@@ -434,12 +504,35 @@ mod tests {
             }
         }
 
-        fn sign(&self, csr_b64: &str) -> String {
+        /// Signs the CSR's key for the CSR's names, or for `names` instead.
+        fn sign(&self, csr_b64: &str, names: Option<Names>) -> String {
             let der = CertificateSigningRequestDer::from(URL_SAFE_NO_PAD.decode(csr_b64).unwrap());
             let mut request = CertificateSigningRequestParams::from_der(&der).unwrap();
             request.params.not_before = date_time_ymd(2027, 1, 1);
             request.params.not_after = date_time_ymd(2027, 4, 1);
+            if let Some(names) = names {
+                request.params.subject_alt_names = names.sans();
+            }
             request.signed_by(&self.issuer).unwrap().pem()
+        }
+    }
+
+    /// Names a CA might put on a certificate other than the host alone.
+    #[derive(Clone, Copy, Debug)]
+    enum Names {
+        HostAndAnother,
+        Another,
+        HostAndAddress,
+    }
+
+    impl Names {
+        fn sans(self) -> Vec<SanType> {
+            let dns = |name: &str| SanType::DnsName(name.try_into().unwrap());
+            match self {
+                Self::HostAndAnother => vec![dns(HOST), dns(OTHER_HOST)],
+                Self::Another => vec![dns(OTHER_HOST)],
+                Self::HostAndAddress => vec![dns(HOST), SanType::IpAddress(LOOPBACK)],
+            }
         }
     }
 
@@ -447,11 +540,17 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Answer {
         Issue,
+        /// Issues the CSR's key under other names.
+        IssueNaming(Names),
+        /// The certificate issued last, revoked.
+        Revoked,
         /// Issues, then loses the answer on the way back.
         IssueLost,
         /// The certificate issued last.
         Current,
         Pending,
+        /// A state from a newer relay.
+        Unknown,
         Refuse,
         /// An API error with this status and code.
         Error(u16, ErrorCode),
@@ -497,6 +596,7 @@ mod tests {
                     });
                 }
                 Answer::Pending => status(CertificateState::Pending, None),
+                Answer::Unknown => status(CertificateState::Unknown, None),
                 Answer::Refuse => CertificateStatus {
                     error: Some(ORDER_REFUSED.to_owned()),
                     ..status(CertificateState::Failed, None)
@@ -505,13 +605,21 @@ mod tests {
                     CertificateState::Issued,
                     self.issued.lock().unwrap().clone(),
                 ),
-                Answer::Issue | Answer::IssueLost => {
+                Answer::Revoked => status(
+                    CertificateState::Revoked,
+                    self.issued.lock().unwrap().clone(),
+                ),
+                Answer::Issue | Answer::IssueLost | Answer::IssueNaming(_) => {
                     let id = if self.orders().len() > 1 {
                         RENEWED_ID
                     } else {
                         FIRST_ID
                     };
-                    let chain = self.authority.sign(&last_csr.unwrap());
+                    let names = match answer {
+                        Answer::IssueNaming(names) => Some(names),
+                        _ => None,
+                    };
+                    let chain = self.authority.sign(&last_csr.unwrap(), names);
                     *self.issued.lock().unwrap() = Some((chain.clone(), id.to_owned()));
                     if matches!(answer, Answer::IssueLost) {
                         return Err(ConnectError::Closed);
@@ -719,18 +827,35 @@ mod tests {
         assert_eq!(orders[1].csr, orders[0].csr);
     }
 
-    #[test]
-    fn a_kept_certificate_survives_a_restart_without_an_order() {
+    #[test_case(&[] ; "relay_unreachable")]
+    #[test_case(&[Answer::Current] ; "relay_reports_it_current")]
+    fn a_kept_certificate_survives_a_restart_without_an_order(status: &[Answer]) {
         let mut fixture = Fixture::new();
         block_on(fixture.advance(&FakeRelay::new(&[Answer::Issue]), NOT_BEFORE)).unwrap();
         fixture.restart();
-        let relay = FakeRelay::new(&[]);
+        let relay = FakeRelay::new(status);
 
         let next = block_on(fixture.advance(&relay, BEFORE_WINDOW)).unwrap();
 
         assert_eq!(next, Next::At(WINDOW_START));
         assert!(relay.orders().is_empty());
         assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    #[test]
+    fn an_unknown_state_keeps_the_order_in_flight_and_polls_again() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Unknown, Answer::Issue]);
+        assert_eq!(
+            block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap(),
+            Next::Poll
+        );
+        assert!(fixture.store.order().unwrap().unwrap().submitted);
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        assert_eq!(relay.orders().len(), 1);
     }
 
     #[test]
@@ -771,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn the_previous_certificate_answering_a_renewal_keeps_it_in_flight() {
+    fn a_certificate_for_another_key_answering_a_renewal_keeps_it_in_flight() {
         let fixture = Fixture::new();
         let relay = FakeRelay::new(&[Answer::Issue, Answer::Pending]);
         block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
@@ -785,11 +910,11 @@ mod tests {
         };
         let order = fixture.store.order().unwrap().unwrap();
 
-        let next = polled
+        let error = polled
             .settle(order, status(CertificateState::Issued, Some(previous)))
-            .unwrap();
+            .unwrap_err();
 
-        assert_eq!(next, Next::Poll);
+        assert!(matches!(error, ConnectFailure::Mismatch(reason) if reason == OTHER_KEY));
         assert!(fixture.store.order().unwrap().is_some());
     }
 
@@ -807,6 +932,59 @@ mod tests {
         assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
         fixture.certificates.install_self_signed(&made).unwrap();
         assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    #[test_case(&[Answer::Revoked], BEFORE_WINDOW, 1 ; "status")]
+    #[test_case(&[Answer::Error(CONFLICT, ErrorCode::CertificateRevoked)], WINDOW_START, 2 ; "renewal_refused")]
+    #[test_case(&[Answer::Pending, Answer::Revoked], WINDOW_START, 3 ; "renewal_in_flight")]
+    fn a_revoked_certificate_is_replaced_with_a_fresh_key_that_replaces_nothing(
+        revocation: &[Answer],
+        now: u64,
+        advances: usize,
+    ) {
+        let fixture = Fixture::new();
+        let answers: Vec<Answer> = [Answer::Issue]
+            .into_iter()
+            .chain(revocation.iter().copied())
+            .chain([Answer::Issue])
+            .collect();
+        let relay = FakeRelay::new(&answers);
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+        let revoked = fixture.store.certificate().unwrap().unwrap();
+        let presented = fixture.presented();
+
+        let next = (0..advances)
+            .map(|_| block_on(fixture.advance(&relay, now)).unwrap())
+            .last();
+
+        assert_eq!(next, Some(Next::At(WINDOW_START)));
+        let orders = relay.orders();
+        let fresh = orders.last().unwrap();
+        assert_eq!(fresh.replaces, None);
+        assert!(
+            orders[..orders.len() - 1]
+                .iter()
+                .all(|order| order.csr != fresh.csr)
+        );
+        let replacement = fixture.store.certificate().unwrap().unwrap();
+        assert_eq!(replacement.cert_id.as_deref(), Some(RENEWED_ID));
+        assert_ne!(replacement.key_pem, revoked.key_pem);
+        assert_ne!(fixture.presented(), presented);
+    }
+
+    #[test_case(Names::HostAndAnother ; "host_and_another")]
+    #[test_case(Names::Another ; "another_host")]
+    #[test_case(Names::HostAndAddress ; "host_and_an_address")]
+    fn a_certificate_for_more_than_the_host_is_never_installed(names: Names) {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::IssueNaming(names)]);
+
+        let error = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap_err();
+
+        assert!(matches!(error, ConnectFailure::Mismatch(reason) if reason == OTHER_NAME));
+        assert_eq!(fixture.certificates.valid_until(), None);
+        assert!(fixture.store.certificate().unwrap().is_none());
+        assert!(fixture.store.order().unwrap().is_none());
     }
 
     #[test]

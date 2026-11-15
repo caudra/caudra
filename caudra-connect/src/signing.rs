@@ -144,6 +144,8 @@ impl SignedHeaders {
 /// holds at most [`MAX_NONCES_PER_DEVICE`], and fewer once the cache is into its reserve.
 pub struct Verifier {
     capacity: usize,
+    /// Timestamps before this are refused, whatever the skew allows.
+    not_before: u64,
     seen: Mutex<Seen>,
 }
 
@@ -193,8 +195,15 @@ impl Verifier {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity,
+            not_before: 0,
             seen: Mutex::default(),
         }
+    }
+
+    /// Also refuses requests signed before `not_before`, such as those a verifier that ran
+    /// before this one may have accepted, whose nonces this one never saw.
+    pub fn refusing_before(self, not_before: u64) -> Self {
+        Self { not_before, ..self }
     }
 
     /// How many nonces the verifier remembers right now.
@@ -225,7 +234,7 @@ impl Verifier {
         if headers.device != key.device_id() {
             return Err(VerifyError::Device);
         }
-        let oldest = now.saturating_sub(MAX_PAST_SKEW_SECS);
+        let oldest = now.saturating_sub(MAX_PAST_SKEW_SECS).max(self.not_before);
         let newest = now.saturating_add(MAX_FUTURE_SKEW_SECS);
         if !(oldest..=newest).contains(&headers.timestamp) {
             return Err(VerifyError::Skew);
@@ -363,6 +372,20 @@ mod tests {
         assert_eq!(
             Verifier::new().verify_at(&key, &golden_request(), &golden_headers(), now),
             Err(VerifyError::Skew)
+        );
+    }
+
+    #[test_case(TIMESTAMP, Ok(()) ; "signed_at_start")]
+    #[test_case(TIMESTAMP + 1, Err(VerifyError::Skew) ; "signed_before_start")]
+    fn verifier_refuses_requests_signed_before_it_started(
+        not_before: u64,
+        expected: Result<(), VerifyError>,
+    ) {
+        let key = golden_key().public_key();
+        let verifier = Verifier::new().refusing_before(not_before);
+        assert_eq!(
+            verifier.verify_at(&key, &golden_request(), &golden_headers(), TIMESTAMP + 1),
+            expected
         );
     }
 

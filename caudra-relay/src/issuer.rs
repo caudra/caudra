@@ -17,6 +17,8 @@ pub enum IssueError {
     Dns(#[from] DnsError),
     #[error("certificate request could not be built: {0}")]
     Request(#[from] rcgen::Error),
+    #[error("challenge certificate does not load: {0}")]
+    Tls(#[from] rustls::Error),
     #[error(transparent)]
     Certificate(#[from] CertificateError),
     #[error("ACME account key file failed: {0}")]
@@ -52,7 +54,14 @@ pub enum DnsError {
 }
 
 #[async_trait]
-pub trait Issuer: Send + Sync + 'static {
+pub trait Revoker: Send + Sync + 'static {
+    /// Revokes the certificate whose leaf is `leaf_der` with the CA. A certificate the CA
+    /// revoked already counts as revoked.
+    async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError>;
+}
+
+#[async_trait]
+pub trait Issuer: Revoker {
     /// False while orders would fail without reaching the CA.
     fn ready(&self) -> bool {
         true
@@ -69,8 +78,6 @@ pub trait Issuer: Send + Sync + 'static {
 
     /// The CA's suggested renewal window for an ARI certificate id, or `None` without ARI.
     async fn renewal_window(&self, cert_id: &str) -> Result<Option<RenewalWindow>, IssueError>;
-
-    async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError>;
 }
 
 /// A TXT record a [`DnsProvider`] created, so it can remove that exact record again.
@@ -92,6 +99,10 @@ pub trait DnsProvider: Send + Sync + 'static {
     /// Resolves once public resolvers answer `name` with `value`, or fails with
     /// [`DnsError::NotVisible`] at the provider's deadline.
     async fn wait_visible(&self, name: &str, value: &str) -> Result<(), DnsError>;
+
+    /// Warns unless the device zone's CAA records bind issuance to the ACME account at
+    /// `account_url` and to DNS-01. Never fails. A provider without public DNS checks nothing.
+    async fn check_caa(&self, _account_url: &str) {}
 }
 
 /// The issuer the relay starts with while its real one, such as an ACME account whose CA is
@@ -128,7 +139,10 @@ impl Issuer for DeferredIssuer {
     async fn renewal_window(&self, cert_id: &str) -> Result<Option<RenewalWindow>, IssueError> {
         self.issuer()?.renewal_window(cert_id).await
     }
+}
 
+#[async_trait]
+impl Revoker for DeferredIssuer {
     async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError> {
         self.issuer()?.revoke(leaf_der).await
     }

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use http::header::ACCEPT;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time::{Instant, sleep};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::issuer::{DnsError, DnsProvider, TxtRecord};
@@ -26,6 +26,14 @@ const TXT_TTL: u32 = 60;
 const NO_MESSAGE: &str = "no error message";
 /// One page of DNS records, far more than the challenge records one name ever holds.
 const PER_PAGE: &str = "100";
+const CAA: &str = "CAA";
+/// Flags, tag and value.
+const CAA_FIELDS: usize = 3;
+const CAA_ISSUE: &str = "issue";
+const CAA_SEPARATOR: char = ';';
+const CAA_ACCOUNT: &str = "accounturi";
+const CAA_METHODS: &str = "validationmethods";
+const DNS_01: &str = "dns-01";
 
 /// Changes TXT records in one Cloudflare zone, and only `_acme-challenge.<relay host>` or
 /// `_acme-challenge.<name>.<device zone>`.
@@ -36,7 +44,8 @@ pub struct CloudflareDns {
     propagation: Propagation,
     token: String,
     zone_id: String,
-    relay_host: String,
+    /// The relay's own host, when it answers DNS-01 for it too. An issuer has none.
+    relay_host: Option<String>,
     device_zone: String,
 }
 
@@ -93,7 +102,7 @@ impl CloudflareDns {
         http: reqwest::Client,
         token: String,
         zone_id: String,
-        relay_host: String,
+        relay_host: Option<String>,
         device_zone: String,
     ) -> Self {
         Self {
@@ -115,7 +124,7 @@ impl CloudflareDns {
     fn check_name(&self, name: &str) -> Result<(), DnsError> {
         let target = name.strip_prefix(CHALLENGE_PREFIX);
         let allowed = target.is_some_and(|target| {
-            target == self.relay_host
+            self.relay_host.as_deref() == Some(target)
                 || target
                     .strip_suffix(self.device_zone.as_str())
                     .and_then(|label| label.strip_suffix('.'))
@@ -131,8 +140,9 @@ impl CloudflareDns {
         format!("{}/zones/{}/dns_records", self.api_base, self.zone_id)
     }
 
-    async fn resolves(&self, name: &str, value: &str) -> Result<bool, DnsError> {
-        let url = Url::parse_with_params(&self.resolver, [("name", name), ("type", TXT)])
+    /// The data of each record of `kind` public resolvers answer for `name`.
+    async fn resolve(&self, name: &str, kind: &str) -> Result<Vec<String>, DnsError> {
+        let url = Url::parse_with_params(&self.resolver, [("name", name), ("type", kind)])
             .map_err(|error| DnsError::Api(error.to_string()))?;
         let resolution: Resolution = self
             .http
@@ -145,8 +155,17 @@ impl CloudflareDns {
             .await?;
         Ok(resolution
             .answer
+            .into_iter()
+            .map(|answer| answer.data)
+            .collect())
+    }
+
+    async fn resolves(&self, name: &str, value: &str) -> Result<bool, DnsError> {
+        Ok(self
+            .resolve(name, TXT)
+            .await?
             .iter()
-            .any(|answer| answer.data.trim_matches(QUOTE) == value))
+            .any(|data| data.trim_matches(QUOTE) == value))
     }
 
     async fn send<T: DeserializeOwned>(
@@ -176,6 +195,38 @@ impl CloudflareDns {
 /// TXT content as Cloudflare stores it.
 fn quoted(value: &str) -> String {
     format!("{QUOTE}{value}{QUOTE}")
+}
+
+/// Whether the CAA records `records`, in presentation format, let only the ACME account at
+/// `account_url` issue, and only through DNS-01. With no `issue` record any CA may issue.
+fn caa_binds(records: &[String], account_url: &str) -> bool {
+    let issuing: Vec<&str> = records
+        .iter()
+        .filter_map(|record| caa_issue_value(record))
+        .collect();
+    !issuing.is_empty()
+        && issuing.iter().all(|value| {
+            caa_parameter(value, CAA_ACCOUNT) == Some(account_url)
+                && caa_parameter(value, CAA_METHODS)
+                    .is_some_and(|methods| methods.split(',').all(|method| method == DNS_01))
+        })
+}
+
+/// The value of an `issue` record, unquoted, or `None` for a record with another tag.
+fn caa_issue_value(record: &str) -> Option<&str> {
+    let mut fields = record.splitn(CAA_FIELDS, ' ');
+    let (_flags, tag, value) = (fields.next()?, fields.next()?, fields.next()?);
+    tag.eq_ignore_ascii_case(CAA_ISSUE)
+        .then(|| value.trim_matches(QUOTE))
+}
+
+/// The parameter `key` of a CAA `issue` value, after the issuer's domain.
+fn caa_parameter<'a>(value: &'a str, key: &str) -> Option<&'a str> {
+    value
+        .split(CAA_SEPARATOR)
+        .skip(1)
+        .filter_map(|parameter| parameter.trim().split_once('='))
+        .find_map(|(name, parameter)| (name == key).then_some(parameter))
 }
 
 #[async_trait]
@@ -242,6 +293,25 @@ impl DnsProvider for CloudflareDns {
             sleep(self.propagation.poll).await;
         }
     }
+
+    async fn check_caa(&self, account_url: &str) {
+        let zone = self.device_zone.as_str();
+        match self.resolve(zone, CAA).await {
+            Ok(records) if caa_binds(&records, account_url) => {
+                info!(
+                    zone,
+                    "CAA binds device names to this ACME account and DNS-01"
+                );
+            }
+            Ok(records) => warn!(
+                zone,
+                account = account_url,
+                ?records,
+                "CAA on the device zone does not bind issuance to this ACME account and DNS-01, so whoever controls the relay could get certificates for device names"
+            ),
+            Err(error) => warn!(zone, %error, "could not check CAA on the device zone"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -254,7 +324,9 @@ mod tests {
         matchers::{body_json, header, method, path, query_param},
     };
 
-    use super::{API_BASE, CloudflareDns, DNS_JSON, PER_PAGE, Propagation, TXT, TXT_TTL};
+    use super::{
+        API_BASE, CAA, CloudflareDns, DNS_JSON, PER_PAGE, Propagation, TXT, TXT_TTL, caa_binds,
+    };
     use crate::issuer::{DnsError, DnsProvider, TxtRecord};
 
     const TOKEN: &str = "zone-token";
@@ -265,6 +337,16 @@ mod tests {
     const REFUSAL: &str = "record already exists";
     const RESOLVER_PATH: &str = "/dns-query";
     const LONG_DEADLINE: Duration = Duration::from_secs(60 * 60);
+    const RELAY_HOST: &str = "relay.caudra.net";
+    const DEVICE_ZONE: &str = "d.caudra.net";
+    const ACCOUNT: &str = "https://acme-v02.api.letsencrypt.org/acme/acct/1";
+    const BOUND: &str = r#"0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01""#;
+    const OTHER_ACCOUNT: &str = r#"0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/2; validationmethods=dns-01""#;
+    const ANY_METHOD: &str =
+        r#"0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1""#;
+    const ALPN_TOO: &str = r#"0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01,tls-alpn-01""#;
+    const ANY_ACCOUNT: &str = r#"0 issue "letsencrypt.org""#;
+    const NO_WILDCARDS: &str = r#"0 issuewild ";""#;
 
     fn dns(api_base: String) -> CloudflareDns {
         CloudflareDns {
@@ -279,8 +361,8 @@ mod tests {
                 reqwest::Client::new(),
                 TOKEN.into(),
                 ZONE_ID.into(),
-                "relay.caudra.net".into(),
-                "d.caudra.net".into(),
+                Some(RELAY_HOST.into()),
+                DEVICE_ZONE.into(),
             )
         }
     }
@@ -293,6 +375,16 @@ mod tests {
     #[test_case("_acme-challenge.caudra.net", false ; "parent_zone")]
     fn only_challenge_records_of_the_relay_may_change(name: &str, allowed: bool) {
         assert_eq!(dns(API_BASE.into()).check_name(name).is_ok(), allowed);
+    }
+
+    #[test_case("_acme-challenge.relay.caudra.net", false ; "relay_host")]
+    #[test_case(NAME, true ; "device")]
+    fn an_issuer_changes_only_device_challenge_records(name: &str, allowed: bool) {
+        let issuer = CloudflareDns {
+            relay_host: None,
+            ..dns(API_BASE.into())
+        };
+        assert_eq!(issuer.check_name(name).is_ok(), allowed);
     }
 
     #[tokio::test]
@@ -408,6 +500,32 @@ mod tests {
             ..dns(server.uri())
         };
         dns.wait_visible(NAME, VALUE).await.unwrap();
+    }
+
+    #[test_case(&[BOUND, NO_WILDCARDS], true ; "bound")]
+    #[test_case(&[NO_WILDCARDS], false ; "no_issue_record")]
+    #[test_case(&[], false ; "no_record")]
+    #[test_case(&[OTHER_ACCOUNT], false ; "another_account")]
+    #[test_case(&[ANY_METHOD], false ; "any_method")]
+    #[test_case(&[ALPN_TOO], false ; "tls_alpn_too")]
+    #[test_case(&[BOUND, ANY_ACCOUNT], false ; "another_record_lets_any_account_issue")]
+    fn caa_binds_only_the_account_and_dns_01(records: &[&str], bound: bool) {
+        let records: Vec<String> = records.iter().map(ToString::to_string).collect();
+        assert_eq!(caa_binds(&records, ACCOUNT), bound);
+    }
+
+    #[tokio::test]
+    async fn checks_caa_on_the_device_zone() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(RESOLVER_PATH))
+            .and(query_param("name", DEVICE_ZONE))
+            .and(query_param("type", CAA))
+            .respond_with(resolution(&[BOUND.to_owned()]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        dns(server.uri()).check_caa(ACCOUNT).await;
     }
 
     #[tokio::test]

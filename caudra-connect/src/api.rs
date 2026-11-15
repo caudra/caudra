@@ -38,12 +38,18 @@ pub struct CertificateOrder {
     pub replaces: Option<String>,
 }
 
+/// A state this build does not know decodes as [`CertificateState::Unknown`], which a device
+/// answers by keeping what it has and asking again later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertificateState {
     Pending,
     Issued,
     Failed,
+    /// The issued certificate was revoked; order a new one with a fresh key.
+    Revoked,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,8 @@ pub enum ErrorCode {
     NotCurrent,
     /// The certificate `replaces` names is not due for renewal yet.
     TooEarly,
+    /// The certificate `replaces` names was revoked; drop it and order without it.
+    CertificateRevoked,
     Internal,
     #[serde(other)]
     Other,
@@ -136,6 +144,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<CertificateStatus>(json).unwrap(),
             status
+        );
+    }
+
+    #[test_case(r#"{"state":"revoked"}"#, CertificateState::Revoked ; "known")]
+    #[test_case(r#"{"state":"from_a_newer_relay"}"#, CertificateState::Unknown ; "unknown")]
+    fn certificate_status_decodes_states(json: &str, state: CertificateState) {
+        assert_eq!(
+            serde_json::from_str::<CertificateStatus>(json)
+                .unwrap()
+                .state,
+            state
         );
     }
 
