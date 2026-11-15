@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::mem;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,6 +30,19 @@ pub const STDIO_TRANSPORT: &str = "stdio";
 pub const HTTP_TRANSPORT: &str = "http";
 /// A transport kind a host named that this build does not know.
 pub const UNKNOWN_TRANSPORT: &str = "unknown";
+/// What a review shows in place of a credential.
+const REDACTED: &str = "REDACTED";
+/// The words that mark a flag, or the name before an argument's `=`, as naming a secret,
+/// matched in its lowercase with `_` read as `-`.
+const SECRET_WORDS: [&str; 7] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api-key",
+    "apikey",
+    "credential",
+];
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
@@ -552,14 +566,18 @@ pub fn risky_ip(address: IpAddr) -> bool {
 /// `value` with its user, password and query values redacted and its fragment dropped, for
 /// whoever reads a server's URL without connecting to it.
 pub(crate) fn safe_review_url(value: &str) -> String {
-    let Ok(mut url) = Url::parse(value) else {
+    let Ok(url) = Url::parse(value) else {
         return "<invalid URL>".into();
     };
+    redacted_url(url)
+}
+
+fn redacted_url(mut url: Url) -> String {
     if !url.username().is_empty() {
-        let _ = url.set_username("REDACTED");
+        let _ = url.set_username(REDACTED);
     }
     if url.password().is_some() {
-        let _ = url.set_password(Some("REDACTED"));
+        let _ = url.set_password(Some(REDACTED));
     }
     let query_names: Vec<String> = url
         .query_pairs()
@@ -568,10 +586,54 @@ pub(crate) fn safe_review_url(value: &str) -> String {
     if !query_names.is_empty() {
         url.query_pairs_mut()
             .clear()
-            .extend_pairs(query_names.iter().map(|name| (name.as_str(), "REDACTED")));
+            .extend_pairs(query_names.iter().map(|name| (name.as_str(), REDACTED)));
     }
     url.set_fragment(None);
     url.into()
+}
+
+/// `command` for whoever reads a server's command without running it: the program and plain
+/// arguments as they are, the value after a flag with a secret-like name, or after the `=` of
+/// an argument whose name is secret-like, redacted, and every URL argument as
+/// [`safe_review_url`] leaves it.
+pub(crate) fn safe_review_command(command: &[String]) -> Vec<String> {
+    let mut secret_next = false;
+    command
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            if index == 0 {
+                return argument.clone();
+            }
+            if mem::take(&mut secret_next) {
+                return REDACTED.into();
+            }
+            if let Some(url) = host_url(argument) {
+                return redacted_url(url);
+            }
+            if let Some((name, value)) = argument.split_once('=') {
+                let value = if secret_like(name) {
+                    REDACTED.into()
+                } else {
+                    host_url(value).map_or_else(|| value.to_owned(), redacted_url)
+                };
+                return format!("{name}={value}");
+            }
+            secret_next = argument.starts_with('-') && secret_like(argument);
+            argument.clone()
+        })
+        .collect()
+}
+
+/// `argument` as a URL, when it names a host a credential could be for.
+fn host_url(argument: &str) -> Option<Url> {
+    Url::parse(argument).ok().filter(Url::has_host)
+}
+
+/// Whether `name`, a flag or the part of an argument before its `=`, names a secret.
+fn secret_like(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('_', "-");
+    SECRET_WORDS.iter().any(|word| name.contains(word))
 }
 
 fn sorted_names(values: &HashMap<String, String>) -> Vec<String> {
