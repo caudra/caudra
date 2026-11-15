@@ -1140,6 +1140,7 @@ name = "caudra-config"
 version = "0.2.0-preview.17"
 dependencies = [
  "caudra-config-macro",
+ "caudra-connect",
  "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",
@@ -1613,6 +1614,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-relay"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "caudra-connect",
+ "clap",
+ "color-eyre",
+ "http",
+ "hyper",
+ "hyper-util",
+ "instant-acme",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "wiremock",
+ "workspace-hack",
+ "x509-parser",
+]
+
+[[package]]
 name = "caudra-sandbox"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -1649,11 +1688,13 @@ dependencies = [
  "caudra-browser",
  "caudra-code-intel",
  "caudra-config",
+ "caudra-connect",
  "caudra-diff",
  "caudra-docs",
  "caudra-files",
  "caudra-integrations",
  "caudra-link",
+ "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",
  "futures-lite",
@@ -1676,6 +1717,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -1694,6 +1736,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "workcell-code-intel",
  "workspace-hack",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4791,6 +4834,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -5135,6 +5180,33 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
 ]
 
 [[package]]
@@ -9109,6 +9181,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -11304,6 +11377,7 @@ dependencies = [
  "crossbeam-utils",
  "crossterm",
  "crypto-common 0.1.7",
+ "deranged",
  "derive_more",
  "derive_more-impl",
  "digest 0.10.7",
@@ -11324,12 +11398,12 @@ dependencies = [
  "futures-io",
  "futures-sink",
  "futures-util",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "half",
  "hashbrown 0.16.1",
  "hashbrown 0.17.1",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "image",
  "indexmap 2.14.2",
@@ -11382,9 +11456,9 @@ dependencies = [
  "sync_wrapper",
  "thiserror 2.0.21",
  "time",
+ "time-macros",
  "tokio",
  "tokio-rustls",
- "tokio-tungstenite",
  "tokio-util",
  "toml_datetime",
  "toml_edit",
@@ -11394,7 +11468,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
- "tungstenite",
  "typenum",
  "unicode-normalization",
  "url",

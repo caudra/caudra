@@ -1,0 +1,53 @@
+[package]
+name = "caudra-relay"
+description = "The caudra connect relay: SNI router, device tunnels, signed API and certificate issuer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "caudra-relay"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+caudra-connect = { workspace = true }
+clap = { workspace = true, features = ["env"] }
+color-eyre = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
+instant-acme = { workspace = true, features = ["time"] }
+rcgen = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rusqlite = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "signal"] }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+x509-parser = { workspace = true, features = ["verify"] }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+test-case = { workspace = true }
+tokio = { workspace = true, features = ["macros", "test-util"] }
+wiremock = { workspace = true }

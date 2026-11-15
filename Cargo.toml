@@ -119,6 +119,7 @@ members = [
   "caudra-providers",
   "caudra-proxy",
   "caudra-pstack",
+  "caudra-relay",
   "caudra-serve",
   "caudra-skillpack",
   "caudra-storage",
@@ -179,6 +180,7 @@ caudra-browser = { path = "caudra-browser" }
 caudra-code-intel = { path = "caudra-code-intel" }
 caudra-config = { path = "caudra-config" }
 caudra-connect = { path = "caudra-connect" }
+caudra-relay = { path = "caudra-relay" }
 caudra-decision = { path = "caudra-decision" }
 caudra-sandbox = { path = "caudra-sandbox" }
 caudra-diff = { path = "caudra-diff" }
@@ -372,6 +374,7 @@ rustls-native-certs = "0.8.5"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
+x509-parser = "0.18.1"
 
 wait-timeout = "0.2"
 inventory = "0.3"
