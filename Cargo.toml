@@ -99,6 +99,7 @@ members = [
   "caudra-browser",
   "caudra-code-intel",
   "caudra-config",
+  "caudra-connect",
   "caudra-decision",
   "caudra-sandbox",
   "caudra-diff",
@@ -177,6 +178,7 @@ caudra-acp = { path = "caudra-acp" }
 caudra-browser = { path = "caudra-browser" }
 caudra-code-intel = { path = "caudra-code-intel" }
 caudra-config = { path = "caudra-config" }
+caudra-connect = { path = "caudra-connect" }
 caudra-decision = { path = "caudra-decision" }
 caudra-sandbox = { path = "caudra-sandbox" }
 caudra-diff = { path = "caudra-diff" }
@@ -365,6 +367,11 @@ async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
+instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
 
 wait-timeout = "0.2"
 inventory = "0.3"

@@ -1,0 +1,65 @@
+pub mod api;
+pub mod client;
+pub mod key;
+mod mux;
+pub mod relay_side;
+pub mod signing;
+#[cfg(debug_assertions)]
+pub mod testing;
+pub mod wire;
+
+use std::io;
+
+use thiserror::Error;
+use tokio_tungstenite::tungstenite::Error as WebSocketError;
+
+use crate::wire::{CONNECT_WIRE_VERSION, RefuseCode};
+
+pub use client::{RelayClient, Tunnel, TunnelStream};
+pub use key::{DeviceKey, PublicKey};
+pub use relay_side::{PendingDevice, RelayStream, RelayTunnel};
+pub use signing::{RequestParts, SignedHeaders, Verifier, VerifyError};
+
+pub type Result<T, E = ConnectError> = std::result::Result<T, E>;
+
+#[derive(Debug, Error)]
+pub enum ConnectError {
+    #[error("connect I/O failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("connect WebSocket failed: {0}")]
+    WebSocket(#[from] Box<WebSocketError>),
+    #[error("tunnel multiplexer failed: {0}")]
+    Mux(#[from] yamux::ConnectionError),
+    #[error("relay request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("relay answered {status}: {message}")]
+    Api { status: u16, message: String },
+    #[error("invalid connect JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("relay URL {0}")]
+    RelayUrl(&'static str),
+    #[error("connect protocol violation: {0}")]
+    Protocol(&'static str),
+    #[error("peer speaks connect wire version {0}, this build speaks {CONNECT_WIRE_VERSION}")]
+    Version(u16),
+    #[error("connect message exceeds its {limit} byte limit")]
+    Oversized { limit: usize },
+    #[error("relay refused the tunnel ({code:?}): {reason}")]
+    Refused { code: RefuseCode, reason: String },
+    #[error("device key is invalid")]
+    Key,
+    #[error("device signature does not verify")]
+    Signature,
+    #[error("tunnel has too many open streams")]
+    Overloaded,
+    #[error("connect handshake timed out")]
+    Timeout,
+    #[error("tunnel closed")]
+    Closed,
+}
+
+impl From<WebSocketError> for ConnectError {
+    fn from(error: WebSocketError) -> Self {
+        Self::WebSocket(Box::new(error))
+    }
+}

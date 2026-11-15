@@ -82,6 +82,8 @@ regex-syntax = { version = "0.8" }
 ring = { version = "0.17", features = ["std"] }
 rustc-hash = { version = "2" }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "process", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 schemars = { version = "1", features = ["chrono04"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
@@ -97,8 +99,9 @@ strum = { version = "0.28", features = ["derive"] }
 subtle = { version = "2" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 thiserror = { version = "2" }
-time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
+time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
@@ -106,6 +109,7 @@ toml_writer = { version = "1" }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["js", "v4", "v7"] }
@@ -138,6 +142,7 @@ derive_more = { version = "2", features = ["add", "add_assign", "display", "from
 derive_more-impl = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
+displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
 event-listener = { version = "5" }
 fastrand = { version = "2", features = ["js"] }
@@ -181,6 +186,8 @@ regex-syntax = { version = "0.8" }
 ring = { version = "0.17", features = ["std"] }
 rustc-hash = { version = "2" }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "process", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 schemars = { version = "1", features = ["chrono04"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
@@ -199,8 +206,9 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-trai
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 thiserror = { version = "2" }
-time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
+time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
@@ -208,6 +216,7 @@ toml_writer = { version = "1" }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["js", "v4", "v7"] }
@@ -229,10 +238,9 @@ num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
@@ -249,9 +257,8 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
@@ -270,10 +277,9 @@ num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
@@ -290,9 +296,8 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
@@ -311,10 +316,9 @@ num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
@@ -331,9 +335,8 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
@@ -348,9 +351,8 @@ mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
@@ -363,9 +365,8 @@ mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.dependencies]
@@ -378,9 +379,8 @@ mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
@@ -393,18 +393,16 @@ mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 byteorder = { version = "1" }
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tungstenite = { version = "0.27", default-features = false, features = ["__rustls-tls", "handshake"] }
@@ -415,9 +413,8 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 byteorder = { version = "1" }
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tungstenite = { version = "0.27", default-features = false, features = ["__rustls-tls", "handshake"] }
