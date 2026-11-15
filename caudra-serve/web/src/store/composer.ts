@@ -22,6 +22,7 @@ import {
 } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
+import { RETURNED_SEPARATOR, withReturned, type ReturnedGuidance } from "@/composer/task-lanes"
 import { signedIn } from "@/lib/api"
 import type { AppState } from "@/store"
 import { sessionFeatures } from "@/store/chat"
@@ -46,13 +47,15 @@ const contextSchema = z.object({
     })
     .optional()
 })
+const returnedSchema = z.object({ id: z.string(), text: z.string().max(MAX_TEXT_BYTES), edited: z.boolean() })
 const savedSchema = z
   .record(
     z.string(),
     z.object({
       text: z.string().max(MAX_TEXT_BYTES),
       contexts: z.array(contextSchema).optional(),
-      history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT)
+      history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT),
+      returned: z.record(z.string(), z.array(returnedSchema)).optional()
     })
   )
   .refine((value) => Object.keys(value).length <= DRAFT_SESSION_LIMIT)
@@ -65,8 +68,16 @@ export interface ComposerState {
   commands: Record<string, AvailableCommand[]>
   modelCatalog: ModelCatalog | null
   draftStorageError: string | null
+  /** Guidance tasks gave back unread, by session and task id, waiting for a
+   * message box. Saved with the drafts, so a reload keeps it. */
+  returnedGuidance: Record<string, Record<string, ReturnedGuidance[]>>
   findFiles: FileProvider
   setDraft: (sessionId: string, draft: Draft) => void
+  /** Adds `back` to what task `taskId` gave back, as `withReturned` does. */
+  returnGuidance: (sessionId: string, taskId: string, back: readonly ReturnedGuidance[]) => void
+  /** The guidance task `taskId` gave back, joined by `RETURNED_SEPARATOR`,
+   * which then no longer waits; null when none waits. */
+  takeReturnedGuidance: (sessionId: string, taskId: string) => string | null
   /** Adds `context` from outside the composer, as `addAttachments` does. */
   addContext: (sessionId: string, context: Context) => boolean
   /** Adds every one of `attachments` from outside the composer, or none when
@@ -78,6 +89,10 @@ export interface ComposerState {
   /** Sends `draft`, or while a prompt sent now waits, queues it next, guides
    * the run with it, or replaces the run with it, as `delivery` says. */
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
+}
+
+export function returnedOf(state: Pick<ComposerState, "returnedGuidance">, sessionId: string, taskId: string): ReturnedGuidance[] | undefined {
+  return state.returnedGuidance[sessionId]?.[taskId]
 }
 
 export function remember(history: string[], text: string): string[] {
@@ -101,10 +116,11 @@ export function createComposerSlice(
     /* A malformed draft must not prevent sign-in. */
   }
   return (set, get) => {
-    /** Saves each session's draft, or the one an open queue edit set aside, so a reload never keeps the edit. */
+    /** Saves each session's draft, or the one an open queue edit set aside, so
+     * a reload never keeps the edit, and the guidance its tasks gave back. */
     function persist(sessionId: string) {
-      const { drafts, promptHistory } = get()
-      const ids = [sessionId, ...Object.keys(drafts).filter((id) => id !== sessionId)].slice(
+      const { drafts, promptHistory, returnedGuidance } = get()
+      const ids = [...new Set([sessionId, ...Object.keys(drafts), ...Object.keys(returnedGuidance)])].slice(
         0,
         DRAFT_SESSION_LIMIT
       )
@@ -115,10 +131,12 @@ export function createComposerSlice(
         const contexts = (draft?.attachments ?? []).flatMap((item) =>
           item.kind === "context" ? [{ label: item.name, text: item.text, source: item.source }] : []
         )
+        const returned = returnedGuidance[id]
         const entry: SavedDrafts[string] = {
           text: draft?.text ?? "",
           ...(contexts.length && { contexts }),
-          history: []
+          history: [],
+          ...(returned && { returned })
         }
         if (entry.text.length > MAX_TEXT_BYTES) continue
         let entrySize = byteLength(JSON.stringify(entry)) + byteLength(JSON.stringify(id)) + 2
@@ -170,10 +188,27 @@ export function createComposerSlice(
       commands: {},
       modelCatalog: null,
       draftStorageError: null,
+      returnedGuidance: Object.fromEntries(Object.entries(saved).flatMap(([id, entry]) => (entry.returned ? [[id, entry.returned]] : []))),
       findFiles: fileProvider(signedIn(fetch, storage)),
       setDraft: (sessionId, draft) => {
         set({ drafts: { ...get().drafts, [sessionId]: draft } })
         persist(sessionId)
+      },
+      returnGuidance: (sessionId, taskId, back) => {
+        if (back.length === 0) return
+        const { returnedGuidance } = get()
+        const session = returnedGuidance[sessionId] ?? {}
+        set({ returnedGuidance: { ...returnedGuidance, [sessionId]: { ...session, [taskId]: withReturned(session[taskId] ?? [], back) } } })
+        persist(sessionId)
+      },
+      takeReturnedGuidance: (sessionId, taskId) => {
+        const { returnedGuidance } = get()
+        const { [taskId]: taken, ...rest } = returnedGuidance[sessionId] ?? {}
+        if (!taken?.length) return null
+        const { [sessionId]: _session, ...others } = returnedGuidance
+        set({ returnedGuidance: Object.keys(rest).length ? { ...others, [sessionId]: rest } : others })
+        persist(sessionId)
+        return taken.map((entry) => entry.text).join(RETURNED_SEPARATOR)
       },
       addContext: (sessionId, context) => {
         const quoting = unquoted(outsideDraft(sessionId), [context])

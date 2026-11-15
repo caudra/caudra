@@ -26,10 +26,11 @@ export const CHILD_WORK_METHODS = [
 ] as const
 
 /** What the page renders, so Caudra sends child work as `_caudra/*`, each
- * child's conversation on a session of its own, and questions as forms. */
+ * child's conversation on a session of its own, questions as forms, and each
+ * task's waiting guidance, with the guidance it never read back. */
 export const CLIENT_CAPABILITIES = {
   elicitation: { form: {} },
-  _meta: { "caudra/childWork": true, "caudra/childSessions": true, "caudra/structuredOutput": 1, "caudra/planChoice": true },
+  _meta: { "caudra/childWork": true, "caudra/childSessions": true, "caudra/structuredOutput": 1, "caudra/planChoice": true, "caudra/taskQueue": true },
 }
 
 export const MODEL_OPTION = "model"

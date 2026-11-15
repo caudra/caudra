@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from "react"
 
 import { BackgroundChild } from "@/chat/children/background-child"
+import { UnreadGuidance } from "@/chat/children/unread-guidance"
 import { BoundedText } from "@/chat/show-more"
 import type { Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
@@ -375,6 +376,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                       Update the server to guide or replace subagent turns.
                     </p>
                   ))}
+                {selected.kind === "agent" && <UnreadGuidance sessionId={sessionId} taskId={selected.task_id} />}
                 {selected.kind === "agent" && (
                   <TaskControls sessionId={sessionId} taskId={selected.task_id} ready={!readOnly && !error} />
                 )}

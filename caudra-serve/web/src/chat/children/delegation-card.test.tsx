@@ -1,10 +1,14 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
+import { TASK_QUEUE_FEATURE } from "@/acp/controls"
 import { emptySession } from "@/chat/reducer"
+import { GUIDANCE_CAME_BACK, type ReturnedGuidance } from "@/composer/task-lanes"
 import type { Ask, ChatSession, Subagent } from "@/chat/types"
-import { createAppStore, StoreContext } from "@/store"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
 import { applyLive, newConversation, type ChildConversation } from "./reconcile"
@@ -28,6 +32,13 @@ const BRIEF_TEXT = "List every caller of `reduce`."
 const GUIDANCE = "Look in the tests too."
 const ASKED_CALL = "edit"
 const NOW = 1_000
+const roots: Root[] = []
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+afterEach(() => {
+  for (const root of roots.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
 
 const subagent = (overrides: Partial<Subagent> = {}): Subagent => ({
   id: CHILD,
@@ -57,9 +68,8 @@ function conversation(subagentId: string, calls: readonly SessionUpdate[]): Chil
 
 const readFile = (index: number) => call(`read-${index}`, "file_read", { filePath: `file-${index}.ts` })
 
-/** The card of `child`, over a parent that knows these children and conversations. */
-function card(child: Subagent, conversations: Record<string, ChildConversation>, others: Subagent[] = [], delegations: Record<string, string> = {}, asks: Ask[] = []): HTMLElement {
-  const store = createAppStore({
+function appStore() {
+  return createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
@@ -68,16 +78,39 @@ function card(child: Subagent, conversations: Record<string, ChildConversation>,
     newPromptId: () => "prompt",
     setTimeout: () => () => undefined,
   })
+}
+
+function cardTree(store: AppStore, child: Subagent, conversations: Record<string, ChildConversation>, others: Subagent[] = [], delegations: Record<string, string> = {}, asks: Ask[] = []) {
   const session: ChatSession = { ...emptySession(PARENT, null), subagents: [child, ...others], childConversations: conversations, delegations: { [DELEGATING_CALL]: child.id, ...delegations }, asks }
   const parent = { sessionId: PARENT, subscribe: () => () => undefined, get: () => session }
-  const host = document.createElement("div")
-  host.innerHTML = renderToStaticMarkup(
+  return (
     <StoreContext value={store}>
       <ParentContext value={parent}>
         <DelegationCard subagentId={child.id} />
       </ParentContext>
-    </StoreContext>,
+    </StoreContext>
   )
+}
+
+/** The card of `child`, over a parent that knows these children and conversations. */
+function card(child: Subagent, conversations: Record<string, ChildConversation>, others: Subagent[] = [], delegations: Record<string, string> = {}, asks: Ask[] = []): HTMLElement {
+  const host = document.createElement("div")
+  host.innerHTML = renderToStaticMarkup(cardTree(appStore(), child, conversations, others, delegations, asks))
+  return host.querySelector<HTMLElement>('[data-testid="delegation-card"]')!
+}
+
+/** The card of `child`, shown live over a session that lists `waiting` guidance for it. */
+function guidedCard(child: Subagent, waiting: string[], returned: ReturnedGuidance[] = []): HTMLElement {
+  const store = appStore()
+  store.getState().patchControls(PARENT, { features: [TASK_QUEUE_FEATURE] })
+  const items = waiting.map((id) => ({ id, text: GUIDANCE, editing: false, lane: "steer" as const, fromAgent: false }))
+  store.getState().receiveTaskQueues(PARENT, [{ taskId: child.id, revision: 1, delivery: "separate", items }])
+  store.getState().returnGuidance(PARENT, child.id, returned)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  roots.push(root)
+  act(() => root.render(cardTree(store, child, {})))
   return host.querySelector<HTMLElement>('[data-testid="delegation-card"]')!
 }
 
@@ -140,6 +173,22 @@ describe("a delegation card", () => {
     const shown = card(subagent({ stopping: true, queuedGuidance: [{ id: 1, text: GUIDANCE }], ...overrides }), {}, [], {}, [...asks])
 
     expect(standing(shown)).toBe(word)
+  })
+
+  test.each<[string, Partial<Subagent>, string[], string]>([
+    ["guidance its task lists", {}, ["g1"], GUIDANCE_QUEUED],
+    ["none left once its task read what was queued", { queuedGuidance: [{ id: 1, text: GUIDANCE }] }, [], CHILD_STATES.working],
+  ])("a working child of a session that lists task guidance says so by %s", (_, overrides, waiting, word) => {
+    expect(standing(guidedCard(subagent(overrides), waiting))).toBe(word)
+  })
+
+  test.each<[string, ReturnedGuidance[], string | null]>([
+    ["says so", [{ id: "g1", text: GUIDANCE, edited: false }], GUIDANCE_CAME_BACK],
+    ["says nothing", [], null],
+  ])("a child whose unread guidance came back %s", (_, returned, note) => {
+    const shown = guidedCard(subagent({ state: "stopped" }), [], returned)
+
+    expect(shown.querySelector('[data-testid="guidance-came-back"]')?.textContent ?? null).toBe(note)
   })
 
   test.each<[string, string | undefined]>([

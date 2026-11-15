@@ -2,19 +2,23 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { BTW_TASKS_FEATURE } from "@/acp/controls"
+import { BTW_TASKS_FEATURE, TASK_QUEUE_FEATURE } from "@/acp/controls"
 import type { Subagent } from "@/chat/types"
+import { joinedDrafts } from "@/composer/draft"
 import { REPLACE, REPLACE_CURRENT, SEND_GUIDANCE } from "@/orchestration/model"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createAppStore, NO_CONTROLS, StoreContext, type AppStore } from "@/store"
 
 import { ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
-import { STOP_CHILD, STOP_FAILED, TASK_CONTROLS } from "./words"
+import { UnreadGuidance } from "./unread-guidance"
+import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, UNREAD_GUIDANCE } from "./words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const PARENT = "parent"
 const GUIDANCE = "Look in src/chat first."
 const REFUSED = "The subagent already finished."
+const HALF_WRITTEN = "Then ask about"
+const UNREAD = '[data-testid="unread-guidance"]'
 const CHILD: Subagent = { id: "find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${PARENT}/find-the-callers` }
 
 type Guided = [sessionId: string, taskId: string, text: string, interrupt: boolean]
@@ -38,7 +42,7 @@ function storeWith(stopped: () => Promise<void>, guided: () => Promise<{ guidanc
   const stops: string[][] = []
   const guides: Guided[] = []
   store.setState({
-    sessionControls: { [PARENT]: { features } },
+    sessionControls: { [PARENT]: { ...NO_CONTROLS, features } },
     stopChild: (...args: string[]) => {
       stops.push(args)
       return stopped()
@@ -159,6 +163,68 @@ describe("a child's composer", () => {
     ["one of their features", [BTW_TASKS_FEATURE], TASK_CONTROLS],
   ])("a session with %s shows more controls only then", (_name, features, summary) => {
     expect(composer(() => Promise.resolve(), undefined, features).controls()).toBe(summary)
+  })
+})
+
+describe("guidance a child ended without reading", () => {
+  /** The foot of a child's conversation, as the view lays it out: the bar for
+   * guidance given back, and the composer while the child works. */
+  function foot(store: AppStore, subagent: Subagent) {
+    return (
+      <StoreContext value={store}>
+        <UnreadGuidance sessionId={PARENT} taskId={subagent.id} />
+        {subagent.state === "working" && <ChildComposer sessionId={PARENT} subagent={subagent} ready />}
+      </StoreContext>
+    )
+  }
+
+  function mount(store: AppStore, subagent: Subagent) {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted.push(root)
+    act(() => root.render(foot(store, subagent)))
+    return { container, render: (next: Subagent) => act(() => root.render(foot(store, next))) }
+  }
+
+  const unread = (container: HTMLElement) => container.querySelector(UNREAD)?.textContent ?? null
+
+  test("shows where its composer was and moves to the main message box", () => {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [TASK_QUEUE_FEATURE])
+    store.getState().setDraft(PARENT, { text: HALF_WRITTEN, attachments: [] })
+    store.getState().receiveTaskQueue({ sessionId: PARENT, taskId: CHILD.id, revision: 1, delivery: "separate", items: [], ended: true, withdrawn: [{ id: "g1", text: GUIDANCE }] })
+    const { container } = mount(store, { ...CHILD, state: "stopped" })
+    const shown = container.textContent
+
+    act(() => [...container.querySelectorAll("button")].find((found) => found.textContent === MOVE_TO_COMPOSER)!.click())
+
+    expect(shown).toBe(`${UNREAD_GUIDANCE}${GUIDANCE}${MOVE_TO_COMPOSER}`)
+    expect(store.getState().drafts[PARENT]).toEqual(joinedDrafts({ text: HALF_WRITTEN, attachments: [] }, { text: GUIDANCE, attachments: [] }))
+    expect(container.textContent).toBe("")
+  })
+
+  test("given back while the composer still shows, it stays once the child stops", () => {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [TASK_QUEUE_FEATURE])
+    store.getState().receiveTaskQueues(PARENT, [{ taskId: CHILD.id, revision: 1, delivery: "separate", items: [{ id: "g1", text: GUIDANCE, editing: false, lane: "steer", fromAgent: false }] }])
+    const { container, render } = mount(store, CHILD)
+
+    act(() => store.getState().receiveTaskQueue({ sessionId: PARENT, taskId: CHILD.id, revision: 2, delivery: "separate", items: [], ended: true, withdrawn: [{ id: "g1", text: GUIDANCE }] }))
+    const whileWorking = { field: container.querySelector("textarea")!.value, unread: unread(container) }
+    render({ ...CHILD, state: "stopped" })
+
+    expect(whileWorking).toEqual({ field: "", unread: `${UNREAD_GUIDANCE}${GUIDANCE}${MOVE_TO_COMPOSER}` })
+    expect(container.querySelector("textarea")).toBeNull()
+    expect(unread(container)).toBe(`${UNREAD_GUIDANCE}${GUIDANCE}${MOVE_TO_COMPOSER}`)
+  })
+
+  test("given back while the child still reads guidance, it goes to the child's own message box", () => {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [TASK_QUEUE_FEATURE])
+    const { container } = mount(store, CHILD)
+
+    act(() => store.getState().returnGuidance(PARENT, CHILD.id, [{ id: "g1", text: GUIDANCE, edited: true }]))
+
+    expect(container.querySelector("textarea")!.value).toBe(GUIDANCE)
+    expect(unread(container)).toBeNull()
   })
 })
 

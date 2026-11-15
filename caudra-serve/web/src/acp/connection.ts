@@ -65,6 +65,8 @@ import {
   QUESTION_RESOLVED,
   SESSION_BOUNDARY,
   SESSION_CANCEL,
+  TASK_QUEUE_CHANGED,
+  TASK_QUEUE_LIST,
   boundarySchema,
   cancelOutcome,
   nativeQuestionSchema,
@@ -76,6 +78,9 @@ import {
   questionReply,
   questionResolvedSchema,
   runIdOf,
+  taskQueueChangedSchema,
+  taskQueueListSchema,
+  taskQueueMutationSchema,
   type Boundary,
   type CancelOutcome,
   type NativeAnswer,
@@ -85,6 +90,10 @@ import {
   type PlanChoice,
   type QueuedDelivery,
   type QuestionResolved,
+  type TaskQueue,
+  type TaskQueueChange,
+  type TaskQueueChanged,
+  type TaskQueueMutation,
 } from "@/acp/controls"
 
 const CLIENT_NAME = "caudra-web"
@@ -132,6 +141,7 @@ export interface AcpEvents {
    * workflow, goal, or autopilot change. */
   runtime?: (sessionId: string, event: unknown) => void
   ownerQueue?: (sessionId: string, queue: OwnerQueue) => void
+  taskQueue?: (changed: TaskQueueChanged) => void
   questionResolved?: (resolved: QuestionResolved) => void
   permissionResolved?: (resolved: Omit<QuestionResolved, "status">) => void
 }
@@ -151,6 +161,10 @@ export interface AcpChannel {
   changeOwnerQueue: (sessionId: string, revision: number, change: OwnerQueueChange) => Promise<QueueMutation>
   /** The whole content of queue entry `id`, or null once it no longer waits. */
   queueEntry: (sessionId: string, id: number) => Promise<ContentBlock[] | null>
+  /** The guidance each of the session's tasks has waiting. */
+  taskQueues: (sessionId: string) => Promise<TaskQueue[]>
+  /** Changes task `taskId`'s guidance as listed at `revision`. */
+  changeTaskQueue: (sessionId: string, taskId: string, revision: number, change: TaskQueueChange) => Promise<TaskQueueMutation>
   /** Sends a native control request about `sessionId`. */
   control: (sessionId: string, method: string, params: Record<string, unknown>) => Promise<unknown>
   /** Cancels run `runId`, or the current run without one. */
@@ -325,6 +339,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const { sessionId, ...queue } = parsed.data
       events.ownerQueue?.(sessionId, queue)
     })
+    .onNotification(TASK_QUEUE_CHANGED, identity, ({ params }) => {
+      const parsed = taskQueueChangedSchema.safeParse(params)
+      if (parsed.success) events.taskQueue?.(parsed.data)
+    })
     .onNotification("_caudra/session/rewound", identity, ({ params }) => {
       const parsed = rewoundSchema.safeParse(params)
       if (parsed.success) events.rewound?.(parsed.data.sessionId, parsed.data.messageId)
@@ -377,6 +395,9 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     changeOwnerQueue: async (sessionId, expectedRevision, { kind, ...change }) =>
       queueMutationSchema.parse(await agent.request(`_caudra/queue/${kind}`, { sessionId, expectedRevision, ...change })),
     queueEntry: async (sessionId, id) => queueEntrySchema.parse(await agent.request(QUEUE_GET, { sessionId, id })).prompt,
+    taskQueues: async (sessionId) => taskQueueListSchema.parse(await agent.request(TASK_QUEUE_LIST, { sessionId })).tasks,
+    changeTaskQueue: async (sessionId, taskId, expectedRevision, { kind, ...change }) =>
+      taskQueueMutationSchema.parse(await agent.request(`_caudra/task/queue/${kind}`, { sessionId, taskId, expectedRevision, ...change })),
     control: (sessionId, method, params) => agent.request(method, { sessionId, ...params }),
     cancelRun: async (sessionId, runId) =>
       cancelOutcome(await agent.request(SESSION_CANCEL, { sessionId, ...(runId === null ? {} : { _meta: { caudra: { runId } } }) })),

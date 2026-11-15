@@ -64,6 +64,7 @@ import {
   type QueueMove,
 } from "@/composer/lanes"
 import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "@/composer/sortable"
+import { focusDropped, useAnnouncer } from "@/composer/use-announcer"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -118,25 +119,6 @@ function rowMeta(item: OwnerQueueItem, mode: QueueMode): string[] {
 
 function laneMove(item: OwnerQueueItem, action: "guide" | "next"): QueueMove {
   return { kind: "lane", id: item.id, admission: action === "guide" ? "steer" : "queue", from: item.lane }
-}
-
-/** Whether focus fell back to the page, as it does when its element goes away. */
-function focusDropped(): boolean {
-  return document.activeElement === null || document.activeElement === document.body
-}
-
-/** A polite live region's text and a way to set it. The text clears first,
- * so the same words said twice are read twice. */
-function useAnnouncer(): [string, (text: string) => void] {
-  const [spoken, setSpoken] = useState("")
-  const frame = useRef(0)
-  useEffect(() => () => cancelAnimationFrame(frame.current), [])
-  const announce = (text: string) => {
-    setSpoken("")
-    cancelAnimationFrame(frame.current)
-    frame.current = requestAnimationFrame(() => setSpoken(text))
-  }
-  return [spoken, announce]
 }
 
 function Notice({ text, dismiss }: { text: string; dismiss: () => void }) {

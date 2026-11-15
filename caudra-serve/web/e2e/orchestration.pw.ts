@@ -153,7 +153,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       animations: "disabled"
     })
     await input.press("Enter")
-    await expect(panel.getByRole("status")).toHaveText(GUIDANCE_SENT)
+    await expect(panel.getByRole("status").filter({ hasText: GUIDANCE_SENT })).toBeVisible()
     expect(guidance).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -174,7 +174,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     )
     expect(requests.filter((frame) => frame.method === "_caudra/task/guide")).toHaveLength(1)
     await panel.getByRole("button", { name: REPLACE_CURRENT, exact: true }).click()
-    await expect(panel.getByRole("status")).toHaveText("Replacement accepted.")
+    await expect(panel.getByRole("status").filter({ hasText: "Replacement accepted." })).toBeVisible()
     await modelReached(ORCHESTRATION_REPLACE_WAIT)
     await panel.getByRole("button", { name: "Cancel subagent", exact: true }).click()
     await expect(panel.getByTestId("task-detail")).toContainText(/Cancelling|cancelled/)
