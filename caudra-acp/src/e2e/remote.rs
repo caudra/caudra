@@ -9,6 +9,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
+use caudra_agent::peers::PeerCommand;
 use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply,
@@ -632,6 +633,7 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Answer { request_id: NOT_A_SERVER.into(), payload: SAID.into(), by: Answerer::User, reply }) ; "answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::PermissionAnswer { request_id: NOT_A_SERVER.into(), answer: PermissionAnswer::AllowOnce, by: Answerer::User, reply }) ; "permission_answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Peer { command: PeerCommand::LeaveGroup(NOT_A_SERVER.into()), reply }) ; "peer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Workflow { request: WorkflowRequest::List, reply }) ; "workflow")]

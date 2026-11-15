@@ -729,6 +729,8 @@ fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
 
 #[cfg(test)]
 mod tests {
+    mod remote_peers;
+
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -750,6 +752,7 @@ mod tests {
     use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
     use caudra_providers::Message;
+    use caudra_providers::provider::Provider;
     use caudra_storage::id::CaudraId;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
@@ -816,16 +819,30 @@ mod tests {
 
         /// As [`Self::start`], with `servers` as the host's MCP servers.
         fn serving(servers: Option<McpHandle>) -> Self {
+            Self::opened(
+                Arc::new(PendingProvider),
+                |_, tab| tab.servers = servers,
+                AgentConfig::default(),
+            )
+        }
+
+        /// As [`Self::start`], its session answered by `provider` under `config`, with the app
+        /// and tab `prepare` readied.
+        fn opened(
+            provider: Arc<dyn Provider>,
+            prepare: impl FnOnce(&mut App, &mut Tab),
+            config: AgentConfig,
+        ) -> Self {
             let mut app = test_app();
             crate::push_history_message(
                 app.state.session_mut(),
                 Message::user(HOSTED_PROMPT.into()),
             );
-            let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
+            let mut tab = Tab::new(&app.storage, &app, provider);
             let host = serving_host(app.storage.clone(), test_model());
             tab.opener = host_tab_on(&host);
-            tab.servers = servers;
-            let handles = tab.open_app(&app, AgentConfig::default());
+            prepare(&mut app, &mut tab);
+            let handles = tab.open_app(&app, config);
             handles.attach_app(&mut app);
             let _publication = smol::block_on(
                 host.publisher()

@@ -16,7 +16,7 @@ use crate::StateDir;
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Row, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -260,7 +260,8 @@ pub struct DeliveryRecord {
 }
 
 /// Changes whenever the history does, whichever connection wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct HistoryVersion {
     revision: i64,
 }

@@ -13,6 +13,7 @@ import {
   MAX_GRAB_LABEL_CHARS,
   MAX_NAME_CHARS,
   MAX_URL_CHARS,
+  frameworkSchema,
   grabLines,
   grabPayloadSchema,
   sourceText
@@ -38,7 +39,7 @@ const elementSchema = z.object({
   role: z.string().nullable(),
   text: z.string(),
   rect: rectSchema,
-  component: z.string().nullish(),
+  framework: frameworkSchema.nullish(),
   source: z
     .object({ file: z.string(), line: z.number().nullish(), column: z.number().nullish() })
     .nullish()
@@ -79,7 +80,7 @@ export function shotContext(
     const text = oneLine(element.text, MAX_TEXT_CHARS)
     return [
       `- <${oneLine(element.tag, MAX_NAME_CHARS)}>`,
-      element.component && oneLine(element.component, MAX_NAME_CHARS),
+      element.framework?.component && oneLine(element.framework.component, MAX_NAME_CHARS),
       oneLine(element.selector, MAX_FIELD_CHARS),
       element.role && `role ${oneLine(element.role, MAX_NAME_CHARS)}`,
       text && `"${text}"`,

@@ -66,6 +66,11 @@ mod tests {
     use super::super::directory::WireDirectory;
     use super::super::goal::WireGoalSections;
     use super::super::mcp::{WireMcp, WireMcpStatus};
+    use super::super::peer::{
+        WireMessageChannel, WirePeerAnswer, WirePeerCommand, WirePeerDecision,
+        WirePeerDecisionResult, WirePeerFrame, WirePeerRead, WirePolicyHold, WireWorkAction,
+        WireWorkPause,
+    };
     use super::super::report::{WireTabReport, WireTabReportFrame};
     use super::super::snapshot::WireBoundaryFrame;
     use super::super::stream::WireFrameRef;
@@ -144,6 +149,88 @@ mod tests {
                 .map(String::as_str)
         });
         assert_every_variant("WireBufferChange", sampled, WireBufferChange::VARIANTS);
+    }
+
+    /// Each value of `field` in the samples of `name` that `samples` reach.
+    fn sampled_values<'a>(
+        frozen: &'a Value,
+        name: &str,
+        samples: impl Fn(&'a Value) -> Vec<&'a Value>,
+    ) -> BTreeSet<String> {
+        frozen[name]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(samples)
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn every_peer_frame_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        read_back::<WirePeerFrame>(FROZEN, "WirePeerFrame", |_| None);
+        let pauses = sampled_values(&frozen, "WirePeerFrame", |frame| {
+            frame["reports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|report| &report["pause"])
+                .collect()
+        });
+        assert_every_variant("WireWorkPause", pauses, WireWorkPause::VARIANTS);
+    }
+
+    #[test]
+    fn every_peer_read_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        let sampled =
+            read_back::<WirePeerRead>(FROZEN, "WirePeerRead", |read| read["type"].as_str());
+        assert_every_variant("WirePeerRead", sampled, WirePeerRead::VARIANTS);
+        let channels = sampled_values(&frozen, "WirePeerRead", |read| {
+            vec![&read["channel"]["type"]]
+        });
+        assert_every_variant("WireMessageChannel", channels, WireMessageChannel::VARIANTS);
+    }
+
+    #[test]
+    fn every_peer_answer_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        let sampled =
+            read_back::<WirePeerAnswer>(FROZEN, "WirePeerAnswer", |answer| answer["type"].as_str());
+        assert_every_variant("WirePeerAnswer", sampled, WirePeerAnswer::VARIANTS);
+        let holds = sampled_values(&frozen, "WirePeerAnswer", |answer| {
+            answer["skipped"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|skipped| &skipped["hold"])
+                .collect()
+        });
+        assert_every_variant("WirePolicyHold", holds, WirePolicyHold::VARIANTS);
+        let results = sampled_values(&frozen, "WirePeerAnswer", |answer| vec![&answer["result"]]);
+        assert_every_variant(
+            "WirePeerDecisionResult",
+            results,
+            WirePeerDecisionResult::VARIANTS,
+        );
+    }
+
+    #[test]
+    fn every_peer_command_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        let sampled = read_back::<WirePeerCommand>(FROZEN, "WirePeerCommand", |command| {
+            command["type"].as_str()
+        });
+        assert_every_variant("WirePeerCommand", sampled, WirePeerCommand::VARIANTS);
+        let decisions = sampled_values(&frozen, "WirePeerCommand", |command| {
+            vec![&command["decision"]]
+        });
+        assert_every_variant("WirePeerDecision", decisions, WirePeerDecision::VARIANTS);
+        let actions = sampled_values(&frozen, "WirePeerCommand", |command| {
+            vec![&command["action"]]
+        });
+        assert_every_variant("WireWorkAction", actions, WireWorkAction::VARIANTS);
     }
 
     #[test]

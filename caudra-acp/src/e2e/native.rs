@@ -14,6 +14,7 @@ use caudra_agent::mcp::config::{
     McpConfig, McpServerStatus, RawServerConfig, RawStdioFields, RawTransport,
 };
 use caudra_agent::mcp::{McpCommand, McpHandle, start_with_config};
+use caudra_agent::native::WirePeerFrame;
 use caudra_agent::peers::{PeerDescriptor, PeerHost};
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use caudra_agent::session::NativeSubscription;
@@ -24,6 +25,7 @@ use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{Feature, InboundPolicy};
+use caudra_link::Channel;
 use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -32,6 +34,7 @@ use serde_json::{Value, json};
 use smol::{Timer, future};
 use test_case::test_case;
 
+use super::joins::{joined_across_a_link, next_frame};
 use super::{
     Host, PRIVATE_DIR_MODE, REQUEST_PERMISSION, Reply, is_response, methods, params, update_kind,
     updates,
@@ -39,6 +42,7 @@ use super::{
 use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::locked;
+use crate::native::WireChannelFrame;
 use crate::owner::NativeAttachment;
 use crate::server::{
     ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, NO_TABS, Open, SharedMcp, SharedMcpStart,
@@ -64,6 +68,8 @@ const STORED_PROMPT: &str = "storage holds only this";
 const GUARDED_CALL: &str = "toolu_guarded";
 const ALLOW_ONCE: &str = "allow_once";
 const CONTROLLER_LABEL: &str = "ACP ";
+const PEER_CHANGE_UNSENT: &str =
+    "a link sends its session's peer registration, and sends it again when it changes";
 const HELD_ONLY: &str =
     "an attached session runs on the conversation its tab holds, never on what storage holds";
 
@@ -651,6 +657,54 @@ fn a_tab_session_registers_with_the_tabs_peer_host() {
 
         assert!(while_running.is_err(), "the session holds its registration");
         assert!(once_stopped.is_ok(), "{:?}", once_stopped.err());
+    });
+}
+
+/// The inbound policy of the next peer frame `hub` reads that shows a registration, past
+/// whatever frames come first.
+fn next_peer_inbound(hub: &mut Channel) -> InboundPolicy {
+    loop {
+        if let WireChannelFrame::Peer(frame) = next_frame(hub) {
+            let frame: WirePeerFrame = serde_json::from_str(frame.get()).unwrap();
+            if let Some(state) = frame.state {
+                return state.descriptor.inbound;
+            }
+        }
+    }
+}
+
+/// R-CPEER: a link sends the peer registration of the session it joined, and sends it again
+/// when only the registration changed, with nothing else to send.
+#[test]
+fn a_link_follows_its_sessions_peer_registration_as_it_changes() {
+    super::isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            messaging(params(SELECTED_SPEC, models))
+        });
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
+            .tempdir()
+            .unwrap();
+        let peers = Arc::new(PeerHost::start_in(directory.path().into(), Arc::default()).unwrap());
+        let tab = TabParams {
+            peer_host: Some(Arc::clone(&peers)),
+            ..TabParams::default()
+        };
+        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &attachment, None);
+
+        let shown = next_peer_inbound(&mut hub);
+        let registration = attachment.reads.shares.peer.current();
+        let refused = registration.map(|peer| peer.set_inbound(InboundPolicy::Refuse));
+        let changed = next_peer_inbound(&mut hub);
+        drop((hub, running));
+        host.shutdown();
+
+        assert_ne!(shown, InboundPolicy::Refuse, "{PEER_CHANGE_UNSENT}");
+        assert_eq!(refused, Some(Ok(())), "{PEER_CHANGE_UNSENT}");
+        assert_eq!(changed, InboundPolicy::Refuse, "{PEER_CHANGE_UNSENT}");
     });
 }
 

@@ -96,6 +96,7 @@ mod host;
 mod mcp;
 mod message;
 mod payload;
+mod peer;
 pub mod project;
 mod query;
 mod queue;
@@ -151,6 +152,14 @@ pub use payload::{
     WireSessionSelection, WireSessionStateChange, WireSnapshotLine, WireStoodDown,
     WireSubagentActivity, WireSubagentEnd, WireSubagentProgress, WireValueChunk, WireValueRef,
     WireWakeSuppression,
+};
+pub use peer::{
+    CopiedPeer, PeerCopy, PeerFeed, RemotePeerHost, WireChannelMessage, WireChannelPage,
+    WireChannelSummary, WireGroupPolicy, WireHeldMessage, WireHeldReview, WireManagedWork,
+    WireMessageChannel, WirePeerAnswer, WirePeerCommand, WirePeerDecision, WirePeerDecisionResult,
+    WirePeerFrame, WirePeerInbox, WirePeerRead, WirePeerState, WirePolicyHold, WireRecipientStatus,
+    WireSkippedWork, WireWorkAction, WireWorkCounts, WireWorkGroup, WireWorkNotice, WireWorkPause,
+    WireWorkReported,
 };
 pub use project::Project;
 pub use query::{

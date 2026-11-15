@@ -9,6 +9,7 @@ mod frozen;
 mod host;
 mod intents;
 mod ledger;
+mod peer;
 mod proxy;
 mod rpc;
 mod tasks;

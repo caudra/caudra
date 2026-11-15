@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::mem;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use caudra_config::InboundPolicy;
@@ -17,6 +17,7 @@ use caudra_storage::messages::{
     WorkFence, WorkFilter, WorkGroup, WorkItem, WorkOutcome, WorkState, Worker,
 };
 use caudra_storage::sessions::PermissionMode;
+use event_listener::{Event, EventListener};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -71,12 +72,80 @@ pub(super) struct OwnedWork {
     observation: Message,
 }
 
+/// What became of a registration's work, as one reader takes it, the oldest giving way.
+#[derive(Default)]
+struct WorkLog {
+    notices: VecDeque<WorkNotice>,
+    reports: VecDeque<WorkReported>,
+}
+
+impl WorkLog {
+    fn notice(&mut self, notice: WorkNotice) {
+        if self.notices.len() == MAX_NOTICES {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(notice);
+    }
+
+    fn report(&mut self, report: WorkReported) {
+        if self.reports.len() == MAX_REPORTS {
+            self.reports.pop_front();
+        }
+        self.reports.push_back(report);
+    }
+}
+
+/// What became of a registration's work since one reader began to follow it, kept for that
+/// reader alone, so it never takes what the session's own tab or another reader takes.
+#[derive(Clone, Default)]
+pub struct WorkTap(Arc<TapInner>);
+
+#[derive(Default)]
+struct TapInner {
+    log: Mutex<WorkLog>,
+    logged: Event,
+}
+
+impl WorkTap {
+    /// The notices and reports since the last call, oldest first.
+    pub fn take(&self) -> (Vec<WorkNotice>, Vec<WorkReported>) {
+        let mut log = lock(&self.0.log);
+        (
+            log.notices.drain(..).collect(),
+            log.reports.drain(..).collect(),
+        )
+    }
+
+    /// Whether a notice or report waits to be taken.
+    pub fn pending(&self) -> bool {
+        let log = lock(&self.0.log);
+        !log.notices.is_empty() || !log.reports.is_empty()
+    }
+
+    /// Resolves once a notice or report lands. Listen before taking, so one landing in between
+    /// still wakes the listener.
+    pub fn logged(&self) -> EventListener {
+        self.0.logged.listen()
+    }
+
+    /// Logs `entry` unless the reader let go of the tap, answering whether it still follows.
+    fn log(tap: &Weak<TapInner>, entry: impl FnOnce(&mut WorkLog)) -> bool {
+        let Some(tap) = tap.upgrade() else {
+            return false;
+        };
+        entry(&mut lock(&tap.log));
+        tap.logged.notify(usize::MAX);
+        true
+    }
+}
+
 /// The consumer-group work of one registration.
 #[derive(Default)]
 pub(super) struct Assignments {
     owned: Option<OwnedWork>,
-    notices: VecDeque<WorkNotice>,
-    reports: VecDeque<WorkReported>,
+    log: WorkLog,
+    /// The readers following the work besides the session's own tab.
+    taps: Vec<Weak<TapInner>>,
     /// A notice asked the turn working on the item to stop, and the runtime has not stopped it.
     stop: bool,
     acquiring: bool,
@@ -247,18 +316,17 @@ impl Assignments {
     }
 
     fn notify(&mut self, text: String, stop: bool) {
-        if self.notices.len() == MAX_NOTICES {
-            self.notices.pop_front();
-        }
-        self.notices.push_back(WorkNotice { text, stop });
+        let notice = WorkNotice { text, stop };
+        self.taps
+            .retain(|tap| WorkTap::log(tap, |log| log.notice(notice.clone())));
+        self.log.notice(notice);
         self.stop |= stop;
     }
 
     fn record(&mut self, report: WorkReported) {
-        if self.reports.len() == MAX_REPORTS {
-            self.reports.pop_front();
-        }
-        self.reports.push_back(report);
+        self.taps
+            .retain(|tap| WorkTap::log(tap, |log| log.report(report.clone())));
+        self.log.report(report);
     }
 }
 
@@ -855,13 +923,21 @@ impl PeerSession {
     }
 
     pub fn take_work_notices(&self) -> Vec<WorkNotice> {
-        lock(&self.0.state).work.notices.drain(..).collect()
+        lock(&self.0.state).work.log.notices.drain(..).collect()
     }
 
     /// What became of this session's group work since the last call, oldest
     /// first.
     pub fn take_work_reports(&self) -> Vec<WorkReported> {
-        lock(&self.0.state).work.reports.drain(..).collect()
+        lock(&self.0.state).work.log.reports.drain(..).collect()
+    }
+
+    /// Follows what becomes of this session's group work from now on, for a reader other than
+    /// the session's own tab, which still takes every notice and report itself.
+    pub fn tap_work(&self) -> WorkTap {
+        let tap = WorkTap::default();
+        lock(&self.0.state).work.taps.push(Arc::downgrade(&tap.0));
+        tap
     }
 
     /// The stamp of the latest change to any work item, where a cursor over
@@ -1004,7 +1080,8 @@ pub(crate) mod unix_tests {
 
     use super::{
         COMPLETION_REQUIRED, MAX_MEMBERSHIPS, NOT_MEMBER, PAUSED_BY_CANCEL, SESSION_CLOSED,
-        SkippedWork, TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, check_memberships,
+        SkippedWork, TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, WorkTap,
+        check_memberships,
     };
     use crate::peers::script::tests::script;
     use crate::peers::tests::{Recorder, descriptor, directory, host, observe};
@@ -1037,6 +1114,8 @@ pub(crate) mod unix_tests {
     const STOPPED_ONCE: &str = "a lost item must ask once for the turn working on it to stop";
     const PAUSE_STALLED: &str = "a pause for a cancel must never wait on the history";
     const PAUSE_DEADLINE: Duration = Duration::from_secs(5);
+    const TAPPED_ONCE: &str =
+        "each reader of a session's work must see each outcome once, beside the session's own tab";
 
     async fn grouped() -> (TempDir, PeerHost, PeerSession) {
         let directory = directory();
@@ -1753,6 +1832,33 @@ pub(crate) mod unix_tests {
             };
             assert_eq!(worker.take_work_reports(), [paused]);
             assert!(worker.take_work_reports().is_empty());
+        });
+    }
+
+    /// R-CPEER: every reader that taps a session's work sees each notice and report once, and
+    /// the session's own tab still takes each one itself.
+    #[test]
+    fn every_tap_and_the_sessions_own_tab_see_each_work_outcome_once() {
+        smol::block_on(async {
+            let (directory, host, publisher) = grouped().await;
+            let worker = member(&host, directory.path(), InboundPolicy::Auto);
+            let taps = [worker.tap_work(), worker.tap_work()];
+            publish(&publisher).await;
+            start(&worker).await;
+            worker.settle_work(Some(DoneReason::EndTurn)).await;
+
+            let own = (worker.take_work_notices(), worker.take_work_reports());
+            let tapped: Vec<_> = taps.iter().map(WorkTap::take).collect();
+            let again: Vec<_> = taps.iter().map(WorkTap::take).collect();
+
+            assert_eq!((own.0.len(), own.1.len()), (1, 1), "{TAPPED_ONCE}");
+            assert_eq!(tapped, [own.clone(), own], "{TAPPED_ONCE}");
+            assert!(
+                again
+                    .iter()
+                    .all(|(notices, reports)| notices.is_empty() && reports.is_empty()),
+                "{TAPPED_ONCE}"
+            );
         });
     }
 

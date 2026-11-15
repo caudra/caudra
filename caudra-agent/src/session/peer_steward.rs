@@ -5,11 +5,15 @@
 use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 use caudra_config::MessagingConfig;
+#[cfg(test)]
+use caudra_config::PermissionsConfig;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
@@ -455,12 +459,38 @@ impl PeerSlot {
     }
 }
 
+#[cfg(test)]
+impl PeerSlot {
+    /// A slot whose registration is `peer`, as a session that registered it holds it.
+    pub(crate) fn holding(peer: PeerSession) -> Self {
+        let steward = PeerSteward::new(
+            peer,
+            None,
+            false,
+            Arc::new(ArcSwap::from_pointee(AgentMode::Build)),
+            Arc::new(PermissionManager::new_nonpersistent(
+                PermissionsConfig::default(),
+                PathBuf::new(),
+                Arc::default(),
+            )),
+        );
+        Self(Arc::new(SlotInner {
+            state: Mutex::new(SlotState {
+                live: Some(LivePeer {
+                    _watch: steward.watch(|| {}),
+                    steward,
+                }),
+                ..SlotState::default()
+            }),
+            changed: Event::new(),
+        }))
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-    use std::path::PathBuf;
     use std::time::Duration;
 
-    use caudra_config::PermissionsConfig;
     use smol::Timer;
     use test_case::test_case;
 

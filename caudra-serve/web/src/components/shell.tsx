@@ -1,10 +1,14 @@
-import { createContext, useContext, type ComponentProps, type ReactNode } from "react"
-import { PlusIcon, SearchIcon } from "lucide-react"
+import { createContext, useContext, useId, type ComponentProps, type ReactNode } from "react"
+import { PanelLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { SidebarTrigger } from "@/components/ui/sidebar"
+import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { ActivityMark, activityLabel } from "@/sessions/activity-mark"
+import { useActivityBesidesOpen } from "@/sessions/use-organized"
 import { useApp } from "@/store"
+
+const TOGGLE_SIDEBAR = "Toggle Sidebar"
 
 /** What the page opens from anywhere: its key handler, its menus and its buttons. */
 export interface Shell {
@@ -45,6 +49,37 @@ export function SidebarToggle({ tip }: { tip?: TipSide }) {
     <Tipped tip="Toggle sidebar" side={tip}>
       <SidebarTrigger />
     </Tipped>
+  )
+}
+
+/** The phone's toggle of the sidebar drawer, which marks what the sessions
+ * in the drawer do while it is closed. The marks describe the button and
+ * leave its name alone. */
+export function DrawerToggle() {
+  const { toggleSidebar } = useSidebar()
+  const besides = useActivityBesidesOpen()
+  const said = activityLabel(besides)
+  const marked = said !== ""
+  const described = useId()
+  return (
+    <Button
+      variant="ghost"
+      size={marked ? "sm" : "icon-sm"}
+      className={marked ? "gap-1.5 px-1.5" : undefined}
+      aria-describedby={marked ? described : undefined}
+      onClick={toggleSidebar}
+      data-sidebar="trigger"
+      data-testid="drawer-toggle"
+    >
+      <PanelLeftIcon />
+      <span className="sr-only">{TOGGLE_SIDEBAR}</span>
+      <span aria-hidden className="contents">
+        <ActivityMark activity={besides} />
+      </span>
+      <span id={described} hidden>
+        {said}
+      </span>
+    </Button>
   )
 }
 

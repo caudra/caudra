@@ -24,7 +24,7 @@ const CARD: GrabPayload = {
   html: '<section id="card">…</section>',
   styles: {},
   rect: { x: 10, y: 20, width: 300, height: 100 },
-  react: null
+  framework: null
 }
 const SAVE = {
   tag: "button",
@@ -32,7 +32,7 @@ const SAVE = {
   role: "button",
   text: "Save",
   rect: { x: 20, y: 30, width: 80, height: 24 },
-  component: "SaveButton",
+  framework: { name: "react", component: "SaveButton" },
   source: { file: "src/settings/toolbar.tsx", line: 42, column: 7 }
 }
 const CONTEXT: ShotContext = { match: CARD, elements: [SAVE], truncated: true }
@@ -65,7 +65,7 @@ describe("screenshot elements chip", () => {
     ["bidi overrides", "safe\u202Egnp.exe"],
     ["control characters", "x\u0000\u001b[31my"]
   ])("flattens %s in each element line", (_, hostile) => {
-    const element = { ...SAVE, tag: hostile, selector: hostile, text: hostile, component: hostile, role: hostile }
+    const element = { ...SAVE, tag: hostile, selector: hostile, text: hostile, framework: { name: hostile, component: hostile }, role: hostile }
     const context = shotContext({ match: null, elements: [element], truncated: false }, SHOT, REGION, hostile, hostile)
     const lines = context.text.split("\n")
     expect(lines).toHaveLength(5)
@@ -74,7 +74,7 @@ describe("screenshot elements chip", () => {
 
   test("keeps oversize and multi-byte fields within the chip cap", () => {
     const huge = "界".repeat(MAX_CONTEXT_BYTES)
-    const element = { ...SAVE, selector: huge, text: huge, component: huge, source: { file: huge, line: 1 } }
+    const element = { ...SAVE, selector: huge, text: huge, framework: { name: huge, component: huge }, source: { file: huge, line: 1 } }
     const context = shotContext(
       { match: { ...CARD, html: huge, text: huge }, elements: Array(40).fill(element), truncated: true },
       SHOT,

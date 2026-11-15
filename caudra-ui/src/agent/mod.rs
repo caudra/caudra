@@ -1,3 +1,4 @@
+mod peer;
 pub(crate) mod shared_queue;
 #[cfg(test)]
 mod turn_tests;
@@ -59,6 +60,7 @@ use crate::app::automation::{AutomationLink, RemoteAutomations};
 use crate::app::session_tasks::TaskRuntime;
 use crate::app::{App, ClientStateSink, ImplementHandoff};
 
+pub(crate) use self::peer::{Answer, CopiedRegistration, FollowedPeer};
 pub(crate) use self::shared_queue::QueuedMessage;
 #[cfg(test)]
 pub(crate) use self::turn_tests::tools_preview_source;
@@ -792,6 +794,21 @@ impl AgentHandles {
     /// The session's registration with its peers, which its runtime keeps.
     pub(crate) fn peer(&self) -> &PeerSlot {
         &self.shares.peer
+    }
+
+    /// The registration the tab follows: the session's own in process, else its host's as the
+    /// tab's copy last had it. `None` while the session has none.
+    pub(crate) fn followed_peer(&self) -> Option<FollowedPeer> {
+        match &self.copied {
+            Some(copied) => copied.peer.current().map(|state| {
+                FollowedPeer::Copied(CopiedRegistration {
+                    peer: copied.peer.clone(),
+                    state,
+                    control: Arc::clone(&self.control),
+                })
+            }),
+            None => self.shares.peer.current().map(FollowedPeer::Live),
+        }
     }
 
     /// Settings the session's next turn starts with.

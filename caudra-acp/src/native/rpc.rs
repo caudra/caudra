@@ -14,9 +14,9 @@ use std::path::PathBuf;
 
 use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{
-    Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WireSelectedMode,
-    WireShellOutput, WireSubagentHistory, WireTaskPage, WireTranscriptChunk, WireTranscriptRef,
-    WireValueChunk, WireValueRef,
+    Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WirePeerAnswer,
+    WirePeerCommand, WirePeerRead, WireSelectedMode, WireShellOutput, WireSubagentHistory,
+    WireTaskPage, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::permissions::{
     ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
@@ -534,6 +534,15 @@ pub enum WireOperation {
     Read {
         read: WireRead,
     },
+    /// Reads the session's peer registration as the host's own tab reads it.
+    PeerRead {
+        read: WirePeerRead,
+    },
+    /// Acts on the session's peer registration as the host's own tab does, answered with what
+    /// the registration made of it or why it refused.
+    Peer {
+        command: WirePeerCommand,
+    },
     /// Kills or promotes a run of one of the session's background tasks.
     Task {
         target: WireTaskTarget,
@@ -826,6 +835,10 @@ pub enum WireOutcome {
     /// The automation runtime's answer, its refusal included, as its public contract says.
     Automation {
         result: Result<AutomationResponse, AutomationError>,
+    },
+    /// What the session's peer registration answered, its refusal included.
+    Peer {
+        result: Result<Box<WirePeerAnswer>, String>,
     },
 }
 

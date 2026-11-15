@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use caudra_agent::peers::{
-    AssignedWork, ChannelPage, ChannelSummary, HistoryVersion, MAX_HISTORY_PAGE, ManagedWork,
-    PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken, PeerSession,
+    AssignedWork, ChannelPage, ChannelSummary, HeldReview, HistoryVersion, MAX_HISTORY_PAGE,
+    ManagedWork, PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken,
     PeerStatus, PeerSummary, PolicyHold, RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseRequest,
     ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, handle_address,
     literal,
@@ -36,6 +36,7 @@ use super::{
     cwd_change_blocker, let_go_off_loop, remove_tab,
 };
 use crate::AppSession;
+use crate::agent::{Answer, FollowedPeer};
 use crate::app::step::{RESERVATION_ABANDONED, Step};
 use crate::app::{App, ResetReservation};
 use crate::components::automation_inspector::REREAD_EVERY;
@@ -79,7 +80,8 @@ const OWNED_WORK: &str = "Work this session holds:";
 const WORK_INDENT: &str = "  ";
 const RETRY_REPEATS: &str = "Earlier attempts may already have had effects; the next member repeats the work from the start";
 const JOINED: &str = "Joined consumer group ";
-const LEFT: &str = "Left consumer group ";
+pub(super) const LEFT: &str = "Left consumer group ";
+pub(super) const INBOUND_SET: &str = "Inbound peer policy for this session:";
 const SKIPS: &str = "skips ";
 const SKIPPED_HELD: &str = "under the inbound policy";
 const SKIPPED_SCRIPTS: &str = "from scripts";
@@ -112,8 +114,10 @@ const VACATE_ONLY_TAB: &str = "The worktree is not removed, because closing this
 const RELEASE_RESET_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct PeerRegistration {
-    session: PeerSession,
+    session: FollowedPeer,
     reviewed: HashMap<String, PeerReviewToken>,
+    /// What the tab asked of its host's registration, in the order asked, until the host answers.
+    asking: Vec<Asking>,
     held_count: usize,
     discovery: Option<Load<u64, Vec<PeerSummary>>>,
     history: HistoryLoads,
@@ -143,6 +147,41 @@ impl<K, T: Send + 'static> Load<K, T> {
                 let _ = sender.try_send(work.await);
             }),
         }
+    }
+}
+
+/// The key and answer of `load` once it came, else the asking it stays.
+fn land<K, T>(
+    load: Load<K, T>,
+    asking: fn(Load<K, T>) -> Asking,
+) -> Result<(K, Result<T, String>), Asking> {
+    let result = match load.receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return Err(asking(load)),
+        Err(TryRecvError::Disconnected) => Err(LOAD_STOPPED.into()),
+    };
+    Ok((load.key, result))
+}
+
+/// What a remote tab asked of its host's registration, keyed by what it does once answered.
+enum Asking {
+    Review(Load<(), HeldReview>),
+    Decision(Load<(), PeerDecisionResult>),
+    Inbound(Load<InboundPolicy, ()>),
+    /// A change of subscriptions, keyed by the summary it shows once made.
+    Subscriptions(Load<String, ()>),
+    Leave(Load<String, ()>),
+}
+
+/// What a registration answered at once, or the load that waits on its host's answer.
+fn answered<K, T: Send + 'static>(
+    answer: Answer<T>,
+    key: K,
+    asking: impl FnOnce(Load<K, T>) -> Asking,
+) -> Result<Result<T, String>, Asking> {
+    match answer {
+        Answer::Now(result) => Ok(result),
+        Answer::Later(later) => Err(asking(Load::start(key, later))),
     }
 }
 
@@ -186,11 +225,12 @@ struct OnlineSessions {
 }
 
 impl PeerRegistration {
-    fn new(session: PeerSession) -> Self {
+    fn new(session: FollowedPeer) -> Self {
         let mut registration = Self {
             seen: session.descriptor(),
             session,
             reviewed: HashMap::new(),
+            asking: Vec::new(),
             held_count: 0,
             discovery: None,
             history: HistoryLoads::default(),
@@ -206,9 +246,9 @@ impl PeerRegistration {
     /// Offers the newest unseen message on each subscribed topic; they ride
     /// along with the next turn without starting one.
     fn catch_up(&mut self) {
-        let session = self.session.clone();
+        let catching_up = self.session.catch_up();
         self.catch_up = Some(smol::spawn(async move {
-            if let Err(error) = session.catch_up().await {
+            if let Err(error) = catching_up.await {
                 warn!(%error, "peer message catch-up failed");
             }
         }));
@@ -222,10 +262,7 @@ impl PeerRegistration {
         {
             return false;
         }
-        let session = self.session.clone();
-        self.discovery = Some(Load::start(generation, async move {
-            session.list_named().await
-        }));
+        self.discovery = Some(Load::start(generation, self.session.list_named()));
         true
     }
 
@@ -285,31 +322,23 @@ impl PeerRegistration {
             && poll_due(loads.polled, generation, now)
         {
             loads.polled = Some((generation, now));
-            let session = self.session.clone();
-            loads.version = Some(Load::start(generation, async move {
-                session.history_version().await
-            }));
+            loads.version = Some(Load::start(generation, self.session.history_version()));
         }
         manager.set_history_polling(loads.version.is_some());
         ensure_load(
             &mut loads.channels,
             generation.filter(|_| manager.wanted_channels()),
-            |_| {
-                let session = self.session.clone();
-                async move { session.message_channels().await }
-            },
+            |_| self.session.message_channels(),
         );
         ensure_load(
             &mut loads.page,
             generation.zip(manager.wanted_page().cloned()),
             |(_, request)| {
-                let session = self.session.clone();
-                let (channel, before) = (request.channel.clone(), request.before);
-                async move {
-                    session
-                        .channel_messages(channel, before, MAX_HISTORY_PAGE)
-                        .await
-                }
+                self.session.channel_messages(
+                    request.channel.clone(),
+                    request.before,
+                    MAX_HISTORY_PAGE,
+                )
             },
         );
         dirty
@@ -339,9 +368,9 @@ impl PeerRegistration {
             return;
         }
         online.polled = Some(now);
-        let session = self.session.clone();
+        let listing = self.session.list();
         online.load = Some(Load::start((), async move {
-            let peers = session.list().await?;
+            let peers = listing.await?;
             Ok(peers
                 .into_iter()
                 .map(|peer| peer.session_id.to_string())
@@ -437,7 +466,7 @@ fn peer_blocked(app: &App) -> bool {
         || matches!(app.status, Status::Error { .. })
 }
 
-fn decision_notice(result: &PeerDecisionResult) -> &'static str {
+pub(super) fn decision_notice(result: &PeerDecisionResult) -> &'static str {
     match result {
         PeerDecisionResult::Queued => QUEUED,
         PeerDecisionResult::Rejected => REJECTED,
@@ -573,17 +602,18 @@ impl SessionRuntime {
     /// Follows the registration the session's runtime keeps: a new one starts the tab's view
     /// of it afresh, and what went wrong registering it shows.
     fn follow_peer(&mut self) {
-        let current = self.handles.peer().current();
-        let followed = match (&self.peer, &current) {
-            (Some(peer), Some(current)) => peer.session.is(current),
-            (None, None) => true,
-            _ => false,
-        };
-        if !followed {
-            if self.peer.is_some() {
-                self.app.peer_manager.close();
+        let current = self.handles.followed_peer();
+        match (&mut self.peer, current) {
+            (Some(peer), Some(current)) if peer.session.same_registration(&current) => {
+                peer.session = current;
             }
-            self.peer = current.map(PeerRegistration::new);
+            (None, None) => {}
+            (peer, current) => {
+                if peer.is_some() {
+                    self.app.peer_manager.close();
+                }
+                *peer = current.map(PeerRegistration::new);
+            }
         }
         for notice in self.handles.peer().take_notices() {
             match notice {
@@ -630,13 +660,14 @@ impl SessionRuntime {
         let Some(source) = self.app.command_palette.wanted() else {
             return Dirty::NO;
         };
-        let words: Vec<String> = match (source, &self.peer) {
-            (_, None) => Vec::new(),
-            (Source::PeerReviewed, Some(peer)) => peer.reviewed.keys().cloned().collect(),
-            (Source::PeerTopics, Some(peer)) => peer.session.controls().topics,
-            (Source::PeerJoinedGroups, Some(peer)) => peer.session.controls().groups,
+        let peer = self.peer.as_ref();
+        let words: Vec<String> = match source {
+            Source::PeerReviewed => peer.map(|peer| peer.reviewed.keys().cloned().collect()),
+            Source::PeerTopics => peer.map(|peer| peer.session.controls().topics),
+            Source::PeerJoinedGroups => peer.map(|peer| peer.session.controls().groups),
             _ => return Dirty::NO,
-        };
+        }
+        .unwrap_or_default();
         let values = words
             .into_iter()
             .map(|word| SourceValue::new(word, ""))
@@ -689,6 +720,103 @@ impl SessionRuntime {
         }
     }
 
+    /// Finishes what the tab asked of its host's registration and the host answered since.
+    fn finish_peer_asks(&mut self) -> Dirty {
+        let Some(peer) = &mut self.peer else {
+            return Dirty::NO;
+        };
+        let mut dirty = Dirty::NO;
+        for asking in mem::take(&mut peer.asking) {
+            let finished = match asking {
+                Asking::Review(load) => {
+                    land(load, Asking::Review).map(|((), review)| self.finish_review(review))
+                }
+                Asking::Decision(load) => {
+                    land(load, Asking::Decision).map(|((), result)| self.finish_decision(result))
+                }
+                Asking::Inbound(load) => land(load, Asking::Inbound)
+                    .map(|(policy, result)| self.finish_inbound(&policy, result)),
+                Asking::Subscriptions(load) => land(load, Asking::Subscriptions)
+                    .map(|(summary, result)| self.finish_subscriptions(result.map(|()| summary))),
+                Asking::Leave(load) => land(load, Asking::Leave)
+                    .map(|(group, result)| self.finish_leave(&group, result)),
+            };
+            match (finished, &mut self.peer) {
+                (Ok(()), _) => dirty = Dirty::YES,
+                (Err(asking), Some(peer)) => peer.asking.push(asking),
+                (Err(_), None) => {}
+            }
+        }
+        dirty
+    }
+
+    fn sync_peer_manager(&mut self) {
+        if let Some(peer) = &mut self.peer {
+            let _ = peer.sync_manager(&mut self.app);
+        }
+    }
+
+    fn finish_review(&mut self, review: Result<HeldReview, String>) {
+        if self.app.peer_manager.is_open() {
+            self.app.peer_manager.set_review(review);
+        }
+    }
+
+    fn finish_decision(&mut self, result: Result<PeerDecisionResult, String>) {
+        if self.app.peer_manager.is_open() {
+            self.app.peer_manager.finish_decision(result);
+            self.sync_peer_manager();
+        } else {
+            self.app.flash(match result {
+                Ok(result) => decision_notice(&result).into(),
+                Err(error) => error,
+            });
+        }
+    }
+
+    fn finish_inbound(&mut self, policy: &InboundPolicy, result: Result<(), String>) {
+        if result.is_ok()
+            && let Some(peer) = &mut self.peer
+        {
+            peer.reviewed.clear();
+        }
+        if self.app.peer_manager.is_open() {
+            self.app.peer_manager.finish_policy(result);
+            self.sync_peer_manager();
+        } else {
+            self.app.flash(match result {
+                Ok(()) => format!("{INBOUND_SET} {policy:?}"),
+                Err(error) => error,
+            });
+        }
+    }
+
+    /// Shows what a change of subscriptions made, the summary of the set it made, then offers
+    /// what the new set has missed.
+    fn finish_subscriptions(&mut self, result: Result<String, String>) {
+        if result.is_ok()
+            && let Some(peer) = &mut self.peer
+        {
+            peer.catch_up();
+        }
+        if self.app.peer_manager.is_open() {
+            self.app.peer_manager.finish_subscriptions(result);
+            self.sync_peer_manager();
+            return;
+        }
+        match result {
+            Ok(summary) => self.peer_notice(summary),
+            Err(error) => self.app.flash(error),
+        }
+    }
+
+    fn finish_leave(&mut self, group: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.peer_notice(format!("{LEFT}{group}")),
+            Err(error) => self.app.flash(error),
+        }
+    }
+
     /// Warns, once registered, when this session's inbound policy keeps it
     /// from some work of the consumer groups its launch joined.
     pub(super) fn warn_joined_groups(&mut self) {
@@ -713,9 +841,7 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn sync_peers(&mut self) -> Dirty {
-        if self.ctx.peer_host.is_none() {
-            return Dirty::NO;
-        }
+        let hosts_peers = self.ctx.peer_host.is_some();
         let transition = self.relocation.is_some()
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
@@ -727,7 +853,9 @@ impl EventLoop<'_> {
         let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
         for runtime in &mut self.sessions {
-            dirty |= runtime.sync_peer(transition, paused) | runtime.offer_peer_completions();
+            if hosts_peers || !runtime.app.runtime_in_process {
+                dirty |= runtime.sync_peer(transition, paused) | runtime.offer_peer_completions();
+            }
         }
         dirty
     }
@@ -756,8 +884,7 @@ impl EventLoop<'_> {
                 continue;
             };
             let answer = poll_load(&mut peer.group_command, Some(&()));
-            let notices = peer.session.take_work_notices();
-            let reports = peer.session.take_work_reports();
+            let (notices, reports) = peer.session.take_work();
             if !reports.is_empty() {
                 peer.work_facts.restart();
                 runtime.app.automation_work_reported(reports);
@@ -773,6 +900,7 @@ impl EventLoop<'_> {
             for notice in notices {
                 runtime.peer_notice(notice.text);
             }
+            dirty |= runtime.finish_peer_asks();
         }
         dirty
     }
@@ -841,11 +969,11 @@ impl EventLoop<'_> {
         if !runtime.app.peer_manager.is_open() {
             return;
         }
-        if let Some(peer) = &runtime.peer {
-            runtime
-                .app
-                .peer_manager
-                .set_review(peer.session.review_held(id));
+        if let Some(peer) = &mut runtime.peer {
+            match answered(peer.session.review_held(id), (), Asking::Review) {
+                Ok(review) => runtime.app.peer_manager.set_review(review),
+                Err(asking) => peer.asking.push(asking),
+            }
         }
     }
 
@@ -861,15 +989,13 @@ impl EventLoop<'_> {
         let runtime = &mut self.sessions[index];
         if let Some(peer) = &mut runtime.peer {
             peer.reviewed.retain(|_, reviewed| reviewed != &token);
-            let result = peer.session.decide_held(&token, decision);
-            if runtime.app.peer_manager.is_open() {
-                runtime.app.peer_manager.finish_decision(result);
-                let _ = peer.sync_manager(&mut runtime.app);
-            } else {
-                runtime.app.flash(match result {
-                    Ok(result) => decision_notice(&result).into(),
-                    Err(error) => error,
-                });
+            match answered(
+                peer.session.decide_held(&token, decision),
+                (),
+                Asking::Decision,
+            ) {
+                Ok(result) => runtime.finish_decision(result),
+                Err(asking) => peer.asking.push(asking),
             }
         }
     }
@@ -880,18 +1006,13 @@ impl EventLoop<'_> {
         }
         let runtime = &mut self.sessions[index];
         if let Some(peer) = &mut runtime.peer {
-            let result = peer.session.set_inbound(policy.clone());
-            if result.is_ok() {
-                peer.reviewed.clear();
-            }
-            if runtime.app.peer_manager.is_open() {
-                runtime.app.peer_manager.finish_policy(result);
-                let _ = peer.sync_manager(&mut runtime.app);
-            } else {
-                runtime.app.flash(match result {
-                    Ok(()) => format!("Inbound peer policy for this session: {policy:?}"),
-                    Err(error) => error,
-                });
+            match answered(
+                peer.session.set_inbound(policy.clone()),
+                policy.clone(),
+                Asking::Inbound,
+            ) {
+                Ok(result) => runtime.finish_inbound(&policy, result),
+                Err(asking) => peer.asking.push(asking),
             }
         }
     }
@@ -978,27 +1099,24 @@ impl EventLoop<'_> {
             return;
         };
         let current = peer.session.controls();
-        let result =
-            change
-                .apply(&current.topics, current.broadcasts)
-                .and_then(|(topics, broadcasts)| {
-                    let summary = subscriptions_summary(&topics, broadcasts);
-                    peer.session
-                        .set_subscriptions(topics, broadcasts)
-                        .map(|()| summary)
-                });
-        if result.is_ok() {
-            peer.catch_up();
-        }
-        if runtime.app.peer_manager.is_open() {
-            runtime.app.peer_manager.finish_subscriptions(result);
-            let _ = peer.sync_manager(&mut runtime.app);
-            return;
-        }
-        match result {
-            Ok(summary) => runtime.peer_notice(summary),
-            Err(error) => runtime.app.flash(error),
-        }
+        let result = match change.apply(&current.topics, current.broadcasts) {
+            Ok((topics, broadcasts)) => {
+                let summary = subscriptions_summary(&topics, broadcasts);
+                match answered(
+                    peer.session.set_subscriptions(topics, broadcasts),
+                    summary.clone(),
+                    Asking::Subscriptions,
+                ) {
+                    Ok(result) => result.map(|()| summary),
+                    Err(asking) => {
+                        peer.asking.push(asking);
+                        return;
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
+        runtime.finish_subscriptions(result);
     }
 
     pub(super) fn peer_groups(&mut self, index: usize, args: &str) {
@@ -1028,19 +1146,17 @@ impl EventLoop<'_> {
             [action, _] if action == PAUSE_ARG => Some(WorkAction::Pause),
             [action, _] if action == CANCEL_ARG => Some(WorkAction::Cancel),
             [action, group] if action == LEAVE_ARG => {
-                let result = session
-                    .leave_group(group)
-                    .map(|()| format!("{LEFT}{group}"));
-                match result {
-                    Ok(text) => runtime.peer_notice(text),
-                    Err(error) => runtime.app.flash(error),
+                match answered(session.leave_group(group), group.clone(), Asking::Leave) {
+                    Ok(result) => runtime.finish_leave(group, result),
+                    Err(asking) => peer.asking.push(asking),
                 }
                 return;
             }
             [action, group] if action == JOIN_ARG => {
+                let joining = session.join_group(group.clone());
                 let group = group.clone();
                 peer.group_command = Some(Load::start((), async move {
-                    session.join_group(&group).await?;
+                    joining.await?;
                     Ok(joined_notice(&group, &session.descriptor().inbound))
                 }));
                 return;
@@ -1054,7 +1170,7 @@ impl EventLoop<'_> {
         peer.group_command = Some(Load::start((), async move {
             match action {
                 Some(action) => session
-                    .manage_work(&work, action)
+                    .manage_work(work, action)
                     .await
                     .map(|managed| managed_line(&managed)),
                 None => {
@@ -1093,7 +1209,7 @@ fn skip_label(hold: &PolicyHold) -> &'static str {
 
 /// Confirms joining `group`, warning when `inbound` keeps this session from
 /// some of its work.
-fn joined_notice(group: &str, inbound: &InboundPolicy) -> String {
+pub(super) fn joined_notice(group: &str, inbound: &InboundPolicy) -> String {
     match skip_warning(inbound) {
         Some(warning) => format!("{JOINED}{group}\n{warning}"),
         None => format!("{JOINED}{group}"),
@@ -1219,7 +1335,7 @@ fn subscription_request(args: &[String]) -> SubscriptionRequest {
     }
 }
 
-fn subscriptions_summary(topics: &[String], broadcasts: bool) -> String {
+pub(super) fn subscriptions_summary(topics: &[String], broadcasts: bool) -> String {
     let topics = if topics.is_empty() {
         NO_TOPICS.to_owned()
     } else {

@@ -26,6 +26,7 @@ use super::goal::WireGoalSections;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
 use super::mcp::CopiedMcp;
 use super::payload::{WireLarge, WireSelectedMode, WireValueChunk, WireValueRef};
+use super::peer::{CopiedPeer, RemotePeerHost};
 use super::queue::CopiedQueue;
 use super::report::{
     WireAdopted, WireRunStarted, WireTabReport, WireTabReportFrame, WireTabSections,
@@ -88,6 +89,8 @@ pub struct CopiedReads {
     pub automations: CopiedAutomations,
     /// The host's MCP servers, their prompts and resources, as its link last sent them.
     pub mcp: CopiedMcp,
+    /// The host's peer registration, and what became of its group work, as its link sent them.
+    pub peer: CopiedPeer,
     /// What the host's reopening found cut off, for the tab to take once.
     pub reopened: CopiedReopened,
     /// The host's queue, with the tab's own edits until the host shows them.
@@ -296,6 +299,11 @@ impl SessionCopy {
         Ok(())
     }
 
+    /// Reads the host's peer registration through `host` from now on.
+    pub fn serve_peer(&self, host: Arc<dyn RemotePeerHost>) {
+        self.copied.peer.serve(host);
+    }
+
     /// Sends the actions of the live buffers the copy takes from now on to `host`.
     pub fn serve_buffers(&mut self, host: Arc<dyn BufferHost>) {
         self.buffers.serve(host);
@@ -361,6 +369,14 @@ impl SessionCopy {
     pub async fn mcp(&self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), NativeError> {
         self.copied
             .mcp
+            .take(serde_json::from_value(resolve(frame, reader).await?)?)
+    }
+
+    /// Takes the host's peer registration and its work outcomes as its link sent them, reading
+    /// a frame sent by reference first.
+    pub async fn peer(&self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), NativeError> {
+        self.copied
+            .peer
             .take(serde_json::from_value(resolve(frame, reader).await?)?)
     }
 

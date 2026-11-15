@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
+use tokio::time;
 
 use crate::BrowserError;
+use crate::origin;
 use crate::render::MAX_FULL_PAGE_HEIGHT;
 use crate::tabs::{Browser, ViewerSession};
 use crate::viewer::GRAB_SCRIPT;
@@ -32,9 +34,16 @@ const SHOT_JPEG_QUALITY: u8 = 80;
 const PNG: &str = "image/png";
 const JPEG: &str = "image/jpeg";
 const METRICS_DEADLINE: Duration = Duration::from_secs(3);
-/// How long the page may take to describe its elements before the shot goes without them.
-/// The grab script gives each source map fetch 1.5 s.
+/// How long each step of describing the page's elements may take before the shot goes without
+/// them.
 const ELEMENTS_DEADLINE: Duration = Duration::from_secs(5);
+const SHOT_GROUP: &str = "caudra-shot";
+const CALL_FUNCTION_ON: &str = "Runtime.callFunctionOn";
+/// The grab script's description, without the elements it describes.
+const WITHOUT_NODES: &str =
+    "function() { const { nodes, ...described } = this; return described; }";
+/// The element matching the area, or `null`, then each element listed.
+const NODES: &str = "function() { return this.nodes; }";
 /// A full page can take Chromium a while to draw.
 const CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
 /// The most JSON the page's description of the elements may take.
@@ -207,6 +216,7 @@ async fn take(
     let clip = clip(area, &Metrics::of(&metrics), dpr)?;
     let context = elements(
         browser,
+        tab,
         session,
         &clip,
         matches!(area, ShotArea::Region { .. }),
@@ -245,26 +255,86 @@ async fn capture(
     Ok(shot["data"].as_str().unwrap_or_default().to_owned())
 }
 
-/// The page's description of the elements in `clip`, from the grab script in its main world. It
-/// is `None` when the page throws, takes too long, or says too much.
-async fn elements(browser: &Browser, session: &str, clip: &Clip, region: bool) -> Option<Value> {
+/// The page's description of the elements in `clip`, from the grab script in its main world,
+/// with where each comes from in the page's source. It is `None` when the page throws, takes
+/// too long, or says too much.
+async fn elements(
+    browser: &Browser,
+    tab: &str,
+    session: &str,
+    clip: &Clip,
+    region: bool,
+) -> Option<Value> {
     let area = json!({ "x": clip.x, "y": clip.y, "width": clip.width, "height": clip.height, "match": region });
     let expression = format!("({GRAB_SCRIPT}).call(null, {area})");
-    let reply = browser
-        .cdp
-        .call_within(
+    let call =
+        |method: &'static str, params: Value| browser.cdp.call(method, params, Some(session));
+    let read = async {
+        let reply = call(
             "Runtime.evaluate",
-            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
-            Some(session),
-            ELEMENTS_DEADLINE,
+            json!({ "expression": expression, "awaitPromise": true, "objectGroup": SHOT_GROUP }),
         )
         .await
         .ok()?;
-    if reply.get("exceptionDetails").is_some() {
-        return None;
+        if reply.get("exceptionDetails").is_some() {
+            return None;
+        }
+        let object = reply["result"]["objectId"].as_str()?;
+        let context = call(
+            CALL_FUNCTION_ON,
+            json!({ "objectId": object, "functionDeclaration": WITHOUT_NODES, "returnByValue": true }),
+        )
+        .await
+        .ok()?["result"]["value"]
+            .take();
+        let nodes = call(
+            CALL_FUNCTION_ON,
+            json!({ "objectId": object, "functionDeclaration": NODES }),
+        )
+        .await
+        .ok()?;
+        let properties = call(
+            "Runtime.getProperties",
+            json!({ "objectId": nodes["result"]["objectId"], "ownProperties": true }),
+        )
+        .await
+        .ok()?;
+        let count = context["elements"].as_array().map_or(0, Vec::len) + 1;
+        let mut backend = Vec::with_capacity(count);
+        for index in 0..count {
+            let name = index.to_string();
+            let node = properties["result"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|property| property["name"] == name)
+                .and_then(|property| property["value"]["objectId"].as_str());
+            backend.push(match node {
+                Some(node) => call("DOM.describeNode", json!({ "objectId": node }))
+                    .await
+                    .ok()
+                    .and_then(|described| described["node"]["backendNodeId"].as_i64()),
+                None => None,
+            });
+        }
+        Some((context, backend))
+    };
+    let read = time::timeout(ELEMENTS_DEADLINE, read).await.ok().flatten();
+    browser.cdp.notify(
+        "Runtime.releaseObjectGroup",
+        json!({ "objectGroup": SHOT_GROUP }),
+        Some(session),
+    );
+    let (mut context, backend) = read.filter(|(context, _)| context.is_object())?;
+    origin::describe_shot(browser, tab, &backend, &mut context).await;
+    if !fits(&context) {
+        origin::without_origins(&mut context);
     }
-    let value = reply["result"]["value"].clone();
-    (value.is_object() && value.to_string().len() <= MAX_CONTEXT_BYTES).then_some(value)
+    Some(context).filter(fits)
+}
+
+fn fits(context: &Value) -> bool {
+    context.to_string().len() <= MAX_CONTEXT_BYTES
 }
 
 fn decoded_len(base64: &str) -> usize {

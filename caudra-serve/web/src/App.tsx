@@ -1,7 +1,7 @@
 import { Brand } from "@/components/brand"
 import { ConnectionBanner } from "@/components/connection-banner"
 import { useAppliedEffects } from "@/components/effects"
-import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
+import { DrawerToggle, NewSessionButton, SearchEverythingButton } from "@/components/shell"
 import { Shortcuts } from "@/components/shortcuts"
 import { useAppliedTheme } from "@/components/theme"
 import { Workspace } from "@/components/workspace"
@@ -26,7 +26,7 @@ export function App() {
         <Shortcuts>
           {phone && (
             <header className="app-header flex min-h-12 shrink-0 items-center gap-2 border-b px-3">
-              <SidebarToggle />
+              <DrawerToggle />
               <Brand className="mr-auto" />
               <SearchEverythingButton />
               <NewSessionButton />
