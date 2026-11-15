@@ -540,7 +540,6 @@ impl BoundarySections for JoinedSections {
         HostReads {
             effective_model: &self.shares.effective_model_slot.load(),
             execution_mode: &self.shares.execution_mode.load(),
-            peer: &self.shares.peer,
             restored: &self.restored,
             resources: &self.resources.load(),
             runtimes: self.runtimes.upgrade().as_ref(),

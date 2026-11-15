@@ -18,6 +18,7 @@ use caudra_agent::session::control::{ControlError, ForkDraft, HostFork};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
+use caudra_terminal_host::status::PaneState;
 use flume::{Receiver, Sender};
 use futures_lite::future::Boxed;
 use tracing::{info, warn};
@@ -194,7 +195,7 @@ fn completions(directory: &WireDirectory) -> Vec<SourceValue> {
                 let detail = [
                     Some(label),
                     Some(title_or_untitled(session)),
-                    state_words(session.state),
+                    state_words(session.state.map(PaneState::from)),
                 ]
                 .into_iter()
                 .flatten()
@@ -742,7 +743,9 @@ mod tests {
     use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use caudra_agent::mcp::resources::ResourceLists;
     use caudra_agent::mcp::{completing_stub_session, start_with_config};
-    use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
+    use caudra_agent::native::{
+        WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+    };
     use caudra_agent::peers::ReleaseWhen;
     use caudra_agent::session::control::{ForkDraft, HostFork};
     use caudra_agent::{AgentConfig, AgentMode, McpHandle, McpSnapshotReader};
@@ -1221,7 +1224,7 @@ mod tests {
                 sessions: vec![WireDirectorySession {
                     session: address.session,
                     title: LISTED_TITLE.to_owned(),
-                    state: Some(PaneState::Idle),
+                    state: Some(WirePaneState::Idle),
                 }],
             }],
         }

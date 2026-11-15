@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use strum::VariantNames;
 
 use super::event::{WireEnvelope, WireEvent};
 use super::frame::NativeError;
@@ -75,21 +77,30 @@ wire_struct!(
     }
 );
 
-wire_unit_enum!(WireQueueLane from QueueLane {
-    Submitted,
-    Queue,
-    Steer,
-    Interrupt,
-    Held,
-    Compact,
-});
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WireQueueLane from QueueLane {
+        Submitted,
+        Queue,
+        Steer,
+        Interrupt,
+        Held,
+        Compact,
+    }
+);
 
-wire_unit_enum!(WireQueueDelivery from QueueDelivery {
-    Separate,
-    TogetherNextTurn,
-});
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WireQueueDelivery from QueueDelivery {
+        Separate,
+        TogetherNextTurn,
+    }
+);
 
-wire_unit_enum!(WireQueuedMode from QueuedMode { Build, Plan });
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WireQueuedMode from QueuedMode { Build, Plan }
+);
 
 wire_struct!(
     #[derive(Default, PartialEq, Eq)]
@@ -342,7 +353,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
     use crate::native::{
-        WireGoalState, WireModelRoute, WirePeer, WireRestored, WireResumeOffer, WireSelectedMode,
+        WireGoalState, WireModelRoute, WireRestored, WireResumeOffer, WireSelectedMode,
         WireStopLatch, WireTranscriptRef,
     };
     use crate::session::control::Controller;
@@ -615,10 +626,6 @@ pub(crate) mod tests {
                 home: None,
             },
             execution_mode: WireSelectedMode::Build,
-            peer: WirePeer {
-                registration: None,
-                controls: None,
-            },
             restored: WireRestored { reopened: None },
             tasks: None,
             workflows: None,

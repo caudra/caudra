@@ -1,7 +1,7 @@
-//! Native protocol v1 as it is frozen: each crate's `wire-v1.json` holds one sample of every
+//! Native protocol v1 is frozen: each crate's `wire-v1.json` holds one sample of every
 //! variant of every type it puts on the native wire, and each must read back as it is
-//! written. A wire change fails until [`NATIVE_PROTOCOL_VERSION`] moves and the new version's
-//! samples are recorded beside these.
+//! written. Any wire change moves [`NATIVE_PROTOCOL_VERSION`] and records the new version's
+//! samples beside these, and the tests fail until it does.
 
 use std::collections::BTreeSet;
 
@@ -63,7 +63,7 @@ mod tests {
 
     use super::super::automations::WireAutomations;
     use super::super::buffer::{WireBufferChange, WireBufferUpdate};
-    use super::super::directory::WireDirectory;
+    use super::super::directory::{WireBlockKind, WireDirectory, WirePaneState};
     use super::super::goal::WireGoalSections;
     use super::super::mcp::{WireMcp, WireMcpStatus};
     use super::super::peer::{
@@ -72,7 +72,9 @@ mod tests {
         WireWorkPause,
     };
     use super::super::report::{WireTabReport, WireTabReportFrame};
-    use super::super::snapshot::WireBoundaryFrame;
+    use super::super::snapshot::{
+        WireBoundaryFrame, WireQueueDelivery, WireQueueLane, WireQueueListing, WireQueuedMode,
+    };
     use super::super::stream::WireFrameRef;
     use super::super::tasks::WireTaskSections;
     use super::super::{WireEvent, WireFrame};
@@ -81,6 +83,9 @@ mod tests {
     const FROZEN: &str = include_str!("wire-v1.json");
     const RETIRED_HOST_SECTIONS: &str =
         r#"{"queue_generation": 7, "task_epoch": 3, "btw_ready": true}"#;
+    const RETIRED_PEER_SECTION: &str = r#"{"peer": {"registration": {"session_id": "CgvcNK4trPyzzTFvaHx9k",
+        "name": "Fix the parser", "cwd": "/work/project", "mode": "Build", "permission_mode": "ask",
+        "inbound": "accept", "blocked": false, "busy": false}, "controls": null}}"#;
     const RETIRED_RESTORED_SECTIONS: &str = r#"{
         "work": {"jobs": [], "shells": [], "transcript_lengths": {"task-1": 1},
             "dangling": {"task-1": [{"call_id": "call-2", "tool": "bash", "input": {}}]},
@@ -125,6 +130,7 @@ mod tests {
         let mut stale = sample.clone();
         for (pointer, retired) in [
             ("/snapshot/host", RETIRED_HOST_SECTIONS),
+            ("/snapshot/host", RETIRED_PEER_SECTION),
             ("/snapshot/host/restored", RETIRED_RESTORED_SECTIONS),
         ] {
             let Value::Object(retired) = serde_json::from_str(retired).unwrap() else {
@@ -274,8 +280,56 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_reads_back_as_frozen() {
+    fn every_directory_state_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
         read_back::<WireDirectory>(FROZEN, "WireDirectory", |_| None);
+        let states: Vec<&Value> = frozen["WireDirectory"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|directory| directory["nodes"].as_array().into_iter().flatten())
+            .flat_map(|node| node["sessions"].as_array().into_iter().flatten())
+            .map(|session| &session["state"])
+            .collect();
+        let sampled = states
+            .iter()
+            .filter_map(|state| match state {
+                Value::String(state) => Some(state.clone()),
+                Value::Object(state) => state.keys().next().cloned(),
+                _ => None,
+            })
+            .collect();
+        assert_every_variant("WirePaneState", sampled, WirePaneState::VARIANTS);
+        let kinds = states
+            .iter()
+            .filter_map(|state| state["blocked"].as_str().map(str::to_owned))
+            .collect();
+        assert_every_variant("WireBlockKind", kinds, WireBlockKind::VARIANTS);
+    }
+
+    #[test]
+    fn every_queue_entry_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        let deliveries = read_back::<WireQueueListing>(FROZEN, "WireQueueListing", |listing| {
+            listing["delivery"].as_str()
+        });
+        assert_every_variant("WireQueueDelivery", deliveries, WireQueueDelivery::VARIANTS);
+        fn entries<'a>(listing: &'a Value, field: &str) -> Vec<&'a Value> {
+            listing["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| &entry[field])
+                .collect()
+        }
+        let lanes = sampled_values(&frozen, "WireQueueListing", |listing| {
+            entries(listing, "lane")
+        });
+        assert_every_variant("WireQueueLane", lanes, WireQueueLane::VARIANTS);
+        let modes = sampled_values(&frozen, "WireQueueListing", |listing| {
+            entries(listing, "mode")
+        });
+        assert_every_variant("WireQueuedMode", modes, WireQueuedMode::VARIANTS);
     }
 
     #[test]

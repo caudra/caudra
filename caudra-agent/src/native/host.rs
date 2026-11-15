@@ -9,7 +9,7 @@ use caudra_config::InboundPolicy;
 use caudra_providers::HistoryItem;
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
+use caudra_storage::sessions::PermissionMode;
 use caudra_workflow::WorkflowState;
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,6 @@ use crate::HistorySnapshot;
 use crate::background::TaskSnapshot;
 use crate::peers::PeerDescriptor;
 use crate::restart::{InterruptedJob, Reopened, ReopenedView, RestoredInterruption, StopCause};
-use crate::session::peer_steward::PeerSlot;
 use crate::session::{ModelSlot, SelectedMode, SessionReadResources, SessionRuntimes};
 use crate::types::TaskCard;
 
@@ -79,24 +78,6 @@ wire_struct!(WirePeerDescriptor from PeerDescriptor {
     blocked: bool,
     busy: bool,
 });
-
-/// The session's registration with its peers, and the controls it has or had.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WirePeer {
-    pub registration: Option<WirePeerDescriptor>,
-    pub controls: Option<StoredPeerControls>,
-}
-
-impl Project for PeerSlot {
-    type Wire = WirePeer;
-
-    fn project(&self) -> WirePeer {
-        WirePeer {
-            registration: self.current().map(|peer| peer.descriptor().project()),
-            controls: self.controls(),
-        }
-    }
-}
 
 wire_unit_enum!(WireStopCause from StopCause { Crash, Shutdown });
 
@@ -279,7 +260,6 @@ pub struct WireHostSections {
     pub effective_model: WireModelRoute,
     /// The mode the last turn ran in.
     pub execution_mode: WireSelectedMode,
-    pub peer: WirePeer,
     pub restored: WireRestored,
     pub tasks: Option<WireTasks>,
     pub workflows: Option<WorkflowState>,
@@ -294,7 +274,6 @@ pub struct WireHostSections {
 pub struct HostReads<'a> {
     pub effective_model: &'a ModelSlot,
     pub execution_mode: &'a AgentMode,
-    pub peer: &'a PeerSlot,
     pub restored: &'a RestoredInterruption,
     pub resources: &'a SessionReadResources,
     /// `None` once the session's runtimes stopped.
@@ -307,7 +286,6 @@ impl HostReads<'_> {
         let Self {
             effective_model,
             execution_mode,
-            peer,
             restored,
             resources,
             runtimes,
@@ -317,7 +295,6 @@ impl HostReads<'_> {
         WireHostSections {
             effective_model: effective_model.project(),
             execution_mode: execution_mode.project(),
-            peer: peer.project(),
             restored: restored.project(),
             tasks: resources
                 .background

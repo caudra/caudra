@@ -103,7 +103,7 @@ impl AttachPicker {
                         address,
                         node: label.to_owned(),
                         title,
-                        state: state_words(session.state),
+                        state: state_words(session.state.map(PaneState::from)),
                     }
                 })
             })
@@ -180,9 +180,10 @@ impl Overlay for AttachPicker {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
+    use caudra_agent::native::{
+        WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+    };
     use caudra_storage::id::CaudraId;
-    use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
     use test_case::test_case;
 
@@ -204,7 +205,7 @@ mod tests {
                     sessions: vec![WireDirectorySession {
                         session: hub,
                         title: TITLE.to_owned(),
-                        state: Some(PaneState::Working),
+                        state: Some(WirePaneState::Working),
                     }],
                 },
                 WireDirectoryNode {

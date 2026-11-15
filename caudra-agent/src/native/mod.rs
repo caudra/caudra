@@ -117,7 +117,9 @@ pub use card::{
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
 pub use client::{CopiedReads, CopiedReopened, HeldReader, SessionCopy, StandIns, TakenReopened};
-pub use directory::{WireDirectory, WireDirectoryNode, WireDirectorySession};
+pub use directory::{
+    WireBlockKind, WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
+};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
     DecodedFrame, NATIVE_CHANNEL_FRAME_BYTES, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError,
@@ -128,7 +130,7 @@ pub use goal::{
 };
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireHostSections, WireInterruptedJob, WireModelRoute,
-    WirePeer, WirePeerDescriptor, WireRestored, WireStopCause, WireTasks, WireTranscriptChunk,
+    WirePeerDescriptor, WireRestored, WireStopCause, WireTasks, WireTranscriptChunk,
     WireTranscriptRef,
 };
 pub use mcp::{
