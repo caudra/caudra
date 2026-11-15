@@ -2,6 +2,7 @@
 //! never reaches ACP or `_caudra`.
 
 mod answers;
+mod backlog;
 mod channel;
 mod client;
 #[cfg(test)]
@@ -14,6 +15,8 @@ mod proxy;
 mod rpc;
 mod tasks;
 
+#[cfg(test)]
+pub(crate) use backlog::LinkLimits;
 #[cfg(test)]
 pub(crate) use channel::COPY_NOT_SERVED;
 pub use channel::{LinkControllers, NativeLink, WireChannelFrame};

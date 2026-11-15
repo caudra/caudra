@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -87,20 +88,34 @@ impl HeldValues {
             .binary_search_by_key(&reference.id, |(id, _)| *id)
             .ok()?;
         let rest = self.values[index].1.get(start..)?;
-        let mut escaped = 0;
-        let end = rest
-            .char_indices()
-            .take_while(|(_, character)| {
-                escaped += escaped_bytes(*character);
-                escaped <= VALUE_CHUNK_BYTES
-            })
-            .last()
-            .map_or(0, |(offset, character)| offset + character.len_utf8());
         Some(WireValueChunk {
             start,
-            text: rest[..end].to_owned(),
+            text: rest[..chunk_len(rest)].to_owned(),
         })
     }
+}
+
+/// The bytes of `text`'s first chunk: as many characters as take at most [`VALUE_CHUNK_BYTES`]
+/// once escaped into a frame.
+fn chunk_len(text: &str) -> usize {
+    let mut escaped = 0;
+    text.char_indices()
+        .take_while(|(_, character)| {
+            escaped += escaped_bytes(*character);
+            escaped <= VALUE_CHUNK_BYTES
+        })
+        .last()
+        .map_or(0, |(offset, character)| offset + character.len_utf8())
+}
+
+/// `text` in chunks that each fit a frame once escaped into it, as a held value's chunks do.
+pub fn frame_chunks(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    iter::from_fn(move || {
+        let (chunk, after) = rest.split_at(chunk_len(rest));
+        rest = after;
+        (!chunk.is_empty()).then_some(chunk)
+    })
 }
 
 /// The bytes `character` takes inside a JSON string.

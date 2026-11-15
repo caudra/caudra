@@ -43,9 +43,9 @@ use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, NO_HOST_LUA, NativeLink,
-    OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation,
-    WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
+    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, LinkLimits, NO_HOST_LUA,
+    NativeLink, OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError,
+    WireOperation, WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RUNS_CODE, RemotePolicy};
@@ -749,6 +749,39 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
             })
         );
         assert!(served, "{STILL_SERVING}");
+    });
+}
+
+/// FU-NATIVEBOUNDS: the link lets go of each reply's bytes once it wrote them, so a client
+/// that reads more replies than the link's budget holds is never stopped by it.
+#[test]
+fn a_client_reads_more_replies_than_its_links_budget_holds() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+        let large = STREAMED.repeat(LinkLimits::default().reply_bytes / STREAMED.len() + 1);
+
+        say(&events, &large);
+        let held = loop {
+            if let WireChannelFrame::Frame(held) = next_frame(&mut hub) {
+                break held;
+            }
+        };
+        let WireFrameRef { frame: reference } = serde_json::from_str(held.get()).unwrap();
+        let read = read_held(&mut hub, 1, &reference);
+        drop((hub, running));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        let read: WireFrame = serde_json::from_str(&read).unwrap();
+        assert!(
+            matches!(&read.envelope.event, WireEvent::TextDelta { text } if *text == large),
+            "{RELEASED_EARLY}"
+        );
     });
 }
 

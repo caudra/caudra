@@ -185,7 +185,7 @@ pub use snapshot::{
 };
 pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
-    StreamFrame, WireFrameRef, resolve_frame,
+    StreamFrame, WireFrameRef, frame_chunks, resolve_frame,
 };
 pub use tasks::{
     RemoteTaskHost, RemoteTasks, ShellOutputRead, TaskArchive, TaskWatch, UNKNOWN_SHELL,
