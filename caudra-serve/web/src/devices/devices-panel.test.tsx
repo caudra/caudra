@@ -66,7 +66,7 @@ const LAN_LINK = { interface: "wlan0", address: "192.168.1.20:22837", url: "http
 const LOOPBACK_LINK = { interface: "lo", address: "127.0.0.1:22837", url: "http://127.0.0.1:22837/#code=Vb2", qr: LOOPBACK_QR }
 const PAIR_LINKS = [TAILSCALE_LINK, LAN_LINK, LOOPBACK_LINK]
 const CONNECT_LINK = { interface: CONNECT_INTERFACE, address: "device.example.test:443", url: "https://device.example.test/#code=Vb2", qr: QR }
-const CONNECT_WAITING = "caudra connect waits for its certificate; the other links work meanwhile"
+const CONNECT_WAITING = "caudra connect waits for its certificate. The other links work now."
 const LOOPBACK_ONLY =
   "The Caudra server listens on loopback only, so no other device can reach it. Restart it on an address other devices reach."
 const NO_CODE = "The server could not mint a sign-in code; see the server's log"

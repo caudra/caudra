@@ -12,7 +12,7 @@ const QR = { size: 21, path: "M0 0h7v1h-7z" }
 const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
-const WAITING = "caudra connect waits for its certificate; the other links work meanwhile"
+const WAITING = "caudra connect waits for its certificate. The other links work now."
 const OFF: ConnectStatus = { state: "off", relay: null, host: null, certificate_valid_until: null, last_error: null }
 
 async function signIn(page: Page) {

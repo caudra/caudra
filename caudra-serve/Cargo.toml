@@ -73,6 +73,7 @@ windows-sys = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+caudra-relay = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

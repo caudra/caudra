@@ -34,7 +34,7 @@ const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. 
 const CLI_ONLY: &str = "Only the command line may do this, with the secret in serve.json\n";
 pub(crate) const TOO_MANY_SIGN_INS: &str =
     "Too many sign-ins through caudra connect. Wait a minute, then open the link again.\n";
-const UNKNOWN_HOST: &str = "This server answers only to localhost, to its own addresses, and to the names [serve] allowed_hosts lists\n";
+pub(crate) const UNKNOWN_HOST: &str = "This server answers only to localhost, to its own addresses, and to the names [serve] allowed_hosts lists\n";
 pub(crate) const FOREIGN_ORIGIN: &str =
     "Only a page this server served, or one [serve] allowed_origins lists, may do this\n";
 const NO_RANDOM: &str = "No secure random source\n";

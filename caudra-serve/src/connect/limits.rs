@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(60);
-const PER_NETWORK: u32 = 10;
+pub(super) const PER_NETWORK: u32 = 10;
 /// Also bounds how many networks one window remembers.
 const OVERALL: u32 = 60;
 /// An IPv6 host usually holds a whole /64, so it counts as one network.

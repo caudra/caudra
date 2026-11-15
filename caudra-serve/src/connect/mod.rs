@@ -7,6 +7,8 @@ mod api;
 mod certificate;
 mod command;
 mod limits;
+#[cfg(test)]
+pub(crate) mod relay_tests;
 mod store;
 mod tunnel;
 
@@ -170,7 +172,7 @@ impl ConnectLink {
     /// What a pairing says in place of the link while it waits.
     pub(crate) fn waiting_line(&self) -> String {
         format!(
-            "{CONNECT_INTERFACE}: {} waits for its certificate; the other links work meanwhile",
+            "{CONNECT_INTERFACE}: {} waits for its certificate. The other links work now.",
             self.url()
         )
     }

@@ -201,6 +201,11 @@ impl TestServer {
 
     /// A server over the state directory another one left, as after a restart.
     pub(crate) fn restart(self) -> Self {
+        self.restart_with_access(Access::default())
+    }
+
+    /// [`Self::restart`] with `access`.
+    pub(crate) fn restart_with_access(self, access: Access) -> Self {
         let Self {
             server,
             state_dir,
@@ -214,7 +219,7 @@ impl TestServer {
             state_dir,
             SERVE_LIMITS,
             SOCKET_LIMITS,
-            Access::default(),
+            access,
             echo(),
             projects_of,
             no_status(),

@@ -2,12 +2,12 @@
 //! and in the crates that dial it.
 
 use std::{
-    io,
+    future, io,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -56,12 +56,14 @@ const VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const BACKDATE: Duration = Duration::from_secs(60);
 const SERIAL_BYTES: usize = 16;
 
-/// An rcgen CA that signs CSRs at once, after a DNS-01 round trip through its [`DnsProvider`].
+/// An rcgen CA that signs CSRs at once, after a DNS-01 round trip through its [`DnsProvider`],
+/// unless a test holds its orders.
 pub struct LocalIssuer {
     ca: rcgen::Issuer<'static, KeyPair>,
     root_pem: String,
     dns: Arc<dyn DnsProvider>,
     revoked: Mutex<Vec<String>>,
+    held: AtomicBool,
 }
 
 impl LocalIssuer {
@@ -79,7 +81,13 @@ impl LocalIssuer {
             root_pem,
             dns,
             revoked: Mutex::new(Vec::new()),
+            held: AtomicBool::new(false),
         })
+    }
+
+    /// Keeps every order from now on pending, as at a CA that takes its time.
+    pub fn hold_orders(&self) {
+        self.held.store(true, Ordering::Relaxed);
     }
 
     /// The root every certificate this issuer signs chains to.
@@ -104,6 +112,9 @@ impl Issuer for LocalIssuer {
         csr_der: &[u8],
         _replaces: Option<&str>,
     ) -> Result<String, IssueError> {
+        if self.held.load(Ordering::Relaxed) {
+            future::pending::<()>().await;
+        }
         let record = self
             .dns
             .set_txt(&format!("{CHALLENGE_PREFIX}.{domain}"), CHALLENGE_VALUE)

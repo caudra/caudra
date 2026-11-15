@@ -1695,6 +1695,7 @@ dependencies = [
  "caudra-integrations",
  "caudra-link",
  "caudra-proxy",
+ "caudra-relay",
  "caudra-storage",
  "caudra-terminal-host",
  "futures-lite",

@@ -12,18 +12,20 @@ use rustls::{
 };
 use std::{
     io,
+    net::SocketAddr,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, LazyLock},
     task::{Context, Poll, ready},
 };
 use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite};
+use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
 use tokio_tungstenite::{
-    Connector, WebSocketStream, connect_async_tls_with_config,
+    Connector, WebSocketStream, client_async_tls_with_config, connect_async_tls_with_config,
     tungstenite::{
         Error as WebSocketError, Message,
         protocol::{Role, WebSocketConfig},
@@ -257,14 +259,33 @@ impl WebSocketTransport {
         } else {
             None
         };
-        let (socket, _) = connect_async_tls_with_config(
-            address.as_str(),
-            Some(websocket_config()),
-            DISABLE_NAGLE,
-            connector,
-        )
-        .await
-        .map_err(|error| match error {
+        let connected = match resolved(address) {
+            Some(at) => {
+                let stream = TcpStream::connect(at)
+                    .await
+                    .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+                stream
+                    .set_nodelay(DISABLE_NAGLE)
+                    .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+                client_async_tls_with_config(
+                    address.as_str(),
+                    stream,
+                    Some(websocket_config()),
+                    connector,
+                )
+                .await
+            }
+            None => {
+                connect_async_tls_with_config(
+                    address.as_str(),
+                    Some(websocket_config()),
+                    DISABLE_NAGLE,
+                    connector,
+                )
+                .await
+            }
+        };
+        let (socket, _) = connected.map_err(|error| match error {
             WebSocketError::Http(response) => LinkError::Refused {
                 status: response.status().as_u16(),
                 said: String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
@@ -315,6 +336,17 @@ impl WebSocketTransport {
     pub fn config() -> WebSocketConfig {
         websocket_config()
     }
+}
+
+/// Where a test made `address`'s host reach, in place of resolving it.
+#[cfg(debug_assertions)]
+fn resolved(address: &Url) -> Option<SocketAddr> {
+    crate::testing::resolved(address.host_str()?)
+}
+
+#[cfg(not(debug_assertions))]
+fn resolved(_address: &Url) -> Option<SocketAddr> {
+    None
 }
 
 #[derive(Debug)]
