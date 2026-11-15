@@ -2,6 +2,7 @@
 
 mod automation_http;
 mod changes;
+mod edit_feedback;
 pub mod editor_adapter;
 mod native_redirect;
 mod pattern_analysis;
@@ -3096,6 +3097,7 @@ impl WorkcellInvocation {
                     return Err(error).into();
                 }
                 let content = original.content.clone();
+                let baseline = edit_feedback::baseline(ctx, &prepared.mutation_targets).await;
                 match self
                     .host
                     .run(ctx, move |token| async move {
@@ -3104,10 +3106,17 @@ impl WorkcellInvocation {
                     .await
                 {
                     Ok(Ok(output)) => {
-                        if output.applied {
+                        let applied = output.applied;
+                        if applied {
                             ctx.file_tracker.record_read(Path::new(&output.path));
                         }
-                        file_write_result(output, content, Some(&ctx.permissions.project_cwd()))
+                        let result = file_write_result(
+                            output,
+                            content,
+                            Some(&ctx.permissions.project_cwd()),
+                        );
+                        edit_feedback::with_feedback(baseline.filter(|_| applied), ctx, &[], result)
+                            .await
                     }
                     Ok(Err(error)) => failed(filesystem_error(error)),
                     Err(error) => failed(error),
@@ -3118,6 +3127,7 @@ impl WorkcellInvocation {
                 // mtime itself, so checking afterwards would report staleness
                 // this call caused.
                 let stale = stale_notice(ctx, &prepared.mutation_targets);
+                let baseline = edit_feedback::baseline(ctx, &prepared.mutation_targets).await;
                 match self
                     .host
                     .run(ctx, move |token| async move {
@@ -3126,10 +3136,17 @@ impl WorkcellInvocation {
                     .await
                 {
                     Ok(Ok(output)) => {
-                        if output.applied {
+                        let applied = output.applied;
+                        if applied {
                             ctx.file_tracker.record_read(Path::new(&output.path));
                         }
-                        file_edit_result(output)
+                        edit_feedback::with_feedback(
+                            baseline.filter(|_| applied),
+                            ctx,
+                            &[],
+                            file_edit_result(output),
+                        )
+                        .await
                     }
                     Ok(Err(error)) => ToolExecResult::failed(
                         ToolFailure::from_code(error.code()),
@@ -3142,6 +3159,7 @@ impl WorkcellInvocation {
             // matched every context line at plan time, so a stale copy of the
             // file has already failed in `prepare`.
             (Input::FileApplyPatch(_), PreparedExecution::FilePatch(group, patch)) => {
+                let baseline = edit_feedback::baseline(ctx, &prepared.mutation_targets).await;
                 let result = self
                     .host
                     .run(ctx, move |token| async move {
@@ -3159,7 +3177,15 @@ impl WorkcellInvocation {
                                 ctx.file_tracker.record_read(Path::new(&path));
                             }
                         }
-                        file_patch_result(output)
+                        let moves = patch_moves(&output);
+                        let applied = output.applied;
+                        edit_feedback::with_feedback(
+                            baseline.filter(|_| applied),
+                            ctx,
+                            &moves,
+                            file_patch_result(output),
+                        )
+                        .await
                     }
                     Err(error) => failed(error),
                 }
@@ -4290,6 +4316,17 @@ fn applied_patch_paths(output: &FileApplyPatchOutput) -> Vec<String> {
     paths.sort();
     paths.dedup();
     paths
+}
+
+fn patch_moves(output: &FileApplyPatchOutput) -> Vec<(PathBuf, PathBuf)> {
+    output
+        .files
+        .iter()
+        .filter_map(|file| {
+            let to = file.move_path.as_ref()?;
+            Some((PathBuf::from(&file.file_path), PathBuf::from(to)))
+        })
+        .collect()
 }
 
 fn file_patch_result(output: FileApplyPatchOutput) -> ToolExecResult {
@@ -6079,7 +6116,7 @@ mod tests {
         ctx
     }
 
-    fn host_and_registry(root: &Path) -> (WorkcellHost, Arc<ToolRegistry>) {
+    pub(super) fn host_and_registry(root: &Path) -> (WorkcellHost, Arc<ToolRegistry>) {
         let host = WorkcellHost::new(root).expect("Workcell host");
         let registry = Arc::new(ToolRegistry::new());
         host.register(&registry).expect("Workcell registration");
@@ -11806,5 +11843,193 @@ mod tests {
         let result = preflight_error(root.path(), "file_read", json!({"filePath": path}));
 
         assert!(result.is_ok(), "an existing path must prepare: {result:?}");
+    }
+}
+
+#[cfg(test)]
+mod edit_feedback_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use caudra_agent::cancel::CancelToken;
+    use caudra_agent::tools::ToolExecResult;
+    use caudra_config::EditFeedback;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::tests::{context, host_and_registry};
+
+    const MAIN_PATH: &str = "src/main.rs";
+    const MANY_PATH: &str = "src/many.rs";
+    const CLEAN_MAIN: &str = "fn main() {\n    let x = 1;\n}\n";
+    const BROKEN_MAIN: &str = "fn main() {\n    let x = 1\n}\n";
+    const BROKEN_PAIR: &str = "fn main() {\n    let x = 1\n}\nfn other() {\n    let y = 2;\n}\n";
+    const BROKEN_ROW: &str = "src/main.rs:2: missing `;` | let x = 1";
+    const SECOND_BROKEN_ROW: &str = "src/main.rs:5: missing `;` | let y = 2";
+    const MISSING_SEMICOLON: &str = "missing `;`";
+    const ONE_INTRODUCED: &str = "1 syntax error introduced";
+    const ONE_RESOLVED: &str = "1 syntax error resolved";
+    const MANY_INTRODUCED: &str = "15 syntax errors introduced";
+    const MANY_WITHHELD: &str = "and 5 more syntax errors";
+    const SHOWN_ERRORS: usize = 10;
+    const MANY_FUNCTIONS: usize = 15;
+    const DEFINITIONS_SOURCE: &str =
+        "fn main() {\n    helper(1);\n}\nfn helper(x: u32) {}\nfn gone() {}\n";
+    const DEFINITIONS_OLD: &str = "fn helper(x: u32) {}\nfn gone() {}\n";
+    const DEFINITIONS_NEW: &str = "fn helper(x: u64) {}\nfn added() {}\n";
+    const THREE_CHANGED: &str = "3 definitions changed";
+    const CHANGED_ROW: &str = "~ function helper src/main.rs:4 `fn helper(x: u64)";
+    const ADDED_ROW: &str = "+ function added src/main.rs:5";
+    const REMOVED_ROW: &str = "- function gone src/main.rs:5";
+    const NO_FEEDBACK: &str = "an edit that changed no syntax or definition reports nothing";
+
+    fn run_with_feedback(
+        source: &str,
+        mode: EditFeedback,
+        tool: &str,
+        input: Value,
+    ) -> ToolExecResult {
+        let root = TempDir::new().expect("tempdir");
+        seed(root.path(), source);
+        let (_host, registry) = host_and_registry(root.path());
+        let mut ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        ctx.config.code_intel.edit_feedback = mode;
+        let invocation = registry
+            .get(tool)
+            .unwrap_or_else(|| panic!("registered {tool}"))
+            .tool
+            .parse(&input)
+            .expect("valid input");
+        smol::block_on(invocation.preflight(&ctx)).expect("preflight");
+        smol::block_on(invocation.execute(&ctx))
+    }
+
+    fn seed(root: &Path, source: &str) {
+        let path = root.join(MAIN_PATH);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, source).expect("seed");
+    }
+
+    fn edit(source: &str, mode: EditFeedback, old: &str, new: &str) -> ToolExecResult {
+        run_with_feedback(
+            source,
+            mode,
+            "file_edit",
+            json!({ "filePath": MAIN_PATH, "oldString": old, "newString": new }),
+        )
+    }
+
+    #[test_case(CLEAN_MAIN, "let x = 1;", "let x = 1", ONE_INTRODUCED, Some(BROKEN_ROW) ; "breaking")]
+    #[test_case(BROKEN_MAIN, "let x = 1\n", "let x = 1;\n", ONE_RESOLVED, None ; "fixing")]
+    fn an_edit_reports_the_syntax_errors_it_changed(
+        source: &str,
+        old: &str,
+        new: &str,
+        annotation: &str,
+        row: Option<&str>,
+    ) {
+        let result = edit(source, EditFeedback::Syntax, old, new);
+
+        assert_eq!(result.annotation.as_deref(), Some(annotation));
+        let suffix = result.model_suffix.expect("feedback suffix");
+        assert!(suffix.contains(annotation), "{suffix}");
+        assert_eq!(
+            suffix.contains(MISSING_SEMICOLON),
+            row.is_some(),
+            "{suffix}"
+        );
+        if let Some(row) = row {
+            assert!(suffix.contains(row), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn feedback_off_leaves_the_result_as_it_was() {
+        let off = edit(CLEAN_MAIN, EditFeedback::Off, "let x = 1;", "let x = 1");
+        let on = edit(CLEAN_MAIN, EditFeedback::Syntax, "let x = 1;", "let x = 1");
+
+        assert_eq!(off.model_suffix, None);
+        assert_eq!(off.annotation, None);
+        assert_eq!(
+            serde_json::to_value(off.output.expect("off output")).expect("serializes"),
+            serde_json::to_value(on.output.expect("on output")).expect("serializes")
+        );
+        assert_eq!(off.model_output, on.model_output);
+        assert_eq!(off.written_paths.len(), on.written_paths.len());
+    }
+
+    #[test]
+    fn errors_the_edit_only_moved_are_not_reported() {
+        let result = edit(
+            BROKEN_MAIN,
+            EditFeedback::Syntax,
+            "fn main() {",
+            "fn added() {}\n\nfn main() {",
+        );
+
+        assert_eq!(result.model_suffix, None, "{NO_FEEDBACK}");
+        assert_eq!(result.annotation, None, "{NO_FEEDBACK}");
+    }
+
+    #[test]
+    fn only_the_new_error_is_reported_beside_an_old_one() {
+        let result = edit(BROKEN_PAIR, EditFeedback::Syntax, "let y = 2;", "let y = 2");
+
+        assert_eq!(result.annotation.as_deref(), Some(ONE_INTRODUCED));
+        let suffix = result.model_suffix.expect("feedback suffix");
+        assert!(suffix.contains(SECOND_BROKEN_ROW), "{suffix}");
+        assert!(!suffix.contains(BROKEN_ROW), "{suffix}");
+    }
+
+    #[test]
+    fn a_write_shows_ten_errors_and_counts_the_rest() {
+        let content: String = (0..MANY_FUNCTIONS)
+            .map(|index| format!("fn f{index}() {{\n    let x = 1\n}}\n"))
+            .collect();
+        let result = run_with_feedback(
+            CLEAN_MAIN,
+            EditFeedback::Syntax,
+            "file_write",
+            json!({ "filePath": MANY_PATH, "content": content }),
+        );
+
+        assert_eq!(result.annotation.as_deref(), Some(MANY_INTRODUCED));
+        let suffix = result.model_suffix.expect("feedback suffix");
+        assert_eq!(
+            suffix.matches(MISSING_SEMICOLON).count(),
+            SHOWN_ERRORS,
+            "{suffix}"
+        );
+        assert!(suffix.ends_with(MANY_WITHHELD), "{suffix}");
+    }
+
+    #[test]
+    fn symbols_feedback_names_the_definitions_an_edit_changed() {
+        let result = edit(
+            DEFINITIONS_SOURCE,
+            EditFeedback::Symbols,
+            DEFINITIONS_OLD,
+            DEFINITIONS_NEW,
+        );
+
+        assert_eq!(result.annotation.as_deref(), Some(THREE_CHANGED));
+        let suffix = result.model_suffix.expect("feedback suffix");
+        for row in [CHANGED_ROW, ADDED_ROW, REMOVED_ROW] {
+            assert!(suffix.contains(row), "{row} in {suffix}");
+        }
+    }
+
+    #[test]
+    fn syntax_feedback_says_nothing_about_definitions() {
+        let result = edit(
+            DEFINITIONS_SOURCE,
+            EditFeedback::Syntax,
+            DEFINITIONS_OLD,
+            DEFINITIONS_NEW,
+        );
+
+        assert_eq!(result.model_suffix, None, "{NO_FEEDBACK}");
     }
 }

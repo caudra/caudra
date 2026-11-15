@@ -92,6 +92,13 @@ impl RootHandle {
         &self.root.shared.root
     }
 
+    /// `path`'s key in this root, root-relative with forward slashes, or `None` when it lies
+    /// outside. A relative `path` is taken as root-relative already.
+    #[must_use]
+    pub fn key(&self, path: &Path) -> Option<String> {
+        relative_to(self.path(), path)
+    }
+
     #[must_use]
     pub fn status(&self) -> Status {
         (**self.root.shared.status.load()).clone()
