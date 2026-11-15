@@ -36,7 +36,10 @@ mod vacate_hook;
 mod worktree_removal;
 
 pub use attach::{AttachLister, ServerMover, SessionAddress, TabAttacher};
-use attach::{Attached, Attachments, ForkedOnHost, Listed, Moved, RUNS_ELSEWHERE, runs_in_process};
+use attach::{
+    Attached, Attachments, ForkedOnHost, ImplementedOnHost, Listed, Moved, RUNS_ELSEWHERE,
+    runs_in_process,
+};
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
@@ -2630,6 +2633,7 @@ enum Wake {
     Attached(Box<Attached>),
     Moved(Moved),
     ForkedOnHost(Box<ForkedOnHost>),
+    ImplementedOnHost(Box<ImplementedOnHost>),
     Listed(Box<Listed>),
     Stepped(usize, Box<Landed>),
     Retitled(Retitled),
@@ -3449,6 +3453,10 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&self.ctx.attachments.forked, |res| {
                 res.ok().map(|forked| Wake::ForkedOnHost(Box::new(forked)))
             });
+            sel = sel.recv(&self.ctx.attachments.implemented, |res| {
+                res.ok()
+                    .map(|implemented| Wake::ImplementedOnHost(Box::new(implemented)))
+            });
             sel = sel.recv(&self.ctx.attachments.listed, |res| {
                 res.ok().map(|listed| Wake::Listed(Box::new(listed)))
             });
@@ -3556,6 +3564,7 @@ impl<'t> EventLoop<'t> {
             Wake::Attached(attached) => self.land_attachment(*attached),
             Wake::Moved(moved) => self.land_move(moved),
             Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
+            Wake::ImplementedOnHost(implemented) => self.land_host_implementation(*implemented),
             Wake::Listed(listed) => self.land_listed(*listed),
             Wake::Stepped(index, landed) => self.land_step(index, *landed),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
@@ -5752,6 +5761,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn clear_and_implement(&mut self, idx: usize, handoff: PlanHandoff) {
+        if let Some(source) = self.sessions[idx].remote.clone() {
+            return self.implement_on_host(idx, source, handoff);
+        }
         let target = if self.sessions[idx].work_quiescent() {
             let actions = match self.sessions[idx].replace_session(
                 &self.ctx,

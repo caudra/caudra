@@ -14,7 +14,9 @@ use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::WireDirectory;
 use caudra_agent::peers::ReleaseWhen;
 use caudra_agent::permissions::PermissionManager;
-use caudra_agent::session::control::{ControlError, ForkDraft, HostFork};
+use caudra_agent::session::control::{
+    ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
+};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
@@ -30,7 +32,7 @@ use crate::app::App;
 use crate::components::attach_picker::{state_words, title_or_untitled};
 use crate::components::command::SourceValue;
 use crate::components::command::grammar::Source;
-use crate::components::{Action, DisplayMessage, DisplayRole};
+use crate::components::{Action, DisplayMessage, DisplayRole, PlanHandoff};
 use crate::input_document::InputDraft;
 use crate::repaint::Dirty;
 
@@ -49,6 +51,7 @@ pub(super) const NO_MOVER: &str =
 const MOVING: &str = "Moving this session to the server";
 const MOVE_FAILED: &str = "The session stays here";
 const FORK_FAILED: &str = "The host did not fork this session";
+const IMPLEMENT_FAILED: &str = "The host did not start the plan";
 const REOPENED: &str =
     "The connection to the session's host dropped. This tab opened the session again";
 const LINK_LOST: &str =
@@ -137,6 +140,8 @@ pub(super) struct Attachments {
     pub(super) moved: Receiver<Moved>,
     forked_tx: Sender<ForkedOnHost>,
     pub(super) forked: Receiver<ForkedOnHost>,
+    implemented_tx: Sender<ImplementedOnHost>,
+    pub(super) implemented: Receiver<ImplementedOnHost>,
     leases: Option<RemoteLeases>,
 }
 
@@ -146,12 +151,19 @@ pub(super) struct ForkedOnHost {
     forked: Result<HostFork, ControlError>,
 }
 
+pub(super) struct ImplementedOnHost {
+    source: SessionAddress,
+    replace: bool,
+    implemented: Result<HostImplemented, ControlError>,
+}
+
 /// What a remote tab starts from beyond what its host holds: the draft a fork handed back and
 /// what the tab says once it opens.
 #[derive(Default)]
 pub(super) struct TabStart {
     draft: Option<ForkDraft>,
     notice: Option<String>,
+    replaces: Option<SessionAddress>,
 }
 
 /// A move to the server that ended: where the session runs now, or why it stayed.
@@ -213,7 +225,6 @@ pub(super) fn runs_in_process(action: &Action) -> bool {
     matches!(
         action,
         Action::RequestNewSession
-            | Action::ClearAndImplement(_)
             | Action::NewSession(_)
             | Action::LoadSession(_)
             | Action::ChangeWorkingDirectory(_)
@@ -236,6 +247,7 @@ impl Attachments {
         let (listed_tx, listed) = flume::unbounded();
         let (moved_tx, moved) = flume::unbounded();
         let (forked_tx, forked) = flume::unbounded();
+        let (implemented_tx, implemented) = flume::unbounded();
         Self {
             attacher,
             lister,
@@ -249,6 +261,8 @@ impl Attachments {
             moved,
             forked_tx,
             forked,
+            implemented_tx,
+            implemented,
             leases: None,
         }
     }
@@ -526,6 +540,7 @@ impl EventLoop<'_> {
                 let start = TabStart {
                     draft,
                     notice: warning,
+                    ..TabStart::default()
                 };
                 self.open_remote(index, address, start);
             }
@@ -538,11 +553,69 @@ impl EventLoop<'_> {
         }
     }
 
+    pub(super) fn implement_on_host(
+        &mut self,
+        index: usize,
+        source: SessionAddress,
+        handoff: PlanHandoff,
+    ) {
+        let plan = PlanImplementation {
+            target: handoff.target,
+            content: handoff.content,
+            header: handoff.header,
+        };
+        let Some(implementing) = self.sessions[index].handles.implement_on_host(plan) else {
+            return self.sessions[index].app.flash(RUNS_ELSEWHERE.into());
+        };
+        let replace = self.sessions[index].quiescent();
+        let implemented_tx = self.ctx.attachments.implemented_tx.clone();
+        smol::spawn(async move {
+            let implemented = implementing.await;
+            let _ = implemented_tx.send(ImplementedOnHost {
+                source,
+                replace,
+                implemented,
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn land_host_implementation(&mut self, result: ImplementedOnHost) {
+        let ImplementedOnHost {
+            source,
+            replace,
+            implemented,
+        } = result;
+        let index = self.position(source.session).unwrap_or(self.focused);
+        match implemented {
+            Ok(HostImplemented { session, warning }) => {
+                let address = SessionAddress {
+                    node: source.node.clone(),
+                    session,
+                };
+                let start = TabStart {
+                    notice: warning,
+                    replaces: replace.then_some(source),
+                    ..TabStart::default()
+                };
+                self.open_remote(index, address, start);
+            }
+            Err(error) => self.sessions[index]
+                .app
+                .flash(format!("{IMPLEMENT_FAILED}: {error}")),
+        }
+    }
+
     /// Puts the remote tab an attachment opened beside the others and focuses it, or says why
     /// it could not open. One that opens a dropped tab again takes the tab's place, or leaves
     /// the tab saying why it could not.
     pub(super) fn land_attachment(&mut self, attached: Attached) {
         let address = attached.address.clone();
+        let replacing = attached.start.replaces.as_ref().and_then(|source| {
+            self.sessions
+                .iter()
+                .position(|runtime| runtime.remote.as_ref() == Some(source))
+        });
         let dropped = self
             .position(address.session)
             .filter(|&index| self.sessions[index].reattaching);
@@ -552,9 +625,14 @@ impl EventLoop<'_> {
         }
         match (self.remote_runtime(attached), dropped) {
             (Ok((runtime, actions, notice)), dropped) => {
-                let index = match dropped {
-                    Some(index) => self.replace_dropped(index, runtime),
-                    None => {
+                let index = match (dropped, replacing) {
+                    (Some(index), _) => self.replace_dropped(index, runtime),
+                    (None, Some(index)) => {
+                        self.replace_remote(index, runtime);
+                        self.focused = index;
+                        index
+                    }
+                    (None, None) => {
                         let index = self.push_runtime(runtime);
                         self.focused = index;
                         index
@@ -573,7 +651,9 @@ impl EventLoop<'_> {
             }
             (Err(error), None) => {
                 warn!(%address, %error, "a remote tab did not attach");
-                self.focused_app()
+                let index = replacing.unwrap_or(self.focused);
+                self.sessions[index]
+                    .app
                     .flash(format!("{ATTACH_FAILED} {address}: {error}"));
             }
         }
@@ -586,12 +666,16 @@ impl EventLoop<'_> {
             .app
             .input_box
             .set_state(self.sessions[index].app.input_box.take_state());
+        self.replace_remote(index, runtime);
+        index
+    }
+
+    fn replace_remote(&mut self, index: usize, runtime: SessionRuntime) {
         let SessionRuntime { handles, .. } = mem::replace(&mut self.sessions[index], runtime);
         smol::spawn(handles.detach()).detach();
         self.sessions[index].install_peer();
         self.sessions[index].sync_link(self.linked.as_ref());
         self.refresh_link_status();
-        index
     }
 
     /// Hands the session of the tab at `index` to the server, off the loop. The server asks this
@@ -679,7 +763,7 @@ impl EventLoop<'_> {
             model,
             permissions,
             opened,
-            start: TabStart { draft, notice },
+            start: TabStart { draft, notice, .. },
             reopens,
         }: Attached,
     ) -> Result<(SessionRuntime, Vec<Action>, Option<String>), String> {
@@ -734,14 +818,17 @@ mod tests {
     mod running;
 
     use std::collections::HashMap;
+    use std::fs;
     use std::path::PathBuf;
     use std::slice;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
     use std::time::{Duration, Instant};
 
-    use caudra_acp::native::{FORK_ADOPTION_INTENT, NO_HOST_LUA};
-    use caudra_acp::{AcpHost, Open, Publication};
+    use caudra_acp::native::{
+        FORK_ADOPTION_INTENT, HostPlanHandoff, IMPLEMENT_INTENT, NO_HOST_LUA, Resolving,
+    };
+    use caudra_acp::{AcpHost, HostLua, NativeAttachment, Open, Publication, TabParams};
     use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use caudra_agent::mcp::resources::ResourceLists;
     use caudra_agent::mcp::{completing_stub_session, start_with_config};
@@ -749,17 +836,21 @@ mod tests {
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
     use caudra_agent::peers::ReleaseWhen;
-    use caudra_agent::session::control::{ForkDraft, HostFork, QueuedMessage};
+    use caudra_agent::session::control::{
+        ForkDraft, ForkedSession, HostFork, HostImplemented, QueuedMessage,
+    };
+    use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::{
         AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, McpSnapshotReader, SubagentInfo,
     };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
-    use caudra_providers::Message;
     use caudra_providers::provider::Provider;
+    use caudra_providers::{HistoryItemKind, Message};
+    use caudra_storage::StateDir;
     use caudra_storage::id::CaudraId;
-    use caudra_storage::sessions::StoredMode;
+    use caudra_storage::sessions::{SessionLease, StoredMode};
     use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
@@ -768,8 +859,8 @@ mod tests {
 
     use super::{
         ATTACH_FAILED, ATTACH_USAGE, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR,
-        FORK_FAILED, ForkedOnHost, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_LISTED,
-        NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
+        FORK_FAILED, ForkedOnHost, IMPLEMENT_FAILED, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER,
+        NOT_LISTED, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
         completions,
     };
     use crate::agent::AgentHandles;
@@ -777,7 +868,7 @@ mod tests {
     use crate::app::{App, Msg};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
-    use crate::components::{Action, ExitRequest, key, test_model};
+    use crate::components::{Action, ExitRequest, PlanHandoff, Status, key, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::tests::{
         captured_plan_action, drive_while, idle_runtime_with_context, plan_spawn_context,
@@ -787,7 +878,7 @@ mod tests {
     use crate::test_host::{
         RemoteLinks, Tab, host_tab_on, remote_opener, remote_opener_cut, serving_host,
     };
-    use crate::{RunOutcome, TabOpener, finish_run};
+    use crate::{AppSession, RunOutcome, TabOpener, finish_run};
 
     const NODE: &str = "node-key";
     const HOSTED_PROMPT: &str = "what the host's session holds";
@@ -814,6 +905,8 @@ mod tests {
     const RESTART_LOST_ATTACHMENTS: &str =
         "an update must retain the current remote session addresses";
     const NODE_UNREACHABLE: &str = "node is unreachable";
+    const IMPLEMENT_NEVER_LANDED: &str = "the host's implementation never reached the remote tab";
+    const IMPLEMENT_PLAN_FILE: &str = "implementation-plan.md";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -1039,13 +1132,16 @@ mod tests {
         Action::RequestNewSession
     }
 
-    fn clear_and_implement(planner: &mut App) -> Action {
+    fn hosted_handoff(planner: &mut App, hosted: &Hosted) -> PlanHandoff {
         plan_spawn_context(planner);
-        Action::ClearAndImplement(Box::new(captured_plan_action(planner)))
+        let mut handoff = captured_plan_action(planner);
+        let path = PathBuf::from(&hosted.app.state.session.cwd).join(IMPLEMENT_PLAN_FILE);
+        fs::write(&path, &handoff.content).unwrap();
+        handoff.target = PlanTarget::Local(path);
+        handoff
     }
 
     #[test_case(new_session; "new_session")]
-    #[test_case(clear_and_implement; "clear_and_implement")]
     fn a_remote_tab_refuses_a_fresh_session_and_keeps_its_hosts(asked: fn(&mut App) -> Action) {
         let hosted = Hosted::start();
         let address = hosted.address();
@@ -1066,6 +1162,210 @@ mod tests {
             assert_eq!(remote.app.state.mode, mode);
             assert_eq!(
                 Hosted::transcript(&remote.app),
+                Hosted::transcript(&hosted.app)
+            );
+        });
+        hosted.stop();
+    }
+
+    struct PlanHost {
+        params: TabParams,
+        warning: bool,
+        storage: StateDir,
+        host: Arc<OnceLock<Weak<AcpHost>>>,
+        publications: Arc<Mutex<Vec<(NativeAttachment, Publication)>>>,
+    }
+
+    impl HostLua for PlanHost {
+        fn click(&self, _: u64, _: usize) -> Resolving<bool> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
+            Box::pin(async { Err(NO_HOST_LUA.into()) })
+        }
+
+        fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
+            let host = self.host.get().unwrap().upgrade().unwrap();
+            let session = AppSession::new(&test_model().spec(), &handoff.cwd.to_string_lossy());
+            let lease = Arc::new(SessionLease::acquire(&self.storage, session.id).unwrap());
+            let opening = host.open_native(
+                Open::Attach {
+                    session: Box::new(session),
+                    lease,
+                    cwd: handoff.cwd.clone(),
+                    plan: Some(handoff.plan.target.clone()),
+                },
+                self.params.clone(),
+            );
+            let warning = self.warning.then(|| FORK_WARNING.to_owned());
+            let publications = self.publications.clone();
+            Box::pin(async move {
+                let attachment = opening.await.map_err(|error| error.to_string())?;
+                let session = attachment
+                    .events
+                    .snapshot
+                    .session_id
+                    .expect(IMPLEMENT_NEVER_LANDED);
+                let publication = host
+                    .publisher()
+                    .publish(session, AgentMode::Build)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let starts = attachment.reads.tab_reports.run_starts.subscribe();
+                attachment
+                    .reads
+                    .queue
+                    .prompt(handoff.input)
+                    .map_err(|error| error.to_string())?;
+                while !matches!(
+                    attachment
+                        .events
+                        .recv_async()
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .event,
+                    AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
+                ) {}
+                starts
+                    .recv_async()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                publications.lock().unwrap().push((attachment, publication));
+                Ok(HostImplemented { session, warning })
+            })
+        }
+    }
+
+    #[test_case(false, false; "idle_tab_switches_session")]
+    #[test_case(true, false; "busy_tab_opens_another_tab")]
+    #[test_case(false, true; "host_warning_is_shown")]
+    fn a_remote_clear_and_implement_runs_on_its_host(busy: bool, warning: bool) {
+        let host = Arc::new(OnceLock::new());
+        let publications = Arc::new(Mutex::new(Vec::new()));
+        let hosted = Hosted::opened(
+            Arc::new(PendingProvider),
+            |app, tab| {
+                let opener = tab.opener.clone();
+                let storage = app.storage.clone();
+                let host = host.clone();
+                let publications = publications.clone();
+                tab.opener = Arc::new(move |open, mut params| {
+                    params.host_lua = Some(Arc::new(PlanHost {
+                        params: params.clone(),
+                        warning,
+                        storage: storage.clone(),
+                        host: host.clone(),
+                        publications: publications.clone(),
+                    }));
+                    opener(open, params)
+                });
+            },
+            AgentConfig::default(),
+        );
+        host.set(Arc::downgrade(&hosted.host)).unwrap();
+        let address = hosted.address();
+        let mut planner = plan_app();
+        let handoff = hosted_handoff(&mut planner, &hosted);
+        let header = handoff.header.clone();
+        let content = handoff.content.clone();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+            if busy {
+                let mut other = plan_app();
+                plan_spawn_context(&mut other);
+                let actions = event_loop.sessions[1]
+                    .app
+                    .finish_plan_handoff(captured_plan_action(&mut other));
+                event_loop.dispatch(1, actions);
+                drive_passes_while(event_loop, |event_loop| {
+                    event_loop.sessions[1].app.status != Status::Streaming
+                        || !event_loop.sessions[1].handles.queue.sender().is_empty()
+                });
+                assert_eq!(event_loop.sessions[1].app.status, Status::Streaming);
+                assert!(event_loop.sessions[1].handles.queue.sender().is_empty());
+                assert!(hosted.handles.queue.sender().is_processing());
+            }
+            event_loop.dispatch(1, vec![Action::ClearAndImplement(Box::new(handoff))]);
+            drive_passes_while(event_loop, |event_loop| {
+                event_loop
+                    .sessions
+                    .last()
+                    .is_some_and(|runtime| runtime.id() == address.session)
+                    && flashed(event_loop, 1).is_none()
+            });
+            assert_eq!(
+                event_loop.sessions.len(),
+                if busy { 3 } else { 2 },
+                "{IMPLEMENT_NEVER_LANDED}: {:?}",
+                flashed(event_loop, 1)
+            );
+            let index = event_loop.sessions.len() - 1;
+            assert_ne!(
+                event_loop.sessions[index].id(),
+                address.session,
+                "{IMPLEMENT_NEVER_LANDED}: {:?}",
+                flashed(event_loop, 1)
+            );
+            assert_eq!(
+                event_loop.sessions[index]
+                    .remote
+                    .as_ref()
+                    .map(|address| address.node.as_str()),
+                Some(NODE)
+            );
+            drive_passes_while(event_loop, |event_loop| {
+                !Hosted::transcript(&event_loop.sessions[index].app).contains(&header)
+                    || event_loop.sessions[index].app.status != Status::Streaming
+            });
+            let implemented = &event_loop.sessions[index];
+            assert!(Hosted::transcript(&implemented.app).contains(&header));
+            let expected = format!("{header}\n\n{content}");
+            let history = implemented.app.shared_history.as_ref().unwrap().load_full();
+            assert!(history.messages.iter().any(|message| {
+                matches!(&message.kind, HistoryItemKind::User { text, .. } if text == &expected)
+            }));
+            assert!(publications.lock().unwrap().iter().any(|(attachment, _)| {
+                attachment.events.snapshot.session_id == Some(implemented.id())
+                    && attachment.reads.queue.sender().is_processing()
+            }));
+            assert_eq!(implemented.app.status, Status::Streaming);
+            assert_eq!(event_loop.focused, index);
+            assert_eq!(
+                flashed(event_loop, index),
+                warning.then(|| FORK_WARNING.to_owned())
+            );
+            if busy {
+                assert_eq!(event_loop.sessions[1].remote.as_ref(), Some(&address));
+            } else {
+                assert!(!Hosted::transcript(&hosted.app).contains(&header));
+            }
+        });
+        hosted.stop();
+    }
+
+    #[test]
+    fn a_remote_clear_and_implement_refusal_keeps_the_source_tab() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let mut planner = plan_app();
+        let action = Action::ClearAndImplement(Box::new(hosted_handoff(&mut planner, &hosted)));
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+            let mode = event_loop.sessions[1].app.state.mode;
+            event_loop.dispatch(1, vec![action]);
+            drive_while(event_loop, |event_loop| flashed(event_loop, 1).is_none());
+            assert_eq!(
+                flashed(event_loop, 1),
+                Some(format!(
+                    "{IMPLEMENT_FAILED}: {IMPLEMENT_INTENT} {NO_HOST_LUA}"
+                ))
+            );
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.sessions[1].remote.as_ref(), Some(&address));
+            assert_eq!(event_loop.sessions[1].app.state.mode, mode);
+            assert_eq!(
+                Hosted::transcript(&event_loop.sessions[1].app),
                 Hosted::transcript(&hosted.app)
             );
         });
