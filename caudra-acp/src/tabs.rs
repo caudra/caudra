@@ -10,6 +10,8 @@ use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::SessionLease;
 use flume::WeakSender;
+#[cfg(debug_assertions)]
+use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 
 use crate::claims::ClaimedRoots;
@@ -160,9 +162,24 @@ impl Privacy {
 pub struct Publisher {
     pub(crate) events: WeakSender<Incoming>,
     pub(crate) claimed: ClaimedRoots,
+    /// What holds the answer to each publication until its sender drops.
+    #[cfg(debug_assertions)]
+    pub(crate) held: Option<Receiver<()>>,
 }
 
 impl Publisher {
+    /// This publisher, but the answer to each publication it asks for comes only once
+    /// `release` drops, so a test sees what a tab does before its host answered.
+    #[cfg(debug_assertions)]
+    pub fn held(&self) -> (Self, Sender<()>) {
+        let (release, held) = flume::bounded(0);
+        let publisher = Self {
+            held: Some(held),
+            ..self.clone()
+        };
+        (publisher, release)
+    }
+
     /// Whether a removal holds the worktree `cwd` is in, so no session may start there.
     /// Resolves `cwd` on the caller's thread.
     pub fn being_removed(&self, cwd: &Path) -> bool {
@@ -182,9 +199,15 @@ impl Publisher {
             .events
             .upgrade()
             .is_some_and(|events| events.send(Incoming::Publish(session, mode, reply)).is_ok());
+        #[cfg(debug_assertions)]
+        let held = self.held.clone();
         async move {
             if !sent {
                 return Err(PublishError::Closed);
+            }
+            #[cfg(debug_assertions)]
+            if let Some(held) = held {
+                let _ = held.recv_async().await;
             }
             answer
                 .recv_async()

@@ -876,6 +876,8 @@ impl AcpHost {
         Publisher {
             events: self.events.downgrade(),
             claimed: self.claimed.clone(),
+            #[cfg(debug_assertions)]
+            held: None,
         }
     }
 

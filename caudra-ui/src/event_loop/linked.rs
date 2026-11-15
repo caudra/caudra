@@ -620,6 +620,7 @@ pub(super) mod tests {
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
     };
+    use flume::Sender;
     use futures_lite::future;
     use serde_json::json;
     use smol::Timer;
@@ -693,6 +694,15 @@ pub(super) mod tests {
                 host,
                 channel,
             }
+        }
+
+        /// As [`Self::on`], the host's answer to each tab's publication held until `release`
+        /// drops.
+        fn held(ctx: &mut SpawnCtx) -> (Self, Sender<()>) {
+            let mut served = Self::on(ctx);
+            let (publisher, release) = served.linked.publisher.held();
+            served.linked.publisher = publisher;
+            (served, release)
         }
 
         pub(in crate::event_loop) async fn shut_down(self) {
@@ -777,7 +787,7 @@ pub(super) mod tests {
     #[test_case(ForkTab::Nowhere; "never_opened")]
     fn a_fork_asked_across_a_link_answers_once_the_hubs_serve_it(tab: ForkTab) {
         let (runtime, mut ctx) = idle_runtime_with_context();
-        let served = Served::on(&mut ctx);
+        let (served, release) = Served::held(&mut ctx);
         let model = ctx.model_slot.load().model.clone();
         match tab {
             ForkTab::Served => {}
@@ -809,6 +819,7 @@ pub(super) mod tests {
         if !matches!(tab, ForkTab::Nowhere) {
             assert!(replied.is_empty(), "{ANSWERED_BEFORE_SERVED}");
         }
+        drop(release);
         drive_while(&mut event_loop, |_| replied.is_empty());
 
         let answered = replied.recv().unwrap();
