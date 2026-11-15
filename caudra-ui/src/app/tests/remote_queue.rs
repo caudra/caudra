@@ -3,7 +3,7 @@
 use std::iter;
 
 use caudra_agent::AgentConfig;
-use caudra_agent::native::QueueNotice;
+use caudra_agent::native::{QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
     ControlError, QueueControl, QueueLane, QueuedMode, UnsupportedControl,
 };
@@ -178,11 +178,17 @@ fn a_refused_remote_edit_reverts_and_flashes() {
     let mut linked = Linked::open_with(&mut app, &config(), |_| {}, occupy);
     assert!(app.queue_with_admission(message(FIRST), PromptAdmission::Queue));
     let listed = within(|| shown(&linked.remote_app) == shown(&app));
+    let remote = linked.remote_app.queue.remote.take().unwrap();
+    let changing = remote.changing();
     let gone = stale(&linked.remote_app, SECOND);
 
+    // Stage the stale edit before forwarding it, so neither a listing nor its refusal
+    // can replace the queue before the optimistic state is observed.
     let held = linked.remote_app.queue.hold_item(gone);
     let optimistic = shown(&linked.remote_app);
-    let remote = linked.remote_app.queue.remote.clone().unwrap();
+    linked.remote_app.queue.remote = Some(remote.clone());
+    remote.ask_host(QueueAsk::Hold(gone));
+    drop(changing);
     let mut refused = false;
     let reverted = within(|| {
         for notice in remote.notices().try_iter() {
