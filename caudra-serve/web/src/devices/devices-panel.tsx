@@ -23,6 +23,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { HelpButton } from "@/docs/help-button"
+import { ConnectSection } from "@/connect/connect-section"
 import type { Device, NotSaved } from "@/devices/api"
 import { PairDeviceDialog } from "@/devices/pair-device-dialog"
 import { useApp } from "@/store"
@@ -171,7 +172,10 @@ export function DevicesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelShee
           </div>
           <SheetDescription>{DEVICES_DETAIL}</SheetDescription>
         </SheetHeader>
-        <DeviceList />
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {open && <div className="px-4 pb-3"><ConnectSection /></div>}
+          <DeviceList />
+        </div>
         <SheetFooter>
           <PairDeviceDialog />
           <SignOutAll />

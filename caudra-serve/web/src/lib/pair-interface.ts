@@ -2,6 +2,7 @@ import { z } from "zod"
 
 /** The localStorage key of the interface this browser last paired at. */
 export const PAIR_INTERFACE_KEY = "caudra-pair-interface"
+export const CONNECT_INTERFACE = "caudra connect"
 
 /** An address the server answers at, and the network interface that has it. */
 export const pairInterfaceSchema = z.object({ interface: z.string(), address: z.string() })

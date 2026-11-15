@@ -12,6 +12,7 @@ import { createCenterSlice, type CenterState } from "@/store/center"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
+import { createConnectSlice, type ConnectState } from "@/store/connect"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
@@ -52,6 +53,7 @@ export type AppState = ShellState &
   ChangesState &
   ComposerState &
   ControlsState &
+  ConnectState &
   ChatState &
   SessionsState &
   ProjectsState &
@@ -78,6 +80,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),
     ...createControlsSlice()(...slice),
+    ...createConnectSlice(deps.fetch, deps.storage)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: updateToast, ...deps })(...slice),
