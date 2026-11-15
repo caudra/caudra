@@ -149,13 +149,19 @@ impl AttachedSession {
     }
 
     /// A tab's session the host runs in `slot`, which the tab reaches across `channel`: closing
-    /// lets go of the channel, then closes the slot as told.
+    /// lets go of the channel, waits until `served`, the host's end of it, took up everything
+    /// the channel carried, then closes the slot as told.
     #[cfg(debug_assertions)]
-    pub fn across(channel: Self, slot: Self) -> Self {
+    pub fn across(
+        channel: Self,
+        served: impl Future<Output = ()> + Send + 'static,
+        slot: Self,
+    ) -> Self {
         let stopped = slot.stopped.clone();
         let close = move |release| -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(async move {
                 channel.close().await;
+                served.await;
                 slot.stop(release).await;
             })
         };

@@ -455,7 +455,7 @@ fn native_slots(
                 .map_err(|error| error.to_string())?;
             let link = NativeLink::admit(joined, policy)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
-            smol::spawn(async move {
+            let serving = smol::spawn(async move {
                 link.serve(
                     &LinkControllers::default(),
                     REMOTE_CONTROLLER.into(),
@@ -464,15 +464,19 @@ fn native_slots(
                 )
                 .await;
                 drop((served, slot));
-            })
-            .detach();
+            });
             let mut attachment = attach(tab_end.clone(), tab_end, &tab, ids).await?;
             if private {
                 hide(attachment.control.as_ref()).await?;
             }
             attachment.session = match (attachment.session.take(), owned) {
-                (Some(channel), Some(owned)) => Some(AttachedSession::across(channel, owned)),
-                (channel, owned) => channel.or(owned),
+                (Some(channel), Some(owned)) => {
+                    Some(AttachedSession::across(channel, serving, owned))
+                }
+                (channel, owned) => {
+                    serving.detach();
+                    channel.or(owned)
+                }
             };
             Ok(attachment)
         })
