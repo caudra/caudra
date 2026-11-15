@@ -15,8 +15,8 @@ use std::{
 };
 
 use crate::{
-    CloseCode, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, NodeIdentity, PublicIdentity,
-    PublicKey, Result, TrustState, WIRE_VERSION,
+    CloseCode, HubAddress, HubPin, HubPins, Invitation, LinkError, MAX_HANDSHAKE, NodeIdentity,
+    PublicIdentity, PublicKey, Result, TrustState, WIRE_VERSION,
     identity::{Encoded, Locator, PAIR_PATTERN},
     secure::SecureRecords,
     transport::{Frames, VerifiedLocalFrames},
@@ -159,6 +159,11 @@ impl Session {
             let mut pin = HubPin {
                 id: peer.fingerprint().to_string(),
                 url: invitation.dial_address().to_string(),
+                url_kind: invitation.kind().clone(),
+                addresses: vec![HubAddress::new(
+                    invitation.dial_address().clone(),
+                    invitation.kind().clone(),
+                )?],
                 label: String::new(),
                 identity: peer.clone(),
                 state: TrustState::Pending,

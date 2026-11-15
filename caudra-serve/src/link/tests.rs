@@ -13,12 +13,13 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_link::control::{
-    Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
+    ADDRESSES_FEATURE, Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::transport::{Frames, WebSocketTransport};
+use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
-    CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions, NodeIdentity, Session,
+    AddressKind, CloseCode, HubAddress, HubTrust, Invitation, Link, LinkError, LinkOptions,
+    NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -88,6 +89,11 @@ use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSess
 
 const INTEL_SOURCE: &str = "intel.rs";
 const INTEL_TEXT: &str = "fn linked_symbol() {}\n";
+const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
+const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
+const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
+const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
+const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
 
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
@@ -496,6 +502,7 @@ impl TestNode {
     fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
         let options = LinkOptions {
+            addresses: Vec::new(),
             hello: Hello {
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
@@ -531,7 +538,7 @@ impl TestNode {
             node_key: node_id(self.identity.public()),
         };
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -1596,8 +1603,116 @@ fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
 
 /// A hub's link side alone, with its key and paired nodes in `state`, on
 /// the runtime of the test that opens it.
-fn link_hub(state: &Path) -> LinkHub {
+pub(super) fn link_hub(state: &Path) -> LinkHub {
     link_hub_until(state, CancellationToken::new())
+}
+
+#[test_case(true; "feature_advertised")]
+#[test_case(false; "old_node")]
+#[tokio::test]
+async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(state.path()));
+    let node_state = private_dir();
+    let identity = NodeIdentity::generate().unwrap();
+    let pins = HubTrust::open(node_state.path()).unwrap();
+    let direct = Url::parse(DIRECT_ADDRESS).unwrap();
+    let invited = hub.invite(&[direct]).await.unwrap();
+    let invitation = Invitation::parse(&invited.urls[0]).unwrap();
+    let (node_frames, hub_frames) = memory_pair();
+    let (node_session, hub_session) = futures_util::try_join!(
+        Session::pair(node_frames, &identity, &invitation, &pins, now_ms()),
+        hub.accept(hub_frames),
+    )
+    .unwrap();
+    let mut greeting = hello(
+        identity.public(),
+        random_id().unwrap(),
+        ProcessKind::Headless,
+    );
+    if !supports {
+        greeting.features.remove(ADDRESSES_FEATURE);
+    }
+    let (link, driver) = Link::start(
+        node_session,
+        LinkOptions {
+            hello: greeting,
+            addresses: Vec::new(),
+            link_epoch: Counter(FIRST_EPOCH),
+            authorize: Arc::new(|_| Ok(())),
+        },
+    )
+    .unwrap();
+    let driven = tokio::spawn(driver);
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+    let initial = link.ready().await.unwrap();
+    hub.changed().await;
+    time::pause();
+    assert_eq!(
+        initial.selected.addresses,
+        vec![HubAddress {
+            url: DIRECT_ADDRESS.into(),
+            kind: AddressKind::Direct
+        }]
+    );
+    hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
+        .unwrap();
+    let mut control = link.control();
+    let changed = time::timeout(WAIT, control.recv()).await;
+    if supports {
+        let message = changed.expect(NO_ADDRESS_UPDATE).unwrap();
+        assert_eq!(
+            message,
+            ControlMessage::Addresses {
+                addresses: hub.addresses.borrow().clone()
+            }
+        );
+        hub.set_connect_address(None).unwrap();
+        assert_eq!(
+            time::timeout(WAIT, control.recv())
+                .await
+                .expect(NO_ADDRESS_UPDATE)
+                .unwrap(),
+            ControlMessage::Addresses {
+                addresses: initial.selected.addresses
+            }
+        );
+    } else {
+        assert!(changed.is_err());
+    }
+    link.close(CloseCode::Normal);
+    driven.abort();
+    serving.abort();
+}
+
+#[test_case(() ; "advertised_addresses")]
+#[tokio::test]
+async fn invitation_includes_connect_and_classifies_tailnet(_: ()) {
+    let state = private_dir();
+    let hub = link_hub(state.path());
+    hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
+        .unwrap();
+    let direct: Vec<_> = [DIRECT_ADDRESS, TAILNET_ADDRESS, TAILNET_V6_ADDRESS]
+        .into_iter()
+        .map(|url| Url::parse(url).unwrap())
+        .collect();
+    let invitation = hub.invite(&direct).await.unwrap();
+    let connect = Invitation::parse(invitation.urls.last().unwrap()).unwrap();
+    assert_eq!(connect.kind(), &AddressKind::Connect);
+    assert_eq!(connect.dial_address().as_str(), CONNECT_ADDRESS);
+    assert_eq!(
+        hub.addresses
+            .borrow()
+            .iter()
+            .map(|address| address.kind.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            AddressKind::Direct,
+            AddressKind::Tailnet,
+            AddressKind::Tailnet,
+            AddressKind::Connect
+        ]
+    );
 }
 
 /// [`link_hub`], stopped by `stop`.

@@ -20,11 +20,12 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    CloseCode, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
+    CloseCode, HubAddress, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
     identity::{Locator, random_id},
 };
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
+pub const ADDRESSES_FEATURE: &str = "addresses";
 pub const CONTROL_LANE_BYTES: usize = 64 * 1024;
 pub const MAX_INVENTORY_ENTRIES: usize = 10_000;
 pub const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
@@ -193,12 +194,15 @@ impl Hello {
             native_version,
             features,
             link_epoch,
+            addresses: Vec::new(),
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloAck {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<HubAddress>,
     pub link_version: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_version: Option<u32>,
@@ -251,6 +255,9 @@ pub enum UrgentAction {
 pub enum Message {
     Hello(Hello),
     HelloAck(HelloAck),
+    Addresses {
+        addresses: Vec<HubAddress>,
+    },
     Inventory {
         revision: Counter,
         part: Counter,

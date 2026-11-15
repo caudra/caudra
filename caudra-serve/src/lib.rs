@@ -86,7 +86,7 @@ use tokio::signal::windows::{CtrlC, CtrlClose, ctrl_c, ctrl_close};
 use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
-use url::Host;
+use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
@@ -523,15 +523,22 @@ impl Server {
             Timestamp::now(),
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
+        let pair_interfaces = pair_interfaces(bound, dual_stack);
+        let link_addresses: Vec<_> = pair_interfaces
+            .iter()
+            .filter_map(|interface| Url::parse(&format!("{HTTP_SCHEME}{}", interface.address)).ok())
+            .collect();
         let links = LinkHub::open(state_dir.persistent_path(), Arc::clone(&auth), stop.clone())
-            .map(Arc::new)
+            .and_then(|hub| {
+                hub.set_addresses(&link_addresses)?;
+                Ok(Arc::new(hub))
+            })
             .inspect_err(|unavailable| {
                 tracing::warn!(reason = %unavailable, "the server starts without linking");
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
         let links_at_stop = links.as_ref().ok().cloned();
         let listens_beyond_loopback = !bound.ip().is_loopback();
-        let pair_interfaces = pair_interfaces(bound, dual_stack);
         let reachable = pair_interfaces
             .iter()
             .map(|interface| interface.address.ip())

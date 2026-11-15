@@ -158,6 +158,7 @@ impl NativeLink {
         )
         .unwrap();
         let options = |hello| LinkOptions {
+            addresses: Vec::new(),
             hello,
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
@@ -196,7 +197,9 @@ impl NativeLink {
             projects: Arc::new(projects_of(&StateDir::from_path(node_root))),
             node_key: node_key.clone(),
         };
-        tokio::spawn(async move { serve_link(node_link, &hub_key, served, None, None).await });
+        tokio::spawn(
+            async move { serve_link(node_link, &hub_key, served, None, None, None).await },
+        );
         Self {
             hub: hub_link,
             node_key,

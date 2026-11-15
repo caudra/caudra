@@ -19,8 +19,8 @@ use caudra_link::control::{Counter, Hello, Message, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
-    CloseCode, HANDSHAKE_DEADLINE, HubPin, HubPins, HubTrust, Invitation, Link, LinkError,
-    LinkOptions, NodeIdentity, Session,
+    AddressKind, CloseCode, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust, Invitation,
+    Link, LinkError, LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
@@ -36,6 +36,7 @@ use super::{blocking, now_ms};
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const LAST_RETRY: Duration = Duration::from_secs(30);
 /// How often a linked node reads its pins, so a `caudra link remove` ends
 /// the link soon after.
@@ -205,7 +206,9 @@ pub(crate) async fn pair(
     invitation: &Invitation,
     label: &str,
 ) -> Result<HubPin, LinkError> {
-    let frames = WebSocketTransport.dial(invitation.dial_address()).await?;
+    let frames = WebSocketTransport
+        .dial_address(invitation.dial_address(), invitation.kind())
+        .await?;
     let session = Session::pair(frames, &store.identity, invitation, store, now_ms()).await?;
     let id = session.peer_identity().fingerprint().to_string();
     drop(session);
@@ -322,15 +325,53 @@ impl Dialer {
                 if pin.authorize(now_ms()).is_err() {
                     return Ok(Tried::Ended(HubEnd::Revoked));
                 }
-                let dialed = match Url::parse(&pin.url) {
-                    Ok(address) => WebSocketTransport.dial(&address).await,
-                    Err(_) => Err(LinkError::Invitation),
-                };
-                let frames = match dialed {
-                    Ok(frames) => frames,
-                    Err(error) => return unreachable(error),
-                };
-                Session::reconnect(frames, &self.store.identity, &*self.store, id, now_ms()).await
+                let mut result = Err(LinkError::Closed(CloseCode::LinkLost));
+                for address in dial_order(&pin) {
+                    let connect = async {
+                        let url = Url::parse(&address.url).map_err(|_| LinkError::Invitation)?;
+                        WebSocketTransport.dial_address(&url, &address.kind).await
+                    };
+                    let deadline = if address.kind == AddressKind::Connect {
+                        HANDSHAKE_DEADLINE
+                    } else {
+                        DIRECT_CONNECT_TIMEOUT
+                    };
+                    let dialed = time::timeout(deadline, connect)
+                        .await
+                        .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)));
+                    result = match dialed {
+                        Ok(frames) => {
+                            Session::reconnect(
+                                frames,
+                                &self.store.identity,
+                                &*self.store,
+                                id,
+                                now_ms(),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match &result {
+                        Ok(_) => {
+                            let Some(mut current) = self.store.load_pin(id).await? else {
+                                return Ok(Tried::Ended(HubEnd::Removed));
+                            };
+                            current.url = address.url;
+                            current.url_kind = address.kind;
+                            self.store.save_pin(&current).await?;
+                            break;
+                        }
+                        Err(error)
+                            if error.is_storage_refusal()
+                                || matches!(error, LinkError::Closed(CloseCode::Revoked)) =>
+                        {
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                result
             }
             #[cfg(unix)]
             Hub::Local(path) => {
@@ -366,6 +407,7 @@ impl Dialer {
     ) -> Result<Option<HubEnd>, LinkError> {
         let peer = session.peer_identity().clone();
         let options = LinkOptions {
+            addresses: Vec::new(),
             hello: Hello {
                 policy: self.policy.snapshot().wire(),
                 ..self.hello.clone()
@@ -387,6 +429,8 @@ impl Dialer {
             let link = link.clone();
             let policy = self.policy.clone();
             let activity = (self.activity.clone(), hub.clone());
+            let pins = matches!(hub, Hub::Paired { .. })
+                .then(|| Arc::clone(&self.store) as Arc<dyn HubPins>);
             async move {
                 serve_link(
                     link,
@@ -394,6 +438,7 @@ impl Dialer {
                     served,
                     Some((policy, admitted)),
                     Some(activity),
+                    pins,
                 )
                 .await
             }
@@ -458,6 +503,26 @@ impl Dialer {
         }
         Ok(HubEnd::Revoked)
     }
+}
+
+fn dial_order(pin: &HubPin) -> Vec<HubAddress> {
+    let mut addresses = pin.addresses.clone();
+    if addresses.is_empty() {
+        addresses.push(HubAddress {
+            url: pin.url.clone(),
+            kind: pin.url_kind.clone(),
+        });
+    }
+    addresses.sort_by_key(|address| {
+        if address.url == pin.url {
+            0
+        } else if address.kind == AddressKind::Connect {
+            2
+        } else {
+            1
+        }
+    });
+    addresses
 }
 
 /// `error`, as a try that may succeed later, unless the node's link storage
@@ -568,9 +633,72 @@ pub(crate) mod socket {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backoff, FIRST_RETRY, LAST_RETRY};
+    use super::{Backoff, FIRST_RETRY, LAST_RETRY, dial_order};
+    use caudra_link::{AddressKind, HubAddress, HubPin, NodeIdentity, TrustState};
+    use test_case::test_case;
 
     const TRIES: usize = 12;
+    const DIRECT: &str = "ws://192.168.1.2/api/link";
+    const TAILNET: &str = "ws://100.64.0.1/api/link";
+    const CONNECT: &str = "wss://hub.example/api/link";
+    const REMOVED: &str = "ws://192.168.1.3/api/link";
+
+    #[test_case(DIRECT, false, vec![DIRECT, TAILNET, CONNECT]; "direct_last_good")]
+    #[test_case(TAILNET, false, vec![TAILNET, DIRECT, CONNECT]; "tailnet_last_good")]
+    #[test_case(CONNECT, false, vec![CONNECT, DIRECT, TAILNET]; "connect_last_good")]
+    #[test_case(REMOVED, false, vec![DIRECT, TAILNET, CONNECT]; "removed_last_good_is_not_reintroduced")]
+    #[test_case(DIRECT, true, vec![DIRECT]; "old_pin")]
+    #[test_case(CONNECT, true, vec![CONNECT]; "withdrawn_only_connect")]
+    fn addresses_try_last_good_then_direct_then_connect(
+        last_good: &str,
+        old: bool,
+        expected: Vec<&str>,
+    ) {
+        let pin = HubPin {
+            id: String::new(),
+            url: last_good.to_owned(),
+            url_kind: if last_good == CONNECT {
+                AddressKind::Connect
+            } else {
+                AddressKind::Direct
+            },
+            addresses: if old {
+                Vec::new()
+            } else {
+                vec![
+                    HubAddress {
+                        url: CONNECT.into(),
+                        kind: AddressKind::Connect,
+                    },
+                    HubAddress {
+                        url: DIRECT.into(),
+                        kind: AddressKind::Direct,
+                    },
+                    HubAddress {
+                        url: TAILNET.into(),
+                        kind: AddressKind::Tailnet,
+                    },
+                ]
+            },
+            label: String::new(),
+            identity: NodeIdentity::generate().unwrap().public().clone(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+        };
+        let ordered = dial_order(&pin);
+        if old && last_good == CONNECT {
+            assert_eq!(ordered[0].kind, AddressKind::Connect);
+        }
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|address| address.url.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 
     #[test]
     fn each_wait_lies_in_the_upper_half_of_a_doubling_capped_ceiling() {

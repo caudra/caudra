@@ -4,10 +4,17 @@ use futures::{
     future::BoxFuture,
     io::{AsyncRead, AsyncWrite},
 };
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use std::{
     io,
     path::PathBuf,
     pin::Pin,
+    sync::{Arc, LazyLock},
     task::{Context, Poll, ready},
 };
 use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite};
@@ -16,7 +23,7 @@ use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
 use tokio_tungstenite::{
-    WebSocketStream, connect_async_with_config,
+    Connector, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
         Error as WebSocketError, Message,
         protocol::{Role, WebSocketConfig},
@@ -29,13 +36,20 @@ use tokio_util::{
 use url::Url;
 
 use crate::{
-    CloseCode, LinkError, MAX_PENDING_OUTPUT, MAX_PLAINTEXT, MAX_RECORD, PIPE_CAPACITY, Result,
+    AddressKind, CloseCode, LinkError, MAX_PENDING_OUTPUT, MAX_PLAINTEXT, MAX_RECORD,
+    PIPE_CAPACITY, Result,
 };
 
 const RECORD_BACKPRESSURE: usize = 1;
 /// A link carries keystrokes and their echoes, which Nagle would hold back
 /// until the frame before them is acknowledged.
 const DISABLE_NAGLE: bool = true;
+
+static NATIVE_ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    Arc::new(roots)
+});
 
 pub trait Records:
     Stream<Item = Result<Bytes>> + Sink<Bytes, Error = LinkError> + Send + Unpin
@@ -209,25 +223,56 @@ fn websocket_config() -> WebSocketConfig {
 
 impl WebSocketTransport {
     pub async fn dial(&self, address: &Url) -> Result<Frames> {
+        self.dial_address(address, &AddressKind::Direct).await
+    }
+
+    /// Connect addresses authenticate the hub with Noise rather than WebPKI.
+    pub async fn dial_address(&self, address: &Url, kind: &AddressKind) -> Result<Frames> {
         if !matches!(address.scheme(), "ws" | "wss") || address.fragment().is_some() {
             return Err(LinkError::Protocol(
                 "WebSocket address must omit the invitation fragment",
             ));
         }
-        let (socket, _) =
-            connect_async_with_config(address.as_str(), Some(websocket_config()), DISABLE_NAGLE)
-                .await
-                .map_err(|error| match error {
-                    WebSocketError::Http(response) => LinkError::Refused {
-                        status: response.status().as_u16(),
-                        said: String::from_utf8_lossy(
-                            response.body().as_deref().unwrap_or_default(),
-                        )
-                        .trim()
-                        .to_owned(),
-                    },
-                    _ => LinkError::Closed(CloseCode::LinkLost),
-                })?;
+        if *kind == AddressKind::Connect && address.scheme() != "wss" {
+            return Err(LinkError::Invitation);
+        }
+        let connector = if address.scheme() == "wss" {
+            let builder = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| LinkError::Authentication)?;
+            let config = if *kind == AddressKind::Connect {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoiseAuthenticated))
+                    .with_no_client_auth()
+            } else {
+                if NATIVE_ROOTS.is_empty() {
+                    return Err(LinkError::Closed(CloseCode::LinkLost));
+                }
+                builder
+                    .with_root_certificates(Arc::clone(&NATIVE_ROOTS))
+                    .with_no_client_auth()
+            };
+            Some(Connector::Rustls(Arc::new(config)))
+        } else {
+            None
+        };
+        let (socket, _) = connect_async_tls_with_config(
+            address.as_str(),
+            Some(websocket_config()),
+            DISABLE_NAGLE,
+            connector,
+        )
+        .await
+        .map_err(|error| match error {
+            WebSocketError::Http(response) => LinkError::Refused {
+                status: response.status().as_u16(),
+                said: String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+                    .trim()
+                    .to_owned(),
+            },
+            _ => LinkError::Closed(CloseCode::LinkLost),
+        })?;
         Ok(records(WebSocketIo {
             socket,
             read: Bytes::new(),
@@ -269,6 +314,56 @@ impl WebSocketTransport {
 
     pub fn config() -> WebSocketConfig {
         websocket_config()
+    }
+}
+
+#[derive(Debug)]
+struct NoiseAuthenticated;
+
+impl ServerCertVerifier for NoiseAuthenticated {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -335,5 +430,60 @@ impl<S: TokioRead + TokioWrite + Unpin> AsyncWrite for WebSocketIo<S> {
         Pin::new(&mut self.socket)
             .poll_close(cx)
             .map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rcgen::generate_simple_self_signed;
+    use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
+    use test_case::test_case;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::accept_async_with_config;
+    use url::Url;
+
+    use super::WebSocketTransport;
+    use crate::AddressKind;
+
+    const LOOPBACK: &str = "127.0.0.1:0";
+    const CERTIFICATE_NAME: &str = "untrusted.example";
+
+    #[test_case(AddressKind::Direct, false; "direct_requires_webpki")]
+    #[test_case(AddressKind::Tailnet, false; "tailnet_requires_webpki")]
+    #[test_case(AddressKind::Connect, true; "connect_uses_noise_identity")]
+    #[tokio::test]
+    async fn only_connect_accepts_a_self_signed_certificate(kind: AddressKind, accepted: bool) {
+        let certificate = generate_simple_self_signed(vec![CERTIFICATE_NAME.into()]).unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let address = Url::parse(&format!(
+            "wss://{}/api/link",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let Ok(stream) = TlsAcceptor::from(Arc::new(config)).accept(stream).await else {
+                return false;
+            };
+            accept_async_with_config(stream, Some(WebSocketTransport::config()))
+                .await
+                .is_ok()
+        };
+        let (dialed, served) =
+            tokio::join!(WebSocketTransport.dial_address(&address, &kind), server);
+        assert_eq!(dialed.is_ok(), accepted);
+        assert_eq!(served, accepted);
     }
 }

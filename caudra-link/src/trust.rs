@@ -2,15 +2,50 @@ use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use futures::future::{self, BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use url::Url;
 
 use crate::{
-    LinkError, Result,
+    Invitation, LinkError, Result,
     identity::{PublicIdentity, PublicKey},
 };
 
 pub const HUBS_VERSION: u32 = 1;
 const REGISTRY_LIMIT: usize = 1024 * 1024;
 const HUBS_FILE: &str = "link/hubs.json";
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressKind {
+    #[default]
+    Direct,
+    Tailnet,
+    Connect,
+}
+
+impl AddressKind {
+    pub fn is_direct(&self) -> bool {
+        *self == Self::Direct
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubAddress {
+    pub url: String,
+    pub kind: AddressKind,
+}
+
+impl HubAddress {
+    pub fn new(url: Url, kind: AddressKind) -> Result<Self> {
+        let url = Invitation::address(url)?;
+        if kind == AddressKind::Connect && url.scheme() != "wss" {
+            return Err(LinkError::Invitation);
+        }
+        Ok(Self {
+            url: url.into(),
+            kind,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +58,10 @@ pub enum TrustState {
 pub struct HubPin {
     pub id: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "AddressKind::is_direct")]
+    pub url_kind: AddressKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<HubAddress>,
     pub label: String,
     #[serde(flatten)]
     pub identity: PublicIdentity,
@@ -91,7 +130,7 @@ impl HubTrust {
                 hubs: Vec::new(),
             });
         };
-        let registry: Registry =
+        let mut registry: Registry =
             serde_json::from_slice(data).map_err(|_| LinkError::CorruptStore(HUBS_FILE))?;
         if registry.version != HUBS_VERSION {
             return Err(LinkError::StoreVersion {
@@ -99,7 +138,13 @@ impl HubTrust {
                 version: registry.version,
             });
         }
-        for hub in &registry.hubs {
+        for hub in &mut registry.hubs {
+            if hub.addresses.is_empty() {
+                hub.addresses.push(HubAddress {
+                    url: hub.url.clone(),
+                    kind: hub.url_kind.clone(),
+                });
+            }
             hub.identity
                 .verify()
                 .map_err(|_| LinkError::CorruptStore(HUBS_FILE))?;

@@ -17,7 +17,7 @@ use std::thread;
 
 use caudra_agent::worktree::Backend;
 use caudra_config::LinkService;
-use caudra_link::HubTrust;
+use caudra_link::{AddressKind, HubAddress, HubTrust};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{OpenSession, PermissionMode};
@@ -740,6 +740,11 @@ fn a_node_dials_its_hub_again_once_the_hub_restarts() {
         "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
         node.rig.hub.server.url().addr()
     );
+    pin.addresses = vec![HubAddress {
+        url: pin.url.clone(),
+        kind: AddressKind::Direct,
+    }];
+    pin.url_kind = AddressKind::Direct;
     trust.save(&pin).unwrap();
 
     node.rig.until_online(&node.id, true);

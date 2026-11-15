@@ -16,8 +16,8 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use yamux::{Config, Connection, Mode};
 
 use crate::{
-    CloseCode, LinkError, MAX_HANDSHAKE, MAX_PLAINTEXT, PIPE_CAPACITY, PublicIdentity, Result,
-    Session, WIRE_VERSION,
+    CloseCode, HubAddress, LinkError, MAX_HANDSHAKE, MAX_PLAINTEXT, PIPE_CAPACITY, PublicIdentity,
+    Result, Session, WIRE_VERSION,
     channel::{Channel, Closures, TrackedStream},
     clock::{Clock, Liveness, SystemClock},
     control::{
@@ -108,6 +108,7 @@ enum OpenResponse {
 pub type ChannelPolicy = Arc<dyn Fn(&OpenHeader) -> Result<()> + Send + Sync>;
 
 pub struct LinkOptions {
+    pub addresses: Vec<HubAddress>,
     pub hello: Hello,
     pub link_epoch: Counter,
     pub authorize: ChannelPolicy,
@@ -597,12 +598,15 @@ async fn negotiate(
         else {
             return Err(LinkError::Protocol("expected hello_ack"));
         };
-        if options.hello.negotiate(&hello, selected.link_epoch)? != selected {
+        let mut expected = options.hello.negotiate(&hello, selected.link_epoch)?;
+        expected.addresses.clone_from(&selected.addresses);
+        if expected != selected {
             return Err(LinkError::Closed(CloseCode::VersionMismatch));
         }
         selected
     } else {
-        let selected = options.hello.negotiate(&hello, options.link_epoch)?;
+        let mut selected = options.hello.negotiate(&hello, options.link_epoch)?;
+        selected.addresses.clone_from(&options.addresses);
         write_bytes(&mut stream, &Message::HelloAck(selected.clone()).encode()?).await?;
         selected
     };

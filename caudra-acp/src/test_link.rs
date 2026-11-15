@@ -70,6 +70,7 @@ pub(crate) struct MemoryLink {
 
 fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions {
     LinkOptions {
+        addresses: Vec::new(),
         hello: Hello {
             node_key: identity.ed25519_public.clone(),
             noise_key: identity.x25519_public.clone(),
@@ -119,6 +120,8 @@ impl MemoryLink {
             .save(&HubPin {
                 id: HUB.into(),
                 url: HUB_URL.into(),
+                url_kind: Default::default(),
+                addresses: Vec::new(),
                 label: HUB.into(),
                 identity: hub.public().clone(),
                 state: TrustState::Active,

@@ -10,7 +10,7 @@ use std::{
 use url::Url;
 
 use crate::{
-    LinkError, Result,
+    AddressKind, LinkError, Result,
     identity::{Locator, PublicKey, random_id},
 };
 
@@ -24,6 +24,7 @@ pub struct Invitation {
     pub hub: PublicKey,
     secret: [u8; 32],
     address: Url,
+    kind: AddressKind,
 }
 
 impl Invitation {
@@ -37,10 +38,11 @@ impl Invitation {
             hub,
             secret,
             address: Self::address(address)?,
+            kind: AddressKind::Direct,
         })
     }
 
-    fn address(mut address: Url) -> Result<Url> {
+    pub(crate) fn address(mut address: Url) -> Result<Url> {
         if !matches!(address.scheme(), "http" | "https" | "ws" | "wss")
             || !address.username().is_empty()
             || address.password().is_some()
@@ -75,6 +77,11 @@ impl Invitation {
                 return Err(LinkError::Invitation);
             }
         }
+        let kind = match fields.remove("via") {
+            None => AddressKind::Direct,
+            Some("connect") => AddressKind::Connect,
+            Some(_) => return Err(LinkError::Invitation),
+        };
         if fields.len() != 4 || fields.get("v") != Some(&"1") {
             return Err(LinkError::Invitation);
         }
@@ -87,26 +94,40 @@ impl Invitation {
             .map_err(|_| LinkError::Invitation)?
             .try_into()
             .map_err(|_| LinkError::Invitation)?;
+        let address = Self::address(address)?;
+        if kind == AddressKind::Connect && address.scheme() != "wss" {
+            return Err(LinkError::Invitation);
+        }
         Ok(Self {
             locator,
             hub,
             secret,
-            address: Self::address(address)?,
+            address,
+            kind,
         })
     }
 
     pub fn pairing_url(&self) -> String {
         format!(
-            "{}#v=1&id={}&secret={}&hub={}",
+            "{}#v=1&id={}&secret={}&hub={}{}",
             self.address,
             self.locator,
             BASE64_URL_SAFE_NO_PAD.encode(self.secret),
-            self.hub
+            self.hub,
+            if self.kind == AddressKind::Connect {
+                "&via=connect"
+            } else {
+                ""
+            }
         )
     }
 
     pub fn dial_address(&self) -> &Url {
         &self.address
+    }
+
+    pub fn kind(&self) -> &AddressKind {
+        &self.kind
     }
 
     pub fn psk(&self) -> Result<[u8; 32]> {

@@ -332,6 +332,7 @@ async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> Hub
     )
     .unwrap();
     let options = LinkOptions {
+        addresses: Vec::new(),
         hello: hub.hello.clone(),
         link_epoch: Counter(FIRST_EPOCH),
         authorize: Arc::new(|_| Ok(())),
