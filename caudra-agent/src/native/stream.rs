@@ -195,9 +195,13 @@ impl NativeEncoder {
     }
 
     fn boundary_frame(&self, snapshot: &SessionSnapshot) -> serde_json::Result<Vec<u8>> {
-        serde_json::to_vec(&WireBoundaryFrame {
+        let frame = WireBoundaryFrame {
             snapshot: WireSnapshot::new(snapshot, self.sections.host(), self.sections.tab()),
-        })
+        };
+        if let Some(buffers) = &self.buffers {
+            buffers.tell_snapshot(snapshot, &frame.snapshot.session);
+        }
+        serde_json::to_vec(&frame)
     }
 
     /// The frame a link installs `snapshot` from as it subscribes or resubscribes: a boundary

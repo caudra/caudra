@@ -332,9 +332,10 @@ impl NativeLink {
                     automations.snapshot_taken();
                     listings.sent = None;
                     transcripts.snapshot_taken();
+                    let frame = encoder.snapshot_frame(&snapshot);
+                    // After the frame, which tells the link of the running buffers it carries.
                     buffers.snapshot_taken(snapshot.sequence);
-                    encoder
-                        .snapshot_frame(&snapshot)
+                    frame
                         .and_then(raw)
                         .map(|snapshot| vec![WireChannelFrame::Snapshot(snapshot)])
                 } else {

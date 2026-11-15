@@ -33,7 +33,6 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
 use caudra_agent::session::control::{
     BEING_REMOVED, ClientState, ControlError, ControlReply, FORK_WHILE_CANCELLING, ForkInto,
@@ -43,6 +42,7 @@ use caudra_agent::session::control::{
 pub(crate) use caudra_agent::session::persist::session_has_content;
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
 use caudra_agent::session::scheduler::WakeSuppression;
+use caudra_agent::session::{RunningBuffers, SessionSnapshot};
 use caudra_agent::session_fork::{
     BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
 };
@@ -78,6 +78,7 @@ use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 /// Below this many restored subagents a resume never pays for a thread.
 const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
+const MAIN_CHAT: usize = 0;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = FORK_WHILE_CANCELLING;
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
@@ -1209,8 +1210,8 @@ impl App {
     }
 
     /// Reloads the tab once its session cut the events the tab fell too far behind on: the
-    /// transcript and each open task's from the session's live histories, then the questions
-    /// and permission prompts as `snapshot` has them.
+    /// transcript and each open task's from the session's live histories, then the live
+    /// buffers, questions and permission prompts as `snapshot` has them.
     pub(crate) fn reload_after_cut(&mut self, snapshot: &SessionSnapshot) -> Vec<Action> {
         self.update_record();
         let active_history = self.read_transcript();
@@ -1221,7 +1222,23 @@ impl App {
         self.reload_open_tasks(&decisions);
         self.sync_todo_panel();
         self.runtime_wakes.clone_from(&snapshot.state.wakes);
+        self.follow_running_buffers(&snapshot.state.running_buffers);
         self.reconcile_asks(&snapshot.state.pending_asks)
+    }
+
+    /// Shows each live buffer in `running` in the main chat or the task chat whose call
+    /// writes it. A call the chat no longer runs takes none.
+    fn follow_running_buffers(&mut self, running: &RunningBuffers) {
+        for envelope in running.envelopes() {
+            let chat = match &envelope.task {
+                Some(task) => self.chat_for_task(&task.task_id),
+                None => (envelope.subagent.is_none() && envelope.workflow.is_none())
+                    .then_some(MAIN_CHAT),
+            };
+            if let Some(chat) = chat {
+                let _ = self.chats[chat].handle_event(envelope.event, None);
+            }
+        }
     }
 
     /// Rebuilds the chat of each task still running from the transcript it commits to.

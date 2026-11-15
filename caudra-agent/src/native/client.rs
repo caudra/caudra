@@ -444,6 +444,9 @@ impl SessionCopy {
         let history = read_transcript(host.transcript, reader).await?;
         let sequence = session.sequence;
         let session = SessionSnapshot::from_wire(session)?;
+        for envelope in session.state.running_buffers.envelopes() {
+            self.buffers.follow(&envelope.event);
+        }
         let execution_mode = AgentMode::from_wire(host.execution_mode.clone())?;
         self.shares.history.store(Arc::new(history));
         self.shares
@@ -624,9 +627,10 @@ mod tests {
     use crate::native::report::WireStopLatch;
     use crate::native::snapshot::tests::{host_sections, tab_sections};
     use crate::native::stream::{BoundarySections, NativeEncoder};
+    use crate::native::{BufferFeed, RemoteClick};
     use crate::session::{NETWORK_BUDGET_BYTES, RemoteEvent, RemoteSubscription, SessionEvent};
     use crate::tools::NullProvider;
-    use crate::types::AgentEvent;
+    use crate::types::{AgentEvent, SharedBuf, SnapshotLine};
 
     const RUN: u64 = 3;
     const BOUNDARY_RUN: u64 = 9;
@@ -651,6 +655,11 @@ mod tests {
     const RUN_MODE_UNCOPIED: &str = "a copy must execute in the mode its host's run started in";
     const ADOPTION_UNCOPIED: &str =
         "a copy must put in force what its host adopted, and read settled after";
+    const CLICKED_ROW: usize = 2;
+    const RUNNING_UNCOPIED: &str = "a copy must hold the buffers its snapshot carried";
+    const RUNNING_STALE: &str = "a copy must take the updates of a buffer its snapshot carried";
+    const RUNNING_UNSERVED: &str =
+        "a copy must send the click of a buffer its snapshot carried to its host";
 
     struct Host {
         history: SharedHistory,
@@ -1111,6 +1120,79 @@ mod tests {
                 _ => false,
             },
             "{taken:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct Clicks(Mutex<Vec<(u64, usize)>>);
+
+    impl BufferHost for Clicks {
+        fn act(&self, buffer_id: u64, _: &str, row: usize) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((buffer_id, row));
+        }
+    }
+
+    /// FU-ATTACHBUFFERS: a copy opened while a buffer runs holds a copy of it, which takes the
+    /// buffer's later updates and sends its click to the host that serves the copy, as a copy
+    /// taken from the buffer's event does.
+    #[test]
+    fn a_copy_opened_while_a_buffer_runs_follows_it() {
+        let session = Session::new(false);
+        let buffer = Arc::new(SharedBuf::new());
+        buffer.set_click(Arc::new(()));
+        session.publish(AgentEvent::LiveToolBuf {
+            id: TOOL_ID.into(),
+            body: Arc::clone(&buffer),
+        });
+        let snapshot = session
+            .link
+            .encoder
+            .snapshot_frame(&session.hub.snapshot())
+            .unwrap();
+        let mut copy = future::block_on(SessionCopy::open(
+            &snapshot,
+            &session.link,
+            shown(),
+            PathLocks::fresh(),
+        ))
+        .unwrap();
+        let clicks = Arc::new(Clicks::default());
+        copy.serve_buffers(Arc::clone(&clicks) as Arc<dyn BufferHost>);
+        let mut feed = BufferFeed::resume(Arc::clone(&buffer), &buffer.project());
+
+        buffer.append(SnapshotLine::plain(SAID.into()));
+        let update = serde_json::to_vec(&feed.update().expect("the buffer moved")).unwrap();
+        future::block_on(copy.buffer(&update, &session.link)).unwrap();
+        let copied = copy
+            .events()
+            .snapshot()
+            .state
+            .running_buffers
+            .envelopes()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::LiveToolBuf { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect(RUNNING_UNCOPIED);
+        let clicked = copied
+            .click()
+            .and_then(|click| click.downcast::<RemoteClick>().ok())
+            .is_some_and(|click| click.click(CLICKED_ROW));
+
+        assert_eq!(copied.id(), buffer.id(), "{RUNNING_UNCOPIED}");
+        assert_eq!(
+            *copied.state().lines,
+            *buffer.state().lines,
+            "{RUNNING_STALE}"
+        );
+        assert!(clicked, "{RUNNING_UNSERVED}");
+        assert_eq!(
+            *clicks.0.lock().unwrap_or_else(PoisonError::into_inner),
+            [(buffer.id(), CLICKED_ROW)],
+            "{RUNNING_UNSERVED}"
         );
     }
 }

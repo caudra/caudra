@@ -9,6 +9,7 @@
 //! and the host runs it only for a buffer it sent that link ([`SentBuffers`]).
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,10 @@ use super::event::WireEvent;
 use super::frame::{NativeError, WireFrame};
 use super::payload::{WireAsideStepKind, WireSnapshotLine};
 use super::project::Project;
+use super::snapshot::{WireSessionSnapshot, carried_buffer};
 use super::unproject::FromWire;
 use crate::agent::aside::AsideStepKind;
-use crate::session::SequencedEnvelope;
+use crate::session::{SequencedEnvelope, SessionSnapshot};
 use crate::types::{AgentEvent, BufferState, ObserverId, SharedBuf, SnapshotLine};
 
 /// The action a buffer with a click handler offers.
@@ -191,6 +193,8 @@ impl BufferFeed {
 enum BufferNotice {
     /// The event carries the live buffer `feed` follows, which call `call_id` writes.
     Published { call_id: String, feed: BufferFeed },
+    /// A snapshot carries the live buffer `feed` follows, which call `call_id` still writes.
+    Carried { call_id: String, feed: BufferFeed },
     /// Call `call_id` settled and writes no buffer any more.
     Settled { call_id: String },
 }
@@ -220,6 +224,28 @@ impl BufferTap {
             },
         };
         let _ = self.0.send((event.sequence, notice));
+    }
+
+    /// Tells the link of each running buffer `sent`, the projection of `snapshot` that goes out,
+    /// carries, as the host still holds it.
+    pub(super) fn tell_snapshot(&self, snapshot: &SessionSnapshot, sent: &WireSessionSnapshot) {
+        for (call_id, projected) in sent.state.running_buffers.iter().filter_map(carried_buffer) {
+            let Some(buffer) = snapshot
+                .state
+                .running_buffers
+                .0
+                .iter()
+                .filter_map(|running| running.buffer.upgrade())
+                .find(|buffer| buffer.id() == projected.buffer_id)
+            else {
+                continue;
+            };
+            let notice = BufferNotice::Carried {
+                call_id: call_id.to_owned(),
+                feed: BufferFeed::resume(buffer, projected),
+            };
+            let _ = self.0.send((snapshot.sequence, notice));
+        }
     }
 }
 
@@ -301,19 +327,25 @@ impl LinkBuffers {
         let mut last = Vec::new();
         for notice in self.through(sequence) {
             match notice {
-                BufferNotice::Published { call_id, feed } => self.follow(call_id, feed),
+                BufferNotice::Published { call_id, feed }
+                | BufferNotice::Carried { call_id, feed } => self.follow(call_id, feed),
                 BufferNotice::Settled { call_id } => last.extend(self.release(&call_id)),
             }
         }
         last
     }
 
-    /// Takes the notices of the events a snapshot at `sequence` stands in for. The link never
-    /// writes those events, so it follows none of the buffers they carry.
+    /// Takes the notices of the events the snapshot at `sequence` the link just encoded stands
+    /// in for. The link never writes those events, so it follows only the buffers the snapshot
+    /// itself carries.
     pub fn snapshot_taken(&mut self, sequence: u64) {
         for notice in self.through(sequence) {
-            if let BufferNotice::Settled { call_id } = notice {
-                self.release(&call_id);
+            match notice {
+                BufferNotice::Published { .. } => {}
+                BufferNotice::Carried { call_id, feed } => self.follow(call_id, feed),
+                BufferNotice::Settled { call_id } => {
+                    self.release(&call_id);
+                }
             }
         }
     }
@@ -346,17 +378,15 @@ impl LinkBuffers {
         Timer::at(self.next_round).await;
     }
 
+    /// The notices up to `sequence`, in the order they came. A snapshot's come after those of
+    /// the events published once the link subscribed.
     fn through(&mut self, sequence: u64) -> Vec<BufferNotice> {
         self.unwritten.extend(self.notices.drain());
-        let due = self
-            .unwritten
-            .iter()
-            .take_while(|(at, _)| *at <= sequence)
-            .count();
-        self.unwritten
-            .drain(..due)
-            .map(|(_, notice)| notice)
-            .collect()
+        let (due, later): (VecDeque<_>, _) = mem::take(&mut self.unwritten)
+            .into_iter()
+            .partition(|(at, _)| *at <= sequence);
+        self.unwritten = later;
+        due.into_iter().map(|(_, notice)| notice).collect()
     }
 
     fn follow(&mut self, call_id: String, feed: BufferFeed) {
@@ -383,17 +413,22 @@ impl LinkBuffers {
     }
 }
 
-/// The live buffers a front end copied from its host by the host's ids, which the host's
-/// updates keep current until the call that writes each one settles.
+/// The live buffers a front end copied from its host by the host's ids, each held and kept
+/// current by the host's updates until the call that writes it settles, as the host's call holds
+/// its own.
 #[derive(Default)]
 pub(super) struct CopiedBuffers {
-    copies: HashMap<u64, (String, Weak<SharedBuf>)>,
+    copies: HashMap<u64, (String, Arc<SharedBuf>)>,
     host: Option<Arc<dyn BufferHost>>,
 }
 
 impl CopiedBuffers {
-    /// Sends the actions of every buffer copied from now on to `host`.
+    /// Sends the actions of every buffer the front end holds a copy of, and of every one it
+    /// copies from now on, to `host`.
     pub(super) fn serve(&mut self, host: Arc<dyn BufferHost>) {
+        for (_, copy) in self.copies.values() {
+            serve_click(copy, &host);
+        }
         self.host = Some(host);
     }
 
@@ -405,23 +440,16 @@ impl CopiedBuffers {
             }
             return;
         };
-        if let (Some(host), Some(click)) = (&self.host, body.click())
-            && let Ok(remote) = click.downcast::<RemoteClick>()
-        {
-            remote.serve(Arc::clone(host));
+        if let Some(host) = &self.host {
+            serve_click(body, host);
         }
-        self.copies.retain(|_, (_, copy)| copy.strong_count() > 0);
         self.copies
-            .insert(body.id(), (id.clone(), Arc::downgrade(body)));
+            .insert(body.id(), (id.clone(), Arc::clone(body)));
     }
 
     /// Applies `update` to the copy of the buffer it names, while the front end holds one.
     pub(super) fn apply(&self, update: WireBufferUpdate) -> Result<(), NativeError> {
-        let Some(copy) = self
-            .copies
-            .get(&update.buffer_id)
-            .and_then(|(_, copy)| copy.upgrade())
-        else {
+        let Some((_, copy)) = self.copies.get(&update.buffer_id) else {
             return Ok(());
         };
         match update.change {
@@ -431,6 +459,15 @@ impl CopiedBuffers {
             WireBufferChange::Replace { lines } => copy.set_lines(FromWire::from_wire(lines)?),
         }
         Ok(())
+    }
+}
+
+/// Has `host` run the click of `copy`, when it offers its host's.
+fn serve_click(copy: &SharedBuf, host: &Arc<dyn BufferHost>) {
+    if let Some(click) = copy.click()
+        && let Ok(remote) = click.downcast::<RemoteClick>()
+    {
+        remote.serve(Arc::clone(host));
     }
 }
 
@@ -476,6 +513,7 @@ mod tests {
     use super::*;
     use crate::agent::aside::AsideStep;
     use crate::native::event::tests::envelope;
+    use crate::session::SessionEvents;
     use crate::types::{SnapshotSpan, SpanStyle};
 
     const FIRST: &str = "first";
@@ -499,6 +537,9 @@ mod tests {
     const UNSENT_CLICKABLE: &str = "a link must never answer for a buffer it was not sent";
     const SENT_UNCLICKABLE: &str = "a link must answer for a live buffer it sent";
     const RELEASED_KEPT: &str = "a link must forget a buffer the host let go of";
+    const CARRIED_UNCLICKABLE: &str =
+        "a link must answer for a running buffer its snapshot carried";
+    const CARRIED_UNSTREAMED: &str = "a link must stream a running buffer its snapshot carried";
 
     fn live(buffer: &Arc<SharedBuf>) -> AgentEvent {
         AgentEvent::LiveToolBuf {
@@ -739,6 +780,30 @@ mod tests {
             buffers.sent().keys().copied().collect::<Vec<_>>(),
             [later.id()],
             "{RELEASED_KEPT}"
+        );
+    }
+
+    /// FU-ATTACHBUFFERS: a link follows each running buffer the snapshot it encoded carries,
+    /// and answers for it, though the events published once it subscribed told it of theirs
+    /// first.
+    #[test]
+    fn a_link_follows_the_running_buffers_its_snapshot_carried() {
+        let buffer = Arc::new(SharedBuf::new());
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        hub.publish(envelope(live(&buffer))).unwrap();
+        let snapshot = hub.snapshot();
+        let (tap, mut link) = LinkBuffers::new();
+        tell(&tap, snapshot.sequence + 1, abandoned());
+
+        tap.tell_snapshot(&snapshot, &snapshot.project());
+        link.snapshot_taken(snapshot.sequence);
+        buffer.append(line(FIRST));
+
+        assert!(link.sent().holds(buffer.id()), "{CARRIED_UNCLICKABLE}");
+        assert_eq!(
+            appended(link.updates().into_iter().next()),
+            [FIRST],
+            "{CARRIED_UNSTREAMED}"
         );
     }
 
