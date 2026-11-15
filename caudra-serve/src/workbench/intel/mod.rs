@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Path, Query, State};
 use axum::{Extension, Json};
-use caudra_code_intel::{Freshness, IntelError, RootHandle, hub};
+use caudra_code_intel::{Freshness, IndexState, IntelError, RootHandle, hub};
 use caudra_config::CodeIntelConfig;
 use caudra_files::fs::confined;
 use http::StatusCode;
@@ -231,16 +231,11 @@ pub(super) async fn query(
         .as_ref()
         .map(|connection| state.projects.intel.connection(connection, &id, &principal))
         .transpose()?;
-    let documents = match &connection {
-        Some(connection) => Some(connection.documents.lock().await),
-        None => None,
+    let freshness = if root.status().state == IndexState::Ready {
+        Freshness::Wait
+    } else {
+        Freshness::Latest
     };
-    let revision = query.path().and_then(|path| {
-        documents
-            .as_ref()?
-            .get(path)
-            .map(|document| document.revision)
-    });
     let answer = root
         .query(
             Request {
@@ -252,7 +247,7 @@ pub(super) async fn query(
                 },
                 query,
             },
-            Freshness::Wait,
+            freshness,
             deadline(),
         )
         .await
@@ -270,7 +265,7 @@ pub(super) async fn query(
     let exactness = exactness(&response);
     Ok(Json(Reply {
         epoch: parameters.connection,
-        revision,
+        revision: answer.revision,
         index_generation: answer.generation,
         provider: ProviderId::GRAPH,
         exactness,

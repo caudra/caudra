@@ -7,7 +7,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_code_intel::{Event, RootHandle};
 use futures_util::StreamExt;
 use http::StatusCode;
-use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use workcell_code_intel::{Capabilities, OverlayOwner, PositionEncoding};
@@ -33,10 +32,13 @@ const NOT_OPEN: &str = "Open the document before changing it";
 const INVALID_MESSAGE: &str = "Expected an open, change, close or resync message";
 const FRAME_LIMIT: &str = "The code intelligence snapshot exceeds the output frame limit";
 
-pub(super) struct Document {
-    pub revision: u64,
+struct Document {
+    revision: u64,
     bytes: usize,
 }
+
+/// What the socket has acknowledged, by path. Only the socket's own task reads it.
+type Documents = HashMap<String, Document>;
 
 pub(super) struct Connection {
     pub owner: OverlayOwner,
@@ -44,7 +46,6 @@ pub(super) struct Connection {
     pub worktree: String,
     pub root: RootHandle,
     pub closed: CancellationToken,
-    pub documents: Mutex<HashMap<String, Document>>,
 }
 
 struct Session<'a> {
@@ -91,7 +92,6 @@ pub(in crate::workbench) async fn serve(
         worktree: id.to_owned(),
         root,
         closed: closed.child_token(),
-        documents: Mutex::default(),
     });
     let session = Session {
         intel: &state.projects.intel,
@@ -118,6 +118,7 @@ pub(in crate::workbench) async fn serve(
     let Some(mut seq) = snapshot(socket, connection).await else {
         return;
     };
+    let mut documents = Documents::new();
     loop {
         tokio::select! {
             biased;
@@ -166,12 +167,13 @@ pub(in crate::workbench) async fn serve(
                     seq = latest;
                     continue;
                 }
-                match apply(state, connection, input).await {
+                let path = input.path().map(str::to_owned);
+                match apply(state, connection, &mut documents, input).await {
                     Ok(Some(ack)) => if !emit(socket, &ack).await { return; },
                     Ok(None) => (),
                     Err(error) => {
                         let fatal = error.status.is_server_error();
-                        if !emit_error(socket, error).await || fatal { return; }
+                        if !emit_refusal(socket, error, path).await || fatal { return; }
                     },
                 }
             }
@@ -207,6 +209,7 @@ async fn snapshot(socket: &mut Socket, connection: &Connection) -> Option<u64> {
 async fn apply(
     state: &Arc<NodeState>,
     connection: &Connection,
+    documents: &mut Documents,
     input: Input,
 ) -> Result<Option<Output>, ApiError> {
     let (path, change) = match input {
@@ -236,7 +239,6 @@ async fn apply(
         },
     )
     .await?;
-    let mut documents = connection.documents.lock().await;
     let Some((base, revision, text)) = change else {
         connection
             .root
@@ -283,6 +285,11 @@ async fn apply(
 }
 
 async fn emit_error(socket: &mut Socket, error: ApiError) -> bool {
+    emit_refusal(socket, error, None).await
+}
+
+/// Reports `error`, naming the document it refused when it concerns one.
+async fn emit_refusal(socket: &mut Socket, error: ApiError, path: Option<String>) -> bool {
     let code = match error.status {
         StatusCode::PAYLOAD_TOO_LARGE => "limitExceeded",
         StatusCode::FORBIDDEN => "invalidPath",
@@ -295,6 +302,7 @@ async fn emit_error(socket: &mut Socket, error: ApiError) -> bool {
         &Output::Error {
             code,
             message: error.message,
+            path,
         },
     )
     .await
@@ -308,6 +316,7 @@ async fn emit(socket: &mut Socket, output: &Output) -> bool {
         if let Ok(error) = serde_json::to_string(&Output::Error {
             code: "limitExceeded",
             message: FRAME_LIMIT.to_owned(),
+            path: None,
         }) {
             send(socket, Message::Text(error.into()), SEND_TIMEOUT).await;
         }

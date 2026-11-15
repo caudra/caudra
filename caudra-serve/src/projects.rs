@@ -26,6 +26,7 @@ use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
     self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
 };
+use caudra_code_intel::hub as code_intel_hub;
 use caudra_config::CodeIntelConfig;
 use caudra_files::fs::watch::{DirWatch, Heard};
 use caudra_files::scm::ops;
@@ -1859,6 +1860,9 @@ impl Projects {
         let removed = Removal::prepare(&self.backend, &request)
             .and_then(|(removal, _)| removal.run(&self.backend));
         self.changes.projects();
+        if removed.is_ok() {
+            code_intel_hub().forget(&request.root);
+        }
         if let Err(error) = removed {
             if request.root.is_dir()
                 && let Err(forgetting) =

@@ -27,6 +27,18 @@ pub(super) enum Input {
     Resync,
 }
 
+impl Input {
+    /// The document the message is about.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Open { path, .. } | Self::Change { path, .. } | Self::Close { path } => {
+                Some(path)
+            }
+            Self::Resync => None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum DiagnosticScope {
@@ -105,6 +117,9 @@ pub(super) enum Output {
     Error {
         code: &'static str,
         message: String,
+        /// The document whose open, change or close was refused; `None` for the connection.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     Resync,
 }

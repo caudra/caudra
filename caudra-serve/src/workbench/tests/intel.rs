@@ -1,7 +1,10 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::thread;
+use std::time::Instant;
 
+use caudra_code_intel::{IndexState, hub};
 use caudra_config::CodeIntelConfig;
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
@@ -14,6 +17,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use url::form_urlencoded;
+use workcell_code_intel::PositionEncoding;
 
 use super::{Fixture, REFUSED_SOCKET, SOCKET_DEADLINE, Socket, frame, socket, socket_request};
 use crate::workbench::intel::MAX_DOCUMENT_BYTES;
@@ -35,11 +39,27 @@ const OVERLAY: &str = "overlay";
 const LIMIT_EXCEEDED: &str = "limitExceeded";
 const REVISION_MISMATCH: &str = "revisionMismatch";
 const INVALID_PATH: &str = "invalidPath";
+const EVENTS: usize = 1024;
+const UNSUPPORTED: &str = "notes.txt";
+const CONCURRENT_QUERIES: usize = 8;
+const LAST_REVISION: u64 = 32;
 
 fn fixture() -> Fixture {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(SOURCE), DISK).unwrap();
     fixture
+}
+
+/// Waits for the first crawl, before which only per-file queries answer.
+fn crawled(fixture: &Fixture) {
+    let root = hub()
+        .root(fixture.root.path(), CodeIntelConfig::default().max_files)
+        .unwrap();
+    let events = root.subscribe(None, PositionEncoding::Utf16, EVENTS);
+    let deadline = Instant::now() + SOCKET_DEADLINE;
+    while root.status().state != IndexState::Ready {
+        events.recv_deadline(deadline).unwrap();
+    }
 }
 
 async fn input(socket: &mut Socket, input: Value) {
@@ -98,6 +118,7 @@ fn intel_upgrade_requires_ticket(_: ()) {
 #[test_case((); "intel_definition_hover_symbols_and_completion")]
 fn intel_queries_disk_with_utf16_positions(_: ()) {
     let fixture = fixture();
+    crawled(&fixture);
     let definition = fixture.json("intel/definition?path=main.rs&line=1&character=22");
     assert_eq!(definition["kind"], "definition");
     assert_eq!(definition["result"][0]["name"], "target");
@@ -125,7 +146,7 @@ fn intel_queries_disk_with_utf16_positions(_: ()) {
 fn intel_file_says_whether_it_can_be_analysed(path: &str, supported: bool, indexed: bool) {
     let fixture = fixture();
     fs::write(fixture.root.path().join("notes.unknown"), DISK).unwrap();
-    fixture.json("intel/workspace-symbols?query=");
+    crawled(&fixture);
     assert_eq!(
         fixture.json(&format!("intel/file?path={path}")),
         json!({"supported": supported, "indexed": indexed})
@@ -435,4 +456,74 @@ fn intel_closed_connections_cannot_be_queried(revoke: bool) {
             request.bearer_auth(&token)
         });
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
+
+#[test_case((); "intel_refusal_names_its_document")]
+fn intel_a_refused_document_is_named_and_the_connection_keeps_serving(_: ()) {
+    let fixture = fixture();
+    let ticket = fixture.ticket(INTEL);
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (mut socket, _) = connected(&fixture, &ticket).await;
+        input(
+            &mut socket,
+            json!({"op":"open", "path":UNSUPPORTED, "revision":1, "text":DISK}),
+        )
+        .await;
+        assert_eq!(until(&mut socket, ERROR).await["path"], UNSUPPORTED);
+        input(
+            &mut socket,
+            json!({"op":"open", "path":SOURCE, "revision":1, "text":DISK}),
+        )
+        .await;
+        assert_eq!(until(&mut socket, ACK).await["revision"], 1);
+    });
+}
+
+#[test_case((); "intel_query_beside_changes")]
+fn intel_a_query_never_holds_up_the_changes_of_its_connection(_: ()) {
+    let fixture = fixture();
+    crawled(&fixture);
+    let ticket = fixture.ticket(INTEL);
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (mut socket, ready) = runtime.block_on(async {
+        let (mut socket, ready) = connected(&fixture, &ticket).await;
+        input(
+            &mut socket,
+            json!({"op":"open", "path":SOURCE, "revision":1, "text":DRAFT}),
+        )
+        .await;
+        assert_eq!(until(&mut socket, ACK).await["revision"], 1);
+        (socket, ready)
+    });
+    let query = format!(
+        "intel/references?path={SOURCE}&line=0&character=4&includeDeclaration=true&connection={}",
+        ready["connection"].as_str().unwrap()
+    );
+    thread::scope(|scope| {
+        let replies = scope.spawn(|| {
+            (0..CONCURRENT_QUERIES)
+                .map(|_| fixture.json(&query)["revision"].as_u64().unwrap())
+                .collect::<Vec<u64>>()
+        });
+        runtime.block_on(async {
+            for revision in 2..=LAST_REVISION {
+                input(
+                    &mut socket,
+                    json!({"op":"change", "path":SOURCE, "baseRevision":revision - 1, "revision":revision, "text":format!("{DRAFT}// {revision}\n")}),
+                )
+                .await;
+            }
+            for revision in 2..=LAST_REVISION {
+                assert_eq!(until(&mut socket, ACK).await["revision"], revision);
+            }
+        });
+        let replies = replies.join().unwrap();
+        assert!(
+            replies
+                .iter()
+                .all(|revision| (1..=LAST_REVISION).contains(revision)),
+            "{replies:?}"
+        );
+    });
 }
