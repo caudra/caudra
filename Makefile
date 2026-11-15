@@ -162,6 +162,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-sweep-incremental.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
+	$(PYTHON) scripts/test-nextest.py
 	$(PYTHON) scripts/test-changed-tests.py
 	$(PYTHON) scripts/test-changed-lint.py
 	$(PYTHON) scripts/test-host-jobserver.py
