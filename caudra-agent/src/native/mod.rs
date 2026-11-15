@@ -108,8 +108,8 @@ mod unproject;
 
 pub use automations::{AutomationFeed, CopiedAutomations, WireAutomations, automation_section};
 pub use buffer::{
-    BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, WireBuffer,
-    WireBufferChange, WireBufferUpdate,
+    BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, SentBuffers,
+    WireBuffer, WireBufferChange, WireBufferUpdate,
 };
 pub use card::{
     WireAnswer, WireAnswerSheet, WireBatchProgress, WireBatchToolEntry, WireCodeCall,

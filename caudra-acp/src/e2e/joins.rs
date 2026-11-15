@@ -20,7 +20,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
 };
-use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
+use caudra_agent::types::{AgentEvent, BufferState, HOST_EVENT_RUN_ID, SharedBuf};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
 use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{AutomationEvent, AutomationState, PauseSource};
@@ -43,12 +43,12 @@ use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    BUFFER_ACTION_INTENT, HostLua, LinkControllers, NO_HOST_LUA, NativeLink, OperationId,
-    Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation, WireOutcome,
-    WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
+    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, NO_HOST_LUA, NativeLink,
+    OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation,
+    WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
 };
 use crate::owner::NativeAttachment;
-use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
+use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RUNS_CODE, RemotePolicy};
 use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
@@ -88,6 +88,8 @@ const TASK: &str = "toolu_absent";
 const CLICKED_BUFFER: u64 = 7;
 const CLICKED_ROW: usize = 3;
 const UNOFFERED_ACTION: &str = "unoffered";
+const BUFFER_CALL: &str = "toolu_buffer";
+const FOREIGN_CLICK_RAN: &str = "a link's click reached a buffer of another tab";
 const NO_AUTOMATIONS: &str = "the session runs automations";
 const MIRROR_UNSENT: &str = "a link's snapshot carries the mirror the host's runtime published";
 const BOOT_UNSENT: &str = "a link sends the mirror a runtime booting at the join published";
@@ -1025,6 +1027,7 @@ fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
         );
         let publication = publish(&host, session_of(&opener));
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        let _buffer = sent_live_buffer(&opener.reads.events, &mut hub);
 
         let clicked = ask(
             &mut hub,
@@ -1056,6 +1059,134 @@ fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
             matches!((&forked, adopted.as_slice()), (Ok(WireOutcome::Forked { session, .. }), [fork]) if session == fork),
             "{forked:?}"
         );
+    });
+}
+
+/// A live buffer [`CLICKED_BUFFER`], published by the session `events` belongs to. The caller
+/// holds it while it is live.
+fn live_buffer(events: &SessionEvents) -> Arc<SharedBuf> {
+    let buffer = Arc::new(SharedBuf::restored(CLICKED_BUFFER, BufferState::default()));
+    events
+        .sender(HOST_EVENT_RUN_ID)
+        .send(AgentEvent::LiveToolBuf {
+            id: BUFFER_CALL.into(),
+            body: Arc::clone(&buffer),
+        })
+        .unwrap();
+    buffer
+}
+
+/// [`live_buffer`], published once the link joined over `hub` subscribed, and read on `hub`
+/// once the link sent it.
+fn sent_live_buffer(events: &SessionEvents, hub: &mut Channel) -> Arc<SharedBuf> {
+    let WireChannelFrame::Snapshot(_) = next_frame(hub) else {
+        panic!("{SNAPSHOT_FIRST}");
+    };
+    let buffer = live_buffer(events);
+    loop {
+        if let WireChannelFrame::Frame(frame) = next_frame(hub)
+            && let Ok(frame) = serde_json::from_str::<WireFrame>(frame.get())
+            && matches!(frame.envelope.event, WireEvent::LiveToolBuf { .. })
+        {
+            return buffer;
+        }
+    }
+}
+
+/// R-CBUFFERCAP: a link clicks only a buffer its host sent it of the session it joined. The
+/// id of another tab's buffer, published or private, reaches no plugin, as an id the host
+/// never had does.
+#[test_case(true; "published")]
+#[test_case(false; "private")]
+fn a_link_never_clicks_another_tab_s_buffer(published: bool) {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let lua = Arc::new(TabLua::default());
+        let tab_params = || TabParams {
+            host_lua: Some(Arc::clone(&lua) as Arc<dyn HostLua>),
+            ..TabParams::default()
+        };
+        let opener = tab_asking(&host, &cwd, tab_params());
+        let other = tab_asking(&host, &cwd, tab_params());
+        let publications = [
+            Some(publish(&host, session_of(&opener))),
+            published.then(|| publish(&host, session_of(&other))),
+        ];
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        let _buffer = live_buffer(&other.reads.events);
+
+        let clicked = ask(
+            &mut hub,
+            1,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        drop((hub, running, publications));
+        if let Some(session) = other.session {
+            smol::block_on(session.close());
+        }
+        shut(host, opener);
+
+        assert_eq!(clicked, Ok(WireOutcome::Flag { value: false }));
+        assert!(locked(&lua.clicks).is_empty(), "{FOREIGN_CLICK_RAN}");
+    });
+}
+
+/// R-CBUFFERCAP: a click runs the host's plugin code, so it runs only for a link whose cap
+/// lets its sessions run shell commands unasked.
+#[test_case(PermissionMode::Ask, false; "ask")]
+#[test_case(PermissionMode::Auto, true; "auto")]
+fn a_link_s_click_runs_only_under_a_cap_that_runs_code(cap: PermissionMode, runs: bool) {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let lua = Arc::new(TabLua::default());
+        let opener = tab_asking(
+            &host,
+            &cwd,
+            TabParams {
+                host_lua: Some(Arc::clone(&lua) as Arc<dyn HostLua>),
+                ..TabParams::default()
+            },
+        );
+        opener.reads.permissions.set_session_mode(Some(cap.clone()));
+        let publication = publish(&host, session_of(&opener));
+        let (running, mut hub, _serving) =
+            joined_across_a_link(&host, &opener, Some(policy_capped_at(cap)));
+        let _buffer = sent_live_buffer(&opener.reads.events, &mut hub);
+
+        let clicked = ask(
+            &mut hub,
+            1,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        drop((hub, running, publication));
+        shut(host, opener);
+
+        let ran: &[(u64, usize)] = if runs {
+            &[(CLICKED_BUFFER, CLICKED_ROW)]
+        } else {
+            &[]
+        };
+        assert_eq!(*locked(&lua.clicks), ran);
+        let expected = if runs {
+            Ok(WireOutcome::Flag { value: true })
+        } else {
+            Err(WireControlError::Refused {
+                message: format!("{CLICK_BUFFER} {RUNS_CODE}"),
+            })
+        };
+        assert_eq!(clicked, expected);
     });
 }
 

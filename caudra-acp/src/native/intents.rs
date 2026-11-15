@@ -25,7 +25,7 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::thinking::StoredThinking;
 use smol::future;
 
-use super::host::{HostIntents, Resolving};
+use super::host::{CLICK_BUFFER, HostIntents, Resolving};
 use super::rpc::{WireDocument, WirePrompt, WireTransition};
 use crate::policy::PolicySource;
 use crate::session::LiveMode;
@@ -346,11 +346,16 @@ impl HostIntents for NodeIntents {
         }
     }
 
-    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool> {
-        match &self.session.lua {
-            Some(lua) if action == BUFFER_CLICK_ACTION => lua.click(buffer_id, row),
-            Some(_) => Box::pin(future::ready(Ok(false))),
-            None => without_lua(BUFFER_ACTION_INTENT),
+    fn buffer_action(&self, buffer: Option<u64>, action: &str, row: usize) -> Resolving<bool> {
+        let Some(lua) = &self.session.lua else {
+            return without_lua(BUFFER_ACTION_INTENT);
+        };
+        let Some(buffer_id) = buffer.filter(|_| action == BUFFER_CLICK_ACTION) else {
+            return Box::pin(future::ready(Ok(false)));
+        };
+        match self.admit_code(CLICK_BUFFER) {
+            Ok(()) => lua.click(buffer_id, row),
+            Err(refused) => Box::pin(future::ready(Err(refused))),
         }
     }
 

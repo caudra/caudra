@@ -91,6 +91,8 @@ pub const RUN_MCP_PROMPT: &str = "Running an MCP prompt on the host";
 /// What starts an MCP server's process on the host: turning it on, or connecting it again.
 pub const START_MCP_SERVER: &str = "Starting MCP server";
 pub const TRUST_MCP_SERVER: &str = "Trusting MCP server";
+/// What a buffer click does: it runs the code of the host's plugin that holds the buffer.
+pub const CLICK_BUFFER: &str = "Clicking a tool's buffer";
 /// What lets peers start the session's turns with no person reviewing their messages, held to
 /// the link's policy as a saved permission rule is: their messages run as prompts unasked.
 pub const ADMIT_PEERS_UNREVIEWED: &str = "Letting peers prompt the session unreviewed";
@@ -120,9 +122,10 @@ pub trait HostIntents: Send + Sync {
     fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
-    /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
-    /// such buffer or action.
-    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool>;
+    /// Runs `action` of the live buffer `buffer` names at `row`, held to the link's policy as
+    /// what runs code is. `None` when the link was never sent the buffer it named. False when
+    /// the host knows no such buffer or action.
+    fn buffer_action(&self, buffer: Option<u64>, action: &str, row: usize) -> Resolving<bool>;
     /// Hides the session from the host's other clients while `private`, else shows it again,
     /// once its lease records it.
     fn set_private(&self, private: bool) -> Resolving<()>;
@@ -143,6 +146,8 @@ pub trait ChunkSource: Send + Sync {
     fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>>;
     /// The session's peer registration as it stands.
     fn peer(&self) -> Option<PeerSession>;
+    /// Whether the link was sent the live buffer `buffer_id`, which the session still holds.
+    fn sent_buffer(&self, buffer_id: u64) -> bool;
 }
 
 /// What a query reads: what the session's runtime answers, or what the link reads of the
@@ -863,7 +868,8 @@ impl HostRpc {
                 action,
                 row,
             } => {
-                let value = resolved(self.intents.buffer_action(buffer_id, &action, row)).await?;
+                let buffer = self.chunks.sent_buffer(buffer_id).then_some(buffer_id);
+                let value = resolved(self.intents.buffer_action(buffer, &action, row)).await?;
                 Box::pin(future::ready(Ok(WireOutcome::Flag { value })))
             }
             WireOperation::ControllerHold { hold } => {
@@ -1966,8 +1972,8 @@ mod tests {
             ready(Err(NO_FORK.into()))
         }
 
-        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Resolving<bool> {
-            ready(Ok(buffer_id == KNOWN_BUFFER))
+        fn buffer_action(&self, buffer: Option<u64>, _: &str, _: usize) -> Resolving<bool> {
+            ready(Ok(buffer == Some(KNOWN_BUFFER)))
         }
 
         fn set_private(&self, _: bool) -> Resolving<()> {
@@ -2011,6 +2017,10 @@ mod tests {
 
         fn peer(&self) -> Option<PeerSession> {
             None
+        }
+
+        fn sent_buffer(&self, buffer_id: u64) -> bool {
+            buffer_id == KNOWN_BUFFER
         }
     }
 

@@ -15,9 +15,9 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, McpFeed,
-    NativeEncoder, PeerFeed, Project, TabReports, TabSections, TaskWatch, WireBufferUpdate,
-    WireHostSections, WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef,
-    read_frame, task_change, write_frame,
+    NativeEncoder, PeerFeed, Project, SentBuffers, TabReports, TabSections, TaskWatch,
+    WireBufferUpdate, WireHostSections, WireTabReportFrame, WireTabSections, WireTranscriptRef,
+    WireValueRef, read_frame, task_change, write_frame,
 };
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
@@ -233,6 +233,7 @@ impl NativeLink {
                 resources,
                 restored,
                 peer: peer_slot,
+                buffers: buffers.sent(),
             }),
         );
         let (requests, incoming) = flume::unbounded();
@@ -560,6 +561,7 @@ struct LinkChunks {
     resources: SessionResourceSlot,
     restored: RestoredInterruption,
     peer: PeerSlot,
+    buffers: SentBuffers,
 }
 
 impl ChunkSource for LinkChunks {
@@ -592,6 +594,10 @@ impl ChunkSource for LinkChunks {
 
     fn peer(&self) -> Option<PeerSession> {
         self.peer.current()
+    }
+
+    fn sent_buffer(&self, buffer_id: u64) -> bool {
+        self.buffers.holds(buffer_id)
     }
 }
 
