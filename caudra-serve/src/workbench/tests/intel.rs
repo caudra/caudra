@@ -41,6 +41,7 @@ const REVISION_MISMATCH: &str = "revisionMismatch";
 const INVALID_PATH: &str = "invalidPath";
 const EVENTS: usize = 1024;
 const UNSUPPORTED: &str = "notes.txt";
+const UNSUPPORTED_CODE: &str = "unsupported";
 const CONCURRENT_QUERIES: usize = 8;
 const LAST_REVISION: u64 = 32;
 
@@ -470,7 +471,9 @@ fn intel_a_refused_document_is_named_and_the_connection_keeps_serving(_: ()) {
             json!({"op":"open", "path":UNSUPPORTED, "revision":1, "text":DISK}),
         )
         .await;
-        assert_eq!(until(&mut socket, ERROR).await["path"], UNSUPPORTED);
+        let refusal = until(&mut socket, ERROR).await;
+        assert_eq!(refusal["path"], UNSUPPORTED);
+        assert_eq!(refusal["code"], UNSUPPORTED_CODE);
         input(
             &mut socket,
             json!({"op":"open", "path":SOURCE, "revision":1, "text":DISK}),

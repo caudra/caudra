@@ -294,6 +294,7 @@ async fn emit_refusal(socket: &mut Socket, error: ApiError, path: Option<String>
         StatusCode::PAYLOAD_TOO_LARGE => "limitExceeded",
         StatusCode::FORBIDDEN => "invalidPath",
         StatusCode::CONFLICT => "revisionMismatch",
+        StatusCode::UNPROCESSABLE_ENTITY => "unsupported",
         StatusCode::BAD_REQUEST => "invalidMessage",
         _ => "unavailable",
     };

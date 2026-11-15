@@ -14,8 +14,8 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use workcell_code_intel::{
-    Exactness, Position, PositionEncoding, ProviderId, Query as IntelQuery, QueryContext, Request,
-    Response, language_of,
+    Exactness, IndexError, Position, PositionEncoding, ProviderId, Query as IntelQuery,
+    QueryContext, Request, Response, language_of,
 };
 
 use super::{Access, ApiError, run};
@@ -84,6 +84,10 @@ fn deadline() -> Instant {
 fn failure(error: IntelError) -> ApiError {
     let status = match error {
         IntelError::Path { .. } => StatusCode::FORBIDDEN,
+        IntelError::Index(
+            IndexError::UnsupportedLanguage { .. } | IndexError::Unparseable { .. },
+        ) => StatusCode::UNPROCESSABLE_ENTITY,
+        IntelError::Index(IndexError::Oversize { .. }) => StatusCode::PAYLOAD_TOO_LARGE,
         IntelError::Index(_) => StatusCode::CONFLICT,
         IntelError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
