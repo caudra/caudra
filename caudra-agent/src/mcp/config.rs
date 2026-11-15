@@ -32,16 +32,19 @@ pub const HTTP_TRANSPORT: &str = "http";
 pub const UNKNOWN_TRANSPORT: &str = "unknown";
 /// What a review shows in place of a credential.
 const REDACTED: &str = "REDACTED";
-/// The words that mark a flag, or the name before an argument's `=`, as naming a secret,
-/// matched in its lowercase with `_` read as `-`.
-const SECRET_WORDS: [&str; 7] = [
+/// The words that mark a flag, the name before an argument's `=`, or a header's name as naming
+/// a secret. Each is matched as a substring of the name in lowercase, with `_` read as `-` and
+/// a `-` added at each end, so a word written between hyphens matches only a whole word.
+const SECRET_WORDS: [&str; 9] = [
     "token",
     "secret",
     "password",
     "passwd",
-    "api-key",
     "apikey",
     "credential",
+    "auth",
+    "bearer",
+    "-key-",
 ];
 
 #[derive(Debug, Clone)]
@@ -593,9 +596,9 @@ fn redacted_url(mut url: Url) -> String {
 }
 
 /// `command` for whoever reads a server's command without running it: the program and plain
-/// arguments as they are, the value after a flag with a secret-like name, or after the `=` of
-/// an argument whose name is secret-like, redacted, and every URL argument as
-/// [`safe_review_url`] leaves it.
+/// arguments as they are, the value after a flag with a secret-like name, after the `=` of an
+/// argument whose name is secret-like, or after the `:` of a `Name: value` header whose name
+/// is secret-like, redacted, and every URL argument as [`safe_review_url`] leaves it.
 pub(crate) fn safe_review_command(command: &[String]) -> Vec<String> {
     let mut secret_next = false;
     command
@@ -608,14 +611,14 @@ pub(crate) fn safe_review_command(command: &[String]) -> Vec<String> {
             if mem::take(&mut secret_next) {
                 return REDACTED.into();
             }
-            if let Some(url) = host_url(argument) {
-                return redacted_url(url);
+            if let Some(redacted) = redacted_value(argument) {
+                return redacted;
             }
             if let Some((name, value)) = argument.split_once('=') {
                 let value = if secret_like(name) {
                     REDACTED.into()
                 } else {
-                    host_url(value).map_or_else(|| value.to_owned(), redacted_url)
+                    redacted_value(value).unwrap_or_else(|| value.to_owned())
                 };
                 return format!("{name}={value}");
             }
@@ -625,14 +628,30 @@ pub(crate) fn safe_review_command(command: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `value` with its secret redacted, when it is a URL or a header with a secret-like name.
+fn redacted_value(value: &str) -> Option<String> {
+    if let Some(url) = host_url(value) {
+        return Some(redacted_url(url));
+    }
+    let (name, rest) = value.split_once(':')?;
+    let header_name = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    (header_name && secret_like(name)).then(|| {
+        let spacing = &rest[..rest.len() - rest.trim_start().len()];
+        format!("{name}:{spacing}{REDACTED}")
+    })
+}
+
 /// `argument` as a URL, when it names a host a credential could be for.
 fn host_url(argument: &str) -> Option<Url> {
     Url::parse(argument).ok().filter(Url::has_host)
 }
 
-/// Whether `name`, a flag or the part of an argument before its `=`, names a secret.
+/// Whether `name`, a flag, the part of an argument before its `=`, or a header's name, names
+/// a secret.
 fn secret_like(name: &str) -> bool {
-    let name = name.to_ascii_lowercase().replace('_', "-");
+    let name = format!("-{}-", name.to_ascii_lowercase().replace('_', "-"));
     SECRET_WORDS.iter().any(|word| name.contains(word))
 }
 

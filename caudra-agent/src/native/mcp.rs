@@ -628,7 +628,14 @@ mod tests {
     #[test_case(&["GITHUB_TOKEN=abc123"], &["GITHUB_TOKEN=REDACTED"] ; "secret_named_pair")]
     #[test_case(&[CREDENTIAL_URL], &[REDACTED_URL] ; "url")]
     #[test_case(&[CREDENTIAL_PAIR], &[REDACTED_PAIR] ; "url_in_a_pair")]
+    #[test_case(&["--password=user:hunter2"], &["--password=REDACTED"] ; "secret_pair_with_a_colon")]
+    #[test_case(&["mcp-remote", "https://mcp.example.com/sse", "--header", "Authorization: Bearer abc123"], &["mcp-remote", "https://mcp.example.com/sse", "--header", "Authorization: REDACTED"] ; "header_flag_then_header")]
+    #[test_case(&["-H", "Authorization:Bearer abc123"], &["-H", "Authorization:REDACTED"] ; "short_header_flag")]
+    #[test_case(&["--header=X-Api-Key: abc123"], &["--header=X-Api-Key: REDACTED"] ; "header_flag_equals_header")]
+    #[test_case(&["--key", "abc123"], &["--key", "REDACTED"] ; "bare_key")]
+    #[test_case(&["--bearer", "abc123"], &["--bearer", "REDACTED"] ; "bearer_flag")]
     #[test_case(&["serve", "--port", "8080", "--mode=fast", "-v"], &["serve", "--port", "8080", "--mode=fast", "-v"] ; "plain")]
+    #[test_case(&["--keyboard", "dvorak", "--monkey", "patch", "-H", "Accept: text/plain"], &["--keyboard", "dvorak", "--monkey", "patch", "-H", "Accept: text/plain"] ; "plain_key_like_words_and_header")]
     fn a_link_never_hears_the_secrets_in_a_servers_command(arguments: &[&str], sent: &[&str]) {
         let command: Vec<String> = iter::once(PROGRAM)
             .chain(arguments.iter().copied())
