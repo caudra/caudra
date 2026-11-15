@@ -95,8 +95,8 @@ use crate::session::turn::{
 };
 use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PlanEntry, PreparedTurn};
 use crate::session::{
-    Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, SaveResponder,
-    Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
+    Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, RunningBuffers,
+    SaveResponder, Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
     SessionResourceSlot, SessionRuntimes, SessionSelection, SessionSidecars, SessionSnapshot,
     SessionState, SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
 };
@@ -541,6 +541,7 @@ pub(super) async fn spawn_prepared_session(
             autopilot: autopilot.as_ref().and_then(AutopilotHandle::engagement),
             plan: None,
             pending_asks: Vec::new(),
+            running_buffers: RunningBuffers::default(),
             asides: Vec::new(),
             wakes: held_wakes.clone(),
         }),

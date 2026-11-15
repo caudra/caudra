@@ -8,13 +8,15 @@
 //! its revision, and takes the rest from the next boundary.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::PermissionMode;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 #[cfg(test)]
 use strum::VariantNames;
 
+use super::buffer::WireBuffer;
 use super::event::{WireEnvelope, WireEvent};
 use super::frame::NativeError;
 use super::host::WireHostSections;
@@ -29,11 +31,16 @@ use crate::editable_queue::QueueItemId;
 use crate::session::control::{
     QueueAttachments, QueueEntrySnapshot, QueueLane, QueueListing, QueuedMode,
 };
-use crate::session::{OpenAside, PendingAsk, RunBoundary, SessionSnapshot, SessionState};
+use crate::session::{
+    HeldBuffer, OpenAside, PendingAsk, RunBoundary, RunningBuffer, RunningBuffers, SessionSnapshot,
+    SessionState,
+};
 use crate::task_guidance::{TaskGuidance, TaskGuidanceListing};
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{Envelope, LEARNING_EVENT_RUN_ID};
 use crate::{PromptAdmission, QueueDelivery, SteeringQueueEntry};
+
+const NOT_A_BUFFER: &str = "a running buffer's event carries no live buffer";
 
 impl Project for Envelope {
     type Wire = WireEnvelope;
@@ -69,6 +76,33 @@ wire_struct!(
         envelope: WireEnvelope,
     }
 );
+
+/// The events that carried the buffers the hub's calls still write, each with the buffer as it
+/// stands, leaving out one nothing holds any more.
+impl Project for RunningBuffers {
+    type Wire = Vec<WireEnvelope>;
+
+    fn project(&self) -> Vec<WireEnvelope> {
+        self.envelopes()
+            .map(|envelope| envelope.project())
+            .collect()
+    }
+}
+
+/// A front end holds each copy until the call that writes it settles.
+impl FromWire for RunningBuffers {
+    fn from_wire(wire: Vec<WireEnvelope>) -> Result<Self, NativeError> {
+        wire.into_iter()
+            .map(|envelope| {
+                RunningBuffer::carried(&Envelope::from_wire(envelope)?, |body| {
+                    HeldBuffer::Copied(Arc::clone(body))
+                })
+                .ok_or_else(|| NativeError::Malformed(de::Error::custom(NOT_A_BUFFER)))
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
 
 wire_struct!(
     /// The event that last ended the main agent's run or started its next from the queue.
@@ -217,6 +251,8 @@ wire_struct!(WireSessionState from SessionState {
     autopilot: Option<u32>,
     plan: Option<PlanWriteResult>,
     pending_asks: Vec<WirePendingAsk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    running_buffers: Vec<WireEnvelope>,
     asides: Vec<WireOpenAside>,
     #[serde(default, skip_serializing_if = "WireWakeSuppression::is_free")]
     wakes: WireWakeSuppression,
@@ -298,6 +334,14 @@ pub struct WireBoundaryFrame {
     pub snapshot: WireSnapshot,
 }
 
+/// The live buffer `envelope` carries with the call that writes it, `None` for any other event.
+pub(super) fn carried_buffer(envelope: &WireEnvelope) -> Option<(&str, &WireBuffer)> {
+    match &envelope.event {
+        WireEvent::LiveToolBuf { id, buffer } => Some((id, buffer)),
+        _ => None,
+    }
+}
+
 fn marks_run_boundary(event: &WireEvent) -> bool {
     matches!(
         event,
@@ -311,6 +355,7 @@ fn marks_run_boundary(event: &WireEvent) -> bool {
 impl WireSessionState {
     fn observe(&mut self, envelope: &WireEnvelope) {
         let main = envelope.subagent.is_none() && envelope.task.is_none();
+        self.follow_buffer(envelope);
         match &envelope.event {
             WireEvent::SessionState(change) => self.apply(change),
             WireEvent::SessionTitle {
@@ -374,6 +419,25 @@ impl WireSessionState {
         }
     }
 
+    fn follow_buffer(&mut self, envelope: &WireEnvelope) {
+        let settled = match &envelope.event {
+            WireEvent::LiveToolBuf { buffer, .. } => {
+                self.running_buffers.retain(|running| {
+                    carried_buffer(running).map(|(_, carried)| carried.buffer_id)
+                        != Some(buffer.buffer_id)
+                });
+                self.running_buffers.push(envelope.clone());
+                return;
+            }
+            WireEvent::ToolDone(done) => &done.id,
+            WireEvent::ToolAbandoned { id, .. } => id,
+            _ => return,
+        };
+        self.running_buffers.retain(|running| {
+            carried_buffer(running).map(|(call_id, _)| call_id) != Some(settled.as_str())
+        });
+    }
+
     fn follow_aside(&mut self, aside: &WireAsideEvent) {
         let WireAsideEvent {
             aside_id,
@@ -407,6 +471,7 @@ impl WireSessionState {
 pub(crate) mod tests {
     use std::iter;
 
+    use caudra_storage::tool_calls::AbandonReason;
     use serde_json::Value;
     use test_case::test_case;
 
@@ -422,7 +487,7 @@ pub(crate) mod tests {
         SessionEvent, SessionEvents, SessionGoal, SessionSelection, SessionStateChange,
     };
     use crate::tools::native::plan::PlanTarget;
-    use crate::types::{AgentEvent, AutopilotEvent, DoneReason, QuestionEvent};
+    use crate::types::{AgentEvent, AutopilotEvent, DoneReason, QuestionEvent, SharedBuf};
 
     const FIRST_RUN: u64 = 3;
     const NEXT_RUN: u64 = 4;
@@ -451,6 +516,10 @@ pub(crate) mod tests {
     const BOUNDARY_RUN: u64 = 20;
     const FIRST_CWD: &str = "/projects/main";
     const MOVED_TO: &str = "/projects/moved";
+    const FIRST_CALL: &str = "toolu_first";
+    const SECOND_CALL: &str = "toolu_second";
+    const LATER_CALL: &str = "toolu_later";
+    const RUNNING_SECTION: &str = "/state/running_buffers";
 
     fn published(run_id: u64, event: AgentEvent) -> Envelope {
         Envelope {
@@ -817,6 +886,58 @@ pub(crate) mod tests {
             json(&mirror.session).pointer(section),
             taken.pointer(section),
             "{BOUNDARY_LOST}"
+        );
+    }
+
+    fn live(call_id: &str, buffer: &Arc<SharedBuf>) -> Envelope {
+        published(
+            FIRST_RUN,
+            AgentEvent::LiveToolBuf {
+                id: call_id.to_owned(),
+                body: Arc::clone(buffer),
+            },
+        )
+    }
+
+    /// FU-ATTACHBUFFERS: a front end folds the buffers calls start and settle after its
+    /// snapshot as the hub folds them into its own.
+    #[test]
+    fn a_snapshot_folds_running_buffers_as_the_hub_does() {
+        let buffers = [(); 3].map(|()| Arc::new(SharedBuf::new()));
+        let hub = SessionEvents::new(SessionSnapshot {
+            first_run_id: FIRST_RUN,
+            run_id: FIRST_RUN,
+            ..SessionSnapshot::default()
+        });
+        hub.publish(live(FIRST_CALL, &buffers[0])).unwrap();
+        hub.publish(live(SECOND_CALL, &buffers[1])).unwrap();
+        let attached = hub.subscribe();
+        hub.publish(published(
+            FIRST_RUN,
+            AgentEvent::ToolAbandoned {
+                id: FIRST_CALL.to_owned(),
+                reason: AbandonReason::TurnEnded,
+                finished: false,
+            },
+        ))
+        .unwrap();
+        hub.publish(live(LATER_CALL, &buffers[2])).unwrap();
+        let mut folded = attached.snapshot.project();
+        let at_attach = json(&folded);
+        while let Ok(event) = attached.try_recv_sequenced() {
+            folded.observe(event.sequence, &event.envelope.project());
+        }
+        let taken = json(&hub.snapshot().project());
+
+        assert_ne!(
+            at_attach.pointer(RUNNING_SECTION),
+            taken.pointer(RUNNING_SECTION),
+            "{SECTION_UNCHANGED}"
+        );
+        assert_eq!(
+            json(&folded).pointer(RUNNING_SECTION),
+            taken.pointer(RUNNING_SECTION),
+            "{FOLD_DIVERGED}"
         );
     }
 

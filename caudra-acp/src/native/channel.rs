@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
+use std::mem;
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::GoalHandle;
@@ -15,9 +16,10 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, McpFeed,
-    NativeEncoder, PeerFeed, SentBuffers, TabReports, TabSections, TaskWatch, WireBufferUpdate,
-    WireHostSections, WireQueueFrame, WireTabReportFrame, WireTabSections, WireTranscriptRef,
-    WireValueRef, read_frame, task_change, write_frame,
+    NATIVE_CHANNEL_FRAME_BYTES, NATIVE_FRAME_BYTES, NativeEncoder, PeerFeed, SentBuffers,
+    TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections, WireQueueFrame,
+    WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef, frame_chunks, read_frame,
+    task_change, write_frame,
 };
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
@@ -40,9 +42,10 @@ use smol::io::{AsyncRead, AsyncWrite};
 #[cfg(test)]
 use strum::VariantNames;
 
+use super::backlog::reply_bytes;
 use super::host::{ChunkSource, HostRpc, OperationRegistry};
 use super::intents::NodeIntents;
-use super::rpc::{WireChunk, WireControlError, WireOutcome, WireRead, WireReply, WireRequest};
+use super::rpc::{WireChunk, WireOutcome, WireRead, WireReply, WireRequest};
 use crate::locked;
 use crate::owner::{NativeAttachment, NativeReads};
 use crate::policy::PolicySource;
@@ -55,6 +58,9 @@ pub(crate) const COPY_NOT_SERVED: &str =
 /// The first run a tab numbers: one that takes a session up starts counting past its current
 /// run, which before the session ran any is 0.
 const FIRST_TAB_RUN: u64 = 1;
+/// What a reply frame takes around the reply's own JSON.
+const REPLY_FRAME_BYTES: usize = r#"{"reply":}"#.len();
+const REPLY_PARTS_OVERRUN: &str = "a reply's pieces ran past the length they named";
 
 /// One frame the host sends a native client.
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,7 +72,12 @@ pub enum WireChannelFrame {
     Snapshot(Box<RawValue>),
     /// One of the session's events, as its native frame.
     Frame(Box<RawValue>),
+    /// The answer to one of the client's requests, when its frame fits [`NATIVE_FRAME_BYTES`].
     Reply(WireReply),
+    /// A piece of an answer whose frame would be over [`NATIVE_FRAME_BYTES`]. The pieces of one
+    /// answer go out back to back, and the client reads them as a [`WireReply`] once it holds
+    /// all of them.
+    ReplyPart(WireReplyPart),
     /// What the session's runtime reported to the tab that shows it.
     Report(WireTabReportFrame),
     /// The session's goal and autopilot, each time either changed since the link last sent
@@ -99,6 +110,50 @@ pub enum WireChannelFrame {
     /// [`WirePeerFrame`](caudra_agent::native::WirePeerFrame) frame. A session that never
     /// registered sends none.
     Peer(Box<RawValue>),
+}
+
+/// A piece of a reply's JSON, which takes `length` bytes whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireReplyPart {
+    pub length: usize,
+    pub text: String,
+}
+
+/// The pieces of the reply a client is reading, joined as they come.
+#[derive(Default)]
+pub(super) struct ReplyParts(String);
+
+impl ReplyParts {
+    /// The reply `part` completes, or `None` while pieces of it are still to come. A reply
+    /// longer than a frame may be, or pieces past the length they named, fail the channel.
+    pub(super) fn join(&mut self, part: WireReplyPart) -> io::Result<Option<WireReply>> {
+        let WireReplyPart { length, text } = part;
+        if length > NATIVE_CHANNEL_FRAME_BYTES || self.0.len() + text.len() > length {
+            return Err(io::Error::new(ErrorKind::InvalidData, REPLY_PARTS_OVERRUN));
+        }
+        self.0.push_str(&text);
+        if self.0.len() < length {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(&mem::take(&mut self.0))?))
+    }
+}
+
+/// The frames `reply`, whose JSON takes `length` bytes, goes out in: one reply frame when it
+/// fits [`NATIVE_FRAME_BYTES`], else its JSON in pieces that each fit.
+pub(super) fn reply_frames(reply: WireReply, length: usize) -> io::Result<Vec<WireChannelFrame>> {
+    if length + REPLY_FRAME_BYTES <= NATIVE_FRAME_BYTES {
+        return Ok(vec![WireChannelFrame::Reply(reply)]);
+    }
+    let json = serde_json::to_string(&reply)?;
+    Ok(frame_chunks(&json)
+        .map(|text| {
+            WireChannelFrame::ReplyPart(WireReplyPart {
+                length,
+                text: text.to_owned(),
+            })
+        })
+        .collect())
 }
 
 /// The controllers a host's hubs name, each with one id and one record of its operations
@@ -244,9 +299,8 @@ impl NativeLink {
             }),
             task_guidance,
         );
-        let (requests, incoming) = flume::unbounded();
+        let (requests, incoming) = flume::bounded(0);
         let (replies, answered) = flume::unbounded();
-        let refusals = replies.clone();
         let reading = async move {
             loop {
                 let request = match read_frame::<WireRequest>(&mut input).await {
@@ -257,12 +311,7 @@ impl NativeLink {
                         return;
                     }
                 };
-                if let Err(message) = admitted(policy.as_ref(), &permissions) {
-                    let _ = refusals.send(WireReply {
-                        op: request.op,
-                        result: Err(WireControlError::Refused { message }),
-                    });
-                } else if requests.send(request).is_err() {
+                if requests.send_async(request).await.is_err() {
                     return;
                 }
             }
@@ -274,6 +323,7 @@ impl NativeLink {
             let mut task_wakes = tasks.wakes();
             let queue_wakes = listings.wakes();
             loop {
+                let mut replied = 0;
                 let frames = if let Some(snapshot) = snapshot.take() {
                     // Taken before the snapshot reads them, so a change made in between still
                     // goes out after it.
@@ -282,9 +332,10 @@ impl NativeLink {
                     automations.snapshot_taken();
                     listings.sent = None;
                     transcripts.snapshot_taken();
+                    let frame = encoder.snapshot_frame(&snapshot);
+                    // After the frame, which tells the link of the running buffers it carries.
                     buffers.snapshot_taken(snapshot.sequence);
-                    encoder
-                        .snapshot_frame(&snapshot)
+                    frame
                         .and_then(raw)
                         .map(|snapshot| vec![WireChannelFrame::Snapshot(snapshot)])
                 } else {
@@ -359,7 +410,8 @@ impl NativeLink {
                         }
                         Downstream::Reply(Ok(reply)) => {
                             listings.heard(&reply);
-                            Ok(vec![WireChannelFrame::Reply(reply)])
+                            replied = reply_bytes(&reply);
+                            reply_frames(reply, replied)
                         }
                         Downstream::Reports(frames) => {
                             Ok(frames.into_iter().map(WireChannelFrame::Report).collect())
@@ -396,9 +448,13 @@ impl NativeLink {
                     tracing::debug!(%error, "a native channel stopped taking frames");
                     return;
                 }
+                rpc.written(replied);
             }
         };
-        future::zip(future::or(reading, writing), rpc.serve(incoming, replies)).await;
+        let serving = rpc.serve(incoming, replies, || {
+            admitted(policy.as_ref(), &permissions)
+        });
+        future::zip(future::or(reading, writing), serving).await;
     }
 }
 

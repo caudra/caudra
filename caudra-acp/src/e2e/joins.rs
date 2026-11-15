@@ -20,7 +20,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
 };
-use caudra_agent::types::{AgentEvent, BufferState, HOST_EVENT_RUN_ID, SharedBuf};
+use caudra_agent::types::{AgentEvent, BufferState, HOST_EVENT_RUN_ID, SharedBuf, SnapshotLine};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
 use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{AutomationEvent, AutomationState, PauseSource};
@@ -30,6 +30,7 @@ use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
+use caudra_storage::tool_calls::AbandonReason;
 use flume::{Receiver, Sender};
 use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
@@ -43,9 +44,9 @@ use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, NO_HOST_LUA, NativeLink,
-    OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation,
-    WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
+    BUFFER_ACTION_INTENT, CLICK_BUFFER, HostLua, LinkControllers, LinkLimits, NO_HOST_LUA,
+    NativeLink, OperationId, Resolving, WireChannelFrame, WireChunk, WireControlError,
+    WireOperation, WireOutcome, WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RUNS_CODE, RemotePolicy};
@@ -90,6 +91,10 @@ const CLICKED_ROW: usize = 3;
 const UNOFFERED_ACTION: &str = "unoffered";
 const BUFFER_CALL: &str = "toolu_buffer";
 const FOREIGN_CLICK_RAN: &str = "a link's click reached a buffer of another tab";
+const RUNNING_UNSENT: &str =
+    "a link's snapshot carries the buffers the session's calls still write";
+const RUNNING_UNCLICKED: &str = "a link clicks a running buffer its snapshot carried";
+const RUNNING_UNSTREAMED: &str = "a link streams a running buffer its snapshot carried";
 const NO_AUTOMATIONS: &str = "the session runs automations";
 const MIRROR_UNSENT: &str = "a link's snapshot carries the mirror the host's runtime published";
 const BOOT_UNSENT: &str = "a link sends the mirror a runtime booting at the join published";
@@ -752,6 +757,39 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
     });
 }
 
+/// FU-NATIVEBOUNDS: the link lets go of each reply's bytes once it wrote them, so a client
+/// that reads more replies than the link's budget holds is never stopped by it.
+#[test]
+fn a_client_reads_more_replies_than_its_links_budget_holds() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+        let large = STREAMED.repeat(LinkLimits::default().reply_bytes / STREAMED.len() + 1);
+
+        say(&events, &large);
+        let held = loop {
+            if let WireChannelFrame::Frame(held) = next_frame(&mut hub) {
+                break held;
+            }
+        };
+        let WireFrameRef { frame: reference } = serde_json::from_str(held.get()).unwrap();
+        let read = read_held(&mut hub, 1, &reference);
+        drop((hub, running));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        let read: WireFrame = serde_json::from_str(&read).unwrap();
+        assert!(
+            matches!(&read.envelope.event, WireEvent::TextDelta { text } if *text == large),
+            "{RELEASED_EARLY}"
+        );
+    });
+}
+
 /// What `hub` reads next past the goal, task and automation frames a write carries along.
 fn past_mirrors(hub: &mut Channel) -> WireChannelFrame {
     loop {
@@ -1188,6 +1226,91 @@ fn a_link_s_click_runs_only_under_a_cap_that_runs_code(cap: PermissionMode, runs
             })
         };
         assert_eq!(clicked, expected);
+    });
+}
+
+/// FU-ATTACHBUFFERS: a link that joins while a buffer runs follows it from its snapshot, as one
+/// that heard the buffer's event does: the buffer's next lines reach the client before its call
+/// settles, and an Auto link's click runs the host's callback.
+#[test]
+fn a_link_joined_while_a_buffer_runs_streams_and_clicks_it() {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let lua = Arc::new(TabLua::default());
+        let opener = tab_asking(
+            &host,
+            &cwd,
+            TabParams {
+                host_lua: Some(Arc::clone(&lua) as Arc<dyn HostLua>),
+                ..TabParams::default()
+            },
+        );
+        opener
+            .reads
+            .permissions
+            .set_session_mode(Some(PermissionMode::Auto));
+        let publication = publish(&host, session_of(&opener));
+        let buffer = live_buffer(&opener.reads.events);
+        let (running, mut hub, _serving) =
+            joined_across_a_link(&host, &opener, Some(policy_capped_at(PermissionMode::Auto)));
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+
+        let clicked = ask(
+            &mut hub,
+            1,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        buffer.append(SnapshotLine::plain(STREAMED.into()));
+        opener
+            .reads
+            .events
+            .sender(HOST_EVENT_RUN_ID)
+            .send(AgentEvent::ToolAbandoned {
+                id: BUFFER_CALL.into(),
+                reason: AbandonReason::TurnEnded,
+                finished: false,
+            })
+            .unwrap();
+        let mut streamed = Vec::new();
+        loop {
+            match next_frame(&mut hub) {
+                WireChannelFrame::Buffer(update) => streamed.push(update.get().to_owned()),
+                WireChannelFrame::Frame(frame)
+                    if serde_json::from_str::<WireFrame>(frame.get()).is_ok_and(|frame| {
+                        matches!(frame.envelope.event, WireEvent::ToolAbandoned { .. })
+                    }) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop((hub, running, publication, buffer));
+        shut(host, opener);
+
+        assert!(snapshot.get().contains(BUFFER_CALL), "{RUNNING_UNSENT}");
+        assert_eq!(
+            clicked,
+            Ok(WireOutcome::Flag { value: true }),
+            "{RUNNING_UNCLICKED}"
+        );
+        assert_eq!(
+            *locked(&lua.clicks),
+            [(CLICKED_BUFFER, CLICKED_ROW)],
+            "{RUNNING_UNCLICKED}"
+        );
+        assert!(
+            streamed.iter().any(|update| update.contains(STREAMED)),
+            "{RUNNING_UNSTREAMED}: {streamed:?}"
+        );
     });
 }
 
