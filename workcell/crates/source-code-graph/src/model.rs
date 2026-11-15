@@ -160,7 +160,8 @@ pub struct Definition {
     /// in `#[cfg(test)] mod tests` inside a production file is test scaffolding; a production
     /// function in a file that happens to live under `tests/` is not.
     pub test_scope: bool,
-    /// A doc comment attached to the definition, already trimmed of comment markers.
+    /// The doc comment or docstring written for the definition, as Markdown without its comment
+    /// markers or shared indentation.
     pub documentation: Option<String>,
     /// The type this definition is a member of, as its last path segment without generics.
     ///

@@ -4,6 +4,10 @@
 //! span, a name, an enclosing definition, and structural metrics. It never walks a language-specific
 //! AST shape, so a grammar bump changes a query file rather than this code.
 //!
+//! Documentation is the one exception, because no tags query can express "the comments directly
+//! above". It reads shapes every grammar shares: comment nodes by kind, the sibling order, and a
+//! short list of wrapper statements. Which comments count as documentation is a per-language table.
+//!
 //! The tree is dropped as soon as facts are extracted. A whole-repository parse that retained trees
 //! would not fit any bound worth committing to.
 
@@ -20,6 +24,36 @@ const PATH_SEPARATOR: &str = "::";
 /// The grammar field most languages use to separate a definition's head from its body.
 const BODY_FIELD: &str = "body";
 const TRUNCATION_MARK: char = '…';
+/// Most lines of documentation retained per definition. The opening lines carry the summary.
+const MAX_DOCUMENTATION_LINES: usize = 40;
+/// Most comment nodes read above one definition, so a file-length comment block costs a bounded walk.
+const MAX_DOC_COMMENTS: usize = 128;
+/// Most wrapper statements climbed from a definition to the node its comments sit above.
+const MAX_DOC_WRAPPERS: usize = 3;
+/// Statements that wrap a definition without being one, so the comments above them document it:
+/// `export function`, a decorated Python `def`, `const f = () => …`, a Go `type` group.
+const DOC_WRAPPERS: &[&str] = &[
+    "export_statement",
+    "decorated_definition",
+    "lexical_declaration",
+    "variable_declaration",
+    "expression_statement",
+    "ambient_declaration",
+    "template_declaration",
+    "type_declaration",
+    "const_declaration",
+    "var_declaration",
+];
+/// Node kind fragments of the attributes, decorators and annotations a doc comment may sit above.
+const ANNOTATION_KINDS: &[&str] = &["attribute", "decorator", "annotation"];
+/// Line comment openers, longest first so `///` is not read as `//` and a stray `/`.
+const LINE_COMMENT_MARKERS: &[&str] = &["///", "//!", "//", "---", "--", "#", ";", "\\*"];
+const INDENTATION: [char; 2] = [' ', '\t'];
+const DOCSTRING_QUOTES: &[&str] = &["\"\"\"", "'''", "\"", "'"];
+const JSDOC_MARKERS: &[&str] = &["/**"];
+const SLASH_DOC_MARKERS: &[&str] = &["///", "/**"];
+const TRIPLE_SLASH_MARKERS: &[&str] = &["///"];
+const DOXYGEN_MARKERS: &[&str] = &["/**", "///", "/*!", "//!"];
 
 /// Extraction limits. Host-owned; never accepted from model input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,7 +84,7 @@ impl Default for ExtractLimits {
             max_definitions_per_file: 8_192,
             max_references_per_file: 32_768,
             max_name_bytes: 256,
-            max_documentation_bytes: 512,
+            max_documentation_bytes: 2 * 1024,
             max_signature_bytes: 256,
             max_syntax_errors_per_file: 64,
         }
@@ -219,6 +253,9 @@ pub fn extract_from_tree(
     let query = language.tags_query();
     let capture_names = query.capture_names();
     let emits_calls = language.family() == LanguageFamily::Code;
+    let doc_comments = DocComments::of(language);
+    let docstrings = has_docstrings(language);
+    let mut comment_run: Vec<Node<'_>> = Vec::new();
 
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), bytes);
@@ -293,8 +330,21 @@ pub fn extract_from_tree(
                         metrics,
                         test_scope: in_test_scope(node, bytes),
                         documentation: doc_node
-                            .and_then(|node| text_of(node, bytes, limits.max_documentation_bytes))
-                            .map(|text| clean_documentation(&text)),
+                            .and_then(|doc| {
+                                let mut text = DocText::default();
+                                text.comment(doc.utf8_text(bytes).ok()?);
+                                text.render(limits.max_documentation_bytes)
+                            })
+                            .or_else(|| {
+                                documentation(
+                                    node,
+                                    bytes,
+                                    &doc_comments,
+                                    docstrings,
+                                    limits.max_documentation_bytes,
+                                    &mut comment_run,
+                                )
+                            }),
                         owner: owner_node
                             .and_then(|node| node.utf8_text(bytes).ok())
                             .and_then(path_ends)
@@ -624,27 +674,311 @@ fn collect_syntax_errors(root: Node<'_>, maximum: usize, errors: &mut Vec<Syntax
     }
 }
 
-/// Strips comment markers from a doc comment so the renderer does not have to.
-fn clean_documentation(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        let line = line
-            .strip_prefix("///")
-            .or_else(|| line.strip_prefix("//!"))
-            .or_else(|| line.strip_prefix("//"))
-            .or_else(|| line.strip_prefix("/**"))
-            .or_else(|| line.strip_prefix("*/"))
-            .or_else(|| line.strip_prefix('*'))
-            .or_else(|| line.strip_prefix("/*"))
-            .or_else(|| line.strip_prefix('#'))
-            .unwrap_or(line);
-        let line = line.trim();
-        if !line.is_empty() {
-            lines.push(line);
+/// Which comments directly above a definition document it.
+enum DocComments {
+    /// The language has no comments, or none that document a definition.
+    None,
+    /// Any comment does, as in Go, Python and the `#` languages.
+    Any,
+    /// Only a comment opening with one of these markers does. A marker followed by its own last
+    /// character again (`////`, `/***`) is a plain comment or a banner.
+    Marked(&'static [&'static str]),
+}
+
+impl DocComments {
+    fn of(language: Language) -> Self {
+        match language {
+            Language::Rust | Language::CSharp | Language::Swift | Language::Dart => {
+                Self::Marked(SLASH_DOC_MARKERS)
+            }
+            Language::TypeScript
+            | Language::JavaScript
+            | Language::Java
+            | Language::Kotlin
+            | Language::Scala
+            | Language::Php => Self::Marked(JSDOC_MARKERS),
+            Language::C | Language::Cpp | Language::Cuda | Language::ObjC => {
+                Self::Marked(DOXYGEN_MARKERS)
+            }
+            Language::Gleam | Language::Zig => Self::Marked(TRIPLE_SLASH_MARKERS),
+            Language::Go
+            | Language::Python
+            | Language::Ruby
+            | Language::Bash
+            | Language::Lua
+            | Language::Elixir
+            | Language::Nix
+            | Language::BazelBuild
+            | Language::BazelModule
+            | Language::BazelBzl
+            | Language::Toml
+            | Language::Yaml
+            | Language::Sql
+            | Language::Css
+            | Language::Hcl
+            | Language::Containerfile
+            | Language::Make
+            | Language::CMake
+            | Language::Protobuf
+            | Language::TlaPlus => Self::Any,
+            Language::Html | Language::Markdown | Language::Json | Language::Xml => Self::None,
         }
     }
-    lines.join(" ")
+
+    fn documents(&self, comment: Node<'_>, bytes: &[u8]) -> bool {
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Marked(markers) => {
+                let text = &bytes[comment.start_byte()..comment.end_byte()];
+                markers.iter().any(|marker| {
+                    let marker = marker.as_bytes();
+                    text.starts_with(marker) && text.get(marker.len()) != marker.last()
+                })
+            }
+        }
+    }
+}
+
+/// Whether a bare string opening a definition's body is its documentation.
+fn has_docstrings(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Python | Language::BazelBzl | Language::BazelBuild | Language::BazelModule
+    )
+}
+
+/// The documentation written for the definition at `node`: its docstring where the language has
+/// them, else the doc comments directly above it.
+fn documentation<'tree>(
+    node: Node<'tree>,
+    bytes: &[u8],
+    comments: &DocComments,
+    docstrings: bool,
+    maximum: usize,
+    run: &mut Vec<Node<'tree>>,
+) -> Option<String> {
+    let mut text = DocText::default();
+    if docstrings
+        && let Some(string) = docstring(node)
+        && let Ok(literal) = string.utf8_text(bytes)
+    {
+        text.block(unquote(literal), false);
+        if let Some(rendered) = text.render(maximum) {
+            return Some(rendered);
+        }
+        text = DocText::default();
+    }
+    leading_comments(node, bytes, comments, run);
+    for comment in run.iter().rev() {
+        if !text.comment(comment.utf8_text(bytes).ok()?) {
+            break;
+        }
+    }
+    text.render(maximum)
+}
+
+/// The string literal a Python-style body opens with, when that is the whole first statement.
+fn docstring(node: Node<'_>) -> Option<Node<'_>> {
+    let statement = node.child_by_field_name(BODY_FIELD)?.named_child(0)?;
+    let string = statement.named_child(0)?;
+    (statement.kind() == "expression_statement"
+        && string.kind() == "string"
+        && statement.named_child_count() == 1)
+        .then_some(string)
+}
+
+fn unquote(literal: &str) -> &str {
+    let body = literal.trim_start_matches(|character: char| character.is_ascii_alphabetic());
+    DOCSTRING_QUOTES
+        .iter()
+        .find_map(|quote| {
+            body.strip_prefix(quote)
+                .map(|inner| inner.strip_suffix(quote).unwrap_or(inner))
+        })
+        .unwrap_or(body)
+}
+
+/// Gathers into `run`, nearest first, the comments directly above `node` that document it.
+///
+/// Attributes, decorators and annotations between a comment and its definition are stepped over.
+/// A blank line, a line of code, or a comment that trails code on its own line ends the run. A
+/// definition that opens the statement wrapping it (`export function`, a decorated `def`) reads the
+/// comments above that statement instead.
+///
+/// Each sibling step costs tree-sitter a scan of the parent's earlier children, so the walk stops
+/// at the first node that cannot belong to the run.
+fn leading_comments<'tree>(
+    node: Node<'tree>,
+    bytes: &[u8],
+    comments: &DocComments,
+    run: &mut Vec<Node<'tree>>,
+) {
+    run.clear();
+    if matches!(comments, DocComments::None) {
+        return;
+    }
+    let mut anchor = node;
+    for _ in 0..=MAX_DOC_WRAPPERS {
+        let mut below = anchor;
+        let mut previous = anchor.prev_named_sibling();
+        while let Some(sibling) = previous {
+            if below.start_position().row > last_row(sibling) + 1 {
+                return;
+            }
+            let kind = sibling.kind();
+            if kind.contains("comment") {
+                if run.len() >= MAX_DOC_COMMENTS || trails_code(sibling, bytes) {
+                    return;
+                }
+                if comments.documents(sibling, bytes) {
+                    run.push(sibling);
+                }
+            } else if !ANNOTATION_KINDS
+                .iter()
+                .any(|annotation| kind.contains(annotation))
+            {
+                return;
+            }
+            below = sibling;
+            previous = sibling.prev_named_sibling();
+        }
+        if !run.is_empty() {
+            return;
+        }
+        match anchor.parent() {
+            Some(parent) if DOC_WRAPPERS.contains(&parent.kind()) => anchor = parent,
+            _ => return,
+        }
+    }
+}
+
+/// The last row holding the node's text. A line comment that owns its newline ends at column 0 of
+/// the row below.
+fn last_row(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > node.start_position().row {
+        end.row - 1
+    } else {
+        end.row
+    }
+}
+
+fn trails_code(comment: Node<'_>, bytes: &[u8]) -> bool {
+    bytes[..comment.start_byte()]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|byte| !byte.is_ascii_whitespace())
+}
+
+/// Documentation lines on their way to one rendered body, at most [`MAX_DOCUMENTATION_LINES`].
+#[derive(Default)]
+struct DocText<'a> {
+    /// Each line, and whether it shares the indentation removed from its neighbours. The first line
+    /// of a block sits beside its opener, so it is trimmed alone instead.
+    lines: Vec<(&'a str, bool)>,
+    truncated: bool,
+}
+
+impl<'a> DocText<'a> {
+    /// Adds a line, and returns whether there is room for another.
+    fn push(&mut self, line: &'a str, indented: bool) -> bool {
+        if self.lines.len() >= MAX_DOCUMENTATION_LINES {
+            self.truncated = true;
+            return false;
+        }
+        if !self.lines.is_empty() || !line.trim().is_empty() {
+            self.lines.push((line, indented));
+        }
+        true
+    }
+
+    /// Adds a comment node's text with its markers stripped, and returns whether there is room for
+    /// another.
+    fn comment(&mut self, text: &'a str) -> bool {
+        let text = text.trim();
+        if let Some(body) = text.strip_prefix("/*") {
+            let body = body.strip_suffix("*/").unwrap_or(body);
+            return self.block(
+                body.trim_start_matches(['*', '!']).trim_end_matches('*'),
+                true,
+            );
+        }
+        text.lines().all(|line| {
+            let line = line.trim_start();
+            let content = LINE_COMMENT_MARKERS
+                .iter()
+                .find_map(|marker| line.strip_prefix(marker))
+                .unwrap_or(line);
+            self.push(content, true)
+        })
+    }
+
+    /// Adds a block comment's or a docstring's body. A block comment's continuation lines may open
+    /// with a `*` gutter, which is dropped.
+    fn block(&mut self, body: &'a str, starred: bool) -> bool {
+        let mut lines = body.lines();
+        if let Some(first) = lines.next()
+            && !self.push(first.trim(), false)
+        {
+            return false;
+        }
+        lines.all(|line| {
+            let content = starred
+                .then(|| line.trim_start().strip_prefix('*'))
+                .flatten()
+                .unwrap_or(line);
+            self.push(content, true)
+        })
+    }
+
+    /// Joins the lines as Markdown, without their shared indentation, cut at `maximum` bytes.
+    fn render(mut self, maximum: usize) -> Option<String> {
+        while self
+            .lines
+            .last()
+            .is_some_and(|(line, _)| line.trim().is_empty())
+        {
+            self.lines.pop();
+        }
+        if self.lines.is_empty() {
+            return None;
+        }
+        let indentation = self
+            .lines
+            .iter()
+            .filter(|(line, indented)| *indented && !line.trim().is_empty())
+            .map(|(line, _)| line.len() - line.trim_start_matches(INDENTATION).len())
+            .min()
+            .unwrap_or(0);
+        let mut rendered = String::new();
+        for (index, &(line, indented)) in self.lines.iter().enumerate() {
+            let line = if indented {
+                line.get(indentation..).unwrap_or_default().trim_end()
+            } else {
+                line.trim()
+            };
+            if index > 0 {
+                rendered.push('\n');
+            }
+            let room = maximum.saturating_sub(rendered.len());
+            if line.len() > room {
+                let mut cut = room;
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                rendered.push_str(&line[..cut]);
+                rendered.push(TRUNCATION_MARK);
+                return Some(rendered);
+            }
+            rendered.push_str(line);
+        }
+        if self.truncated {
+            rendered.push(TRUNCATION_MARK);
+        }
+        Some(rendered)
+    }
 }
 
 /// Node kinds that introduce a branch, for cyclomatic complexity.
@@ -1402,6 +1736,77 @@ fn branchy(value: u32) -> u32 {
             .strip_suffix(TRUNCATION_MARK)
             .expect("a cut signature ends in the mark");
         assert_eq!(kept, "fn grö");
+    }
+
+    fn documentation_of(facts: &FileFacts, name: &str) -> Option<String> {
+        facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .expect("definition")
+            .documentation
+            .clone()
+    }
+
+    #[test_case(Language::Rust, "/// Adds two numbers.\n///\n/// Returns the sum.\n#[inline]\n#[must_use]\npub fn add(a: u32, b: u32) -> u32 { a + b }\n", "add", Some("Adds two numbers.\n\nReturns the sum.") ; "rust_line_doc_over_attributes")]
+    #[test_case(Language::Rust, "/** Block doc. */\nstruct Widget;\n", "Widget", Some("Block doc.") ; "rust_block_doc")]
+    #[test_case(Language::Rust, "impl W {\n    /// Draws it.\n    ///\n    ///     indented code\n    fn draw(&self) {}\n}\n", "draw", Some("Draws it.\n\n    indented code") ; "rust_method_keeps_relative_indentation")]
+    #[test_case(Language::Rust, "// Not documentation.\nfn plain() {}\n", "plain", None ; "rust_plain_comment")]
+    #[test_case(Language::Rust, "//// Not documentation either.\nfn banner() {}\n", "banner", None ; "rust_quadruple_slash")]
+    #[test_case(Language::Rust, "//! Module docs.\nfn first() {}\n", "first", None ; "rust_inner_doc")]
+    #[test_case(Language::Rust, "/// Orphaned.\n\nfn later() {}\n", "later", None ; "rust_blank_line_gap")]
+    #[test_case(Language::Rust, "/// Kept.\n// note\nfn noted() {}\n", "noted", Some("Kept.") ; "rust_plain_comment_inside_run")]
+    #[test_case(Language::TypeScript, "/**\n * Builds a widget.\n * @param name The name.\n */\nexport function build(name: string) {}\n", "build", Some("Builds a widget.\n@param name The name.") ; "typescript_jsdoc_on_export")]
+    #[test_case(Language::TypeScript, "/** Doubles it. */\nexport const double = (value: number) => value * 2;\n", "double", Some("Doubles it.") ; "typescript_exported_arrow")]
+    #[test_case(Language::JavaScript, "// Not JSDoc.\nfunction plain() {}\n", "plain", None ; "javascript_plain_comment")]
+    #[test_case(Language::Python, "def area(w, h):\n    \"\"\"Computes the area.\n\n    Width times height.\n    \"\"\"\n    return w * h\n", "area", Some("Computes the area.\n\nWidth times height.") ; "python_docstring")]
+    #[test_case(Language::Python, "class Shape:\n    '''A shape.'''\n", "Shape", Some("A shape.") ; "python_class_docstring")]
+    #[test_case(Language::Python, "# Squares it.\n@cache\ndef square(x):\n    return x * x\n", "square", Some("Squares it.") ; "python_comment_over_decorator")]
+    #[test_case(Language::Java, "class W {\n  /**\n   * Renders the widget.\n   */\n  @Override\n  public void render() {}\n}\n", "render", Some("Renders the widget.") ; "java_javadoc_over_annotation")]
+    #[test_case(Language::CSharp, "class W {\n  /// <summary>Renders.</summary>\n  public void Render() {}\n}\n", "Render", Some("<summary>Renders.</summary>") ; "csharp_xml_doc")]
+    #[test_case(Language::Go, "package p\n\n// Area computes the area.\nfunc Area() int { return 1 }\n", "Area", Some("Area computes the area.") ; "go_comment")]
+    #[test_case(Language::Go, "package p\n\nvar a = 1 // trailing\nfunc b() {}\n", "b", None ; "go_trailing_comment")]
+    #[test_case(Language::Ruby, "# Greets.\ndef greet\nend\n", "greet", Some("Greets.") ; "ruby_hash_comment")]
+    fn a_definition_records_the_documentation_above_it(
+        language: Language,
+        source: &str,
+        name: &str,
+        expected: Option<&str>,
+    ) {
+        let facts = facts(source, language);
+        assert!(!facts.parse_error);
+        assert_eq!(documentation_of(&facts, name).as_deref(), expected);
+    }
+
+    #[test]
+    fn long_documentation_is_cut_at_the_byte_limit_and_marked() {
+        const MAXIMUM: usize = 12;
+        let facts = extract(
+            "/// Größe berechnen, sorgfältig.\nfn size() {}\n",
+            Language::Rust,
+            ExtractLimits {
+                max_documentation_bytes: MAXIMUM,
+                ..ExtractLimits::default()
+            },
+        )
+        .expect("parses");
+        let documentation = documentation_of(&facts, "size").expect("documentation");
+        assert_eq!(documentation, format!("Größe bere{TRUNCATION_MARK}"));
+    }
+
+    #[test]
+    fn long_documentation_keeps_its_opening_lines() {
+        let source = format!(
+            "{}fn verbose() {{}}\n",
+            (0..MAX_DOCUMENTATION_LINES * 2)
+                .map(|line| format!("/// line {line}\n"))
+                .collect::<String>()
+        );
+        let documentation =
+            documentation_of(&facts(&source, Language::Rust), "verbose").expect("documentation");
+        assert!(documentation.starts_with("line 0\nline 1\n"));
+        assert_eq!(documentation.lines().count(), MAX_DOCUMENTATION_LINES);
+        assert!(documentation.ends_with(TRUNCATION_MARK));
     }
 
     #[test]
