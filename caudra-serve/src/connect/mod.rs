@@ -18,12 +18,14 @@ use std::env;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use caudra_config::ConnectConfig;
+use caudra_config::connect::{ConnectWriteError, set_connect_enabled};
+use caudra_connect::api::DEFAULT_DEVICE_ZONE;
 use caudra_connect::{ConnectError, DeviceKey, RelayClient};
 use caudra_storage::private_file::PrivateFileError;
 use http::StatusCode;
@@ -75,10 +77,19 @@ const ENABLE_WAIT: Duration = Duration::from_secs(15);
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 const CONFLICT: u16 = 409;
 const NOT_FOUND: u16 = 404;
+const GONE: u16 = 410;
+const MAX_DEVICE_LABEL: usize = 63;
+const WRONG_DEVICE_HOST: &str = "the relay returned a device host outside the configured device zone or inconsistent with its name";
 const UNAVAILABLE: &str = "caudra connect is experimental and off on the running server. Set `connect = true` under [experimental] in the global caudra.toml, then restart caudra serve.\n";
 
 #[derive(Debug, Error)]
 pub(crate) enum ConnectFailure {
+    #[error(transparent)]
+    Config(#[from] ConnectWriteError),
+    #[error("no global config directory to keep the connect setting in")]
+    NoConfigPath,
+    #[error("{WRONG_DEVICE_HOST}")]
+    DeviceHost,
     #[error(transparent)]
     Relay(#[from] ConnectError),
     #[error("connect storage failed: {0}")]
@@ -140,10 +151,25 @@ pub(crate) struct ConnectStatus {
     /// UTC milliseconds; `None` while the browser address waits for its
     /// certificate. Links work on the self-signed one meanwhile.
     pub certificate_valid_until: Option<u64>,
-    pub last_error: Option<String>,
+    pub tunnel_error: Option<String>,
+    pub certificate_error: Option<String>,
 }
 
 impl ConnectStatus {
+    fn tunnel_online(&mut self) {
+        self.state = ConnectState::Online;
+        self.tunnel_error = None;
+    }
+
+    fn certificate_progress(&mut self, valid_until: Option<u64>, error: Option<String>) -> bool {
+        if self.certificate_valid_until == valid_until && self.certificate_error == error {
+            return false;
+        }
+        self.certificate_valid_until = valid_until;
+        self.certificate_error = error;
+        true
+    }
+
     fn is_active(&self) -> bool {
         matches!(
             self.state,
@@ -263,6 +289,7 @@ struct Session {
 /// its certificate current, and its tunnel open.
 pub(crate) struct Connect {
     config: Option<ConnectConfig>,
+    config_path: Option<PathBuf>,
     network: RelayNetwork,
     store: Store,
     certificates: Arc<Certificates>,
@@ -287,6 +314,10 @@ impl Connect {
     ) -> Self {
         let store = Store::new(state);
         let certificates = Arc::new(Certificates::default());
+        #[cfg(test)]
+        let config_path = Some(state.join(caudra_config::config_file::CONFIG_FILE));
+        #[cfg(not(test))]
+        let config_path = caudra_config::global_config_path();
         let state = if config.is_some() {
             ConnectState::Off
         } else {
@@ -297,12 +328,19 @@ impl Connect {
             relay: config.as_ref().map(|config| config.relay.to_string()),
             host: None,
             certificate_valid_until: None,
-            last_error: None,
+            tunnel_error: None,
+            certificate_error: None,
         };
-        if config.is_some() {
+        if let Some(config) = &config {
             let kept = store
                 .device()
-                .map(|device| status.host = device.map(|device| device.host))
+                .and_then(|device| {
+                    if let Some(device) = device {
+                        validate_device(&device, &config.device_zone)?;
+                        status.host = Some(device.host);
+                    }
+                    Ok(())
+                })
                 .and_then(|()| store.certificate())
                 .and_then(|kept| match kept {
                     Some(kept) if now() < kept.not_after => certificates.install(&kept),
@@ -310,12 +348,13 @@ impl Connect {
                 });
             if let Err(error) = kept {
                 tracing::warn!(%error, "connect starts without its kept state");
-                status.last_error = Some(error.to_string());
+                status.certificate_error = Some(error.to_string());
             }
             status.certificate_valid_until = certificates.valid_until().map(milliseconds);
         }
         Self {
             config,
+            config_path,
             network,
             store,
             certificates,
@@ -368,10 +407,12 @@ impl Connect {
                 .is_some_and(|host| host.eq_ignore_ascii_case(name))
     }
 
-    /// Counts a sign-in through the tunnel from `ip`, and says whether it
-    /// is within the limits.
-    pub(crate) fn admits_sign_in(&self, ip: IpAddr) -> bool {
+    pub(crate) fn admits_sign_in(&self, ip: IpAddr) -> Option<Instant> {
         self.sign_ins.admit(ip, Instant::now())
+    }
+
+    pub(crate) fn successful_sign_in(&self, ip: IpAddr, window: Instant) {
+        self.sign_ins.succeeded(ip, window);
     }
 
     /// The browser link, while connect is on.
@@ -392,10 +433,12 @@ impl Connect {
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
         }
+        self.persist_enabled(true)?;
         self.start();
         let mut status = self.status.subscribe();
-        let settled = status
-            .wait_for(|status| status.state == ConnectState::Online || status.last_error.is_some());
+        let settled = status.wait_for(|status| {
+            status.state == ConnectState::Online || status.tunnel_error.is_some()
+        });
         if time::timeout(ENABLE_WAIT, settled).await.is_err() {
             tracing::debug!(wait = ?ENABLE_WAIT, "connect is not online yet");
         }
@@ -409,6 +452,7 @@ impl Connect {
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
         }
+        self.persist_enabled(false)?;
         self.stop().await;
         Ok(self.status())
     }
@@ -419,6 +463,7 @@ impl Connect {
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
         }
+        self.persist_enabled(false)?;
         self.stop().await;
         if let Some(device) = self.store.device()? {
             let key = Arc::new(self.store.device_key()?);
@@ -429,7 +474,8 @@ impl Connect {
             );
             match client.forget().await {
                 Err(ConnectError::Api {
-                    status: NOT_FOUND, ..
+                    status: NOT_FOUND | GONE,
+                    ..
                 })
                 | Ok(()) => {}
                 Err(error) => return Err(ConnectFailure::from(error).into()),
@@ -440,9 +486,19 @@ impl Connect {
         self.status.send_modify(|status| {
             status.host = None;
             status.certificate_valid_until = None;
-            status.last_error = None;
+            status.tunnel_error = None;
+            status.certificate_error = None;
         });
         Ok(self.status())
+    }
+
+    fn persist_enabled(&self, enabled: bool) -> Result<(), ConnectFailure> {
+        let path = self
+            .config_path
+            .as_deref()
+            .ok_or(ConnectFailure::NoConfigPath)?;
+        set_connect_enabled(path, enabled)?;
+        Ok(())
     }
 
     fn start(self: &Arc<Self>) {
@@ -456,7 +512,8 @@ impl Connect {
         let stop = serving.stop.child_token();
         self.status.send_modify(|status| {
             status.state = ConnectState::Registering;
-            status.last_error = None;
+            status.tunnel_error = None;
+            status.certificate_error = None;
         });
         let task = serving
             .runtime
@@ -525,23 +582,33 @@ impl Connect {
                     host: registered.host,
                     relay: relay.clone(),
                 };
+                self.validate_device(&device)?;
                 self.store.save_device(&device)?;
                 tracing::info!(host = %device.host, relay = %relay, "connect registered this device");
                 device
             }
         };
+        self.validate_device(&device)?;
         let made = certificate::self_signed(&self.store, &device.host)?;
         self.certificates.install_self_signed(&made)?;
         self.status.send_modify(|status| {
             status.host = Some(device.host.clone());
             status.state = ConnectState::Connecting;
-            status.last_error = None;
+            status.tunnel_error = None;
         });
         Ok(Session {
             client,
             key,
             device,
         })
+    }
+
+    fn validate_device(&self, device: &StoredDevice) -> Result<(), ConnectFailure> {
+        let zone = self
+            .config
+            .as_ref()
+            .map_or(DEFAULT_DEVICE_ZONE, |config| &config.device_zone);
+        validate_device(device, zone)
     }
 
     async fn maintain_certificate(&self, session: &Session, stop: &CancellationToken) {
@@ -554,7 +621,9 @@ impl Connect {
         let mut poll = Backoff::new(POLL_FIRST, POLL_LAST);
         let mut retry = Backoff::new(CERTIFICATE_RETRY_FIRST, CERTIFICATE_RETRY_LAST);
         loop {
-            let wait = match manager.advance(now()).await {
+            let result = manager.advance(now()).await;
+            let error = result.as_ref().err().map(ToString::to_string);
+            let wait = match result {
                 Ok(Next::Poll) => {
                     retry.reset();
                     poll.next()
@@ -565,16 +634,13 @@ impl Connect {
                     Duration::from_secs(at.saturating_sub(now())).min(RECHECK_AT_MOST)
                 }
                 Err(error) => {
-                    self.failed(&error);
+                    tracing::warn!(%error, "connect certificate failed; retrying");
                     retry.next()
                 }
             };
             let valid_until = self.certificates.valid_until().map(milliseconds);
-            self.status.send_if_modified(|status| {
-                let changed = status.certificate_valid_until != valid_until;
-                status.certificate_valid_until = valid_until;
-                changed
-            });
+            self.status
+                .send_if_modified(|status| status.certificate_progress(valid_until, error));
             if stopped(wait, stop).await {
                 return;
             }
@@ -584,12 +650,28 @@ impl Connect {
     fn failed(&self, error: &ConnectFailure) {
         tracing::warn!(%error, "connect failed; retrying");
         self.status
-            .send_modify(|status| status.last_error = Some(error.to_string()));
+            .send_modify(|status| status.tunnel_error = Some(error.to_string()));
     }
 
     fn running(&self) -> MutexGuard<'_, Option<(CancellationToken, JoinHandle<()>)>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn validate_device(device: &StoredDevice, zone: &str) -> Result<(), ConnectFailure> {
+    if device.name.is_empty()
+        || device.name.len() > MAX_DEVICE_LABEL
+        || device.name.starts_with('-')
+        || device.name.ends_with('-')
+        || !device
+            .name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || device.host != format!("{}.{zone}", device.name)
+    {
+        return Err(ConnectFailure::DeviceHost);
+    }
+    Ok(())
 }
 
 /// Every rustls config connect builds names its provider, because the
@@ -616,21 +698,38 @@ async fn stopped(wait: Duration, stop: &CancellationToken) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use caudra_config::ConnectConfig;
+    use caudra_config::config_file::{CONFIG_FILE, load_global_config};
+    use caudra_connect::api::DEFAULT_DEVICE_ZONE;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use tokio::runtime::Builder;
 
-    use super::*;
-    use store::private_state;
+    use super::{
+        Connect, ConnectLink, ConnectRefusal, ConnectState, GONE, NOT_FOUND, RelayNetwork,
+        WRONG_DEVICE_HOST,
+        store::{CONNECT_DIRECTORY, StoredDevice, private_state},
+    };
+    use url::Url;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
+    const DEVICE_NAME: &str = "quiet-otter-7f3k";
+    const CERTIFICATE_ERROR: &str = "certificate order failed";
+    const TUNNEL_ERROR: &str = "tunnel disconnected";
+    const LOOPBACK: &str = "127.0.0.1:0";
+    const VALID_UNTIL: u64 = 1;
 
     fn connect(state: ConnectState) -> (TempDir, Connect) {
         let directory = private_state();
         let config = ConnectConfig {
             enabled: true,
             relay: Url::parse(RELAY).unwrap(),
+            device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
         };
         let connect = Connect::new(
             Some(config),
@@ -702,5 +801,122 @@ mod tests {
             ));
         });
         assert_eq!(connect.status().state, ConnectState::Unavailable);
+    }
+
+    #[test_case(false, GONE ; "externally_revoked")]
+    #[test_case(false, NOT_FOUND ; "already_removed")]
+    #[test_case(true, GONE ; "lost_response_then_retry")]
+    #[tokio::test]
+    async fn forget_finishes_after_the_relay_already_revoked(lost: bool, status: u16) {
+        let (directory, connect) = connect(ConnectState::Off);
+        connect.persist_enabled(true).unwrap();
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let relay = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let key = connect.store.device_key().unwrap();
+        connect
+            .store
+            .save_device(&StoredDevice {
+                id: key.device_id().to_owned(),
+                name: DEVICE_NAME.into(),
+                host: HOST.into(),
+                relay,
+            })
+            .unwrap();
+        let answer = tokio::spawn(async move {
+            for drop_response in if lost { vec![true, false] } else { vec![false] } {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                if !drop_response {
+                    stream.write_all(format!("HTTP/1.1 {status} Gone\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        if lost {
+            assert!(connect.forget().await.is_err());
+            assert!(connect.store.device().unwrap().is_some());
+            assert!(
+                !load_global_config(&directory.path().join(CONFIG_FILE))
+                    .unwrap()
+                    .settings
+                    .into_config(false)
+                    .unwrap()
+                    .connect
+                    .enabled
+            );
+        }
+        let status = connect.forget().await.unwrap();
+        assert_eq!(status.host, None);
+        assert_eq!(status.state, ConnectState::Off);
+        assert!(!directory.path().join(CONNECT_DIRECTORY).exists());
+        answer.await.unwrap();
+    }
+
+    #[test_case(HOST, true ; "registered_host")]
+    #[test_case("quiet-otter-7f3k.other.example", false ; "foreign_zone")]
+    #[test_case("other.d.caudra.net", false ; "different_name")]
+    fn registration_requires_the_name_in_the_configured_zone(host: &str, accepted: bool) {
+        let (_directory, connect) = connect(ConnectState::Off);
+        let device = StoredDevice {
+            id: String::new(),
+            name: DEVICE_NAME.into(),
+            host: host.into(),
+            relay: Url::parse(RELAY).unwrap(),
+        };
+        let result = connect.validate_device(&device);
+        assert_eq!(result.is_ok(), accepted);
+        if !accepted {
+            assert_eq!(result.unwrap_err().to_string(), WRONG_DEVICE_HOST);
+        }
+    }
+
+    #[test_case(true ; "certificate_recovers_first")]
+    #[test_case(false ; "tunnel_recovers_first")]
+    fn recovery_clears_only_its_own_error(certificate_first: bool) {
+        let (_directory, connect) = connect(ConnectState::Connecting);
+        let mut status = connect.status();
+        status.tunnel_error = Some(TUNNEL_ERROR.into());
+        status.certificate_error = Some(CERTIFICATE_ERROR.into());
+        if certificate_first {
+            status.certificate_progress(Some(VALID_UNTIL), None);
+            assert_eq!(status.tunnel_error.as_deref(), Some(TUNNEL_ERROR));
+            assert_eq!(status.certificate_error, None);
+            status.tunnel_online();
+        } else {
+            status.tunnel_online();
+            assert_eq!(status.tunnel_error, None);
+            assert_eq!(status.certificate_error.as_deref(), Some(CERTIFICATE_ERROR));
+            status.certificate_progress(Some(VALID_UNTIL), None);
+        }
+        assert_eq!(status.tunnel_error, None);
+        assert_eq!(status.certificate_error, None);
+        assert_eq!(status.state, ConnectState::Online);
+    }
+
+    #[test_case(Some(VALID_UNTIL), None ; "certificate_changes")]
+    #[test_case(None, Some(CERTIFICATE_ERROR) ; "error_changes")]
+    fn certificate_watchers_wake_only_when_progress_changes(
+        until: Option<u64>,
+        error: Option<&str>,
+    ) {
+        let (_directory, connect) = connect(ConnectState::Online);
+        let mut watcher = connect.status.subscribe();
+        assert!(connect.status.send_if_modified(|status| {
+            status.certificate_progress(until, error.map(str::to_owned))
+        }));
+        assert!(watcher.has_changed().unwrap());
+        watcher.borrow_and_update();
+        assert!(!connect.status.send_if_modified(|status| {
+            status.certificate_progress(until, error.map(str::to_owned))
+        }));
+        assert!(!watcher.has_changed().unwrap());
+        assert!(
+            connect
+                .status
+                .send_if_modified(|status| status.certificate_progress(None, None))
+        );
+        assert!(watcher.has_changed().unwrap());
     }
 }

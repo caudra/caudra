@@ -2,11 +2,11 @@ use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::D
 
 use caudra_connect::{
     api::{DEFAULT_DEVICE_ZONE, DEFAULT_RELAY_URL},
-    wire::MAX_STREAMS,
+    relay_side::MAX_RELAY_STREAMS,
 };
 use caudra_relay::{
-    AcmeIssuer, CloudflareDns, DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, LETS_ENCRYPT_DIRECTORY,
-    Limits, MAX_DRAIN, Registry, Relay, RelayConfig,
+    AcmeAccount, AcmeIssuer, Challenges, CloudflareDns, DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER,
+    LETS_ENCRYPT_DIRECTORY, Limits, MAX_DRAIN, Registry, Relay, RelayConfig,
 };
 use clap::{Parser, builder::RangedU64ValueParser};
 use color_eyre::eyre::{Result, WrapErr};
@@ -70,26 +70,68 @@ struct Args {
     /// Days without contact before a device is expired and its name retired.
     #[arg(long, env = "CAUDRA_RELAY_INACTIVE_DAYS", default_value_t = DEFAULT_INACTIVE_AFTER.as_secs() / SECS_PER_DAY)]
     inactive_days: u64,
-    /// New devices per IPv4 address or IPv6 /64 per day.
+    /// New devices per IPv4 address or IPv6 /64 per day. An IPv6 /48 may register four times
+    /// as many.
     #[arg(long, env = "CAUDRA_RELAY_REGISTRATIONS_PER_IP", default_value_t = Limits::default().registrations_per_ip_per_day)]
     registrations_per_ip: u32,
     /// Certificate orders per device per week, renewals excluded.
     #[arg(long, env = "CAUDRA_RELAY_ORDERS_PER_WEEK", default_value_t = Limits::default().orders_per_week)]
     orders_per_week: u32,
+    /// Certificate orders across all devices per week, renewals excluded. Keep it under the
+    /// CA's limit for the device zone, which is 50 at Let's Encrypt.
+    #[arg(long, env = "CAUDRA_RELAY_NEW_CERTIFICATES_PER_WEEK", default_value_t = Limits::default().new_certificates_per_week)]
+    new_certificates_per_week: u32,
+    /// API requests per IPv4 address or IPv6 /64 per minute. An IPv6 /48 may send four times
+    /// as many.
+    #[arg(long, env = "CAUDRA_RELAY_API_REQUESTS_PER_IP", default_value_t = Limits::default().api_requests_per_ip_per_minute)]
+    api_requests_per_ip: u32,
+    /// Registration attempts per IPv4 address or IPv6 /64 per hour. An IPv6 /48 may send four
+    /// times as many.
+    #[arg(long, env = "CAUDRA_RELAY_REGISTRATION_ATTEMPTS_PER_IP", default_value_t = Limits::default().registration_attempts_per_ip_per_hour)]
+    registration_attempts_per_ip: u32,
+    /// Connections open at once on the TLS listener, device tunnels included.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_MAX_CONNECTIONS",
+        default_value_t = Limits::default().max_connections,
+        value_parser = at_least_one(),
+    )]
+    max_connections: usize,
+    /// Connections open at once per IPv4 address or IPv6 /64, device tunnels included. An
+    /// IPv6 /48 may hold four times as many.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_CONNECTIONS_PER_IP",
+        default_value_t = Limits::default().connections_per_ip,
+        value_parser = at_least_one(),
+    )]
+    connections_per_ip: usize,
     /// Concurrent client streams per device.
     #[arg(
         long,
         env = "CAUDRA_RELAY_STREAMS_PER_DEVICE",
-        default_value_t = MAX_STREAMS,
-        value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_STREAMS as u64),
+        default_value_t = MAX_RELAY_STREAMS,
+        value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_RELAY_STREAMS as u64),
     )]
     streams_per_device: usize,
+    /// Concurrent streams per client address to one device.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_STREAMS_PER_CLIENT",
+        default_value_t = Limits::default().streams_per_client,
+        value_parser = at_least_one(),
+    )]
+    streams_per_client: usize,
     /// Bytes per second per device, both directions together.
     #[arg(long, env = "CAUDRA_RELAY_BANDWIDTH", default_value_t = Limits::default().bandwidth_per_device)]
     bandwidth_per_device: u64,
     /// Seconds a spliced stream may carry nothing before it is closed.
     #[arg(long, env = "CAUDRA_RELAY_IDLE_SECS", default_value_t = Limits::default().idle_timeout.as_secs())]
     idle_secs: u64,
+}
+
+fn at_least_one() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..)
 }
 
 fn default_relay_host() -> String {
@@ -113,6 +155,8 @@ async fn main() -> Result<()> {
 }
 
 async fn run(args: Args) -> Result<()> {
+    let registry = Registry::open(&args.db)
+        .wrap_err_with(|| format!("opening the registry {}", args.db.display()))?;
     let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
     let dns = Arc::new(CloudflareDns::new(
         http.clone(),
@@ -121,34 +165,33 @@ async fn run(args: Args) -> Result<()> {
         args.relay_host.clone(),
         args.device_zone.clone(),
     ));
-    let issuer = AcmeIssuer::open(
-        &args.acme_directory,
-        &args.acme_account,
-        args.acme_contact.as_deref(),
-        dns,
-        http,
-    )
-    .await
-    .wrap_err("opening the ACME account")?;
-    let registry = Registry::open(&args.db)
-        .wrap_err_with(|| format!("opening the registry {}", args.db.display()))?;
     let mut config = RelayConfig::new(args.relay_host, args.device_zone);
     config.limits = Limits {
         registrations_per_ip_per_day: args.registrations_per_ip,
         orders_per_week: args.orders_per_week,
+        new_certificates_per_week: args.new_certificates_per_week,
+        api_requests_per_ip_per_minute: args.api_requests_per_ip,
+        registration_attempts_per_ip_per_hour: args.registration_attempts_per_ip,
+        max_connections: args.max_connections,
+        connections_per_ip: args.connections_per_ip,
         streams_per_device: args.streams_per_device,
+        streams_per_client: args.streams_per_client,
         bandwidth_per_device: args.bandwidth_per_device,
         idle_timeout: Duration::from_secs(args.idle_secs),
     };
     config.drain = Duration::from_secs(args.drain_secs);
     config.inactive_after = Duration::from_secs(args.inactive_days * SECS_PER_DAY);
     let shutdown = shutdown_signal()?;
-    let relay = Relay::start(config, registry, Arc::new(issuer)).await?;
-    let listeners = args
-        .listen
-        .iter()
-        .map(|&address| bind(address).wrap_err_with(|| format!("listening on {address}")))
-        .collect::<Result<Vec<_>>>()?;
+    let issuer = AcmeIssuer::spawn(
+        AcmeAccount {
+            directory: args.acme_directory,
+            key_file: args.acme_account,
+            contact: args.acme_contact,
+        },
+        Challenges::new(dns, registry.clone()),
+        http,
+    );
+    let relay = Relay::start(config, registry, issuer).await?;
     let metrics = TcpListener::bind(args.metrics)
         .await
         .wrap_err_with(|| format!("listening for metrics on {}", args.metrics))?;
@@ -158,6 +201,11 @@ async fn run(args: Args) -> Result<()> {
             warn!(%error, "metrics listener failed");
         }
     });
+    let listeners = args
+        .listen
+        .iter()
+        .map(|&address| bind(address).wrap_err_with(|| format!("listening on {address}")))
+        .collect::<Result<Vec<_>>>()?;
     info!(listen = ?args.listen, metrics = %args.metrics, "relay listening");
     relay.serve(listeners, shutdown).await;
     Ok(())
@@ -196,4 +244,36 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>> {
     Ok(async {
         let _ = ctrl_c().await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use test_case::test_case;
+
+    use super::Args;
+
+    const REQUIRED: [&str; 9] = [
+        "caudra-relay",
+        "--db",
+        "relay.db",
+        "--acme-account",
+        "account.pem",
+        "--cloudflare-token",
+        "token",
+        "--cloudflare-zone-id",
+        "zone",
+    ];
+    const ZERO: &str = "0";
+    const ONE: &str = "1";
+
+    #[test_case("--max-connections" ; "max_connections")]
+    #[test_case("--connections-per-ip" ; "connections_per_ip")]
+    #[test_case("--streams-per-device" ; "streams_per_device")]
+    #[test_case("--streams-per-client" ; "streams_per_client")]
+    fn connection_and_stream_caps_refuse_zero(flag: &str) {
+        let with = |value| REQUIRED.into_iter().chain([flag, value]);
+        assert!(Args::try_parse_from(with(ZERO)).is_err());
+        assert!(Args::try_parse_from(with(ONE)).is_ok());
+    }
 }

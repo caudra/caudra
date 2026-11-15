@@ -11,7 +11,8 @@ export const connectStatusSchema = z.object({
   relay: z.string().nullable(),
   host: z.string().nullable(),
   certificate_valid_until: z.number().int().nonnegative().nullable(),
-  last_error: z.string().nullable(),
+  tunnel_error: z.string().nullable(),
+  certificate_error: z.string().nullable(),
 })
 
 export type ConnectStatus = z.infer<typeof connectStatusSchema>

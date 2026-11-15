@@ -310,7 +310,7 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
 /// The one route without a credential: it trades a login code for a device
 /// token. Each sign-in shows on the server's terminal, so a code that leaked
 /// does not go unnoticed. Through the `caudra connect` tunnel, sign-ins are
-/// limited per network and overall.
+/// limited by failures per network.
 async fn login(
     State(state): State<Arc<AppState>>,
     Extension(peer): Extension<Peer>,
@@ -319,13 +319,17 @@ async fn login(
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginReply>, LoginRefusal> {
-    if ingress == Ingress::Connect
+    let reservation = if ingress == Ingress::Connect
         && let Peer::Network(addr) = &peer
-        && !state.connect.admits_sign_in(addr.ip())
     {
-        tracing::warn!(%peer, "refused a sign-in through caudra connect past its limit");
-        return Err(LoginRefusal::TooMany);
-    }
+        let Some(window) = state.connect.admits_sign_in(addr.ip()) else {
+            tracing::warn!(%peer, "refused a sign-in through caudra connect past its limit");
+            return Err(LoginRefusal::TooMany);
+        };
+        Some((addr.ip(), window))
+    } else {
+        None
+    };
     let label = device_label(&headers);
     let now = Instant::now();
     let auth = Arc::clone(&state.auth);
@@ -337,7 +341,11 @@ async fn login(
     .unwrap_or_else(|error| {
         tracing::error!(%error, "a sign-in did not finish");
         Err(LoginRefusal::NotSaved)
-    })?;
+    });
+    let token = token?;
+    if let Some((ip, window)) = reservation {
+        state.connect.successful_sign_in(ip, window);
+    }
     print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
     Ok(Json(LoginReply { token }))
 }

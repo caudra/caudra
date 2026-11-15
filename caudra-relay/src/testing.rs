@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -39,9 +39,11 @@ use url::Url;
 
 use crate::{
     Limits, Registry, RelayConfig, RelayError,
-    certificates::parse_leaf,
-    issuer::{DnsError, DnsProvider, IssueError, Issuer, TxtRecord},
+    certificates::{issue, key_and_csr, parse_leaf},
+    issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, TxtRecord},
+    registry::RelayCertificate,
     relay::{Relay, Shared},
+    throttle::ClientKey,
     tls::crypto_provider,
     unix_now,
 };
@@ -55,6 +57,7 @@ const CHALLENGE_VALUE: &str = "local-issuer";
 const VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const BACKDATE: Duration = Duration::from_secs(60);
 const SERIAL_BYTES: usize = 16;
+const REFUSED_BEFORE_ORDERING: &str = "the test CA refused the order before creating it";
 
 /// An rcgen CA that signs CSRs at once, after a DNS-01 round trip through its [`DnsProvider`],
 /// unless a test holds its orders.
@@ -64,6 +67,9 @@ pub struct LocalIssuer {
     dns: Arc<dyn DnsProvider>,
     revoked: Mutex<Vec<String>>,
     held: AtomicBool,
+    renew_at_once: AtomicBool,
+    fail_before_ordering: AtomicBool,
+    renewal_info_down: AtomicBool,
 }
 
 impl LocalIssuer {
@@ -82,12 +88,31 @@ impl LocalIssuer {
             dns,
             revoked: Mutex::new(Vec::new()),
             held: AtomicBool::new(false),
+            renew_at_once: AtomicBool::new(false),
+            fail_before_ordering: AtomicBool::new(false),
+            renewal_info_down: AtomicBool::new(false),
         })
     }
 
     /// Keeps every order from now on pending, as at a CA that takes its time.
     pub fn hold_orders(&self) {
         self.held.store(true, Ordering::Relaxed);
+    }
+
+    /// Gives every certificate issued from now on a renewal window that starts at once,
+    /// rather than the middle third of its validity.
+    pub fn renew_at_once(&self) {
+        self.renew_at_once.store(true, Ordering::Relaxed);
+    }
+
+    /// Fails the next order before the CA creates it, as a CA that refuses `newOrder` does.
+    pub fn fail_next_before_ordering(&self) {
+        self.fail_before_ordering.store(true, Ordering::Relaxed);
+    }
+
+    /// Fails every renewal window request from now on, as a CA whose ARI is unreachable.
+    pub fn take_renewal_info_down(&self) {
+        self.renewal_info_down.store(true, Ordering::Relaxed);
     }
 
     /// The root every certificate this issuer signs chains to.
@@ -114,6 +139,11 @@ impl Issuer for LocalIssuer {
     ) -> Result<String, IssueError> {
         if self.held.load(Ordering::Relaxed) {
             future::pending::<()>().await;
+        }
+        if self.fail_before_ordering.swap(false, Ordering::Relaxed) {
+            return Err(IssueError::NotOrdered(Box::new(IssueError::Refused(
+                REFUSED_BEFORE_ORDERING.to_owned(),
+            ))));
         }
         let record = self
             .dns
@@ -144,7 +174,17 @@ impl Issuer for LocalIssuer {
     }
 
     async fn renewal_window(&self, _cert_id: &str) -> Result<Option<RenewalWindow>, IssueError> {
-        Ok(None)
+        if self.renewal_info_down.load(Ordering::Relaxed) {
+            return Err(IssueError::Unavailable);
+        }
+        let now = unix_now();
+        Ok(self
+            .renew_at_once
+            .load(Ordering::Relaxed)
+            .then(|| RenewalWindow {
+                start: now,
+                end: now + VALIDITY.as_secs(),
+            }))
     }
 
     async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError> {
@@ -157,19 +197,23 @@ impl Issuer for LocalIssuer {
     }
 }
 
-/// Remembers the TXT records that are set right now.
+/// Remembers the TXT records that are set right now, with their values.
 #[derive(Default)]
 pub struct FakeDns {
-    records: Mutex<Vec<TxtRecord>>,
+    records: Mutex<Vec<(TxtRecord, String)>>,
     created: AtomicU64,
 }
 
 impl FakeDns {
+    fn set(&self) -> MutexGuard<'_, Vec<(TxtRecord, String)>> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn records(&self) -> Vec<TxtRecord> {
-        self.records
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.set()
+            .iter()
+            .map(|(record, _)| record.clone())
+            .collect()
     }
 
     /// How many records were ever set.
@@ -180,23 +224,30 @@ impl FakeDns {
 
 #[async_trait]
 impl DnsProvider for FakeDns {
-    async fn set_txt(&self, name: &str, _value: &str) -> Result<TxtRecord, DnsError> {
+    async fn set_txt(&self, name: &str, value: &str) -> Result<TxtRecord, DnsError> {
         let record = TxtRecord {
             name: name.to_owned(),
             id: self.created.fetch_add(1, Ordering::Relaxed).to_string(),
         };
-        self.records
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(record.clone());
+        self.set().push((record.clone(), value.to_owned()));
         Ok(record)
     }
 
     async fn remove_txt(&self, record: &TxtRecord) -> Result<(), DnsError> {
-        self.records
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|kept| kept != record);
+        self.set().retain(|(kept, _)| kept != record);
+        Ok(())
+    }
+
+    async fn find_txt(&self, name: &str, value: &str) -> Result<Vec<TxtRecord>, DnsError> {
+        Ok(self
+            .set()
+            .iter()
+            .filter(|(record, kept)| record.name == name && kept == value)
+            .map(|(record, _)| record.clone())
+            .collect())
+    }
+
+    async fn wait_visible(&self, _name: &str, _value: &str) -> Result<(), DnsError> {
         Ok(())
     }
 }
@@ -208,6 +259,8 @@ pub struct TestRelay {
     addr: SocketAddr,
     relay_url: Url,
     issuer: Arc<LocalIssuer>,
+    /// The issuer a relay started with an unreachable CA orders through.
+    deferred: Option<Arc<DeferredIssuer>>,
     dns: Arc<FakeDns>,
     client_config: Arc<ClientConfig>,
     stop: CancellationToken,
@@ -223,13 +276,41 @@ impl TestRelay {
     }
 
     pub async fn start_with(limits: Limits) -> Result<Self, RelayError> {
+        Self::launch(limits, false).await
+    }
+
+    /// A relay whose CA does not answer until [`TestRelay::reach_ca`], started over a
+    /// registry that already holds the relay certificate the local CA issued.
+    pub async fn start_with_unreachable_ca(limits: Limits) -> Result<Self, RelayError> {
+        Self::launch(limits, true).await
+    }
+
+    async fn launch(limits: Limits, unreachable_ca: bool) -> Result<Self, RelayError> {
         let db = TempDir::new()?;
         let dns = Arc::new(FakeDns::default());
         let issuer = Arc::new(LocalIssuer::new(dns.clone()).map_err(IssueError::from)?);
         let registry = Registry::open(&db.path().join(DB_FILE))?;
         let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
         config.limits = limits;
-        let relay = Relay::start(config, registry, issuer.clone()).await?;
+        let deferred = match unreachable_ca {
+            true => {
+                let (key_pkcs8, csr) = key_and_csr(TEST_RELAY_HOST).map_err(IssueError::from)?;
+                let issued = issue(issuer.as_ref(), TEST_RELAY_HOST, &csr, None).await?;
+                registry
+                    .store_relay_certificate(
+                        TEST_RELAY_HOST.to_owned(),
+                        RelayCertificate { key_pkcs8, issued },
+                    )
+                    .await?;
+                Some(Arc::new(DeferredIssuer::default()))
+            }
+            false => None,
+        };
+        let relay_issuer: Arc<dyn Issuer> = match &deferred {
+            Some(deferred) => deferred.clone(),
+            None => issuer.clone(),
+        };
+        let relay = Relay::start(config, registry, relay_issuer).await?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let relay_url = Url::parse(&format!("https://{TEST_RELAY_HOST}:{}", addr.port()))
@@ -252,6 +333,7 @@ impl TestRelay {
             addr,
             relay_url,
             issuer,
+            deferred,
             dns,
             client_config: Arc::new(client_config),
             stop,
@@ -289,8 +371,8 @@ impl TestRelay {
             .build()
     }
 
-    /// Opens a device tunnel the way `Tunnel::open` does, over TLS that trusts the test root,
-    /// and returns once the relay routes the device's host to it.
+    /// Opens a device tunnel over TLS that trusts the test root, and returns once the relay
+    /// routes the device's host to it.
     pub async fn tunnel(&self, key: &DeviceKey) -> caudra_connect::Result<Tunnel> {
         let tcp = TcpStream::connect(self.addr).await?;
         let server_name = ServerName::try_from(TEST_RELAY_HOST)
@@ -303,6 +385,27 @@ impl TestRelay {
         let tunnel = Tunnel::handshake(socket, key, TEST_RELAY_HOST).await?;
         self.shared.tunnels.online_soon(&tunnel.ready().name).await;
         Ok(tunnel)
+    }
+
+    /// Lets a relay started with an unreachable CA reach its local one.
+    pub fn reach_ca(&self) {
+        if let Some(deferred) = &self.deferred {
+            deferred.set(self.issuer.clone());
+        }
+    }
+
+    /// Resolves once no connection from 127.0.0.1 is open on the relay.
+    pub async fn connections_closed(&self) {
+        self.shared
+            .clients
+            .released(&ClientKey::new(Ipv4Addr::LOCALHOST.into()))
+            .await;
+    }
+
+    /// How many request nonces the relay remembers.
+    #[cfg(test)]
+    pub(crate) fn tracked_nonces(&self) -> usize {
+        self.shared.verifier.tracked()
     }
 
     pub fn issuer(&self) -> &LocalIssuer {

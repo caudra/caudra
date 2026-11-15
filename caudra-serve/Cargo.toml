@@ -33,7 +33,7 @@ getrandom = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "server"] }
-hyper-util = { workspace = true, features = ["service", "tokio"] }
+hyper-util = { workspace = true, features = ["client-proxy", "service", "tokio"] }
 if-addrs = { workspace = true }
 include_dir = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"] }

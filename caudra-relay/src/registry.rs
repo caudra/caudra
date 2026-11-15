@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 use tokio::task::{JoinError, spawn_blocking};
 
-use crate::{certificates::Issued, names::random_name};
+use crate::{certificates::Issued, issuer::TxtRecord, names::random_name, throttle::ClientKey};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAY_SECS: u64 = 24 * 60 * 60;
@@ -22,11 +22,15 @@ const WEEK_SECS: u64 = 7 * DAY_SECS;
 const NAME_ATTEMPTS: usize = 16;
 const SCOPE_REGISTRATION: &str = "registration";
 const SCOPE_ORDER: &str = "order";
+const SCOPE_ISSUANCE: &str = "issuance";
+/// The one key the relay-wide issuance budget counts under.
+const ISSUANCE_KEY: &str = "relay";
 const STATE_PENDING: &str = "pending";
 const STATE_ISSUED: &str = "issued";
 const STATE_FAILED: &str = "failed";
 /// Each entry upgrades the schema by one version, in order.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE devices (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
@@ -71,7 +75,23 @@ const MIGRATIONS: &[&str] = &["
         renewal_start INTEGER NOT NULL,
         renewal_end INTEGER NOT NULL
     );
-"];
+",
+    "
+    CREATE TABLE challenge_records (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created INTEGER NOT NULL
+    );
+",
+    "
+    CREATE TABLE challenge_intents (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        value TEXT NOT NULL,
+        created INTEGER NOT NULL
+    );
+",
+];
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -99,6 +119,10 @@ pub enum RegistryError {
     OrderPending,
     #[error("replaces does not name this device's current certificate")]
     NotCurrent,
+    #[error("the current certificate is not due for renewal yet")]
+    TooEarly,
+    #[error("the relay ordered as many new certificates this week as its CA allows")]
+    IssuanceBudget,
 }
 
 type Result<T, E = RegistryError> = std::result::Result<T, E>;
@@ -111,11 +135,36 @@ pub struct DeviceRecord {
     pub revoked: bool,
 }
 
+/// How many orders without `replaces` fit in any 7 days.
+#[derive(Clone, Copy)]
+pub struct OrderLimits {
+    pub per_device: u32,
+    /// Across all devices.
+    pub total: u32,
+}
+
 /// What a device's new certificate order asks for.
+#[derive(Clone)]
 pub struct OrderRequest {
     pub device: String,
     pub key_hash: String,
     pub replaces: Option<String>,
+}
+
+/// Why an order failed, and whether it counts against the order quotas.
+pub struct FailedOrder {
+    pub error: String,
+    /// False when the order failed before the CA created it, which gives its quota back.
+    pub reached_ca: bool,
+}
+
+/// A DNS-01 challenge record about to be created, kept until its provider id is recorded, so
+/// one created by a run that stopped in between is found and removed at the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeIntent {
+    pub id: i64,
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Clone)]
@@ -157,7 +206,7 @@ impl Registry {
     pub async fn register(
         &self,
         public_key: PublicKey,
-        client: String,
+        client: ClientKey,
         limit: u32,
         now: u64,
     ) -> Result<DeviceRecord> {
@@ -177,16 +226,16 @@ impl Registry {
                 transaction.commit()?;
                 return Ok(device);
             }
-            if quota_used(&transaction, SCOPE_REGISTRATION, &client, since)? >= limit {
-                return Err(RegistryError::RegistrationQuota);
-            }
+            check_registration_quota(&transaction, &client, limit, since)?;
             let name = fresh_name(&transaction)?;
             transaction.execute(
                 "INSERT INTO devices (id, name, public_key, created, last_seen)
                  VALUES (?1, ?2, ?3, ?4, ?4)",
                 params![id, name, public_key.to_string(), now],
             )?;
-            record_quota(&transaction, SCOPE_REGISTRATION, &client, now)?;
+            for (key, _) in client.limits(limit) {
+                record_quota(&transaction, SCOPE_REGISTRATION, key, now)?;
+            }
             transaction.commit()?;
             Ok(DeviceRecord {
                 id,
@@ -194,6 +243,27 @@ impl Registry {
                 public_key,
                 revoked: false,
             })
+        })
+        .await
+    }
+
+    /// Fails as [`Registry::register`] would for want of quota, without registering: an
+    /// unknown device needs room in `client`'s daily quota. It says nothing about a known
+    /// device, revoked or not, before the request's signature is checked.
+    pub async fn check_registration(
+        &self,
+        id: String,
+        client: ClientKey,
+        limit: u32,
+        now: u64,
+    ) -> Result<()> {
+        let since = sql_time(now.saturating_sub(DAY_SECS));
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            match device(&transaction, &id)? {
+                Some(_) => Ok(()),
+                None => check_registration_quota(&transaction, &client, limit, since),
+            }
         })
         .await
     }
@@ -268,8 +338,15 @@ impl Registry {
     }
 
     /// Records a pending order after checking that the key is new, that `replaces` names the
-    /// current certificate, and that an order without `replaces` fits the weekly quota.
-    pub async fn begin_order(&self, order: OrderRequest, limit: u32, now: u64) -> Result<i64> {
+    /// current certificate and that it is due, and that an order without `replaces` fits the
+    /// device's and the relay's weekly quotas. Every order without `replaces` counts, issued or
+    /// not, because the CA counts orders too.
+    pub async fn begin_order(
+        &self,
+        order: OrderRequest,
+        limits: OrderLimits,
+        now: u64,
+    ) -> Result<i64> {
         let since = sql_time(now.saturating_sub(WEEK_SECS));
         let now = sql_time(now);
         self.call(move |connection| {
@@ -293,15 +370,31 @@ impl Registry {
             }
             match &order.replaces {
                 Some(replaces) => {
-                    if current_cert_id(&transaction, &order.device)?.as_ref() != Some(replaces) {
+                    let Some((current, renewal_start)) =
+                        current_certificate(&transaction, &order.device)?
+                    else {
                         return Err(RegistryError::NotCurrent);
+                    };
+                    if current != *replaces {
+                        return Err(RegistryError::NotCurrent);
+                    }
+                    if now < renewal_start {
+                        return Err(RegistryError::TooEarly);
                     }
                 }
                 None => {
-                    if quota_used(&transaction, SCOPE_ORDER, &order.device, since)? >= limit {
+                    if quota_used(&transaction, SCOPE_ORDER, &order.device, since)?
+                        >= limits.per_device
+                    {
                         return Err(RegistryError::OrderQuota);
                     }
+                    if quota_used(&transaction, SCOPE_ISSUANCE, ISSUANCE_KEY, since)?
+                        >= limits.total
+                    {
+                        return Err(RegistryError::IssuanceBudget);
+                    }
                     record_quota(&transaction, SCOPE_ORDER, &order.device, now)?;
+                    record_quota(&transaction, SCOPE_ISSUANCE, ISSUANCE_KEY, now)?;
                 }
             }
             transaction.execute(
@@ -322,10 +415,13 @@ impl Registry {
         .await
     }
 
-    pub async fn finish_order(&self, row: i64, outcome: Result<Issued, String>) -> Result<()> {
+    /// Records how the order in `row` ended. A new order that failed before reaching the CA
+    /// gives back what it took of the device's and the relay's weekly quotas.
+    pub async fn finish_order(&self, row: i64, outcome: Result<Issued, FailedOrder>) -> Result<()> {
         self.call(move |connection| {
+            let transaction = connection.transaction()?;
             match outcome {
-                Ok(issued) => connection.execute(
+                Ok(issued) => transaction.execute(
                     "UPDATE certificates SET state = ?2, cert_id = ?3, chain = ?4, not_after = ?5,
                      renewal_start = ?6, renewal_end = ?7 WHERE id = ?1",
                     params![
@@ -338,11 +434,41 @@ impl Registry {
                         sql_time(issued.renewal.end)
                     ],
                 )?,
-                Err(error) => connection.execute(
-                    "UPDATE certificates SET state = ?2, error = ?3 WHERE id = ?1",
-                    params![row, STATE_FAILED, error],
-                )?,
+                Err(failed) => {
+                    if !failed.reached_ca {
+                        refund_order(&transaction, row)?;
+                    }
+                    transaction.execute(
+                        "UPDATE certificates SET state = ?2, error = ?3 WHERE id = ?1",
+                        params![row, STATE_FAILED, failed.error],
+                    )?
+                }
             };
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stores the renewal window the CA suggests now for the device's issued `cert_id`.
+    pub async fn update_renewal(
+        &self,
+        device: String,
+        cert_id: String,
+        window: RenewalWindow,
+    ) -> Result<()> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE certificates SET renewal_start = ?3, renewal_end = ?4
+                 WHERE device = ?1 AND cert_id = ?2 AND state = ?5",
+                params![
+                    device,
+                    cert_id,
+                    sql_time(window.start),
+                    sql_time(window.end),
+                    STATE_ISSUED
+                ],
+            )?;
             Ok(())
         })
         .await
@@ -391,6 +517,83 @@ impl Registry {
                     },
                 )
                 .optional()?)
+        })
+        .await
+    }
+
+    /// Remembers a DNS-01 challenge record before it is created.
+    pub async fn add_challenge_intent(&self, name: String, value: String, now: u64) -> Result<i64> {
+        let now = sql_time(now);
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO challenge_intents (name, value, created) VALUES (?1, ?2, ?3)",
+                params![name, value, now],
+            )?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// Replaces the intent `intent` with the record the provider created for it, so one an
+    /// interrupted order leaves behind is removed at the next start.
+    pub async fn record_challenge(&self, intent: i64, record: TxtRecord, now: u64) -> Result<()> {
+        let now = sql_time(now);
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            transaction.execute(
+                "INSERT OR REPLACE INTO challenge_records (id, name, created) VALUES (?1, ?2, ?3)",
+                params![record.id, record.name, now],
+            )?;
+            transaction.execute("DELETE FROM challenge_intents WHERE id = ?1", [intent])?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn remove_challenge_intent(&self, intent: i64) -> Result<()> {
+        self.call(move |connection| {
+            connection.execute("DELETE FROM challenge_intents WHERE id = ?1", [intent])?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn challenge_intents(&self) -> Result<Vec<ChallengeIntent>> {
+        self.call(|connection| {
+            Ok(connection
+                .prepare("SELECT id, name, value FROM challenge_intents ORDER BY id")?
+                .query_map([], |row| {
+                    Ok(ChallengeIntent {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        value: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn remove_challenge_record(&self, id: String) -> Result<()> {
+        self.call(move |connection| {
+            connection.execute("DELETE FROM challenge_records WHERE id = ?1", [id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn challenge_records(&self) -> Result<Vec<TxtRecord>> {
+        self.call(|connection| {
+            Ok(connection
+                .prepare("SELECT id, name FROM challenge_records ORDER BY created")?
+                .query_map([], |row| {
+                    Ok(TxtRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -532,15 +735,57 @@ fn retire_name(transaction: &Transaction<'_>, id: &str, now: i64) -> Result<()> 
     Ok(())
 }
 
-fn current_cert_id(transaction: &Transaction<'_>, device: &str) -> Result<Option<String>> {
+/// The ARI id of the device's newest issued certificate and when its renewal window starts.
+fn current_certificate(
+    transaction: &Transaction<'_>,
+    device: &str,
+) -> Result<Option<(String, i64)>> {
     Ok(transaction
         .query_row(
-            "SELECT cert_id FROM certificates WHERE device = ?1 AND state = ?2
+            "SELECT cert_id, renewal_start FROM certificates WHERE device = ?1 AND state = ?2
              ORDER BY id DESC LIMIT 1",
             params![device, STATE_ISSUED],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
+}
+
+/// Checks the quota of the client's address and, for IPv6, of its /48.
+fn check_registration_quota(
+    transaction: &Transaction<'_>,
+    client: &ClientKey,
+    limit: u32,
+    since: i64,
+) -> Result<()> {
+    for (key, limit) in client.limits(limit) {
+        if quota_used(transaction, SCOPE_REGISTRATION, key, since)? >= limit {
+            return Err(RegistryError::RegistrationQuota);
+        }
+    }
+    Ok(())
+}
+
+/// Gives back the quota events a new order in `row` recorded when it began.
+fn refund_order(transaction: &Transaction<'_>, row: i64) -> Result<()> {
+    let (device, created, renewal): (String, i64, bool) = transaction.query_row(
+        "SELECT device, created, replaces IS NOT NULL FROM certificates WHERE id = ?1",
+        [row],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if renewal {
+        return Ok(());
+    }
+    for (scope, key) in [
+        (SCOPE_ORDER, device.as_str()),
+        (SCOPE_ISSUANCE, ISSUANCE_KEY),
+    ] {
+        transaction.execute(
+            "DELETE FROM quota_events WHERE rowid =
+             (SELECT rowid FROM quota_events WHERE scope = ?1 AND key = ?2 AND at = ?3 LIMIT 1)",
+            params![scope, key, created],
+        )?;
+    }
+    Ok(())
 }
 
 fn quota_used(transaction: &Transaction<'_>, scope: &str, key: &str, since: i64) -> Result<u32> {
@@ -561,31 +806,83 @@ fn record_quota(transaction: &Transaction<'_>, scope: &str, key: &str, now: i64)
 
 #[cfg(test)]
 mod tests {
-    use caudra_connect::DeviceKey;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use caudra_connect::{DeviceKey, api::CertificateState};
     use tempfile::TempDir;
+    use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ChallengeIntent, DAY_SECS, DeviceRecord, FailedOrder, OrderLimits, OrderRequest, Registry,
+        RegistryError, RenewalWindow, Result, WEEK_SECS,
+    };
+    use crate::{
+        certificates::Issued,
+        issuer::TxtRecord,
+        throttle::{ClientKey, IPV6_NETWORK_FACTOR},
+    };
 
-    const CLIENT: &str = "203.0.113.7";
+    const CLIENT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    const NETWORK: [u16; 3] = [0x2001, 0xdb8, 1];
+    const RECORD_VALUE: &str = "challenge-digest";
+    const FAILED: &str = "failed";
     const NOW: u64 = 1_700_000_000;
     const LIMIT: u32 = 2;
+    const LIMITS: OrderLimits = OrderLimits {
+        per_device: LIMIT,
+        total: 2 * LIMIT,
+    };
     const KEY_HASH: &str = "key-hash";
+    const CERT_ID: &str = "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE";
+    const RENEWAL_START: u64 = NOW + DAY_SECS;
+    const RECORD_NAME: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
+    const RECORD_ID: &str = "record-id";
+    const RESTARTED: &str = "restarted";
+    const DB_FILE: &str = "relay.db";
+    const OTHER_KEY_HASH: &str = "other-key-hash";
 
     fn registry() -> (TempDir, Registry) {
         let directory = TempDir::new().unwrap();
-        let registry = Registry::open(&directory.path().join("relay.db")).unwrap();
+        let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
         (directory, registry)
     }
 
+    fn client() -> ClientKey {
+        ClientKey::new(IpAddr::V4(CLIENT))
+    }
+
+    /// The `index`th /64 of one /48.
+    fn subnet(index: u16) -> ClientKey {
+        let [first, second, third] = NETWORK;
+        ClientKey::new(IpAddr::V6(Ipv6Addr::new(
+            first, second, third, index, 0, 0, 0, 1,
+        )))
+    }
+
+    fn failed(reached_ca: bool) -> FailedOrder {
+        FailedOrder {
+            error: FAILED.into(),
+            reached_ca,
+        }
+    }
+
     async fn register(registry: &Registry, now: u64) -> Result<DeviceRecord> {
+        register_from(registry, client(), now).await
+    }
+
+    async fn register_from(
+        registry: &Registry,
+        client: ClientKey,
+        now: u64,
+    ) -> Result<DeviceRecord> {
         let key = DeviceKey::generate().unwrap().public_key();
-        registry.register(key, CLIENT.into(), LIMIT, now).await
+        registry.register(key, client, LIMIT, now).await
     }
 
     #[tokio::test]
     async fn reopening_keeps_devices_and_schema() {
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join("relay.db");
+        let path = directory.path().join(DB_FILE);
         let device = register(&Registry::open(&path).unwrap(), NOW)
             .await
             .unwrap();
@@ -609,6 +906,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_quota_also_counts_an_ipv6_network() {
+        let (_directory, registry) = registry();
+        let network_limit = LIMIT * u32::from(IPV6_NETWORK_FACTOR);
+        let mut index = 0;
+        while register_from(&registry, subnet(index), NOW).await.is_ok() {
+            index += 1;
+        }
+        assert_eq!(u32::from(index), network_limit);
+        assert!(matches!(
+            register_from(&registry, subnet(index + 1), NOW).await,
+            Err(RegistryError::RegistrationQuota)
+        ));
+        register(&registry, NOW).await.unwrap();
+    }
+
+    #[test_case(false, true ; "before_the_ca")]
+    #[test_case(true, false ; "at_the_ca")]
+    #[tokio::test]
+    async fn a_new_order_that_never_reached_the_ca_gives_its_quota_back(
+        reached_ca: bool,
+        refunded: bool,
+    ) {
+        let (_directory, registry) = registry();
+        let device = register(&registry, NOW).await.unwrap();
+        let limits = OrderLimits {
+            per_device: 1,
+            total: 1,
+        };
+        let row = registry
+            .begin_order(order(&device, KEY_HASH, None), limits, NOW)
+            .await
+            .unwrap();
+        registry
+            .finish_order(row, Err(failed(reached_ca)))
+            .await
+            .unwrap();
+        let again = registry
+            .begin_order(order(&device, OTHER_KEY_HASH, None), limits, NOW)
+            .await;
+        assert_eq!(again.is_ok(), refunded);
+    }
+
+    #[tokio::test]
     async fn expired_names_are_never_reused() {
         let (_directory, registry) = registry();
         let device = register(&registry, NOW).await.unwrap();
@@ -616,7 +956,7 @@ mod tests {
         assert_eq!(retired, vec![device.name.clone()]);
         assert_eq!(registry.device(device.id.clone()).await.unwrap(), None);
         let again = registry
-            .register(device.public_key, CLIENT.into(), LIMIT, NOW + 2)
+            .register(device.public_key, client(), LIMIT, NOW + 2)
             .await
             .unwrap();
         assert_ne!(again.name, device.name);
@@ -627,9 +967,13 @@ mod tests {
         let (_directory, registry) = registry();
         let device = register(&registry, NOW).await.unwrap();
         registry.revoke(device.id.clone(), NOW).await.unwrap();
+        registry
+            .check_registration(device.id.clone(), client(), LIMIT, NOW)
+            .await
+            .unwrap();
         assert!(matches!(
             registry
-                .register(device.public_key, CLIENT.into(), LIMIT, NOW)
+                .register(device.public_key, client(), LIMIT, NOW)
                 .await,
             Err(RegistryError::Revoked)
         ));
@@ -645,11 +989,8 @@ mod tests {
                 key_hash: format!("{KEY_HASH}-{attempt}"),
                 replaces: None,
             };
-            let row = registry.begin_order(order, LIMIT, NOW).await.unwrap();
-            registry
-                .finish_order(row, Err("failed".into()))
-                .await
-                .unwrap();
+            let row = registry.begin_order(order, LIMITS, NOW).await.unwrap();
+            registry.finish_order(row, Err(failed(true))).await.unwrap();
         }
         let order = OrderRequest {
             device: device.id,
@@ -657,7 +998,7 @@ mod tests {
             replaces: None,
         };
         assert!(matches!(
-            registry.begin_order(order, LIMIT, NOW).await,
+            registry.begin_order(order, LIMITS, NOW).await,
             Err(RegistryError::OrderQuota)
         ));
     }
@@ -671,10 +1012,133 @@ mod tests {
             key_hash: KEY_HASH.into(),
             replaces: None,
         };
-        registry.begin_order(order, LIMIT, NOW).await.unwrap();
-        registry.fail_pending_orders("restarted").await.unwrap();
+        registry.begin_order(order, LIMITS, NOW).await.unwrap();
+        registry.fail_pending_orders(RESTARTED).await.unwrap();
         let status = registry.certificate(device.id).await.unwrap().unwrap();
         assert_eq!(status.state, CertificateState::Failed);
-        assert_eq!(status.error.as_deref(), Some("restarted"));
+        assert_eq!(status.error.as_deref(), Some(RESTARTED));
+    }
+
+    fn order(device: &DeviceRecord, key_hash: &str, replaces: Option<&str>) -> OrderRequest {
+        OrderRequest {
+            device: device.id.clone(),
+            key_hash: key_hash.into(),
+            replaces: replaces.map(str::to_owned),
+        }
+    }
+
+    fn issued() -> Issued {
+        Issued {
+            chain_pem: "PEM".into(),
+            cert_id: CERT_ID.into(),
+            not_after: RENEWAL_START + DAY_SECS,
+            renewal: RenewalWindow {
+                start: RENEWAL_START,
+                end: RENEWAL_START + 1,
+            },
+        }
+    }
+
+    #[test_case(RENEWAL_START - 1, true ; "before_the_window")]
+    #[test_case(RENEWAL_START, false ; "inside_the_window")]
+    #[tokio::test]
+    async fn renewals_wait_for_the_renewal_window(now: u64, too_early: bool) {
+        let (_directory, registry) = registry();
+        let device = register(&registry, NOW).await.unwrap();
+        let row = registry
+            .begin_order(order(&device, KEY_HASH, None), LIMITS, NOW)
+            .await
+            .unwrap();
+        registry.finish_order(row, Ok(issued())).await.unwrap();
+        let renewal = order(&device, OTHER_KEY_HASH, Some(CERT_ID));
+        let begun = registry.begin_order(renewal, LIMITS, now).await;
+        assert_eq!(matches!(begun, Err(RegistryError::TooEarly)), too_early);
+        assert_eq!(begun.is_ok(), !too_early);
+    }
+
+    #[tokio::test]
+    async fn new_orders_share_one_weekly_budget_across_devices() {
+        let (_directory, registry) = registry();
+        for attempt in 0..LIMITS.total {
+            let device = register(&registry, NOW + u64::from(attempt) * DAY_SECS)
+                .await
+                .unwrap();
+            let row = registry
+                .begin_order(
+                    order(&device, &format!("{KEY_HASH}-{attempt}"), None),
+                    LIMITS,
+                    NOW,
+                )
+                .await
+                .unwrap();
+            registry.finish_order(row, Err(failed(true))).await.unwrap();
+        }
+        let device = register(&registry, NOW + WEEK_SECS).await.unwrap();
+        assert!(matches!(
+            registry
+                .begin_order(order(&device, KEY_HASH, None), LIMITS, NOW)
+                .await,
+            Err(RegistryError::IssuanceBudget)
+        ));
+        registry
+            .begin_order(order(&device, KEY_HASH, None), LIMITS, NOW + WEEK_SECS + 1)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn checking_a_registration_follows_the_quota_without_using_it() {
+        let (_directory, registry) = registry();
+        let key = DeviceKey::generate().unwrap().public_key();
+        for _ in 0..LIMIT {
+            registry
+                .check_registration(key.device_id(), client(), LIMIT, NOW)
+                .await
+                .unwrap();
+        }
+        register(&registry, NOW).await.unwrap();
+        let device = register(&registry, NOW).await.unwrap();
+        assert!(matches!(
+            registry
+                .check_registration(key.device_id(), client(), LIMIT, NOW)
+                .await,
+            Err(RegistryError::RegistrationQuota)
+        ));
+        registry
+            .check_registration(device.id, client(), LIMIT, NOW)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn challenge_records_are_kept_from_their_intent_until_removed() {
+        let (_directory, registry) = registry();
+        let intent = registry
+            .add_challenge_intent(RECORD_NAME.into(), RECORD_VALUE.into(), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.challenge_intents().await.unwrap(),
+            vec![ChallengeIntent {
+                id: intent,
+                name: RECORD_NAME.into(),
+                value: RECORD_VALUE.into(),
+            }]
+        );
+        let record = TxtRecord {
+            name: RECORD_NAME.into(),
+            id: RECORD_ID.into(),
+        };
+        registry
+            .record_challenge(intent, record.clone(), NOW)
+            .await
+            .unwrap();
+        assert!(registry.challenge_intents().await.unwrap().is_empty());
+        assert_eq!(registry.challenge_records().await.unwrap(), vec![record]);
+        registry
+            .remove_challenge_record(RECORD_ID.into())
+            .await
+            .unwrap();
+        assert!(registry.challenge_records().await.unwrap().is_empty());
     }
 }

@@ -23,7 +23,7 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 use tracing::debug;
-use yamux::{Config, Connection, DEFAULT_CREDIT, Mode, Stream};
+use yamux::{Config, Connection, ConnectionError, DEFAULT_CREDIT, Mode, Stream};
 
 use crate::{
     ConnectError, Result,
@@ -33,13 +33,21 @@ use crate::{
     },
 };
 
-/// yamux tears the whole connection down when a peer exceeds its stream limit, so the relay
-/// enforces [`MAX_STREAMS`] itself and yamux keeps headroom for streams still closing.
-const MUX_STREAM_CEILING: usize = 2 * MAX_STREAMS;
+/// yamux tears the whole connection down when a peer exceeds its stream limit, so the device
+/// accepts twice the [`MAX_STREAMS`] the relay may open, as headroom for streams still closing.
+const DEVICE_STREAM_CEILING: usize = 2 * MAX_STREAMS;
+/// yamux gives every stream a receive window of at least [`DEFAULT_CREDIT`] (256 KiB) and
+/// requires the connection's window to cover that for each stream it allows. The relay
+/// buffers what a device sends for slow clients, so its tunnels allow 64 streams, 16 MiB per
+/// tunnel at most, and open at most [`MAX_RELAY_STREAMS`] of them.
+const RELAY_STREAM_CEILING: usize = 2 * MAX_RELAY_STREAMS;
+/// Streams the relay opens at once on one tunnel, half its yamux ceiling, so streams still
+/// closing never push yamux over it.
+pub const MAX_RELAY_STREAMS: usize = 32;
 
 pub type TunnelStream = Compat<Stream>;
 pub(crate) type Opened = (StreamOpen, TunnelStream);
-pub(crate) type StreamRequest = oneshot::Sender<Stream>;
+pub(crate) type StreamRequest = oneshot::Sender<Result<Stream>>;
 
 pub(crate) struct Driver(JoinHandle<Result<()>>);
 
@@ -65,7 +73,11 @@ pub(crate) fn accept_streams<S>(socket: WebSocketStream<S>, opened: mpsc::Sender
 where
     S: TokioRead + TokioWrite + Unpin + Send + 'static,
 {
-    let mut connection = Connection::new(WebSocketIo::new(socket), config(), Mode::Server);
+    let mut connection = Connection::new(
+        WebSocketIo::new(socket),
+        config(DEVICE_STREAM_CEILING),
+        Mode::Server,
+    );
     Driver::spawn(async move {
         let mut opening = FuturesUnordered::new();
         poll_fn(|cx| {
@@ -115,7 +127,11 @@ pub(crate) fn open_streams<S>(
 where
     S: TokioRead + TokioWrite + Unpin + Send + 'static,
 {
-    let mut connection = Connection::new(WebSocketIo::new(socket), config(), Mode::Client);
+    let mut connection = Connection::new(
+        WebSocketIo::new(socket),
+        config(RELAY_STREAM_CEILING),
+        Mode::Client,
+    );
     Driver::spawn(async move {
         let mut pending: Option<StreamRequest> = None;
         poll_fn(|cx| {
@@ -130,7 +146,10 @@ where
                 };
                 match connection.poll_new_outbound(cx) {
                     Poll::Ready(Ok(stream)) => {
-                        let _ = request.send(stream);
+                        let _ = request.send(Ok(stream));
+                    }
+                    Poll::Ready(Err(ConnectionError::TooManyStreams)) => {
+                        let _ = request.send(Err(ConnectError::Overloaded));
                     }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
                     Poll::Pending => {
@@ -153,11 +172,12 @@ where
     })
 }
 
-fn config() -> Config {
+/// A connection allowing `streams` streams of [`DEFAULT_CREDIT`] each and no window growth.
+fn config(streams: usize) -> Config {
     let mut config = Config::default();
     config
-        .set_max_num_streams(MUX_STREAM_CEILING)
-        .set_max_connection_receive_window(Some(MUX_STREAM_CEILING * DEFAULT_CREDIT as usize));
+        .set_max_num_streams(streams)
+        .set_max_connection_receive_window(Some(streams * DEFAULT_CREDIT as usize));
     config
 }
 

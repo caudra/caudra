@@ -73,7 +73,7 @@ use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::Service;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -175,6 +175,7 @@ const THREAD_NAME: &str = "caudra-serve";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
 const WORKER_THREADS: usize = 2;
+const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long open connections and sockets may finish once a stop is
 /// requested, or once they reach their lifetime. Whatever is still open after
 /// it is dropped, so a stop always ends.
@@ -1044,7 +1045,13 @@ pub(crate) async fn serve_connection<I>(
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let lifetime = Lifetime::starting_now(lifetime);
-    let connection = http1::Builder::new()
+    let mut builder = http1::Builder::new();
+    if ingress == Ingress::Connect {
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(CONNECT_HEADER_TIMEOUT);
+    }
+    let connection = builder
         .serve_connection(
             io,
             WithPeer {
@@ -1328,6 +1335,7 @@ mod tests {
     use caudra_terminal_host::bounded_process;
     use http::Method;
     use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
@@ -1335,6 +1343,12 @@ mod tests {
     use crate::test_server::{TestServer, UNFINISHED_BODY};
 
     const HELD_CONNECTIONS: u32 = 2;
+    const PARTIAL_CONNECT_HEADERS: &[u8] = b"GET / HTTP/1.1\r\nHost: incomplete";
+    const CONNECT_TIMEOUT_RESPONSE: &[u8] = b"HTTP/1.1 408 Request Timeout\r\n";
+    const CONNECT_TEST_BUFFER: usize = 1024;
+    const CONNECT_TEST_PORT: u16 = 1;
+    const CONNECT_TEST_MARGIN: Duration = Duration::from_secs(1);
+
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
     const PAIR_ADDRESS: &str = "192.168.1.20:22837";
@@ -1390,6 +1404,38 @@ mod tests {
     const ADDRESS_FAMILY_UNSUPPORTED: i32 = 10047;
     #[cfg(unix)]
     const ADDRESS_FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
+
+    #[test_case(Ingress::Connect, true ; "connect_headers_expire")]
+    #[test_case(Ingress::Direct, false ; "direct_ingress_unchanged")]
+    #[tokio::test(start_paused = true)]
+    async fn connect_half_sent_headers_release_the_stream(ingress: Ingress, expires: bool) {
+        let (mut client, server) = tokio::io::duplex(CONNECT_TEST_BUFFER);
+        let task = tokio::spawn(serve_connection(
+            TokioIo::new(server),
+            Router::new(),
+            Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, CONNECT_TEST_PORT))),
+            Tailnet(false),
+            ingress,
+            SERVE_LIMITS.lifetime,
+            CancellationToken::new(),
+        ));
+        client.write_all(PARTIAL_CONNECT_HEADERS).await.unwrap();
+        tokio::task::yield_now().await;
+        time::advance(CONNECT_HEADER_TIMEOUT + CONNECT_TEST_MARGIN).await;
+        tokio::task::yield_now().await;
+        if expires {
+            time::timeout(CONNECT_TEST_MARGIN, task)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(response.is_empty() || response.starts_with(CONNECT_TIMEOUT_RESPONSE));
+        } else {
+            assert!(!task.is_finished());
+            task.abort();
+        }
+    }
 
     /// Whether IPv6 is off on this host: unsupported, or with no address to
     /// bind.

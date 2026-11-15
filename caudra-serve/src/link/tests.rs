@@ -1,9 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{self, Command};
+use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -18,11 +20,12 @@ use caudra_link::control::{
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
-    AddressKind, CloseCode, HubAddress, HubTrust, Invitation, Link, LinkError, LinkOptions,
-    NodeIdentity, Session,
+    AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
+    LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
+use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
 };
@@ -94,6 +97,7 @@ const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
 const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
 const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
 const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
+const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/api/link";
 
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
@@ -1607,6 +1611,18 @@ pub(super) fn link_hub(state: &Path) -> LinkHub {
     link_hub_until(state, CancellationToken::new())
 }
 
+#[test_case(LOOPBACK_ADDRESS, NodeKind::Remote, false ; "remote_ipv4")]
+#[test_case("ws://[::1]/api/link", NodeKind::Remote, false ; "remote_ipv6")]
+#[test_case("ws://[::ffff:127.0.0.1]/api/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
+#[test_case("ws://localhost/api/link", NodeKind::Remote, false ; "remote_localhost")]
+#[test_case(LOOPBACK_ADDRESS, NodeKind::Local, true ; "local_node")]
+#[test_case(DIRECT_ADDRESS, NodeKind::Remote, true ; "remote_lan")]
+fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, advertised: bool) {
+    let address = HubAddress::new(Url::parse(url).unwrap(), AddressKind::Direct).unwrap();
+    let addresses = super::advertised_addresses(&[address], kind);
+    assert_eq!(!addresses.is_empty(), advertised);
+}
+
 #[test_case(true; "feature_advertised")]
 #[test_case(false; "old_node")]
 #[tokio::test]
@@ -1624,6 +1640,11 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
         Session::pair(node_frames, &identity, &invitation, &pins, now_ms()),
         hub.accept(hub_frames),
     )
+    .unwrap();
+    hub.set_addresses(&[
+        Url::parse(DIRECT_ADDRESS).unwrap(),
+        Url::parse(LOOPBACK_ADDRESS).unwrap(),
+    ])
     .unwrap();
     let mut greeting = hello(
         identity.public(),
@@ -1664,7 +1685,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
         assert_eq!(
             message,
             ControlMessage::Addresses {
-                addresses: hub.addresses.borrow().clone()
+                addresses: super::advertised_addresses(&hub.addresses.borrow(), NodeKind::Remote)
             }
         );
         hub.set_connect_address(None).unwrap();
@@ -1889,6 +1910,79 @@ mod headless;
 mod native;
 mod relay;
 mod stalled_disk;
+
+#[test_case(4, false ; "post_handshake_load_retries_io")]
+#[test_case(5, false ; "post_handshake_save_retries_io")]
+#[test_case(4, true ; "post_handshake_load_stops_on_corruption")]
+#[test_case(5, true ; "post_handshake_save_stops_on_corruption")]
+#[tokio::test(start_paused = true)]
+async fn post_handshake_pin_errors_retry_unless_storage_refuses(fail_at: usize, corrupt: bool) {
+    let (hub_state, node_state) = (private_dir(), private_dir());
+    let hub = link_hub(hub_state.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ANY_PORT))
+        .await
+        .unwrap();
+    let address = Url::parse(&format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let invitation =
+        Invitation::parse(&hub.invite(slice::from_ref(&address)).await.unwrap().urls[0]).unwrap();
+    let store = LinkStore::open(node_state.path()).unwrap();
+    let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
+        hub.accept(accepted(&listener).await).await
+    });
+    paired.unwrap();
+    let mut pin = pin.unwrap();
+    pin.addresses = vec![HubAddress::new(address, AddressKind::Direct).unwrap()];
+    pin.url = DIRECT_ADDRESS.into();
+    store.save_pin(&pin).await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    assert!(
+        store
+            .stall()
+            .set(Box::new(move || {
+                let count = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == fail_at {
+                    return Err(if corrupt {
+                        LinkError::CorruptStore("link/hubs.json")
+                    } else {
+                        LinkError::Storage(PrivateFileError::Io(ErrorKind::Interrupted))
+                    });
+                }
+                Ok(())
+            }))
+            .is_ok()
+    );
+    let stop = CancellationToken::new();
+    let dialer = dialer(store, node_state.path(), stop.clone());
+    let mut linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
+        id: pin.id,
+        label: pin.label,
+    }));
+    if corrupt {
+        let (ended, accepted) = futures_util::join!(&mut linking, async {
+            hub.accept(accepted(&listener).await).await
+        });
+        accepted.unwrap();
+        assert!(matches!(ended.unwrap(), Err(LinkError::CorruptStore(_))));
+        return;
+    }
+    let answer = async {
+        for _ in 0..2 {
+            hub.accept(accepted(&listener).await).await.unwrap();
+        }
+    };
+    tokio::select! {
+        () = answer => {},
+        ended = &mut linking => panic!("{NEVER_DIALED_AGAIN}: {ended:?}"),
+    }
+    assert!(calls.load(Ordering::SeqCst) > fail_at);
+    stop.cancel();
+    assert_eq!(linking.await.unwrap().unwrap(), HubEnd::Stopped);
+}
 
 #[cfg(unix)]
 mod over_the_socket {

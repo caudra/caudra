@@ -77,6 +77,7 @@ impl LocalRelay {
             connect: Some(ConnectConfig {
                 enabled: true,
                 relay: self.relay.relay_url().clone(),
+                device_zone: TEST_DEVICE_ZONE.to_owned(),
             }),
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),

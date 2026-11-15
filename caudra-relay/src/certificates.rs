@@ -174,10 +174,11 @@ pub fn key_and_csr(host: &str) -> Result<(Vec<u8>, Vec<u8>), rcgen::Error> {
 
 #[cfg(test)]
 mod tests {
-    use rcgen::{DnType, PublicKeyData, SanType};
+    use caudra_connect::api::RenewalWindow;
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData, SanType};
     use test_case::test_case;
 
-    use super::*;
+    use super::{CsrError, check_csr, key_hash, middle_third};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const OTHER: &str = "bold-heron-2zzz.d.caudra.net";

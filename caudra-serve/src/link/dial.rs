@@ -63,20 +63,20 @@ struct Pins {
     /// Runs before every read or write of the file, as a slow disk would
     /// stall it.
     #[cfg(test)]
-    stall: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    stall: OnceLock<Box<dyn Fn() -> Result<(), LinkError> + Send + Sync>>,
 }
 
 impl Pins {
-    fn trust(&self) -> &HubTrust {
+    fn trust(&self) -> Result<&HubTrust, LinkError> {
         #[cfg(test)]
         if let Some(stall) = self.stall.get() {
-            stall();
+            stall()?;
         }
-        &self.trust
+        Ok(&self.trust)
     }
 
     fn list(&self) -> Result<Vec<HubPin>, LinkError> {
-        self.trust().list()
+        self.trust()?.list()
     }
 
     fn pin(&self, id: &str) -> Result<Option<HubPin>, LinkError> {
@@ -108,7 +108,7 @@ impl LinkStore {
     }
 
     #[cfg(test)]
-    pub(super) fn stall(&self) -> &OnceLock<Box<dyn Fn() + Send + Sync>> {
+    pub(super) fn stall(&self) -> &OnceLock<Box<dyn Fn() -> Result<(), LinkError> + Send + Sync>> {
         &self.pins.stall
     }
 
@@ -123,7 +123,7 @@ impl LinkStore {
     /// Forgets hub `id`, so a new invitation pairs it again. False when no
     /// hub has that id.
     pub(crate) fn remove(&self, id: &str) -> Result<bool, LinkError> {
-        when_unlocked(|| self.pins.trust().remove(id))
+        when_unlocked(|| self.pins.trust()?.remove(id))
     }
 
     /// Notes hub `id` as revoked, so the node never dials it again.
@@ -133,7 +133,7 @@ impl LinkStore {
         };
         when_unlocked(|| {
             self.pins
-                .trust()
+                .trust()?
                 .revoke(&pin.identity.ed25519_public, now_ms())
         })
     }
@@ -148,7 +148,7 @@ impl HubPins for LinkStore {
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
         let (pins, pin) = (Arc::clone(&self.pins), pin.clone());
-        async move { blocking(move || pins.trust().save(&pin)).await? }.boxed()
+        async move { blocking(move || pins.trust()?.save(&pin)).await? }.boxed()
     }
 }
 
@@ -218,7 +218,7 @@ pub(crate) async fn pair(
         .ok_or(LinkError::Authentication)?;
     label.clone_into(&mut pin.label);
     let pins = Arc::clone(&store.pins);
-    blocking(move || when_unlocked(|| pins.trust().save(&pin)).map(|()| pin)).await?
+    blocking(move || when_unlocked(|| pins.trust()?.save(&pin)).map(|()| pin)).await?
 }
 
 /// What a node needs to link to its hubs, shared by each hub it dials.
@@ -354,12 +354,18 @@ impl Dialer {
                     };
                     match &result {
                         Ok(_) => {
-                            let Some(mut current) = self.store.load_pin(id).await? else {
-                                return Ok(Tried::Ended(HubEnd::Removed));
+                            let mut current = match self.store.load_pin(id).await {
+                                Ok(Some(current)) => current,
+                                Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
+                                Err(error) => return unreachable(error),
                             };
-                            current.url = address.url;
-                            current.url_kind = address.kind;
-                            self.store.save_pin(&current).await?;
+                            if current.url != address.url || current.url_kind != address.kind {
+                                current.url = address.url;
+                                current.url_kind = address.kind;
+                                if let Err(error) = self.store.save_pin(&current).await {
+                                    return unreachable(error);
+                                }
+                            }
                             break;
                         }
                         Err(error)
@@ -389,7 +395,7 @@ impl Dialer {
             }
             (Err(error), _) if error.is_storage_refusal() => Err(error),
             (Err(error), _) => {
-                tracing::warn!(%hub, %error, "a hub dropped the handshake");
+                tracing::debug!(%hub, %error, "a hub dropped the handshake");
                 Ok(Tried::Unreachable(error))
             }
         }

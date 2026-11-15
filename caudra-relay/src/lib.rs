@@ -18,15 +18,16 @@ mod splice;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+mod throttle;
 mod tls;
 mod tunnels;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use acme::{AcmeIssuer, LETS_ENCRYPT_DIRECTORY};
+pub use acme::{AcmeAccount, AcmeIssuer, Challenges, LETS_ENCRYPT_DIRECTORY};
 pub use cloudflare::CloudflareDns;
 pub use config::{DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, Limits, MAX_DRAIN, RelayConfig};
-pub use issuer::{DnsError, DnsProvider, IssueError, Issuer, TxtRecord};
+pub use issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, TxtRecord};
 pub use registry::{Registry, RegistryError};
 pub use relay::{Relay, RelayError};
 

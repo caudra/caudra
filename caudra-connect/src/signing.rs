@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
@@ -18,9 +18,26 @@ pub const HEADER_DEVICE: &str = "caudra-device";
 pub const HEADER_TIMESTAMP: &str = "caudra-timestamp";
 pub const HEADER_NONCE: &str = "caudra-nonce";
 pub const HEADER_SIGNATURE: &str = "caudra-signature";
-pub const MAX_SKEW_SECS: u64 = 300;
-pub const MAX_NONCES_PER_DEVICE: usize = 1024;
-const MAX_TRACKED_DEVICES: usize = 65_536;
+/// How old a request's timestamp may be. Its nonce is remembered at least this long.
+pub const MAX_PAST_SKEW_SECS: u64 = 300;
+/// How far ahead a request's timestamp may be, kept small so a nonce is never remembered for
+/// much more than [`MAX_PAST_SKEW_SECS`].
+pub const MAX_FUTURE_SKEW_SECS: u64 = 60;
+/// Live nonces one device may hold, far above what a device polling its certificate sends.
+pub const MAX_NONCES_PER_DEVICE: usize = 256;
+/// Nonces the verifier remembers across all devices, a few dozen MiB at most.
+pub const MAX_TRACKED_NONCES: usize = 128 * 1024;
+/// Past this many parts in eight of the cache, the rest is a reserve: a device the verifier
+/// does not track yet is refused, and one it tracks may hold at most
+/// [`MAX_RESERVED_NONCES_PER_DEVICE`], so neither a crowd of new keys nor a few busy devices
+/// lock out the devices already in it.
+const NEW_DEVICE_EIGHTHS: usize = 7;
+/// Live nonces a device may hold once the cache is into its reserve, a few times what a
+/// device sends in the skew window.
+pub const MAX_RESERVED_NONCES_PER_DEVICE: usize = 32;
+const EIGHTHS: usize = 8;
+/// Nonces expire a bucket of timestamps at a time, never one by one.
+const BUCKET_SECS: u64 = 30;
 const REQUEST_DOMAIN: &str = "caudra-connect-request-v1";
 const NONCE_BYTES: usize = 16;
 
@@ -30,7 +47,9 @@ pub enum VerifyError {
     Header(&'static str),
     #[error("request was signed by another device")]
     Device,
-    #[error("request timestamp is more than {MAX_SKEW_SECS} seconds off")]
+    #[error(
+        "request timestamp is more than {MAX_PAST_SKEW_SECS} seconds old or {MAX_FUTURE_SKEW_SECS} seconds ahead"
+    )]
     Skew,
     #[error("request signature does not verify")]
     Signature,
@@ -38,6 +57,8 @@ pub enum VerifyError {
     Replay,
     #[error("device sent more than {MAX_NONCES_PER_DEVICE} requests within the skew window")]
     Saturated,
+    #[error("relay is tracking as many requests as it can; try again later")]
+    Busy,
 }
 
 /// What a request signature covers besides the timestamp and nonce.
@@ -117,16 +138,72 @@ impl SignedHeaders {
     }
 }
 
-/// Checks signed requests on the relay: clock skew, signature, then a per-device nonce cache
-/// that remembers every nonce for as long as its timestamp stays acceptable.
-#[derive(Default)]
+/// Checks signed requests on the relay: clock skew, signature, then a nonce cache that
+/// remembers every nonce for as long as its timestamp stays acceptable. The cache holds at most
+/// its capacity and refuses requests beyond it rather than forget a live nonce. Each device
+/// holds at most [`MAX_NONCES_PER_DEVICE`], and fewer once the cache is into its reserve.
 pub struct Verifier {
-    seen: Mutex<HashMap<String, HashMap<String, u64>>>,
+    capacity: usize,
+    seen: Mutex<Seen>,
+}
+
+type NonceKey = (String, [u8; NONCE_BYTES]);
+
+#[derive(Default)]
+struct Seen {
+    nonces: HashSet<NonceKey>,
+    per_device: HashMap<String, usize>,
+    /// The nonces of each bucket of timestamps, oldest bucket first.
+    buckets: BTreeMap<u64, Vec<NonceKey>>,
+}
+
+impl Seen {
+    /// Forgets the buckets whose every timestamp is too old to be accepted again.
+    fn expire(&mut self, now: u64) {
+        while let Some(bucket) = self.buckets.first_entry() {
+            let after = bucket.key().saturating_add(1).saturating_mul(BUCKET_SECS);
+            if after.saturating_add(MAX_PAST_SKEW_SECS) > now {
+                break;
+            }
+            for key in bucket.remove() {
+                self.nonces.remove(&key);
+                if let Some(count) = self.per_device.get_mut(&key.0) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.per_device.remove(&key.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for Verifier {
+    fn default() -> Self {
+        Self::with_capacity(MAX_TRACKED_NONCES)
+    }
 }
 
 impl Verifier {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A verifier that remembers at most `capacity` nonces.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// How many nonces the verifier remembers right now.
+    pub fn tracked(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nonces
+            .len()
     }
 
     pub fn verify(
@@ -148,12 +225,13 @@ impl Verifier {
         if headers.device != key.device_id() {
             return Err(VerifyError::Device);
         }
-        if headers.timestamp.abs_diff(now) > MAX_SKEW_SECS {
+        let oldest = now.saturating_sub(MAX_PAST_SKEW_SECS);
+        let newest = now.saturating_add(MAX_FUTURE_SKEW_SECS);
+        if !(oldest..=newest).contains(&headers.timestamp) {
             return Err(VerifyError::Skew);
         }
-        if decode::<NONCE_BYTES>(&headers.nonce).is_none() {
-            return Err(VerifyError::Header(HEADER_NONCE));
-        }
+        let nonce =
+            decode::<NONCE_BYTES>(&headers.nonce).ok_or(VerifyError::Header(HEADER_NONCE))?;
         key.verify(
             request
                 .message(headers.timestamp, &headers.nonce)
@@ -161,33 +239,30 @@ impl Verifier {
             &headers.signature,
         )
         .map_err(|_| VerifyError::Signature)?;
-        self.remember(&headers.device, &headers.nonce, headers.timestamp, now)
+        self.remember((headers.device.clone(), nonce), headers.timestamp, now)
     }
 
-    fn remember(
-        &self,
-        device: &str,
-        nonce: &str,
-        timestamp: u64,
-        now: u64,
-    ) -> Result<(), VerifyError> {
-        let live = |used: &u64| used.saturating_add(MAX_SKEW_SECS) >= now;
+    fn remember(&self, key: NonceKey, timestamp: u64, now: u64) -> Result<(), VerifyError> {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if seen.len() >= MAX_TRACKED_DEVICES {
-            seen.retain(|_, nonces| {
-                nonces.retain(|_, used| live(used));
-                !nonces.is_empty()
-            });
-        }
-        let nonces = seen.entry(device.to_owned()).or_default();
-        nonces.retain(|_, used| live(used));
-        if nonces.contains_key(nonce) {
+        seen.expire(now);
+        if seen.nonces.contains(&key) {
             return Err(VerifyError::Replay);
         }
-        if nonces.len() >= MAX_NONCES_PER_DEVICE {
+        let tracked = seen.per_device.get(&key.0).copied().unwrap_or_default();
+        if tracked >= MAX_NONCES_PER_DEVICE {
             return Err(VerifyError::Saturated);
         }
-        nonces.insert(nonce.to_owned(), timestamp);
+        let in_reserve = seen.nonces.len() >= self.capacity / EIGHTHS * NEW_DEVICE_EIGHTHS;
+        let reserve_refuses = tracked == 0 || tracked >= MAX_RESERVED_NONCES_PER_DEVICE;
+        if (in_reserve && reserve_refuses) || seen.nonces.len() >= self.capacity {
+            return Err(VerifyError::Busy);
+        }
+        *seen.per_device.entry(key.0.clone()).or_default() += 1;
+        seen.buckets
+            .entry(timestamp / BUCKET_SECS)
+            .or_default()
+            .push(key.clone());
+        seen.nonces.insert(key);
         Ok(())
     }
 }
@@ -200,12 +275,22 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use http::HeaderMap;
     use test_case::test_case;
 
-    use super::*;
-    use crate::key::tests::{GOLDEN_DEVICE_ID, golden_key};
+    use super::{
+        BUCKET_SECS, EIGHTHS, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+        MAX_FUTURE_SKEW_SECS, MAX_NONCES_PER_DEVICE, MAX_PAST_SKEW_SECS,
+        MAX_RESERVED_NONCES_PER_DEVICE, NEW_DEVICE_EIGHTHS, NONCE_BYTES, RequestParts,
+        SignedHeaders, Verifier, VerifyError,
+    };
+    use crate::key::{
+        DeviceKey, random_token,
+        tests::{GOLDEN_DEVICE_ID, golden_key},
+    };
 
     const TIMESTAMP: u64 = 1_700_000_000;
+    const CAPACITY: usize = 16;
     const NONCE: &str = "EREREREREREREREREREREQ";
     const BODY: &[u8] = br#"{"csr":"MIIB","replaces":null}"#;
     const PATH: &str = "/v1/devices/Vkdap1RjR0wChd9dvyvKtz/certificate";
@@ -260,9 +345,9 @@ mod tests {
         );
     }
 
-    #[test_case(TIMESTAMP - MAX_SKEW_SECS ; "oldest_accepted")]
+    #[test_case(TIMESTAMP - MAX_FUTURE_SKEW_SECS ; "furthest_ahead_accepted")]
     #[test_case(TIMESTAMP ; "exact")]
-    #[test_case(TIMESTAMP + MAX_SKEW_SECS ; "newest_accepted")]
+    #[test_case(TIMESTAMP + MAX_PAST_SKEW_SECS ; "oldest_accepted")]
     fn verifier_accepts_requests_within_skew(now: u64) {
         let key = golden_key().public_key();
         assert_eq!(
@@ -271,8 +356,8 @@ mod tests {
         );
     }
 
-    #[test_case(TIMESTAMP - MAX_SKEW_SECS - 1 ; "from_the_future")]
-    #[test_case(TIMESTAMP + MAX_SKEW_SECS + 1 ; "stale")]
+    #[test_case(TIMESTAMP - MAX_FUTURE_SKEW_SECS - 1 ; "from_the_future")]
+    #[test_case(TIMESTAMP + MAX_PAST_SKEW_SECS + 1 ; "stale")]
     fn verifier_rejects_requests_outside_skew(now: u64) {
         let key = golden_key().public_key();
         assert_eq!(
@@ -290,7 +375,12 @@ mod tests {
             .verify_at(&key, &golden_request(), &headers, TIMESTAMP)
             .unwrap();
         assert_eq!(
-            verifier.verify_at(&key, &golden_request(), &headers, TIMESTAMP + MAX_SKEW_SECS),
+            verifier.verify_at(
+                &key,
+                &golden_request(),
+                &headers,
+                TIMESTAMP + MAX_PAST_SKEW_SECS
+            ),
             Err(VerifyError::Replay)
         );
     }
@@ -341,8 +431,149 @@ mod tests {
             verifier.verify_at(&public, &request, &next, TIMESTAMP),
             Err(VerifyError::Saturated)
         );
-        let later = TIMESTAMP + MAX_SKEW_SECS + 1;
-        let fresh = request.sign_at(&key, later, &random_token::<NONCE_BYTES>().unwrap());
-        assert_eq!(verifier.verify_at(&public, &request, &fresh, later), Ok(()));
+        let fresh = request.sign_at(&key, expired(), &random_token::<NONCE_BYTES>().unwrap());
+        assert_eq!(
+            verifier.verify_at(&public, &request, &fresh, expired()),
+            Ok(())
+        );
+    }
+
+    /// The first second at which nothing signed at [`TIMESTAMP`] is remembered any more.
+    fn expired() -> u64 {
+        (TIMESTAMP / BUCKET_SECS + 1) * BUCKET_SECS + MAX_PAST_SKEW_SECS
+    }
+
+    fn signed_by(key: &DeviceKey, timestamp: u64) -> SignedHeaders {
+        golden_request().sign_at(key, timestamp, &random_token::<NONCE_BYTES>().unwrap())
+    }
+
+    fn verify(
+        verifier: &Verifier,
+        key: &DeviceKey,
+        headers: &SignedHeaders,
+        now: u64,
+    ) -> Result<(), VerifyError> {
+        verifier.verify_at(&key.public_key(), &golden_request(), headers, now)
+    }
+
+    /// Adds nonces from `key` until the cache holds `until`.
+    fn fill(verifier: &Verifier, key: &DeviceKey, until: usize) {
+        while verifier.tracked() < until {
+            verify(verifier, key, &signed_by(key, TIMESTAMP), TIMESTAMP).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crowd_in_the_reserve_refuses_only_itself() {
+        let capacity = EIGHTHS * MAX_NONCES_PER_DEVICE;
+        let reserve_starts = capacity / EIGHTHS * NEW_DEVICE_EIGHTHS;
+        let verifier = Verifier::with_capacity(capacity);
+        let established = DeviceKey::generate().unwrap();
+        verify(
+            &verifier,
+            &established,
+            &signed_by(&established, TIMESTAMP),
+            TIMESTAMP,
+        )
+        .unwrap();
+        let busy = DeviceKey::generate().unwrap();
+        fill(&verifier, &busy, MAX_NONCES_PER_DEVICE + 1);
+        assert_eq!(
+            verify(&verifier, &busy, &signed_by(&busy, TIMESTAMP), TIMESTAMP),
+            Err(VerifyError::Saturated)
+        );
+        while verifier.tracked() < reserve_starts {
+            let fresh = DeviceKey::generate().unwrap();
+            let until = (verifier.tracked() + MAX_NONCES_PER_DEVICE).min(reserve_starts);
+            fill(&verifier, &fresh, until);
+        }
+
+        let newcomer = DeviceKey::generate().unwrap();
+        assert_eq!(
+            verify(
+                &verifier,
+                &newcomer,
+                &signed_by(&newcomer, TIMESTAMP),
+                TIMESTAMP
+            ),
+            Err(VerifyError::Busy)
+        );
+        for _ in 1..MAX_RESERVED_NONCES_PER_DEVICE {
+            verify(
+                &verifier,
+                &established,
+                &signed_by(&established, TIMESTAMP),
+                TIMESTAMP,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            verify(
+                &verifier,
+                &established,
+                &signed_by(&established, TIMESTAMP),
+                TIMESTAMP
+            ),
+            Err(VerifyError::Busy)
+        );
+    }
+
+    #[test]
+    fn verifier_keeps_live_nonces_and_refuses_new_devices_at_capacity() {
+        let verifier = Verifier::with_capacity(CAPACITY);
+        let tracked = golden_key();
+        let first = signed_by(&tracked, TIMESTAMP);
+        verify(&verifier, &tracked, &first, TIMESTAMP).unwrap();
+        for _ in 1..CAPACITY / EIGHTHS * NEW_DEVICE_EIGHTHS {
+            verify(
+                &verifier,
+                &tracked,
+                &signed_by(&tracked, TIMESTAMP),
+                TIMESTAMP,
+            )
+            .unwrap();
+        }
+        let newcomer = DeviceKey::generate().unwrap();
+        assert_eq!(
+            verify(
+                &verifier,
+                &newcomer,
+                &signed_by(&newcomer, TIMESTAMP),
+                TIMESTAMP
+            ),
+            Err(VerifyError::Busy)
+        );
+        while verifier.tracked() < CAPACITY {
+            verify(
+                &verifier,
+                &tracked,
+                &signed_by(&tracked, TIMESTAMP),
+                TIMESTAMP,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            verify(
+                &verifier,
+                &tracked,
+                &signed_by(&tracked, TIMESTAMP),
+                TIMESTAMP
+            ),
+            Err(VerifyError::Busy)
+        );
+        assert_eq!(
+            verify(&verifier, &tracked, &first, TIMESTAMP + MAX_PAST_SKEW_SECS),
+            Err(VerifyError::Replay)
+        );
+        assert_eq!(
+            verify(
+                &verifier,
+                &newcomer,
+                &signed_by(&newcomer, expired()),
+                expired()
+            ),
+            Ok(())
+        );
+        assert_eq!(verifier.tracked(), 1);
     }
 }

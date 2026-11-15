@@ -274,6 +274,7 @@ fn a_stalled_disk_never_holds_the_nodes_runtime(call: NodeCall) {
             .set(Box::new(move || {
                 held.fetch_or(thread::current().id() == worker, Ordering::SeqCst);
                 stalled.stall();
+                Ok(())
             }))
             .is_ok()
     );

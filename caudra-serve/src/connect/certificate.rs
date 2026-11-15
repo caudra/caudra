@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use caudra_connect::api::{CertificateOrder, CertificateState, CertificateStatus};
+use caudra_connect::api::{CertificateOrder, CertificateState, CertificateStatus, ErrorCode};
 use caudra_connect::{ConnectError, RelayClient};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData};
 use rustls::crypto::CryptoProvider;
@@ -26,8 +26,6 @@ use super::{ConnectFailure, provider};
 const NO_CHAIN: &str = "the relay issued a certificate without its chain";
 const BAD_CHAIN: &str = "the certificate chain the relay issued does not parse";
 const NO_REASON: &str = "the relay gave no reason";
-/// What the relay answers an order while another is in flight.
-const IN_FLIGHT: u16 = 409;
 
 /// The relay calls the certificate manager makes, so tests can stand in for
 /// the relay.
@@ -178,7 +176,7 @@ fn certified_key(chain_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, Co
 /// What the manager does next.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// Ask the relay again about the order in flight.
+    /// Advance again soon: ask after the order in flight, or send a new one.
     Poll,
     /// Look again at this unix second, when the certificate is due.
     At(u64),
@@ -228,7 +226,12 @@ impl<R: Relay> CertificateManager<'_, R> {
 
     /// Sends `order`. The relay refuses a second order while one is in
     /// flight, which an order sent before a crash may be, so that one is
-    /// polled for rather than sent again.
+    /// polled for rather than sent again. A key the relay saw before may be
+    /// this order's own, issued while its answer was lost, so the certificate
+    /// is adopted when it holds the key. Otherwise an order the relay refuses
+    /// for its key or its `replaces` is dropped, so the next advance orders
+    /// anew with a fresh key. Any other refusal keeps the order to send again
+    /// after the caller backs off.
     async fn submit(&self, mut order: PendingOrder) -> Result<Next, ConnectFailure> {
         let request = CertificateOrder {
             csr: order.csr.clone(),
@@ -236,8 +239,27 @@ impl<R: Relay> CertificateManager<'_, R> {
         };
         let status = match self.relay.order_certificate(&request).await {
             Err(ConnectError::Api {
-                status: IN_FLIGHT, ..
+                code: ErrorCode::OrderPending,
+                ..
             }) => None,
+            Err(ConnectError::Api {
+                code: ErrorCode::KeyReused,
+                ..
+            }) => {
+                if let Some(current) = self.issued_for(&order).await? {
+                    return self.settle(order, current);
+                }
+                self.store.save_order(None)?;
+                return Ok(Next::Poll);
+            }
+            Err(ConnectError::Api {
+                code: ErrorCode::NotCurrent,
+                ..
+            }) => {
+                self.forget_replaced()?;
+                self.store.save_order(None)?;
+                return Ok(Next::Poll);
+            }
             status => Some(status?),
         };
         order.submitted = true;
@@ -246,6 +268,42 @@ impl<R: Relay> CertificateManager<'_, R> {
             Some(status) => self.settle(order, status),
             None => Ok(Next::Poll),
         }
+    }
+
+    /// The relay's current certificate for this device, when it was issued
+    /// for `order`'s key.
+    async fn issued_for(
+        &self,
+        order: &PendingOrder,
+    ) -> Result<Option<CertificateStatus>, ConnectFailure> {
+        let status = match self.relay.certificate().await {
+            Err(ConnectError::Api {
+                code: ErrorCode::NoCertificate,
+                ..
+            }) => return Ok(None),
+            status => status?,
+        };
+        let Some(chain_pem) = status
+            .chain_pem
+            .as_deref()
+            .filter(|_| status.state == CertificateState::Issued)
+        else {
+            return Ok(None);
+        };
+        let key = KeyPair::from_pem(&order.key_pem)?;
+        Ok((Leaf::parse(chain_pem)?.public_key == key.subject_public_key_info()).then_some(status))
+    }
+
+    /// The relay no longer counts the kept certificate as current, so the
+    /// next order renews nothing and is a new one.
+    fn forget_replaced(&self) -> Result<(), ConnectFailure> {
+        if let Some(kept) = self.store.certificate()? {
+            self.store.save_certificate(Some(&StoredCertificate {
+                cert_id: None,
+                ..kept
+            }))?;
+        }
+        Ok(())
     }
 
     async fn poll(&self, order: PendingOrder) -> Result<Next, ConnectFailure> {
@@ -325,19 +383,27 @@ impl Leaf {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::future::Future;
     use std::sync::Mutex;
 
-    use caudra_connect::api::RenewalWindow;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use caudra_connect::ConnectError;
+    use caudra_connect::api::{
+        CertificateOrder, CertificateState, CertificateStatus, ErrorCode, RenewalWindow,
+    };
     use rcgen::{
-        BasicConstraints, CertificateSigningRequestParams, DnValue, IsCa, Issuer, SanType,
-        date_time_ymd,
+        BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, DnValue,
+        IsCa, Issuer, KeyPair, SanType, date_time_ymd,
     };
     use rustls::pki_types::CertificateSigningRequestDer;
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio::runtime::Builder;
 
-    use super::*;
-    use crate::connect::store::private_state;
+    use super::{CertificateManager, Certificates, Next, Relay, self_signed};
+    use crate::connect::ConnectFailure;
+    use crate::connect::store::{Store, private_state};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const FIRST_ID: &str = "first-certificate";
@@ -350,6 +416,9 @@ mod tests {
     const NO_MORE_ANSWERS: &str = "the test relay has no more answers";
     const ORDER_REFUSED: &str = "rate limited";
     const ORDER_IN_FLIGHT: &str = "an order is pending";
+    const CONFLICT: u16 = 409;
+    const NOT_FOUND: u16 = 404;
+    const TOO_MANY_REQUESTS: u16 = 429;
 
     /// A CA that signs whatever CSR it is handed.
     struct CertificateAuthority {
@@ -378,9 +447,14 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Answer {
         Issue,
+        /// Issues, then loses the answer on the way back.
+        IssueLost,
+        /// The certificate issued last.
+        Current,
         Pending,
         Refuse,
-        InFlight,
+        /// An API error with this status and code.
+        Error(u16, ErrorCode),
     }
 
     /// A relay that answers each call from a script and records the orders.
@@ -415,9 +489,10 @@ mod tests {
                 .ok_or(ConnectError::Protocol(NO_MORE_ANSWERS))?;
             let last_csr = self.orders().last().map(|order| order.csr.clone());
             Ok(match answer {
-                Answer::InFlight => {
+                Answer::Error(status, code) => {
                     return Err(ConnectError::Api {
-                        status: IN_FLIGHT,
+                        status,
+                        code,
                         message: ORDER_IN_FLIGHT.to_owned(),
                     });
                 }
@@ -426,7 +501,11 @@ mod tests {
                     error: Some(ORDER_REFUSED.to_owned()),
                     ..status(CertificateState::Failed, None)
                 },
-                Answer::Issue => {
+                Answer::Current => status(
+                    CertificateState::Issued,
+                    self.issued.lock().unwrap().clone(),
+                ),
+                Answer::Issue | Answer::IssueLost => {
                     let id = if self.orders().len() > 1 {
                         RENEWED_ID
                     } else {
@@ -434,6 +513,9 @@ mod tests {
                     };
                     let chain = self.authority.sign(&last_csr.unwrap());
                     *self.issued.lock().unwrap() = Some((chain.clone(), id.to_owned()));
+                    if matches!(answer, Answer::IssueLost) {
+                        return Err(ConnectError::Closed);
+                    }
                     status(CertificateState::Issued, Some((chain, id.to_owned())))
                 }
             })
@@ -549,7 +631,10 @@ mod tests {
     #[test]
     fn an_order_the_relay_holds_already_is_polled_never_sent_again() {
         let fixture = Fixture::new();
-        let relay = FakeRelay::new(&[Answer::InFlight, Answer::Issue]);
+        let relay = FakeRelay::new(&[
+            Answer::Error(CONFLICT, ErrorCode::OrderPending),
+            Answer::Issue,
+        ]);
         assert_eq!(
             block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap(),
             Next::Poll
@@ -559,6 +644,79 @@ mod tests {
 
         assert_eq!(next, Next::At(WINDOW_START));
         assert_eq!(relay.orders().len(), 1);
+    }
+
+    #[test_case(&[Answer::Error(CONFLICT, ErrorCode::KeyReused), Answer::Current], Some(FIRST_ID) ; "key_reused")]
+    #[test_case(&[Answer::Error(CONFLICT, ErrorCode::KeyReused), Answer::Error(NOT_FOUND, ErrorCode::NoCertificate)], Some(FIRST_ID) ; "key_reused_without_a_certificate")]
+    #[test_case(&[Answer::Error(CONFLICT, ErrorCode::NotCurrent)], None ; "not_current")]
+    fn a_refused_renewal_orders_again_with_a_fresh_key(refusal: &[Answer], replaces: Option<&str>) {
+        let fixture = Fixture::new();
+        let answers: Vec<Answer> = [Answer::Issue]
+            .into_iter()
+            .chain(refusal.iter().copied())
+            .chain([Answer::Issue])
+            .collect();
+        let relay = FakeRelay::new(&answers);
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(
+            block_on(fixture.advance(&relay, WINDOW_START)).unwrap(),
+            Next::Poll
+        );
+        assert!(fixture.store.order().unwrap().is_none());
+        block_on(fixture.advance(&relay, WINDOW_START)).unwrap();
+
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 3);
+        assert_ne!(orders[2].csr, orders[1].csr);
+        assert_eq!(orders[2].replaces.as_deref(), replaces);
+    }
+
+    #[test]
+    fn a_certificate_issued_while_its_answer_was_lost_is_adopted() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[
+            Answer::IssueLost,
+            Answer::Error(CONFLICT, ErrorCode::KeyReused),
+            Answer::Current,
+        ]);
+        assert!(block_on(fixture.advance(&relay, NOT_BEFORE)).is_err());
+        let order = fixture.store.order().unwrap().unwrap();
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[1].csr, orders[0].csr);
+        let adopted = fixture.store.certificate().unwrap().unwrap();
+        assert_eq!(adopted.key_pem, order.key_pem);
+        assert_eq!(adopted.cert_id.as_deref(), Some(FIRST_ID));
+        assert!(fixture.store.order().unwrap().is_none());
+        assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    #[test_case(CONFLICT, ErrorCode::TooEarly ; "too_early")]
+    #[test_case(TOO_MANY_REQUESTS, ErrorCode::IssuanceBudget ; "issuance_budget")]
+    fn a_deferred_order_is_kept_and_sent_again_after_backing_off(status: u16, code: ErrorCode) {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Error(status, code), Answer::Issue]);
+
+        let error = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ConnectFailure::Relay(ConnectError::Api { code: read, .. }) if read == code
+        ));
+        let kept = fixture.store.order().unwrap().unwrap();
+        assert!(!kept.submitted);
+        assert_eq!(
+            block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap(),
+            Next::At(WINDOW_START)
+        );
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[1].csr, orders[0].csr);
     }
 
     #[test]

@@ -9,7 +9,7 @@ import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 const HOST = "device.example.test"
 const NOW = Date.UTC(2026, 10, 15)
 const REFUSED = "The relay refused this request"
-const OFF: ConnectStatus = { state: "off", host: null, relay: "https://relay.example.test", certificate_valid_until: null, last_error: null }
+const OFF: ConnectStatus = { state: "off", host: null, relay: "https://relay.example.test", certificate_valid_until: null, tunnel_error: null, certificate_error: null }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -70,7 +70,9 @@ test.each<[Partial<ConnectStatus>, string]>([
   [{ state: "online" }, "Waiting for certificate"],
   [{ state: "online", certificate_valid_until: NOW }, "Waiting for certificate"],
   [{ state: "online", certificate_valid_until: NOW + 1 }, "Online"],
-  [{ state: "online", last_error: REFUSED }, "Error"],
+  [{ state: "online", tunnel_error: REFUSED }, "Error"],
+  [{ state: "online", certificate_error: REFUSED }, "Error"],
+  [{ state: "off", tunnel_error: REFUSED }, "Off"],
 ])("connect status %j reads %s", (status, label) => {
   expect(connectLabel({ ...OFF, ...status }, NOW)).toBe(label)
 })
@@ -80,6 +82,20 @@ test("an unavailable experiment explains how to enable it and offers no actions"
   const container = await mount(store)
   expect(container.textContent).toContain(CONNECT_UNAVAILABLE)
   expect(container.querySelectorAll("button")).toHaveLength(0)
+})
+
+test.each(["tunnel_error", "certificate_error"] as const)("recovering %s does not hide the other error", async (first) => {
+  const { store, fake } = server({ ...ONLINE, tunnel_error: REFUSED, certificate_error: REFUSED })
+  const container = await mount(store)
+  expect(container.querySelectorAll('[role="alert"]')).toHaveLength(2)
+  fake.status = { ...fake.status, [first]: null }
+  await act(async () => store.getState().refreshConnect())
+  expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+  expect(container.querySelector('[data-testid="connect-status"]')?.textContent).toBe("Error")
+  fake.status = { ...fake.status, tunnel_error: null, certificate_error: null, certificate_valid_until: Date.now() + 60_000 }
+  await act(async () => store.getState().refreshConnect())
+  expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0)
+  expect(container.querySelector('[data-testid="connect-status"]')?.textContent).toBe("Online")
 })
 
 test("connect enables, disables, and forgets only after confirmation", async () => {

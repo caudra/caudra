@@ -66,11 +66,54 @@ pub struct RenewalWindow {
     pub end: u64,
 }
 
+/// Why the relay refused a request, so a device can tell an order in flight from one it must
+/// send again. A code this build does not know decodes as [`ErrorCode::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The request's signature, timestamp or nonce did not check out.
+    Unauthorized,
+    /// The client address or device sent too many requests; try again later.
+    RateLimited,
+    /// The relay is at capacity; try again later.
+    Busy,
+    UnknownDevice,
+    Revoked,
+    InvalidRequest,
+    InvalidCsr,
+    NoCertificate,
+    RegistrationQuota,
+    OrderQuota,
+    /// The relay ordered as many new certificates this week as its CA allows.
+    IssuanceBudget,
+    /// Another order for this device is in flight; poll it.
+    OrderPending,
+    /// The CSR's key was used before; order again with a fresh key.
+    KeyReused,
+    /// `replaces` does not name the device's current certificate; order without it.
+    NotCurrent,
+    /// The certificate `replaces` names is not due for renewal yet.
+    TooEarly,
+    Internal,
+    #[serde(other)]
+    Other,
+}
+
+/// The JSON body of every error the relay answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        CertificateState, CertificateStatus, ErrorBody, ErrorCode, RenewalWindow, certificate_path,
+        device_path,
+    };
 
     #[test_case(
         CertificateStatus { state: CertificateState::Pending, chain_pem: None, cert_id: None, renewal: None, error: None },
@@ -94,6 +137,12 @@ mod tests {
             serde_json::from_str::<CertificateStatus>(json).unwrap(),
             status
         );
+    }
+
+    #[test_case(r#"{"code":"order_pending","message":"busy"}"#, ErrorCode::OrderPending ; "known")]
+    #[test_case(r#"{"code":"from_a_newer_relay","message":"busy"}"#, ErrorCode::Other ; "unknown")]
+    fn error_body_decodes_codes(json: &str, code: ErrorCode) {
+        assert_eq!(serde_json::from_str::<ErrorBody>(json).unwrap().code, code);
     }
 
     #[test]

@@ -28,15 +28,17 @@ const NO_SERVER: &str = "No Caudra server runs. Start one with caudra serve.";
 /// server, or runs `action` on it.
 pub fn run(action: Option<ConnectAction>, cli: &Cli) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
-    if let Some(enabled) = match action {
-        None => Some(true),
-        Some(ConnectAction::Disable) => Some(false),
-        Some(ConnectAction::Status | ConnectAction::Forget) => None,
-    } {
+    let claim = Instance::claim(&storage, CLAIM_BUDGET)?;
+    if matches!(&claim, Claim::Won(_))
+        && let Some(enabled) = match action {
+            None => Some(true),
+            Some(ConnectAction::Disable) => Some(false),
+            Some(ConnectAction::Status | ConnectAction::Forget) => None,
+        }
+    {
         let path = global_config_path().ok_or_eyre(NO_GLOBAL_CONFIG)?;
         set_connect_enabled(&path, enabled).context("write the connect setting")?;
     }
-    let claim = Instance::claim(&storage, CLAIM_BUDGET)?;
     let printed = match (action, claim) {
         (None, Claim::Running(running)) => connect_enable(&running, io::stdout().is_terminal())?,
         (None, Claim::Won(_)) => ENABLED_FOR_NEXT.to_owned(),

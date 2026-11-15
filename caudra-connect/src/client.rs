@@ -13,8 +13,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    WebSocketStream, connect_async_with_config,
-    tungstenite::{Error as WebSocketError, client::IntoClientRequest, handshake::client::Request},
+    WebSocketStream,
+    tungstenite::{client::IntoClientRequest, handshake::client::Request},
 };
 use url::Url;
 
@@ -30,15 +30,12 @@ use crate::{
     wire::{
         Auth, CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, HANDSHAKE_DEADLINE, Handshake,
         MAX_STREAMS, Ready, SUBPROTOCOL, StreamOpen, receive, send, tunnel_message,
-        websocket_config,
     },
 };
 
 pub use crate::mux::TunnelStream;
 
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
-/// Tunnel streams carry interactive TLS traffic, which Nagle would hold back.
-const DISABLE_NAGLE: bool = true;
 
 /// Calls the relay's signed API. The caller builds `http` with its proxy settings.
 pub struct RelayClient {
@@ -124,17 +121,15 @@ impl RelayClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(ConnectError::Api {
-                status: status.as_u16(),
-                message: response.text().await.unwrap_or_default().trim().to_owned(),
-            });
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(ConnectError::api(status.as_u16(), &body));
         }
         Ok(response)
     }
 }
 
-/// The WebSocket upgrade request for the relay's tunnel endpoint, for callers that dial the
-/// connection themselves (through a proxy, say) and then call [`Tunnel::handshake`].
+/// The WebSocket upgrade request for the relay's tunnel endpoint. Callers dial the connection
+/// themselves, with TLS that names its crypto provider, and then call [`Tunnel::handshake`].
 pub fn tunnel_request(relay: &Url) -> Result<Request> {
     let mut url = relay.clone();
     let scheme = match relay.scheme() {
@@ -163,31 +158,6 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    /// Dials the relay directly, without a proxy.
-    pub async fn open(relay: &Url, key: &DeviceKey) -> Result<Self> {
-        let host = relay
-            .host_str()
-            .ok_or(ConnectError::RelayUrl("has no host"))?
-            .to_owned();
-        let request = tunnel_request(relay)?;
-        let (socket, _) = timeout(
-            HANDSHAKE_DEADLINE,
-            connect_async_with_config(request, Some(websocket_config()), DISABLE_NAGLE),
-        )
-        .await
-        .map_err(|_| ConnectError::Timeout)?
-        .map_err(|error| match error {
-            WebSocketError::Http(response) => ConnectError::Api {
-                status: response.status().as_u16(),
-                message: String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
-                    .trim()
-                    .to_owned(),
-            },
-            error => error.into(),
-        })?;
-        Self::handshake(socket, key, &host).await
-    }
-
     /// Authenticates over an upgraded WebSocket to the relay named `relay_host`.
     pub async fn handshake<S>(
         mut socket: WebSocketStream<S>,
@@ -263,22 +233,32 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
+    };
 
+    use http::header::SEC_WEBSOCKET_PROTOCOL;
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
 
-    use super::*;
+    use super::{RelayClient, Tunnel, tunnel_request};
     use crate::{
-        key::{random_token, tests::golden_key},
-        relay_side::{self, RelayTunnel},
-        signing::{SignedHeaders, Verifier},
+        ConnectError,
+        api::{Device, ErrorCode, PATH_DEVICES, RegisterRequest},
+        key::{DeviceKey, random_token, tests::golden_key},
+        relay_side::{self, MAX_RELAY_STREAMS, RelayTunnel},
+        signing::{RequestParts, SignedHeaders, Verifier},
         testing::{TEST_RELAY_HOST, memory_sockets, memory_tunnel},
-        wire::{Challenge, RefuseCode, SILENCE_TIMEOUT},
+        wire::{
+            CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, Challenge, Handshake, Ready, RefuseCode,
+            SILENCE_TIMEOUT, SUBPROTOCOL, StreamOpen, receive, send,
+        },
     };
 
     const NAME: &str = "quiet-otter-7f3k";
@@ -286,7 +266,9 @@ mod tests {
     const CLIENT_BYTES: &[u8] = b"\x16\x03\x01 client hello";
     const SERVER_BYTES: &[u8] = b"\x16\x03\x03 server hello";
     const REVOKED_REASON: &str = "device was revoked";
-    const CONFLICT: &str = "device already registered";
+    const ORDER_PENDING: &str = "a certificate order is already pending";
+    const ORDER_PENDING_BODY: &str =
+        r#"{"code":"order_pending","message":"a certificate order is already pending"}"#;
 
     fn ready() -> Ready {
         Ready::new(NAME.into(), HOST.into())
@@ -378,8 +360,8 @@ mod tests {
     async fn relay_caps_concurrent_streams_per_device() {
         let key = DeviceKey::generate().unwrap();
         let (mut tunnel, relay) = memory_tunnel(&key, ready()).await.unwrap();
-        let mut streams = Vec::with_capacity(MAX_STREAMS);
-        for _ in 0..MAX_STREAMS {
+        let mut streams = Vec::with_capacity(MAX_RELAY_STREAMS);
+        for _ in 0..MAX_RELAY_STREAMS {
             streams.push(relay.open(&header()).await.unwrap());
         }
         assert!(matches!(
@@ -387,7 +369,7 @@ mod tests {
             Err(ConnectError::Overloaded)
         ));
         streams.clear();
-        for _ in 0..MAX_STREAMS {
+        for _ in 0..MAX_RELAY_STREAMS {
             tunnel.accept().await.unwrap();
         }
         round_trip(&mut tunnel, &relay).await;
@@ -465,13 +447,18 @@ mod tests {
         );
     }
 
-    #[test_case(409, CONFLICT ; "conflict")]
-    #[test_case(429, "" ; "empty_body")]
+    #[test_case(409, ORDER_PENDING_BODY, ErrorCode::OrderPending, ORDER_PENDING ; "error_body")]
+    #[test_case(429, "", ErrorCode::Other, "" ; "empty_body")]
     #[tokio::test]
-    async fn relay_client_reports_api_errors(status: u16, message: &str) {
+    async fn relay_client_reports_api_errors(
+        status: u16,
+        body: &str,
+        code: ErrorCode,
+        message: &str,
+    ) {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(status).set_body_string(message))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
             .mount(&server)
             .await;
         let client = RelayClient::new(
@@ -482,11 +469,9 @@ mod tests {
         match client.certificate().await {
             Err(ConnectError::Api {
                 status: answered,
+                code: read,
                 message: said,
-            }) => {
-                assert_eq!(answered, status);
-                assert_eq!(said, message);
-            }
+            }) => assert_eq!((answered, read, said.as_str()), (status, code, message)),
             other => panic!("expected an API error, got {other:?}"),
         }
     }

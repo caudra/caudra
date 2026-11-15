@@ -6,7 +6,7 @@ use std::{
     fs::{self, OpenOptions},
     future::Future,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     time::Duration,
@@ -26,46 +26,192 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use crate::issuer::{DnsProvider, IssueError, Issuer, TxtRecord};
+use crate::{
+    issuer::{DeferredIssuer, DnsProvider, IssueError, Issuer, TxtRecord},
+    registry::{ChallengeIntent, Registry},
+    unix_now,
+};
 
 pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 const CHALLENGE_PREFIX: &str = "_acme-challenge";
 const MAILTO: &str = "mailto:";
-/// Cloudflare serves a new record within seconds; the CA may look before it is everywhere.
-const DNS_PROPAGATION: Duration = Duration::from_secs(10);
 const ORDER_POLLING: RetryPolicy = RetryPolicy::new().timeout(Duration::from_secs(180));
+const OPEN_RETRY_FIRST: Duration = Duration::from_secs(5);
+const OPEN_RETRY_LAST: Duration = Duration::from_secs(5 * 60);
 #[cfg(unix)]
 const KEY_FILE_MODE: u32 = 0o600;
 
+/// The DNS-01 records orders create, kept in the registry from before they exist so an order
+/// cut short leaves none behind past the next start.
+pub struct Challenges {
+    dns: Arc<dyn DnsProvider>,
+    registry: Registry,
+}
+
+impl Challenges {
+    pub fn new(dns: Arc<dyn DnsProvider>, registry: Registry) -> Self {
+        Self { dns, registry }
+    }
+
+    /// Records the intent to create the record, creates it, then records its id. A record
+    /// whose id cannot be recorded is removed again at once.
+    async fn set(&self, name: &str, value: &str) -> Result<TxtRecord, IssueError> {
+        let intent = self
+            .registry
+            .add_challenge_intent(name.to_owned(), value.to_owned(), unix_now())
+            .await?;
+        let record = self.dns.set_txt(name, value).await?;
+        let recorded = self
+            .registry
+            .record_challenge(intent, record.clone(), unix_now())
+            .await;
+        if let Err(error) = recorded {
+            match self.dns.remove_txt(&record).await {
+                Ok(()) => {
+                    if let Err(error) = self.registry.remove_challenge_intent(intent).await {
+                        warn!(name, %error, "forgetting a removed challenge record failed");
+                    }
+                }
+                Err(error) => warn!(name, %error, "removing an unrecorded challenge record failed"),
+            }
+            return Err(error.into());
+        }
+        Ok(record)
+    }
+
+    async fn remove_intended(&self, intent: &ChallengeIntent) -> Result<(), IssueError> {
+        for record in self.dns.find_txt(&intent.name, &intent.value).await? {
+            self.dns.remove_txt(&record).await?;
+        }
+        self.registry.remove_challenge_intent(intent.id).await?;
+        Ok(())
+    }
+
+    async fn remove(&self, record: &TxtRecord) -> Result<(), IssueError> {
+        self.dns.remove_txt(record).await?;
+        self.registry
+            .remove_challenge_record(record.id.clone())
+            .await?;
+        Ok(())
+    }
+
+    /// Removes the records an earlier run created and never removed, including those it
+    /// stopped before recording, which are found by name and value.
+    pub async fn reconcile(&self) {
+        let intents = match self.registry.challenge_intents().await {
+            Ok(intents) => intents,
+            Err(error) => {
+                warn!(%error, "reading interrupted challenge records failed");
+                Vec::new()
+            }
+        };
+        for intent in intents {
+            match self.remove_intended(&intent).await {
+                Ok(()) => info!(
+                    name = intent.name,
+                    "removed an interrupted challenge record"
+                ),
+                Err(error) => {
+                    warn!(name = intent.name, %error, "removing an interrupted challenge record failed");
+                }
+            }
+        }
+        let records = match self.registry.challenge_records().await {
+            Ok(records) => records,
+            Err(error) => {
+                warn!(%error, "reading leftover challenge records failed");
+                return;
+            }
+        };
+        for record in records {
+            match self.remove(&record).await {
+                Ok(()) => info!(name = record.name, "removed a leftover challenge record"),
+                Err(error) => {
+                    warn!(name = record.name, %error, "removing a leftover challenge record failed");
+                }
+            }
+        }
+    }
+}
+
+/// Where the relay's ACME account lives.
+pub struct AcmeAccount {
+    pub directory: String,
+    /// The account key, PEM. Created on first start when missing.
+    pub key_file: PathBuf,
+    pub contact: Option<String>,
+}
+
 pub struct AcmeIssuer {
     account: Account,
-    dns: Arc<dyn DnsProvider>,
+    challenges: Challenges,
 }
 
 impl AcmeIssuer {
-    /// Loads the account key from `key_file`, creating and saving one if the file is missing,
-    /// and finds or creates its account on `directory`.
-    pub async fn open(
-        directory: &str,
-        key_file: &Path,
-        contact: Option<&str>,
-        dns: Arc<dyn DnsProvider>,
+    /// Removes leftover challenge records, then opens the account on a background task,
+    /// retrying with backoff until the CA answers. The issuer fails fast until then.
+    pub fn spawn(
+        account: AcmeAccount,
+        challenges: Challenges,
         http: reqwest::Client,
-    ) -> Result<Self, IssueError> {
-        let pkcs8 = PrivatePkcs8KeyDer::from(account_key(key_file)?);
+    ) -> Arc<DeferredIssuer> {
+        let deferred = Arc::new(DeferredIssuer::default());
+        let opened = Arc::clone(&deferred);
+        tokio::spawn(async move {
+            challenges.reconcile().await;
+            let mut retry = OPEN_RETRY_FIRST;
+            loop {
+                match Self::open_account(&account, http.clone()).await {
+                    Ok(acme) => {
+                        opened.set(Arc::new(Self {
+                            account: acme,
+                            challenges,
+                        }));
+                        return;
+                    }
+                    Err(error) => {
+                        warn!(
+                            directory = account.directory,
+                            %error,
+                            retry_secs = retry.as_secs(),
+                            "opening the ACME account failed"
+                        );
+                        sleep(retry).await;
+                        retry = (retry * 2).min(OPEN_RETRY_LAST);
+                    }
+                }
+            }
+        });
+        deferred
+    }
+
+    /// Loads the account key, creating and saving one if the file is missing, and finds or
+    /// creates its account on the directory.
+    async fn open_account(
+        account: &AcmeAccount,
+        http: reqwest::Client,
+    ) -> Result<Account, IssueError> {
+        let pkcs8 = PrivatePkcs8KeyDer::from(account_key(&account.key_file)?);
         let key = Key::from_pkcs8_der(pkcs8.clone_key())?;
-        let (account, _) = Account::builder_with_http(Box::new(AcmeHttp(http)))
-            .create_from_key((key, PrivateKeyDer::Pkcs8(pkcs8)), directory.to_owned())
+        let (opened, _) = Account::builder_with_http(Box::new(AcmeHttp(http)))
+            .create_from_key(
+                (key, PrivateKeyDer::Pkcs8(pkcs8)),
+                account.directory.clone(),
+            )
             .await?;
-        if let Some(contact) = contact {
+        if let Some(contact) = &account.contact {
             let contact = match contact.starts_with(MAILTO) {
-                true => Cow::Borrowed(contact),
+                true => Cow::Borrowed(contact.as_str()),
                 false => Cow::Owned(format!("{MAILTO}{contact}")),
             };
-            account.update_contacts(&[contact.as_ref()]).await?;
+            opened.update_contacts(&[contact.as_ref()]).await?;
         }
-        info!(directory, account = account.id(), "ACME account ready");
-        Ok(Self { account, dns })
+        info!(
+            directory = account.directory,
+            account = opened.id(),
+            "ACME account ready"
+        );
+        Ok(opened)
     }
 
     async fn authorize(
@@ -88,8 +234,10 @@ impl AcmeIssuer {
                 .ok_or_else(|| IssueError::Refused("no DNS-01 challenge offered".into()))?;
             let name = format!("{CHALLENGE_PREFIX}.{}", challenge.identifier());
             let value = challenge.key_authorization().dns_value();
-            records.push(self.dns.set_txt(&name, &value).await?);
-            sleep(DNS_PROPAGATION).await;
+            records.push(self.challenges.set(&name, &value).await?);
+            if let Err(error) = self.challenges.dns.wait_visible(&name, &value).await {
+                warn!(name, %error, "asking the CA to validate anyway");
+            }
             challenge.set_ready().await?;
         }
         match order.poll_ready(&ORDER_POLLING).await? {
@@ -107,16 +255,21 @@ impl Issuer for AcmeIssuer {
         csr_der: &[u8],
         replaces: Option<&str>,
     ) -> Result<String, IssueError> {
+        let not_ordered = |error: IssueError| IssueError::NotOrdered(Box::new(error));
         let identifiers = [Identifier::Dns(domain.to_owned())];
         let mut new_order = NewOrder::new(&identifiers);
         if let Some(replaces) = replaces {
-            new_order = new_order.replaces(certificate_identifier(replaces)?);
+            new_order = new_order.replaces(certificate_identifier(replaces).map_err(not_ordered)?);
         }
-        let mut order = self.account.new_order(&new_order).await?;
+        let mut order = match self.account.new_order(&new_order).await {
+            Ok(order) => order,
+            Err(error) if no_order_created(&error) => return Err(not_ordered(error.into())),
+            Err(error) => return Err(error.into()),
+        };
         let mut records = Vec::new();
         let authorized = self.authorize(&mut order, &mut records).await;
         for record in &records {
-            if let Err(error) = self.dns.remove_txt(record).await {
+            if let Err(error) = self.challenges.remove(record).await {
                 warn!(name = record.name, %error, "removing a challenge record failed");
             }
         }
@@ -150,6 +303,18 @@ impl Issuer for AcmeIssuer {
             })
             .await?;
         Ok(())
+    }
+}
+
+/// Whether a failed `newOrder` request certainly left no order at the CA: the CA answered
+/// with a problem, or the relay never connected.
+fn no_order_created(error: &AcmeError) -> bool {
+    match error {
+        AcmeError::Api(_) => true,
+        AcmeError::Other(error) => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect),
+        _ => false,
     }
 }
 
@@ -208,11 +373,123 @@ impl HttpClient for AcmeHttp {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::TempDir;
+    use std::{future, sync::Arc};
 
-    use super::*;
+    use async_trait::async_trait;
+    use instant_acme::Key;
+    use rusqlite::Connection;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+
+    use super::{Challenges, account_key, certificate_identifier};
+    use crate::{
+        issuer::{DnsError, DnsProvider, TxtRecord},
+        registry::Registry,
+        testing::FakeDns,
+    };
 
     const KEY_FILE: &str = "acme-account.pem";
+    const DB_FILE: &str = "relay.db";
+    const NAME: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
+    const VALUE: &str = "challenge-digest";
+    const OTHER_VALUE: &str = "another-order";
+    const BREAK_RECORDS: &str = "DROP TABLE challenge_records";
+
+    /// Creates records, then never answers, as a relay stopped right after its provider
+    /// created one.
+    struct StopsAfterCreating {
+        dns: Arc<FakeDns>,
+        created: Notify,
+    }
+
+    #[async_trait]
+    impl DnsProvider for StopsAfterCreating {
+        async fn set_txt(&self, name: &str, value: &str) -> Result<TxtRecord, DnsError> {
+            self.dns.set_txt(name, value).await?;
+            self.created.notify_one();
+            future::pending().await
+        }
+
+        async fn remove_txt(&self, record: &TxtRecord) -> Result<(), DnsError> {
+            self.dns.remove_txt(record).await
+        }
+
+        async fn find_txt(&self, name: &str, value: &str) -> Result<Vec<TxtRecord>, DnsError> {
+            self.dns.find_txt(name, value).await
+        }
+
+        async fn wait_visible(&self, name: &str, value: &str) -> Result<(), DnsError> {
+            self.dns.wait_visible(name, value).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_created_before_a_stop_is_found_and_removed_at_the_next_start() {
+        let directory = TempDir::new().unwrap();
+        let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
+        let dns = Arc::new(FakeDns::default());
+        let unrelated = dns.set_txt(NAME, OTHER_VALUE).await.unwrap();
+        let stopping = Arc::new(StopsAfterCreating {
+            dns: dns.clone(),
+            created: Notify::new(),
+        });
+        let challenges = Challenges::new(stopping.clone(), registry.clone());
+        tokio::select! {
+            set = challenges.set(NAME, VALUE) => panic!("expected the provider to stop, got {set:?}"),
+            () = stopping.created.notified() => {}
+        }
+        drop(challenges);
+        assert_eq!(dns.records().len(), 2);
+
+        Challenges::new(dns.clone(), registry.clone())
+            .reconcile()
+            .await;
+
+        assert_eq!(dns.records(), vec![unrelated]);
+        assert!(registry.challenge_intents().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_record_whose_id_cannot_be_recorded_is_removed_at_once() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DB_FILE);
+        let registry = Registry::open(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(BREAK_RECORDS)
+            .unwrap();
+        let dns = Arc::new(FakeDns::default());
+
+        let set = Challenges::new(dns.clone(), registry.clone())
+            .set(NAME, VALUE)
+            .await;
+
+        assert!(set.is_err());
+        assert_eq!(dns.created(), 1);
+        assert!(dns.records().is_empty());
+        assert!(registry.challenge_intents().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn records_an_interrupted_order_left_are_removed_at_the_next_start() {
+        let directory = TempDir::new().unwrap();
+        let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
+        let dns = Arc::new(FakeDns::default());
+        let challenges = Challenges::new(dns.clone(), registry.clone());
+        let removed = challenges.set(NAME, VALUE).await.unwrap();
+        challenges.remove(&removed).await.unwrap();
+        let left = challenges.set(NAME, VALUE).await.unwrap();
+        drop(challenges);
+        assert_eq!(dns.records(), vec![left]);
+
+        Challenges::new(dns.clone(), registry.clone())
+            .reconcile()
+            .await;
+
+        assert!(dns.records().is_empty());
+        assert!(registry.challenge_records().await.unwrap().is_empty());
+    }
 
     #[test]
     fn account_key_is_created_once_and_reloaded() {

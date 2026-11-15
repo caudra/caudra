@@ -13,7 +13,10 @@ use std::io;
 use thiserror::Error;
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
-use crate::wire::{CONNECT_WIRE_VERSION, RefuseCode};
+use crate::{
+    api::{ErrorBody, ErrorCode},
+    wire::{CONNECT_WIRE_VERSION, RefuseCode},
+};
 
 pub use client::{RelayClient, Tunnel, TunnelStream};
 pub use key::{DeviceKey, PublicKey};
@@ -32,8 +35,12 @@ pub enum ConnectError {
     Mux(#[from] yamux::ConnectionError),
     #[error("relay request failed: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("relay answered {status}: {message}")]
-    Api { status: u16, message: String },
+    #[error("relay answered {status} ({code:?}): {message}")]
+    Api {
+        status: u16,
+        code: ErrorCode,
+        message: String,
+    },
     #[error("invalid connect JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("relay URL {0}")]
@@ -58,8 +65,58 @@ pub enum ConnectError {
     Closed,
 }
 
+impl ConnectError {
+    /// The error the relay answered with `status` and `body`, which is an [`ErrorBody`], or
+    /// plain text from something in front of the relay.
+    pub fn api(status: u16, body: &[u8]) -> Self {
+        let (code, message) = match serde_json::from_slice::<ErrorBody>(body) {
+            Ok(body) => (body.code, body.message),
+            Err(_) => (
+                ErrorCode::Other,
+                String::from_utf8_lossy(body).trim().to_owned(),
+            ),
+        };
+        Self::Api {
+            status,
+            code,
+            message,
+        }
+    }
+}
+
+/// A refused WebSocket upgrade becomes [`ConnectError::Api`], so callers read its code.
 impl From<WebSocketError> for ConnectError {
     fn from(error: WebSocketError) -> Self {
-        Self::WebSocket(Box::new(error))
+        match error {
+            WebSocketError::Http(response) => Self::api(
+                response.status().as_u16(),
+                response.body().as_deref().unwrap_or_default(),
+            ),
+            error => Self::WebSocket(Box::new(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use crate::{ConnectError, api::ErrorCode};
+
+    const STATUS: u16 = 409;
+    const MESSAGE: &str = "a certificate order is already pending";
+
+    #[test_case(br#"{"code":"order_pending","message":"a certificate order is already pending"}"#, ErrorCode::OrderPending ; "error_body")]
+    #[test_case(b" a certificate order is already pending\n", ErrorCode::Other ; "plain_text")]
+    fn api_error_reads_the_code_and_message(body: &[u8], code: ErrorCode) {
+        let ConnectError::Api {
+            status,
+            code: read,
+            message,
+        } = ConnectError::api(STATUS, body)
+        else {
+            panic!("expected an API error");
+        };
+        assert_eq!((status, read, message.as_str()), (STATUS, code, MESSAGE));
     }
 }

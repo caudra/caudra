@@ -12,7 +12,11 @@ use caudra_connect::RelayTunnel;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Limits, splice::TokenBucket};
+use crate::{config::Limits, splice::TokenBucket, throttle::Slots};
+
+/// Past this many devices with a bandwidth bucket, inserting one first drops the buckets of
+/// offline devices that have refilled.
+const MAX_RETAINED_BUCKETS: usize = 64 * 1024;
 
 /// What the router needs to send a client to a device.
 #[derive(Clone)]
@@ -20,6 +24,8 @@ pub struct Route {
     pub device: String,
     pub tunnel: Arc<RelayTunnel>,
     pub streams: Arc<Semaphore>,
+    /// Streams per client address.
+    pub clients: Arc<Slots>,
     pub bucket: Arc<TokenBucket>,
 }
 
@@ -39,6 +45,9 @@ pub struct Registration {
 #[derive(Default)]
 pub struct Tunnels {
     online: Mutex<HashMap<String, Online>>,
+    /// Bandwidth buckets by device id, kept while they owe anything after the device went
+    /// offline, so reconnecting never grants a fresh burst.
+    buckets: Mutex<HashMap<String, Arc<TokenBucket>>>,
     generations: AtomicU64,
     inserted: Notify,
 }
@@ -48,8 +57,8 @@ impl Tunnels {
         self.online.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts the device online, closing any older tunnel it still had. The bandwidth bucket
-    /// carries over, so reconnecting does not refill it.
+    /// Puts the device online, closing any older tunnel it still had. The device's bandwidth
+    /// bucket carries over, so reconnecting does not refill it.
     pub fn insert(
         &self,
         name: String,
@@ -60,17 +69,15 @@ impl Tunnels {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let tunnel = Arc::new(tunnel);
         let kicked = CancellationToken::new();
-        let mut online = self.online();
-        let bucket = online.get(&name).map_or_else(
-            || Arc::new(TokenBucket::new(limits.bandwidth_per_device)),
-            |older| Arc::clone(&older.route.bucket),
-        );
+        let bucket = self.bucket(&device, limits.bandwidth_per_device);
         let route = Route {
             device,
             tunnel: Arc::clone(&tunnel),
             streams: Arc::new(Semaphore::new(limits.streams_per_device)),
+            clients: Slots::new(limits.streams_per_client),
             bucket,
         };
+        let mut online = self.online();
         let replaced = online.insert(
             name,
             Online {
@@ -89,6 +96,23 @@ impl Tunnels {
             kicked,
             tunnel,
         }
+    }
+
+    fn bucket(&self, device: &str, rate: u64) -> Arc<TokenBucket> {
+        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        if buckets.len() >= MAX_RETAINED_BUCKETS && !buckets.contains_key(device) {
+            retain_owing(&mut buckets);
+        }
+        Arc::clone(
+            buckets
+                .entry(device.to_owned())
+                .or_insert_with(|| Arc::new(TokenBucket::new(rate))),
+        )
+    }
+
+    /// Drops the buckets of offline devices that have refilled, which a fresh one equals.
+    pub fn sweep_buckets(&self) {
+        retain_owing(&mut self.buckets.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
     pub fn remove(&self, name: &str, generation: u64) {
@@ -133,5 +157,56 @@ impl Tunnels {
 
     pub fn len(&self) -> usize {
         self.online().len()
+    }
+}
+
+/// Keeps the buckets a route or a stream still holds and those that still owe.
+fn retain_owing(buckets: &mut HashMap<String, Arc<TokenBucket>>) {
+    buckets.retain(|_, bucket| Arc::strong_count(bucket) > 1 || !bucket.is_full());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use caudra_connect::{DeviceKey, RelayTunnel, testing::memory_tunnel, wire::Ready};
+    use tokio::time::advance;
+
+    use super::Tunnels;
+    use crate::config::Limits;
+
+    const NAME: &str = "quiet-otter-7f3k";
+    const HOST: &str = "quiet-otter-7f3k.d.test";
+    const DEVICE: &str = "device-id";
+    const REFILL: Duration = Duration::from_secs(1);
+
+    async fn relay_tunnel() -> RelayTunnel {
+        let key = DeviceKey::generate().unwrap();
+        let (_, relay) = memory_tunnel(&key, Ready::new(NAME.into(), HOST.into()))
+            .await
+            .unwrap();
+        relay
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnecting_device_keeps_its_bandwidth_bucket_until_it_refills() {
+        let (first_tunnel, second_tunnel) = (relay_tunnel().await, relay_tunnel().await);
+        let tunnels = Tunnels::default();
+        let limits = Limits::default();
+        let first = tunnels.insert(NAME.into(), DEVICE.into(), first_tunnel, &limits);
+        let drained = tunnels.route(NAME).unwrap().bucket;
+        drained
+            .take(usize::try_from(limits.bandwidth_per_device).unwrap())
+            .await;
+        tunnels.remove(NAME, first.generation);
+        tunnels.sweep_buckets();
+
+        let second = tunnels.insert(NAME.into(), DEVICE.into(), second_tunnel, &limits);
+        assert!(Arc::ptr_eq(&tunnels.route(NAME).unwrap().bucket, &drained));
+        drop(drained);
+        tunnels.remove(NAME, second.generation);
+        advance(REFILL).await;
+        tunnels.sweep_buckets();
+        assert!(tunnels.buckets.lock().unwrap().is_empty());
     }
 }

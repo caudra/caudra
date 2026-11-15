@@ -94,7 +94,7 @@ impl Metrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn render(&self, tunnels_online: usize, draining: bool) -> String {
+    pub fn render(&self, tunnels_online: usize, tracked_nonces: usize, draining: bool) -> String {
         let mut text = String::new();
         let mut metric = |name: &str, kind: &str, value: u64| {
             let _ = writeln!(text, "# TYPE {name} {kind}\n{name} {value}");
@@ -108,6 +108,11 @@ impl Metrics {
             "caudra_relay_tunnels_online",
             "gauge",
             tunnels_online as u64,
+        );
+        metric(
+            "caudra_relay_tracked_nonces",
+            "gauge",
+            tracked_nonces as u64,
         );
         metric("caudra_relay_draining", "gauge", u64::from(draining));
         for (name, counter) in [
@@ -149,21 +154,21 @@ impl Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Metrics, Outcome};
 
     #[test]
     fn render_counts_connections_by_outcome() {
         let metrics = Metrics::default();
         metrics.connection(Outcome::Spliced, 3, 5);
         let open = metrics.stream_opened();
-        let text = metrics.render(1, false);
+        let text = metrics.render(1, 0, false);
         assert!(text.contains("caudra_relay_connections_total{outcome=\"spliced\"} 1\n"));
         assert!(text.contains("caudra_relay_bytes_from_clients_total 3\n"));
         assert!(text.contains("caudra_relay_streams_open 1\n"));
         drop(open);
         assert!(
             metrics
-                .render(1, false)
+                .render(1, 0, false)
                 .contains("caudra_relay_streams_open 0\n")
         );
     }

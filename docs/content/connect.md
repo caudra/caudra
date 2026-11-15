@@ -53,10 +53,12 @@ The QR code appears only in a terminal. Until the address has its [certificate](
 
 `caudra connect` also sets `enabled = true` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`, so the server connects each time it starts. When no server runs, it saves the setting and says that the next `caudra serve` connects.
 
+The Enable and Disable buttons in Devices save the same setting. The tunnel uses Caudra's proxy settings, including `NO_PROXY`. It supports HTTP CONNECT through an `http://` proxy, including Basic authentication. Other proxy schemes produce a status error instead of a direct connection.
+
 | Command | Effect |
 |---|---|
 | `caudra connect` | Turn connect on, wait for the tunnel, and print the address, a sign-in link, and a `caudra link` command |
-| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, and the last error. Exits with code 1 when no server runs |
+| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, and any tunnel or certificate error. Exits with code 1 when no server runs |
 | `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
 | `caudra connect forget` | Revoke this server at the relay and delete its keys and certificates. The relay retires the name, and the next `caudra connect` registers a new one. Works when no server runs too |
 
@@ -74,7 +76,7 @@ Run the `caudra link` command that `caudra connect` printed to pair a node or a 
 
 ### Address fallback
 
-A hub tells each node every address it answers at: its direct addresses, its Tailscale addresses, and its connect address while connect is on. It sends the list each time a node links, and again when the list changes, such as when you turn connect on or off. The node keeps the list in `link/hubs.json` and replaces it each time.
+A hub tells remote nodes its direct addresses except loopback, its Tailscale addresses, and its connect address while connect is on. It sends the list each time a node links, and again when the list changes, such as when you turn connect on or off. The node keeps the list in `link/hubs.json` and replaces it each time.
 
 To link, a node first dials the address that worked last time. Then it tries the direct and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address. A laptop paired on your LAN therefore reaches the hub through the relay when you take it elsewhere. Since the address that worked comes first, it keeps using the relay until that fails.
 
@@ -96,7 +98,7 @@ Certificate Transparency logs publish every certificate, so anyone can learn you
 
 ## Sign-ins from the internet
 
-Anyone on the internet can open the connect address and reach the sign-in page. A sign-in code is 256 random bits, works once, and expires after 5 minutes, which makes it too long to guess. Through the tunnel, the server also admits at most 10 sign-in attempts a minute from one network, an IPv4 address or an IPv6 /64, and 60 a minute in all. Past that it answers `429 Too Many Requests` and tells the browser to wait a minute.
+Anyone on the internet can open the connect address and reach the sign-in page. A sign-in code is 256 random bits, works once, and expires after 5 minutes, which makes it too long to guess. After 10 failed sign-ins in a minute from one network, an IPv4 address or an IPv6 /64, the tunnel answers further attempts from that network with `429 Too Many Requests`. Successful sign-ins do not use this budget. There is no shared sign-in limit that one network can exhaust for everyone else.
 
 Each sign-in prints a line in the server's terminal with the browser and the address it came from. If you did not cause a line, someone else used a link. Open [Devices](/docs/serve/#devices) and sign every device out.
 
@@ -104,22 +106,30 @@ Each sign-in prints a line in the server's terminal with the browser and the add
 
 From the moment it registers, the server presents a self-signed certificate, which linked nodes accept and browsers refuse. It then makes a TLS key and sends the relay a certificate request, and the relay orders a certificate for the server's name. The relay never receives the TLS key. The server keeps the certificate across restarts and renews it with a fresh key inside the window the certificate authority sets.
 
-The default relay orders from Let's Encrypt, which limits how many new certificates one domain gets each week. Renewals do not count. In a week when many new servers register, a new name may wait for its certificate. `caudra connect status` says so, and linked nodes work meanwhile.
+The default relay orders from Let's Encrypt, which limits how many new certificates one domain gets each week. Renewals do not count. In a week when many new servers register, a new name may wait for its certificate. `caudra connect status` says so, and linked nodes work meanwhile. While the relay cannot reach the certificate authority, it turns orders away without counting them, and the server tries again later.
 
 ## Limits
 
-`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each.
+`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. A network is one IPv4 address or one IPv6 /64. Each IPv6 /48 also gets four times a network's limit, which covers all the /64s inside it.
 
 | Limit | Default | Flag |
 |---|---|---|
-| New servers from one IPv4 address or IPv6 /64 | 10 a day | `--registrations-per-ip` |
+| New servers from one network | 10 a day | `--registrations-per-ip` |
+| Registration attempts from one network, refused ones included | 30 an hour | `--registration-attempts-per-ip` |
+| API requests from one network | 120 a minute | `--api-requests-per-ip` |
 | Certificate orders per server, renewals excluded | 3 a week | `--orders-per-week` |
-| Connections open at once per server | 256, the most allowed | `--streams-per-device` |
+| New certificates across all servers, renewals excluded | 40 a week | `--new-certificates-per-week` |
+| Connections open at once per server | 32, the most allowed | `--streams-per-device` |
+| Connections open at once from one client network to one server | 16 | `--streams-per-client` |
+| Connections to the relay from one network | 256 | `--connections-per-ip` |
+| Connections to the relay in total | 16384 | `--max-connections` |
 | Bandwidth per server, both directions together | 2 MiB a second | `--bandwidth-per-device`, in bytes |
 | Time a connection may carry nothing before it closes | 10 minutes | `--idle-secs` |
 | Time without contact before the relay retires a server's name | 90 days | `--inactive-days` |
 
 A server whose name the relay retired cannot connect, and `caudra connect status` shows the relay's error. Run `caudra connect forget`, then `caudra connect`, to register a new name.
+
+Each browser request and each open page holds one of a server's connections while it lasts. Many open tabs, or many nodes that reach one hub through the relay, can use up its 32. Further connections are closed until some finish.
 
 All traffic passes through the relay. Peer-to-peer connections that skip it are not available yet.
 
@@ -136,7 +146,7 @@ In the Cloudflare zone, point two names at the host with A and AAAA records:
 | `relay.example.net` | the relay's API and the servers' tunnels |
 | `*.d.example.net` | each server, at `<name>.d.example.net` |
 
-Set both to **DNS only**. Cloudflare's proxy would end TLS itself, and the relay must receive it untouched. Create an API token that may edit DNS in that zone. The relay changes only the `_acme-challenge` TXT records under these two names. It orders its own certificate for `relay.example.net` when it first starts, and renews it.
+Set both to **DNS only**. Cloudflare's proxy would end TLS itself, and the relay must receive it untouched. Create an API token that may edit DNS in that zone. The relay changes only the `_acme-challenge` TXT records under these two names. It orders its own certificate for `relay.example.net` when it first starts, and renews it. Until it has that certificate, port 443 accepts nothing and `/healthz` answers `503`. A relay that already holds a certificate serves even while the certificate authority is unreachable.
 
 ### Start the relay
 
@@ -183,11 +193,12 @@ Each flag also reads the variable beside it:
 
 ### Point Caudra at it
 
-Set `relay` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`, then restart `caudra serve`:
+Set `relay` and `device_zone` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`, then restart `caudra serve`:
 
 ```toml
 [connect]
 relay = "https://relay.example.net"
+device_zone = "d.example.net"
 ```
 
 The relay URL must use `https`. A server that registered with another relay registers again under a new name when it starts. Run `caudra connect forget` before you switch, so that the old relay revokes the old name.

@@ -27,24 +27,22 @@ pub fn certified_key(chain_pem: &str, key_pkcs8: &[u8]) -> Result<CertifiedKey, 
     Ok(CertifiedKey::new(chain, signing_key))
 }
 
-#[derive(Debug)]
-pub struct CertificateSlot(RwLock<Arc<CertifiedKey>>);
+/// Empty until the relay has a certificate; handshakes fail until then.
+#[derive(Debug, Default)]
+pub struct CertificateSlot(RwLock<Option<Arc<CertifiedKey>>>);
 
 impl CertificateSlot {
-    pub fn new(key: CertifiedKey) -> Self {
-        Self(RwLock::new(Arc::new(key)))
-    }
-
     pub fn replace(&self, key: CertifiedKey) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(key);
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(key));
     }
 }
 
 impl ResolvesServerCert for CertificateSlot {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(
-            &self.0.read().unwrap_or_else(PoisonError::into_inner),
-        ))
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 

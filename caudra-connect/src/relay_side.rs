@@ -22,10 +22,11 @@ use crate::{
     mux::{self, Driver, StreamRequest, TunnelStream},
     wire::{
         Auth, CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, Challenge, HANDSHAKE_DEADLINE,
-        Handshake, MAX_STREAMS, Ready, RefuseCode, Refused, StreamOpen, receive, send,
-        tunnel_message,
+        Handshake, Ready, RefuseCode, Refused, StreamOpen, receive, send, tunnel_message,
     },
 };
+
+pub use crate::mux::MAX_RELAY_STREAMS;
 
 const BAD_SIGNATURE: &str = "device signature does not verify";
 const UNSUPPORTED_VERSION: &str = "unsupported connect wire version";
@@ -100,10 +101,10 @@ where
         )
         .await
         .map_err(|_| ConnectError::Timeout)??;
-        let (requests, receiver) = mpsc::channel(MAX_STREAMS);
+        let (requests, receiver) = mpsc::channel(MAX_RELAY_STREAMS);
         Ok(RelayTunnel {
             requests,
-            permits: Arc::new(Semaphore::new(MAX_STREAMS)),
+            permits: Arc::new(Semaphore::new(MAX_RELAY_STREAMS)),
             _driver: mux::open_streams(self.socket, receiver),
         })
     }
@@ -147,7 +148,7 @@ impl RelayTunnel {
             .send(request)
             .await
             .map_err(|_| ConnectError::Closed)?;
-        let mut stream = response.await.map_err(|_| ConnectError::Closed)?.compat();
+        let mut stream = response.await.map_err(|_| ConnectError::Closed)??.compat();
         header.write_to(&mut stream).await?;
         Ok(RelayStream {
             stream,
@@ -161,7 +162,7 @@ impl RelayTunnel {
     }
 }
 
-/// A stream to the device that holds one of its [`MAX_STREAMS`] slots until dropped.
+/// A stream to the device that holds one of its [`MAX_RELAY_STREAMS`] slots until dropped.
 pub struct RelayStream {
     stream: TunnelStream,
     _permit: OwnedSemaphorePermit,

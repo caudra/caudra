@@ -1,11 +1,13 @@
 use std::path::Path;
 
-use caudra_connect::api::DEFAULT_RELAY_URL;
+use caudra_connect::api::{DEFAULT_DEVICE_ZONE, DEFAULT_RELAY_URL};
 use serde::Deserialize;
 use thiserror::Error;
 use toml_edit::{Item, Table, Value};
 use url::Url;
 
+use crate::config_file::CONFIG_VERSION;
+use crate::config_version::CONFIG_VERSION_KEY;
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::toml_document::set_value;
 use crate::{ConfigField, ConfigValue};
@@ -13,10 +15,14 @@ use crate::{ConfigField, ConfigValue};
 pub const CONNECT_TABLE: &str = "connect";
 const ENABLED_FIELD: &str = "enabled";
 const RELAY_FIELD: &str = "relay";
+const DEVICE_ZONE_FIELD: &str = "device_zone";
 const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 const NOT_RELAY: &str = "is not an https:// URL of a relay, such as \"https://relay.caudra.net\"";
 const UNEXPECTED_LAYOUT: &str = "[connect] must be a table";
+const MAX_DNS_NAME: usize = 253;
+const MAX_DNS_LABEL: usize = 63;
+const INVALID_DEVICE_ZONE: &str = "device_zone must be a lowercase DNS name";
 
 /// The `[connect]` table as written. Global-only, so a repository cannot put
 /// the web server on the internet.
@@ -25,12 +31,14 @@ const UNEXPECTED_LAYOUT: &str = "[connect] must be a table";
 pub struct ConnectFileConfig {
     pub enabled: Option<bool>,
     pub relay: Option<String>,
+    pub device_zone: Option<String>,
 }
 
 impl ConnectFileConfig {
     pub(crate) fn merge(&mut self, overlay: Self) {
         self.enabled = overlay.enabled.or(self.enabled);
         self.relay = overlay.relay.or(self.relay.take());
+        self.device_zone = overlay.device_zone.or(self.device_zone.take());
     }
 }
 
@@ -40,19 +48,11 @@ impl ConnectFileConfig {
 pub struct ConnectConfig {
     pub enabled: bool,
     pub relay: Url,
-}
-
-impl Default for ConnectConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            relay: Url::parse(DEFAULT_RELAY_URL).expect("the default relay URL parses"),
-        }
-    }
+    pub device_zone: String,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-#[error("invalid config: connect.{RELAY_FIELD}: \"{0}\" {NOT_RELAY}")]
+#[error("invalid config: connect: {0}")]
 pub struct ConnectConfigError(String);
 
 #[derive(Debug, Error)]
@@ -74,6 +74,16 @@ impl ConnectConfig {
             description: "Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off",
         },
         ConfigField {
+            name: DEVICE_ZONE_FIELD,
+            ty: "string",
+            default: ConfigValue::Str(DEFAULT_DEVICE_ZONE),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "The DNS zone for device names. Set this to your relay's device zone when hosting your own relay",
+        },
+        ConfigField {
             name: RELAY_FIELD,
             ty: "string",
             default: ConfigValue::Str(DEFAULT_RELAY_URL),
@@ -86,14 +96,29 @@ impl ConnectConfig {
     ];
 
     pub(crate) fn from_file(file: ConnectFileConfig) -> Result<Self, ConnectConfigError> {
-        let defaults = Self::default();
-        let relay = match file.relay {
-            Some(relay) => parse_relay(&relay).ok_or(ConnectConfigError(relay))?,
-            None => defaults.relay,
-        };
+        let relay = file.relay.as_deref().unwrap_or(DEFAULT_RELAY_URL);
+        let relay = parse_relay(relay)
+            .ok_or_else(|| ConnectConfigError(format!("{RELAY_FIELD}: \"{relay}\" {NOT_RELAY}")))?;
+        let device_zone = file
+            .device_zone
+            .unwrap_or_else(|| DEFAULT_DEVICE_ZONE.to_owned());
+        if device_zone.len() > MAX_DNS_NAME
+            || !device_zone.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= MAX_DNS_LABEL
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+            })
+        {
+            return Err(ConnectConfigError(INVALID_DEVICE_ZONE.to_owned()));
+        }
         Ok(Self {
-            enabled: file.enabled.unwrap_or(defaults.enabled),
+            enabled: file.enabled.unwrap_or(false),
             relay,
+            device_zone,
         })
     }
 }
@@ -113,6 +138,12 @@ fn parse_relay(entry: &str) -> Option<Url> {
 pub fn set_connect_enabled(path: &Path, enabled: bool) -> Result<(), ConnectWriteError> {
     let file = GlobalDocument::load(path)?;
     let mut document = file.document.clone();
+    if document.as_table().is_empty() {
+        document.insert(
+            CONFIG_VERSION_KEY,
+            Item::Value(Value::from(i64::from(CONFIG_VERSION))),
+        );
+    }
     let Some(connect) = document
         .entry(CONNECT_TABLE)
         .or_insert(Item::Table(Table::new()))
@@ -136,11 +167,15 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ConnectConfig, ConnectConfigError, ConnectFileConfig, DEFAULT_DEVICE_ZONE,
+        DEFAULT_RELAY_URL, INVALID_DEVICE_ZONE, NOT_RELAY, RELAY_FIELD, set_connect_enabled,
+    };
     use crate::config_file::{CONFIG_FILE, load_global_config};
 
     const OWN_RELAY: &str = "https://relay.example.net/";
     const LOCAL_RELAY: &str = "http://127.0.0.1:8443/";
+    const OWN_ZONE: &str = "d.example.net";
     const KEPT: &str =
         "version = 6\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
 
@@ -152,7 +187,7 @@ mod tests {
     fn connect_is_off_and_dials_the_default_relay_by_default() {
         let config = connect("").unwrap();
 
-        assert_eq!(config, ConnectConfig::default());
+        assert_eq!(config.device_zone, DEFAULT_DEVICE_ZONE);
         assert!(!config.enabled);
         assert_eq!(config.relay.as_str(), format!("{DEFAULT_RELAY_URL}/"));
     }
@@ -160,10 +195,23 @@ mod tests {
     #[test_case(OWN_RELAY ; "own_relay")]
     #[test_case(LOCAL_RELAY ; "plain_http_on_loopback")]
     fn connect_reads_every_key(relay: &str) {
-        let config = connect(&format!("enabled = true\nrelay = \"{relay}\"")).unwrap();
+        let config = connect(&format!(
+            "enabled = true\nrelay = \"{relay}\"\ndevice_zone = \"{OWN_ZONE}\""
+        ))
+        .unwrap();
 
         assert!(config.enabled);
         assert_eq!(config.relay.as_str(), relay);
+        assert_eq!(config.device_zone, OWN_ZONE);
+    }
+
+    #[test_case("" ; "empty_zone")]
+    #[test_case("d.example.net/evil" ; "path")]
+    #[test_case("d..example.net" ; "empty_label")]
+    #[test_case("-example.net" ; "leading_hyphen")]
+    fn device_zone_must_be_a_dns_name(zone: &str) {
+        let error = connect(&format!("device_zone = \"{zone}\"")).unwrap_err();
+        assert_eq!(error, ConnectConfigError(INVALID_DEVICE_ZONE.to_owned()));
     }
 
     #[test_case("http://relay.example.net" ; "plain_http_beyond_loopback")]
@@ -172,7 +220,9 @@ mod tests {
     fn connect_refuses_a_relay_it_cannot_trust(relay: &str) {
         assert_eq!(
             connect(&format!("relay = \"{relay}\"")),
-            Err(ConnectConfigError(relay.to_owned()))
+            Err(ConnectConfigError(format!(
+                "{RELAY_FIELD}: \"{relay}\" {NOT_RELAY}"
+            )))
         );
     }
 
@@ -190,6 +240,8 @@ mod tests {
             fs::write(&path, contents).unwrap();
         }
 
+        set_connect_enabled(&path, true).unwrap();
+        set_connect_enabled(&path, false).unwrap();
         set_connect_enabled(&path, true).unwrap();
 
         let config = load_global_config(&path)

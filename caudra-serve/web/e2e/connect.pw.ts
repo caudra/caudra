@@ -13,7 +13,7 @@ const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", relay: null, host: null, certificate_valid_until: null, last_error: null }
+const OFF: ConnectStatus = { state: "off", relay: null, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null }
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))

@@ -5,17 +5,13 @@ use std::{
     io,
     net::SocketAddr,
     pin::{Pin, pin},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     task::{Context, Poll},
     time::Duration,
 };
 
-use axum::{Extension, Router, routing::get};
-use caudra_connect::{
-    ConnectError, Verifier,
-    api::PATH_HEALTH,
-    wire::{MAX_CLIENT_HELLO, StreamOpen},
-};
+use axum::{Extension, Router, http::StatusCode, routing::get};
+use caudra_connect::{ConnectError, Verifier, api::PATH_HEALTH, wire::StreamOpen};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -23,9 +19,9 @@ use hyper_util::{
 };
 use thiserror::Error;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::{Instant, interval, sleep, timeout},
 };
@@ -40,8 +36,9 @@ use crate::{
     issuer::{IssueError, Issuer},
     metrics::{Metrics, Outcome},
     registry::{Registry, RegistryError, RelayCertificate},
-    sni::{ClientHello, server_name},
+    sni::{ClientHello, read_client_hello},
     splice::{Traffic, splice},
+    throttle::{ClientKey, RateLimit, Slot, Slots},
     tls::{CertificateSlot, certified_key, server_config},
     tunnels::{Route, Tunnels},
     unix_now,
@@ -49,13 +46,26 @@ use crate::{
 
 const CLIENT_HELLO_DEADLINE: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the relay's own API waits for a request's headers, including between requests on
+/// a kept-alive connection.
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
 const STREAM_OPEN_DEADLINE: Duration = Duration::from_secs(10);
+/// Device tunnels between upgrade and admission at once.
+const MAX_TUNNEL_HANDSHAKES: usize = 256;
+/// Device tunnels between upgrade and admission at once per address, and four times as many
+/// per IPv6 /48.
+pub(crate) const MAX_TUNNEL_HANDSHAKES_PER_ADDRESS: usize = 4;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const RENEWAL_RETRY: Duration = Duration::from_secs(60 * 60);
+const BUCKET_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const CERTIFICATE_RETRY_FIRST: Duration = Duration::from_secs(10);
+const CERTIFICATE_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
 const RESTARTED: &str = "the relay restarted before the order finished";
 const PATH_METRICS: &str = "/metrics";
 const HEALTHY: &str = "ok";
+const NO_CERTIFICATE: &str = "waiting for the relay certificate";
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -69,6 +79,12 @@ pub enum RelayError {
     Io(#[from] io::Error),
 }
 
+/// Per-address request rates, checked before any signature.
+pub(crate) struct Throttles {
+    pub requests: RateLimit,
+    pub registrations: RateLimit,
+}
+
 pub(crate) struct Shared {
     pub config: RelayConfig,
     pub registry: Registry,
@@ -76,6 +92,16 @@ pub(crate) struct Shared {
     pub verifier: Verifier,
     pub tunnels: Tunnels,
     pub metrics: Metrics,
+    pub throttles: Throttles,
+    /// Connections open on the TLS listener, taken before each accept.
+    pub connections: Arc<Semaphore>,
+    /// Connections open per client address.
+    pub clients: Arc<Slots>,
+    pub handshakes: Arc<Semaphore>,
+    /// Tunnel handshakes per client address.
+    pub handshake_clients: Arc<Slots>,
+    /// True once the relay holds a certificate for its own host.
+    pub ready: watch::Sender<bool>,
     /// Client connections and certificate orders, which a shutdown drains.
     pub tasks: TaskTracker,
     /// Stops accepting connections and winds down idle API connections.
@@ -93,21 +119,44 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// Loads or obtains the relay host's certificate through `issuer`, then starts renewing it
-    /// and expiring inactive devices in the background.
+    /// Loads the relay host's certificate from the registry and starts obtaining or renewing
+    /// it through `issuer` in the background, retrying while the CA is unreachable, and
+    /// expiring inactive devices. Needs nothing but the registry to return.
     pub async fn start(
         config: RelayConfig,
         registry: Registry,
         issuer: Arc<dyn Issuer>,
     ) -> Result<Self, RelayError> {
         registry.fail_pending_orders(RESTARTED).await?;
-        let certificate = relay_certificate(&registry, issuer.as_ref(), &config.relay_host).await?;
-        let slot = Arc::new(CertificateSlot::new(certified_key(
-            &certificate.issued.chain_pem,
-            &certificate.key_pkcs8,
-        )?));
+        let slot = Arc::new(CertificateSlot::default());
+        let stored = registry
+            .relay_certificate(config.relay_host.clone())
+            .await?
+            .filter(|stored| stored.issued.not_after > unix_now());
+        let current = stored.and_then(|stored| {
+            match certified_key(&stored.issued.chain_pem, &stored.key_pkcs8) {
+                Ok(key) => {
+                    slot.replace(key);
+                    Some(stored.issued)
+                }
+                Err(error) => {
+                    warn!(%error, "the stored relay certificate does not load, obtaining another");
+                    None
+                }
+            }
+        });
         let acceptor = TlsAcceptor::from(Arc::new(server_config(Arc::clone(&slot))?));
+        let limits = &config.limits;
         let shared = Arc::new(Shared {
+            throttles: Throttles {
+                requests: RateLimit::new(limits.api_requests_per_ip_per_minute, MINUTE),
+                registrations: RateLimit::new(limits.registration_attempts_per_ip_per_hour, HOUR),
+            },
+            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            clients: Slots::new(limits.connections_per_ip),
+            handshakes: Arc::new(Semaphore::new(MAX_TUNNEL_HANDSHAKES)),
+            handshake_clients: Slots::new(MAX_TUNNEL_HANDSHAKES_PER_ADDRESS),
+            ready: watch::channel(current.is_some()).0,
             config,
             registry,
             issuer,
@@ -119,12 +168,13 @@ impl Relay {
             closing: CancellationToken::new(),
         });
         let mut background = JoinSet::new();
-        background.spawn(renew_relay_certificate(
+        background.spawn(maintain_relay_certificate(
             Arc::clone(&shared),
             slot,
-            certificate.issued,
+            current,
         ));
         background.spawn(expire_devices(Arc::clone(&shared)));
+        background.spawn(sweep_buckets(Arc::clone(&shared)));
         Ok(Self {
             api: api::router(Arc::clone(&shared)),
             shared,
@@ -134,19 +184,30 @@ impl Relay {
         })
     }
 
-    /// `/metrics` and `/healthz`, for the metrics listener only.
+    /// `/metrics`, and `/healthz`, which answers 503 until the relay holds its certificate.
     pub fn metrics_router(&self) -> Router {
-        let shared = Arc::clone(&self.shared);
+        let metrics = Arc::clone(&self.shared);
+        let health = Arc::clone(&self.shared);
         Router::new()
             .route(
                 PATH_METRICS,
                 get(move || async move {
-                    shared
-                        .metrics
-                        .render(shared.tunnels.len(), shared.draining.is_cancelled())
+                    metrics.metrics.render(
+                        metrics.tunnels.len(),
+                        metrics.verifier.tracked(),
+                        metrics.draining.is_cancelled(),
+                    )
                 }),
             )
-            .route(PATH_HEALTH, get(|| async { HEALTHY }))
+            .route(
+                PATH_HEALTH,
+                get(move || async move {
+                    match *health.ready.borrow() {
+                        true => (StatusCode::OK, HEALTHY),
+                        false => (StatusCode::SERVICE_UNAVAILABLE, NO_CERTIFICATE),
+                    }
+                }),
+            )
     }
 
     #[cfg(debug_assertions)]
@@ -159,20 +220,29 @@ impl Relay {
         self.listening.subscribe()
     }
 
-    /// Serves until `shutdown` resolves, then stops accepting and waits up to the configured
-    /// drain for open streams and orders before closing what is left.
+    /// Starts accepting once the relay holds its certificate, serves until `shutdown`
+    /// resolves, then stops accepting and waits up to the configured drain for open streams
+    /// and orders before closing what is left.
     pub async fn serve(mut self, listeners: Vec<TcpListener>, shutdown: impl Future<Output = ()>) {
+        let mut shutdown = pin!(shutdown);
+        let mut ready = self.shared.ready.subscribe();
         let mut accepting = JoinSet::new();
-        for listener in listeners {
-            accepting.spawn(accept(
-                Arc::clone(&self.shared),
-                listener,
-                self.acceptor.clone(),
-                self.api.clone(),
-            ));
+        let ready_first = tokio::select! {
+            ready = ready.wait_for(|ready| *ready) => ready.is_ok(),
+            () = shutdown.as_mut() => false,
+        };
+        if ready_first {
+            for listener in listeners {
+                accepting.spawn(accept(
+                    Arc::clone(&self.shared),
+                    listener,
+                    self.acceptor.clone(),
+                    self.api.clone(),
+                ));
+            }
+            self.listening.send_replace(true);
+            shutdown.await;
         }
-        self.listening.send_replace(true);
-        shutdown.await;
         let shared = &self.shared;
         info!(
             open = shared.tasks.len(),
@@ -198,28 +268,6 @@ impl Relay {
     }
 }
 
-async fn relay_certificate(
-    registry: &Registry,
-    issuer: &dyn Issuer,
-    host: &str,
-) -> Result<RelayCertificate, RelayError> {
-    if let Some(stored) = registry.relay_certificate(host.to_owned()).await?
-        && stored.issued.not_after > unix_now()
-    {
-        return Ok(stored);
-    }
-    let certificate = obtain_relay_certificate(issuer, host, None).await?;
-    registry
-        .store_relay_certificate(host.to_owned(), certificate.clone())
-        .await?;
-    info!(
-        host,
-        cert_id = certificate.issued.cert_id,
-        "obtained the relay certificate"
-    );
-    Ok(certificate)
-}
-
 async fn obtain_relay_certificate(
     issuer: &dyn Issuer,
     host: &str,
@@ -230,20 +278,28 @@ async fn obtain_relay_certificate(
     Ok(RelayCertificate { key_pkcs8, issued })
 }
 
-async fn renew_relay_certificate(
+/// Obtains the relay certificate when there is none and renews it in its window, retrying
+/// with backoff while the CA fails.
+async fn maintain_relay_certificate(
     shared: Arc<Shared>,
     slot: Arc<CertificateSlot>,
-    mut current: Issued,
+    mut current: Option<Issued>,
 ) {
     let host = shared.config.relay_host.as_str();
+    let mut retry = CERTIFICATE_RETRY_FIRST;
     loop {
-        let window = current.renewal;
-        let renew_at = window.start + window.end.saturating_sub(window.start) / 2;
-        sleep(Duration::from_secs(renew_at.saturating_sub(unix_now()))).await;
-        let renewed = async {
+        if let Some(issued) = &current {
+            let window = issued.renewal;
+            let renew_at = window.start + window.end.saturating_sub(window.start) / 2;
+            sleep(Duration::from_secs(renew_at.saturating_sub(unix_now()))).await;
+        }
+        let replaces = current
+            .as_ref()
+            .filter(|issued| issued.not_after > unix_now())
+            .map(|issued| issued.cert_id.as_str());
+        let obtained = async {
             let certificate =
-                obtain_relay_certificate(shared.issuer.as_ref(), host, Some(&current.cert_id))
-                    .await?;
+                obtain_relay_certificate(shared.issuer.as_ref(), host, replaces).await?;
             let key = certified_key(&certificate.issued.chain_pem, &certificate.key_pkcs8)?;
             shared
                 .registry
@@ -251,22 +307,33 @@ async fn renew_relay_certificate(
                 .await?;
             Ok::<_, RelayError>((certificate.issued, key))
         };
-        match renewed.await {
+        match obtained.await {
             Ok((issued, key)) => {
                 slot.replace(key);
+                shared.ready.send_replace(true);
                 info!(
                     host,
                     cert_id = issued.cert_id,
-                    replaced = current.cert_id,
-                    "renewed the relay certificate"
+                    replaced = replaces,
+                    "obtained the relay certificate"
                 );
-                current = issued;
+                current = Some(issued);
+                retry = CERTIFICATE_RETRY_FIRST;
             }
             Err(error) => {
-                warn!(host, %error, "relay certificate renewal failed");
-                sleep(RENEWAL_RETRY).await;
+                warn!(host, %error, retry_secs = retry.as_secs(), "obtaining the relay certificate failed");
+                sleep(retry).await;
+                retry = (retry * 2).min(CERTIFICATE_RETRY_LAST);
             }
         }
+    }
+}
+
+async fn sweep_buckets(shared: Arc<Shared>) {
+    let mut ticks = interval(BUCKET_SWEEP_INTERVAL);
+    loop {
+        ticks.tick().await;
+        shared.tunnels.sweep_buckets();
     }
 }
 
@@ -294,20 +361,37 @@ async fn expire_devices(shared: Arc<Shared>) {
     }
 }
 
+/// Takes one of the relay's connection permits before each accept, so a flood waits in the
+/// kernel's backlog, then refuses a client address over its own cap at once.
 async fn accept(shared: Arc<Shared>, listener: TcpListener, acceptor: TlsAcceptor, api: Router) {
     loop {
+        let permit = tokio::select! {
+            () = shared.draining.cancelled() => return,
+            permit = Arc::clone(&shared.connections).acquire_owned() => permit,
+        };
+        let Ok(permit) = permit else {
+            return;
+        };
         let accepted = tokio::select! {
             () = shared.draining.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
         match accepted {
             Ok((stream, peer)) => {
+                let Some(client) = shared.clients.try_acquire(&ClientKey::new(peer.ip())) else {
+                    shared.metrics.connection(Outcome::Overloaded, 0, 0);
+                    continue;
+                };
                 shared.tasks.spawn(connection(
                     Arc::clone(&shared),
                     stream,
                     peer,
                     acceptor.clone(),
                     api.clone(),
+                    Admission {
+                        _connection: permit,
+                        _client: client,
+                    },
                 ));
             }
             Err(error) => {
@@ -318,6 +402,27 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener, acceptor: TlsAccepto
     }
 }
 
+/// A connection's place in the relay's and its address's connection caps.
+pub(crate) struct Admission {
+    _connection: OwnedSemaphorePermit,
+    _client: Slot,
+}
+
+/// Hands a connection's [`Admission`] to the device tunnel it upgrades to, which outlives the
+/// HTTP connection, so a tunnel counts against the caps until it closes.
+#[derive(Clone)]
+pub(crate) struct AdmissionCell(Arc<Mutex<Option<Admission>>>);
+
+impl AdmissionCell {
+    fn new(admission: Admission) -> Self {
+        Self(Arc::new(Mutex::new(Some(admission))))
+    }
+
+    pub fn take(&self) -> Option<Admission> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// Fields of the one log event each connection ends with.
 #[derive(Default)]
 struct ConnectionLog {
@@ -325,16 +430,22 @@ struct ConnectionLog {
     device: Option<String>,
 }
 
+/// Holds `admission` until the connection closes, unless a device tunnel took it.
 async fn connection(
     shared: Arc<Shared>,
     stream: TcpStream,
     peer: SocketAddr,
     acceptor: TlsAcceptor,
     api: Router,
+    admission: Admission,
 ) {
     let started = Instant::now();
     let traffic = Traffic::default();
     let mut log = ConnectionLog::default();
+    let admission = AdmissionCell::new(admission);
+    let api = api
+        .layer(Extension(ClientAddr(peer)))
+        .layer(Extension(admission.clone()));
     let outcome = tokio::select! {
         outcome = route(&shared, stream, peer, &acceptor, api, &traffic, &mut log) => outcome,
         () = shared.closing.cancelled() => Outcome::Failed,
@@ -377,7 +488,7 @@ async fn route(
     };
     log.sni = Some(sni.clone());
     if sni == shared.config.relay_host {
-        return serve_api(shared, Replay::new(hello, stream), peer, acceptor, api).await;
+        return serve_api(shared, Replay::new(hello, stream), acceptor, api).await;
     }
     let Some(name) = shared.config.device_name(&sni) else {
         return Outcome::UnknownHost;
@@ -397,27 +508,9 @@ async fn route(
     .await
 }
 
-/// Reads until the ClientHello parses, or [`MAX_CLIENT_HELLO`] bytes did not hold one.
-async fn read_client_hello(stream: &mut TcpStream) -> io::Result<(Vec<u8>, ClientHello)> {
-    let mut hello = vec![0; MAX_CLIENT_HELLO];
-    let mut filled = 0;
-    loop {
-        let parsed = server_name(&hello[..filled]);
-        if parsed != ClientHello::Incomplete || filled == hello.len() {
-            hello.truncate(filled);
-            return Ok((hello, parsed));
-        }
-        match stream.read(&mut hello[filled..]).await? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            read => filled += read,
-        }
-    }
-}
-
 async fn serve_api(
     shared: &Shared,
     stream: Replay<TcpStream>,
-    peer: SocketAddr,
     acceptor: &TlsAcceptor,
     api: Router,
 ) -> Outcome {
@@ -426,10 +519,11 @@ async fn serve_api(
         Ok(Err(_)) => return Outcome::Failed,
         Err(_) => return Outcome::Timeout,
     };
-    let service = TowerToHyperService::new(api.layer(Extension(ClientAddr(peer))));
+    let service = TowerToHyperService::new(api);
     let mut connection = pin!(
         http1::Builder::new()
             .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_DEADLINE)
             .serve_connection(TokioIo::new(tls), service)
             .with_upgrades()
     );
@@ -455,6 +549,12 @@ async fn splice_to_device(
     traffic: &Traffic,
 ) -> Outcome {
     let Ok(_slot) = route.streams.try_acquire_owned() else {
+        return Outcome::Overloaded;
+    };
+    let Some(_client_slot) = route
+        .clients
+        .try_acquire(&ClientKey::new(open.client_addr.ip()))
+    else {
         return Outcome::Overloaded;
     };
     let mut device = match timeout(STREAM_OPEN_DEADLINE, route.tunnel.open(&open)).await {

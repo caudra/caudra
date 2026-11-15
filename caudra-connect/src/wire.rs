@@ -15,7 +15,8 @@ pub const CONNECT_WIRE_VERSION: u16 = 1;
 pub const SUBPROTOCOL: &str = "caudra-connect.v1";
 /// The most ClientHello bytes the relay peeks before it routes by SNI.
 pub const MAX_CLIENT_HELLO: usize = 16 * 1024;
-/// Concurrent streams per device tunnel.
+/// Concurrent streams a device accepts on its tunnel. The relay opens fewer, at most
+/// [`crate::relay_side::MAX_RELAY_STREAMS`].
 pub const MAX_STREAMS: usize = 256;
 pub const MAX_HANDSHAKE_MESSAGE: usize = 4 * 1024;
 pub const MAX_STREAM_OPEN: usize = 1024;
@@ -230,12 +231,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+    use futures::SinkExt;
+    use http::{HeaderMap, header::SEC_WEBSOCKET_PROTOCOL};
     use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
 
-    use super::*;
-    use crate::{key::tests::golden_key, testing::memory_sockets};
+    use super::{
+        Auth, Challenge, Handshake, MAX_HANDSHAKE_MESSAGE, MAX_MESSAGE, MAX_STREAM_OPEN, Ready,
+        RefuseCode, Refused, StreamOpen, offers_subprotocol, receive, tunnel_message,
+    };
+    use crate::{ConnectError, key::tests::golden_key, testing::memory_sockets};
 
     const GOLDEN_NONCE: &str = "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI";
     const GOLDEN_RELAY: &str = "relay.caudra.net";

@@ -1417,6 +1417,11 @@ version = 6
 # Type: bool.
 # enabled = false
 
+# The DNS zone for device names. Set this to your relay's device zone when
+# hosting your own relay.
+# Type: string.
+# device_zone = "d.caudra.net"
+
 # The relay the tunnel dials, such as a relay you host yourself. It sees host
 # names, addresses, timing, and volume, never content.
 # Type: string.

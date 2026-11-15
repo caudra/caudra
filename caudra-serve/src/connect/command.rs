@@ -146,8 +146,11 @@ fn status_lines(status: &ConnectStatus) -> String {
                 .push_str("\nBrowsers wait for its certificate. Linked nodes reach it meanwhile."),
         }
     }
-    if let Some(error) = &status.last_error {
-        lines.push_str(&format!("\nLast error: {error}"));
+    if let Some(error) = &status.tunnel_error {
+        lines.push_str(&format!("\nTunnel error: {error}"));
+    }
+    if let Some(error) = &status.certificate_error {
+        lines.push_str(&format!("\nCertificate error: {error}"));
     }
     lines
 }
@@ -166,9 +169,20 @@ fn refused(error: ServeError) -> ServeError {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
+    use std::sync::Arc;
 
-    use super::*;
+    use axum::Router;
+    use caudra_config::config_file::{CONFIG_FILE, load_global_config};
+    use caudra_config::connect::set_connect_enabled;
+    use test_case::test_case;
+    use tokio::runtime::Builder;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE, RelayNetwork, connect_forget,
+        status_lines,
+    };
+    use crate::connect::store::private_state;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
@@ -182,7 +196,8 @@ mod tests {
             relay: Some(RELAY.to_owned()),
             host: Some(HOST.to_owned()),
             certificate_valid_until: until,
-            last_error: None,
+            tunnel_error: None,
+            certificate_error: None,
         }
     }
 
@@ -198,5 +213,42 @@ mod tests {
 
         assert!(lines.contains(said), "{lines}");
         assert!(lines.contains(certificate), "{lines}");
+    }
+
+    #[test]
+    fn offline_forget_disables_connect_before_the_next_server_starts() {
+        let state = private_state();
+        let config_path = state.path().join(CONFIG_FILE);
+        set_connect_enabled(&config_path, true).unwrap();
+        let load = || {
+            load_global_config(&config_path)
+                .unwrap()
+                .settings
+                .into_config(false)
+                .unwrap()
+                .connect
+        };
+        assert!(load().enabled);
+        assert_eq!(
+            connect_forget(None, state.path(), load()).unwrap(),
+            FORGOTTEN_LINE
+        );
+        let saved = load();
+        assert!(!saved.enabled);
+        let restarted = Arc::new(Connect::new(
+            Some(saved),
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        ));
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        restarted.serve(
+            Router::new(),
+            CancellationToken::new(),
+            runtime.handle().clone(),
+        );
+        assert!(restarted.running().is_none());
+        assert!(restarted.store.device().unwrap().is_none());
+        assert_eq!(restarted.status().state, ConnectState::Off);
     }
 }

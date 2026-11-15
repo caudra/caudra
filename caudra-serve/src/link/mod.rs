@@ -438,7 +438,7 @@ impl LinkHub {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let mut addresses = self.addresses.subscribe();
         let options = LinkOptions {
-            addresses: addresses.borrow_and_update().clone(),
+            addresses: advertised_addresses(&addresses.borrow_and_update(), kind),
             hello: self.hello.clone(),
             link_epoch: Counter(epoch),
             authorize: Arc::new(relay::native_only),
@@ -462,7 +462,7 @@ impl LinkHub {
                         () = async {
                             loop {
                                 if addresses.changed().await.is_err() { return; }
-                                let message = Message::Addresses { addresses: addresses.borrow_and_update().clone() };
+                                let message = Message::Addresses { addresses: advertised_addresses(&addresses.borrow_and_update(), kind) };
                                 if let Err(error) = link.link.control().send(message) {
                                     link.close(error.close_code());
                                     return;
@@ -997,6 +997,24 @@ impl LinkHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn advertised_addresses(addresses: &[HubAddress], kind: NodeKind) -> Vec<HubAddress> {
+    addresses
+        .iter()
+        .filter(|address| {
+            kind == NodeKind::Local
+                || Url::parse(&address.url).is_ok_and(|url| match url.host() {
+                    Some(Host::Ipv4(ip)) => !ip.is_loopback(),
+                    Some(Host::Ipv6(ip)) => {
+                        !ip.is_loopback() && !ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+                    }
+                    Some(Host::Domain(host)) => !host.eq_ignore_ascii_case("localhost"),
+                    None => false,
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// A paired node as listed, and as it is linked now if it is.

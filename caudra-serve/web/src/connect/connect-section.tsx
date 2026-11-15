@@ -23,8 +23,8 @@ export const FORGET_CONNECT = "This revokes the public address and removes its s
 
 export function connectLabel(status: ConnectStatus, now: number): string {
   if (status.state === "unavailable") return "Off"
-  if (status.last_error) return "Error"
   if (status.state === "off") return "Off"
+  if (status.tunnel_error || status.certificate_error) return "Error"
   if (status.state !== "online") return "Connecting"
   return status.certificate_valid_until !== null && status.certificate_valid_until > now ? "Online" : "Waiting for certificate"
 }
@@ -52,15 +52,15 @@ export function ConnectSection() {
       </div>
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
       {status?.host && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
-      {(error || (available && status.last_error)) && (
-        <p role="alert" className="text-xs text-destructive">{error || status?.last_error}</p>
-      )}
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {available && status.tunnel_error && <p role="alert" className="text-xs text-destructive">Tunnel: {status.tunnel_error}</p>}
+      {available && status.certificate_error && <p role="alert" className="text-xs text-destructive">Certificate: {status.certificate_error}</p>}
       {available && (
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void change(active ? "disable" : "enable")}>
             {active ? "Disable" : "Enable"}
           </Button>
-          {(status.host || status.last_error) && (
+          {(status.host || status.tunnel_error || status.certificate_error) && (
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button size="sm" variant="outline" disabled={busy !== null}>Forget</Button>

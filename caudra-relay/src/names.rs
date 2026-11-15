@@ -47,7 +47,7 @@ pub fn random_name() -> Result<String, Unspecified> {
 mod tests {
     use std::collections::HashSet;
 
-    use super::*;
+    use super::{ADJECTIVES, NOUNS, SUFFIX_ALPHABET, SUFFIX_LENGTH, random_name};
 
     #[test]
     fn random_name_is_adjective_noun_and_base32_suffix() {

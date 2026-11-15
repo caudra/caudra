@@ -1,6 +1,9 @@
 //! Reads the server name from a TLS ClientHello without terminating TLS.
 
+use std::io;
+
 use caudra_connect::wire::MAX_CLIENT_HELLO;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const RECORD_HEADER: usize = 5;
 const CONTENT_HANDSHAKE: u8 = 22;
@@ -23,26 +26,52 @@ pub enum ClientHello {
     Invalid,
 }
 
-/// Parses the ClientHello at the start of `bytes`, which may span several TLS records.
-pub fn server_name(bytes: &[u8]) -> ClientHello {
-    let mut handshake = Vec::new();
-    let mut rest = bytes;
-    while rest.len() >= RECORD_HEADER {
-        if rest[0] != CONTENT_HANDSHAKE || rest[1] != TLS_MAJOR_VERSION {
-            return ClientHello::Invalid;
+/// Reads a ClientHello record by record, exactly as far as it goes and at most
+/// [`MAX_CLIENT_HELLO`] bytes. Returns the bytes read, for the router to replay, and what they
+/// hold. The buffer grows only as records arrive, and the hello is parsed once it is whole, so
+/// a client that sends a byte at a time costs no more than one that sends it at once.
+pub async fn read_client_hello(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(Vec<u8>, ClientHello)> {
+    let mut hello = Vec::new();
+    let mut handshake = Handshake::default();
+    loop {
+        let mut header = [0; RECORD_HEADER];
+        stream.read_exact(&mut header).await?;
+        hello.extend_from_slice(&header);
+        let body_start = hello.len();
+        let Some(length) = record_length(&header) else {
+            return Ok((hello, ClientHello::Invalid));
+        };
+        if body_start + length > MAX_CLIENT_HELLO {
+            return Ok((hello, ClientHello::Invalid));
         }
-        let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
-        if length == 0 || length > MAX_RECORD {
-            return ClientHello::Invalid;
-        }
-        let end = (RECORD_HEADER + length).min(rest.len());
-        handshake.extend_from_slice(&rest[RECORD_HEADER..end]);
-        rest = &rest[end..];
-        if let Some(hello) = parse_handshake(&handshake) {
-            return hello;
+        hello.resize(body_start + length, 0);
+        stream.read_exact(&mut hello[body_start..]).await?;
+        let parsed = handshake.push(&hello[body_start..]);
+        if parsed != ClientHello::Incomplete {
+            return Ok((hello, parsed));
         }
     }
-    ClientHello::Incomplete
+}
+
+/// The body length a TLS record header announces, or `None` if no ClientHello starts so.
+fn record_length(header: &[u8; RECORD_HEADER]) -> Option<usize> {
+    let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    let handshake = header[0] == CONTENT_HANDSHAKE && header[1] == TLS_MAJOR_VERSION;
+    (handshake && length > 0 && length <= MAX_RECORD).then_some(length)
+}
+
+/// The handshake bytes of the records read so far.
+#[derive(Default)]
+struct Handshake(Vec<u8>);
+
+impl Handshake {
+    /// Adds a record's body and parses the hello once its handshake message is whole.
+    fn push(&mut self, body: &[u8]) -> ClientHello {
+        self.0.extend_from_slice(body);
+        parse_handshake(&self.0).unwrap_or(ClientHello::Incomplete)
+    }
 }
 
 fn parse_handshake(handshake: &[u8]) -> Option<ClientHello> {
@@ -150,10 +179,16 @@ mod tests {
         pki_types::ServerName,
     };
     use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
-    use super::*;
+    use super::{
+        CONTENT_HANDSHAKE, ClientHello, Handshake, MAX_RECORD, RECORD_HEADER, TLS_MAJOR_VERSION,
+        read_client_hello, record_length, valid_host,
+    };
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const AFTER_HELLO: &[u8] = b"next record";
+    const PIPE: usize = 64 * 1024;
     const FUZZ_ROUNDS: usize = 2_000;
     const FUZZ_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -167,6 +202,24 @@ mod tests {
         let mut bytes = Vec::new();
         connection.write_tls(&mut bytes).unwrap();
         bytes
+    }
+
+    /// Parses the ClientHello at the start of `bytes`, which may end inside a record.
+    fn server_name(bytes: &[u8]) -> ClientHello {
+        let mut handshake = Handshake::default();
+        let mut rest = bytes;
+        while let Some((header, after)) = rest.split_first_chunk::<RECORD_HEADER>() {
+            let Some(length) = record_length(header) else {
+                return ClientHello::Invalid;
+            };
+            let (body, next) = after.split_at(length.min(after.len()));
+            let parsed = handshake.push(body);
+            if parsed != ClientHello::Incomplete {
+                return parsed;
+            }
+            rest = next;
+        }
+        ClientHello::Incomplete
     }
 
     fn hello() -> Vec<u8> {
@@ -214,6 +267,28 @@ mod tests {
         for end in 0..bytes.len() {
             assert_eq!(server_name(&bytes[..end]), ClientHello::Incomplete, "{end}");
         }
+    }
+
+    #[test_case(1 ; "one_byte_records")]
+    #[test_case(MAX_RECORD ; "one_record")]
+    #[tokio::test]
+    async fn reads_exactly_the_client_hello_however_slowly_it_arrives(chunk: usize) {
+        let bytes = reframe(&hello(), chunk);
+        let (mut client, mut relay) = duplex(PIPE);
+        let sent = bytes.clone();
+        let sending = tokio::spawn(async move {
+            for byte in sent.iter().chain(AFTER_HELLO) {
+                client.write_all(&[*byte]).await.unwrap();
+            }
+            client
+        });
+        let (read, parsed) = read_client_hello(&mut relay).await.unwrap();
+        assert_eq!(parsed, ClientHello::ServerName(HOST.into()));
+        assert_eq!(read, bytes);
+        drop(sending.await.unwrap());
+        let mut rest = Vec::new();
+        relay.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, AFTER_HELLO);
     }
 
     #[test]

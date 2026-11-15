@@ -27,6 +27,7 @@ const DEVICE_FILE: &str = "device.json";
 const SELF_SIGNED_FILE: &str = "self-signed.json";
 const CERTIFICATE_FILE: &str = "certificate.json";
 const ORDER_FILE: &str = "order.json";
+const FORGOTTEN_DIRECTORY: &str = "connect-forgotten";
 const FILE_LIMIT: usize = 64 * 1024;
 #[cfg(all(test, unix))]
 const PRIVATE_MODE: u32 = 0o700;
@@ -145,7 +146,16 @@ impl Store {
 
     /// Removes everything connect kept.
     pub(crate) fn wipe(&self) -> io::Result<()> {
-        match fs::remove_dir_all(&self.directory) {
+        let forgotten = self.directory.with_file_name(FORGOTTEN_DIRECTORY);
+        match fs::remove_dir_all(&forgotten) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        match fs::rename(&self.directory, &forgotten) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        }
+        match fs::remove_dir_all(&forgotten) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
@@ -196,7 +206,12 @@ pub(super) fn private_state() -> TempDir {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
+
+    use super::{CONNECT_DIRECTORY, FORGOTTEN_DIRECTORY, KEY_FILE, Store, private_state};
+    use test_case::test_case;
+
+    const BLOCKED: &[u8] = b"blocked";
 
     #[test]
     fn device_key_is_made_once_and_kept() {
@@ -218,5 +233,35 @@ mod tests {
 
         assert!(!state.path().join(CONNECT_DIRECTORY).exists());
         store.wipe().unwrap();
+    }
+
+    #[test_case(true ; "partial_wipe_removed_the_device_key")]
+    #[test_case(false ; "wipe_not_started")]
+    fn wipe_resumes_without_loading_deleted_credentials(partial: bool) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        store.device_key().unwrap();
+        let forgotten = store.directory.with_file_name(FORGOTTEN_DIRECTORY);
+        fs::rename(&store.directory, &forgotten).unwrap();
+        if partial {
+            fs::remove_file(forgotten.join(KEY_FILE)).unwrap();
+        }
+        store.wipe().unwrap();
+        assert!(!forgotten.exists());
+    }
+
+    #[test]
+    fn wipe_failure_keeps_retryable_state() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        store.device_key().unwrap();
+        let forgotten = store.directory.with_file_name(FORGOTTEN_DIRECTORY);
+        fs::write(&forgotten, BLOCKED).unwrap();
+        assert!(store.wipe().is_err());
+        assert!(store.directory.exists());
+        fs::remove_file(&forgotten).unwrap();
+        store.wipe().unwrap();
+        assert!(!forgotten.exists());
+        assert!(!store.directory.exists());
     }
 }

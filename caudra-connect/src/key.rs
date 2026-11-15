@@ -65,6 +65,7 @@ impl<'de> Deserialize<'de> for PublicKey {
 pub struct DeviceKey {
     pkcs8: Vec<u8>,
     pair: Ed25519KeyPair,
+    public: PublicKey,
 }
 
 impl DeviceKey {
@@ -76,9 +77,16 @@ impl DeviceKey {
 
     pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self> {
         let pair = Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|_| ConnectError::Key)?;
+        let public = PublicKey(
+            pair.public_key()
+                .as_ref()
+                .try_into()
+                .map_err(|_| ConnectError::Key)?,
+        );
         Ok(Self {
             pkcs8: pkcs8.to_vec(),
             pair,
+            public,
         })
     }
 
@@ -87,13 +95,7 @@ impl DeviceKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(
-            self.pair
-                .public_key()
-                .as_ref()
-                .try_into()
-                .expect("Ed25519 public keys are 32 bytes"),
-        )
+        self.public.clone()
     }
 
     pub fn device_id(&self) -> String {
@@ -123,9 +125,12 @@ pub(crate) fn random_token<const N: usize>() -> Result<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+
     use test_case::test_case;
 
-    use super::*;
+    use super::{DeviceKey, PublicKey};
+    use crate::ConnectError;
 
     pub(crate) const GOLDEN_PKCS8: &str = "MFMCAQEwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4foSMDIQADoQe_884Qvh1w3RjnS8CZZ-TWMJulDV8d3IZkElUxuA";
     pub(crate) const GOLDEN_PUBLIC_KEY: &str = "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg";

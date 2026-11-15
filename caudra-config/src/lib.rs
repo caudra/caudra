@@ -6875,7 +6875,7 @@ mod tests {
             web: WebConfig::default(),
             serve: ServeConfig::default(),
             link: LinkConfig::default(),
-            connect: ConnectConfig::default(),
+            connect: ConnectConfig::from_file(ConnectFileConfig::default()).unwrap(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
             websearch: WebsearchConfig::default(),
