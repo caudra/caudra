@@ -936,7 +936,9 @@ impl PeerSession {
     /// the session's own tab, which still takes every notice and report itself.
     pub fn tap_work(&self) -> WorkTap {
         let tap = WorkTap::default();
-        lock(&self.0.state).work.taps.push(Arc::downgrade(&tap.0));
+        let taps = &mut lock(&self.0.state).work.taps;
+        taps.retain(|tap| tap.strong_count() > 0);
+        taps.push(Arc::downgrade(&tap.0));
         tap
     }
 
@@ -1116,6 +1118,8 @@ pub(crate) mod unix_tests {
     const PAUSE_DEADLINE: Duration = Duration::from_secs(5);
     const TAPPED_ONCE: &str =
         "each reader of a session's work must see each outcome once, beside the session's own tab";
+    const TAP_CHURN: usize = 64;
+    const TAPS_KEPT: &str = "a session must let go of the work taps their readers let go of";
 
     async fn grouped() -> (TempDir, PeerHost, PeerSession) {
         let directory = directory();
@@ -1860,6 +1864,22 @@ pub(crate) mod unix_tests {
                 "{TAPPED_ONCE}"
             );
         });
+    }
+
+    /// R-CBOUNDS: links that attach and let go with no work between leave the session
+    /// following only the readers still tapping it.
+    #[test]
+    fn taps_let_go_of_leave_nothing_behind() {
+        let directory = directory();
+        let host = host(directory.path());
+        let worker = member(&host, directory.path(), InboundPolicy::Auto);
+        for _ in 0..TAP_CHURN {
+            drop(worker.tap_work());
+        }
+
+        let _kept = worker.tap_work();
+
+        assert_eq!(lock(&worker.0.state).work.taps.len(), 1, "{TAPS_KEPT}");
     }
 
     #[test_case(WorkOutcome::Completed(Some(SUMMARY.into())), ReportedOutcome::Completed, SUMMARY; "completed")]

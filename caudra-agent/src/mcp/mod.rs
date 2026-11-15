@@ -55,6 +55,8 @@ use tracing::{debug, info, warn};
 
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
+#[cfg(debug_assertions)]
+use self::config::STDIO_TRANSPORT;
 use self::config::{
     LocalExecutionPolicy, McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary,
     McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig, RawTransport, ServerConfig,
@@ -2410,7 +2412,7 @@ fn stub_session_from(
     let entry = ServerEntry {
         name: "stub".into(),
         config: None,
-        transport_kind: "stub",
+        transport_kind: STDIO_TRANSPORT,
         origin: PathBuf::new(),
         source: McpConfigSource::Runtime,
         review: McpReviewSummary {
@@ -2510,7 +2512,7 @@ impl McpTransport for StubTransport {
         &self.name
     }
     fn transport_kind(&self) -> &'static str {
-        "stub"
+        STDIO_TRANSPORT
     }
 }
 

@@ -392,7 +392,9 @@ impl HostRpc {
             let replies = replies.clone();
             let recorded = !matches!(
                 operation,
-                WireOperation::Status { .. } | WireOperation::Read { .. }
+                WireOperation::Status { .. }
+                    | WireOperation::Read { .. }
+                    | WireOperation::PeerRead { .. }
             );
             if recorded {
                 operations.begin(op);
@@ -2613,6 +2615,35 @@ mod tests {
             assert_eq!(
                 ledger.settle(reply),
                 Some(Settled::Unknown { op: never_sent })
+            );
+        });
+    }
+
+    /// R-CBOUNDS: a peer read changes nothing, so the host keeps no answer of it for a status
+    /// check, as for a chunk read. A check after the link dropped finds its outcome unknown.
+    #[test]
+    fn a_peer_read_leaves_no_outcome_for_a_status_check() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let read = ledger.begin(WireOperation::PeerRead {
+                read: WirePeerRead::HistoryVersion,
+            });
+            let read_op = read.op;
+            link.requests.send(read).expect("the host listens");
+            link.replies.recv_async().await.expect("the host replies");
+
+            link.requests
+                .send(ledger.begin(WireOperation::Status { of: read_op }))
+                .expect("the host listens");
+            let checked = link.replies.recv_async().await.expect("the host replies");
+
+            assert_eq!(
+                checked.result,
+                Ok(WireOutcome::Status {
+                    status: WireOperationStatus::Unknown
+                })
             );
         });
     }
