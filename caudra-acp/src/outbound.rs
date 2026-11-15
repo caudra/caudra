@@ -34,7 +34,7 @@ use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::errors::{PAUSED, PAUSED_KIND, not_served, replay_changed, still_replaying};
+use crate::errors::{not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{self, OutputCache, OutputRequest};
 use crate::task_queue::{self, TASK_QUEUE_CHANGED};
@@ -1484,14 +1484,21 @@ impl Outbound {
         });
     }
 
-    pub(crate) fn refuse_answer(&self, sid: &SessionId, id: i64, from: ConnectionId) -> bool {
+    pub(crate) fn refuse_answer(
+        &self,
+        sid: &SessionId,
+        id: i64,
+        from: ConnectionId,
+        kind: &str,
+        message: &str,
+    ) -> bool {
         let Some(line) = frame(Notification {
             method: Arc::from(REQUEST_REFUSED),
             params: Some(json!({
                 "sessionId": sid,
                 "requestId": id,
-                "kind": PAUSED_KIND,
-                "message": PAUSED,
+                "kind": kind,
+                "message": message,
             })),
         }) else {
             return false;

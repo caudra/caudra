@@ -11,9 +11,11 @@ import {
   btwUpdateSchema
 } from "@/acp/btw"
 import { changeDiffSchema, changesPageSchema, changesRequestSchema } from "@/acp/changes"
+import { refusedRequestSchema } from "@/acp/connection"
 import { mcpReadSchema, mcpResourcesSchema } from "@/acp/mcp"
 
 const fixtures = new URL("../chat/fixtures/acp/", import.meta.url)
+const REFUSED_PERMISSION = "Saving a permission rule needs a higher link cap"
 const SCHEMAS: Record<string, ZodType> = {
   "btw-ask.json": btwAskSchema,
   "btw-asked.json": btwAskedSchema,
@@ -29,6 +31,10 @@ const SCHEMAS: Record<string, ZodType> = {
 }
 
 describe("Rust ACP extension contract", () => {
+  test.each(["paused", "policy_denied"])("a %s answer refusal preserves its kind and message", (kind) => {
+    const notice = { sessionId: "session", requestId: 1000, kind, message: REFUSED_PERMISSION }
+    expect(refusedRequestSchema.parse(notice)).toEqual(notice)
+  })
   test("every fixture has a schema", () => {
     expect(
       readdirSync(fixtures)

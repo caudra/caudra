@@ -12,6 +12,7 @@ import type {
   ToolKind,
 } from "@agentclientprotocol/sdk"
 
+import type { RequestRefusalKind } from "@/acp/connection"
 import type { AskedQuestion, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
@@ -138,6 +139,7 @@ type AskBody =
       requestId: RequestId
       toolCall: ToolCallUpdate
       options: PermissionOption[]
+      policyDenied?: string
       /** It stands in for a call too long to show, so it can only be rejected. */
       replaced?: boolean
     }
@@ -324,7 +326,7 @@ export type ChatEvent =
     }
   | { type: "ask"; ask: Ask }
   | { type: "ask-settled"; requestId: RequestId; answer?: string }
-  | { type: "ask-refused"; requestId: RequestId; message: string }
+  | { type: "ask-refused"; requestId: RequestId; kind: RequestRefusalKind; message: string }
   | { type: "subagent"; report: SubagentReport }
   | { type: "config"; configOptions: SessionConfigOption[]; omitted: number | null }
   /** The session's replay is in, so what it shows is current. */

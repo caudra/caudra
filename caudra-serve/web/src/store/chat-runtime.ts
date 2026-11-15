@@ -209,7 +209,7 @@ export function createChatRuntime(
       turnStarted: ({ sessionId, promptId }) => dispatch({ type: "TurnStarted", ...over, sessionId, promptId }),
       turnEnded: ({ sessionId, promptId, stopReason, error }) => dispatch({ type: "TurnEnded", ...over, sessionId, promptId, stopReason, error }),
       resolved: (requestId) => dispatch({ type: "RequestResolved", ...over, requestId }),
-      refused: ({ sessionId, requestId, message }) => dispatch({ type: "RequestRefused", ...over, sessionId, requestId: requestId as RequestId, message }),
+      refused: ({ sessionId, requestId, kind, message }) => dispatch({ type: "RequestRefused", ...over, sessionId, requestId: requestId as RequestId, kind, message }),
       subagent: (report) => dispatch({ type: "ReceivedSubagent", ...over, report }),
       sessionClosed: ({ sessionId, worktree }) => dispatch({ type: "SessionClosed", ...over, sessionId, worktree }),
       unshown: (sessionId) => dispatch({ type: "Unshown", ...over, sessionId }),

@@ -21,6 +21,7 @@ pub(crate) use backlog::LinkLimits;
 pub(crate) use channel::COPY_NOT_SERVED;
 pub use channel::{LinkControllers, NativeLink, WireChannelFrame};
 pub use client::{OperationIds, attach};
+pub(crate) use host::SAVE_PERMISSION_RULE;
 pub use host::{
     CHANGE_PRIVACY, CLICK_BUFFER, CONTINUATION_ENDED, HOLD_TRANSITION, HostIntents, HostRpc,
     OperationRegistry, PLAN_IN_FILE, RUN_MCP_PROMPT, Resolving, START_MCP_SERVER, TRUST_MCP_SERVER,

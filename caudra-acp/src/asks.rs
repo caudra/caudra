@@ -587,7 +587,7 @@ fn as_shown(raw: &Value, replaced: bool) -> Cow<'_, Value> {
 
 /// A response we cannot read still has to answer the agent, or the tool waits
 /// on a permission that will never come.
-fn permission_answer(raw: &Value, exact_project_deny: bool) -> PermissionAnswer {
+pub(crate) fn permission_answer(raw: &Value, exact_project_deny: bool) -> PermissionAnswer {
     match raw
         .get("result")
         .map(|result| serde_json::from_value::<RequestPermissionResponse>(result.clone()))

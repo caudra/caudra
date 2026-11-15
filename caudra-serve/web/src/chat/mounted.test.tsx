@@ -19,8 +19,9 @@ import {
 } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
+import { instanceRow, linkedNode, permission, INSTANCE, LINKED } from "@/chat/machine/fixtures"
 import { DeferredBody, LOAD_FULL, readablePreview } from "@/chat/deferred-output"
-import { emptySession } from "@/chat/reducer"
+import { emptySession, reduce } from "@/chat/reducer"
 import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
@@ -74,6 +75,8 @@ const OMITTED = '[data-testid="picker-omitted"]'
 const OMITTED_COUNT = 41
 const CHOICE = "provider/model-0"
 const CHOICE_NAME = "Model 0"
+const POLICY_DENIED = "Saving a permission rule needs a higher link cap"
+const PAUSED = "Remote control is paused in this process"
 const manyLines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index}`).join("\n")
 
 declare global {
@@ -341,6 +344,38 @@ describe("a session's composer", () => {
 
   const prompt = (container: HTMLElement) => container.querySelector<HTMLTextAreaElement>(PROMPT)!.value
   const sendDisabled = (container: HTMLElement) => container.querySelector<HTMLButtonElement>(SEND)!.disabled
+
+  test.each(["policy_denied", "paused"] as const)("a %s permission refusal leaves controls enabled only while the instance permits control", (kind) => {
+    const store = sessionStore("ready", () => true)
+    const ask = permission()
+    const message = kind === "paused" ? PAUSED : POLICY_DENIED
+    const instance = instanceRow(INSTANCE)
+    const session = reduce({ ...emptySession(SESSION, DIR, LINKED), readiness: "ready" }, [
+      { type: "ask", ask },
+      { type: "ask-settled", requestId: ask.requestId },
+      { type: "ask-refused", requestId: ask.requestId, kind, message },
+      { type: "ask", ask },
+    ])
+    store.setState({
+      sessions: { [SESSION]: session },
+      nodeChats: { [LINKED]: { connection: "open", ended: null, features: [], models: null } },
+      nodeListing: { kind: "listed", nodes: [linkedNode([{ ...instance, policy: { ...instance.policy, paused: kind === "paused" } }])] },
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane sessionId={SESSION} />
+      </StoreContext.Provider>
+    )
+    const card = container.querySelector('[data-testid="permission-card"]')!
+    expect(card).not.toBeNull()
+    expect(card.closest("fieldset")!.disabled).toBe(kind === "paused")
+    expect(card.querySelectorAll("button")).toHaveLength(1)
+    if (kind === "policy_denied") expect(card.textContent).toContain(message)
+    else expect(container.textContent).toContain(message)
+
+    act(() => store.setState({ nodeListing: { kind: "listed", nodes: [linkedNode([instance])] } }))
+    expect(card.closest("fieldset")!.disabled).toBe(false)
+  })
 
   test("sends nothing and keeps the draft while the session loads, then sends it once", () => {
     const send = mock((_session: string, _text: string, _draft?: Draft) => true)

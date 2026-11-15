@@ -101,9 +101,11 @@ const CLIENT_TITLE = "Caudra web"
 const renamedSchema = z.object({ sessionId: z.string(), title: z.string() })
 const renameResultSchema = z.object({ title: z.string() })
 const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().optional() })
-const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.literal("paused"), message: z.string() })
+export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.enum(["paused", "policy_denied"]), message: z.string() })
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
+
+export type RequestRefusalKind = z.infer<typeof refusedRequestSchema>["kind"]
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
