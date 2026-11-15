@@ -24,12 +24,13 @@ use super::host::WireModelRoute;
 use super::payload::{WireController, WireSelectedMode};
 use super::project::Project;
 use super::unproject::FromWire;
-use crate::AgentMode;
 use crate::headless::{Adoption, Broadcast, InteractiveRun, RunStarts, TabRuntime};
 use crate::restart::{RestoredInterruption, ResumeOffer};
+use crate::session::SessionSnapshot;
 use crate::session::changes::ReconcileReport;
 use crate::session::control::Controller;
 use crate::session::scheduler::{DeliveryReport, Recovered, ScheduledRetry, StopLatch};
+use crate::{AgentEvent, AgentMode};
 
 /// A run the session started, as the tab that shows it hears of it. `running_for` is how long
 /// it had run when the host reported it.
@@ -286,6 +287,33 @@ pub struct TabReportChannels {
 }
 
 impl TabReportChannels {
+    pub fn restore_run(
+        &self,
+        snapshot: &SessionSnapshot,
+        sections: &WireTabSections,
+    ) -> Result<(), NativeError> {
+        let Some(run) = sections.run_started.as_ref() else {
+            return Ok(());
+        };
+        if run.run_id < snapshot.first_run_id
+            || run.run_id < snapshot.run_id
+            || snapshot.run_boundary.as_ref().is_some_and(|boundary| {
+                boundary.envelope.run_id >= run.run_id
+                    && matches!(
+                        boundary.envelope.event,
+                        AgentEvent::Done { .. } | AgentEvent::Error { .. }
+                    )
+            })
+            || self
+                .run_starts
+                .latest()
+                .is_some_and(|heard| heard.run_id >= run.run_id)
+        {
+            return Ok(());
+        }
+        self.deliver(WireTabReport::RunStarted(run.clone()))
+    }
+
     /// The channels `tab` reads, beside the session's `stop_latch` and `restored`.
     pub fn of(
         tab: &TabRuntime,
@@ -405,19 +433,20 @@ impl TabReports {
     /// Follows `channels` for the attachment of the controller `attached` names.
     pub fn new(channels: &TabReportChannels, attached: Option<CaudraId>) -> Self {
         let (reconciled, reconcile) = channels.reconcile.follow();
+        let (started, run_starts) = channels.run_starts.follow();
         let stop_latch = Arc::clone(&channels.stop_latch);
         let sections = WireTabSections {
             reports: 0,
             stop_latch: stop_latch.project(),
             reconcile: reconciled.map(|report| report.project()),
-            run_started: None,
+            run_started: started.map(|run| run.project()),
             resume_offer: channels.restored.resume_offer().project(),
         };
         Self {
             reconcile,
             delivery: channels.delivery.subscribe(),
             person_prompts: channels.person_prompts.subscribe(),
-            run_starts: channels.run_starts.subscribe(),
+            run_starts,
             adoptions: channels.adoptions.subscribe(),
             latch_moves: stop_latch.watch(),
             stop_latch,

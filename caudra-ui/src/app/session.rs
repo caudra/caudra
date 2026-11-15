@@ -1213,6 +1213,7 @@ impl App {
     /// transcript and each open task's from the session's live histories, then the live
     /// buffers, questions and permission prompts as `snapshot` has them.
     pub(crate) fn reload_after_cut(&mut self, snapshot: &SessionSnapshot) -> Vec<Action> {
+        self.follow_run_starts();
         self.update_record();
         let active_history = self.read_transcript();
         let decisions = self.stored_engine_decisions();

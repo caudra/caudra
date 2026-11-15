@@ -273,6 +273,9 @@ pub async fn attach(
             .deliver(report)
             .map_err(|error| error.to_string())?;
     }
+    tab_reports
+        .restore_run(&copy.events().snapshot(), copy.tab())
+        .map_err(|error| error.to_string())?;
     let events = copy.events().subscribe_envelopes();
     let session_id = events.snapshot.session_id.ok_or(NO_SESSION)?;
     let host_tasks = Arc::new(HostTasks::new(Arc::clone(&asking)));
@@ -511,10 +514,11 @@ async fn follow(
             None => break,
         };
         let taken: Result<(), MirrorError> = match frame {
-            Downstream::Snapshot(snapshot) => {
-                copy.resync(&snapshot, &reader).await.map_err(Into::into)
-            }
-            Downstream::Frame(frame) => copy.take(&frame, &reader).await,
+            Downstream::Snapshot(snapshot) => copy
+                .resync(&snapshot, &reader, &tab_reports)
+                .await
+                .map_err(Into::into),
+            Downstream::Frame(frame) => copy.take(&frame, &reader, &tab_reports).await,
             Downstream::Report(frame) => copy
                 .report(*frame)
                 .map_or(Ok(()), |report| tab_reports.deliver(report))

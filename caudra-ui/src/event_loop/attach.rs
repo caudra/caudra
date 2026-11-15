@@ -731,6 +731,7 @@ fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
 #[cfg(test)]
 mod tests {
     mod remote_peers;
+    mod running;
 
     use std::collections::HashMap;
     use std::path::PathBuf;
