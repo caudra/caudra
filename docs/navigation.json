@@ -20,6 +20,7 @@
         "worktrees",
         "review",
         "workbench",
+        "code-intelligence",
         "system-prompts",
         "plugins",
         "workflows",

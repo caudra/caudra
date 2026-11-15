@@ -549,10 +549,10 @@ fn write_code_intel_section(out: &mut String) {
     write_section(out, "[code_intel]", CodeIntelConfig::FIELDS);
     writeln!(
         out,
-        "Code intelligence is built in and runs on this machine: it parses each file for syntax \
+        "Code intelligence is built in and runs on this machine. It parses each file for syntax \
          errors and matches definitions and references by name, without a language server. It \
          stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote \
-         workspaces and sandboxes.\n"
+         workspaces and sandboxes. See [Code intelligence](/docs/code-intelligence/).\n"
     )
     .unwrap();
 }

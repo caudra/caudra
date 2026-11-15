@@ -732,7 +732,7 @@ Inside a Herdr pane, `auto` asks Herdr to create and remove worktrees, so each o
 | `tool` | bool | `false` | - | - | Give the model the read-only `code_intel` tool in local sessions: diagnostics, definitions, references, hover and symbol search |
 | `max_files` | usize | `20000` | 1 | 200000 | Most source files to index per project. Past it, Caudra indexes part of the project and reports the coverage as incomplete |
 
-Code intelligence is built in and runs on this machine: it parses each file for syntax errors and matches definitions and references by name, without a language server. It stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote workspaces and sandboxes.
+Code intelligence is built in and runs on this machine. It parses each file for syntax errors and matches definitions and references by name, without a language server. It stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote workspaces and sandboxes. See [Code intelligence](/docs/code-intelligence/).
 
 ### `[images]`
 
