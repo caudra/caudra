@@ -311,7 +311,7 @@ fn tool_notes(name: &str) -> &'static [&'static str] {
         ],
         "view_image" => &["Only models that accept images are offered `view_image`."],
         "code_intel" => &[
-            "Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code_intel) to offer it in local sessions. Sessions on a remote Workcell never get it.",
+            "Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code-intel) to offer it in local sessions. Sessions on a remote Workcell never get it.",
         ],
         "code" => &[
             "Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets are JavaScript or TypeScript and run on this machine in a WebAssembly runtime built into Caudra, even when the session uses a remote Workcell. Variables last for one run, and `store()` keeps JSON values for later runs in the same conversation.",

@@ -188,7 +188,7 @@ List what calls a symbol and from which lines, or what it calls. With `depth`, s
 
 Syntax diagnostics and name-based navigation over this project's source files, from a tree-sitter index that follows the files as they change.
 
-Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code_intel) to offer it in local sessions. Sessions on a remote Workcell never get it.
+Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code-intel) to offer it in local sessions. Sessions on a remote Workcell never get it.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
