@@ -985,10 +985,10 @@ mod tests {
     impl EventSource for FakeSource {
         fn try_read(&mut self, _timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
             // Return error if set in case there's just one remaining event
-            if self.events.len() == 1 {
-                if let Some(error) = self.error.take() {
-                    return Err(error);
-                }
+            if self.events.len() == 1
+                && let Some(error) = self.error.take()
+            {
+                return Err(error);
             }
 
             // Return all events from the queue
