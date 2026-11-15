@@ -144,6 +144,8 @@ use crate::{
     SubagentTaskSpec, ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines, commits,
     mentions, open_stored_session_with_cursor, record_tool_call, template,
 };
+#[cfg(debug_assertions)]
+use crate::{ExtractedCommand, InterruptSource};
 
 mod handle;
 mod next_input;
@@ -3114,13 +3116,15 @@ impl HoldPoint {
     }
 }
 
-/// Holds the loop between picking the next run, prompted or not, and arming it, or between
-/// finding no stop waiting and claiming from the queue, so a test acts inside that window.
+/// Holds the loop between picking the next run, prompted or not, and arming it, between
+/// finding no stop waiting and claiming from the queue, or as a run looks for steers, so a test
+/// acts inside that window.
 #[cfg(debug_assertions)]
 #[derive(Default)]
 pub struct PickHold {
     pick: HoldPoint,
     claim: HoldPoint,
+    steers: HoldPoint,
 }
 
 #[cfg(debug_assertions)]
@@ -3140,8 +3144,33 @@ impl PickHold {
         self.pick.hold();
     }
 
+    /// Holds the running run's next look for steers, before it takes any, as [`Self::arm`]
+    /// holds a pick.
+    pub fn arm_steers(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+        self.steers.arm()
+    }
+
     fn hold_claim(&self) {
         self.claim.hold();
+    }
+}
+
+/// The queue a run takes its steers from, held where a test armed [`PickHold::arm_steers`].
+#[cfg(debug_assertions)]
+struct HeldSteers {
+    queue: Arc<QueueReceiver>,
+    hold: Arc<PickHold>,
+}
+
+#[cfg(debug_assertions)]
+impl InterruptSource for HeldSteers {
+    fn poll(&self) -> Option<ExtractedCommand> {
+        self.hold.steers.hold();
+        self.queue.poll()
+    }
+
+    fn has_pending_input(&self) -> bool {
+        self.queue.has_pending_input()
     }
 }
 

@@ -52,7 +52,7 @@ use super::{
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
 #[cfg(debug_assertions)]
-use super::{PickHold, Refusable, refused, spawn_apart};
+use super::{HeldSteers, PickHold, Refusable, refused, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{
@@ -3071,6 +3071,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             peer,
             permissions,
             remote_workspace,
+            session_queue,
             sidecars,
             store,
             subagent_cancels,
@@ -3159,6 +3160,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             history,
             code,
             cancels,
+            queue: session_queue,
             events,
             errors: agent_tx.clone().into(),
         };
@@ -3291,7 +3293,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 reply.send(receipt);
             }
             Transition::Profile { name, profile } => {
-                let boundary = live.cancels.open_boundary();
+                let boundary = live.open_boundary();
                 reply.send(Ok(switch_profile(
                     &mut live, store, boundary, &name, profile,
                 )
@@ -3833,6 +3835,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             run_end,
             sidecars,
             run_id,
+            #[cfg(debug_assertions)]
+            pick_hold,
             ..
         } = self;
         // A client that hands over its model slot records every pick there, so a switch
@@ -3840,10 +3844,17 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         if params.tab.model.is_some() {
             drop(cancels.control().live.take_pending());
         }
+        #[cfg(debug_assertions)]
+        let interrupts = Arc::new(HeldSteers {
+            queue: Arc::clone(queue_rx),
+            hold: Arc::clone(pick_hold),
+        }) as Arc<dyn InterruptSource>;
+        #[cfg(not(debug_assertions))]
+        let interrupts = Arc::clone(queue_rx) as Arc<dyn InterruptSource>;
         let wiring = TurnWiring {
             event_tx,
             answers: Some(Arc::clone(answer_rx)),
-            interrupts: Some(Arc::clone(queue_rx) as Arc<dyn InterruptSource>),
+            interrupts: Some(interrupts),
             cancel: cancel.clone(),
             goal: goal.clone(),
             code: code.clone(),
@@ -6171,6 +6182,73 @@ mod tests {
             handle.stop_work().unwrap();
             assert_eq!(run_ended(&handle.event_rx).await, DoneReason::Cancelled);
             shutdown_interactive(handle).await;
+        });
+    }
+
+    const STEERS_NEVER_HELD: &str = "the run must look for steers after its answer";
+
+    const STEER_ENDED_WITH_THE_RUN: &str =
+        "a steer the run had not taken when a boundary ended it must run next, never end with it";
+
+    const BOUNDARY_LEFT_THE_QUEUE: &str =
+        "a restore must move the queue past the run before it, as a tab's boundary does";
+
+    /// The run, held as it looks for steers once its answer is in, hears a profile switch end
+    /// it before it takes the steer waiting: the steer waits for the next run.
+    #[test]
+    fn a_steer_waiting_when_a_profile_switch_ends_the_run_runs_next() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, answers) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answers);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            handle.queue.steer(prompt(SECOND_PROMPT)).unwrap();
+            let (held, release) = handle.pick_hold.arm_steers();
+            responses.send(text_answer()).unwrap();
+            within(STEERS_NEVER_HELD, held.recv_async()).await.unwrap();
+
+            transition(&handle, profile_switch()).await.unwrap();
+            release.send(()).unwrap();
+            responses.send(text_answer()).unwrap();
+            let ended = run_ended(&handle.event_rx).await;
+            let next = within(STEER_ENDED_WITH_THE_RUN, run_ended(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (ended, next, session.provider.user_prompts()),
+                (
+                    DoneReason::Cancelled,
+                    DoneReason::EndTurn,
+                    vec![PROMPT.to_owned(), SECOND_PROMPT.to_owned()]
+                ),
+                "{STEER_ENDED_WITH_THE_RUN}"
+            );
+        });
+    }
+
+    #[test_case(RestoreKind::Rewind; "rewind")]
+    #[test_case(RestoreKind::Revert; "revert")]
+    fn a_restore_moves_the_queue_past_the_run_before_it(kind: RestoreKind) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, message) = spawn_after_a_prompt(&session).await;
+            let item = stored_prompt_item(&session.state_dir, message);
+            let ran = handle.queue.generations().current();
+
+            let outcome = restore_now(&handle, kind, item).await;
+            let waits_under = handle.queue.generations().current();
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(RestoreOutcome::Rewound(_) | RestoreOutcome::Applied)
+                ),
+                "{outcome:?}"
+            );
+            assert!(waits_under > ran, "{BOUNDARY_LEFT_THE_QUEUE}");
         });
     }
 

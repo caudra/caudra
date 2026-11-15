@@ -341,12 +341,15 @@ impl TaskControl for InteractiveHandle {
 impl InteractiveHandle {
     /// Opens the switch's boundary at once, as a tab running the session in process does, and
     /// leaves the loop to take `profile` up before its next run. Asking the loop instead would
-    /// keep the asker waiting for the run the boundary ends, and for a pick it holds.
+    /// keep the asker waiting for the run the boundary ends, and for a pick it holds. What waits
+    /// moves past that run first, so a steer it has not taken yet runs next instead of ending
+    /// with it.
     fn switch_profile(
         &self,
         name: String,
         profile: Option<Arc<SystemPromptProfile>>,
     ) -> Result<TransitionReceipt, ControlError> {
+        self.queue.move_past_running();
         let boundary = self.cancels.open_boundary();
         self.transition_tx
             .send(TransitionRequest::Profile {
