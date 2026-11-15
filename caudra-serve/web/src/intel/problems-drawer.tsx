@@ -1,26 +1,37 @@
 import { useEffect, useMemo, useState } from "react"
-import { CircleAlertIcon, CircleCheckIcon, FileSearchIcon, InfoIcon, LightbulbIcon, SearchIcon, TriangleAlertIcon } from "lucide-react"
+import { CircleAlertIcon, CircleCheckIcon, CopyIcon, FileSearchIcon, InfoIcon, LightbulbIcon, SearchIcon, TriangleAlertIcon } from "lucide-react"
 import { activeTab, worktreeKey, type WorktreeRef } from "@/center/model"
 import { Button } from "@/components/ui/button"
+import { ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu"
 import { Input } from "@/components/ui/input"
+import { copy } from "@/lib/clipboard"
 import { useApp } from "@/store"
 import { pathDiagnostics } from "@/store/intel"
+import { useHostedWorkbench } from "@/workbench/editors"
+import { dirty } from "@/workbench/model"
 import { useOpenInTab } from "@/workbench/open"
-import { DEFAULT_FILTER, SEVERITIES, filterProblems, intelStatus, problemCounts, problems, type ProblemFilter } from "./problems"
-import { ResultList } from "./result-list"
+import { formatProblems, problemLocation, type FileFacts } from "./problem-report"
+import { DEFAULT_FILTER, SEVERITIES, filterProblems, intelStatus, problemCounts, problems, type Problem, type ProblemFilter } from "./problems"
+import { ResultList, type ResultTarget } from "./result-list"
+import { useSourceLines } from "./source-lines"
 import { useFileInfo } from "./file-info"
 
 const ANNOUNCE_MS = 700
 const ICONS = { error: CircleAlertIcon, warning: TriangleAlertIcon, information: InfoIcon, hint: LightbulbIcon }
 const TONES = { error: "text-destructive", warning: "text-amber-600 dark:text-amber-400", information: "text-sky-600 dark:text-sky-400", hint: "text-muted-foreground" }
+const COPY_SOURCE = "problems"
 const FIELD = "h-7 pl-7 text-xs md:text-xs pointer-coarse:h-11"
+
+type Item = { id: string; path: string; problem: Problem; reveal: () => void }
 
 export default function ProblemsDrawer({ worktree, revealed }: { worktree: WorktreeRef; revealed: () => void }) {
   const key = worktreeKey(worktree)
   const status = useApp(state => intelStatus(state.intel[key], state.intelPreferences.enabled))
   const complete = useApp(state => state.intel[key]?.status?.complete)
   const truncated = useApp(state => Object.values(state.intel[key]?.diagnostics ?? {}).some(reports => reports.disk?.truncated || reports.overlay?.truncated))
-  const all = useApp(state => problems(state.intel[key]))
+  const intel = useApp(state => state.intel[key])
+  const all = problems(intel)
+  const hosted = useHostedWorkbench(key)
   const counts = useApp(state => problemCounts(state.intel[key]))
   const center = useApp(state => state.center)
   const tab = center.tabs[activeTab(center)]
@@ -37,11 +48,36 @@ export default function ProblemsDrawer({ worktree, revealed }: { worktree: Workt
   const update = (change: Partial<ProblemFilter>) => setFilter(previous => ({ ...previous, ...change }))
   const pending = filter.scope === "active" && active && !report && !info?.indexed
   const empty = status !== "Ready" ? status === "Unsupported" ? "Unsupported language" : status : filter.scope === "active" && unavailable ? unavailable : filter.scope === "active" && info?.supported === false ? "Unsupported language" : pending ? "Not indexed yet" : all.length ? "No problems match these filters" : "No problems"
-  const items = useMemo(() => filtered.map(({ path, diagnostic }, index) => {
+  const wanted = useMemo(() => new Map(filtered.map(({ path }) => [path, pathDiagnostics(intel, path)])), [filtered, intel])
+  const lines = useSourceLines(key, wanted)
+  const copyProblems = (chosen: Problem[], what: string, total?: number) => {
+    const files = Object.fromEntries([...new Set(chosen.map(problem => problem.path))].map((path): [string, FileFacts] => {
+      const report = pathDiagnostics(intel, path)
+      const document = hosted && Object.hasOwn(hosted.workbench.documents, path) ? hosted.workbench.documents[path] : undefined
+      return [path, { lines: Object.hasOwn(lines, path) ? lines[path] : undefined, unsaved: report?.scope === "overlay" && !!document && dirty(document), truncated: report?.truncated }]
+    }))
+    copy(formatProblems({ problems: chosen, files, root: hosted?.worktree.root, branch: hosted?.worktree.branch, total, complete: total === undefined || !!complete }), what, true, COPY_SOURCE)
+  }
+  const copyShown = () => copyProblems(filtered, "Problems", all.length)
+  const copyFile = (path: string) => copyProblems(filtered.filter(problem => problem.path === path), "Problems")
+  const copyTarget = ({ path, item }: ResultTarget<Item>) => item ? copyProblems([item.problem], "Problem") : copyFile(path)
+  const shownLabel = filtered.length < all.length ? "Copy shown problems" : "Copy all problems"
+  const menu = ({ path, item }: ResultTarget<Item>) => <>
+    {item && <><ContextMenuItem onSelect={item.reveal}>Go to problem</ContextMenuItem><ContextMenuSeparator /></>}
+    {item && <ContextMenuItem onSelect={() => copyProblems([item.problem], "Problem")}>Copy problem</ContextMenuItem>}
+    <ContextMenuItem onSelect={() => copyFile(path)}>Copy problems in {path.slice(path.lastIndexOf("/") + 1)}</ContextMenuItem>
+    <ContextMenuItem onSelect={copyShown}>{shownLabel}</ContextMenuItem>
+    <ContextMenuSeparator />
+    {item && <ContextMenuItem onSelect={() => copy(item.problem.diagnostic.message, "Message")}>Copy message</ContextMenuItem>}
+    {item && <ContextMenuItem onSelect={() => copy(problemLocation(item.problem), "Location")}>Copy location</ContextMenuItem>}
+    <ContextMenuItem onSelect={() => copy(path, "Path")}>Copy path</ContextMenuItem>
+  </>
+  const items = useMemo(() => filtered.map((problem, index) => {
+    const { path, diagnostic } = problem
     const Icon = ICONS[diagnostic.severity]
     const { line, character } = diagnostic.range.start
     return {
-      id: `${path}:${index}`, path,
+      id: `${path}:${index}`, path, problem,
       icon: <Icon aria-hidden className={`size-3.5 shrink-0 ${TONES[diagnostic.severity]}`} />,
       label: <><span className="sr-only">{SEVERITIES[diagnostic.severity]}: </span>{diagnostic.message}</>,
       detail: <><span className="mr-2">Syntax</span>Ln {line + 1}, Col {character + 1}</>,
@@ -75,9 +111,10 @@ export default function ProblemsDrawer({ worktree, revealed }: { worktree: Workt
         {filtered.length === all.length ? `${all.length} problems` : `${filtered.length} of ${all.length} problems`}
         {complete ? "" : " · Partial index"}{truncated ? " · Diagnostics truncated" : ""}
       </p>
+      <Button variant="ghost" size="icon-xs" className="rounded-sm pointer-coarse:size-11" aria-label={shownLabel} title={`${shownLabel} as Markdown for an agent`} disabled={!filtered.length} onClick={copyShown}><CopyIcon /></Button>
     </div>
     <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
-    {filtered.length ? <ResultList label="Problems" items={items} />
+    {filtered.length ? <ResultList label="Problems" items={items} menu={menu} copy={copyTarget} />
       : <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-sm text-muted-foreground">
         {empty === "No problems" && <CircleCheckIcon aria-hidden className="size-5 text-emerald-600 dark:text-emerald-400" />}
         <p>{empty}</p>

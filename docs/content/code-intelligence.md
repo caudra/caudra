@@ -42,7 +42,11 @@ Hover shows the signature, the kind, the label, and the doc comment. Over a synt
 
 Completion opens as you type once the index is ready. It lists definitions from the same file first, then names the file imports or mentions, then the rest, together with the file's words. Turn off **Automatic completion** to open the list only with `Ctrl+Space`.
 
-**Problems** is a drawer below the editor, and a sheet on a phone. Filter it by message, path, and severity, and scope it to the **Active file**, **Open files**, or the **Worktree**. Enter opens the selected problem, and Escape closes the drawer and returns to the editor. Drag its edge to resize it, and this browser remembers the height. The **References** panel groups uses by file with a preview line, and **Previous reference** and **Next reference** step through them.
+**Problems** is a drawer below the editor, and a sheet on a phone. Filter it by message, path, and severity, and scope it to the **Active file**, **Open files**, or the **Worktree**. Enter opens the selected problem, and Escape closes the drawer and returns to the editor. Drag its edge to resize it, and this browser remembers the height.
+
+To hand problems to an agent, copy them as Markdown and paste them into a chat. The copy button copies the problems the filters show. Right-click a problem, or long-press it on a phone, to copy that problem, its file's problems, or all shown problems, or only its message, location, or path. `Mod+C` copies the selected problem, or the selected file's problems. Each problem is one `path:line:column: severity (kind): message` line with its source line and a caret under the range. A header names the worktree and branch and says the problems come from a syntax check, not type checking.
+
+The **References** panel groups uses by file with a preview line, and **Previous reference** and **Next reference** step through them.
 
 **Outline**, a section of the **Files** panel, lists the file's definitions, follows the cursor, and filters by name. Breadcrumbs above the editor show the file's path and the definitions around the cursor. Phones have no breadcrumbs.
 
