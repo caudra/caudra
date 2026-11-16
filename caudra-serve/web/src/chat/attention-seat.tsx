@@ -11,6 +11,7 @@ import { toolKey } from "@/chat/draft"
 import type { Ask, RequestId, Subagent, Transcript } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import "@/chat/attention-seat.css"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 export const SEAT_LABEL = "Waiting for you"
 export const APPROVAL_NEEDED = "Approval needed"
@@ -72,7 +73,7 @@ export function AttentionSeat({
           const shown = seat.current?.querySelector<HTMLElement>("[data-shown=true]")
           if (!shown) return
           shown.scrollIntoView({ block: "nearest" })
-          firstControl(shown)?.focus()
+          moveKeyboardTo(firstControl(shown))
         })
       }),
     [asks]

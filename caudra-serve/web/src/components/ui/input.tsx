@@ -1,9 +1,12 @@
 import * as React from "react"
 import { cn } from "cn"
 
-function Input({ className, type, ...props }: React.ComponentProps<"input">) {
+import { useAutoFocus } from "@/lib/soft-keyboard"
+
+function Input({ className, type, ref, autoFocus, ...props }: React.ComponentProps<"input">) {
   return (
     <input
+      ref={useAutoFocus(ref, autoFocus)}
       type={type}
       data-slot="input"
       className={cn(

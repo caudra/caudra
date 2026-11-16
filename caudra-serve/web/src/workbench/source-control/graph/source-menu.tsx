@@ -6,6 +6,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import type { GitRefs, GraphSource } from "../../schema"
 import { splitRemoteBranch } from "./format"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 const REF = "ref:"
 const SOURCES = [
@@ -58,7 +59,7 @@ function BranchMenu({ refs, value, choose }: { refs: GitRefs | null; value: stri
   return <DropdownMenuSub onOpenChange={open => { if (!open) setQuery("") }}>
     <DropdownMenuSubTrigger disabled={!refs}>Branch</DropdownMenuSubTrigger>
     <DropdownMenuSubContent className="max-h-80 w-64 overflow-auto pt-0"
-      onFocus={event => { if (event.target === event.currentTarget) input.current?.focus() }}
+      onFocus={event => { if (event.target === event.currentTarget) moveKeyboardTo(input.current) }}
       onKeyDown={event => {
         if (event.target === input.current || !types(event)) return
         event.preventDefault()
@@ -84,7 +85,7 @@ function BranchMenu({ refs, value, choose }: { refs: GitRefs | null; value: stri
 /** Focuses the filter as the submenu opens, which Radix leaves to the trigger
  * when a pointer opened it. */
 function FocusOnMount({ input }: { input: RefObject<HTMLInputElement | null> }) {
-  useEffect(() => { input.current?.focus({ preventScroll: true }) }, [input])
+  useEffect(() => { moveKeyboardTo(input.current, { preventScroll: true }) }, [input])
   return null
 }
 

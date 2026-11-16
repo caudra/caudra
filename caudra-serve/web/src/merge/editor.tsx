@@ -24,6 +24,7 @@ import {
   type Accept, type Pane, type Placed,
 } from "./extensions"
 import { inputs, mapLine, starting, track, unresolved } from "./model"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 /** How long the pane the user scrolls leads, so the panes it scrolls do not scroll it back. */
 const SCROLL_LEAD_MS = 150
@@ -218,7 +219,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
     if (!view) return
     leader.current = null
     view.dispatch({ selection: { anchor: region.from }, effects: EditorView.scrollIntoView(region.from, { y: "center" }) })
-    view.focus()
+    moveKeyboardTo(view.contentDOM)
   }
   const step = (forward: boolean) => {
     const view = views.current.result

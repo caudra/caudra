@@ -270,7 +270,7 @@ export default function Palette({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           autoCapitalize="none"
-          autoCorrect="off"
+          autoCorrect="off" autoComplete="off"
           spellCheck={false}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return

@@ -35,7 +35,7 @@ export function WorkbenchDialog({ action, close }: { action: ActionDialog; close
     <DialogContent className="workbench" showCloseButton={!busy}>
       <form onSubmit={event => { event.preventDefault(); perform(() => action.run(value, note)) }} className="space-y-4">
         <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription className="break-words">{action.description}</DialogDescription></DialogHeader>
-        {action.initial !== undefined && <Input autoFocus aria-label={action.label ?? "Path relative to worktree"} value={value} onChange={event => setValue(event.target.value)} required disabled={busy} autoCapitalize="none" autoCorrect="off" spellCheck={false} />}
+        {action.initial !== undefined && <Input autoFocus aria-label={action.label ?? "Path relative to worktree"} value={value} onChange={event => setValue(event.target.value)} required disabled={busy} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />}
         {action.note !== undefined && <Input aria-label={action.note} placeholder={action.note} value={note} onChange={event => setNote(event.target.value)} disabled={busy} />}
         {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
         <DialogFooter>

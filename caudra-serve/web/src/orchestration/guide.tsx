@@ -8,6 +8,7 @@ import { controlsOf, returnedOf, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import { GuidanceTray } from "./guidance-tray"
 import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, guidanceReason, guideTransition, type GuideTarget } from "./model"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 export function Guide({
   sessionId,
@@ -69,7 +70,7 @@ export function Guide({
   }
   return (
     <section className={compact ? "flex flex-col gap-2" : "flex flex-col gap-2 border-t pt-3"} aria-label={GUIDE_FIELD}>
-      <GuidanceTray sessionId={sessionId} taskId={task.task_id} ready={!unavailable} returnFocus={() => field.current?.focus()} />
+      <GuidanceTray sessionId={sessionId} taskId={task.task_id} ready={!unavailable} returnFocus={() => moveKeyboardTo(field.current)} />
       <label htmlFor={`guidance-${task.task_id}`} className={compact ? "sr-only" : "text-sm font-medium"}>
         {GUIDE_FIELD}
       </label>

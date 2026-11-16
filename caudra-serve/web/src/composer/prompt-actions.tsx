@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { chatOpenFor, sessionFeatures, useApp, withheld, type AppState } from "@/store"
 import type { RestoreMode } from "@/store/controls"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 const USER_KEY = "user:"
 
@@ -77,7 +78,7 @@ export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: 
                 await rewind(sessionId, messageKey.slice(USER_KEY.length))
                 onOpenChange(false)
                 requestAnimationFrame(() =>
-                  document.querySelector<HTMLTextAreaElement>(`[data-testid="chat"][data-session-id="${CSS.escape(sessionId)}"] [data-testid="prompt"]`)?.focus()
+                  moveKeyboardTo(document.querySelector<HTMLTextAreaElement>(`[data-testid="chat"][data-session-id="${CSS.escape(sessionId)}"] [data-testid="prompt"]`))
                 )
               } catch (error) {
                 toast.error(error instanceof Error ? error.message : "Could not edit this prompt.")

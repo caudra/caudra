@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type KeyboardEv
 import { PencilIcon } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { useApp } from "@/store"
 import { IntegrationMarkdown } from "../parts"
 import { IntegrationContentProvider } from "../content"
@@ -88,7 +89,7 @@ export function RequestTitle({ title, number, sigil }: { title: string; number: 
     finally { pending.current = false; setBusy(false) }
   }
   return <div className="flex items-center gap-2">
-    {draft !== null ? <input autoFocus aria-label="Title" className="w-full rounded border bg-background p-2 text-xl" value={draft} disabled={busy} onChange={event => setDraft(event.target.value)} onKeyDown={event => editorKey(event, () => { void save() }, () => setDraft(null), false)} /> : <h1 className="text-xl font-semibold">{sigil}{number} {shown}</h1>}
+    {draft !== null ? <Input autoFocus aria-label="Title" className="h-auto rounded border bg-background p-2 text-xl md:text-xl" value={draft} disabled={busy} onChange={event => setDraft(event.target.value)} onKeyDown={event => editorKey(event, () => { void save() }, () => setDraft(null), false)} /> : <h1 className="text-xl font-semibold">{sigil}{number} {shown}</h1>}
     {extras?.capabilities?.edit_change_requests && extras.detail.viewer.can_update && draft === null && <Button variant="ghost" size="icon" aria-label="Edit title" className="pointer-coarse:min-h-11 pointer-coarse:min-w-11" onClick={() => setDraft(shown)}><PencilIcon className="size-4" /></Button>}
   </div>
 }

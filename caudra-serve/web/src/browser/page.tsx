@@ -292,7 +292,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 disabled={!!inputBlocked}
                 title={inputBlocked ?? undefined}
                 autoCapitalize="off"
-                autoCorrect="off"
+                autoCorrect="off" autoComplete="off"
                 spellCheck={false}
                 inputMode="url"
                 enterKeyHint="go"

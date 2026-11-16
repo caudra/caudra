@@ -171,11 +171,11 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
                   {mounts.map(mount => <option key={mount.kind} value={mount.kind}>{CAUDRA_TITLES[mount.kind]}</option>)}
                 </select>
               </label>
-              <Input aria-label="Folder path" placeholder="Folder, blank for the top level" list={listId} value={folder} onChange={event => setFolder(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+              <Input aria-label="Folder path" placeholder="Folder, blank for the top level" list={listId} value={folder} onChange={event => setFolder(event.target.value)} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
               <datalist id={listId}>{folders.map(entry => <option key={entry} value={entry} />)}</datalist>
               <label className="grid min-w-0 gap-1.5 text-sm">
                 Name
-                <Input autoFocus aria-label="File name" value={fileName} onChange={event => setName(event.target.value)} required autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+                <Input autoFocus aria-label="File name" value={fileName} onChange={event => setName(event.target.value)} required autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
               </label>
               {target && <p className="break-all text-xs text-muted-foreground" data-testid="save-as-path">{`${target.root}/${path}`}</p>}
             </fieldset>}

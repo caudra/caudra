@@ -327,3 +327,38 @@ test("the phone layout ends at 1024 px", async ({ page }, info) => {
   expect(await gutter.evaluate((nav) => nav.scrollWidth <= nav.clientWidth)).toBe(true)
   await shot(`${PHONE_LAYOUT_PX}-turn-gutter`)
 })
+
+test("with a finger, nothing but a tap on a field raises the keyboard", async ({ page }, info) => {
+  test.skip(info.project.use.hasTouch !== true, "only a touch screen has an on-screen keyboard")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const typing = () => page.evaluate(() => {
+    const active = document.activeElement
+    return active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || (active instanceof HTMLElement && active.isContentEditable)
+  })
+  const root = join(runtime.project, `keyboard-${info.project.name}`)
+  await mkdir(root, { recursive: true })
+  await signIn(page, root)
+  await page.getByTestId("prompt").blur()
+
+  await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).tap()
+  await expect(page.getByRole("dialog")).toBeVisible()
+  expect.soft(await typing(), "the palette").toBe(false)
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+
+  await page.getByRole("button", { name: "Rename session", exact: true }).filter({ visible: true }).tap()
+  expect.soft(await typing(), "renaming").toBe(false)
+  await page.keyboard.press("Escape")
+
+  await page.getByRole("button", { name: "New tab", exact: true }).tap()
+  await page.getByTestId("new-terminal").tap()
+  await expect(page.getByTestId("terminal-tab")).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator(".xterm-helper-textarea")).toHaveAttribute("autocomplete", "off")
+  expect.soft(await typing(), "a new terminal").toBe(false)
+
+  await page.getByTestId("chat-tab").filter({ visible: true }).first().tap()
+  expect.soft(await typing(), "the chat").toBe(false)
+  await page.getByTestId("prompt").tap()
+  expect(await typing()).toBe(true)
+  await page.getByTestId("close-terminal").filter({ visible: true }).first().click()
+})

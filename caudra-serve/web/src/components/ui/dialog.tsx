@@ -4,6 +4,7 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
 import { useEscapeFallback } from "@/components/ui/escape"
+import { keepKeyboardDown } from "@/lib/soft-keyboard"
 import { XIcon } from "lucide-react"
 
 function Dialog({
@@ -50,6 +51,7 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  onOpenAutoFocus,
   onEscapeKeyDown,
   onKeyDown,
   ...props
@@ -67,6 +69,10 @@ function DialogContent({
           className
         )}
         {...props}
+        onOpenAutoFocus={(event) => {
+          onOpenAutoFocus?.(event)
+          keepKeyboardDown(event)
+        }}
         onEscapeKeyDown={escape.onEscapeKeyDown}
         onKeyDown={(event) => {
           onKeyDown?.(event)

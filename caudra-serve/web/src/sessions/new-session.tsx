@@ -305,7 +305,7 @@ export default function NewSession({
               onChange={(event) => setCwd(event.target.value)}
               placeholder="/path/to/project"
               autoCapitalize="none"
-              autoCorrect="off"
+              autoCorrect="off" autoComplete="off"
               spellCheck={false}
             />
           </label>

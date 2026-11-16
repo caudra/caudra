@@ -382,6 +382,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     })
     terminal.current = xterm
     field.current = xterm.textarea ?? null
+    field.current?.setAttribute("autocomplete", "off")
     press.current = (key) =>
       xterm.input(
         extraKeyBytes(key, {
