@@ -3,6 +3,7 @@ import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { caudraMeta } from "@/acp/meta"
 import { structuredTool, type StructuredTool } from "@/acp/structured"
 import { advance, clears, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
+import { projected } from "@/chat/children/vendor/ids"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
 import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolCallState, ToolItem } from "@/chat/types"
 
@@ -46,12 +47,17 @@ function ownEntities(draft: Draft) {
   draft.owned.entities = true
 }
 
-/** Stores `item`: a new prompt starts a turn, any other new item joins the last one. */
-export function put(draft: Draft, item: ChatItem) {
-  const known = item.key in draft.entities
+/** Stores `item` apart from the turns. */
+function keep(draft: Draft, item: ChatItem) {
   ownEntities(draft)
   draft.entities[item.key] = item
   draft.session.revision++
+}
+
+/** Stores `item`: a new prompt starts a turn, any other new item joins the last one. */
+export function put(draft: Draft, item: ChatItem) {
+  const known = item.key in draft.entities
+  keep(draft, item)
   if (known) draft.turns.touch(item.key)
   else if (item.type === "message" && item.role === "user") draft.turns.begin(item.key, draft.session.turn === null ? "finished" : "running", draft.now)
   else draft.turns.append(item.key)
@@ -164,20 +170,23 @@ export function tool(draft: Draft, id: string): ToolItem | undefined {
   return item?.type === "tool" ? item : undefined
 }
 
-/** Stores a call, and keeps the lists of open calls and of each subagent's calls with it. */
+/** Stores a call, and keeps the lists of open calls and of each Vendor
+ * child's calls with it. A Vendor child's call belongs to its child's card,
+ * not to the parent's turns. */
 function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
-  put(draft, item)
+  const child = projected(item) ? item.call.subagentId : null
+  if (child === null) put(draft, item)
+  else keep(draft, item)
   const open = isOpen(item.call.execution)
   if (open !== (previous !== undefined && isOpen(previous.call.execution))) {
     draft.openCalls = open ? [...draft.openCalls, item.key] : draft.openCalls.filter((key) => key !== item.key)
   }
-  const { subagentId } = item.call
-  if (subagentId !== null && previous?.call.subagentId !== subagentId) {
+  if (child !== null && previous?.call.subagentId !== child) {
     if (!draft.owned.children) {
       draft.children = { ...draft.children }
       draft.owned.children = true
     }
-    draft.children[subagentId] = [...(draft.children[subagentId] ?? []), item.key]
+    draft.children[child] = [...(draft.children[child] ?? []), item.key]
   }
 }
 

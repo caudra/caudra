@@ -80,8 +80,10 @@ function groups(item: ChatItem): boolean {
   return !card?.write && toolEntry(card?.family, item.call.toolName).work !== undefined
 }
 
-/** Usage reports are summed into their turn's footer, so they take no row. */
+/** Usage reports are summed into their turn's footer, so they take no row,
+ * and neither does a Vendor child's card while the call that started it draws the card. */
 function shown(item: ChatItem): boolean {
+  if (item.type === "subagent") return item.anchored === undefined
   return item.type !== "usage"
 }
 

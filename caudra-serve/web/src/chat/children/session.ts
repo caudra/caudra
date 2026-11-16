@@ -2,7 +2,7 @@ import type { SubagentReport, SubagentState } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter, stopped, type Prefill } from "@/chat/prefill"
 import type { ChatEvent, ChatSession, ChildBackground, ChildTier, Subagent } from "@/chat/types"
-import type { Task, TranscriptPage } from "@/orchestration/model"
+import { parentInvocation, type Task, type TranscriptPage } from "@/orchestration/model"
 
 import {
   applyEarlier,
@@ -18,8 +18,8 @@ import {
   type ChildConversation,
   type PageRead,
 } from "./reconcile"
+import { projectedId } from "./vendor/ids"
 import { CHILD_STATES, ENDINGS } from "./words"
-import { unlinked } from "./vendor/links"
 
 const AGENT_TASK = "agent"
 const BLOCKED_TASK = "blocked"
@@ -144,6 +144,15 @@ function pageTier(page: TranscriptPage): ChildTier {
   return page.dropped === undefined ? "vendor" : "sessions"
 }
 
+/** The id the parent shows the call that started `task` under, where a
+ * Vendor child started it: that child's calls are projected on the parent
+ * under the child's id, while the task list names the call by its own. */
+function projectedCall(task: Task, tasks: readonly Task[]): string | null {
+  const invocation = parentInvocation(task)
+  const owner = invocation === null ? undefined : tasks.find((candidate) => candidate.invocation_id === invocation)
+  return owner === undefined ? null : projectedId(owner.task_id, task.call_id)
+}
+
 /** The text of a user chunk the child's conversation shows. */
 function userText(event: ChatEvent): string | null {
   if (event.type !== "update" || event.update.sessionUpdate !== "user_message_chunk") return null
@@ -223,7 +232,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
   }
   /** Draws a child whose `spawned` this page never heard at the call that
    * started it, as its session's tier draws it: one with a session of its
-   * own on its saved pages, a Vendor child as its timeline card. */
+   * own on its saved pages, a Vendor child as its card under that call. */
   const place = (subagentId: string, callId: string, known: ChildTier) => {
     if (delegations[callId] === undefined) delegations = { ...delegations, [callId]: subagentId }
     if (known === "vendor") {
@@ -260,7 +269,6 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
           const key = delegationKey(session.id, parentSessionId, parentToolCallId)
           if (delegations[key] !== subagentId) delegations = { ...delegations, [key]: subagentId }
         }
-        if (subagents.find((row) => row.id === subagentId)?.childSessionId === undefined) delegations = unlinked(delegations, subagentId)
         if (state !== undefined && state !== "working") {
           change(subagentId, applyEnd)
           dropPrefill(subagentId)
@@ -304,6 +312,9 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
         for (const task of event.tasks) {
           if (task.kind !== AGENT_TASK) continue
           const known = subagents.find((row) => row.id === task.task_id)
+          const projected = tier === "sessions" ? null : projectedCall(task, event.tasks)
+          const callId = projected ?? task.call_id
+          if ((projected !== null || known !== undefined) && delegations[callId] === undefined) delegations = { ...delegations, [callId]: task.task_id }
           if (task.background) {
             if (known !== undefined) patch(task.task_id, (row) => listed(row, task))
             continue
@@ -311,12 +322,11 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
           if (known === undefined) {
             subagents = [...subagents, listed({ id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }, task)]
             if (tier === null) change(task.task_id, kept, () => compose(newConversation(task.task_id, null, task.call_id, true)))
-            else place(task.task_id, task.call_id, tier)
+            else place(task.task_id, callId, tier)
             continue
           }
           const { childSessionId } = known
           if (childSessionId !== undefined) {
-            if (delegations[task.call_id] === undefined) delegations = { ...delegations, [task.call_id]: task.task_id }
             change(task.task_id, kept, () => compose(newConversation(task.task_id, childSessionId, task.call_id, true)))
           }
           patch(task.task_id, (row) => listed(row, task))

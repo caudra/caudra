@@ -5,6 +5,7 @@ import { attend } from "@/chat/attention"
 import { brief } from "@/chat/budget"
 import { observationParts } from "@/chat/children/observation"
 import { VendorCard } from "@/chat/children/vendor/card"
+import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
@@ -120,7 +121,7 @@ function askSubject(ask: Ask): string {
  * this page answered. */
 function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?: string }) {
   const asked = useItem(ask.kind === "permission" ? toolKey(ask.toolCall.toolCallId) : "")
-  if (!settled && asked?.type === "tool" && asked.call.execution === "awaitingApproval") return null
+  if (!settled && asked?.type === "tool" && asked.call.execution === "awaitingApproval" && !projected(asked)) return null
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
   return (
     <div className="chat-ask" data-testid="inline-ask" data-settled={settled}>

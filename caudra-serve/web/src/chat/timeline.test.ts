@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
-import { emptySession, reduce } from "@/chat/reducer"
+import { vendorCardKey } from "@/chat/children/vendor/ids"
+import { placeVendorCards } from "@/chat/children/vendor/links"
+import { emptySession, reduce, sessionBefore } from "@/chat/reducer"
 import { deriveRows, promptMessageId, rowDeriver, rowText, type DerivedRows } from "@/chat/timeline"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 
@@ -156,4 +158,31 @@ test("a search reads a row's text, and a group's calls", () => {
 
   expect(rowText(rows[1], shown.entities)).toBe("Looking.")
   expect(rowText(rows[2], shown.entities)).toBe("Read 2 files · 2 running file_read r1 file_read r2")
+})
+
+/** A child's call as each tier names it: a Vendor child's is projected on its
+ * parent as `<subagentId>:<callId>`, a child with a session of its own names
+ * itself on calls under their own ids. */
+function childCall(id: string, subagentId: string): ChatEvent {
+  return says({ sessionUpdate: "tool_call", toolCallId: id, title: `Child: ${id}`, status: "completed", _meta: { caudra: { toolName: "file_read", subagentId, card: GROUPED } } })
+}
+
+test("a Vendor child's call takes no row of the turn it arrived in, and a child's own call in its own conversation does", () => {
+  const parent = session(prompt("u1"), call("delegate", null, "task"), prompt("u2"), childCall("child:r1", "child"), reply("a2", "Done."))
+  const own = session(prompt("u1"), childCall("r1", "child"))
+
+  expect(shape(deriveRows(null, parent))).toEqual([["prompt", "user:u1"], ["tool", "tool:delegate"], ["prompt", "user:u2"], ["reply", "agent:a2"]])
+  expect(parent.children.child).toEqual(["tool:child:r1"])
+  expect(shape(deriveRows(null, own))).toEqual([["prompt", "user:u1"], ["work-group", ["tool:r1"]]])
+})
+
+test("a deriver kept across steps shows a Vendor child's card as a row, then under the call that started it, then as a row again once that call is rewound", () => {
+  const rows = rowDeriver()
+  const keys = (shown: ChatSession) => rows(placeVendorCards(shown)).map((row) => (row.kind === "work-group" ? row.ids : [row.id])).flat()
+  const spawned = session(prompt("u1"), { type: "subagent", report: { sessionId: "s", subagentId: "child", label: "Child", state: "working" } })
+  const linked = { ...reduce(spawned, [prompt("u2"), call("delegate", null, "task")]), delegations: { delegate: "child" } }
+
+  expect(keys(spawned)).toEqual(["user:u1", vendorCardKey("child")])
+  expect(keys(linked)).toEqual(["user:u1", "user:u2", "tool:delegate"])
+  expect(keys(sessionBefore(placeVendorCards(linked), "user:u2")!)).toEqual(["user:u1", vendorCardKey("child")])
 })

@@ -88,7 +88,7 @@ function toolDone(toolCallId: string): ChatEvent {
 }
 
 const executions = (session: ChatSession) =>
-  itemsOf(session).filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.execution])
+  Object.values(session.entities).filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.execution])
 
 test("a turn's end leaves every call it left running with no known end, but a working subagent's", () => {
   const running = reduce(emptySession(SESSION, DIR), [
@@ -97,7 +97,7 @@ test("a turn's end leaves every call it left running with no known end, but a wo
     toolCall("done"),
     toolDone("done"),
     { type: "subagent", report: { sessionId: SESSION, subagentId: "child", state: "working" } },
-    toolCall("child-call", "child"),
+    toolCall("child:child-call", "child"),
   ])
 
   const ended = reduce(running, [{ type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }])
@@ -106,10 +106,10 @@ test("a turn's end leaves every call it left running with no known end, but a wo
   expect(executions(ended)).toEqual([
     ["missed-end", "unknown"],
     ["done", "succeeded"],
-    ["child-call", "running"],
+    ["child:child-call", "running"],
   ])
-  expect(running.openCalls).toEqual(["tool:missed-end", "tool:child-call"])
-  expect(ended.openCalls).toEqual(["tool:child-call"])
+  expect(running.openCalls).toEqual(["tool:missed-end", "tool:child:child-call"])
+  expect(ended.openCalls).toEqual(["tool:child:child-call"])
 })
 
 test("a subagent's end leaves the calls it left running with no known end, after its turn's end too, but not another's", () => {
@@ -122,19 +122,19 @@ test("a subagent's end leaves the calls it left running with no known end, after
     subagent("child", "working"),
     subagent("sibling", "working"),
     { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null },
-    toolCall("missed-end", "child"),
-    toolCall("sibling-call", "sibling"),
+    toolCall("child:missed-end", "child"),
+    toolCall("sibling:sibling-call", "sibling"),
   ])
 
   const finished = reduce(running, [subagent("child", "completed")])
 
   expect(running.turn).toBeNull()
-  expect(executions(running)[0]).toEqual(["missed-end", "running"])
+  expect(executions(running)[0]).toEqual(["child:missed-end", "running"])
   expect(executions(finished)).toEqual([
-    ["missed-end", "unknown"],
-    ["sibling-call", "running"],
+    ["child:missed-end", "unknown"],
+    ["sibling:sibling-call", "running"],
   ])
-  expect(finished.children).toEqual({ child: ["tool:missed-end"], sibling: ["tool:sibling-call"] })
+  expect(finished.children).toEqual({ child: ["tool:child:missed-end"], sibling: ["tool:sibling:sibling-call"] })
 })
 
 test("a settings list the host cut short counts the settings left out, and a full list clears it", () => {

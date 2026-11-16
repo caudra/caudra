@@ -1,4 +1,5 @@
 import { childReads, reduceChildren } from "@/chat/children/session"
+import { cardKind, placeVendorCards } from "@/chat/children/vendor/links"
 import { reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import type { Effect } from "@/chat/machine/effects"
@@ -188,6 +189,16 @@ function releasesChild(after: ChatSession, events: readonly ChatEvent[]): boolea
   })
 }
 
+/** Whether a `spawned` among `events` announced a Vendor child no call is
+ * known to have started: only the task list names the call that started it. */
+function strandsChild(after: ChatSession, events: readonly ChatEvent[]): boolean {
+  const linked = new Set(Object.values(after.delegations))
+  return events.some((event) => {
+    if (event.type !== "subagent" || event.report.label === undefined || linked.has(event.report.subagentId)) return false
+    return cardKind(after.subagents.find((row) => row.id === event.report.subagentId)) === "vendor"
+  })
+}
+
 /** Reads the session's task list over its open socket, where the server lists tasks. */
 function listTasks(ctx: Ctx, sessionId: string) {
   const key = sessionKey(ctx.m, sessionId)
@@ -213,9 +224,9 @@ export function flush(ctx: Ctx) {
     const session = sessions[sessionId]
     if (!session) continue
     const events = reversed.reverse()
-    const next = readChildren(ctx, reduceChildren(reduce(session, events, ctx.now), events, ctx.now, session.readiness === "ready"))
+    const next = readChildren(ctx, placeVendorCards(reduceChildren(reduce(session, events, ctx.now), events, ctx.now, session.readiness === "ready")))
     sessions[sessionId] = next
-    if (session.readiness === "ready" && (endsChild(session, next, events) || releasesChild(next, events))) listTasks(ctx, sessionId)
+    if (session.readiness === "ready" && (endsChild(session, next, events) || releasesChild(next, events) || strandsChild(next, events))) listTasks(ctx, sessionId)
     for (const event of events) {
       const saved = transcriptSave(event)
       if (!saved) continue

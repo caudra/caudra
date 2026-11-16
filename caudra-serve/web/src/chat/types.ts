@@ -124,7 +124,8 @@ export type TimelineEventItem =
   | { type: "plan"; key: string; entries: PlanEntry[] }
   /** `answer` says what this page answered, where it answered. */
   | { type: "ask"; key: string; ask: Ask; settled: boolean; answer?: string }
-  | { type: "subagent"; key: string; subagent: Subagent }
+  /** A Vendor child's card, `anchored` while the call that started it shows and draws it, so it takes no row. */
+  | { type: "subagent"; key: string; subagent: Subagent; anchored?: true }
   | { type: "task"; key: string; task: TaskReport }
   | { type: "deferred-event"; key: string; notification: StructuredNotification }
 
@@ -302,7 +303,7 @@ export interface ChatSession extends Transcript {
   childPrefill: Readonly<Record<string, Prefill>>
 }
 
-/** Children with sessions of their own, or Vendor children, whose card is a timeline row. */
+/** Children with sessions of their own, or Vendor children, whose calls the server projects on the parent. */
 export type ChildTier = "sessions" | "vendor"
 
 export type ChatEvent =

@@ -1,5 +1,5 @@
 import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo, useState } from "react"
+import { memo, useContext, useMemo, useState, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
@@ -11,7 +11,7 @@ import { headerOf } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
-import type { Subagent, Transcript } from "@/chat/types"
+import type { Subagent, ToolCallState, Transcript } from "@/chat/types"
 import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -27,7 +27,7 @@ import "./children.css"
 /** How many of a child's latest steps its card lists; the rest it counts. */
 export const SHOWN_STEPS = 6
 /** How deep the card lists the steps of children its child started. */
-const NESTED_DEPTH = 2
+export const NESTED_DEPTH = 2
 /** How the server says a child does not think, the configured level or the one a model reports, which the card leaves unsaid. */
 const NO_THINKING = new Set(["off", "none"])
 /** Names the button that opened a child's conversation, for focus to return to. */
@@ -110,12 +110,9 @@ export function StandingIcons({ standing }: { standing: Standing }) {
   )
 }
 
-const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string; id: string; depth: number }) {
-  const item = useParent((session) => session?.childConversations[subagentId]?.shown.entities[id])
-  const call = item?.type === "tool" ? item.call : null
-  const nested = useDelegated(item, useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId))))
-  const parts = useMemo(() => (call === null ? null : headerOf(call)), [call])
-  if (call === null || parts === null) return null
+/** One call of a child, as a line of its card, with what goes under it. */
+export function StepLine({ call, children }: { call: ToolCallState; children?: ReactNode }) {
+  const parts = useMemo(() => headerOf(call), [call])
   const Icon = toolEntry(call.structured?.card?.family, call.toolName).icon
   return (
     <li data-testid="delegation-step" data-status={call.execution}>
@@ -127,8 +124,31 @@ const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string;
         {parts.qualifier && <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />}
         <span className="tool-clock" aria-hidden />
       </div>
-      {nested !== undefined && nested !== subagentId && depth < NESTED_DEPTH && <Steps subagentId={nested} depth={depth + 1} />}
+      {children}
     </li>
+  )
+}
+
+/** The latest of a child's calls `keys` names, each a line `step` draws, and how many came before them. */
+export function StepList({ keys, depth, step }: { keys: readonly string[]; depth: number; step: (key: string) => ReactNode }) {
+  if (keys.length === 0) return null
+  const earlier = Math.max(0, keys.length - SHOWN_STEPS)
+  return (
+    <ol className="delegation-steps" data-depth={depth}>
+      {earlier > 0 && <li className="delegation-earlier">{earlierSteps(earlier)}</li>}
+      {keys.slice(earlier).map(step)}
+    </ol>
+  )
+}
+
+const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string; id: string; depth: number }) {
+  const item = useParent((session) => session?.childConversations[subagentId]?.shown.entities[id])
+  const nested = useDelegated(item, useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId))))
+  if (item?.type !== "tool") return null
+  return (
+    <StepLine call={item.call}>
+      {nested !== undefined && nested !== subagentId && depth < NESTED_DEPTH && <Steps subagentId={nested} depth={depth + 1} />}
+    </StepLine>
   )
 })
 
@@ -136,16 +156,7 @@ const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string;
  * any child it started under the call that started it. */
 function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
   const keys = useParent((session) => stepKeys(session?.childConversations[subagentId]?.shown), sameKeys)
-  if (keys.length === 0) return null
-  const earlier = Math.max(0, keys.length - SHOWN_STEPS)
-  return (
-    <ol className="delegation-steps" data-depth={depth}>
-      {earlier > 0 && <li className="delegation-earlier">{earlierSteps(earlier)}</li>}
-      {keys.slice(earlier).map((key) => (
-        <Step key={key} subagentId={subagentId} id={key} depth={depth} />
-      ))}
-    </ol>
-  )
+  return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} subagentId={subagentId} id={key} depth={depth} />} />
 }
 
 /** What the child said last, folded under what it is: its result, its

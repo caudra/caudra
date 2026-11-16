@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Locator } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -30,7 +30,14 @@ import {
   BACKGROUND_CHILD_LABEL,
   BACKGROUND_CHILD_WAIT,
   BACKGROUND_PROMPT,
-  BACKGROUND_REPLY
+  BACKGROUND_REPLY,
+  PLAN_WAIT_CHILD_DONE,
+  PLAN_WAIT_CHILD_LABEL,
+  PLAN_WAIT_CHILD_WAIT,
+  PLAN_WAIT_PROMPT,
+  PLAN_WAIT_STARTED,
+  SMOKE_PROMPT,
+  SMOKE_REPLY
 } from "./model"
 import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
 import {
@@ -411,6 +418,83 @@ test("a running child moves to the background from its card, and its card and th
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(card).toHaveAttribute("data-state", "completed")
     expect(sent).toHaveLength(1)
+    expect(errors).toEqual([])
+  } finally {
+    await request.post(`${runtime.modelOrigin}/release`)
+  }
+})
+
+const ACP_SOCKET = /\/api\/acp\?/
+/** The capability that gives each child a session of its own. A client without it, as a terminal's session is to the pages
+ * that attach to it, has each child's calls projected on the parent (`ChildTier::Vendor` in `caudra-acp/src/child_work.rs`). */
+const CHILD_SESSIONS = "caudra/childSessions"
+const VENDOR_SHOTS = "g1c-vendor-shots"
+
+test("in a session whose children have no sessions of their own, each child's calls show under the call that started it and never as rows of a later turn", async ({ page, request }, info) => {
+  test.setTimeout(240_000)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await page.routeWebSocket(ACP_SOCKET, (socket) => {
+    const server = socket.connectToServer()
+    socket.onMessage((message) => {
+      const frame = JSON.parse(String(message))
+      if (frame.method === "initialize") delete frame.params.clientCapabilities._meta[CHILD_SESSIONS]
+      server.send(JSON.stringify(frame))
+    })
+  })
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
+  const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
+  const modelReached = (text: string) =>
+    expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
+  const underCall = (label: string) => page.locator('[data-row-key^="tool:"]').getByTestId("subagent").filter({ hasText: label })
+  const ownRows = page.locator('[data-row-key^="subagent:"]')
+  /** Rows holding a call the child `card` made, whose ids the server prefixes with the child's. */
+  const callRows = async (card: Locator) => page.locator(`[data-row-key*="${await card.getAttribute("data-child")}:"]`)
+  try {
+    const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+    await expect(page.getByTestId("new-session-flow")).toBeVisible()
+    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+    await page.getByTestId("cwd").fill(runtime.project)
+    await page.getByTestId("new-session").click()
+    await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
+    await page.getByTestId("send").click()
+    await modelReached(CHILD_A_WAIT)
+    await modelReached(CHILD_B_WAIT)
+    const first = underCall(CHILD_A_LABEL)
+    const second = underCall(CHILD_B_LABEL)
+    for (const card of [first, second]) {
+      await expect(card.getByTestId("delegation-step")).toHaveCount(1)
+      await expect(await callRows(card)).toHaveCount(0)
+    }
+    await expect(ownRows).toHaveCount(0)
+    await request.post(`${runtime.modelOrigin}/release`)
+    await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
+    for (const card of [first, second]) await expect(card.getByTestId("delegation-step")).toHaveCount(2)
+    await shoot(page, info, VENDOR_SHOTS, "01-children-under-their-calls")
+
+    await page.getByTestId("prompt").fill(PLAN_WAIT_PROMPT)
+    await page.getByTestId("send").click()
+    await modelReached(PLAN_WAIT_CHILD_WAIT)
+    await expect(page.getByText(PLAN_WAIT_STARTED, { exact: true })).toBeVisible()
+    const background = underCall(PLAN_WAIT_CHILD_LABEL)
+    await expect(background).toBeVisible()
+    await page.getByTestId("prompt").fill(SMOKE_PROMPT)
+    await page.getByTestId("send").click()
+    await expect(page.getByText(SMOKE_REPLY, { exact: true }).first()).toBeVisible()
+    await request.post(`${runtime.modelOrigin}/release`)
+    await modelReached(PLAN_WAIT_CHILD_DONE)
+    await expect(background).toHaveAttribute("data-state", "completed")
+    await expect(background.getByTestId("delegation-step")).toHaveCount(1)
+    await expect(await callRows(background)).toHaveCount(0)
+    await expect(ownRows).toHaveCount(0)
+    await shoot(page, info, VENDOR_SHOTS, "02-background-child-under-its-call")
+
+    await page.reload()
+    await expect(page.getByText(SMOKE_REPLY, { exact: true }).first()).toBeVisible()
+    for (const card of [first, second]) await expect(card).toBeVisible()
+    await expect(ownRows).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {
     await request.post(`${runtime.modelOrigin}/release`)

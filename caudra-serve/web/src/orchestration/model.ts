@@ -43,7 +43,8 @@ export interface TaskNode {
   missingParent: boolean
 }
 
-function parentInvocation(task: Task): string | null {
+/** The invocation of the child that started `task`, where a child started it. */
+export function parentInvocation(task: Task): string | null {
   const owner = task.owner
   return owner &&
     typeof owner === "object" &&
