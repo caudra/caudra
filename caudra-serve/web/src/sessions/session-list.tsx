@@ -1,6 +1,7 @@
 import { SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -15,7 +16,15 @@ import {
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
 import { shownOrder, type Section } from "@/sessions/organization"
 import { picked, selectedLabel, SelectionContext, type Selection } from "@/sessions/selection"
-import { actionFailed, ARCHIVE, PIN_DRAG_TYPE, SESSION_ROW, SessionRow } from "@/sessions/session-row"
+import {
+  actionFailed,
+  ARCHIVE,
+  PIN_DRAG_TYPE,
+  rowHints,
+  RowHintsContext,
+  SESSION_ROW,
+  SessionRow,
+} from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { useApp } from "@/store"
 
@@ -286,7 +295,9 @@ function OrganizedSessions() {
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
-  const chosen = shownOrder(organized).filter((row) => selected.has(row.id))
+  const shown = shownOrder(organized)
+  const chosen = shown.filter((row) => selected.has(row.id))
+  const hints = useApp(useShallow((state) => rowHints(state, shown)))
   const clear = () => {
     anchor.current = null
     setSelected(NOTHING)
@@ -307,83 +318,85 @@ function OrganizedSessions() {
   )
   return (
     <SelectionContext.Provider value={selection}>
-      <div
-        ref={list}
-        data-testid="sessions"
-        className="space-y-3"
-        onKeyDown={(event) => {
-          if (!event.currentTarget.contains(event.target as Node)) return
-          if (event.key === "Escape") clear()
-          else moveFocus(event)
-        }}
-      >
-        {chosen.length > 0 && (
-          <div
-            role="toolbar"
-            aria-label={SELECTION}
-            className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
-            data-testid="selection"
-          >
-            <span className="flex-1">{selectedLabel(chosen.length)}</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 text-xs"
-              onClick={() => {
-                clear()
-                void archive(chosen).catch(actionFailed)
-              }}
-              data-testid="archive-selected"
+      <RowHintsContext.Provider value={hints}>
+        <div
+          ref={list}
+          data-testid="sessions"
+          className="space-y-3"
+          onKeyDown={(event) => {
+            if (!event.currentTarget.contains(event.target as Node)) return
+            if (event.key === "Escape") clear()
+            else moveFocus(event)
+          }}
+        >
+          {chosen.length > 0 && (
+            <div
+              role="toolbar"
+              aria-label={SELECTION}
+              className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
+              data-testid="selection"
             >
-              {ARCHIVE}
-            </Button>
-            <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
-              {CLEAR}
-            </Button>
-          </div>
-        )}
-        {organized.needs.length > 0 && (
-          <section aria-label={NEEDS_YOU} data-section="needs">
-            <h3 className={HEADING}>
-              <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
-            </h3>
-            <Rows items={organized.needs} />
-          </section>
-        )}
-        {organized.pinned.length > 0 && (
-          <Shelf
-            name="pinned"
-            label={PINNED}
-            count={organized.pinned.length}
-            holdsOpen={holding(organized.pinned, activeId)}
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
-            }}
-            onDrop={(event) => {
-              const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-              if (id) {
-                event.preventDefault()
-                void reorder(id, null).catch(actionFailed)
-              }
-            }}
-          >
-            <Rows items={organized.pinned} />
-          </Shelf>
-        )}
-        {organized.working.length > 0 && (
-          <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
-            <Rows items={organized.working} />
-          </Shelf>
-        )}
-        {organized.recent.length > 0 ? (
-          <Shelf name="recent" label={RECENT} count={organized.recent.length} holdsOpen={holding(organized.recent, activeId)}>
-            <Rows items={organized.recent} />
-            {showMore}
-          </Shelf>
-        ) : (
-          showMore
-        )}
-      </div>
+              <span className="flex-1">{selectedLabel(chosen.length)}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 text-xs"
+                onClick={() => {
+                  clear()
+                  void archive(chosen).catch(actionFailed)
+                }}
+                data-testid="archive-selected"
+              >
+                {ARCHIVE}
+              </Button>
+              <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
+                {CLEAR}
+              </Button>
+            </div>
+          )}
+          {organized.needs.length > 0 && (
+            <section aria-label={NEEDS_YOU} data-section="needs">
+              <h3 className={HEADING}>
+                <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
+              </h3>
+              <Rows items={organized.needs} />
+            </section>
+          )}
+          {organized.pinned.length > 0 && (
+            <Shelf
+              name="pinned"
+              label={PINNED}
+              count={organized.pinned.length}
+              holdsOpen={holding(organized.pinned, activeId)}
+              onDragOver={(event) => {
+                if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+              }}
+              onDrop={(event) => {
+                const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+                if (id) {
+                  event.preventDefault()
+                  void reorder(id, null).catch(actionFailed)
+                }
+              }}
+            >
+              <Rows items={organized.pinned} />
+            </Shelf>
+          )}
+          {organized.working.length > 0 && (
+            <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
+              <Rows items={organized.working} />
+            </Shelf>
+          )}
+          {organized.recent.length > 0 ? (
+            <Shelf name="recent" label={RECENT} count={organized.recent.length} holdsOpen={holding(organized.recent, activeId)}>
+              <Rows items={organized.recent} />
+              {showMore}
+            </Shelf>
+          ) : (
+            showMore
+          )}
+        </div>
+      </RowHintsContext.Provider>
     </SelectionContext.Provider>
   )
 }

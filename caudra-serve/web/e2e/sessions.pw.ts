@@ -163,6 +163,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await sidebar()
   await pickProject()
   await expect(row(first)).toBeVisible()
+  await expect(row(first).getByTestId("session-snippet")).toHaveText(IMAGE_PROMPT)
   await action(first, "Rename")
   const title = `Research ${info.project.name}`
   await page.getByRole("textbox", { name: "Session title", exact: true }).fill(title)
@@ -208,7 +209,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   const box = async (locator: Locator) => (await locator.boundingBox())!
   await list.evaluate((element) => {
     element.style.flex = "none"
-    element.style.height = "80px"
+    element.style.height = "140px"
     element.scrollTop = 20
   })
   expect((await box(heading)).y).toBeCloseTo((await box(list)).y, 0)

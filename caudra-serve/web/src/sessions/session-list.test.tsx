@@ -483,6 +483,57 @@ test("a row says where its session works, what it does in a word, and how many s
   expect(row("ending").querySelector('[data-testid="session-place"]')?.textContent).toBe("App")
 })
 
+const FIRST_PROMPT = "fix the flaky login test"
+const LAST_PROMPT = "now   run\nthe whole suite"
+const SNIPPET = '[data-testid="session-snippet"]'
+const MARKER = '[data-testid="session-marker"]'
+const MODEL_BADGE = '[data-testid="session-model"]'
+const MODEL_ID = "anthropic/claude-opus-5-5"
+const OTHER_MODEL_ID = "openai/gpt-6-astra"
+const MODEL_NAME = "Claude Opus 5.5"
+
+test.each([
+  ["the latest prompt, on one line", { firstPrompt: FIRST_PROMPT, lastPrompt: LAST_PROMPT }, "now run the whole suite"],
+  ["the first prompt before any other", { firstPrompt: FIRST_PROMPT, lastPrompt: null }, FIRST_PROMPT],
+  ["nothing where the prompt is the title", { title: FIRST_PROMPT.toUpperCase(), firstPrompt: FIRST_PROMPT, lastPrompt: null }, null],
+  ["nothing without prompts", { firstPrompt: null, lastPrompt: null }, null],
+])("under its title a row shows %s", (_case, fields: Partial<ListedSession>, expected) => {
+  const row = { ...listedIn("s1", APP), ...fields }
+  const { store } = sessionsStore(heldAnswer, async () => onePage([row]))
+  store.setState({ listed: [row] })
+
+  const container = mount(store, <SessionList />)
+
+  expect(container.querySelector(SNIPPET)?.textContent ?? null).toBe(expected)
+})
+
+test("rows from one checkout with one model have no colour bar or model name, and rows from several have both", () => {
+  const rows = [
+    { ...listedIn("main", APP), model: MODEL_ID },
+    { ...listedIn("nested", `${APP}/src`), model: MODEL_ID },
+    { ...listedIn("linked", WORKTREE), model: MODEL_ID },
+  ]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  store.setState({ projectTree: PROJECTS, listed: rows.slice(0, 2) })
+  const container = mount(store, <SessionList />)
+  const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  expect(container.querySelector(MARKER)).toBeNull()
+  expect(container.querySelector(MODEL_BADGE)).toBeNull()
+
+  act(() => store.setState({ listed: [...rows.slice(0, 2), { ...rows[2]!, model: OTHER_MODEL_ID }] }))
+
+  const hue = (id: string) => row(id).querySelector(MARKER)?.getAttribute("data-hue")
+  expect(hue("main")).toMatch(/^\d$/)
+  expect(hue("nested")).toBe(hue("main")!)
+  expect(hue("linked")).toMatch(/^\d$/)
+  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe("claude-opus-5-5")
+  expect(row("linked").querySelector(MODEL_BADGE)?.textContent).toBe("gpt-6-astra")
+
+  act(() => store.setState({ modelCatalog: { defaultModel: MODEL_ID, models: [{ id: MODEL_ID, name: MODEL_NAME, provider: "anthropic", contextWindow: 1, efforts: [], fast: false }] } }))
+
+  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe(MODEL_NAME)
+})
+
 test("the open row lists the shells its session runs in place of the counts", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
   await store.getState().refreshSessions()
@@ -869,9 +920,18 @@ test("after a reload in a picked row, a working session a linked process holds l
   expect(Object.hasOwn(store.getState().known, "stranger")).toBe(false)
 })
 
-test("learning a session its holder lists without a title keeps the title known for it", async () => {
-  const known: ListedSession = { ...listedIn("held", DOCS), title: KNOWN_TITLE, name: KNOWN_TITLE }
-  const { store } = sessionsStore(heldAnswer, async () => onePage([{ ...listedIn("held", DOCS), name: "held" }]))
+test("learning a session its holder lists without a title, prompts, or model keeps those known for it", async () => {
+  const known: ListedSession = {
+    ...listedIn("held", DOCS),
+    title: KNOWN_TITLE,
+    name: KNOWN_TITLE,
+    firstPrompt: FIRST_PROMPT,
+    lastPrompt: LAST_PROMPT,
+    model: MODEL_ID,
+  }
+  const { store } = sessionsStore(heldAnswer, async () =>
+    onePage([{ ...listedIn("held", DOCS), name: "held", firstPrompt: null, lastPrompt: null }])
+  )
   store.setState({ known: { held: known } })
 
   await store.getState().learnSessions(["held"])
