@@ -1535,11 +1535,15 @@ mod tests {
         let migrated = SessionDatabase::open(&state_dir).unwrap();
 
         assert_eq!(
-            store.load_text(live, READABLE_ID.parse().unwrap()).unwrap(),
+            store
+                .load_text(live, ToolOutputId(format!("out_{READABLE_ID}")))
+                .unwrap(),
             PAGED_TEXT
         );
         assert_eq!(
-            store.load_text(live, LEGACY_ID.parse().unwrap()).unwrap(),
+            store
+                .load_text(live, ToolOutputId(format!("out_{LEGACY_ID}")))
+                .unwrap(),
             EXACT_TEXT
         );
         assert_eq!(
@@ -1551,7 +1555,7 @@ mod tests {
             .connection()
             .query_row(
                 "SELECT created_at FROM saved_tool_outputs WHERE output_id = ?1",
-                [READABLE_ID],
+                [format!("out_{READABLE_ID}")],
                 |row| row.get(0),
             )
             .unwrap();

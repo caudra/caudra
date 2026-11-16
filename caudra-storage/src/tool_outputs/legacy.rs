@@ -125,7 +125,7 @@ fn legacy_outputs(
         let Some(session_id) = name.to_str().and_then(|name| {
             name.parse::<CaudraId>()
                 .ok()
-                .filter(|id| id.to_string() == name)
+                .filter(|id| id.to_string() == name || id.legacy_base58() == name)
         }) else {
             *skipped.entry(SKIP_BAD_NAME).or_insert(0) += 1;
             continue;
@@ -154,6 +154,12 @@ fn legacy_outputs(
                 stem.parse::<ToolOutputId>()
                     .ok()
                     .filter(|id| id.as_str() == stem)
+                    .or_else(|| {
+                        stem.parse::<CaudraId>()
+                            .ok()
+                            .filter(|id| id.legacy_base58() == stem)
+                            .map(|_| ToolOutputId(stem.to_owned()))
+                    })
             });
             match (output_id, file.file_type()) {
                 (Some(output_id), Ok(file_type)) if file_type.is_file() => {

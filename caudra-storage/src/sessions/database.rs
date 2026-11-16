@@ -56,6 +56,14 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Schema 56 changes data, not the table layout.
+#[cfg(test)]
+macro_rules! prefixed_ids_downgrade {
+    () => {
+        "DELETE FROM state WHERE scope = 'global' AND key = 'migration.prefixed_ids.pending';"
+    };
+}
+
 /// Undoes schema 55.
 #[cfg(test)]
 macro_rules! board_downgrade {
@@ -81,12 +89,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 55 to 52, for the tests here and in the modules below that
+/// Undoes schemas 56 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            prefixed_ids_downgrade!(),
             board_downgrade!(),
             commit_origins_downgrade!(),
             tool_call_record_downgrade!(),
@@ -99,6 +108,8 @@ macro_rules! session_arrangement_downgrade {
 mod fresh_database;
 #[path = "media_payloads.rs"]
 mod media_payloads;
+#[path = "prefixed_ids.rs"]
+mod prefixed_ids;
 #[path = "runtime_pool.rs"]
 mod runtime_pool;
 #[path = "source_code_rename.rs"]
@@ -148,7 +159,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 55;
+const SCHEMA_VERSION: i64 = prefixed_ids::VERSION;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1110,6 +1121,11 @@ const MIGRATIONS: &[Migration] = &[
         from: 54,
         to: 55,
         sql: crate::board::TABLES,
+    },
+    Migration {
+        from: 55,
+        to: prefixed_ids::VERSION,
+        sql: "",
     },
 ];
 
@@ -6079,7 +6095,8 @@ fn open_writable_connection(
             supported: SCHEMA_VERSION,
         });
     }
-    let cutover = version > 0 && version < SCHEMA_VERSION;
+    let cutover = (version > 0 && version < SCHEMA_VERSION)
+        || (version == SCHEMA_VERSION && prefixed_ids::pending(&connection)?);
     if cutover {
         migration_lock
             .try_lock()
@@ -6117,6 +6134,7 @@ fn open_writable_connection(
         initialize(&mut connection, state_dir, None)?;
     }
     if cutover {
+        prefixed_ids::finish_files(&connection, state_dir)?;
         migration_lock.lock_shared().map_err(StorageError::from)?;
     }
     retry.run(|| configure(&connection))?;
@@ -6731,6 +6749,9 @@ fn migrate_to_current(
         }
         if step.to == media_payloads::MEDIA_SCHEMA {
             media_payloads::store_inline_images(&transaction, state_dir)?;
+        }
+        if step.to == prefixed_ids::VERSION {
+            prefixed_ids::rewrite_stored(&transaction)?;
         }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
@@ -8481,7 +8502,7 @@ mod tests {
     const RELOCATION_DRAFT: &str = "draft with /project/reference";
     const RELOCATION_PLAN: &str = "/project/plan.md";
     const RELOCATION_FAILURE: &str = "injected relocation failure";
-    const RELOCATION_RUN: &str = "relocation-run";
+    const RELOCATION_RUN: &str = "run_relocation-run";
     const RELOCATION_STORE: &str = "source-workspace-key";
     const RELOCATION_FIRING: &str = "relocation-firing";
     const RELOCATION_PROJECT_AUTOMATION: &str = "project-automation";
@@ -8544,7 +8565,7 @@ mod tests {
     const RHAI_RUNS_PREVIOUS_SCHEMA: i64 = 48;
     const RHAI_LANGUAGE_VERSION: u32 = 1;
     const SCRIPT_LANGUAGE_VERSION: u32 = 2;
-    const MIGRATED_RUN: &str = "run-before-49";
+    const MIGRATED_RUN: &str = "run_run-before-49";
     const MIGRATED_LOG: &str = "logged before 49";
     const WORKFLOW_CHILD_TABLES: [&str; 3] =
         ["workflow_calls", "workflow_run_events", "workflow_receipts"];
@@ -8564,7 +8585,7 @@ mod tests {
     const RHAI_AUTOMATIONS_DROPPED: &str = "schema 50 must drop every Rhai-era automation row";
     const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
     const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
-    const RUNNING_SCRIPT_RUN: &str = "running-before-48";
+    const RUNNING_SCRIPT_RUN: &str = "run_running-before-48";
     const SCRIPT_RUN_START: &str = r#"{"seed":1}"#;
     macro_rules! script_runs_downgrade {
         () => {
@@ -8847,12 +8868,12 @@ CREATE TABLE usage_ledger (
     const WORKFLOW_CALL_REQUEST: &str = r#"{"question":"évaluer"}"#;
     const WORKFLOW_CALL_RESULT: &str = r#"{"answer":true}"#;
     const WORKFLOW_CALL_ERROR: &str = "retained error";
-    const WORKFLOW_CALL_TASK: &str = "retained-task";
+    const WORKFLOW_CALL_TASK: &str = "tsk_retained-task";
     const INVALID_CALL_KIND: &str = "unknown_call_kind";
     const DECISION_CALL_KEY: i64 = 4;
     const MISSING_WORKFLOW_RUN: &str = "missing-workflow-run";
     const SHELL_INVOCATION: &str = "shell-invocation";
-    const SHELL_TASK: &str = "shell-task";
+    const SHELL_TASK: &str = "tsk_shell-task";
     const SHELL_EVENT: &str = "shell-event";
     const INVALID_SHELL_EVENT: &str = "invalid-shell-event";
     const SHELL_COMMAND: &str = "printf checkpoint";
