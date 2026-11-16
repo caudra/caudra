@@ -7,7 +7,7 @@ import { useDefaultLayout } from "react-resizable-panels"
 import { useBrowserDiscovery } from "@/browser/discovery"
 import type { BrowserTab } from "@/browser/page"
 import { CloseTabsDialog } from "@/center/close-tabs"
-import { CenterContext, useCenter } from "@/center/context"
+import { CenterContext, useCenter, type TabBarEdges } from "@/center/context"
 import { activeTab, focusedSession, groupOf, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "@/center/tab-group"
 import { ChatPane } from "@/chat/chat-pane"
@@ -202,7 +202,7 @@ function useChatRoute() {
 /** The tabs beside the chat: terminals, browser pages and chats,
  * in panes split and sized as this browser last left them. On a narrow
  * screen, `flat` shows every pane's tabs in one. */
-export function CenterArea({ flat = false }: { flat?: boolean }) {
+export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: TabBarEdges }) {
   const intelPanel = useApp(state => state.intelPanel)
   const intelLayout = useDefaultLayout({ id: "caudra-intel-drawer" })
   useIntelKeys()
@@ -229,7 +229,7 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
     }
     return element
   }, [])
-  const context = useMemo(() => ({ flat, host }), [flat, host])
+  const context = useMemo(() => ({ flat, host, edges }), [flat, host, edges])
   useEffect(() => {
     if (online) void refreshTerminals()
   }, [online, refreshTerminals, serving])

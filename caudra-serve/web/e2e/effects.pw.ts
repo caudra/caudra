@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS } from "../src/components/effects"
+import { appAction } from "./menus"
 
 const exec = promisify(execFile)
 const UNMASKED_RENDERER = 0x9246
@@ -13,7 +14,7 @@ const BLUR = /blur\(/
 
 /** Opens the palette, returns the `backdrop-filter` of its overlay, and runs `action` from it. */
 async function paletteOverlay(page: Page, action: string): Promise<string> {
-  await page.getByRole("button", { name: SEARCH, exact: true }).click()
+  await appAction(page, SEARCH)
   const search = page.getByRole("combobox", { name: SEARCH })
   await expect(search).toBeVisible()
   const filter = await page.locator('[data-slot="dialog-overlay"]').evaluate((overlay) => getComputedStyle(overlay).backdropFilter)

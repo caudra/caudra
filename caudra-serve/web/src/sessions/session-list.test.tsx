@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { ChatPlacement } from "@/center/model"
+import { emptySession } from "@/chat/reducer"
 import { APP_TITLE, documentTitle } from "@/lib/document-title"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { LONG_PRESS_MS } from "@/lib/long-press"
@@ -71,6 +72,9 @@ const AT: At = [60, 40]
 /** The trigger Radix gives a row once its actions loaded; the row drawn before them has none. */
 const ACTIONS_MENU_TRIGGER = '[aria-haspopup="menu"]'
 const UNLOADED_ACTIONS = "unloaded-actions"
+const HELD_TITLE = "Fix the flaky test"
+const KNOWN_TITLE = "Rename foo to bar"
+const OPEN_TITLE = "Port the parser"
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
   id,
@@ -249,7 +253,7 @@ const sectionsOf = (container: HTMLElement) =>
     [...section.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id")),
   ])
 
-test("what needs the user lists first, pins keep their place while they work, and working sessions list last", async () => {
+test("what needs the user lists first, pins keep their place while they work, and working sessions list above the rest", async () => {
   const rows = ["idle", "busy", "asks", "failed", "pin"].map((id) => listedIn(id, APP))
   const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 4), { ...rows[4]!, pinned: true }]))
   await store.getState().refreshSessions()
@@ -267,8 +271,8 @@ test("what needs the user lists first, pins keep their place while they work, an
   expect(sectionsOf(container)).toEqual([
     ["needs", ["asks", "failed"]],
     ["pinned", ["pin"]],
-    ["recent", ["idle"]],
     ["working", ["busy"]],
+    ["recent", ["idle"]],
   ])
 })
 
@@ -287,6 +291,30 @@ test("the working shelf stays folded as the user left it", async () => {
 
   try {
     expect(shelf(mount(store, <SessionList />)).open).toBe(false)
+  } finally {
+    localStorage.clear()
+  }
+})
+
+test("switching to a session in the folded working shelf opens it, and the row scrolls into view as little as it takes", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("idle", DOCS)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { busy: statusOf("busy", "working") } })
+  const container = mount(store, <SessionList />)
+  const scrolled: unknown[] = []
+  for (const row of container.querySelectorAll<HTMLElement>(SESSION_ROW)) {
+    row.scrollIntoView = (options) => scrolled.push([row.getAttribute("data-session-id"), options])
+  }
+  const shelf = container.querySelector<HTMLDetailsElement>('details[data-section="working"]')!
+  act(() => {
+    shelf.open = false
+    shelf.dispatchEvent(new Event("toggle"))
+  })
+
+  try {
+    act(() => store.setState({ activeSessionId: "busy" }))
+    expect(shelf.open).toBe(true)
+    expect(scrolled).toEqual([["busy", { block: "nearest" }]])
   } finally {
     localStorage.clear()
   }
@@ -635,8 +663,8 @@ test("a session that waits on the user or works lists under any picked row, and 
 
   expect(sectionsOf(container)).toEqual([
     ["needs", ["s3"]],
-    ["recent", ["g0"]],
     ["working", ["s1"]],
+    ["recent", ["g0"]],
   ])
   expect(listSessions).toHaveBeenCalledTimes(1)
 
@@ -668,8 +696,8 @@ test("a working session no list held yet is asked for again once the list change
   await landed()
 
   expect(sectionsOf(container)).toEqual([
-    ["recent", ["g0"]],
     ["working", ["fresh"]],
+    ["recent", ["g0"]],
   ])
   expect(listSessions).toHaveBeenCalledTimes(2)
 })
@@ -697,6 +725,56 @@ test("a session a linked process holds is asked for from that process", async ()
     { node: OTHER_NODE, instance: OTHER_INSTANCE },
     undefined,
   ])
+})
+
+test("after a reload in a picked row, a working session a linked process holds lists by the title that process gives it", async () => {
+  const storage = browserStorage()
+  storage.setItem(GROUP_KEY, JSON.stringify(APP_GROUP))
+  const { answer } = groupedUnderApp(1)
+  const holderPage = [{ ...listedIn("held", DOCS), title: HELD_TITLE }, listedIn("stranger", DOCS)]
+  const listSessions = mock(async (_cursor?: string, _archived?: boolean, target?: InstanceTarget) =>
+    onePage(target ? holderPage : [])
+  )
+  const { store } = sessionsStore(answer, listSessions, undefined, storage)
+  await store.getState().refreshSessions()
+  store.setState({
+    statuses: {
+      held: {
+        ...statusOf("held", "working"),
+        held_by: { node: OTHER_NODE, instance: OTHER_INSTANCE, kind: "tui", pid: HOLDER_PID },
+      },
+    },
+  })
+
+  const container = mount(store, <SessionList />)
+  await landed()
+
+  expect(sectionsOf(container)).toEqual([
+    ["working", ["held"]],
+    ["recent", ["g0"]],
+  ])
+  expect(container.querySelector(`${SESSION_ROW}[data-session-id="held"]`)?.textContent).toContain(HELD_TITLE)
+  expect(Object.hasOwn(store.getState().known, "stranger")).toBe(false)
+})
+
+test("learning a session its holder lists without a title keeps the title known for it", async () => {
+  const known: ListedSession = { ...listedIn("held", DOCS), title: KNOWN_TITLE, name: KNOWN_TITLE }
+  const { store } = sessionsStore(heldAnswer, async () => onePage([{ ...listedIn("held", DOCS), name: "held" }]))
+  store.setState({ known: { held: known } })
+
+  await store.getState().learnSessions(["held"])
+
+  expect(store.getState().known.held).toEqual(known)
+})
+
+test("a row its list gave no title shows the title its open chat was told, not its id", () => {
+  const untitled: ListedSession = { ...listedIn("s1", DOCS), name: "s1" }
+  const { store } = sessionsStore(heldAnswer, async () => onePage([untitled]))
+  store.setState({ listed: [untitled], sessions: { s1: { ...emptySession("s1", DOCS), title: OPEN_TITLE } } })
+
+  const container = mount(store, <SessionList />)
+
+  expect(container.querySelector(`${SESSION_ROW}[data-session-id="s1"]`)?.textContent).toContain(OPEN_TITLE)
 })
 
 /** Answers every change to a session with where it lists now, and keeps

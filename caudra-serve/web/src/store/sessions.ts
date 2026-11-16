@@ -122,6 +122,13 @@ function byId(rows: ListedSession[]): Record<string, ListedSession> {
   return Object.fromEntries(rows.map((row) => [row.id, row]))
 }
 
+/** `row` as learned, keeping the title and name `known` gave it where the
+ * row has none of its own. */
+function learned(row: ListedSession, known: ListedSession | undefined): ListedSession {
+  if (!known) return row
+  return { ...row, title: row.title ?? known.title, name: row.name === row.id ? known.name : row.name }
+}
+
 /** The linked process that holds a session, as `status` tells it, or
  * nothing for the server's own. */
 function holderOf(status: SessionStatus | undefined): InstanceTarget | undefined {
@@ -278,7 +285,11 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         [...byHolder.values()].map(async ({ target, ids }) => {
           try {
             const page = await get().listSessions(undefined, undefined, target)
-            set({ known: { ...get().known, ...byId(page.sessions) } })
+            const known = get().known
+            const rows = page.sessions
+              .filter((row) => ids.includes(row.id))
+              .map((row) => learned(row, known[row.id]))
+            set({ known: { ...known, ...byId(rows) } })
           } catch (error) {
             for (const id of ids) asked.delete(id)
             console.debug("could not list the sessions of", target?.node ?? SELF_NODE, error)

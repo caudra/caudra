@@ -185,20 +185,28 @@ function SectionHeading({ label, count }: { label: string; count: number }) {
   )
 }
 
-/** A section that folds to its heading, and stays as the user left it. */
+/** A section that folds to its heading, and stays as the user left it until
+ * `holdsOpen`, the open session when one of its rows shows it, changes. */
 function Shelf({
   name,
   label,
   count,
+  holdsOpen,
   children,
 }: {
   name: Section
   label: string
   count: number
+  holdsOpen: string | null
   children: ReactNode
 }) {
   const key = `${SHELF_KEY}${name}`
   const [open, setOpen] = useState(() => localStorage.getItem(key) !== SHELF_CLOSED)
+  const [held, setHeld] = useState<string | null>(null)
+  if (holdsOpen !== held) {
+    setHeld(holdsOpen)
+    if (holdsOpen !== null) setOpen(true)
+  }
   return (
     <details
       open={open}
@@ -246,6 +254,7 @@ function OrganizedSessions() {
   const organized = useOrganized()
   const reorder = useApp((state) => state.reorderPin)
   const archive = useApp((state) => state.archiveSessions)
+  const activeId = useApp((state) => state.activeSessionId)
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
   const shown = shownOrder(organized)
@@ -325,16 +334,16 @@ function OrganizedSessions() {
             <Rows items={organized.pinned} />
           </section>
         )}
+        {organized.working.length > 0 && (
+          <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={organized.working.some((row) => row.id === activeId) ? activeId : null}>
+            <Rows items={organized.working} />
+          </Shelf>
+        )}
         {organized.recent.length > 0 && (
           <section aria-label={RECENT} data-section="recent">
             <h3 className={HEADING}>{RECENT}</h3>
             <Rows items={organized.recent} />
           </section>
-        )}
-        {organized.working.length > 0 && (
-          <Shelf name="working" label={WORKING} count={organized.working.length}>
-            <Rows items={organized.working} />
-          </Shelf>
         )}
       </div>
     </SelectionContext.Provider>

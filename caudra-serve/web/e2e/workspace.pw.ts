@@ -6,6 +6,7 @@ import { join } from "node:path"
 
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { appAction } from "./menus"
 import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
 
 const AA_TEXT = 4.5
@@ -95,7 +96,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.getByRole("button", { name: "Close panel", exact: true }).click()
   await page.getByRole("button", { name: "Undo", exact: true }).click()
   await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
-  if (phone) await tabs.getByRole("button", { name: "Chat", exact: true }).click()
+  if (phone) await tabs.getByRole("button", { name: "Tabs", exact: true }).click()
   const newTab = page.getByRole("button", { name: "New tab", exact: true })
   await newTab.click()
   await expect(page.getByTestId("new-terminal")).toBeVisible()
@@ -134,7 +135,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   if (!phone) expect((await page.locator('#sidebar[data-panel]').boundingBox())!.width).toBeGreaterThan(SIDEBAR_RAIL_PX)
   await page.getByTestId("close-terminal").click()
   await expect(page.getByTestId("terminal-screen")).not.toBeVisible()
-  if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+  if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await chooseTheme(page, "Dark")
   await expect(page.locator("html")).toHaveClass("dark")
@@ -172,7 +173,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.keyboard.press("Control+n")
   await expect(page.getByRole("dialog", { name: "New", exact: true }).getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Escape")
-  await page.getByRole("button", { name: "New session", exact: true }).and(page.locator(":visible")).click()
+  await appAction(page, "New session")
   await page.getByRole("dialog", { name: "New session", exact: true }).getByTestId("new-session").click()
   await expect.poll(() => new URL(page.url()).pathname).not.toBe(firstSession)
   await page.goBack()

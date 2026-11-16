@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
 use crate::auth::Principal;
+use crate::link::Selection;
 use crate::media::{self, FrameTicketReply, Kind, PlayTicketReply, TicketQuery};
 use crate::node::NodeState;
 use crate::routes::NO_SNIFF;
@@ -290,6 +291,7 @@ pub(super) async fn play_ticket(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
     let scope = file_scope(
@@ -303,7 +305,12 @@ pub(super) async fn play_ticket(
         playable(root, &request).map(drop)
     })
     .await?;
-    Ok(Json(media::play_ticket_reply(&state.auth, scope, holder)?))
+    Ok(Json(media::play_ticket_reply(
+        &state.auth,
+        scope,
+        holder,
+        selection.instance.as_deref(),
+    )?))
 }
 
 /// A project file's audio or video for a media element that sends a playback
@@ -354,6 +361,7 @@ pub(super) async fn svg_frame_ticket(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<FrameTicketReply>, ApiError> {
     let scope = file_scope(
@@ -367,7 +375,12 @@ pub(super) async fn svg_frame_ticket(
         svg(root, &request).map(drop)
     })
     .await?;
-    Ok(Json(media::frame_ticket_reply(&state.auth, scope, holder)?))
+    Ok(Json(media::frame_ticket_reply(
+        &state.auth,
+        scope,
+        holder,
+        selection.instance.as_deref(),
+    )?))
 }
 
 pub(super) async fn svg_frame(

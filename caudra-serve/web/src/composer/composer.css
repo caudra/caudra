@@ -28,6 +28,11 @@
   color: transparent;
   caret-color: var(--foreground);
 }
+@media (max-width: 1023px) {
+  .composer-input {
+    min-height: 44px;
+  }
+}
 .composer-input[data-composing] {
   color: var(--foreground);
 }

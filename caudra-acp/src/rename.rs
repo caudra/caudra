@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, parse_params, session_ended};
-use crate::outbound::Caller;
+use crate::outbound::{Caller, Outbound};
 use crate::server::Server;
 use crate::translate;
 
@@ -66,6 +66,12 @@ impl Server {
             outbound.reply(caller, result);
         });
     }
+}
+
+/// Tells the structured clients attached to session `session_id` that it named itself `title`,
+/// as a rename tells them.
+pub(crate) fn auto_renamed(outbound: &Outbound, session_id: SessionId, title: String) {
+    outbound.notify_structured(SESSION_RENAMED, json!(Rename { session_id, title }));
 }
 
 pub(crate) fn refusal(error: &TitleError) -> AcpError {

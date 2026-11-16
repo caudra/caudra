@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
+import { SESSION_MENU } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
@@ -15,6 +16,7 @@ const KEYBOARD_HEIGHT_RATIO = 0.55
 /** How far a finger drags the transcript, well past the slop that tells a drag from a tap. */
 const DISMISS_DRAG_PX = 40
 const MIN_TOUCH_TARGET = 44
+const BORDER_PX = 1
 const LANDSCAPE_TABLET_HEIGHT = 768
 const ARCHIVE = /^Archive/
 /** Two turns, the fewest that draw the turn gutter. */
@@ -123,10 +125,20 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await page.getByTestId("prompt").fill("Typing with the keyboard open")
   const send = (await page.getByTestId("send").boundingBox())!
   expect.soft(send.y + send.height).toBeLessThanOrEqual(viewport.height * KEYBOARD_HEIGHT_RATIO)
-  if (phoneLayout) await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
+  if (phoneLayout) {
+    await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
+    await expect.soft(page.getByRole("tablist", { name: "Open tabs", exact: true })).toBeHidden()
+    await expect.soft(page.getByRole("navigation", { name: "Workspace", exact: true })).toBeHidden()
+  }
   await shot("keyboard")
   await page.getByTestId("prompt").fill("")
   await page.setViewportSize(viewport)
+  if (phoneLayout) {
+    const rowHeight = MIN_TOUCH_TARGET + BORDER_PX
+    expect.soft((await page.getByRole("navigation", { name: "Workspace", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(rowHeight)
+    expect.soft((await page.getByRole("tablist", { name: "Open tabs", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(rowHeight)
+    expect.soft((await page.locator(".chat-header").filter({ visible: true }).boundingBox())!.height).toBeLessThan(2 * MIN_TOUCH_TARGET)
+  }
   if (touch) {
     const prompt = page.getByTestId("prompt")
     const list = (await page.getByTestId("message-list").filter({ visible: true }).boundingBox())!
@@ -138,6 +150,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await drag.detach()
     await expect(prompt).not.toBeFocused()
     await prompt.focus()
+    if (phoneLayout) await page.getByRole("button", { name: SESSION_MENU, exact: true }).filter({ visible: true }).tap()
     await page.getByTestId("open-controls").filter({ visible: true }).tap()
     await expect(page.getByTestId("controls-panel")).toBeVisible()
     await expect(prompt).not.toBeFocused()
@@ -224,7 +237,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await expect.soft(page.getByTestId("center-pane").getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot("changes")
-  if (phoneLayout) await tabs.getByRole("button", { name: "Chat", exact: true }).click()
+  if (phoneLayout) await tabs.getByRole("button", { name: "Tabs", exact: true }).click()
   const newTab = page.getByRole("button", { name: "New tab", exact: true })
   await newTab.click()
   await page.getByTestId("new-browser-tab").click()
@@ -291,7 +304,7 @@ test("the phone layout ends at 1024 px", async ({ page }, info) => {
   await expect(panel.getByText("Loading workbench…")).toHaveCount(0)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot(`${PHONE_LAYOUT_PX - 1}-files`)
-  await bottomBar.getByRole("button", { name: "Chat", exact: true }).click()
+  await bottomBar.getByRole("button", { name: "Tabs", exact: true }).click()
 
   await page.setViewportSize({ width: PHONE_LAYOUT_PX, height: LANDSCAPE_TABLET_HEIGHT })
   await expect(bottomBar).toHaveCount(0)
@@ -326,4 +339,39 @@ test("the phone layout ends at 1024 px", async ({ page }, info) => {
   }
   expect(await gutter.evaluate((nav) => nav.scrollWidth <= nav.clientWidth)).toBe(true)
   await shot(`${PHONE_LAYOUT_PX}-turn-gutter`)
+})
+
+test("with a finger, nothing but a tap on a field raises the keyboard", async ({ page }, info) => {
+  test.skip(info.project.use.hasTouch !== true, "only a touch screen has an on-screen keyboard")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const typing = () => page.evaluate(() => {
+    const active = document.activeElement
+    return active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || (active instanceof HTMLElement && active.isContentEditable)
+  })
+  const root = join(runtime.project, `keyboard-${info.project.name}`)
+  await mkdir(root, { recursive: true })
+  await signIn(page, root)
+  await page.getByTestId("prompt").blur()
+
+  await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).tap()
+  await expect(page.getByRole("dialog")).toBeVisible()
+  expect.soft(await typing(), "the palette").toBe(false)
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+
+  await page.getByRole("button", { name: "Rename session", exact: true }).filter({ visible: true }).tap()
+  expect.soft(await typing(), "renaming").toBe(false)
+  await page.keyboard.press("Escape")
+
+  await page.getByRole("button", { name: "New tab", exact: true }).tap()
+  await page.getByTestId("new-terminal").tap()
+  await expect(page.getByTestId("terminal-tab")).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator(".xterm-helper-textarea")).toHaveAttribute("autocomplete", "off")
+  expect.soft(await typing(), "a new terminal").toBe(false)
+
+  await page.getByTestId("chat-tab").filter({ visible: true }).first().tap()
+  expect.soft(await typing(), "the chat").toBe(false)
+  await page.getByTestId("prompt").tap()
+  expect(await typing()).toBe(true)
+  await page.getByTestId("close-terminal").filter({ visible: true }).first().click()
 })

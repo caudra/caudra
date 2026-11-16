@@ -34,8 +34,8 @@ export function useActiveOutside(listed: ListedSession[]): ListedSession[] {
 }
 
 /** The listed sessions by section: what needs the user first, then pins
- * in their order, the rest newest first, and last the sessions that work and
- * need nobody. What needs the user and what works list whatever row is
+ * in their order, then the sessions that work and need nobody, and last the
+ * rest newest first. What needs the user and what works list whatever row is
  * picked. */
 export function useOrganized(): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED

@@ -25,8 +25,8 @@ export type Document = {
   error: string | null
 }
 
-export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null): Worktree | null {
-  const worktrees = projects?.flatMap(project => project.worktrees ?? []) ?? []
+export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null, instance?: string): Worktree | null {
+  const worktrees = projects?.flatMap(project => project.worktrees ?? []).filter(tree => instance === undefined || tree.instance === instance) ?? []
   const listed = worktrees.find(tree => sessionId !== null && tree.sessions.some(session => session.id === sessionId))
   if (listed) return listed
   return worktrees.filter(tree => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))

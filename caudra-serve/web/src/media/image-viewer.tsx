@@ -5,7 +5,7 @@ import { useCoarsePointer } from "@/hooks/use-mobile"
 import { copiedImage } from "@/lib/clipboard"
 import { useSwipePager } from "@/lib/swipe-pager"
 import { downloadBlob, imageBlob, mediaError } from "./client"
-import { useMediaNode, useMediaWorktree } from "./context"
+import { useMediaTarget, useMediaWorktree } from "./context"
 import { drawImage, imageCache, type DecodedImage, type ImageCache } from "./image-cache"
 import { mediaKey, type ImageMedia } from "./model"
 
@@ -38,7 +38,7 @@ export default function ImageViewer({
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
-  const node = useMediaNode()
+  const { node, instance } = useMediaTarget()
   const coarse = useCoarsePointer()
   const [own] = useState(imageCache)
   const cache = images ?? own
@@ -51,7 +51,7 @@ export default function ImageViewer({
   const start = useRef<Point | null>(null)
   const shown = useRef({ item, neighbours })
   shown.current = { item, neighbours }
-  const read = (image: ImageMedia): Read => (signal) => imageBlob(image.source, signal, worktree(), node)
+  const read = (image: ImageMedia): Read => (signal) => imageBlob(image.source, signal, worktree(), node, instance)
   const pager = useSwipePager({
     previous: !!neighbours,
     next: !!neighbours,
@@ -84,14 +84,14 @@ export default function ImageViewer({
       live = false
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, cache, worktree, node])
+  }, [key, cache, worktree, node, instance])
   useEffect(() => {
     cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
     const beside = shown.current.neighbours
     if (beside && coarse)
       for (const image of [beside.previous, beside.next])
         cache.decoded(mediaKey(image), read(image)).catch(NOOP)
-  }, [key, previousKey, nextKey, coarse, cache, worktree, node])
+  }, [key, previousKey, nextKey, coarse, cache, worktree, node, instance])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
   return (

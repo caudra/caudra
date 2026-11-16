@@ -47,7 +47,7 @@ use crate::lifecycle::{
     CloseContext, Closing, FailedRuntime, Incarnation, LiveFork, Reopen, StartContext,
     StartRequest, asks_to_leave_notice, load_response, resume_for, spawn_close, spawn_start,
 };
-use crate::listing::list_sessions;
+use crate::listing::{list_sessions, with_prompts};
 use crate::methods;
 use crate::native::SAVE_PERMISSION_RULE;
 use crate::outbound::{
@@ -843,27 +843,34 @@ impl Server {
         self.start(caller, fork, start);
     }
 
-    /// Lists stored sessions off the loop: opening storage may wait on a
-    /// lock another process holds, and previews decompress history.
+    /// Lists stored sessions, or a host serving tabs its served ones, previewed off the loop:
+    /// opening storage may wait on a lock another process holds, and previews decompress
+    /// history.
     fn list_stored_sessions(&self, caller: Caller, raw: &Value) {
         let request = match parse_params::<ListSessionsRequest>(raw) {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        if !matches!(self.ownership, SessionOwnership::Spawned) {
-            let task_queue = self.keeps_task_queues(caller.connection);
-            return self.respond(
-                caller,
-                self.list_served(&request, task_queue)
-                    .map(AgentResponse::ListSessionsResponse),
-            );
-        }
+        let served = match self.ownership {
+            SessionOwnership::Spawned => None,
+            SessionOwnership::Tabs(_) => {
+                let task_queue = self.keeps_task_queues(caller.connection);
+                match self.list_served(&request, task_queue) {
+                    Ok(served) => Some(served),
+                    Err(error) => return self.respond(caller, Err(error)),
+                }
+            }
+        };
         let Some(connection) = self.reach(caller.connection).cloned() else {
             return;
         };
         let storage = self.storage.clone();
         smol::spawn(async move {
-            let listed = smol::unblock(move || list_sessions(&storage, &request)).await;
+            let listed = smol::unblock(move || match served {
+                Some(served) => Ok(with_prompts(&storage, served)),
+                None => list_sessions(&storage, &request),
+            })
+            .await;
             connection.respond(
                 caller.request,
                 listed.map(AgentResponse::ListSessionsResponse),

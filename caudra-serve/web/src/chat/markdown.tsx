@@ -31,7 +31,7 @@ import { Streaming } from "@/chat/streaming"
 import { More } from "@/chat/show-more"
 import { rehypeTaskStates } from "@/chat/task-states"
 import { cn } from "@/lib/utils"
-import { useMediaCwd } from "@/media/context"
+import { useMediaCwd, useMediaTarget } from "@/media/context"
 import { markdownImagePath } from "@/media/model"
 import { ImageThumbnail } from "@/media/row"
 import { MediaResolver, RemoteImage, RemoteVideo } from "@/media/remote"
@@ -128,6 +128,7 @@ export const LocalImages = createContext(true)
  * session's worktree, opening in the viewer. */
 function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) {
   const cwd = useMediaCwd()
+  const target = useMediaTarget()
   const local = useContext(LocalImages)
   const insideLink = useContext(InsideLink)
   const resolver = useContext(MediaResolver)
@@ -145,7 +146,7 @@ function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) 
   }
   const path = local && typeof src === "string" ? markdownImagePath(src, cwd) : null
   if (path === null) return <span>{alt}</span>
-  return <ImageThumbnail item={{ kind: "image", title: alt || path.split("/").at(-1)!, source: { type: "file", path } }} />
+  return <ImageThumbnail item={{ kind: "image", title: alt || path.split("/").at(-1)!, source: { type: "file", path, ...target } }} />
 }
 
 type TaskBoxProps = ComponentProps<"input"> & { "data-task-state"?: string }

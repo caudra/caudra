@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THINKING, W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY } from "./model"
+import { chatHeaderAction } from "./menus"
 import { BTW_STOPPED } from "../src/btw/reducer"
 import { MAY_MISS_EDITS } from "../src/changes/tree"
 
@@ -61,7 +62,7 @@ test("side questions answer beside the conversation in every tab and never join 
   const side = panel.getByTestId("btw-input")
   const exchanges = panel.getByTestId("btw-exchange")
   const openSide = async () => {
-    await page.getByTestId("open-btw").click()
+    await chatHeaderAction(page, "open-btw", phone)
     if (phone) {
       await expect(side).toBeVisible()
       await expect(side).not.toBeFocused()

@@ -103,7 +103,7 @@ export function organize(rows: ListedSession[], pill: (id: string) => Attention 
 
 /** The listed rows from the top of the sidebar down. */
 export function shownOrder(organized: Organized): ListedSession[] {
-  return [...organized.needs, ...organized.pinned, ...organized.recent, ...organized.working]
+  return [...organized.needs, ...organized.pinned, ...organized.working, ...organized.recent]
 }
 
 export interface RailGroup {
@@ -117,8 +117,8 @@ export function railRows(organized: Organized, pill: (id: string) => Attention |
   const groups: RailGroup[] = [
     { section: "needs", rows: organized.needs },
     { section: "pinned", rows: organized.pinned },
-    { section: "recent", rows: organized.recent.filter((row) => pill(row.id) === "unseen") },
     { section: "working", rows: organized.working },
+    { section: "recent", rows: organized.recent.filter((row) => pill(row.id) === "unseen") },
   ]
   return groups.filter((group) => group.rows.length > 0)
 }

@@ -54,7 +54,7 @@ async function newBrowserTab(page: Page, phone: boolean) {
   if (phone)
     await page
       .getByRole("navigation", { name: "Workspace", exact: true })
-      .getByRole("button", { name: "Chat", exact: true })
+      .getByRole("button", { name: "Tabs", exact: true })
       .click()
   await page.getByRole("button", { name: "New tab", exact: true }).click()
   await page.getByTestId("new-browser-tab").click()

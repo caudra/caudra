@@ -406,7 +406,7 @@ test("a running child moves to the background from its card, and its card and th
       .getByRole("button", { name: new RegExp(BACKGROUND_CHILD_LABEL) })
     await expect(task).toContainText(IN_BACKGROUND_FACT)
     await shoot(page, info, BACKGROUND_SHOTS, "03-tasks-in-background")
-    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
 
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(card).toHaveAttribute("data-state", "completed")

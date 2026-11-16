@@ -119,14 +119,14 @@ function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree:
     <fieldset disabled={busy} className="grid shrink-0 gap-3">
     <div className="flex items-center gap-2">
       {kind === "search" && <button className="wb-action shrink-0 border" aria-label={replacing ? "Hide replace" : "Show replace"} aria-expanded={replacing} onClick={() => setReplacing(value => !value)}>{replacing ? "−" : "+"}</button>}
-    <Input autoFocus aria-label={kind === "quick" ? "File name" : "Search query"} value={query} placeholder={kind === "quick" ? "Find a file…" : "Search file contents…"} onChange={event => setQuery(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+    <Input autoFocus aria-label={kind === "quick" ? "File name" : "Search query"} value={query} placeholder={kind === "quick" ? "Find a file…" : "Search file contents…"} onChange={event => setQuery(event.target.value)} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false}
       onKeyDown={event => {
         if (replacing) return
         if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setSelection(current => Math.max(0, Math.min(locations.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)))) }
         if (event.key === "Enter" && locations[selection]) { event.preventDefault(); open(locations[selection].path, locations[selection].line) }
       }} />
     </div>
-    {replacing && <div className="flex flex-col gap-1"><Input aria-label="Replacement text" placeholder="Replace with…" value={replacement} onChange={event => setReplacement(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />{options.regex && <p className="text-xs text-muted-foreground">Capture groups use $1 or {"${name}"}. Use $$ for a literal $.</p>}</div>}
+    {replacing && <div className="flex flex-col gap-1"><Input aria-label="Replacement text" placeholder="Replace with…" value={replacement} onChange={event => setReplacement(event.target.value)} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />{options.regex && <p className="text-xs text-muted-foreground">Capture groups use $1 or {"${name}"}. Use $$ for a literal $.</p>}</div>}
     <div className="flex flex-wrap gap-x-4 text-xs">
       {kind === "search" && ([['regex', 'Regex'], ['case_sensitive', 'Match case'], ['whole_word', 'Whole word']] as const).map(([key, label]) => <label className="flex min-h-11 items-center gap-2" key={key}><input type="checkbox" checked={options[key] ?? false} onChange={event => setOptions(options => ({ ...options, [key]: event.target.checked }))} />{label}</label>)}
       <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={ignored} onChange={event => setIgnored(event.target.checked)} />Include ignored</label>

@@ -63,6 +63,19 @@ test("a reveal opens the folders above the file, reading them, and selects the f
   expect(main.tabIndex).toBe(0)
 })
 
+test("switching to another file's tab opens the folders above it and selects it, leaving focus where it was", async () => {
+  const { store } = await mountInApp(<Files />)
+  const focused = document.activeElement
+
+  await act(async () => { store.getState().openFile(WORKTREE, TARGET) })
+
+  expect(item("app")!.getAttribute("aria-expanded")).toBe("true")
+  const main = item("main.ts")!
+  expect(main.getAttribute("aria-current")).toBe("true")
+  expect(main.tabIndex).toBe(0)
+  expect(document.activeElement).toBe(focused)
+})
+
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)
 const ROW_ITEMS = ["New file…", "New folder…", "Copy path", "Rename…", "Delete…"]

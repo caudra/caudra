@@ -65,7 +65,7 @@ export function ListPicker({ title, description, label, items, close, back }: {
           placeholder={label}
           value={query}
           autoCapitalize="none"
-          autoCorrect="off"
+          autoCorrect="off" autoComplete="off"
           spellCheck={false}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {

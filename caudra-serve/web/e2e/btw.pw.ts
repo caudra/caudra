@@ -5,6 +5,7 @@ import { promisify } from "node:util"
 import { expect, test, type Page } from "@playwright/test"
 
 import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_QUESTION, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY } from "./model"
+import { chatHeaderAction } from "./menus"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
 import { TERMINAL_ASKER } from "../src/btw/reducer"
 
@@ -62,7 +63,7 @@ test("a side question asked in the TUI or the browser is one thread both show an
     await expect.poll(screen).toContain(drawn(notice("Prompt received")))
     await expect.poll(screen).toContain(drawn(notice("Permission answered")))
 
-    await page.getByTestId("open-btw").click()
+    await chatHeaderAction(page, "open-btw", info.project.name !== "desktop")
     const panel = page.getByTestId("btw-panel")
     const exchanges = panel.getByTestId("btw-exchange")
     tui.command(`/btw ${BTW_QUESTION}`)

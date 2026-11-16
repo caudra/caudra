@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
+import { APP_MENU } from "../src/lib/menu-labels"
 
 const exec = promisify(execFile)
 const WIDTH_SLACK_PX = 1
@@ -21,15 +22,15 @@ async function signIn(page: Page): Promise<string> {
   return runtime.project
 }
 
-test("a wide screen has no top bar: the sidebar holds the page's buttons and collapses to a rail of them", async ({ page }, info) => {
+test("no screen has a top bar: a phone's tab bar ends in a menu of the page's buttons, and a wide sidebar holds them and collapses to a rail", async ({ page }, info) => {
   await signIn(page)
-  const brand = page.getByRole("heading", { name: "Caudra", exact: true })
-  await expect(brand.locator("img")).toBeVisible()
+  await expect(page.getByRole("banner")).toHaveCount(0)
   if (page.viewportSize()!.width < PHONE_LAYOUT_PX) {
-    await expect(page.getByRole("banner")).toContainText("Caudra")
+    await expect(page.getByRole("tablist", { name: "Open tabs", exact: true }).locator("..").getByRole("button", { name: APP_MENU, exact: true })).toBeVisible()
     return
   }
-  await expect(page.getByRole("banner")).toHaveCount(0)
+  const brand = page.getByRole("heading", { name: "Caudra", exact: true })
+  await expect(brand.locator("img")).toBeVisible()
   const sidebar = page.locator("#sidebar[data-panel]")
   const width = async () => (await sidebar.boundingBox())!.width
   const toggle = page.getByRole("button", { name: "Toggle Sidebar", exact: true })
@@ -71,7 +72,7 @@ test("a wide screen has no top bar: the sidebar holds the page's buttons and col
   await expect.poll(async () => Math.abs((await width()) - open)).toBeLessThan(WIDTH_SLACK_PX)
   await expect(search).toBeVisible()
 
-  const tabs = page.getByRole("region", { name: "Tabs", exact: true })
+  const tabs = page.getByRole("region", { name: "Open tabs", exact: true })
   await tabs.getByRole("button", { name: "Open right panel", exact: true }).click()
   await expect(page.getByRole("region", { name: "Workspace panel", exact: true })).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-layout.png`), animations: "disabled" })
@@ -92,7 +93,7 @@ test("an unreachable server says so above the workspace, on one line where the s
 })
 
 test("a session's header is one row, and the tab rows beside it are level", async ({ page }) => {
-  test.skip(page.viewportSize()!.width < PHONE_LAYOUT_PX, "a phone wraps the header and has no right panel")
+  test.skip(page.viewportSize()!.width < PHONE_LAYOUT_PX, "a phone has no right panel")
   const project = await signIn(page)
   if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(project)

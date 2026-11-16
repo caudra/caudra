@@ -17,6 +17,7 @@ import {
   UNSCRIPTED_REPLY,
 } from "./model"
 import { dragRow, shownOnTop, trayRows } from "./queue"
+import { chatHeaderAction } from "./menus"
 import { PLAN_MODE, switchMode } from "./settings"
 import { lastTurnMenu, shoot, textsInOrder } from "./timeline"
 import {
@@ -145,7 +146,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
       expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, GOAL_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE]),
     )
     expect(features.filter((feature) => NOT_OFFERED.includes(feature))).toEqual([])
-    await page.getByTestId("open-controls").click()
+    await chatHeaderAction(page, "open-controls", phone)
     await expect(page.getByRole("button", { name: "Engage autopilot", exact: true })).toBeVisible()
     await expect(page.getByLabel("Goal condition")).toBeVisible()
     const density = page.getByRole("radiogroup", { name: DENSITY_GROUP })
@@ -157,14 +158,14 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await shoot(page, info, SHOTS, "02-density", page.getByTestId("controls-panel"))
     await page.reload()
     await expect(timeline).toHaveAttribute("data-density", "compact")
-    await page.getByTestId("open-controls").click()
+    await chatHeaderAction(page, "open-controls", phone)
     await density.getByRole("radio", { name: DENSITY_LABELS.auto }).click()
     await expect(timeline).toHaveAttribute("data-density", "auto")
     const closeControls = page.getByRole("button", { name: "Close session controls", exact: true })
     await closeControls.click()
     const controls = page.getByTestId("controls-panel")
     await expect(controls).toHaveCount(0)
-    await page.getByTestId("open-controls").click()
+    await chatHeaderAction(page, "open-controls", phone)
     await page.getByTestId("controls-body").evaluate((body) => body.scrollTo(0, body.scrollHeight))
     await expect(closeControls).toBeInViewport()
     await page.getByTestId("session-cwd").click()

@@ -51,6 +51,12 @@ export function listedSession(info: SessionInfo): ListedSession {
   }
 }
 
+/** What the sidebar calls `session`: its listed title, else the title its
+ * open chat was told, else its name. */
+export function sessionLabel(session: ListedSession, openTitle: string | null | undefined): string {
+  return session.title || openTitle || session.name
+}
+
 /** A page of the server's session list, and where the next one starts. */
 export interface SessionPage {
   sessions: ListedSession[]

@@ -142,11 +142,11 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     const bounds = (await editor.boundingBox())!
     expect(bounds.y).toBeLessThan(500)
     expect(await editor.evaluate(element => getComputedStyle(element).fontSize)).toBe("16px")
-    const chrome = [page.getByRole("banner"), page.getByRole("navigation", { name: "Workspace", exact: true })]
-    for (const part of chrome) await expect(part, "a focused editor above the keyboard hides the header and the bottom bar").toBeHidden()
+    const bottomBar = page.getByRole("navigation", { name: "Workspace", exact: true })
+    await expect(bottomBar, "a focused editor above the keyboard hides the bottom bar").toBeHidden()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, "phone-editor-keyboard.png"), animations: "disabled" })
     await editor.blur()
-    for (const part of chrome) await expect(part).toBeVisible()
+    await expect(bottomBar).toBeVisible()
     await page.setViewportSize({ width: 390, height: 844 })
   }
   await page.keyboard.press("Control+p")
@@ -377,7 +377,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await editor.press("Control+a")
   await page.keyboard.type(DRAFT_AFTER_RESIZE)
   await page.setViewportSize(info.project.name === "desktop" ? { width: 390, height: 844 } : { width: 1440, height: 900 })
-  if (!phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+  if (!phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
   await expect(editor).toContainText(DRAFT_AFTER_RESIZE)
   await page.setViewportSize(info.project.name === "desktop" ? { width: 1440, height: 900 } : { width: 390, height: 844 })
   await expect(editor).toContainText(DRAFT_AFTER_RESIZE)

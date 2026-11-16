@@ -5,6 +5,7 @@ import { formatTokens } from "@/chat/turn/facts"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "@/status/prefill-words"
 import "@/status/strip.css"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 const PERCENT = 100
 const MOUSE = "mouse"
@@ -51,7 +52,7 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
   useLayoutEffect(() => {
     const node = bar.current!
     return () => {
-      if (document.activeElement === node) node.closest(PANE)?.querySelector<HTMLElement>(FIELD)?.focus()
+      if (document.activeElement === node) moveKeyboardTo(node.closest(PANE)?.querySelector<HTMLElement>(FIELD))
     }
   }, [])
   const open = hovered || focused

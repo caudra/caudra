@@ -91,7 +91,7 @@ use crate::server::Incoming;
 use crate::structured::Stage;
 use crate::translate::{META_NAMESPACE, MessageCursor, OpenCalls};
 use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd};
-use crate::{AcpRuntimeGuard, locked, methods, structured, task_queue, translate};
+use crate::{AcpRuntimeGuard, locked, methods, rename, structured, task_queue, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
@@ -1482,6 +1482,7 @@ impl EventPump {
                 AgentEvent::SessionTitle {
                     title: Some(title), ..
                 } => {
+                    rename::auto_renamed(&outbound, sid.clone(), title.clone());
                     turn.session_info(translate::session_info(title, None), answers);
                     continue;
                 }
@@ -3197,6 +3198,26 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    /// A title the session gave itself reaches structured clients as a rename does, and leaves
+    /// a plain client's stream as it was.
+    #[test_case(true; "structured_client")]
+    #[test_case(false; "plain_client")]
+    fn an_auto_title_is_a_rename_only_to_structured_clients(enabled: bool) {
+        let frames = pump_frames(
+            |pump| {
+                pump.outbound.structured(enabled);
+                pump
+            },
+            vec![titled()],
+        );
+        let renamed: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["method"] == rename::SESSION_RENAMED)
+            .map(|frame| &frame["params"]["title"])
+            .collect();
+        assert_eq!(renamed, enabled.then_some(&Value::from(TITLE)).as_slice());
     }
 
     /// A pump's pending state, owing `PROMPT_ID` an answer.

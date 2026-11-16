@@ -3,8 +3,9 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { signedIn } from "@/lib/api"
+import { nodeIdSchema } from "@/lib/node"
 import { DEVICE_TOKEN } from "@/store/shell"
-import { playTicket, svgFrameTicket } from "./client"
+import { frameTicket, playTicket, svgFrameTicket } from "./client"
 import type { FileMedia, MediaSource } from "./model"
 import PlaybackPreview, { playbackSession } from "./playback-preview"
 import SvgPreview from "./svg-preview"
@@ -12,6 +13,8 @@ import SvgPreview from "./svg-preview"
 const HASH = "a".repeat(64)
 const TOKEN = "private-device-token"
 const TICKET = "t".repeat(43)
+const NODE = nodeIdSchema.parse("a".repeat(43))
+const INSTANCE = "first-instance"
 const LIFETIME = 600_000
 const STORED: MediaSource = { type: "media", sha256: HASH, bytes: 44 }
 const FILE: MediaSource = {
@@ -64,6 +67,35 @@ test.each([
 ])("rejects a ticket for another resource or with credentials: %s", async (url) => {
   const source = url.includes("worktrees") ? FILE : STORED
   await expect(playTicket(source, new AbortController().signal, null,
+    async () => Response.json({ url, expiresAt: new Date().toISOString() })
+  )).rejects.toThrow()
+})
+
+test.each(["play", "svg-frame"] as const)("%s ticket requests and returned URLs keep the source instance", async (kind) => {
+  for (const source of [STORED, FILE]) {
+    const base = source.type === "file" ? `/api/n/${NODE}/worktrees/tree` : `/api/n/${NODE}/media/${HASH}`
+    const query = source.type === "file" ? "path=clip+%231.wav&include_ignored=true&" : ""
+    const url = `${base}/${kind}?${query}ticket=${TICKET}&instance=${INSTANCE}`
+    const send = mock(async (_path: string, _init?: RequestInit) => Response.json({ url, ...(kind === "play" && { expiresAt: new Date().toISOString() }) }))
+    const result = await (kind === "play" ? playTicket : svgFrameTicket)({ ...source, node: NODE, instance: INSTANCE }, new AbortController().signal, null, send)
+    expect(typeof result === "string" ? result : result.url).toBe(url)
+    expect(send.mock.calls[0][0]).toBe(`${base}/${kind}-ticket?instance=${INSTANCE}`)
+    expect(send.mock.calls[0][1]?.method).toBe("POST")
+    if (source.type === "file") expect(JSON.parse(send.mock.calls[0][1]?.body as string)).toEqual({ path: source.path, include_ignored: true })
+  }
+})
+
+test("HTML frame tickets retain the selected instance", async () => {
+  const base = `/api/n/${NODE}/media/${HASH}`
+  const url = `${base}/frame?ticket=${TICKET}&instance=${INSTANCE}`
+  const send = mock(async (_path: string, _init?: RequestInit) => Response.json({ url }))
+  expect(await frameTicket(HASH, new AbortController().signal, send, NODE, INSTANCE)).toBe(url)
+  expect(send.mock.calls[0][0]).toBe(`${base}/frame-ticket?instance=${INSTANCE}`)
+})
+
+test.each([undefined, "another-instance"])("rejects a ticket returned from instance %s", async (instance) => {
+  const url = `/api/n/${NODE}/media/${HASH}/play?ticket=${TICKET}${instance ? `&instance=${instance}` : ""}`
+  await expect(playTicket({ ...STORED, node: NODE, instance: INSTANCE }, new AbortController().signal, null,
     async () => Response.json({ url, expiresAt: new Date().toISOString() })
   )).rejects.toThrow()
 })

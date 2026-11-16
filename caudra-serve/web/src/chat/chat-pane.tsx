@@ -1,4 +1,4 @@
-import { MessageSquareIcon, SquareTerminalIcon } from "lucide-react"
+import { EllipsisVerticalIcon, MessageSquareIcon, SlidersHorizontalIcon, SquareTerminalIcon } from "lucide-react"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 
 import { BTW_FEATURE } from "@/acp/btw"
@@ -14,13 +14,16 @@ import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
-import { SessionControls, SessionControlsPanel } from "@/controls/button"
+import { SESSION_CONTROLS, SessionControls, SessionControlsPanel } from "@/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "@/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
+import { usePhoneLayout } from "@/hooks/use-mobile"
+import { SESSION_MENU } from "@/lib/menu-labels"
 import { baseName } from "@/lib/paths"
 import { MachineChip } from "@/nodes/machine"
 import { HeldBanner } from "@/sessions/held-banner"
@@ -156,6 +159,43 @@ function SideQuestion({ sessionId }: { sessionId: string }) {
   )
 }
 
+/** The phone's header buttons, in a menu that also shows the whole directory, so the header keeps one row. */
+function SessionMenu({ session, openControls }: { session: ChatSession; openControls: () => void }) {
+  const sideQuestion = useApp((state) => offersSideQuestion(state, session.id))
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const openInTerminal = useApp((state) => state.openInTerminal)
+  const refusal = useApp((state) => terminalRefusal(state, session))
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="icon-sm" aria-label={SESSION_MENU}>
+          <EllipsisVerticalIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-w-[calc(100vw-2rem)]">
+        {session.cwd !== null && <DropdownMenuLabel className="font-mono text-xs font-normal break-all text-muted-foreground">{session.cwd}</DropdownMenuLabel>}
+        {sideQuestion && (
+          <DropdownMenuItem onSelect={() => setBtwOpen(session.id)} data-testid="open-btw">
+            <MessageSquareIcon />
+            {SIDE_QUESTION}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onSelect={openControls} data-testid="open-controls">
+          <SlidersHorizontalIcon />
+          {SESSION_CONTROLS}
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={refusal !== null} onSelect={() => void openInTerminal(session.id)} data-testid="open-in-terminal">
+          <SquareTerminalIcon />
+          <span className="flex flex-col">
+            {OPEN_IN_TERMINAL}
+            {refusal !== null && <span className="text-xs text-muted-foreground">{refusal}</span>}
+          </span>
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 /** The side question panel, which loads the first time it opens. It is fixed
  * to the page, so it mounts outside the header row that sizes its button. */
 function SideQuestionPanel({ sessionId }: { sessionId: string }) {
@@ -223,6 +263,7 @@ function Session({ session }: { session: ChatSession }) {
   )
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
+  const phone = usePhoneLayout()
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
   const child = useApp((state) => state.openChildren[session.id] ?? null)
@@ -245,16 +286,22 @@ function Session({ session }: { session: ChatSession }) {
       <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-session-id={session.id} data-busy={running}>
         <header className="chat-header border-b px-4 py-1">
           <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1">
-            <div className="flex min-w-0 flex-1 basis-40 items-center gap-2 @max-md:pointer-coarse:basis-full">
+            <div className="flex min-w-0 flex-1 basis-40 items-center gap-2">
               <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
               <MachineChip node={session.node} sessionId={session.id} />
               <p className="min-w-0 flex-1 basis-24 truncate font-mono text-xs text-muted-foreground" title={session.cwd ?? undefined} data-testid="session-cwd">
                 {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
               </p>
             </div>
-            <SideQuestion sessionId={session.id} />
-            <SessionControls open={() => setControlsOpen(true)} />
-            <OpenInTerminal session={session} />
+            {phone ? (
+              <SessionMenu session={session} openControls={() => setControlsOpen(true)} />
+            ) : (
+              <>
+                <SideQuestion sessionId={session.id} />
+                <SessionControls open={() => setControlsOpen(true)} />
+                <OpenInTerminal session={session} />
+              </>
+            )}
           </div>
           <SideQuestionPanel sessionId={session.id} />
           {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}

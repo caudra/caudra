@@ -47,7 +47,7 @@ export function BranchPicker({ refs, close, choose }: { refs: GitRefs | null; cl
         <DialogDescription>{creating === null ? "Pick a branch to switch to, or type a name to create one." : `Pick the branch, remote branch or tag ${creating ? `"${creating}"` : "the new branch"} starts at.`}</DialogDescription>
       </DialogHeader>
       <Input autoFocus aria-label={creating === null ? "Branch name" : "Start point"} placeholder={creating === null ? "Select a branch or type a new name" : "Select a branch or tag"}
-        value={query} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+        value={query} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false}
         onChange={event => { setQuery(event.target.value); setSelection(0) }}
         onKeyDown={event => {
           if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setSelection(current => Math.max(0, Math.min(items.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)))) }

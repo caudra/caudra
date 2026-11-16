@@ -217,7 +217,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
 
     await test.step("4. a Terminal on the node runs pwd inside its root", async () => {
       const socket = page.waitForEvent("websocket", (socket) => socket.url().includes(`/api/n/${id}/terminals/`))
-      if (phone) await panels.getByRole("button", { name: "Chat", exact: true }).click()
+      if (phone) await panels.getByRole("button", { name: "Tabs", exact: true }).click()
       await page.getByRole("button", { name: "New tab", exact: true }).filter({ visible: true }).click()
       await page.getByTestId("new-terminal").click()
       await socket
@@ -247,7 +247,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await hideProjects()
 
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`)).toHaveCount(0)
-      if (phone) await panels.getByRole("button", { name: "Chat", exact: true }).click()
+      if (phone) await panels.getByRole("button", { name: "Tabs", exact: true }).click()
       await expect(page.getByTestId("machine-notice").filter({ visible: true })).toHaveAttribute("data-reach", "revoked")
       await expect(page.getByTestId("node-chip").filter({ visible: true }).first()).toHaveAttribute("data-reach", "revoked")
       await page.getByTestId("prompt").fill(DRAFT)

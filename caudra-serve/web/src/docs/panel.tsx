@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils"
 import { usePanel } from "@/router"
 import { Snippet } from "@/sessions/session-list"
 import { useApp } from "@/store"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
 const SEARCH_DELAY = 180
 const PAGE_TITLE_LEVEL = 1
@@ -58,7 +59,7 @@ export default function DocsPanel() {
   }, [search.doc, search.section])
   useEffect(() => {
     const focus = () => {
-      if (takeSearchRequest()) field.current?.focus()
+      if (takeSearchRequest()) moveKeyboardTo(field.current)
     }
     focus()
     window.addEventListener(SEARCH_REQUESTED, focus)

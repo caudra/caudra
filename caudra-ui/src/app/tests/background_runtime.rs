@@ -4962,8 +4962,13 @@ fn settling_background_task_preserves_submission_without_launching() {
         let task = fixture.runtime_tasks().list()[0].clone();
         fixture.app.focus_task(&task.task_id).unwrap();
         fixture.app.sync_subagent_input_target();
-        // The registry lets go of a settling task while its card still reads active.
+        // The registry, and a linked tab's copy of it, let go of a settling task while its
+        // card still reads active.
         fixture.app.task_guidance = None;
+        if let Some(copy) = &fixture.app.queue.remote {
+            let listing = copy.host_listing().unwrap();
+            copy.install(copy.read_listing(), listing, Some(Vec::new()));
+        }
         fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
         assert!(
             fixture

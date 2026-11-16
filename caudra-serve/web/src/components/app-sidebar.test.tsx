@@ -241,7 +241,7 @@ const statusOf = (session: string, state: SessionStatus["state"]): SessionStatus
 
 const subagent = (index: number) => ({ id: `task-${index}`, name: `subagent ${index}`, started_at_ms: 0 })
 
-test("the rail marks what needs you, the pins, what finished unseen and what works, and opens a session", async () => {
+test("the rail marks what needs you, the pins, what works and what finished unseen, and opens a session", async () => {
   const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
   const asks = listedIn("asks", 0)
   const done = listedIn("done", 0)
@@ -270,15 +270,15 @@ test("the rail marks what needs you, the pins, what finished unseen and what wor
   expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention, marker.dataset.active])).toEqual([
     [asks.id, "approval", "false"],
     [pinned.id, undefined, "true"],
-    [done.id, "unseen", "false"],
     [busy.id, "working", "false"],
+    [done.id, "unseen", "false"],
   ])
   expect(markers[0]!.getAttribute("aria-label")).toBe(markerLabel(asks.name, "approval"))
-  expect(markers[3]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
-  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, undefined, undefined, `${MAX_BADGE}+`])
-  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, false, false, true])
+  expect(markers[2]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
+  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, undefined, `${MAX_BADGE}+`, undefined])
+  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, false, true, false])
 
-  act(() => markers[2]!.click())
+  act(() => markers[3]!.click())
   expect(open).toHaveBeenCalledWith(done)
 })
 

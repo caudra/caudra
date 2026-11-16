@@ -21,7 +21,7 @@ import "pdfjs-dist/web/pdf_viewer.css"
 import { useNear } from "@/chat/near"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { downloadBlob, mediaError, mediaRequest, sourceUrl, UNAVAILABLE } from "./client"
-import { useMediaNode, useMediaWorktree } from "./context"
+import { useMediaTarget, useMediaWorktree } from "./context"
 import type { PdfMedia } from "./model"
 import "./pdf.css"
 
@@ -158,11 +158,11 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
   })
   const stage = useRef<HTMLDivElement>(null)
   const worktree = useMediaWorktree()
-  const node = useMediaNode()
+  const { node, instance } = useMediaTarget()
   let url: string | null = null
   let sourceError = UNAVAILABLE
   try {
-    url = item.source ? sourceUrl(item.source, worktree(), node) : null
+    url = item.source ? sourceUrl(item.source, worktree(), node, instance) : null
   } catch (error) {
     sourceError = mediaError(error)
   }

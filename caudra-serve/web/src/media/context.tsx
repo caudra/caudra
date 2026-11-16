@@ -10,8 +10,9 @@ import {
   type ReactNode
 } from "react"
 
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { projectsOf, sessionNode, StoreContext } from "@/store"
+import { nodeOf, SELF_NODE } from "@/lib/node"
+import { sessionTarget, type InstanceTarget } from "@/nodes/routing"
+import { projectsOf, StoreContext } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
 import type { MediaItem } from "./model"
 import "./media.css"
@@ -67,12 +68,12 @@ export function useMediaCwd(): string | null {
   return (id && store?.getState().sessions[id]?.cwd) || null
 }
 
-/** The node the session showing the media is on, which serves its files:
+/** The instance the session showing the media is on, which serves its files:
  * the session of the transcript around it, else `sessionId`. */
-export function useMediaNode(sessionId: string | null = null): NodeId {
+export function useMediaTarget(sessionId: string | null = null): InstanceTarget {
   const store = useContext(StoreContext)
   const id = useMedia()?.sessionId ?? sessionId
-  return store ? sessionNode(store.getState(), id) : SELF_NODE
+  return store ? sessionTarget(store.getState(), id) : { node: SELF_NODE }
 }
 
 export function useMediaWorktree() {
@@ -83,7 +84,7 @@ export function useMediaWorktree() {
     const id = context?.sessionId ?? null
     const session = id ? state?.sessions[id] : undefined
     return state
-      ? selectedWorktree(projectsOf(state, nodeOf(session)), id, session?.cwd ?? null)
+      ? selectedWorktree(projectsOf(state, nodeOf(session)), id, session?.cwd ?? null, session?.instance)
       : null
   }, [store, context])
 }
@@ -97,7 +98,7 @@ export function useMediaWorktreeKey(): string {
     store?.subscribe ?? NO_SUBSCRIPTION,
     () => {
       const tree = worktree()
-      return tree ? `${tree.id}\n${tree.root}` : ""
+      return tree ? `${tree.instance ?? ""}\n${tree.id}\n${tree.root}` : ""
     },
     () => ""
   )

@@ -3,7 +3,7 @@ import { worktreeKey, type TabId, type WorktreeRef } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
 import { useApp } from "@/store"
-import { useHostedWorkbench } from "./editors"
+import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
 import { dirty, type Document } from "./model"
 import type { Workbench } from "./use-workbench"
@@ -21,9 +21,9 @@ const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "m
 const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
 
 /** The viewer a file tab's document opens in, if any. */
-export function documentMedia(path: string, document: Document | null, worktreeId: string, includeIgnored: boolean): MediaItem | null {
+export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">, includeIgnored: boolean): MediaItem | null {
   if (!document?.snapshot) return null
-  return fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId, includeIgnored })
+  return fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId: client.worktreeId, node: client.node, instance: client.instance, includeIgnored })
 }
 
 /** Whether `media` is a text format whose source the editor also opens. */
@@ -50,16 +50,16 @@ export function FileTabTools({ id }: { id: TabId }) {
     <Button variant="ghost" size="sm" className={TOOL} onClick={() => setSavingAs({ id })}>{SAVE_AS}</Button>
   </>
   if (!file || !hosted) return null
-  return <Tools id={id} path={file.path} worktree={file} workbench={hosted.workbench} worktreeId={hosted.client.worktreeId} />
+  return <Tools id={id} path={file.path} worktree={file} workbench={hosted.workbench} client={hosted.client} />
 }
 
-function Tools({ id, path, worktree, workbench, worktreeId }: { id: TabId; path: string; worktree: WorktreeRef; workbench: Workbench; worktreeId: string }) {
+function Tools({ id, path, worktree, workbench, client }: { id: TabId; path: string; worktree: WorktreeRef; workbench: Workbench; client: HostedWorkbench["client"] }) {
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const setSourceOpen = useApp(state => state.setSourceOpen)
   const openFind = useApp(state => state.openFind)
   const save = useSaveFile(id, path, workbench)
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
-  const media = documentMedia(path, document, worktreeId, workbench.includeIgnored)
+  const media = documentMedia(path, document, client, workbench.includeIgnored)
   const toggle = (label: string) => <Button variant="ghost" size="sm" className={TOOL} aria-pressed={sourceOpen} onClick={() => setSourceOpen(id, !sourceOpen)}>{sourceOpen ? PREVIEW : label}</Button>
   if (document?.snapshot?.kind === "binary") return media && toggle(HEX)
   if (document?.snapshot?.kind !== "text") return null

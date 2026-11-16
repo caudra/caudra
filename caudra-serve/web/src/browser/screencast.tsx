@@ -352,7 +352,7 @@ export default function Screencast({
           aria-label="Type into browser page"
           className={mobileKeyboard ? "browser-keyboard active" : "browser-keyboard"}
           autoCapitalize="off"
-          autoCorrect="off"
+          autoCorrect="off" autoComplete="off"
           spellCheck={false}
           disabled={!enabled}
           defaultValue={TEXT_ANCHOR}

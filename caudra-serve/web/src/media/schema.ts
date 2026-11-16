@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { NODE_ID_SOURCE, nodePrefix, type NodeId } from "@/lib/node"
+import { instancePath } from "@/nodes/routing"
 
 const MEDIA = "media\\/[0-9a-f]{64}\\/"
 const WORKTREE_FILE = "worktrees\\/[A-Za-z0-9_-]+\\/"
@@ -7,7 +8,7 @@ const FILE_QUERY = "\\?path=[^&#]+(&include_ignored=true)?&"
 
 /** A ticketed URL of a stored file or a worktree file on any node. */
 function ticketUrl(route: string): RegExp {
-  return new RegExp(`^\\/api\\/n\\/${NODE_ID_SOURCE}\\/${route}ticket=[A-Za-z0-9_-]{43}$`)
+  return new RegExp(`^\\/api\\/n\\/${NODE_ID_SOURCE}\\/${route}ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)
 }
 
 const count = z.number().int().nonnegative()
@@ -41,12 +42,12 @@ export const svgFrameTicketSchema = z.strictObject({
   url: z.string().regex(ticketUrl(`(${MEDIA}svg-frame\\?|${WORKTREE_FILE}svg-frame${FILE_QUERY})`)),
 })
 
-export function mediaUrl(hash: string, node?: NodeId): string {
-  return `${nodePrefix(node)}/media/${mediaHashSchema.parse(hash)}`
+export function mediaUrl(hash: string, node?: NodeId, instance?: string): string {
+  return instancePath(`${nodePrefix(node)}/media/${mediaHashSchema.parse(hash)}`, instance)
 }
 
-export function frameTicketUrl(hash: string, node?: NodeId): string {
-  return `${mediaUrl(hash, node)}/frame-ticket`
+export function frameTicketUrl(hash: string, node?: NodeId, instance?: string): string {
+  return instancePath(`${mediaUrl(hash, node)}/frame-ticket`, instance)
 }
 
 export type StoredMedia = z.infer<typeof storedMediaSchema>

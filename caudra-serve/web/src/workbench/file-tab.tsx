@@ -41,7 +41,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const setShownLanguage = useApp(state => state.setShownLanguage)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const find = useApp(state => state.find[id])
-  const media = documentMedia(path, document, client.worktreeId, workbench.includeIgnored)
+  const media = documentMedia(path, document, client, workbench.includeIgnored)
   const textPreview = hasTextPreview(media)
   const [comparison, setComparison] = useState<string | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)

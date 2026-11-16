@@ -472,7 +472,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
 /** A pane: its tab bar, and the slot its tabs' contents move into. Without
  * a `group`, every tab of every pane in one, for a narrow screen. */
 export function TabGroupView({ group }: { group: GroupId | null }) {
-  const { host } = useCenter()
+  const { host, edges } = useCenter()
   const tabs = useApp(useShallow((state) => (group === null ? flatTabs(state.center) : (state.center.groups[group]?.tabs ?? []))))
   const pinnedCount = useApp((state) => state.center.groups[group ?? groupOrder(state.center.root)[0]!]?.pinned ?? 0)
   const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
@@ -533,12 +533,12 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   return (
     <section
       ref={section}
-      aria-label={group !== null && panes.length > 1 ? `Pane ${index + 1}` : "Tabs"}
+      aria-label={group !== null && panes.length > 1 ? `Pane ${index + 1}` : "Open tabs"}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       data-testid="center-pane"
     >
       <div
-        className={cn("flex shrink-0 items-center border-b", focused && "shadow-[inset_0_2px_0_0_var(--primary)]")}
+        className={cn("tab-bar flex shrink-0 items-center border-b", focused && "shadow-[inset_0_2px_0_0_var(--primary)]")}
         onDragOver={(event) => {
           if (draggedItem(event.dataTransfer) === null) return
           event.preventDefault()
@@ -558,6 +558,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
           endDrag()
         }}
       >
+        {edges && <edges.Start />}
         <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-0 flex-1" data-testid="main-tabs">
           {pinnedCount > 0 && (
             <div
@@ -587,6 +588,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
           </DropdownMenu>
         )}
         {cornered && <PanelToggle />}
+        {edges && <edges.End />}
       </div>
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div ref={slot} className="flex min-h-0 min-w-0 flex-1 flex-col" />

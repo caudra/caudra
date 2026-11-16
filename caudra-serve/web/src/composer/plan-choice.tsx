@@ -35,8 +35,7 @@ export function PlanChoiceDialog({ sessionId, input }: { sessionId: string; inpu
         showCloseButton={false}
         onCloseAutoFocus={(event) => {
           event.preventDefault()
-          if (chosen.current) moveKeyboardTo(input.current)
-          else input.current?.focus()
+          moveKeyboardTo(input.current)
         }}
       >
         <DialogTitle>{PLAN_CHOICE_TEXTS.title}</DialogTitle>
