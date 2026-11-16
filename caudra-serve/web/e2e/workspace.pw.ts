@@ -5,9 +5,11 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
+import { TAB_SWITCHER } from "../src/lib/menu-labels"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
 import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
+import { closeTabList, openNewTab, openNewTabMenu } from "./tabs"
 
 const AA_TEXT = 4.5
 const AA_NON_TEXT = 3
@@ -97,11 +99,13 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.getByRole("button", { name: "Undo", exact: true }).click()
   await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
   if (phone) await tabs.getByRole("button", { name: "Tabs", exact: true }).click()
-  const newTab = page.getByRole("button", { name: "New tab", exact: true })
-  await newTab.click()
+  const newTabEntry = page.getByRole("button", { name: "New tab", exact: true }).or(page.getByTestId(TAB_SWITCHER)).filter({ visible: true })
+  await openNewTabMenu(page)
   await expect(page.getByTestId("new-terminal")).toBeVisible()
   await expect(page.getByTestId("new-browser-tab")).toBeEnabled()
   await page.keyboard.press("Escape")
+  await expect(page.getByRole("menu")).toHaveCount(0)
+  await closeTabList(page)
   let rightWidth: number | undefined
   if (!phone) {
     const right = page.locator('#right[data-panel]')
@@ -114,13 +118,12 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   }
   const deepLink = page.url()
   await page.reload()
-  await expect(newTab).toBeVisible()
+  await expect(newTabEntry).toBeVisible()
   await expect(page).toHaveURL(deepLink)
   if (rightWidth !== undefined) {
     await expect.poll(async () => Math.abs((await page.locator('#right[data-panel]').boundingBox())!.width - rightWidth!)).toBeLessThan(2)
   }
-  await newTab.click()
-  await page.getByTestId("new-terminal").click()
+  await openNewTab(page, "new-terminal")
   const terminalInput = page.locator(".xterm-helper-textarea")
   if (phone) {
     await expect(page.getByTestId("terminal-screen")).toBeVisible()
@@ -152,7 +155,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeFocused()
   await hideSidebarSheet(page)
   await page.getByTestId("prompt").fill("")
-  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await page.keyboard.press("?")
   await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
   await page.keyboard.press("Escape")
@@ -169,7 +173,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     expect(composer.y + composer.height).toBeLessThan(500)
   }
   const firstSession = new URL(page.url()).pathname
-  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await page.keyboard.press("Control+n")
   await expect(page.getByRole("dialog", { name: "New", exact: true }).getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Escape")

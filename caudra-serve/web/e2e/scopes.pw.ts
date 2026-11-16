@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { appAction } from "./menus"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
@@ -79,7 +80,7 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   await pick(first!)
   await expect(editor).toBeVisible()
 
-  await page.getByRole("button", { name: "Search everything", exact: true }).click()
+  await appAction(page, "Search everything")
   const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
   await palette.getByRole("combobox").fill(SEARCH_WORD)
   await palette.getByRole("group", { name: "In messages", exact: true }).getByRole("option").first().click()

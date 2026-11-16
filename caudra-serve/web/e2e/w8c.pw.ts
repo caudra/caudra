@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
+import { chooseTab } from "./tabs"
 import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, CITED_OUT_OF_VIEW } from "../src/chat/cite-source"
 
 const FILE_TEXT = "composer-cite-file-context-5521"
@@ -108,7 +109,7 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   if (phone) await expect(page.getByText(CITED_OUT_OF_VIEW, { exact: true })).toBeVisible()
   await page.evaluate(() => localStorage.setItem("caudra-theme", "dark"))
   await page.goto(`${session}?panel=chat`)
-  await page.getByTestId("center-pane").getByTestId("chat-tab").click()
+  await chooseTab(page, (scope) => scope.getByTestId("chat-tab"), page.getByTestId("center-pane"))
   await expect(chips).toHaveCount(2)
   await expect(chips.filter({ hasText: FILE_CHIP })).toContainText(FILE_TEXT)
   await expect(reply).toBeVisible()

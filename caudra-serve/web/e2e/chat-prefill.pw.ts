@@ -226,7 +226,7 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
 
   await main.replies(REPLY)
   await expect(meter).toHaveCount(0)
-  await expect(prompt).toBeFocused()
+  await (info.project.use.hasTouch ? expect(prompt).not : expect(prompt)).toBeFocused()
   await main.progress(READ + 1)
   await expect(page.getByText(REPLY, { exact: true })).toBeVisible()
   await expect(meter).toHaveCount(0)

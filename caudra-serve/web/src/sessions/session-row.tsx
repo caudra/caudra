@@ -22,6 +22,7 @@ import { useTouchTargets } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { nodeOf } from "@/lib/node"
+import { scrollerOf } from "@/lib/scroller"
 import { placeLabel } from "@/projects/api"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
@@ -181,10 +182,18 @@ function RowCount({
   )
 }
 
-/** Scrolls `element` into view, as little as it takes, once it shows the open session. */
+/** Scrolls the list holding `element` as little as it takes to show it, once it shows the open
+ * session. Only that list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
 export function useRevealedWhileActive(element: RefObject<HTMLElement | null>, active: boolean) {
   useEffect(() => {
-    if (active) element.current?.scrollIntoView({ block: "nearest" })
+    const row = element.current
+    if (!active || !row) return
+    const list = scrollerOf(row)
+    if (!list) return
+    const shown = list.getBoundingClientRect()
+    const box = row.getBoundingClientRect()
+    if (box.top < shown.top) list.scrollTop -= shown.top - box.top
+    else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
   }, [active, element])
 }
 

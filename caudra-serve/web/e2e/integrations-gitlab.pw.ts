@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
 import { LIVE_SERVICE } from "./live"
+import { appAction } from "./menus"
 
 const exec = promisify(execFile)
 const HOST = "gitlab.example.test"
@@ -147,7 +148,7 @@ test("connects GitLab, reviews and merges !7, and finds repository issue #3", as
   expect(merged.expected_head_sha).toBe(HEAD)
   await expect(confirmation).not.toBeVisible()
 
-  await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+  await appAction(page, "Search everything")
   const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
   await palette.getByRole("combobox").fill(">Find an issue")
   await palette.getByRole("option", { name: "Find an issue", exact: true }).click()

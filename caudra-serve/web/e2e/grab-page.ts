@@ -2,6 +2,8 @@ import { expect, type Page } from "@playwright/test"
 import { createServer } from "node:http"
 import { join } from "node:path"
 
+import { openNewTab } from "./tabs"
+
 export const INFO = "w8a info line"
 export const WARNING = "w8a warning line"
 export const ERROR = "w8a uncaught boom"
@@ -113,8 +115,7 @@ export async function showScreencast(page: Page) {
 
 /** Opens a browser tab beside the open session and loads `url` in it. */
 export async function openBrowserTab(page: Page, url: string) {
-  await page.getByRole("button", { name: "New tab", exact: true }).click()
-  await page.getByTestId("new-browser-tab").click()
+  await openNewTab(page, "new-browser-tab")
   const address = page.getByRole("textbox", { name: "Browser address" })
   await expect(address).toBeEnabled()
   await address.fill(url)

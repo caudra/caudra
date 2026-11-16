@@ -72,13 +72,13 @@ export function DrawerToggle() {
       variant="ghost"
       size={marked ? "sm" : "icon-sm"}
       className={marked ? "gap-1.5 px-1.5" : undefined}
+      aria-label={TOGGLE_SIDEBAR}
       aria-describedby={marked ? described : undefined}
       onClick={toggleSidebar}
       data-sidebar="trigger"
       data-testid="drawer-toggle"
     >
       <PanelLeftIcon />
-      <span className="sr-only">{TOGGLE_SIDEBAR}</span>
       <span aria-hidden className="contents">
         <ActivityMark activity={besides} />
       </span>
@@ -113,7 +113,7 @@ export function NewSessionButton({ tip }: { tip?: TipSide }) {
   )
 }
 
-/** The phone's menu for what the wide sidebar's buttons do, at the end of the tab bar, and for full screen where the browser offers it. */
+/** The phone's menu for what the wide sidebar's buttons do, at the end of each panel's top row, and for full screen where the browser offers it. */
 export function AppMenu() {
   const { openPalette, newSession } = useShell()
   const online = useApp((state) => state.connection === "online")

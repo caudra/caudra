@@ -403,7 +403,7 @@ test("the drawer's toggle marks what the sessions in the drawer do, but the open
   const toggle = container.querySelector<HTMLElement>(DRAWER_TOGGLE)!
   const described = () => document.getElementById(toggle.getAttribute("aria-describedby") ?? "")?.textContent
 
-  expect(toggle.textContent).toStartWith(TOGGLE_SIDEBAR)
+  expect(toggle.getAttribute("aria-label")).toBe(TOGGLE_SIDEBAR)
   expect(toggle.querySelector(ACTIVITY)?.getAttribute("data-attention")).toBe("approval")
   expect(described()).toBe(`Approval, ${LISTED_SUBAGENTS} subagents`)
 

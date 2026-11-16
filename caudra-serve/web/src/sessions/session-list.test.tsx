@@ -75,6 +75,9 @@ const UNLOADED_ACTIONS = "unloaded-actions"
 const HELD_TITLE = "Fix the flaky test"
 const KNOWN_TITLE = "Rename foo to bar"
 const OPEN_TITLE = "Port the parser"
+const LIST_BOX = { width: 240, height: 400 }
+const ROW_BELOW_PX = 30
+const ROW_HEIGHT_PX = 48
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
   id,
@@ -296,15 +299,19 @@ test("the working shelf stays folded as the user left it", async () => {
   }
 })
 
-test("switching to a session in the folded working shelf opens it, and the row scrolls into view as little as it takes", async () => {
+test("switching to a session in the folded working shelf opens it, and the sidebar scrolls as little as it takes to show the row", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("idle", DOCS)]))
   await store.getState().refreshSessions()
   store.setState({ statuses: { busy: statusOf("busy", "working") } })
-  const container = mount(store, <SessionList />)
-  const scrolled: unknown[] = []
-  for (const row of container.querySelectorAll<HTMLElement>(SESSION_ROW)) {
-    row.scrollIntoView = (options) => scrolled.push([row.getAttribute("data-session-id"), options])
-  }
+  const container = mount(store, <div data-testid="scroller" style={{ overflowY: "auto" }}><SessionList /></div>)
+  const list = container.querySelector<HTMLElement>('[data-testid="scroller"]')!
+  let scrollTop = 0
+  Object.defineProperty(list, "scrollTop", { get: () => scrollTop, set: (value: number) => { scrollTop = value } })
+  Object.defineProperty(list, "clientHeight", { value: LIST_BOX.height })
+  Object.defineProperty(list, "scrollHeight", { value: LIST_BOX.height + ROW_BELOW_PX + ROW_HEIGHT_PX })
+  list.getBoundingClientRect = () => new DOMRect(0, 0, LIST_BOX.width, LIST_BOX.height)
+  const busy = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="busy"]`)!
+  busy.getBoundingClientRect = () => new DOMRect(0, LIST_BOX.height + ROW_BELOW_PX, LIST_BOX.width, ROW_HEIGHT_PX)
   const shelf = container.querySelector<HTMLDetailsElement>('details[data-section="working"]')!
   act(() => {
     shelf.open = false
@@ -314,7 +321,7 @@ test("switching to a session in the folded working shelf opens it, and the row s
   try {
     act(() => store.setState({ activeSessionId: "busy" }))
     expect(shelf.open).toBe(true)
-    expect(scrolled).toEqual([["busy", { block: "nearest" }]])
+    expect(scrollTop).toBe(ROW_BELOW_PX + ROW_HEIGHT_PX)
   } finally {
     localStorage.clear()
   }
