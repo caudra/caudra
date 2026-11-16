@@ -46,7 +46,7 @@ use url::form_urlencoded;
 
 use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
-use super::files::{DIRECTORY_CONTENTS, HashReply, TreeEntry, TreeReply, hash};
+use super::files::{DIRECTORY_CONTENTS, HashReply, TreeEntry, TreeReply, WEAK_PREFIX, hash};
 use super::git::{
     BinarySide, BinarySides, CommitDetail, CommitFile, CommitOriginReply, DiffReply, GRAPH_RANGE,
     GraphReply, HIDDEN_REMOTES, MAX_GRAPH_PAGE, MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF,
@@ -56,6 +56,7 @@ use super::git::{
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
+use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::media::{self, PLAYBACK_CACHE};
 use crate::node::SELF_PREFIX;
 use crate::projects::PROJECTS_PATH;
@@ -1020,6 +1021,48 @@ fn a_diff_is_not_sent_again_while_its_sides_are_unchanged(_: ()) {
     assert_ne!(changed.headers[ETAG], etag);
     let diff: Value = serde_json::from_str(&changed.body).unwrap();
     assert_eq!(diff["structure"], structure_of(ORIGINAL, TWO_LINES));
+}
+
+/// The gzipped and the plain diff are two encodings of one reply, so they
+/// share a weak tag, and either revalidates as unchanged.
+#[test_case(Some(GZIP) ; "gzipped")]
+#[test_case(None ; "plain")]
+fn a_diff_shares_its_weak_tag_across_encodings(revalidated_as: Option<&str>) {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.path().join(FILE),
+        CHANGED.repeat(LARGE_FILE_BYTES / CHANGED.len()),
+    )
+    .unwrap();
+    let suffix = format!("git/diff?path={FILE}");
+
+    let gzipped = fixture.send_raw(Method::GET, &suffix, Some(GZIP));
+    let plain = fixture.send_raw(Method::GET, &suffix, None);
+
+    assert_eq!(gzipped.status, StatusCode::OK);
+    assert_eq!(gzipped.headers[CONTENT_ENCODING], GZIP);
+    assert!(!plain.headers.contains_key(CONTENT_ENCODING));
+    assert_eq!(gunzip(&gzipped.body), plain.body);
+    let etag = plain.headers[ETAG].clone();
+    assert!(etag.to_str().unwrap().starts_with(WEAK_PREFIX), "{etag:?}");
+    assert_eq!(gzipped.headers[ETAG], etag);
+    let revalidated = fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::GET,
+        &fixture.url(&suffix),
+        |request| {
+            let request = request
+                .bearer_auth(&fixture.token)
+                .header(IF_NONE_MATCH, &etag);
+            match revalidated_as {
+                Some(accept) => request.header(ACCEPT_ENCODING, accept),
+                None => request,
+            }
+        },
+    );
+    assert_eq!(revalidated.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(revalidated.headers[ETAG], etag);
+    assert!(revalidated.body.is_empty());
 }
 
 #[test_case(json!({"path": FILE, "text": TWO_LINES}), CHANGED; "working")]
@@ -2787,6 +2830,7 @@ fn reads_are_gzipped_only_when_large_and_accepted(
     let reply = fixture.send_raw(Method::GET, &query, accept);
 
     assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.headers.contains_key(COMPRESSIBLE_ROUTE));
     assert_eq!(
         reply
             .headers
@@ -2815,4 +2859,5 @@ fn file_bytes_and_tickets_are_never_gzipped(method: Method, suffix: &str) {
 
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.headers.get(CONTENT_ENCODING), None);
+    assert!(!reply.headers.contains_key(COMPRESSIBLE_ROUTE));
 }

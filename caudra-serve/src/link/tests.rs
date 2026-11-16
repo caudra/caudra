@@ -42,6 +42,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use test_case::test_case;
+#[cfg(unix)]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
@@ -608,7 +610,11 @@ impl Linked {
     }
 
     fn start_with(node: TestNode) -> Self {
-        let rig = Rig::start();
+        Self::around(Rig::start(), node)
+    }
+
+    /// `node` paired and linked with the hub `rig` drives.
+    fn around(rig: Rig, node: TestNode) -> Self {
         let open = node.pair(&rig.invite()).unwrap();
         let id = node.id();
         rig.until_online(&id, true);
@@ -622,6 +628,29 @@ impl Linked {
 
     fn path(&self, path: &str) -> String {
         format!("{NODES_PREFIX}{}{path}", self.id)
+    }
+
+    /// Opens a terminal on the node that echoes what is typed, and answers
+    /// the hub's path to its socket and a fresh ticket for it.
+    #[cfg(unix)]
+    fn echoing_terminal(&self) -> (String, String) {
+        let opened = self.rig.send(
+            Method::POST,
+            &self.path(TERMINALS_PATH),
+            Some(json!({ "cwd": self.node.root(), "command": ECHOES_INPUT })),
+        );
+        assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+        let terminal: Value = serde_json::from_str(&opened.body).unwrap();
+        let at = |template: &str| {
+            self.path(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()))
+        };
+        let ticket = self.rig.send(Method::POST, &at(TERMINAL_TICKET_PATH), None);
+        assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+        let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+        (
+            at(TERMINAL_CONNECT_PATH),
+            ticket[TICKET_FIELD].as_str().unwrap().to_owned(),
+        )
     }
 
     /// Adds a git repository with [`FILE`] in it as a project of the node,
@@ -1025,54 +1054,43 @@ fn paired_node_reads_and_writes_files_through_the_hub() {
 #[test]
 fn paired_node_terminal_streams_over_its_ticketed_socket() {
     let linked = Linked::start(Arc::default());
-    let opened = linked.rig.send(
-        Method::POST,
-        &linked.path(TERMINALS_PATH),
-        Some(json!({ "cwd": linked.node.root(), "command": ECHOES_INPUT })),
-    );
-    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
-    let terminal: Value = serde_json::from_str(&opened.body).unwrap();
-    let at = |template: &str| {
-        linked.path(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()))
-    };
-    let ticket = linked
-        .rig
-        .send(Method::POST, &at(TERMINAL_TICKET_PATH), None);
-    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
-    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+    let (path, ticket) = linked.echoing_terminal();
 
     let mut socket = linked.rig.open_socket(
-        &at(TERMINAL_CONNECT_PATH),
-        &format!(
-            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
-            ticket[TICKET_FIELD].as_str().unwrap()
-        ),
+        &path,
+        &format!("{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
     );
-    let typed = format!("{TYPED}{ENTER}").into_bytes();
-    let echoed = linked.rig.hub.block_on(async {
-        let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0, RAW_MODE);
-        socket.send(Message::binary(hello)).await.unwrap();
-        socket
-            .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
-            .await
-            .unwrap();
-        let mut output = Vec::new();
-        time::timeout(WAIT, async {
-            while !String::from_utf8_lossy(&output).contains(TYPED) {
-                match socket.next().await {
-                    Some(Ok(Message::Binary(frame))) if frame[0] == OUTPUT_TAG => {
-                        output.extend_from_slice(&frame[1..]);
-                    }
-                    Some(Ok(_)) => {}
-                    None | Some(Err(_)) => return false,
-                }
-            }
-            true
-        })
-        .await
-    });
+    let echoed = linked.rig.hub.block_on(echoes(&mut socket));
 
-    assert_eq!(echoed.ok(), Some(true), "{NEVER_ECHOED}");
+    assert!(echoed, "{NEVER_ECHOED}");
+}
+
+/// Types into a terminal's socket, and answers whether the terminal echoed
+/// it within [`WAIT`].
+#[cfg(unix)]
+async fn echoes<S: AsyncRead + AsyncWrite + Unpin>(socket: &mut WebSocketStream<S>) -> bool {
+    let typed = format!("{TYPED}{ENTER}").into_bytes();
+    let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0, RAW_MODE);
+    socket.send(Message::binary(hello)).await.unwrap();
+    socket
+        .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    time::timeout(WAIT, async {
+        while !String::from_utf8_lossy(&output).contains(TYPED) {
+            match socket.next().await {
+                Some(Ok(Message::Binary(frame))) if frame[0] == OUTPUT_TAG => {
+                    output.extend_from_slice(&frame[1..]);
+                }
+                Some(Ok(_)) => {}
+                None | Some(Err(_)) => return false,
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[test]

@@ -44,6 +44,9 @@ pub(crate) const CONTROLLER_HEADER: &str = "caudra-controller";
 /// Present when the request came from a page the hub served.
 pub(crate) const SAME_ORIGIN_HEADER: &str = "caudra-same-origin";
 pub(crate) const SAME_ORIGIN: &str = "true";
+/// The `:protocol` of an HTTP/2 extended `CONNECT` the hub sends a node as
+/// an HTTP/1.1 upgrade, which the node turns back into that `CONNECT`.
+pub(crate) const PROTOCOL_HEADER: &str = "caudra-protocol";
 /// Who an open channel names when the request came without a credential.
 pub(crate) const ANONYMOUS: &str = "anonymous";
 const LINK_LOST: &str = "The link to this node was lost; try again once it is back\n";

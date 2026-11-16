@@ -171,11 +171,9 @@ pub(crate) fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(harden_responses))
 }
 
-/// The hub's large reads, [`compressed`]. A route joins only if none of its
-/// responses carries a secret: compressed beside text an attacker can
-/// influence, a secret leaks through the response's size (BREACH). So
-/// sign-in, tickets, invitations, devices, connections, nodes and sockets
-/// stay out.
+/// The hub's large reads, [`compressed`]: the docs and what the web UI reads
+/// of the connected services. Sign-in, tickets, invitations, devices,
+/// connections, nodes, sockets and every change stay out.
 fn compressed_api() -> Router<Arc<AppState>> {
     compressed(docs::routes().merge(integrations::reads()))
 }

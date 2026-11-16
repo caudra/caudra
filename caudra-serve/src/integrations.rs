@@ -260,23 +260,15 @@ struct RepositorySearchQuery {
     cursor: Option<String>,
 }
 
-/// What the web UI reads of the connected services. No answer here carries
-/// a credential, so the hub gzips them.
+/// What the web UI reads of the connected services: change requests, their
+/// files and threads, issues and repositories. Each is user content and
+/// carries no secret the server issues, so the hub gzips them under the
+/// rule of [`compressed`](crate::compression::compressed).
 pub(crate) fn reads() -> Router<Arc<AppState>> {
     Router::new()
         .route(REPOSITORY_PATH, get(repository))
-        .route(
-            CHANGE_REQUESTS_PATH,
-            get(list)
-                .post(create)
-                .layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
-        )
-        .route(
-            CHANGE_REQUEST_PATH,
-            get(detail)
-                .patch(edit)
-                .layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
-        )
+        .route(CHANGE_REQUESTS_PATH, get(list))
+        .route(CHANGE_REQUEST_PATH, get(detail))
         .route(CHECKS_PATH, get(checks))
         .route(FILES_PATH, get(files))
         .route(FILE_PATH, get(file))
@@ -285,13 +277,30 @@ pub(crate) fn reads() -> Router<Arc<AppState>> {
         .route(ISSUE_PATH, get(issue))
         .route(REVIEWER_CANDIDATES_PATH, get(reviewer_candidates))
         .route(LABELS_PATH, get(label_candidates))
+        .route(VIEWED_PATH, get(viewed))
+        .route(CHECKOUT_SOURCE_PATH, get(checkout_source))
+        .route(REFERENCES_PATH, get(references))
+        .route(MENTIONS_PATH, get(mentions))
+        .route(REPOSITORIES_PATH, get(repositories))
+        .route(OWNERS_PATH, get(owners))
+}
+
+/// The connections, which hold credentials, every change to a service, and
+/// the searches a page posts.
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            CHANGE_REQUESTS_PATH,
+            post(create).layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
+        )
+        .route(
+            CHANGE_REQUEST_PATH,
+            patch(edit).layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
+        )
         .route(
             VIEWED_PATH,
-            get(viewed)
-                .put(set_viewed)
-                .layer(DefaultBodyLimit::max(REVIEW_BODY_LIMIT)),
+            put(set_viewed).layer(DefaultBodyLimit::max(REVIEW_BODY_LIMIT)),
         )
-        .route(CHECKOUT_SOURCE_PATH, get(checkout_source))
         .route(
             CHANGE_REQUEST_SEARCH_PATH,
             post(search).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
@@ -300,20 +309,10 @@ pub(crate) fn reads() -> Router<Arc<AppState>> {
             CHANGE_REQUEST_STATS_PATH,
             post(stats).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
-        .route(REFERENCES_PATH, get(references))
-        .route(MENTIONS_PATH, get(mentions))
         .route(
             REPOSITORIES_PATH,
-            get(repositories)
-                .post(create_repository)
-                .layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+            post(create_repository).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
-        .route(OWNERS_PATH, get(owners))
-}
-
-/// The connections, which hold credentials, and every change to a service.
-pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
         .route(INTEGRATIONS_PATH, get(overview))
         .route(CONNECTIONS_PATH, post(connect))
         .route(CONNECTION_PATH, delete(disconnect))

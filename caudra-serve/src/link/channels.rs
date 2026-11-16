@@ -51,6 +51,7 @@ use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionsClock};
 use crate::projects::Projects;
+use crate::websocket;
 use tokio::task::JoinSet;
 
 /// How often a node asks its sources what its sessions do, as the hub's
@@ -481,9 +482,15 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
                 .is_some_and(|value| value == SAME_ORIGIN),
         };
         let mut request = request.map(Body::new);
+        let accept = websocket::as_connect(&mut request);
         request.extensions_mut().insert(caller);
         request.extensions_mut().insert(lifetime.clone());
-        node.http(request).map(Ok::<_, Infallible>)
+        node.http(request).map(|mut response| {
+            if let Some(accept) = accept {
+                websocket::as_switched(&mut response, accept);
+            }
+            Ok::<_, Infallible>(response)
+        })
     });
     if let Err(error) = http1::Builder::new()
         .serve_connection(TokioIo::new(channel.compat()), service)

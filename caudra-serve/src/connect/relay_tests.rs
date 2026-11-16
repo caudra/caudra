@@ -71,11 +71,11 @@ const REQUESTS: usize = 3;
 const BEARER: &str = "Bearer ";
 const JSON: &str = "application/json";
 const TICKET_FIELD: &str = "ticket";
-const WEBSOCKET_VERSION: &str = "13";
+pub(crate) const WEBSOCKET_VERSION: &str = "13";
 const OLDER_WEBSOCKET_VERSION: &str = "8";
 const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const ECHOES: usize = 2;
-const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(crate) const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const LINK_SOCKET: &str = "/api/link";
 const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
 const WORKBENCH_SOCKET: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";
@@ -176,7 +176,7 @@ impl LocalRelay {
     }
 
     /// [`Self::online`], once a browser also trusts the certificate.
-    fn certified(&self, hub: &TestServer) -> String {
+    pub(crate) fn certified(&self, hub: &TestServer) -> String {
         let status = self.until(hub, NEVER_CERTIFIED, |status| {
             status.state == ConnectState::Online && status.certificate_valid_until.is_some()
         });
@@ -224,7 +224,7 @@ impl LocalRelay {
 
     /// One HTTP/2 connection to `host`, as a browser that speaks it holds,
     /// once the server's settings arrived with a first page.
-    fn http2(&self, host: &str) -> http2::SendRequest<Body> {
+    pub(crate) fn http2(&self, host: &str) -> http2::SendRequest<Body> {
         self.runtime.block_on(async {
             let tls = self.tls(host, H2, LOOPBACK).await.unwrap();
             let (mut sender, connection) =
@@ -238,12 +238,17 @@ impl LocalRelay {
         })
     }
 
-    fn exchange(
+    pub(crate) fn exchange(
         &self,
         sender: &mut http2::SendRequest<Body>,
         request: Request<Body>,
     ) -> http::Response<Incoming> {
         self.runtime.block_on(sender.send_request(request)).unwrap()
+    }
+
+    /// Runs `future` where the relay's connections live.
+    pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
     }
 
     fn reply(&self, response: http::Response<Incoming>) -> Reply {
@@ -268,7 +273,13 @@ fn get(host: &str, path: &str) -> Request<Body> {
 
 /// An HTTP/2 WebSocket opening for `protocol` at `path` from the page of
 /// `host`, offering `ticket`, at WebSocket `version`.
-fn opening(host: &str, path: &str, protocol: &str, ticket: &str, version: &str) -> Request<Body> {
+pub(crate) fn opening(
+    host: &str,
+    path: &str,
+    protocol: &str,
+    ticket: &str,
+    version: &str,
+) -> Request<Body> {
     Request::builder()
         .method(Method::CONNECT)
         .uri(https_url(host, path))

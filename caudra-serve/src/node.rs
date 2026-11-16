@@ -313,6 +313,8 @@ fn services(state: Arc<NodeState>) -> Router {
         )))
         .merge(serving(LinkService::Workbench, workbench::routes()))
         .merge(serving(LinkService::Browser, browser::routes()))
+        .route(projects::PROJECTS_PATH, post(projects::add))
+        .route(PROJECT_WORKTREES_PATH, post(projects::create))
         .route(projects::CLONE_PATH, post(projects::clone))
         .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))
         .route(PROJECT_PATH, delete(projects::remove_project))
@@ -375,25 +377,17 @@ fn services(state: Arc<NodeState>) -> Router {
 }
 
 /// The node's large reads, [`compressed`]: session lists and search,
-/// projects and worktrees, and `workbench`'s reads. A route joins only if
-/// none of its responses carries a secret: compressed beside text an
-/// attacker can influence, a secret leaks through the response's size
-/// (BREACH). So tickets, terminals, the browser, media and raw file bytes
-/// stay out.
+/// projects and worktrees, and `workbench`'s reads. Each is user content
+/// and carries no secret the server issues. Tickets, terminals, the
+/// browser, media, raw file bytes and every change stay out.
 fn compressed_reads(workbench: Router<Arc<NodeState>>) -> Router<Arc<NodeState>> {
     compressed(
         workbench
             .route(SEARCH_PATH, get(sessions::search))
             .route(HELD_PATH, get(sessions::held))
             .route(PROJECTS_PATH, get(sessions::projects))
-            .route(
-                projects::PROJECTS_PATH,
-                get(projects::list).post(projects::add),
-            )
-            .route(
-                PROJECT_WORKTREES_PATH,
-                get(projects::worktrees).post(projects::create),
-            )
+            .route(projects::PROJECTS_PATH, get(projects::list))
+            .route(PROJECT_WORKTREES_PATH, get(projects::worktrees))
             .route(projects::FOLDERS_PATH, get(projects::folders))
             .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
             .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree)),

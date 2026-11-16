@@ -1,7 +1,12 @@
-//! Gzip for the API responses worth it: large, read-heavy JSON that carries
-//! no secret.
+//! Gzip for the API reads worth it: large JSON of user content.
 
 use axum::Router;
+#[cfg(test)]
+use axum::middleware::map_response;
+#[cfg(test)]
+use axum::response::Response;
+#[cfg(test)]
+use http::HeaderValue;
 use http::header::CONTENT_TYPE;
 use http::{Extensions, HeaderMap, StatusCode, Version};
 use tower_http::compression::CompressionLayer;
@@ -9,6 +14,12 @@ use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove}
 
 /// Below this, gzip saves too little to pay for itself.
 const MIN_COMPRESSED_BYTES: u16 = 1024;
+/// Names a route [`compressed`] wraps, so a test tells it apart from one it
+/// does not by any answer, however small.
+#[cfg(test)]
+pub(crate) const COMPRESSIBLE_ROUTE: &str = "x-caudra-test-compressible";
+#[cfg(test)]
+const MARK: &str = "1";
 /// Media and archives are compressed already, and a client may read
 /// `application/octet-stream` in ranges.
 const INCOMPRESSIBLE_TYPES: [&str; 12] = [
@@ -28,8 +39,16 @@ const INCOMPRESSIBLE_TYPES: [&str; 12] = [
 
 /// `routes`, each answer gzipped when the client accepts gzip, the body
 /// holds at least [`MIN_COMPRESSED_BYTES`] of a compressible type, and it
-/// has no `Content-Encoding` or `Content-Range` yet. Callers pass only
-/// routes whose responses carry no secret.
+/// has no `Content-Encoding` or `Content-Range` yet.
+///
+/// Callers pass only reads, and never one whose answer carries a secret the
+/// server issues: a token, ticket, invitation or sign-in code, or a
+/// credential. Compressed beside text an attacker chose, such a secret
+/// leaks through the size of repeated answers (BREACH). User content, such
+/// as files, diffs and transcripts, may be compressed: only the signed-in
+/// client can send these requests, with its bearer token and past the
+/// origin checks, so neither another site nor the relay can drive the
+/// repeated requests BREACH needs.
 pub(crate) fn compressed<S>(routes: Router<S>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -47,7 +66,18 @@ where
                     .any(|incompressible| content_type.starts_with(incompressible))
             },
         );
-    routes.layer(CompressionLayer::new().compress_when(compressible))
+    let routes = routes.layer(CompressionLayer::new().compress_when(compressible));
+    #[cfg(test)]
+    let routes = routes.layer(map_response(marked));
+    routes
+}
+
+#[cfg(test)]
+async fn marked(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(COMPRESSIBLE_ROUTE, HeaderValue::from_static(MARK));
+    response
 }
 
 #[cfg(test)]
@@ -66,16 +96,20 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{MIN_COMPRESSED_BYTES, compressed};
+    use super::{COMPRESSIBLE_ROUTE, MIN_COMPRESSED_BYTES, compressed};
     use crate::acp_socket::TICKET_PATH;
     use crate::connect::CONNECT_PATH;
     use crate::devices::DEVICES_PATH;
-    use crate::integrations::{CONNECTIONS_PATH, INTEGRATIONS_PATH};
+    use crate::integrations::{
+        CHANGE_REQUEST_PATH, CHANGE_REQUEST_SEARCH_PATH, CHANGE_REQUEST_STATS_PATH,
+        CHANGE_REQUESTS_PATH, CONNECTIONS_PATH, INTEGRATIONS_PATH, REPOSITORIES_PATH, VIEWED_PATH,
+    };
     use crate::link::{INVITATIONS_PATH, NODES_PATH};
     use crate::pairing::DEVICE_INVITATIONS_PATH;
+    use crate::projects::{PROJECT_WORKTREES_PATH, PROJECTS_PATH};
     use crate::remote_media::{MediaSource, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH};
-    use crate::test_server::{RawReply, TestServer, gunzip};
+    use crate::test_server::{RawReply, TestServer, gunzip, self_path};
 
     const THRESHOLD: usize = MIN_COMPRESSED_BYTES as usize;
     const PATH: &str = "/body";
@@ -98,6 +132,9 @@ mod tests {
     const TICKET_FIELD: &str = "ticket";
     /// Enough devices that their list outgrows [`THRESHOLD`].
     const MANY_DEVICES: usize = 16;
+    const COMMIT_PATH: &str = "/worktrees/{id}/git/commit";
+    /// What fills each parameter of a route's path.
+    const ANY_SEGMENT: &str = "1";
 
     /// A route of `bytes` of `content_type`, already in `encoding` if it
     /// names one, as a client accepting `accept` receives it.
@@ -193,11 +230,49 @@ mod tests {
 
         assert_eq!(reply.status, status);
         assert_eq!(reply.headers.get(CONTENT_ENCODING), None);
+        assert!(!reply.headers.contains_key(COMPRESSIBLE_ROUTE));
         assert!(
             !large || reply.body.len() >= THRESHOLD,
             "{}",
             reply.body.len()
         );
+    }
+
+    /// Every change, and every search a page posts, runs outside
+    /// [`compressed`], even where a read of the same path runs inside.
+    #[test_case(Method::POST, CHANGE_REQUESTS_PATH, true ; "change_request_create")]
+    #[test_case(Method::PATCH, CHANGE_REQUEST_PATH, true ; "change_request_edit")]
+    #[test_case(Method::PUT, VIEWED_PATH, true ; "viewed")]
+    #[test_case(Method::POST, REPOSITORIES_PATH, true ; "repository_create")]
+    #[test_case(Method::POST, CHANGE_REQUEST_SEARCH_PATH, false ; "change_request_search")]
+    #[test_case(Method::POST, CHANGE_REQUEST_STATS_PATH, false ; "change_request_stats")]
+    #[test_case(Method::POST, &self_path(PROJECTS_PATH), true ; "project_add")]
+    #[test_case(Method::POST, &self_path(PROJECT_WORKTREES_PATH), true ; "worktree_create")]
+    #[test_case(Method::POST, &self_path(COMMIT_PATH), true ; "commit")]
+    fn changes_are_never_compressed(method: Method, template: &str, read_compressed: bool) {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let path = template
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    ANY_SEGMENT
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let compressed = |method: Method| {
+            gzip_asked(&server, method, &path, |request| {
+                request.bearer_auth(&token)
+            })
+            .headers
+            .contains_key(COMPRESSIBLE_ROUTE)
+        };
+
+        assert_eq!(compressed(Method::GET), read_compressed);
+        assert!(!compressed(method));
     }
 
     /// As a page sends it, asking for gzip.

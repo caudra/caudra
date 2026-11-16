@@ -15,7 +15,7 @@ use axum::{Extension, Json, Router};
 use caudra_link::control::{Policy, ProcessKind};
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
-use http::StatusCode;
+use http::{StatusCode, Version};
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
@@ -24,6 +24,7 @@ use crate::Peer;
 use crate::auth::Principal;
 use crate::instance::HTTP_SCHEME;
 use crate::interfaces::PairInterface;
+use crate::lifetime::Lifetime;
 use crate::qr::{self, QrView};
 use crate::routes::AppState;
 use crate::websocket::{self, Socket};
@@ -283,16 +284,28 @@ pub(crate) async fn upgrade(
     }
 }
 
+/// Anyone may open the socket, so it holds an HTTP/2 connection only once
+/// the handshake proved a node's keys. Until then the handshake's own
+/// deadline bounds it.
 fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request) -> Response {
     let Ok(opening) = websocket::opening(&request) else {
         return (StatusCode::BAD_REQUEST, NO_LINK_UPGRADE).into_response();
     };
+    let lifetime = request
+        .extensions_mut()
+        .remove::<Lifetime>()
+        .filter(|_| request.version() == Version::HTTP_2);
     let (response, upgrading) = opening.accept(&mut request, None);
     tokio::spawn(async move {
         let session = match upgrading.opened().await {
             Ok(socket) => accept_websocket(&links, socket).await,
             Err(error) => Err(LinkError::Io(io::Error::other(error))),
         };
+        let _held = session
+            .as_ref()
+            .ok()
+            .and(lifetime.as_ref())
+            .map(Lifetime::hold_open);
         serve_session(links, session).await;
     });
     response

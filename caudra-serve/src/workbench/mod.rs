@@ -235,9 +235,11 @@ async fn run<T: Send + 'static>(
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
-/// What the workbench reads of a worktree: its tree, git state, diffs and
-/// code intelligence. No answer here carries a secret, so the node gzips
-/// them. File and blob bytes, tickets and every change stay in [`routes`].
+/// What the workbench reads of a worktree: its tree, git state, diffs,
+/// previews and code intelligence. Each is user content and carries no
+/// secret the server issues, so the node gzips them under the rule of
+/// [`compressed`](crate::compression::compressed). Tickets, file and blob
+/// bytes, and every change stay in [`routes`].
 pub(crate) fn reads() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/intel/status", get(intel::status))
@@ -261,16 +263,14 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
         .route("/worktrees/{id}/git/range", get(git::range))
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
-        .route(
-            "/worktrees/{id}/git/commit",
-            get(git::commit_detail).post(git::commit),
-        )
+        .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
         .route("/worktrees/{id}/write", post(files::write))
         .route("/worktrees/{id}/create", post(files::create))

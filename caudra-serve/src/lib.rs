@@ -1128,9 +1128,10 @@ fn connect_builder() -> AutoBuilder<TokioExecutor> {
 
 /// Runs `connection` until it ends, or until `lifetime` ends or a stop
 /// comes, when `shut_down` asks it to finish what it carries and take
-/// nothing more: an HTTP/2 one sends GOAWAY. Whatever it still carries once
-/// the drain budget passed is dropped, every socket an HTTP/2 connection
-/// carries with it.
+/// nothing more: an HTTP/2 one sends GOAWAY, even while its sockets hold it.
+/// Whatever it still carries once the drain budget passed and no request or
+/// socket holds it is dropped, and a stop drops every socket an HTTP/2
+/// connection carries once the budget passed.
 async fn drive<C, E>(
     connection: C,
     shut_down: impl FnOnce(Pin<&mut C>),
@@ -1450,6 +1451,8 @@ mod tests {
     const ECHOED: &str = "echoed";
     const SOCKET_DROPPED: &str = "a socket ended while it held its connection open";
     const SOCKET_OUTLIVED_STOP: &str = "a socket outlived the stop and the drain budget";
+    const STREAM_AFTER_GOAWAY: &str =
+        "a connection held by its sockets took a stream past its lifetime";
 
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
@@ -1641,8 +1644,8 @@ mod tests {
     }
 
     /// An HTTP/2 connection carries its sockets, so they hold it open past
-    /// its lifetime, and a stop drops them with it once the drain budget
-    /// passed.
+    /// its lifetime, though it sends GOAWAY then and takes no new stream,
+    /// and a stop drops them with it once the drain budget passed.
     #[test_case(false ; "past_the_lifetime")]
     #[test_case(true ; "at_a_stop")]
     #[tokio::test(start_paused = true)]
@@ -1661,7 +1664,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
         } else {
-            time::sleep(SHORT_LIFETIME + DRAIN_BUDGET + CONNECT_TEST_MARGIN).await;
+            time::advance(SHORT_LIFETIME + DRAIN_BUDGET + CONNECT_TEST_MARGIN).await;
+            assert!(
+                sender.send_request(page(false)).await.is_err(),
+                "{STREAM_AFTER_GOAWAY}"
+            );
+            assert!(!served.is_finished(), "{SOCKET_DROPPED}");
         }
 
         for socket in &mut sockets {

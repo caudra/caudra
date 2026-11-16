@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::acp_socket::single;
 use crate::lifetime::{Hold, Lifetime};
+use crate::link::PROTOCOL_HEADER;
 
 pub(crate) const WEBSOCKET: &str = "websocket";
 pub(crate) const CONNECTION_UPGRADE: &str = "upgrade";
@@ -179,26 +180,62 @@ pub(crate) fn switching(protocol: &'static str) -> Response {
     response
 }
 
-/// Rewrites an HTTP/2 opening into the HTTP/1.1 one a node takes over its
-/// link, under a key of the hub's own. True when it did, so the node's
+/// Rewrites an HTTP/2 extended `CONNECT` into the HTTP/1.1 upgrade a node
+/// takes over its link, under a key of the hub's own, naming its
+/// `:protocol` in [`PROTOCOL_HEADER`] so the node routes and refuses it as
+/// the hub's own node does the `CONNECT`. True when it did, so the node's
 /// `101` is answered as HTTP/2 answers, by [`as_opened`].
 pub(crate) fn as_upgrade(request: &mut Request) -> Result<bool, getrandom::Error> {
-    if *request.method() != Method::CONNECT
-        || request.extensions_mut().remove::<Protocol>().is_none()
-    {
+    let Some(protocol) = request
+        .extensions()
+        .get::<Protocol>()
+        .filter(|_| *request.method() == Method::CONNECT)
+        .and_then(|protocol| HeaderValue::from_str(protocol.as_str()).ok())
+    else {
         return Ok(false);
-    }
+    };
     let mut nonce = [0; KEY_BYTES];
     getrandom::fill(&mut nonce)?;
+    request.extensions_mut().remove::<Protocol>();
     *request.method_mut() = Method::GET;
     *request.version_mut() = Version::HTTP_11;
     let headers = request.headers_mut();
+    headers.insert(PROTOCOL_HEADER, protocol);
     headers.insert(UPGRADE, HeaderValue::from_static(WEBSOCKET));
     headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
     if let Ok(key) = HeaderValue::try_from(STANDARD.encode(nonce)) {
         headers.insert(SEC_WEBSOCKET_KEY, key);
     }
     Ok(true)
+}
+
+/// On a node, turns an upgrade the hub rewrote with [`as_upgrade`] back
+/// into the extended `CONNECT` it was. The accept key that proves the node
+/// read the hub's key, for [`as_switched`], when it did.
+pub(crate) fn as_connect(request: &mut Request) -> Option<HeaderValue> {
+    let headers = request.headers_mut();
+    let protocol = Protocol::from(headers.remove(PROTOCOL_HEADER)?.to_str().ok()?);
+    let key = headers.remove(SEC_WEBSOCKET_KEY)?;
+    let accept = HeaderValue::try_from(derive_accept_key(key.as_bytes())).ok()?;
+    for name in [UPGRADE, CONNECTION] {
+        headers.remove(name);
+    }
+    *request.method_mut() = Method::CONNECT;
+    request.extensions_mut().insert(protocol);
+    Some(accept)
+}
+
+/// The `101` the hub's upgrade waits for, from the success a node's route
+/// answered the `CONNECT` of [`as_connect`] with. A refusal stays as it is.
+pub(crate) fn as_switched(response: &mut Response, accept: HeaderValue) {
+    if response.status() != StatusCode::OK {
+        return;
+    }
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(UPGRADE, HeaderValue::from_static(WEBSOCKET));
+    headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
+    headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
 }
 
 /// The HTTP/2 answer to an opening a node switched protocols for.
@@ -285,8 +322,8 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        BAD_KEY, NOT_A_WEBSOCKET, OTHER_VERSION, WEBSOCKET, WEBSOCKET_VERSION, as_opened,
-        as_upgrade, opening,
+        BAD_KEY, NOT_A_WEBSOCKET, OTHER_VERSION, WEBSOCKET, WEBSOCKET_VERSION, as_connect,
+        as_opened, as_switched, as_upgrade, opening,
     };
 
     const PATH: &str = "/api/acp?node=self";
@@ -420,9 +457,13 @@ mod tests {
         let mut request = connect_request(Some(WEBSOCKET), &[VERSION_FIELD]);
 
         assert!(as_upgrade(&mut request).unwrap());
+        assert_eq!(request.method(), Method::GET);
+        assert_eq!(request.headers()[UPGRADE], WEBSOCKET);
+        let accept = as_connect(&mut request).unwrap();
         let (mut response, _upgrading) = opening(&request)
             .unwrap()
             .accept(&mut request, Some(PROTOCOL));
+        as_switched(&mut response, accept);
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         as_opened(&mut response);
 
@@ -433,11 +474,32 @@ mod tests {
         assert_eq!(response.headers()[SEC_WEBSOCKET_PROTOCOL], PROTOCOL);
     }
 
+    /// The node takes an opening for another protocol as the `CONNECT` it
+    /// was, so it refuses it as the hub's own node does.
+    #[test]
+    fn connect_for_another_protocol_crosses_a_link_to_its_refusal() {
+        let mut request = connect_request(Some(OTHER_PROTOCOL), &[VERSION_FIELD]);
+
+        assert!(as_upgrade(&mut request).unwrap());
+        assert!(as_connect(&mut request).is_some());
+
+        assert_eq!(request.method(), Method::CONNECT);
+        assert_eq!(
+            request.extensions().get::<Protocol>().map(Protocol::as_str),
+            Some(OTHER_PROTOCOL)
+        );
+        assert_eq!(
+            refusal(&request),
+            (StatusCode::BAD_REQUEST, None, NOT_A_WEBSOCKET.to_owned())
+        );
+    }
+
     #[test]
     fn upgrade_opening_crosses_a_link_unchanged() {
         let mut request = upgrade_request(&[VERSION_FIELD, (KEY_FIELD, KEY)]);
 
         assert!(!as_upgrade(&mut request).unwrap());
+        assert!(as_connect(&mut request).is_none());
         assert_eq!(request.method(), Method::GET);
         assert_eq!(request.headers()[KEY_FIELD], KEY);
     }

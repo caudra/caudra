@@ -1,7 +1,8 @@
-//! How long a connection lasts. Most requests take milliseconds and live by
-//! the connection's own lifetime; one that runs git over a whole tree holds
-//! the connection open until it answers, up to as long as git may take, and
-//! an event stream holds it until the stream ends. An HTTP/2 connection
+//! How long a connection lasts. Once its lifetime passes it takes no new
+//! request, held or not. Most requests take milliseconds and finish within
+//! the drain budget; one that runs git over a whole tree holds the
+//! connection open until it answers, up to as long as git may take, and an
+//! event stream or a socket holds it until it ends. An HTTP/2 connection
 //! carries many requests and sockets at once, so each holds it apart.
 
 use std::future;
@@ -60,18 +61,17 @@ impl Lifetime {
         }
     }
 
-    /// Waits until the lifetime has passed and no request holds it.
+    /// Waits until the lifetime has passed, held or not, so the connection
+    /// takes no new request after it.
     pub(crate) async fn ended(&self) {
-        self.passed(self.ends).await;
+        time::sleep_until(self.ends).await;
     }
 
-    /// Waits until `budget` from now has passed and no request holds the connection, so a
-    /// request that took its hold only once the lifetime ended still finishes.
+    /// Waits until `budget` from now has passed and no request holds the
+    /// connection, so a request that took its hold only once the lifetime
+    /// ended still finishes.
     pub(crate) async fn drained(&self, budget: Duration) {
-        self.passed(Instant::now() + budget).await;
-    }
-
-    async fn passed(&self, ends: Instant) {
+        let ends = Instant::now() + budget;
         let mut holds = self.holds.subscribe();
         loop {
             let until =
@@ -125,6 +125,8 @@ mod tests {
     const DRAINED_EARLY: &str = "the connection drained before its budget passed";
     const DRAINED_DESPITE_HOLD: &str = "the connection drained while a request held it";
     const NOT_DRAINED: &str = "the connection never drained";
+    const ENDED_EARLY: &str = "the lifetime ended before it passed";
+    const NOT_ENDED: &str = "a hold kept the lifetime from ending";
 
     #[tokio::test(start_paused = true)]
     async fn without_a_hold_the_connection_drains_once_the_budget_passes() {
@@ -137,6 +139,25 @@ mod tests {
             "{DRAINED_EARLY}"
         );
         assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
+    }
+
+    #[test_case(true ; "open")]
+    #[test_case(false ; "timed")]
+    #[tokio::test(start_paused = true)]
+    async fn the_lifetime_ends_on_time_while_a_request_holds_the_connection(open: bool) {
+        let lifetime = Lifetime::starting_now(LIFETIME);
+        let _hold = if open {
+            lifetime.hold_open()
+        } else {
+            lifetime.hold(LIFETIME * 2)
+        };
+        let mut ended = pin!(lifetime.ended());
+
+        assert!(
+            timeout(LIFETIME - TICK, &mut ended).await.is_err(),
+            "{ENDED_EARLY}"
+        );
+        assert!(timeout(TICK, ended).await.is_ok(), "{NOT_ENDED}");
     }
 
     #[test_case(true ; "until_the_hold_is_dropped")]

@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
 use flate2::read::GzDecoder;
 use http::header::{
-    ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
-    VARY,
+    ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, VARY,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use include_dir::{Dir, File, include_dir};
@@ -38,6 +41,9 @@ const ENCODING_VARY: &str = "Accept-Encoding";
 const WILDCARD: &str = "*";
 const QUALITY: &str = "q";
 const MAX_QUALITY_DECIMALS: usize = 3;
+/// A gzip member ends with the length of what it holds, modulo 2^32, in
+/// these many bytes: exact for every asset under 4 GiB.
+const GZIP_SIZE_BYTES: usize = 4;
 /// The page's own scripts, which may compile WebAssembly: xterm's image addon
 /// decodes pictures with it.
 const PAGE_SCRIPTS: &str = "script-src 'self' 'wasm-unsafe-eval'";
@@ -63,6 +69,18 @@ const CONTENT_TYPES: [(&str, &str); 14] = [
     ("ico", "image/x-icon"),
     ("woff2", "font/woff2"),
 ];
+
+/// Where one asset's inflated copy lands, once: `None` when it failed to
+/// inflate.
+type Inflated = Arc<OnceLock<Option<Bytes>>>;
+
+/// Each gzip-only asset inflated at most once, for the clients that refuse
+/// gzip, and kept: the copies never outgrow the embedded set, however many
+/// requests ask. A slot of its own per asset lets one inflate while others
+/// are served.
+static INFLATED: LazyLock<Mutex<HashMap<&'static Path, Inflated>>> = LazyLock::new(Mutex::default);
+#[cfg(test)]
+static INFLATIONS: LazyLock<Mutex<HashMap<&'static Path, usize>>> = LazyLock::new(Mutex::default);
 
 /// The web UI answers every path the server's own routes leave, so a deep
 /// link such as `/sessions/<id>` loads the app, which routes it.
@@ -91,6 +109,7 @@ async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
         WEB_UI.get_file(relative),
         WEB_UI.get_file(format!("{relative}{GZIP_SUFFIX}")),
         relative,
+        &method,
         &headers,
     )
     .unwrap_or_else(|| {
@@ -156,6 +175,7 @@ fn asset(
     raw: Option<&'static File<'static>>,
     gzip: Option<&'static File<'static>>,
     relative: &str,
+    method: &Method,
     headers: &HeaderMap,
 ) -> Option<Response> {
     let encoded = accepts_gzip(headers);
@@ -175,15 +195,13 @@ fn asset(
         .and_then(|extension| extension.to_str())
         .and_then(|extension| CONTENT_TYPES.iter().find(|(known, _)| *known == extension))
         .map_or(OCTET_STREAM, |(_, content_type)| content_type);
-    let mut response = if compressed && !encoded {
-        let mut bytes = Vec::new();
-        if let Err(error) = GzDecoder::new(file.contents()).read_to_end(&mut bytes) {
-            tracing::error!(%error, path = relative, "could not decompress web UI asset");
-            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-        bytes.into_response()
-    } else {
-        file.contents().into_response()
+    let mut response = match (compressed && !encoded, *method == Method::HEAD) {
+        (true, true) => [(CONTENT_LENGTH, inflated_length(file.contents()))].into_response(),
+        (true, false) => match inflated(file) {
+            Some(bytes) => bytes.into_response(),
+            None => return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        },
+        (false, _) => file.contents().into_response(),
     };
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -195,6 +213,42 @@ fn asset(
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static(GZIP));
     }
     Some(response)
+}
+
+/// What `file` inflates to, from [`INFLATED`].
+fn inflated(file: &'static File<'static>) -> Option<Bytes> {
+    let slot = Arc::clone(
+        INFLATED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(file.path())
+            .or_default(),
+    );
+    slot.get_or_init(|| {
+        #[cfg(test)]
+        {
+            *INFLATIONS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(file.path())
+                .or_default() += 1;
+        }
+        let mut bytes = Vec::new();
+        match GzDecoder::new(file.contents()).read_to_end(&mut bytes) {
+            Ok(_) => Some(Bytes::from(bytes)),
+            Err(error) => {
+                tracing::error!(%error, path = %file.path().display(), "could not decompress web UI asset");
+                None
+            }
+        }
+    })
+    .clone()
+}
+
+/// The length `gzip` inflates to, from its trailer.
+fn inflated_length(gzip: &[u8]) -> u32 {
+    gzip.last_chunk::<GZIP_SIZE_BYTES>()
+        .map_or(0, |size| u32::from_le_bytes(*size))
 }
 
 /// Each load gets a fresh style nonce. Radix's scroll lock adds a `<style>`
@@ -245,8 +299,8 @@ mod tests {
     use axum::body::to_bytes;
     use flate2::read::GzDecoder;
     use http::header::{
-        ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY,
-        CONTENT_TYPE, HOST, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
+        ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+        CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
     };
     use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
     use include_dir::{Dir, File};
@@ -254,9 +308,9 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML, INDEX, INDEX_PAGE, JAVASCRIPT,
-        NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip, asset,
-        page_policy, serve,
+        ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML, INDEX, INDEX_PAGE, INFLATIONS,
+        JAVASCRIPT, NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip,
+        asset, page_policy, serve,
     };
     use crate::stamp::STAMP_FILE;
     use crate::test_server::{PAGE_PATH, TestServer};
@@ -274,6 +328,10 @@ mod tests {
         None => concat!(env!("CARGO_MANIFEST_DIR"), "/web/dist"),
     };
     const CORRUPT_PATH: &str = "assets/corrupt.js";
+    /// Paths no other test asks for, so each counts its own inflations.
+    const HEAD_PROBE: &str = "assets/head-probe.js.gz";
+    const GET_PROBE: &str = "assets/get-probe.js.gz";
+    const REPEATS: usize = 3;
     static CORRUPT_GZIP: File<'static> = File::new("assets/corrupt.js.gz", b"not gzip");
 
     fn nonce(page: &str) -> &str {
@@ -383,7 +441,20 @@ mod tests {
     #[test_case(false ; "identity")]
     fn head_asset_keeps_encoding_headers_without_body(encoded: bool) {
         let server = TestServer::start();
-        let reply = server.send(Method::HEAD, &hashed_script(), |request| {
+        let script = hashed_script();
+        let relative = script.trim_start_matches('/');
+        let length = if encoded {
+            WEB_UI
+                .get_file(format!("{relative}{GZIP_SUFFIX}"))
+                .unwrap()
+                .contents()
+                .len()
+        } else {
+            fs::read(Path::new(SOURCE_DIST).join(relative))
+                .unwrap()
+                .len()
+        };
+        let reply = server.send(Method::HEAD, &script, |request| {
             if encoded {
                 request.header(ACCEPT_ENCODING, GZIP)
             } else {
@@ -394,12 +465,62 @@ mod tests {
         assert_eq!(reply.headers.contains_key(CONTENT_ENCODING), encoded);
         assert_eq!(reply.headers[VARY], ENCODING_VARY);
         assert_eq!(reply.headers[CONTENT_TYPE], JAVASCRIPT);
+        assert_eq!(reply.headers[CONTENT_LENGTH], length.to_string());
         assert!(reply.body.is_empty());
+    }
+
+    /// A client that refuses gzip asks for one asset [`REPEATS`] times: HEAD
+    /// reads the length off the gzip trailer, and GET inflates the asset
+    /// once for all of them.
+    #[test_case(Method::HEAD, HEAD_PROBE, 0 ; "head_never_inflates")]
+    #[test_case(Method::GET, GET_PROBE, 1 ; "get_inflates_once")]
+    fn identity_assets_inflate_at_most_once(
+        method: Method,
+        probe: &'static str,
+        inflations: usize,
+    ) {
+        let script = hashed_script();
+        let source = fs::read(Path::new(SOURCE_DIST).join(script.trim_start_matches('/'))).unwrap();
+        let gzip = WEB_UI
+            .get_file(format!("{}{GZIP_SUFFIX}", script.trim_start_matches('/')))
+            .unwrap();
+        let file: &'static File<'static> = Box::leak(Box::new(File::new(probe, gzip.contents())));
+        let runtime = Builder::new_current_thread().build().unwrap();
+
+        for _ in 0..REPEATS {
+            let (parts, body) = asset(
+                None,
+                Some(file),
+                probe.trim_end_matches(GZIP_SUFFIX),
+                &method,
+                &HeaderMap::new(),
+            )
+            .unwrap()
+            .into_parts();
+            let body = runtime.block_on(to_bytes(body, usize::MAX)).unwrap();
+            assert!(!parts.headers.contains_key(CONTENT_ENCODING));
+            if method == Method::HEAD {
+                assert_eq!(parts.headers[CONTENT_LENGTH], source.len().to_string());
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(body.as_ref(), source);
+            }
+        }
+
+        let counted = INFLATIONS.lock().unwrap().get(Path::new(probe)).copied();
+        assert_eq!(counted.unwrap_or_default(), inflations);
     }
 
     #[test]
     fn corrupt_gzip_asset_returns_an_error() {
-        let response = asset(None, Some(&CORRUPT_GZIP), CORRUPT_PATH, &HeaderMap::new()).unwrap();
+        let response = asset(
+            None,
+            Some(&CORRUPT_GZIP),
+            CORRUPT_PATH,
+            &Method::GET,
+            &HeaderMap::new(),
+        )
+        .unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -413,7 +534,7 @@ mod tests {
             fs::read(Path::new(SOURCE_DIST).join(path)).unwrap()
         );
         assert!(WEB_UI.get_file(format!("{path}{GZIP_SUFFIX}")).is_none());
-        let response = asset(Some(file), None, path, &HeaderMap::new()).unwrap();
+        let response = asset(Some(file), None, path, &Method::GET, &HeaderMap::new()).unwrap();
         assert!(!response.headers().contains_key(CONTENT_ENCODING));
         assert!(!response.headers().contains_key(VARY));
     }

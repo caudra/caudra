@@ -22,6 +22,10 @@ const DIST_ENV: &str = "CAUDRA_WEB_UI_DIST";
 /// The directory `src/assets.rs` embeds.
 const EMBED_ENV: &str = "CAUDRA_WEB_UI_EMBED";
 const EMBED_DIR: &str = "web-ui";
+const OUT_DIR_ENV: &str = "OUT_DIR";
+const NO_OUT_DIR: &str = "OUT_DIR is not set";
+/// The suffix `src/assets.rs` looks for after an asset's own name.
+const GZIP_SUFFIX: &str = ".gz";
 const MIN_GZIP_BYTES: usize = 1024;
 const MIN_GZIP_SAVING_DIVISOR: usize = 10;
 const COMPRESSIBLE: [&str; 11] = [
@@ -66,8 +70,7 @@ fn main() -> ExitCode {
         None => built(web),
     };
     match embedded.and_then(|dist| {
-        let output =
-            PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?).join(EMBED_DIR);
+        let output = PathBuf::from(env::var_os(OUT_DIR_ENV).ok_or(NO_OUT_DIR)?).join(EMBED_DIR);
         embed(&dist, &output).map_err(|error| format!("embedding {}: {error}", dist.display()))?;
         Ok(output)
     }) {
@@ -96,7 +99,7 @@ fn embed(source: &Path, output: &Path) -> io::Result<()> {
             let raw = fs::read(&path)?;
             let compressed = compress(&path, &raw)?;
             let bytes = if let Some(ref gzip) = compressed {
-                name.push(".gz");
+                name.push(GZIP_SUFFIX);
                 if source.join(&name).exists() {
                     return Err(io::Error::new(
                         ErrorKind::AlreadyExists,
