@@ -1,23 +1,23 @@
 [
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "type": "thinking",
     "text": "Looking for the loop"
   },
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "type": "tool",
@@ -27,12 +27,12 @@
     "summary": "src/retry.rs"
   },
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "type": "tool",
@@ -41,12 +41,12 @@
     "status": "completed"
   },
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "type": "text",

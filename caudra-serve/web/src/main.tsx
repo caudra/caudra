@@ -12,6 +12,7 @@ import { takeLoginCode } from "@/lib/login-link"
 import { treatPenHoverAsMouse } from "@/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
 import { createAppStore, StoreContext } from "@/store"
+import { migrateStoredIds } from "@/store/stored-ids"
 
 if (import.meta.env.DEV) {
   void import("react-grab")
@@ -31,6 +32,7 @@ function later(run: () => void, ms: number): () => void {
   return () => clearTimeout(timer)
 }
 
+migrateStoredIds(localStorage)
 const loginCode = takeLoginCode()
 const router = appRouter()
 const store = createAppStore({

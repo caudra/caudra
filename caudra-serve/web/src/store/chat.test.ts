@@ -30,6 +30,7 @@ import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_T
 import { itemsOf } from "@/chat/reducer"
 import { NoticeRow } from "@/chat/timeline-row"
 import { STOP_FAILED_KIND } from "@/acp/controls"
+import { MESSAGE_ID } from "@/test/ids"
 
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
@@ -352,7 +353,7 @@ test("new sessions open on the server's default or the chosen model, and prompts
     { cwd: DIR, mcpServers: [], _meta: { caudra: { model: CHOSEN_MODEL } } },
   ])
   const [first, steer] = agent.requests("session/prompt")
-  const messageId = expect.stringMatching(/^[1-9A-HJ-NP-Za-km-z]{16,22}$/)
+  const messageId = expect.stringMatching(MESSAGE_ID)
   expect(first!.sessionId).toBe(SECOND_SESSION)
   expect(first!._meta).toEqual({ promptId: expect.any(String), caudra: { messageId } })
   expect(steer!._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })

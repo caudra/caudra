@@ -2,6 +2,7 @@ import { createRootRoute, createRoute, createRouter, useRouter, useRouterState, 
 
 import { App } from "@/App"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "@/lib/layout"
+import { currentSessionId } from "@/lib/typeid"
 import type { AppStore, SessionRoute, TokenStorage } from "@/store"
 
 const rootRoute = createRootRoute({ component: App, validateSearch: panelSearch })
@@ -18,9 +19,11 @@ declare module "@tanstack/react-router" {
   interface Register { router: AppRouter }
 }
 
+/** The session the address names, a link from before ids had prefixes
+ * included. */
 export function routedSession(router: AppRouter): string | null {
   const match = router.matchRoutes(router.latestLocation.pathname).find((match) => match.routeId === sessionRoute.id)
-  return match ? (match.params as { sessionId: string }).sessionId : null
+  return match ? currentSessionId((match.params as { sessionId: string }).sessionId) : null
 }
 
 export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {

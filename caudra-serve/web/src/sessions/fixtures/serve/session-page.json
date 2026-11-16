@@ -1,7 +1,7 @@
 {
   "sessions": [
     {
-      "id": "CUhBfhm2csHNXtpwnyEjF",
+      "id": "ses_01k8zpx2scfn79y451pb1x9sfp",
       "cwd": "/work/project",
       "title": "Ship the release",
       "name": "rotate the deploy keys before the deploy",
