@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 
 import { mediaError, mediaRequest, sourceUrl } from "./client"
-import { useMediaNode, useMediaWorktree } from "./context"
+import { useMediaTarget, useMediaWorktree } from "./context"
 import { mediaKey, type FileMedia } from "./model"
 
 export const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
@@ -41,7 +41,7 @@ export function usePreviewText(
   contents?: string
 ): { text?: string; truncated?: boolean; error?: string } {
   const worktree = useMediaWorktree()
-  const node = useMediaNode()
+  const { node, instance } = useMediaTarget()
   const key = mediaKey(item)
   const [state, setState] = useState<{
     key: string
@@ -62,7 +62,7 @@ export function usePreviewText(
     if (contents !== undefined) return
     const controller = new AbortController()
     void (async () => {
-      const response = await mediaRequest(sourceUrl(source, worktree(), node), {
+      const response = await mediaRequest(sourceUrl(source, worktree(), node, instance), {
         signal: controller.signal
       })
       const { blob, truncated } = await boundedBlob(response, TEXT_PREVIEW_BYTES)
@@ -72,7 +72,7 @@ export function usePreviewText(
       if (!controller.signal.aborted) setState({ key, error: mediaError(error) })
     })
     return () => controller.abort()
-  }, [key, contents, worktree, node])
+  }, [key, contents, worktree, node, instance])
   if (draft) return draft
   return state?.key === key ? state : {}
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
 import { mediaError, mediaRequest, playTicket, sourceObjectUrl } from "./client"
-import { useMediaNode, useMediaWorktree } from "./context"
+import { useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "./model"
 
@@ -98,7 +98,7 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
   const player = useRef<HTMLMediaElement | null>(null)
   const session = useRef<ReturnType<typeof playbackSession> | null>(null)
   const worktree = useMediaWorktree()
-  const node = useMediaNode()
+  const { node, instance } = useMediaTarget()
   const [error, setError] = useState("")
   const key = mediaKey(item)
   const source = useRef(item.source)
@@ -113,7 +113,7 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
       session.current = null
       const controller = new AbortController()
       let url = ""
-      sourceObjectUrl(source.current, controller.signal, worktree(), node).then(
+      sourceObjectUrl(source.current, controller.signal, worktree(), node, instance).then(
         (made) => {
           url = made
           if (controller.signal.aborted) URL.revokeObjectURL(made)
@@ -131,12 +131,12 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
     }
     const playback = playbackSession(
       element,
-      (signal) => playTicket(source.current, signal, worktree(), mediaRequest, node),
+      (signal) => playTicket(source.current, signal, worktree(), mediaRequest, node, instance),
       setError
     )
     session.current = playback
     return () => playback.dispose()
-  }, [key, item.kind, worktree, node])
+  }, [key, item.kind, worktree, node, instance])
   return (
     <section
       className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-4"

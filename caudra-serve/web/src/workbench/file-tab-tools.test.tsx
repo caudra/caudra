@@ -2,9 +2,9 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
-import { FileTabTools, FIND, HEX, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
+import { documentMedia, FileTabTools, FIND, HEX, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
 import type { Document } from "./model"
 import { mountInApp, unmountAll } from "./source-control/testing"
 
@@ -15,6 +15,8 @@ const NOTES = "notes.md"
 const IMAGE = "picture.png"
 const BLOB = "data.bin"
 const SAVED = "saved"
+const NODE = nodeIdSchema.parse("a".repeat(43))
+const INSTANCE = "first-instance"
 const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, revision: 0, saving: false, issue: null, error: null })
 const binary = (path: string, contentType: string): Document => ({ path, snapshot: { kind: "binary", bytes: 4, contentType, hash: "h" }, draft: "", revision: 0, saving: false, issue: null, error: null })
 
@@ -34,6 +36,13 @@ async function mount(path: string, draft: string, shown = document(path, draft))
 
 const buttons = () => [...globalThis.document.querySelectorAll('button:not([aria-label^="Problems,"]):not([aria-label="Code intelligence details"])')].map(button => button.textContent)
 const button = (label: string) => [...globalThis.document.querySelectorAll("button")].find(button => button.textContent === label)!
+
+test("document media retains the workbench client's routing target", () => {
+  const client = { worktreeId: WORKTREE.worktree, node: NODE, instance: INSTANCE }
+  expect(documentMedia(IMAGE, binary(IMAGE, "image/png"), client, true)).toMatchObject({
+    kind: "image", source: { type: "file", path: IMAGE, worktreeId: client.worktreeId, node: NODE, instance: INSTANCE, includeIgnored: true }
+  })
+})
 
 test.each([[SAVED, [FIND]], ["edited", [FIND, SAVE]]])("a file with draft %p shows %p", async (draft, shown) => {
   await mount(CODE, draft)

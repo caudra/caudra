@@ -12,7 +12,7 @@ import {
 
 import { usePanel } from "@/router"
 import { FollowOutput } from "@/chat/follow-output"
-import { useMediaNode } from "./context"
+import { useMediaTarget } from "./context"
 import { frameTicket, mediaError, mediaRequest } from "./client"
 import { previewLink, type HtmlMedia } from "./model"
 import { mediaUrl } from "./schema"
@@ -26,7 +26,9 @@ type FrameState =
 
 export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; panel?: boolean }) {
   const { setPanel, sessionId } = usePanel()
-  const node = useMediaNode(sessionId)
+  const target = useMediaTarget(sessionId)
+  const node = item.source.node ?? target.node
+  const instance = item.source.instance ?? target.instance
   const frame = useRef<HTMLIFrameElement>(null)
   const box = useRef<HTMLDivElement>(null)
   const manualHeight = useRef(false)
@@ -68,7 +70,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
     manualHeight.current = false
     setHeight(FRAME_DEFAULT_HEIGHT)
     if (box.current) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
-    void frameTicket(hash, controller.signal, mediaRequest, node)
+    void frameTicket(hash, controller.signal, mediaRequest, node, instance)
       .then((url) => {
         if (!controller.signal.aborted) setState({ status: "ready", url })
       })
@@ -76,7 +78,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
         if (!controller.signal.aborted) setState({ status: "failed", message: mediaError(error) })
       })
     return () => controller.abort()
-  }, [hash, generation, node])
+  }, [hash, generation, node, instance])
   useEffect(() => {
     const change = () => {
       const entered = document.fullscreenElement === box.current
@@ -95,7 +97,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
     if (!sourceOpen) return
     const controller = new AbortController()
     setSource(null)
-    void mediaRequest(mediaUrl(hash, node), { signal: controller.signal })
+    void mediaRequest(mediaUrl(hash, node, instance), { signal: controller.signal })
       .then((response) => response.text())
       .then((text) => {
         if (!controller.signal.aborted) setSource(text)
@@ -104,7 +106,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
         if (!controller.signal.aborted) setSource(mediaError(error))
       })
     return () => controller.abort()
-  }, [hash, sourceOpen, node])
+  }, [hash, sourceOpen, node, instance])
   return (
     <section
       aria-label={item.title}

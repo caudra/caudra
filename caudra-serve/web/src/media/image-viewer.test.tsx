@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { drag, hold, lift, settled, touch, type At, type Finger } from "@/test/touch"
+import { nodeIdSchema } from "@/lib/node"
 import { imageCache } from "./image-cache"
 import ImageViewer, { LOADING_IMAGE, type Neighbours } from "./image-viewer"
 import { mediaKey, type ImageMedia } from "./model"
@@ -23,6 +24,8 @@ const AROUND_SECOND: Neighbours = { previous: FIRST, next: THIRD }
 const AROUND_THIRD: Neighbours = { previous: SECOND, next: FIRST }
 const AROUND_THIRD_OF_FOUR: Neighbours = { previous: SECOND, next: FOURTH }
 const COARSE_POINTER = "(pointer: coarse)"
+const NODE = nodeIdSchema.parse("a".repeat(43))
+const INSTANCE = "first-instance"
 const mounted: Root[] = []
 let drawn: Mock<(...args: unknown[]) => void>
 let restore: (() => void)[] = []
@@ -70,6 +73,15 @@ async function mount(item = SECOND, neighbours: Neighbours | undefined = AROUND_
   const show = (shown: ImageMedia, beside = neighbours) => act(() => root.render(viewer(shown, beside)))
   return { move, images, render, show }
 }
+
+test("a workbench image reads from its own node and instance without a media provider", async () => {
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response(new Blob(["image"], { type: "image/png" })))
+  restore.push(() => fetch.mockRestore())
+  await mount({ kind: "image", title: "chart.png", source: { type: "file", path: "chart.png", worktreeId: "tree", node: NODE, instance: INSTANCE } })
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(fetch.mock.calls[0][0]).toBe(`/api/n/${NODE}/worktrees/tree/read?path=chart.png&instance=${INSTANCE}`)
+  expect(document.body.textContent).not.toContain(LOADING_IMAGE)
+})
 
 test.each([
   ["left turns to the next", LEFT, -WIDTH, 1],

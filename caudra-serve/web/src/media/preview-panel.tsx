@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
-import { useMediaNode } from "./context"
+import { useMediaTarget } from "./context"
 import { mediaError, mediaRequest } from "./client"
 import { previewKind, sessionMedia, type MediaItem } from "./model"
 import { mediaUrl } from "./schema"
@@ -11,17 +11,17 @@ const Preview = lazy(() => import("./preview"))
 
 export default function PreviewPanel() {
   const { search, sessionId } = usePanel()
-  const node = useMediaNode(sessionId)
+  const { node, instance } = useMediaTarget(sessionId)
   const online = useApp((state) => state.connection === "online")
   const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
-  const known = useMemo(
-    () =>
-      sessionMedia(itemsOf({ entities, turns })).find(
-        (item) => item.source?.type === "media" && item.source.sha256 === search.media
-      ),
-    [entities, turns, search.media]
-  )
+  const known = useMemo(() => {
+    const item = sessionMedia(itemsOf({ entities, turns })).find(
+      (item) => item.source?.type === "media" && item.source.sha256 === search.media
+    )
+    if (item?.source?.type !== "media") return item
+    return { ...item, source: { ...item.source, node: item.source.node ?? node, instance: item.source.instance ?? instance } }
+  }, [entities, turns, search.media, node, instance])
   const [resolved, setResolved] = useState<{
     hash: string
     item?: MediaItem
@@ -31,11 +31,13 @@ export default function PreviewPanel() {
     if (!search.media || known || !online) return
     const hash = search.media
     const controller = new AbortController()
-    void mediaRequest(mediaUrl(hash, node), { method: "HEAD", signal: controller.signal })
+    void mediaRequest(mediaUrl(hash, node, instance), { method: "HEAD", signal: controller.signal })
       .then((response) => {
         const type = response.headers.get("content-type")?.split(";")[0]
         const source = {
           type: "media" as const,
+          node,
+          instance,
           sha256: hash,
           bytes: Number(response.headers.get("content-length")) || 0
         }
@@ -50,7 +52,7 @@ export default function PreviewPanel() {
         if (!controller.signal.aborted) setResolved({ hash, error: mediaError(error) })
       })
     return () => controller.abort()
-  }, [search.media, known, online, node])
+  }, [search.media, known, online, node, instance])
   const result = resolved?.hash === search.media ? resolved : null
   const item = known ?? result?.item
   if (!online) return <p className="media-placeholder">Sign in to view media.</p>

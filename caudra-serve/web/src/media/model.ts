@@ -8,12 +8,14 @@ import { nodePrefix, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 import type { DiffTarget } from "@/workbench/schema"
 
-export type StoredSource = StoredMedia & { type: "media" }
+export type StoredSource = StoredMedia & { type: "media"; node?: NodeId; instance?: string }
 export type FileSource = {
   type: "file"
   path: string
   worktreeId?: string
   includeIgnored?: boolean
+  node?: NodeId
+  instance?: string
 }
 /** One side of a worktree diff, which the `git/blob` route serves. */
 export type RevisionSource = {
@@ -112,12 +114,14 @@ export function fileMedia(
   {
     contentType,
     worktreeId,
-    includeIgnored
+    includeIgnored,
+    node,
+    instance
   }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
 ): MediaItem | null {
   const kind = previewKind({ filename: path, contentType })
   if (!kind || kind === "html") return null
-  const source: FileSource = { type: "file", path, worktreeId, includeIgnored }
+  const source: FileSource = { type: "file", path, worktreeId, includeIgnored, node, instance }
   const title = path.split("/").at(-1) || path
   return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
 }
@@ -127,9 +131,9 @@ export function mediaKey(item: MediaItem): string {
   if (!source) return item.title
   switch (source.type) {
     case "media":
-      return source.sha256
+      return `${source.node ?? ""}:${source.instance ?? ""}:${source.sha256}`
     case "file":
-      return `${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
+      return `${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
     case "revision":
       return `revision:${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
     case "base64":
@@ -287,7 +291,8 @@ export function revisionUrl({
 export function worktreeImageUrl(
   path: string,
   tree: { id: string; root: string } | null,
-  node?: NodeId
+  node?: NodeId,
+  instance?: string
 ): string | null {
   if (!tree) return null
   const relative =
@@ -298,5 +303,5 @@ export function worktreeImageUrl(
     relative.split("/").some((part) => part === "..")
   )
     return null
-  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
+  return instancePath(`${nodePrefix(node)}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`, instance)
 }

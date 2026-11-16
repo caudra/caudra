@@ -24,11 +24,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use url::form_urlencoded;
 
 use crate::auth::{
     Auth, PLAYBACK_TICKET_LIFETIME, Principal, require_admitted_origin, require_principal,
 };
-use crate::link::spawn_blocking;
+use crate::link::{Selection, spawn_blocking};
 use crate::node::NodeState;
 
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub(crate) const SVG_FRAME_TICKET_PATH: &str = "/media/{sha256}/svg-frame-ticket
 pub(crate) const PLAY_PATH: &str = "/media/{sha256}/play";
 pub(crate) const PLAY_TICKET_PATH: &str = "/media/{sha256}/play-ticket";
 const HASH_SEGMENT: &str = "{sha256}";
+const INSTANCE_FIELD: &str = "instance";
 pub(crate) const CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
 pub(crate) const SVG_FRAME_CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
@@ -177,18 +179,30 @@ pub(crate) async fn frame_ticket(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
     let scope = published(&state, &hash, Delivery::Html).await?;
-    Ok(Json(frame_ticket_reply(&state.auth, scope, holder)?))
+    Ok(Json(frame_ticket_reply(
+        &state.auth,
+        scope,
+        holder,
+        selection.instance.as_deref(),
+    )?))
 }
 
 pub(crate) async fn svg_frame_ticket(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
     let scope = published(&state, &hash, Delivery::Svg).await?;
-    Ok(Json(frame_ticket_reply(&state.auth, scope, holder)?))
+    Ok(Json(frame_ticket_reply(
+        &state.auth,
+        scope,
+        holder,
+        selection.instance.as_deref(),
+    )?))
 }
 
 /// Where `delivery` serves `hash`, once a session refers to it in a form
@@ -209,12 +223,13 @@ pub(crate) fn frame_ticket_reply(
     auth: &Auth,
     scope: String,
     holder: Principal,
+    instance: Option<&str>,
 ) -> Result<FrameTicketReply, StatusCode> {
     let ticket = auth
         .mint_workbench_ticket(scope.clone(), holder, Instant::now())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(FrameTicketReply {
-        url: ticketed(&scope, ticket.expose()),
+        url: ticketed(&scope, ticket.expose(), instance),
     })
 }
 
@@ -276,9 +291,15 @@ pub(crate) async fn play_ticket(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
 ) -> Result<Json<PlayTicketReply>, Refusal> {
     let scope = published(&state, &hash, Delivery::Play).await?;
-    Ok(Json(play_ticket_reply(&state.auth, scope, holder)?))
+    Ok(Json(play_ticket_reply(
+        &state.auth,
+        scope,
+        holder,
+        selection.instance.as_deref(),
+    )?))
 }
 
 /// A ticket for every request a media element sends for `scope` until it
@@ -287,6 +308,7 @@ pub(crate) fn play_ticket_reply(
     auth: &Auth,
     scope: String,
     holder: Principal,
+    instance: Option<&str>,
 ) -> Result<PlayTicketReply, StatusCode> {
     let expires_at = Timestamp::now()
         .checked_add(PLAYBACK_TICKET_LIFETIME)
@@ -295,7 +317,7 @@ pub(crate) fn play_ticket_reply(
         .mint_playback_ticket(scope.clone(), holder, Instant::now())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(PlayTicketReply {
-        url: ticketed(&scope, ticket.expose()),
+        url: ticketed(&scope, ticket.expose(), instance),
         expires_at,
     })
 }
@@ -343,9 +365,14 @@ pub(crate) fn playable(kind: Kind) -> bool {
         .any(|prefix| kind.0.starts_with(prefix))
 }
 
-fn ticketed(scope: &str, ticket: &str) -> String {
+fn ticketed(scope: &str, ticket: &str, instance: Option<&str>) -> String {
     let separator = if scope.contains('?') { '&' } else { '?' };
-    format!("{scope}{separator}ticket={ticket}")
+    let mut url = format!("{scope}{separator}ticket={ticket}");
+    if let Some(instance) = instance {
+        url.push('&');
+        form_urlencoded::Serializer::new(&mut url).append_pair(INSTANCE_FIELD, instance);
+    }
+    url
 }
 
 pub(crate) async fn get(
@@ -589,10 +616,12 @@ mod tests {
     use jiff::Timestamp;
     use serde_json::{Value, json};
     use test_case::test_case;
+    use url::form_urlencoded;
 
     use super::{
-        BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, NOT_PLAYABLE, NOT_SVG,
-        PLAYBACK_CACHE, PREFIX, PlayTicketReply, SVG_FRAME_CSP, SVG_KIND, ticketed,
+        BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, INSTANCE_FIELD, NOT_PLAYABLE,
+        NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply, SVG_FRAME_CSP, SVG_KIND,
+        frame_ticket_reply, play_ticket_reply, ticketed,
     };
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
@@ -620,6 +649,9 @@ mod tests {
     const FIXTURE_WORKTREE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const FIXTURE_VIDEO: &str = "recordings/run 1.mp4";
     const FIXTURE_SVG: &str = "docs/diagram.svg";
+    const FIXTURE_INSTANCE: &str = "instance/one &two";
+    const ENCODED_INSTANCE: &str = "instance%2Fone+%26two";
+    const TICKET_FIELD: &str = "ticket";
     const FIXTURE_EXPIRY: i64 = 1_800_000_000;
     const FRAME_FIXTURE: &str = "web/src/media/frame-ticket.json";
     const PLAY_FIXTURE: &str = "web/src/media/play-ticket.json";
@@ -1167,15 +1199,72 @@ mod tests {
         assert_eq!(played.body, NOT_PLAYABLE);
     }
 
+    #[test_case(false, false; "stored_frame")]
+    #[test_case(false, true; "stored_play")]
+    #[test_case(true, false; "file_frame")]
+    #[test_case(true, true; "file_play")]
+    fn media_ticket_urls_keep_the_instance_without_changing_scope(file: bool, play: bool) {
+        let server = TestServer::start();
+        let scope = if file {
+            file_scope(
+                SELF_PREFIX,
+                if play {
+                    workbench::PLAY_PATH
+                } else {
+                    workbench::SVG_FRAME_PATH
+                },
+                FIXTURE_WORKTREE,
+                FIXTURE_VIDEO,
+                true,
+            )
+        } else {
+            Delivery::Play.path(SELF_PREFIX, &MediaHash::of(FIXTURE_BYTES))
+        };
+        let auth = &server.server.auth;
+        let url = if play {
+            play_ticket_reply(auth, scope.clone(), Principal::Cli, Some(FIXTURE_INSTANCE))
+                .unwrap()
+                .url
+        } else {
+            frame_ticket_reply(auth, scope.clone(), Principal::Cli, Some(FIXTURE_INSTANCE))
+                .unwrap()
+                .url
+        };
+        assert!(url.starts_with(&scope));
+        assert!(url.ends_with(&format!("&{INSTANCE_FIELD}={ENCODED_INSTANCE}")));
+        let query: Vec<_> =
+            form_urlencoded::parse(url.split_once('?').unwrap().1.as_bytes()).collect();
+        let ticket = &query.iter().find(|(key, _)| key == TICKET_FIELD).unwrap().1;
+        assert_eq!(
+            query
+                .iter()
+                .find(|(key, _)| key == INSTANCE_FIELD)
+                .unwrap()
+                .1,
+            FIXTURE_INSTANCE
+        );
+        if play {
+            assert!(
+                auth.admit_playback_ticket(ticket, &scope, Instant::now())
+                    .is_some()
+            );
+        } else {
+            assert!(
+                auth.redeem_workbench_ticket(ticket, &scope, Instant::now())
+                    .is_some()
+            );
+        }
+    }
+
     fn fixture_replies(fixture: &str) -> Value {
         let hash = MediaHash::of(FIXTURE_BYTES);
         let expires_at = Timestamp::from_second(FIXTURE_EXPIRY).unwrap();
         let play = |scope: String| PlayTicketReply {
-            url: ticketed(&scope, FIXTURE_TICKET),
+            url: ticketed(&scope, FIXTURE_TICKET, None),
             expires_at,
         };
         let frame = |scope: String| FrameTicketReply {
-            url: ticketed(&scope, FIXTURE_TICKET),
+            url: ticketed(&scope, FIXTURE_TICKET, None),
         };
         match fixture {
             FRAME_FIXTURE => json!(frame(Delivery::Html.path(SELF_PREFIX, &hash))),

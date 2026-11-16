@@ -2,6 +2,8 @@ import type { z } from "zod"
 
 import { Refused, signedIn, type Send } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
+import { instancePath } from "@/nodes/routing"
+import type { Worktree } from "@/projects/api"
 import { SignedOut } from "@/store/shell"
 import {
   frameTicketSchema,
@@ -23,6 +25,7 @@ const IMAGE_TYPES = new Set([
 ])
 const MAX_BASE64_CHARS = 32 * 1024 * 1024
 const NO_REVISION_TICKET = "A file from a revision opens from its bytes, not a ticket."
+type MediaWorktree = Pick<Worktree, "id" | "root" | "node" | "instance">
 
 export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
@@ -30,18 +33,21 @@ export function mediaRequest(path: string, init?: RequestInit) {
 
 export function sourceUrl(
   source: MediaSource,
-  tree: { id: string; root: string } | null = null,
-  node?: NodeId
+  tree: MediaWorktree | null = null,
+  node?: NodeId,
+  instance?: string
 ): string {
-  if (source.type === "media") return mediaUrl(source.sha256, node)
-  if (source.type === "revision") return revisionUrl(source)
+  node = source.node ?? tree?.node ?? node
+  instance = source.instance ?? tree?.instance ?? instance
+  if (source.type === "media") return mediaUrl(source.sha256, node, instance)
+  if (source.type === "revision") return revisionUrl({ ...source, node, instance })
   const url = worktreeImageUrl(
     source.path,
     source.worktreeId ? { id: source.worktreeId, root: "" } : tree,
     node
   )
   if (!url) throw new Error("This file is outside the current worktree.")
-  return source.includeIgnored ? `${url}&include_ignored=true` : url
+  return instancePath(source.includeIgnored ? `${url}&include_ignored=true` : url, instance)
 }
 
 export function mediaError(error: unknown): string {
@@ -60,11 +66,15 @@ export async function frameTicket(
   hash: string,
   signal: AbortSignal,
   send: Send = mediaRequest,
-  node?: NodeId
+  node?: NodeId,
+  instance?: string
 ): Promise<string> {
-  const response = await send(frameTicketUrl(hash, node), { method: "POST", signal })
+  const response = await send(frameTicketUrl(hash, node, instance), { method: "POST", signal })
   const { url } = frameTicketSchema.parse(await response.json())
-  if (!url.startsWith(`${mediaUrl(hash, node)}/frame?`))
+  if (
+    !url.startsWith(`${mediaUrl(hash, node)}/frame?`) ||
+    new URL(url, location.origin).searchParams.get("instance") !== (instance ?? null)
+  )
     throw new Error("The preview ticket belongs to another media item.")
   return url
 }
@@ -74,17 +84,19 @@ async function sourceTicket<T extends { url: string }>(
   kind: "play" | "svg-frame",
   schema: z.ZodType<T>,
   signal: AbortSignal,
-  tree: { id: string; root: string } | null,
+  tree: MediaWorktree | null,
   send: Send,
-  node?: NodeId
+  node?: NodeId,
+  instance?: string
 ): Promise<T> {
   if (source.type === "revision") throw new Error(NO_REVISION_TICKET)
-  const sourcePath = new URL(sourceUrl(source, tree, node), location.origin)
+  const sourcePath = new URL(sourceUrl(source, tree, node, instance), location.origin)
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
   const includeIgnored = source.type === "file" && !!source.includeIgnored
-  const response = await send(`${base}/${kind}-ticket`, {
+  const selected = sourcePath.searchParams.get("instance")
+  const response = await send(instancePath(`${base}/${kind}-ticket`, selected ?? undefined), {
     method: "POST",
     signal,
     ...(source.type === "file" && {
@@ -96,6 +108,7 @@ async function sourceTicket<T extends { url: string }>(
   const url = new URL(ticket.url, location.origin)
   if (
     url.pathname !== `${base}/${kind}` ||
+    url.searchParams.get("instance") !== selected ||
     url.searchParams.get("path") !== path ||
     (url.searchParams.get("include_ignored") === "true") !== includeIgnored
   )
@@ -106,28 +119,31 @@ async function sourceTicket<T extends { url: string }>(
 export function playTicket(
   source: MediaSource,
   signal: AbortSignal,
-  tree: { id: string; root: string } | null = null,
+  tree: MediaWorktree | null = null,
   send: Send = mediaRequest,
-  node?: NodeId
+  node?: NodeId,
+  instance?: string
 ) {
-  return sourceTicket(source, "play", playTicketSchema, signal, tree, send, node)
+  return sourceTicket(source, "play", playTicketSchema, signal, tree, send, node, instance)
 }
 
 export async function svgFrameTicket(
   source: MediaSource,
   signal: AbortSignal,
-  tree: { id: string; root: string } | null = null,
+  tree: MediaWorktree | null = null,
   send: Send = mediaRequest,
-  node?: NodeId
+  node?: NodeId,
+  instance?: string
 ) {
-  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node)).url
+  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node, instance)).url
 }
 
 export async function imageBlob(
   source: ImageSource,
   signal: AbortSignal,
-  tree: { id: string; root: string } | null = null,
-  node?: NodeId
+  tree: MediaWorktree | null = null,
+  node?: NodeId,
+  instance?: string
 ): Promise<Blob> {
   let blob: Blob
   if (source.type === "base64") {
@@ -137,7 +153,7 @@ export async function imageBlob(
       type: source.media_type
     })
   } else {
-    const url = sourceUrl(source, tree, node)
+    const url = sourceUrl(source, tree, node, instance)
     blob = await (await mediaRequest(url, { signal })).blob()
   }
   if (!IMAGE_TYPES.has(blob.type.split(";")[0]))
@@ -149,10 +165,11 @@ export async function imageBlob(
 export async function sourceObjectUrl(
   source: MediaSource,
   signal: AbortSignal,
-  tree: { id: string; root: string } | null = null,
-  node?: NodeId
+  tree: MediaWorktree | null = null,
+  node?: NodeId,
+  instance?: string
 ): Promise<string> {
-  const response = await mediaRequest(sourceUrl(source, tree, node), { signal })
+  const response = await mediaRequest(sourceUrl(source, tree, node, instance), { signal })
   return URL.createObjectURL(await response.blob())
 }
 

@@ -3,7 +3,7 @@ import { FileTextIcon, ImageIcon } from "lucide-react"
 
 import { useNear } from "@/chat/near"
 import { imageBlob, mediaError } from "./client"
-import { useMedia, useMediaNode, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { useMedia, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { mediaKey, type ImageMedia, type MediaItem } from "./model"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
@@ -15,7 +15,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
   const [status, setStatus] = useState("Loading image…")
   const media = useMedia()
   const worktree = useMediaWorktree()
-  const node = useMediaNode()
+  const { node, instance } = useMediaTarget()
   const tree = useMediaWorktreeKey()
   const treeKey = item.source.type === "file" ? tree : ""
   const key = mediaKey(item)
@@ -25,7 +25,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
     if (!near) return
     const controller = new AbortController()
     setStatus("Loading image…")
-    void imageBlob(source.current, controller.signal, worktree(), node)
+    void imageBlob(source.current, controller.signal, worktree(), node, instance)
       .then((blob) => createImageBitmap(blob, { resizeWidth: THUMBNAIL_WIDTH }))
       .then((bitmap) => {
         try {
@@ -45,7 +45,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
       controller.abort()
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, near, worktree, treeKey, node])
+  }, [key, near, worktree, treeKey, node, instance])
   const dimensions = item.source.type === "media" ? item.source : null
   return (
     <span ref={ref} className="my-2 block">
