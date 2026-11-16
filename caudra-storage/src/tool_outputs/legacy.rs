@@ -123,7 +123,7 @@ fn legacy_outputs(
         let Some(session_id) = name.to_str().and_then(|name| {
             name.parse::<SessionId>()
                 .ok()
-                .filter(|id| id.legacy_base58() == name)
+                .filter(|id| id.to_string() == name || id.legacy_base58() == name)
         }) else {
             *skipped.entry(SKIP_BAD_NAME).or_insert(0) += 1;
             continue;

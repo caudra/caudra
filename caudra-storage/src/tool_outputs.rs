@@ -1487,11 +1487,15 @@ mod tests {
         let migrated = SessionDatabase::open(&state_dir).unwrap();
 
         assert_eq!(
-            store.load_text(live, READABLE_ID.parse().unwrap()).unwrap(),
+            store
+                .load_text(live, OutputId::from_body(READABLE_ID).unwrap())
+                .unwrap(),
             PAGED_TEXT
         );
         assert_eq!(
-            store.load_text(live, LEGACY_ID.parse().unwrap()).unwrap(),
+            store
+                .load_text(live, OutputId::from_body(LEGACY_ID).unwrap())
+                .unwrap(),
             EXACT_TEXT
         );
         assert_eq!(
