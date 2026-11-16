@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { GitCommitHorizontalIcon, GitBranchIcon, GitPullRequestIcon, LinkIcon, PlayIcon, XIcon } from "lucide-react"
 
+import { UNTITLED } from "@/browser/target"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -18,8 +19,8 @@ import { worktreeRefOf } from "@/workbench/use-worktree"
 import type { Board, BoardApi, BoardCard, CardCommit, CardRef, CardSession } from "./api"
 import { activityOf, changeRequestRef, type Activity } from "./model"
 import { PickList } from "./pick-list"
+import { useSettledSessions } from "./use-board"
 
-const UNTITLED = "Untitled session"
 const HOW: Record<CardSession["how"], string> = { launched: "Started from this card", manual: "Linked", agent: "Linked by its agent" }
 const ACTIVITY: Record<Activity, string> = { working: "Working", waiting: "Waiting for you", open: "Open" }
 const REF_KINDS = { branch: "Branch", change_request: "Change request" } as const
@@ -47,7 +48,8 @@ export function CardLinks({ card, clock, api, client, tree, apply, start, close 
   const open = useApp(state => state.open)
   const openInTab = useOpenInTab()
   const openChangeRequest = useOpenChangeRequest()
-  const commits = useCardCommits(api, card.id, clock)
+  const sessions = useSettledSessions(nodeOf(tree))
+  const commits = useCardCommits(api, card.id, clock, sessions)
   const change = (run: () => Promise<Board>) => {
     if (busy) return
     setBusy(true)
@@ -98,8 +100,9 @@ export function CardLinks({ card, clock, api, client, tree, apply, start, close 
   </div>
 }
 
-/** The commits the card's linked sessions made, read again as the board changes. */
-function useCardCommits(api: BoardApi, card: string, clock: number): CardCommit[] | null {
+/** The commits the card's linked sessions made, read again as the board or
+ * its node's sessions change. */
+function useCardCommits(api: BoardApi, card: string, clock: number, sessions: number): CardCommit[] | null {
   const [commits, setCommits] = useState<CardCommit[] | null>(null)
   useEffect(() => {
     let current = true
@@ -108,7 +111,7 @@ function useCardCommits(api: BoardApi, card: string, clock: number): CardCommit[
       console.debug("Caudra did not read the card's commits", failure)
     })
     return () => { current = false }
-  }, [api, card, clock])
+  }, [api, card, clock, sessions])
   return commits
 }
 

@@ -1,14 +1,20 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+};
 
 use caudra_config::ToolKey;
 use caudra_storage::{
     StateDir,
     board::{Board, BoardCard, BoardError, BoardLane, CardEdit, LinkKind, NewCard, Placement},
+    commit_spool::CommitSpool,
     id::CaudraId,
-    sessions::SessionDatabase,
+    sessions::{SessionDatabase, private_sessions},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
+use tracing::warn;
 
 use super::{
     args::{bind, required_text},
@@ -43,6 +49,7 @@ const ID: &str = "id";
 const OPTIONS: &str = "options";
 const UNSAVED: &str = "board is unavailable: this session has no stored conversation";
 const REMOTE: &str = "board is unavailable in remote-workspace sessions";
+const NO_REPOSITORY: &str = "board is unavailable: cannot resolve repository";
 const BOTH_PLACEMENTS: &str = "board.move() accepts before or after, not both";
 const LANE_DESCRIPTION: &str = "Lane id or name, matched case-insensitively.";
 const CARD_PARAM: Param = Param::required(ID, Type::Str, "Card id from this repository's board.");
@@ -234,7 +241,9 @@ impl HostModule for BoardModule {
         };
         let cwd = ctx.permissions.project_cwd();
         Prepared::Later(Box::pin(async move {
-            let repository = smol::unblock(move || repository_key(&cwd)).await?;
+            let repository = smol::unblock(move || repository_key(&cwd))
+                .await
+                .map_err(|error| runtime(format!("{NO_REPOSITORY}: {error}")))?;
             let read_only = operation.read_only();
             let permission = if read_only {
                 Permission::none()
@@ -264,7 +273,7 @@ impl HostModule for BoardModule {
                             if stored.remote {
                                 return Err(runtime(REMOTE));
                             }
-                            operation.execute(&database, &repository, session)
+                            operation.execute(&database, &state, &repository, session)
                         })
                         .await
                         .map_err(|error| CallFailure::new(ToolFailure::Other, error.message))?;
@@ -283,13 +292,29 @@ impl HostModule for BoardModule {
     }
 }
 
-fn repository_key(cwd: &Path) -> Result<PathBuf, ScriptError> {
-    match gix::discover(cwd) {
-        Ok(repository) => repository.common_dir().canonicalize().map_err(runtime),
-        Err(error) if error.is_not_found() => cwd.canonicalize().map_err(runtime),
-        Err(error) => Err(runtime(format!(
-            "board is unavailable: cannot resolve repository: {error}"
-        ))),
+/// The key of the board `root` shows, as commit origins are keyed: the
+/// canonical git common directory of the repository `root` is in, shared by
+/// all its worktrees, else `root` itself, canonical, outside any repository.
+pub fn repository_key(root: &Path) -> io::Result<PathBuf> {
+    match gix::discover(root) {
+        Ok(repository) => repository.common_dir().canonicalize(),
+        Err(error) if error.is_not_found() => root.canonicalize(),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+/// The sessions a held private lease hides, but the calling one.
+fn hidden_sessions(state: &StateDir, session: CaudraId) -> Result<HashSet<CaudraId>, ScriptError> {
+    let mut hidden = private_sessions(state).map_err(runtime)?;
+    hidden.remove(&session);
+    Ok(hidden)
+}
+
+/// Stores the commits sessions made since the spool was last read. Reading
+/// the board goes on without them when the spool cannot be read.
+fn ingest_commits(database: &SessionDatabase, state: &StateDir) {
+    if let Err(error) = database.ingest_commit_spool(&CommitSpool::new(state)) {
+        warn!(%error, "could not store the commits waiting in the commit spool");
     }
 }
 
@@ -433,66 +458,80 @@ impl Operation {
     fn execute(
         self,
         database: &SessionDatabase,
+        state: &StateDir,
         repository: &Path,
         session: CaudraId,
     ) -> Result<Value, ScriptError> {
-        let board = database.board(repository).map_err(runtime)?;
-        let card = match self {
-            Self::List(options) => return list_value(&board, options),
+        let hidden = hidden_sessions(state, session)?;
+        let lanes = || {
+            database
+                .board(repository)
+                .map(|board| board.lanes)
+                .map_err(runtime)
+        };
+        let id = match self {
+            Self::List(options) => {
+                let board = database.read_board(repository).map_err(runtime)?;
+                return list_value(&board, options, &hidden);
+            }
             Self::Read(id) => {
-                let mut value = card_value(find_card(&board, id)?, &board.lanes);
+                ingest_commits(database, state);
+                let mut value = read_card(database, repository, id, &hidden)?;
                 let commits = database.card_commits(repository, id).map_err(runtime)?;
                 value["commits"] = commits
                     .iter()
+                    .filter(|(_, origin)| !hidden.contains(&origin.session))
                     .map(|(commit, origin)| json!({"commit": commit, "session": origin.session}))
                     .collect();
                 return Ok(value);
             }
-            Self::Create(options) => database.create_card(
-                repository,
-                NewCard {
+            Self::Create(options) => {
+                let lane = match options.lane.as_deref() {
+                    Some(lane) => Some(resolve_lane(&lanes()?, lane)?),
+                    None => None,
+                };
+                let card = NewCard {
                     title: options.title,
                     description: options.description,
                     labels: options.labels,
-                    lane: options
-                        .lane
-                        .as_deref()
-                        .map(|lane| resolve_lane(&board.lanes, lane))
-                        .transpose()?,
-                },
-            ),
-            Self::Update(id, options) => database.update_card(
-                repository,
-                id,
-                options.revision,
-                CardEdit {
+                    lane,
+                };
+                database.create_card(repository, card).map_err(runtime)?.id
+            }
+            Self::Update(id, options) => {
+                let edit = CardEdit {
                     title: options.title,
                     description: options.description,
                     labels: options.labels,
                     archived: options.archived,
-                },
-            ),
-            Self::Move(id, lane, placement) => database.move_card(
-                repository,
-                id,
-                resolve_lane(&board.lanes, &lane)?,
-                placement,
-            ),
+                    lane: None,
+                };
+                database
+                    .update_card(repository, id, options.revision, edit)
+                    .map_err(runtime)?;
+                id
+            }
+            Self::Move(id, lane, placement) => {
+                let lane = resolve_lane(&lanes()?, &lane)?;
+                database
+                    .move_card(repository, id, lane, placement)
+                    .map_err(runtime)?;
+                id
+            }
             Self::Link(id) => {
                 database
                     .link_card_session(repository, id, session, LinkKind::Agent)
                     .map_err(runtime)?;
-                return read_card(database, repository, id);
+                id
             }
             Self::Unlink(id) => {
                 database
                     .unlink_card_session(repository, id, session)
                     .map_err(runtime)?;
-                return read_card(database, repository, id);
+                id
             }
-        }
-        .map_err(runtime)?;
-        Ok(card_value(&card, &board.lanes))
+        };
+        read_card(database, repository, id, &hidden)
     }
 }
 
@@ -532,12 +571,17 @@ fn read_card(
     database: &SessionDatabase,
     repository: &Path,
     id: CaudraId,
+    hidden: &HashSet<CaudraId>,
 ) -> Result<Value, ScriptError> {
-    let board = database.board(repository).map_err(runtime)?;
-    Ok(card_value(find_card(&board, id)?, &board.lanes))
+    let board = database.read_board(repository).map_err(runtime)?;
+    Ok(card_value(find_card(&board, id)?, &board.lanes, hidden))
 }
 
-fn list_value(board: &Board, options: ListOptions) -> Result<Value, ScriptError> {
+fn list_value(
+    board: &Board,
+    options: ListOptions,
+    hidden: &HashSet<CaudraId>,
+) -> Result<Value, ScriptError> {
     let lane = options
         .lane
         .as_deref()
@@ -559,7 +603,7 @@ fn list_value(board: &Board, options: ListOptions) -> Result<Value, ScriptError>
                         || card.description.to_lowercase().contains(query)
                 })
         })
-        .map(|card| card_value(card, &board.lanes))
+        .map(|card| card_value(card, &board.lanes, hidden))
         .collect();
     let lanes: Vec<_> = board
         .lanes
@@ -569,10 +613,11 @@ fn list_value(board: &Board, options: ListOptions) -> Result<Value, ScriptError>
     Ok(json!({"lanes": lanes, "cards": cards}))
 }
 
-fn card_value(card: &BoardCard, lanes: &[BoardLane]) -> Value {
+fn card_value(card: &BoardCard, lanes: &[BoardLane], hidden: &HashSet<CaudraId>) -> Value {
     let sessions: Vec<_> = card
         .sessions
         .iter()
+        .filter(|link| !hidden.contains(&link.session))
         .map(|link| json!({"session": link.session, "how": link.how, "linkedAt": link.linked_at}))
         .collect();
     let refs: Vec<_> = card
@@ -604,8 +649,9 @@ mod tests {
     use caudra_storage::{
         StateDir,
         board::{CardRef, LinkKind, NewCard, RefKind},
+        commit_spool::{CommitSpool, SpoolEvent},
         id::{CaudraId, SessionRef},
-        sessions::SessionDatabase,
+        sessions::{SessionDatabase, SessionLease},
     };
     use serde_json::{Map, Value, json};
     use tempfile::TempDir;
@@ -669,15 +715,19 @@ mod tests {
             }
         }
 
+        fn state_dir(&self) -> StateDir {
+            StateDir::from_path(self.state.path().to_owned())
+        }
+
         fn database(&self) -> SessionDatabase {
-            SessionDatabase::open_state(&StateDir::from_path(self.state.path().to_owned())).unwrap()
+            SessionDatabase::open_state(&self.state_dir()).unwrap()
         }
 
         fn gateway(&self) -> Gateway {
             Gateway::new(
                 self.ctx.clone(),
                 vec![Arc::new(BoardModule {
-                    state: Some(StateDir::from_path(self.state.path().to_owned())),
+                    state: Some(self.state_dir()),
                     remote: false,
                 })],
             )
@@ -841,6 +891,48 @@ mod tests {
         assert_eq!(unlinked["sessions"][0]["session"], json!(other));
     }
 
+    #[test_case((); "private_lease")]
+    fn private_sessions_are_hidden_but_the_callers_own(_: ()) {
+        let fixture = Fixture::new(AgentMode::Build, PermissionMode::Yolo);
+        let hidden = seed(
+            fixture.state.path(),
+            &fixture.project.path().to_string_lossy(),
+            &[],
+        );
+        let id = fixture.card();
+        let database = fixture.database();
+        database
+            .link_card_session(fixture.project.path(), id, hidden, LinkKind::Manual)
+            .unwrap();
+        database
+            .record_commit_origin(fixture.project.path(), COMMIT_ID, hidden)
+            .unwrap();
+        let _lease = SessionLease::acquire_private(&fixture.state_dir(), hidden, true).unwrap();
+        let gateway = fixture.gateway();
+        let own = fixture.ctx.session_id.as_ref().unwrap().id();
+
+        let card = invoke(&gateway, LINK, vec![json!(id)]).unwrap();
+        let read = invoke(&gateway, READ, vec![json!(id)]).unwrap();
+
+        assert_eq!(card["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(card["sessions"][0]["session"], json!(own));
+        assert_eq!(read["sessions"], card["sessions"]);
+        assert_eq!(read["commits"], json!([]));
+    }
+
+    #[test_case((); "plan_mode_list")]
+    fn reads_never_make_the_default_lanes(_: ()) {
+        let fixture = Fixture::new(
+            AgentMode::Plan(PathBuf::from(PLAN_FILE)),
+            PermissionMode::Yolo,
+        );
+
+        let board = invoke(&fixture.gateway(), LIST, vec![]).unwrap();
+
+        assert_eq!(board, json!({"lanes": [], "cards": []}));
+        assert!(fixture.database().board_clocks().unwrap().is_empty());
+    }
+
     #[test_case((); "refs_and_session_commits")]
     fn read_includes_refs_and_derived_commits(_: ()) {
         let fixture = Fixture::new(AgentMode::Build, PermissionMode::Yolo);
@@ -857,8 +949,12 @@ mod tests {
                 },
             )
             .unwrap();
-        database
-            .record_commit_origin(fixture.project.path(), COMMIT_ID, session)
+        CommitSpool::new(&fixture.state_dir())
+            .write(&[SpoolEvent::Made {
+                session,
+                repository: fixture.project.path().to_owned(),
+                commit: COMMIT_ID.to_owned(),
+            }])
             .unwrap();
         let gateway = fixture.gateway();
         invoke(&gateway, LINK, vec![json!(id)]).unwrap();

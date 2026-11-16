@@ -15,6 +15,9 @@ const FNV_PRIME = 0x01000193
 const CHANGE_REQUEST_URL = /^\/(.+?)\/(?:-\/merge_requests|pulls?)\/(\d+)\/?$/
 /** `owner/repo#12`, or `#12` in the worktree's own repository. */
 const CHANGE_REQUEST_SHORT = /^(?:([^\s#]+\/[^\s#]+))?#(\d+)$/
+/** How many reads in a row may fail before the page waits for the next
+ * clock the stream tells, or for the stream to come back. */
+export const BOARD_READ_TRIES = 3
 
 /** Which cards a board shows. `session` keeps the cards linked to that
  * session, and `working` those linked to a session at work now. */
@@ -27,6 +30,13 @@ export interface BoardFilter {
 }
 
 export const NO_FILTER: BoardFilter = { query: "", labels: [], archived: false, session: null, working: false }
+
+/** Whether to read a board again: the stream told of a clock past the one
+ * read, no read is on its way, and fewer than {@link BOARD_READ_TRIES} reads
+ * failed since. */
+export function readAgain(told: number | undefined, read: number | undefined, reading: boolean, failures: number): boolean {
+  return told !== undefined && read !== undefined && told > read && !reading && failures < BOARD_READ_TRIES
+}
 
 /** The tone of `label`, the same for the same text wherever it shows. */
 export function labelTone(label: string): (typeof LABEL_TONES)[number] {

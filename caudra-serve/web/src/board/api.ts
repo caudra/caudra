@@ -38,7 +38,8 @@ export type Board = z.infer<typeof boardSchema>
 /** Where a lane or card goes among its siblings: at the end when neither is named. */
 export type Place = { before?: string; after?: string }
 export type NewCard = { title: string; description?: string; labels?: string[]; lane?: string }
-export type CardEdit = { title?: string; description?: string; labels?: string[]; archived?: boolean }
+/** The fields an edit replaces. `lane` moves the card to the end of that lane in the same change. */
+export type CardEdit = { title?: string; description?: string; labels?: string[]; archived?: boolean; lane?: string }
 export type BoardApi = ReturnType<typeof boardApi>
 
 /** The board of the worktree `client` serves. Every change answers the whole board. */

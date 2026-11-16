@@ -7,7 +7,7 @@ use http::StatusCode;
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::super::board::{BOTH_PLACES, NO_LANE_CHANGE};
+use super::super::board::BOTH_PLACES;
 use super::{
     Fixture, GIT_DIR, MODEL, ORIGIN_CWD, SECOND, TWO_LINES, TranscriptMessage, spool_made,
 };
@@ -176,6 +176,26 @@ fn cards_are_created_edited_moved_archived_and_deleted(_: ()) {
     assert!(board["clock"].as_u64() > start["clock"].as_u64());
 }
 
+#[test_case((); "lane")]
+fn an_edit_with_a_lane_moves_the_card_to_its_end_once(_: ()) {
+    let fixture = Fixture::new();
+    let todo = lane(&fixture.json(BOARD), TODO);
+    fixture.ok(CREATE_CARD, json!({"title": OTHER_TITLE, "lane": todo}));
+    let board = fixture.ok(CREATE_CARD, json!({"title": TITLE}));
+    let created = card(&board, TITLE).clone();
+
+    let board = fixture.ok(
+        UPDATE_CARD,
+        json!({"card": created["id"], "revision": created["revision"], "title": EDITED_TITLE, "lane": todo}),
+    );
+
+    assert_eq!(titles_in(&board, &todo), [OTHER_TITLE, EDITED_TITLE]);
+    assert_eq!(
+        card(&board, EDITED_TITLE)["revision"].as_u64(),
+        created["revision"].as_u64().map(|revision| revision + 1)
+    );
+}
+
 #[test_case((); "lanes")]
 fn lanes_are_created_renamed_moved_and_deleted_with_their_cards(_: ()) {
     let fixture = Fixture::new();
@@ -231,7 +251,8 @@ fn an_edit_against_an_older_revision_answers_the_current_card(_: ()) {
 }
 
 #[test_case(CREATE_LANE, json!({"name": NEW_LANE, "before": CaudraId::generate(), "after": CaudraId::generate()}), StatusCode::BAD_REQUEST, INVALID, Some(BOTH_PLACES); "both_places")]
-#[test_case(UPDATE_LANE, json!({"lane": CaudraId::generate()}), StatusCode::BAD_REQUEST, INVALID, Some(NO_LANE_CHANGE); "no_lane_change")]
+#[test_case(UPDATE_LANE, json!({"lane": CaudraId::generate()}), StatusCode::BAD_REQUEST, INVALID, None; "no_lane_change")]
+#[test_case(UPDATE_CARD, json!({"card": CaudraId::generate(), "revision": 1}), StatusCode::BAD_REQUEST, INVALID, None; "no_card_change")]
 #[test_case(CREATE_LANE, json!({"name": " "}), StatusCode::BAD_REQUEST, INVALID, None; "unnamed_lane")]
 #[test_case(CREATE_CARD, json!({"title": ""}), StatusCode::BAD_REQUEST, INVALID, None; "untitled_card")]
 #[test_case(DELETE_CARD, json!({"card": CaudraId::generate()}), StatusCode::NOT_FOUND, NOT_FOUND, None; "unknown_card")]

@@ -60,6 +60,8 @@ pub const SESSION_HISTORY_READS_OPTION: &str = "allow_session_history_reads";
 
 /// The custom resource kind naming the project whose stored session history a call reads.
 pub const SESSION_HISTORY_RESOURCE: &str = "session_history";
+
+/// The custom resource kind naming the repository whose board a call changes.
 pub const BOARD_RESOURCE: &str = "board";
 const BOARD_WRITES_OPTION: &str = "allow_board_writes";
 

@@ -65,6 +65,9 @@ export interface StatusState {
   statusLive: boolean
   /** The clock each board last told on this stream, by {@link boardKey}. */
   boardClocks: Record<string, number>
+  /** The session clock each node last told, which moves as its sessions are
+   * saved, renamed or deleted. */
+  sessionClocks: Record<NodeId, number>
   /** Follows the event stream, reconnecting with backoff, until
    * `stopEvents`. */
   followEvents: () => void
@@ -160,6 +163,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       } else if (event.kind === SESSIONS_EVENT) {
         if (clocks.get(event.node) === event.clock) return
         clocks.set(event.node, event.clock)
+        set({ sessionClocks: { ...get().sessionClocks, [event.node]: event.clock } })
         get().hearSessions(event.node)
       } else if (event.kind === TERMINALS_EVENT) {
         get().hearTerminals(event.node, event.terminals)
@@ -239,6 +243,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       statuses: {},
       statusLive: false,
       boardClocks: {},
+      sessionClocks: {},
       followEvents,
       stopEvents: () => {
         following?.abort()

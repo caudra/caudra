@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import { ActivityIcon, ArchiveIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
+import { UNTITLED } from "@/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -168,8 +169,6 @@ function FilterBar({ board, filter, setFilter }: { board: Board; filter: BoardFi
     {filtering(filter) && <Button variant="ghost" size="xs" className="rounded-sm" onClick={() => setFilter(NO_FILTER)}>Clear filters</Button>}
   </div>
 }
-
-const UNTITLED = "Untitled session"
 
 /** Picks the session whose cards the board shows, among those linked to any card. */
 function SessionFilter({ board, filter, setFilter }: { board: Board; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {

@@ -63,8 +63,8 @@ const FIRST_LANE: &str =
     "SELECT id FROM board_lanes WHERE repository = ?1 ORDER BY position, id LIMIT 1";
 const INSERT_LANE: &str =
     "INSERT INTO board_lanes (id, repository, name, position, done) VALUES (?1, ?2, ?3, ?4, ?5)";
-const RENAME_LANE: &str = "UPDATE board_lanes SET name = ?3 WHERE repository = ?1 AND id = ?2";
-const SET_LANE_DONE: &str = "UPDATE board_lanes SET done = ?3 WHERE repository = ?1 AND id = ?2";
+const UPDATE_LANE: &str = "UPDATE board_lanes SET name = coalesce(?3, name), \
+     done = coalesce(?4, done) WHERE repository = ?1 AND id = ?2";
 const MOVE_LANE: &str = "UPDATE board_lanes SET position = ?3 WHERE repository = ?1 AND id = ?2";
 const DELETE_LANE: &str = "DELETE FROM board_lanes WHERE repository = ?1 AND id = ?2";
 const LANE_CARDS: &str = "SELECT id FROM board_cards WHERE lane_id = ?1 ORDER BY position, id";
@@ -90,7 +90,7 @@ const SELECT_SESSION_CARDS: &str = concat!(
     "SELECT ",
     card_columns!(),
     " FROM board_card_sessions AS link JOIN board_cards AS card ON card.id = link.card_id \
-     WHERE link.session_id = ?1 ORDER BY link.linked_at, card.id"
+     WHERE link.session_id = ?1 AND card.repository = ?2 ORDER BY link.linked_at, card.id"
 );
 const HAS_CARD: &str =
     "SELECT EXISTS (SELECT 1 FROM board_cards WHERE repository = ?1 AND id = ?2)";
@@ -100,6 +100,7 @@ const INSERT_CARD: &str = "INSERT INTO board_cards (id, repository, lane_id, pos
 const UPDATE_CARD: &str = "UPDATE board_cards SET title = coalesce(?3, title), \
      description = coalesce(?4, description), labels = coalesce(?5, labels), \
      archived_at = CASE ?6 WHEN 1 THEN coalesce(archived_at, ?7) WHEN 0 THEN NULL ELSE archived_at END, \
+     lane_id = coalesce(?8, lane_id), position = coalesce(?9, position), \
      revision = revision + 1, updated_at = ?7 WHERE repository = ?1 AND id = ?2";
 const MOVE_CARD: &str = "UPDATE board_cards SET lane_id = ?3, position = ?4, \
      revision = revision + 1, updated_at = ?5 WHERE repository = ?1 AND id = ?2";
@@ -324,6 +325,15 @@ pub struct CardEdit {
     pub description: Option<String>,
     pub labels: Option<Vec<String>>,
     pub archived: Option<bool>,
+    /// Moves the card to the end of this lane, unless it is already there.
+    pub lane: Option<CaudraId>,
+}
+
+/// The fields a lane edit replaces; `None` keeps a field as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaneEdit {
+    pub name: Option<String>,
+    pub done: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -354,6 +364,8 @@ pub enum BoardError {
     EmptyName,
     #[error("a card needs a title")]
     EmptyTitle,
+    #[error("an edit needs at least one field to change")]
+    EmptyEdit,
     #[error("{0:?} is not a full commit id: expected 40 or 64 lowercase hex digits")]
     InvalidCommit(String),
     #[error("a {0} reference needs a value")]
@@ -379,33 +391,39 @@ struct Siblings {
 impl SessionDatabase {
     /// The repository's board, made with the default lanes the first time.
     pub fn board(&self, repository: &Path) -> Result<Board, BoardError> {
-        let repository = repository.to_string_lossy();
+        let key = repository.to_string_lossy();
         let connection = self.connection();
-        if !connection.query_row(HAS_LANES, [&repository], |row| row.get::<_, bool>(0))? {
+        if !connection.query_row(HAS_LANES, [&key], |row| row.get::<_, bool>(0))? {
             let transaction =
                 Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-            if ensure_lanes(&transaction, &repository)? {
-                transaction.execute(BUMP_CLOCK, [&repository])?;
+            if ensure_lanes(&transaction, &key)? {
+                transaction.execute(BUMP_CLOCK, [&key])?;
             }
             transaction.commit()?;
         }
-        let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
-        let board = Board {
-            lanes: collect(&transaction, SELECT_LANES, [&repository], lane_from_row)?,
-            cards: read_cards(
-                &transaction,
-                SELECT_BOARD_CARDS,
-                [&repository],
-                BOARD_EXTRAS,
-                &repository,
-            )?
-            .into_iter()
-            .map(|(_, card)| card)
-            .collect(),
-            clock: clock(&transaction, &repository)?,
-        };
-        transaction.commit()?;
-        Ok(board)
+        self.read_board(repository)
+    }
+
+    /// The repository's board as stored, without lanes if it was never
+    /// opened. Unlike [`Self::board`], it writes nothing.
+    pub fn read_board(&self, repository: &Path) -> Result<Board, BoardError> {
+        let repository = repository.to_string_lossy();
+        read(self.connection(), |connection| {
+            Ok(Board {
+                lanes: collect(connection, SELECT_LANES, [&repository], lane_from_row)?,
+                cards: read_cards(
+                    connection,
+                    SELECT_BOARD_CARDS,
+                    [&repository],
+                    BOARD_EXTRAS,
+                    &repository,
+                )?
+                .into_iter()
+                .map(|(_, card)| card)
+                .collect(),
+                clock: clock(connection, &repository)?,
+            })
+        })
     }
 
     /// How many writes the repository's board has seen; 0 for none.
@@ -446,23 +464,31 @@ impl SessionDatabase {
         })
     }
 
-    pub fn rename_lane(
+    pub fn update_lane(
         &self,
         repository: &Path,
         lane: CaudraId,
-        name: &str,
+        edit: LaneEdit,
     ) -> Result<BoardLane, BoardError> {
-        let name = required(name, BoardError::EmptyName)?;
-        self.update_lane(repository, lane, RENAME_LANE, &name)
-    }
-
-    pub fn set_lane_done(
-        &self,
-        repository: &Path,
-        lane: CaudraId,
-        done: bool,
-    ) -> Result<BoardLane, BoardError> {
-        self.update_lane(repository, lane, SET_LANE_DONE, &done)
+        if edit == LaneEdit::default() {
+            return Err(BoardError::EmptyEdit);
+        }
+        let name = edit
+            .name
+            .as_deref()
+            .map(|name| required(name, BoardError::EmptyName))
+            .transpose()?;
+        let repository = repository.to_string_lossy();
+        write(self.connection(), &repository, |connection| {
+            let updated = connection.execute(
+                UPDATE_LANE,
+                params![repository, lane.as_bytes().as_slice(), name, edit.done],
+            )?;
+            if updated == 0 {
+                return Err(BoardError::LaneNotFound(lane));
+            }
+            find_lane(connection, &repository, lane)
+        })
     }
 
     pub fn move_lane(
@@ -577,7 +603,8 @@ impl SessionDatabase {
     }
 
     /// Applies `edit` if the card is still at `expected_revision`, and
-    /// refuses it with the current card otherwise.
+    /// refuses it with the current card otherwise. The edit and any move it
+    /// makes raise the revision once.
     pub fn update_card(
         &self,
         repository: &Path,
@@ -585,6 +612,9 @@ impl SessionDatabase {
         expected_revision: u64,
         edit: CardEdit,
     ) -> Result<BoardCard, BoardError> {
+        if edit == CardEdit::default() {
+            return Err(BoardError::EmptyEdit);
+        }
         let title = edit
             .title
             .as_deref()
@@ -600,6 +630,19 @@ impl SessionDatabase {
                     current: Box::new(current),
                 });
             }
+            let destination = edit.lane.filter(|&lane| lane != current.lane);
+            let position = destination
+                .map(|lane| {
+                    find_lane(connection, &repository, lane)?;
+                    place(
+                        connection,
+                        &CARD_SIBLINGS,
+                        &lane.as_bytes().as_slice(),
+                        card,
+                        Placement::End,
+                    )
+                })
+                .transpose()?;
             connection.execute(
                 UPDATE_CARD,
                 params![
@@ -609,7 +652,9 @@ impl SessionDatabase {
                     edit.description,
                     labels,
                     edit.archived,
-                    now(UPDATED_AT_FIELD)?
+                    now(UPDATED_AT_FIELD)?,
+                    destination.as_ref().map(|lane| lane.as_bytes().as_slice()),
+                    position
                 ],
             )?;
             find_card(connection, &repository, card)
@@ -748,21 +793,28 @@ impl SessionDatabase {
         })
     }
 
-    /// The cards linked to `session`, each with its repository, oldest link
-    /// first.
-    pub fn session_cards(&self, session: CaudraId) -> Result<Vec<(String, BoardCard)>, BoardError> {
+    /// The repository's cards linked to `session`, oldest link first, with
+    /// the clock its board had when they were read.
+    pub fn session_cards(
+        &self,
+        repository: &Path,
+        session: CaudraId,
+    ) -> Result<(Vec<BoardCard>, u64), BoardError> {
+        let repository = repository.to_string_lossy();
         let session = session.as_bytes().as_slice();
-        let transaction =
-            Transaction::new_unchecked(self.connection(), TransactionBehavior::Deferred)?;
-        let cards = read_cards(
-            &transaction,
-            SELECT_SESSION_CARDS,
-            [session],
-            SESSION_EXTRAS,
-            &session,
-        )?;
-        transaction.commit()?;
-        Ok(cards)
+        read(self.connection(), |connection| {
+            let cards = read_cards(
+                connection,
+                SELECT_SESSION_CARDS,
+                params![session, repository],
+                SESSION_EXTRAS,
+                &session,
+            )?;
+            Ok((
+                cards.into_iter().map(|(_, card)| card).collect(),
+                clock(connection, &repository)?,
+            ))
+        })
     }
 
     /// The commits the card's linked sessions made in the repository, each
@@ -793,48 +845,32 @@ impl SessionDatabase {
     }
 
     /// The repository's cards that pin `commit` or are linked to the session
-    /// that made it, a card once for each way.
+    /// that made it, a card once for each way, with the clock its board had
+    /// when they were read.
     pub fn commit_cards(
         &self,
         repository: &Path,
         commit: &str,
-    ) -> Result<Vec<CommitCard>, BoardError> {
-        Ok(collect(
-            self.connection(),
-            COMMIT_CARDS,
-            params![
-                repository.to_string_lossy(),
-                commit,
-                RefKind::Commit.as_str()
-            ],
-            |row| {
-                Ok(CommitCard {
-                    card: id_from_row(row, 0)?,
-                    title: row.get(1)?,
-                    session: row
-                        .get::<_, Option<Vec<u8>>>(2)?
-                        .is_some()
-                        .then(|| id_from_row(row, 2))
-                        .transpose()?,
-                })
-            },
-        )?)
-    }
-
-    fn update_lane(
-        &self,
-        repository: &Path,
-        lane: CaudraId,
-        sql: &str,
-        value: &dyn ToSql,
-    ) -> Result<BoardLane, BoardError> {
+    ) -> Result<(Vec<CommitCard>, u64), BoardError> {
         let repository = repository.to_string_lossy();
-        write(self.connection(), &repository, |connection| {
-            if connection.execute(sql, params![repository, lane.as_bytes().as_slice(), value])? == 0
-            {
-                return Err(BoardError::LaneNotFound(lane));
-            }
-            find_lane(connection, &repository, lane)
+        read(self.connection(), |connection| {
+            let cards = collect(
+                connection,
+                COMMIT_CARDS,
+                params![repository, commit, RefKind::Commit.as_str()],
+                |row| {
+                    Ok(CommitCard {
+                        card: id_from_row(row, 0)?,
+                        title: row.get(1)?,
+                        session: row
+                            .get::<_, Option<Vec<u8>>>(2)?
+                            .is_some()
+                            .then(|| id_from_row(row, 2))
+                            .transpose()?,
+                    })
+                },
+            )?;
+            Ok((cards, clock(connection, &repository)?))
         })
     }
 }
@@ -871,6 +907,17 @@ fn write<T>(
     ensure_lanes(&transaction, repository)?;
     let value = change(&transaction)?;
     transaction.execute(BUMP_CLOCK, [repository])?;
+    transaction.commit()?;
+    Ok(value)
+}
+
+/// Runs `query` in one deferred transaction, so what it reads is consistent.
+fn read<T>(
+    connection: &Connection,
+    query: impl FnOnce(&Connection) -> Result<T, BoardError>,
+) -> Result<T, BoardError> {
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
+    let value = query(&transaction)?;
     transaction.commit()?;
     Ok(value)
 }
@@ -1257,6 +1304,8 @@ mod tests {
     const LANES_ONCE: &str = "the default lanes must be made once";
     const CARD_ORDER: &str = "cards must sit where they were placed";
     const MOVE_BUMPS_REVISION: &str = "a move must bump the card's revision";
+    const EDIT_BUMPS_REVISION_ONCE: &str = "an edit that moves a card must bump its revision once";
+    const READ_WRITES_NOTHING: &str = "reading a board must not make its default lanes";
     const STALE_RETURNS_CURRENT: &str = "a stale edit must return the card as it is";
     const CASCADE: &str = "deleting a session must remove its links and keep the card";
     const FIRST_LINK_WINS: &str = "a link must keep how it was first made";
@@ -1301,6 +1350,13 @@ mod tests {
 
     fn card(database: &SessionDatabase, title: &str) -> BoardCard {
         card_in(database, title, None)
+    }
+
+    fn retitled() -> CardEdit {
+        CardEdit {
+            title: Some(SECOND.to_owned()),
+            ..CardEdit::default()
+        }
     }
 
     fn lane(database: &SessionDatabase, index: usize) -> CaudraId {
@@ -1518,6 +1574,89 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_with_a_lane_moves_the_card_to_its_end_in_one_revision() {
+        let (_temp, database) = open();
+        let todo = lane(&database, 1);
+        card_in(&database, FIRST, Some(todo));
+        let created = card(&database, THIRD);
+        let clock = database.board_clock(repository()).unwrap();
+
+        let edited = database
+            .update_card(
+                repository(),
+                created.id,
+                created.revision,
+                CardEdit {
+                    lane: Some(todo),
+                    ..retitled()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(titles(&database, todo), [FIRST, SECOND], "{CARD_ORDER}");
+        assert_eq!(
+            edited.revision,
+            created.revision + 1,
+            "{EDIT_BUMPS_REVISION_ONCE}"
+        );
+        assert_eq!(
+            database.board_clock(repository()).unwrap(),
+            clock + 1,
+            "{CLOCK_TICKS}"
+        );
+    }
+
+    #[test_case(true ; "card")]
+    #[test_case(false ; "lane")]
+    fn an_empty_edit_is_refused_and_changes_nothing(card_edit: bool) {
+        let (_temp, database) = open();
+        let created = card(&database, FIRST);
+        let before = database.board(repository()).unwrap();
+
+        let error = if card_edit {
+            database
+                .update_card(
+                    repository(),
+                    created.id,
+                    created.revision,
+                    CardEdit::default(),
+                )
+                .unwrap_err()
+        } else {
+            database
+                .update_lane(repository(), created.lane, LaneEdit::default())
+                .unwrap_err()
+        };
+
+        assert!(matches!(error, BoardError::EmptyEdit), "{error}");
+        assert_eq!(
+            database.board(repository()).unwrap(),
+            before,
+            "{FAILED_WRITE_KEEPS_CLOCK}"
+        );
+    }
+
+    #[test]
+    fn reading_a_board_never_opened_writes_nothing() {
+        let (_temp, database) = open();
+
+        let board = database.read_board(repository()).unwrap();
+
+        assert_eq!(
+            board,
+            Board {
+                lanes: Vec::new(),
+                cards: Vec::new(),
+                clock: 0,
+            }
+        );
+        assert!(
+            database.board_clocks().unwrap().is_empty(),
+            "{READ_WRITES_NOTHING}"
+        );
+    }
+
+    #[test]
     fn an_edit_trims_its_fields_and_archives_until_restored() {
         let (_temp, database) = open();
         let created = card(&database, FIRST);
@@ -1537,6 +1676,7 @@ mod tests {
                         OTHER_LABEL.to_owned(),
                     ]),
                     archived: Some(true),
+                    lane: None,
                 },
             )
             .unwrap();
@@ -1598,17 +1738,37 @@ mod tests {
             .move_lane(repository(), created.id, Placement::End)
             .unwrap();
         let renamed = database
-            .rename_lane(repository(), created.id, &format!("{BLANK}{RENAMED}"))
+            .update_lane(
+                repository(),
+                created.id,
+                LaneEdit {
+                    name: Some(format!("{BLANK}{RENAMED}")),
+                    done: None,
+                },
+            )
             .unwrap();
         let done = database
-            .set_lane_done(repository(), created.id, true)
+            .update_lane(
+                repository(),
+                created.id,
+                LaneEdit {
+                    name: None,
+                    done: Some(true),
+                },
+            )
             .unwrap();
 
         assert_eq!(
             database.board(repository()).unwrap().lanes.last(),
             Some(&done)
         );
-        assert_eq!(renamed.name, RENAMED);
+        assert_eq!(
+            renamed,
+            BoardLane {
+                done: false,
+                ..done.clone()
+            }
+        );
         assert_eq!(
             done,
             BoardLane {
@@ -1733,7 +1893,7 @@ mod tests {
     }
 
     #[test]
-    fn session_cards_lists_the_linked_cards_of_every_repository() {
+    fn session_cards_lists_the_linked_cards_of_one_repository_with_its_clock() {
         let (_temp, mut database) = open();
         let linked = session(&mut database);
         let here = card(&database, FIRST);
@@ -1759,20 +1919,16 @@ mod tests {
             )
             .unwrap();
 
-        let mut cards = database.session_cards(linked.id).unwrap();
-        cards.sort_by(|left, right| left.0.cmp(&right.0));
+        let (cards, clock) = database.session_cards(repository(), linked.id).unwrap();
 
         assert_eq!(
             cards
                 .iter()
-                .map(|(repository, card)| (
-                    repository.as_str(),
-                    card.title.as_str(),
-                    card.sessions.len()
-                ))
+                .map(|card| (card.title.as_str(), card.sessions.len()))
                 .collect::<Vec<_>>(),
-            [(OTHER_REPOSITORY, THIRD, 1), (REPOSITORY, FIRST, 1)]
+            [(FIRST, 1)]
         );
+        assert_eq!(clock, database.board_clock(repository()).unwrap());
     }
 
     #[test]
@@ -1860,7 +2016,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut cards = database.commit_cards(repository(), COMMIT).unwrap();
+        let (mut cards, clock) = database.commit_cards(repository(), COMMIT).unwrap();
         cards.sort_by(|left, right| left.title.cmp(&right.title));
 
         assert_eq!(
@@ -1870,10 +2026,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(FIRST, None), (SECOND, Some(maker.id))]
         );
+        assert_eq!(clock, database.board_clock(repository()).unwrap());
         assert!(
             database
                 .commit_cards(repository(), OTHER_COMMIT)
                 .unwrap()
+                .0
                 .is_empty()
         );
     }
@@ -1975,11 +2133,14 @@ mod tests {
             .unwrap();
         assert_ticked(&database, &mut expected);
         database
-            .rename_lane(repository(), created.id, RENAMED)
-            .unwrap();
-        assert_ticked(&database, &mut expected);
-        database
-            .set_lane_done(repository(), created.id, true)
+            .update_lane(
+                repository(),
+                created.id,
+                LaneEdit {
+                    name: Some(RENAMED.to_owned()),
+                    done: Some(true),
+                },
+            )
             .unwrap();
         assert_ticked(&database, &mut expected);
         database
@@ -1989,7 +2150,7 @@ mod tests {
         let card = card(&database, FIRST);
         assert_ticked(&database, &mut expected);
         let edited = database
-            .update_card(repository(), card.id, card.revision, CardEdit::default())
+            .update_card(repository(), card.id, card.revision, retitled())
             .unwrap();
         assert_ticked(&database, &mut expected);
         database
@@ -2013,7 +2174,7 @@ mod tests {
             .unwrap();
         assert_ticked(&database, &mut expected);
         database
-            .update_card(repository(), card.id, edited.revision, CardEdit::default())
+            .update_card(repository(), card.id, edited.revision, retitled())
             .unwrap_err();
         assert_eq!(
             database.board_clock(repository()).unwrap(),
@@ -2034,15 +2195,14 @@ mod tests {
         );
     }
 
-    #[test_case(|database, repository, card, _| database.update_card(repository, card, ANY_REVISION, CardEdit::default()).map(drop) ; "update_card")]
+    #[test_case(|database, repository, card, _| database.update_card(repository, card, ANY_REVISION, retitled()).map(drop) ; "update_card")]
     #[test_case(|database, repository, card, lane| database.move_card(repository, card, lane, Placement::End).map(drop) ; "move_card")]
     #[test_case(|database, repository, card, _| database.delete_card(repository, card) ; "delete_card")]
     #[test_case(|database, repository, card, _| database.link_card_session(repository, card, CaudraId::generate(), LinkKind::Manual) ; "link_card_session")]
     #[test_case(|database, repository, card, _| database.unlink_card_session(repository, card, CaudraId::generate()) ; "unlink_card_session")]
     #[test_case(|database, repository, card, _| database.add_card_ref(repository, card, CardRef { kind: RefKind::Branch, value: BRANCH.to_owned() }) ; "add_card_ref")]
     #[test_case(|database, repository, card, _| database.card_commits(repository, card).map(drop) ; "card_commits")]
-    #[test_case(|database, repository, _, lane| database.rename_lane(repository, lane, RENAMED).map(drop) ; "rename_lane")]
-    #[test_case(|database, repository, _, lane| database.set_lane_done(repository, lane, true).map(drop) ; "set_lane_done")]
+    #[test_case(|database, repository, _, lane| database.update_lane(repository, lane, LaneEdit { name: Some(RENAMED.to_owned()), done: Some(true) }).map(drop) ; "update_lane")]
     #[test_case(|database, repository, _, lane| database.move_lane(repository, lane, Placement::End).map(drop) ; "move_lane")]
     #[test_case(|database, repository, _, lane| database.delete_lane(repository, lane, None) ; "delete_lane")]
     #[test_case(|database, repository, _, lane| database.create_card(repository, NewCard { title: FIRST.to_owned(), lane: Some(lane), ..NewCard::default() }).map(drop) ; "create_card_in_its_lane")]

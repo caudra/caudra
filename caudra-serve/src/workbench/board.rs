@@ -9,12 +9,12 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
+use caudra_agent::code::board::repository_key;
 use caudra_files::fs::confined::Root;
 use caudra_files::scm::ops;
-use caudra_files::scm::repo::Repo;
 use caudra_storage::board::{
-    Board, BoardCard, BoardError, BoardLane, CardEdit, CardRef, CardSession, LinkKind, NewCard,
-    Placement, RefKind,
+    Board, BoardCard, BoardError, BoardLane, CardEdit, CardRef, CardSession, LaneEdit, LinkKind,
+    NewCard, Placement, RefKind,
 };
 use caudra_storage::commit_spool::CommitSpool;
 use caudra_storage::id::CaudraId;
@@ -28,7 +28,6 @@ use crate::node::NodeState;
 use crate::sessions::SessionVisibility;
 
 pub(super) const BOTH_PLACES: &str = "Place it before one sibling or after one, not both";
-pub(super) const NO_LANE_CHANGE: &str = "Give the lane a new name or done state";
 
 /// Why a board request was refused, for the page to act on.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -96,6 +95,7 @@ impl BoardRefusal {
             BoardError::DestinationIsDeleted(_)
             | BoardError::EmptyName
             | BoardError::EmptyTitle
+            | BoardError::EmptyEdit
             | BoardError::InvalidCommit(_)
             | BoardError::EmptyRef(_) => Self::invalid(message),
             BoardError::Storage(error) => {
@@ -308,6 +308,9 @@ pub(super) struct CardUpdate {
     labels: Option<Vec<String>>,
     #[serde(default)]
     archived: Option<bool>,
+    /// Moves the card to the end of this lane in the same change.
+    #[serde(default)]
+    lane: Option<CaudraId>,
 }
 
 #[derive(Deserialize)]
@@ -416,7 +419,8 @@ impl Scope {
         let internal = |error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error);
         Ok(Self {
             database: SessionDatabase::open_state(&node.state_dir).map_err(internal)?,
-            repository: repository(root),
+            repository: repository_key(root.path())
+                .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?,
             visible: node
                 .host
                 .session_visibility()
@@ -444,12 +448,12 @@ impl Scope {
         }
     }
 
-    fn cards(&self, cards: Vec<CardSummary>) -> Result<CardsReply, BoardError> {
-        Ok(CardsReply {
+    fn cards(&self, cards: Vec<CardSummary>, clock: u64) -> CardsReply {
+        CardsReply {
             repository: self.repository.to_string_lossy().into_owned(),
-            clock: self.database.board_clock(&self.repository)?,
+            clock,
             cards,
-        })
+        }
     }
 
     fn board(&self) -> Result<BoardReply, BoardError> {
@@ -468,14 +472,6 @@ impl Scope {
                 .collect(),
         })
     }
-}
-
-/// The key of the board `root` shows: the canonical common directory of the
-/// repository it is in, else `root` itself, as commit origins are keyed.
-fn repository(root: &Root) -> PathBuf {
-    Repo::discover(root.path())
-        .and_then(|repo| repo.common_dir())
-        .unwrap_or_else(|_| root.path().to_path_buf())
 }
 
 /// Answers what `work` reads of the board of worktree `id`. A board lives in
@@ -534,21 +530,15 @@ pub(super) async fn update_lane(
     Path(id): Path<String>,
     Json(request): Json<LaneUpdate>,
 ) -> Result<Json<BoardReply>, BoardRefusal> {
-    if request.name.is_none() && request.done.is_none() {
-        return Err(BoardRefusal::invalid(NO_LANE_CHANGE));
-    }
     on_board(state, id, move |scope| {
-        if let Some(name) = &request.name {
-            scope
-                .database
-                .rename_lane(&scope.repository, request.lane, name)?;
-        }
-        if let Some(done) = request.done {
-            scope
-                .database
-                .set_lane_done(&scope.repository, request.lane, done)?;
-        }
-        Ok(())
+        let edit = LaneEdit {
+            name: request.name,
+            done: request.done,
+        };
+        scope
+            .database
+            .update_lane(&scope.repository, request.lane, edit)
+            .map(drop)
     })
     .await
 }
@@ -612,6 +602,7 @@ pub(super) async fn update_card(
             description: request.description,
             labels: request.labels,
             archived: request.archived,
+            lane: request.lane,
         };
         scope
             .database
@@ -745,15 +736,10 @@ pub(super) async fn session_cards(
 ) -> Result<Json<CardsReply>, BoardRefusal> {
     in_scope(state, id, move |scope| {
         scope.shown(query.session)?;
-        let repository = scope.repository.to_string_lossy();
-        let cards = scope
+        let (cards, clock) = scope
             .database
-            .session_cards(query.session)?
-            .into_iter()
-            .filter(|(of, _)| *of == repository)
-            .map(|(_, card)| card.into())
-            .collect();
-        scope.cards(cards)
+            .session_cards(&scope.repository, query.session)?;
+        Ok(scope.cards(cards.into_iter().map(CardSummary::from).collect(), clock))
     })
     .await
 }
@@ -768,11 +754,11 @@ pub(super) async fn commit_cards(
     ops::checked_id(&query.commit).map_err(ApiError::from)?;
     in_scope(state, id, move |scope| {
         scope.ingest_commits();
-        let mut cards: Vec<CardSummary> = Vec::new();
-        for found in scope
+        let (found_cards, clock) = scope
             .database
-            .commit_cards(&scope.repository, &query.commit)?
-        {
+            .commit_cards(&scope.repository, &query.commit)?;
+        let mut cards: Vec<CardSummary> = Vec::new();
+        for found in found_cards {
             if found
                 .session
                 .is_some_and(|session| !scope.visible.contains(session))
@@ -789,7 +775,7 @@ pub(super) async fn commit_cards(
                 }),
             }
         }
-        scope.cards(cards)
+        Ok(scope.cards(cards, clock))
     })
     .await
 }

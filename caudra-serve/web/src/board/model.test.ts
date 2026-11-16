@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { Board, BoardCard } from "./api"
-import { boardLabels, boardSessions, cardDraft, changeRequestRef, dropPlace, filtering, LABEL_TONES, labelTone, movedCard, movedLane, NO_FILTER, shows, stepPlace, withLabel } from "./model"
+import { BOARD_READ_TRIES, boardLabels, boardSessions, cardDraft, changeRequestRef, dropPlace, filtering, LABEL_TONES, labelTone, movedCard, movedLane, NO_FILTER, readAgain, shows, stepPlace, withLabel } from "./model"
 
 const TODO = "todo"
 const DONE = "done"
@@ -166,5 +166,22 @@ describe("changeRequestRef", () => {
 
   test("a short reference needs the worktree's remote", () => {
     expect(changeRequestRef("#9")).toBeNull()
+  })
+})
+
+describe("reading a board again", () => {
+  const READ = 4
+  const LATER = 5
+
+  test.each([
+    ["the stream told of a later clock", LATER, READ, false, 0, true],
+    ["a read finished still behind", LATER, READ, false, BOARD_READ_TRIES - 1, true],
+    ["the board was read at the told clock", READ, READ, false, 0, false],
+    ["the stream told of no clock yet", undefined, READ, false, 0, false],
+    ["nothing was read yet", LATER, undefined, false, 0, false],
+    ["a read is on its way", LATER, READ, true, 0, false],
+    ["every try failed", LATER, READ, false, BOARD_READ_TRIES, false],
+  ] as const)("%s", (_, told, read, reading, failures, expected) => {
+    expect(readAgain(told, read, reading, failures)).toBe(expected)
   })
 })

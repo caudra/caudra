@@ -97,7 +97,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
       state.resume()
       state.followEvents()
     }
-    if (state.statuses !== previous.statuses || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
+    if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
       store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })

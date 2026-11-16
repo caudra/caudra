@@ -18,6 +18,9 @@ import { LabelChip } from "./lane"
 import { withLabel } from "./model"
 
 type Draft = { title: string; description: string; labels: string[]; lane: string }
+/** What a conflict holds back until the user picks a version: saving the
+ * draft, or archiving or restoring the card. */
+type Pending = { kind: "save" } | { kind: "archive"; archived: boolean }
 
 function draftOf(card: BoardCard): Draft {
   return { title: card.title, description: card.description, labels: card.labels, lane: card.lane }
@@ -36,54 +39,65 @@ type CardDialogProps = {
   close: () => void
 }
 
-/** Edits a card. An edit refused because the card changed meanwhile keeps the
- * draft and shows the newer card, to take theirs or save over it. Links apply
- * at once, apart from the draft. */
+/** Edits a card. A change refused because the card changed meanwhile keeps
+ * the draft and shows the newer card, to take theirs or make the change
+ * again over it. Links apply at once, apart from the draft. */
 export function CardDialog({ card, board, api, client, tree, apply, remove, start, close }: CardDialogProps) {
   const [base, setBase] = useState(card)
   const [draft, setDraft] = useState(() => draftOf(card))
-  const [newer, setNewer] = useState<BoardCard | null>(null)
+  const [conflict, setConflict] = useState<{ newer: BoardCard; pending: Pending } | null>(null)
   const [label, setLabel] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const returnFocus = useFocusReturn(true)
   const archived = base.archivedAt !== null
   const edit = (fields: Partial<Draft>) => setDraft(current => ({ ...current, ...fields }))
-  const run = (change: () => Promise<Board>) => {
+  /** Makes `pending` against `against`, the card as last read. */
+  const run = (pending: Pending, against: BoardCard, mine: Draft = draft) => {
     if (busy) return
     setBusy(true)
     setError(null)
-    change().then(board => { apply(board); close() }, (failure: unknown) => {
-      const current = staleCard(failure)
-      if (current) setNewer(current)
+    const change = pending.kind === "archive"
+      ? api.updateCard(card.id, against.revision, { archived: pending.archived })
+      : api.updateCard(card.id, against.revision, {
+        title: mine.title, description: mine.description, labels: withLabel(mine.labels, label),
+        lane: mine.lane === against.lane ? undefined : mine.lane,
+      })
+    change.then(board => { apply(board); close() }, (failure: unknown) => {
+      const newer = staleCard(failure)
+      if (newer) setConflict({ newer, pending })
       else setError(errorMessage(failure))
     }).finally(() => setBusy(false))
   }
-  const save = (against: BoardCard) => run(async () => {
-    const board = await api.updateCard(card.id, against.revision, { title: draft.title, description: draft.description, labels: withLabel(draft.labels, label) })
-    return draft.lane === against.lane ? board : api.moveCard(card.id, draft.lane, {})
-  })
-  const takeTheirs = (current: BoardCard) => { setBase(current); setDraft(draftOf(current)); setNewer(null) }
-  const keepMine = (current: BoardCard) => { setBase(current); setNewer(null); save(current) }
+  const takeTheirs = (newer: BoardCard) => { setBase(newer); setDraft(draftOf(newer)); setConflict(null) }
+  /** Makes the held-back change over `newer`. A draft that kept the lane it
+   * started from takes the lane `newer` is in, so it never moves the card back. */
+  const keepMine = ({ newer, pending }: { newer: BoardCard; pending: Pending }) => {
+    const mine = draft.lane === base.lane ? { ...draft, lane: newer.lane } : draft
+    setDraft(mine)
+    setBase(newer)
+    setConflict(null)
+    run(pending, newer, mine)
+  }
   const addLabel = () => { edit({ labels: withLabel(draft.labels, label) }); setLabel("") }
 
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" onCloseAutoFocus={returnFocus}>
-      <form className="space-y-4" onSubmit={event => { event.preventDefault(); save(base) }}>
+      <form className="space-y-4" onSubmit={event => { event.preventDefault(); run({ kind: "save" }, base) }}>
         <DialogHeader>
           <DialogTitle>Edit card</DialogTitle>
           <DialogDescription>{archived ? "Archived. Unarchive it to show it on the board again." : "Changes show on the board when you save."}</DialogDescription>
         </DialogHeader>
-        {newer && <div role="alert" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-          <p>This card changed since you opened it. Your draft is kept. The newer version:</p>
+        {conflict && <div role="alert" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+          <p>This card changed since you opened it. {conflict.pending.kind === "save" ? "Your draft is kept." : "Your change was not made."} The newer version:</p>
           <div className="space-y-1 rounded border bg-background p-2">
-            <p className="font-medium break-words">{newer.title}</p>
-            {newer.labels.length > 0 && <p className="flex flex-wrap gap-1">{newer.labels.map(item => <LabelChip key={item} label={item} />)}</p>}
-            {newer.description && <p className="line-clamp-4 whitespace-pre-wrap break-words text-muted-foreground">{newer.description}</p>}
+            <p className="font-medium break-words">{conflict.newer.title}</p>
+            {conflict.newer.labels.length > 0 && <p className="flex flex-wrap gap-1">{conflict.newer.labels.map(item => <LabelChip key={item} label={item} />)}</p>}
+            {conflict.newer.description && <p className="line-clamp-4 whitespace-pre-wrap break-words text-muted-foreground">{conflict.newer.description}</p>}
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => takeTheirs(newer)}>Use theirs</Button>
-            <Button type="button" size="sm" disabled={busy} onClick={() => keepMine(newer)}>Keep mine</Button>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => takeTheirs(conflict.newer)}>Use theirs</Button>
+            <Button type="button" size="sm" disabled={busy} onClick={() => keepMine(conflict)}>Keep mine</Button>
           </div>
         </div>}
         <Input aria-label="Title" value={draft.title} required disabled={busy} onChange={event => edit({ title: event.target.value })} />
@@ -121,7 +135,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
         {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
         <DialogFooter className="gap-2 sm:justify-between">
           <div className="flex gap-2">
-            <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={() => run(() => api.updateCard(card.id, base.revision, { archived: !archived }))}>{archived ? "Unarchive" : "Archive"}</Button>
+            <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={() => run({ kind: "archive", archived: !archived }, base)}>{archived ? "Unarchive" : "Archive"}</Button>
             <Button type="button" variant="outline" className="min-h-11 text-destructive sm:min-h-9" disabled={busy} onClick={() => remove(base)}>Delete…</Button>
           </div>
           <div className="flex gap-2">

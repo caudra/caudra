@@ -2,7 +2,6 @@ import { DropdownMenu } from "radix-ui"
 import { lazy, Suspense, useState, type ReactNode } from "react"
 
 import { useSessionWorktree } from "@/board/use-board"
-
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import { useCoarsePointer } from "@/hooks/use-mobile"
 import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
@@ -75,170 +74,168 @@ export default function SessionActions({
   const [linking, setLinking] = useState(false)
   const href = `/sessions/${encodeURIComponent(session.id)}`
   return (
-    <>
-      <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
-        <SidebarMenuItem
-          {...press}
-          className={HOLD_FOR_MENU}
-          onContextMenu={(event) => {
+    <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
+      <SidebarMenuItem
+        {...press}
+        className={HOLD_FOR_MENU}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          setMenu(true)
+        }}
+        draggable={session.pinned && !renaming && !blocked && !coarse}
+        onDragStart={(event) => {
+          event.dataTransfer.setData(PIN_DRAG_TYPE, session.id)
+          event.dataTransfer.effectAllowed = "move"
+        }}
+        onDragOver={(event) => {
+          if (session.pinned && event.dataTransfer.types.includes(PIN_DRAG_TYPE))
             event.preventDefault()
-            setMenu(true)
-          }}
-          draggable={session.pinned && !renaming && !blocked && !coarse}
-          onDragStart={(event) => {
-            event.dataTransfer.setData(PIN_DRAG_TYPE, session.id)
-            event.dataTransfer.effectAllowed = "move"
-          }}
-          onDragOver={(event) => {
-            if (session.pinned && event.dataTransfer.types.includes(PIN_DRAG_TYPE))
-              event.preventDefault()
-          }}
-          onDrop={(event) => {
-            const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-            if (id && session.pinned) {
-              event.preventDefault()
-              event.stopPropagation()
-              void reorder(id, session.id).catch(actionFailed)
-            }
-          }}
-          onKeyDown={(event) => {
-            if (
-              session.pinned &&
-              event.altKey &&
-              event.shiftKey &&
-              ["ArrowUp", "ArrowDown"].includes(event.key)
-            ) {
-              event.preventDefault()
-              move(event.key === "ArrowUp" ? -1 : 1)
-            }
-          }}
-        >
-          {renaming ? (
-            <RenameSession session={session} close={() => setRenaming(false)} />
-          ) : (
-            <div className="flex min-w-0 items-center">
-              {children}
-              <ArchiveButton session={session} />
-              <DropdownMenu.Trigger asChild>
-                <ActionsTrigger title={title} />
-              </DropdownMenu.Trigger>
-            </div>
-          )}
-          <OpenSubagents id={session.id} />
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              align="end"
-              sideOffset={4}
-              className="z-50 min-w-48 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
-              onCloseAutoFocus={(event) => {
-                if (renaming) event.preventDefault()
+        }}
+        onDrop={(event) => {
+          const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+          if (id && session.pinned) {
+            event.preventDefault()
+            event.stopPropagation()
+            void reorder(id, session.id).catch(actionFailed)
+          }
+        }}
+        onKeyDown={(event) => {
+          if (
+            session.pinned &&
+            event.altKey &&
+            event.shiftKey &&
+            ["ArrowUp", "ArrowDown"].includes(event.key)
+          ) {
+            event.preventDefault()
+            move(event.key === "ArrowUp" ? -1 : 1)
+          }
+        }}
+      >
+        {renaming ? (
+          <RenameSession session={session} close={() => setRenaming(false)} />
+        ) : (
+          <div className="flex min-w-0 items-center">
+            {children}
+            <ArchiveButton session={session} />
+            <DropdownMenu.Trigger asChild>
+              <ActionsTrigger title={title} />
+            </DropdownMenu.Trigger>
+          </div>
+        )}
+        <OpenSubagents id={session.id} />
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="end"
+            sideOffset={4}
+            className="z-50 min-w-48 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
+            onCloseAutoFocus={(event) => {
+              if (renaming) event.preventDefault()
+            }}
+          >
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              onSelect={() => {
+                open(session, "tab")
+                if (isMobile) setOpenMobile(false)
               }}
             >
-              <DropdownMenu.Item
-                className={MENU_ITEM}
-                onSelect={() => {
-                  open(session, "tab")
-                  if (isMobile) setOpenMobile(false)
-                }}
-              >
-                {OPEN_IN_CHAT_TAB}
+              {OPEN_IN_CHAT_TAB}
+            </DropdownMenu.Item>
+            {!isMobile && (
+              <DropdownMenu.Item className={MENU_ITEM} onSelect={() => open(session, { split: "right", beside: pane })}>
+                {OPEN_BESIDE}
               </DropdownMenu.Item>
-              {!isMobile && (
-                <DropdownMenu.Item className={MENU_ITEM} onSelect={() => open(session, { split: "right", beside: pane })}>
-                  {OPEN_BESIDE}
-                </DropdownMenu.Item>
-              )}
-              <DropdownMenu.Separator className="my-1 h-px bg-border" />
-              <DropdownMenu.Item
-                className={MENU_ITEM}
-                disabled={blocked}
-                onSelect={() =>
-                  void change(
-                    session,
-                    { pinned: !session.pinned },
-                    session.pinned ? "Session unpinned" : "Session pinned"
-                  ).catch(actionFailed)
-                }
-              >
-                {session.pinned ? "Unpin" : "Pin"}
-              </DropdownMenu.Item>
-              {session.pinned && (
-                <>
-                  <DropdownMenu.Item
-                    className={MENU_ITEM}
-                    disabled={blocked || index <= 0}
-                    onSelect={() => move(-1)}
-                  >
-                    Move pin up
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item
-                    className={MENU_ITEM}
-                    disabled={blocked || index === pins.length - 1}
-                    onSelect={() => move(1)}
-                  >
-                    Move pin down
-                  </DropdownMenu.Item>
-                </>
-              )}
-              <DropdownMenu.Item
-                className={MENU_ITEM}
-                disabled={blocked}
-                onSelect={() => setRenaming(true)}
-              >
-                Rename
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                className={MENU_ITEM}
-                disabled={blocked}
-                onSelect={() =>
-                  void change(
-                    session,
-                    { archived: session.archivedAt == null },
-                    session.archivedAt == null ? SESSION_ARCHIVED : "Session restored"
-                  ).catch(actionFailed)
-                }
-              >
-                {session.archivedAt == null ? ARCHIVE : "Unarchive"}
-              </DropdownMenu.Item>
-              {tree && (
-                <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
-                  Link to card…
-                </DropdownMenu.Item>
-              )}
-              {!forkWithheld && (
+            )}
+            <DropdownMenu.Separator className="my-1 h-px bg-border" />
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              disabled={blocked}
+              onSelect={() =>
+                void change(
+                  session,
+                  { pinned: !session.pinned },
+                  session.pinned ? "Session unpinned" : "Session pinned"
+                ).catch(actionFailed)
+              }
+            >
+              {session.pinned ? "Unpin" : "Pin"}
+            </DropdownMenu.Item>
+            {session.pinned && (
+              <>
                 <DropdownMenu.Item
                   className={MENU_ITEM}
-                  disabled={!reachable}
-                  onSelect={() => {
-                    void fork(session.id, undefined, isMobile ? "tab" : undefined)
-                      .then(() => {
-                        if (isMobile) setOpenMobile(false)
-                      })
-                      .catch(actionFailed)
-                  }}
+                  disabled={blocked || index <= 0}
+                  onSelect={() => move(-1)}
                 >
-                  Fork
+                  Move pin up
                 </DropdownMenu.Item>
-              )}
-              <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                <DropdownMenu.Item
+                  className={MENU_ITEM}
+                  disabled={blocked || index === pins.length - 1}
+                  onSelect={() => move(1)}
+                >
+                  Move pin down
+                </DropdownMenu.Item>
+              </>
+            )}
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              disabled={blocked}
+              onSelect={() => setRenaming(true)}
+            >
+              Rename
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              disabled={blocked}
+              onSelect={() =>
+                void change(
+                  session,
+                  { archived: session.archivedAt == null },
+                  session.archivedAt == null ? SESSION_ARCHIVED : "Session restored"
+                ).catch(actionFailed)
+              }
+            >
+              {session.archivedAt == null ? ARCHIVE : "Unarchive"}
+            </DropdownMenu.Item>
+            {tree && (
+              <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
+                Link to card…
+              </DropdownMenu.Item>
+            )}
+            {!forkWithheld && (
               <DropdownMenu.Item
                 className={MENU_ITEM}
-                onSelect={() =>
-                  copy(new URL(href, location.origin).href, "Session link")
-                }
+                disabled={!reachable}
+                onSelect={() => {
+                  void fork(session.id, undefined, isMobile ? "tab" : undefined)
+                    .then(() => {
+                      if (isMobile) setOpenMobile(false)
+                    })
+                    .catch(actionFailed)
+                }}
               >
-                Copy link
+                Fork
               </DropdownMenu.Item>
-              <DropdownMenu.Item asChild className={MENU_ITEM}>
-                <a href={href} target="_blank" rel="noopener noreferrer">
-                  {OPEN_IN_BROWSER_TAB}
-                </a>
-              </DropdownMenu.Item>
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </SidebarMenuItem>
-      </DropdownMenu.Root>
+            )}
+            <DropdownMenu.Separator className="my-1 h-px bg-border" />
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              onSelect={() =>
+                copy(new URL(href, location.origin).href, "Session link")
+              }
+            >
+              Copy link
+            </DropdownMenu.Item>
+            <DropdownMenu.Item asChild className={MENU_ITEM}>
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {OPEN_IN_BROWSER_TAB}
+              </a>
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </SidebarMenuItem>
       {linking && tree && <Suspense fallback={null}><SessionCardPicker tree={tree} session={session.id} close={() => setLinking(false)} /></Suspense>}
-    </>
+    </DropdownMenu.Root>
   )
 }
