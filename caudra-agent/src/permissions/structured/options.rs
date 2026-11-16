@@ -60,6 +60,8 @@ pub const SESSION_HISTORY_READS_OPTION: &str = "allow_session_history_reads";
 
 /// The custom resource kind naming the project whose stored session history a call reads.
 pub const SESSION_HISTORY_RESOURCE: &str = "session_history";
+pub const BOARD_RESOURCE: &str = "board";
+const BOARD_WRITES_OPTION: &str = "allow_board_writes";
 
 /// The value of a [`SESSION_HISTORY_RESOURCE`] that reads every project.
 pub const ALL_PROJECTS_HISTORY: &str = "*";
@@ -875,6 +877,24 @@ pub(super) fn rule_options(
             reusable.clone(),
             false,
             true,
+            None,
+        ));
+    }
+    if let [resource] = resources
+        && matches!(&resource.kind, PermissionResourceKind::Custom { name } if name == BOARD_RESOURCE)
+        && resource.access == Some(PermissionResourceAccess::Write)
+    {
+        let label = format!("changes to the board for {}", safe_summary(&resource.value));
+        options.push(option(
+            BOARD_WRITES_OPTION,
+            &label,
+            &format!("{ALWAYS_ALLOW_PREFIX}{label}."),
+            StructuredPermissionEffect::Allow,
+            resource_constraints.clone(),
+            PermissionArgumentConstraint::Unconstrained,
+            reusable.clone(),
+            true,
+            false,
             None,
         ));
     }
@@ -2323,10 +2343,71 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    use super::{BOARD_RESOURCE, BOARD_WRITES_OPTION};
+
     const HISTORY_REQUEST: &str = "history";
     const HISTORY_TOOL: &str = "code";
     const HISTORY_PROJECT: &str = "/work/other";
     const HISTORY_ELSEWHERE: &str = "/work/third";
+    const BOARD_PROJECT: &str = "/work/repository/.git";
+    const OTHER_BOARD: &str = "/work/another/.git";
+
+    #[test_case(BOARD_PROJECT, true; "same_repository")]
+    #[test_case(OTHER_BOARD, false; "another_repository")]
+    fn board_grant_covers_only_its_repository(repository: &str, covered: bool) {
+        let request_for = |repository: &str, input| {
+            let intent = PermissionIntent::new(
+                PermissionScopes::single(repository.into()),
+                vec![PermissionResource {
+                    kind: PermissionResourceKind::Custom {
+                        name: BOARD_RESOURCE.into(),
+                    },
+                    value: repository.into(),
+                    access: Some(PermissionResourceAccess::Write),
+                    protected: false,
+                    requires_prompt: false,
+                    attributes: BTreeMap::new(),
+                }],
+                PermissionRisk::Low,
+            );
+            PermissionRequest::from_intent_with_identity(
+                BOARD_RESOURCE.into(),
+                ToolKey::native(HISTORY_TOOL),
+                &intent,
+                input,
+                Path::new(BOARD_PROJECT),
+                PermissionSubject::Native {
+                    owner: NATIVE_OWNER.into(),
+                    contract: READ_CONTRACT.into(),
+                },
+                PermissionExecutorKind::Native,
+            )
+        };
+        let request = request_for(BOARD_PROJECT, json!({"title": "first"}));
+        let option = request
+            .options
+            .iter()
+            .find(|option| option.id == BOARD_WRITES_OPTION)
+            .unwrap();
+        assert!(!option.is_default);
+        assert!(
+            option
+                .allowed_lifetimes
+                .contains(&PermissionLifetime::Project)
+        );
+        assert!(
+            option
+                .allowed_lifetimes
+                .contains(&PermissionLifetime::Global)
+        );
+        assert_eq!(
+            permission_rule_covers_request(
+                &option.rule,
+                &request_for(repository, json!({"title": "second"}))
+            ),
+            covered
+        );
+    }
 
     #[test]
     fn remote_directory_grant_uses_complete_opaque_ancestry() {

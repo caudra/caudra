@@ -20,6 +20,7 @@ use futures_lite::future;
 use serde_json::{Map, Value};
 
 use super::args::{bind, text};
+use super::board::BoardModule;
 use super::decide::DecisionsModule;
 use super::declarations::declarations;
 use super::history::HistoryModule;
@@ -246,6 +247,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
     };
     let mut modules: Vec<Arc<dyn HostModule>> = vec![
         Arc::new(HistoryModule::for_session(ctx)),
+        Arc::new(BoardModule::for_session(ctx)),
         mcp,
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
         Arc::new(ToolModule::image(ctx)),
@@ -1251,6 +1253,7 @@ mod tests {
     use crate::agent::change_recording::fixture::{FakeChanges, Step};
     use crate::automation::testing::AutomationFixture;
     use crate::code::CodeSession;
+    use crate::code::board;
     use crate::code::decide;
     use crate::code::history::{self, UNSAVED};
     use crate::code::module::{CallRun, MemberDoc, UNREAD_NOTE};
@@ -2049,6 +2052,7 @@ mod tests {
             stub_ctx(&AgentMode::Build),
             vec![
                 Arc::new(HistoryModule::new(None)),
+                Arc::new(BoardModule::for_session(&stub_ctx(&AgentMode::Build))),
                 Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
                 Arc::new(DecisionsModule::new(None)),
             ],
@@ -2076,7 +2080,7 @@ mod tests {
         for reason in [UNSAVED, NO_MCP] {
             assert!(index.contains(reason), "{index}");
         }
-        for doc in [&history::DOC, &MCP_DOC, &decide::DOC] {
+        for doc in [&history::DOC, &board::DOC, &MCP_DOC, &decide::DOC] {
             assert!(index.contains(&format!("- {}: ", doc.namespace)), "{index}");
         }
         assert!(gateway.finish().is_empty());
@@ -2123,7 +2127,7 @@ mod tests {
     fn declarations_declare_help_and_every_module() {
         let declarations = help_gateway().declarations();
         assert!(declarations.contains(HELP_DECLARATION), "{declarations}");
-        for doc in [&history::DOC, &MCP_DOC, &decide::DOC] {
+        for doc in [&history::DOC, &board::DOC, &MCP_DOC, &decide::DOC] {
             assert!(
                 declarations.contains(&doc.declaration().text),
                 "{declarations}"

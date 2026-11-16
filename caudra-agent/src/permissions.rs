@@ -21,11 +21,11 @@ use structured::NORMALIZED_COMMAND_ATTRIBUTE;
 pub(crate) use structured::hex_encode;
 pub use structured::review;
 pub use structured::{
-    ALL_PROJECTS_HISTORY, AutoNote, AutopilotNote, COMMAND_EXACT_PREFIX, COMMAND_GROUP_PREFIX,
-    COMMAND_OBSERVATION_ATTRIBUTE, COMMAND_OBSERVATION_BINDING_ATTRIBUTE, COMMAND_PATTERN_PREFIX,
-    COMMAND_TEMPLATE_PREFIX, COMPOSABLE_SHELL_OPTIONS, CONFINED_READ_AUTHORITY,
-    ComposedAnswerError, ComposedRow, EngineFlag, MCP_SERVER_READS_OPTION, MCP_SERVER_RESOURCE,
-    OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionArgumentConstraint,
+    ALL_PROJECTS_HISTORY, AutoNote, AutopilotNote, BOARD_RESOURCE, COMMAND_EXACT_PREFIX,
+    COMMAND_GROUP_PREFIX, COMMAND_OBSERVATION_ATTRIBUTE, COMMAND_OBSERVATION_BINDING_ATTRIBUTE,
+    COMMAND_PATTERN_PREFIX, COMMAND_TEMPLATE_PREFIX, COMPOSABLE_SHELL_OPTIONS,
+    CONFINED_READ_AUTHORITY, ComposedAnswerError, ComposedRow, EngineFlag, MCP_SERVER_READS_OPTION,
+    MCP_SERVER_RESOURCE, OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionArgumentConstraint,
     PermissionAuthorityProfile, PermissionCapabilityFamily, PermissionCaution,
     PermissionExecutorKind, PermissionLifetime, PermissionOptionGroup, PermissionPresentation,
     PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,

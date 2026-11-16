@@ -23,6 +23,7 @@ pub enum Type {
     List(&'static Type),
     /// An object with string keys and values of any type.
     Dict,
+    Object(&'static [Param]),
     /// One of these strings.
     OneOf(&'static [&'static str]),
 }
@@ -58,6 +59,14 @@ impl Type {
                 Side::Input => TS_INPUT_RECORD.to_owned(),
                 Side::Output => TS_OUTPUT_RECORD.to_owned(),
             },
+            Self::Object(fields) => format!(
+                "{{ {} }}",
+                fields
+                    .iter()
+                    .map(Param::typescript)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
             Self::OneOf(values) => quoted(values).join(" | "),
         }
     }
