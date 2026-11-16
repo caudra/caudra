@@ -140,7 +140,7 @@ use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{CaudraId, CaudraIdParseError};
+use caudra_storage::id::{CaudraId, IdParseError};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
@@ -738,7 +738,7 @@ fn terminal_input_proves_focus(_event: &Event) -> bool {
 }
 
 fn parse_session_id(id: &str) -> Result<CaudraId, String> {
-    id.parse().map_err(|e: CaudraIdParseError| e.to_string())
+    id.parse().map_err(|e: IdParseError| e.to_string())
 }
 
 struct SessionRuntime {
