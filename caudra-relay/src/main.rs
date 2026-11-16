@@ -3,15 +3,12 @@ use std::{
     sync::Arc, time::Duration,
 };
 
-use caudra_connect::{
-    api::{DEFAULT_DEVICE_ZONE, DEFAULT_RELAY_URL},
-    relay_side::MAX_RELAY_STREAMS,
-};
+use caudra_connect::{api::DEFAULT_DEVICE_ZONE, relay_side::MAX_RELAY_STREAMS};
 use caudra_relay::{
     AcmeAccount, AcmeIssuer, AcmeRevoker, AlpnChallenges, Authority, AuthorityConfig, CertPin,
     Challenges, DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, DeviceAuthority, Identity, IssuerServer,
     LETS_ENCRYPT_DIRECTORY, Limits, MAX_DRAIN, OwnCertificate, Registry, Relay, RelayConfig,
-    RemoteIssuer, Revocation, Solver,
+    RelayPins, RemoteIssuer, Revocation, Solver,
     dns::{ChallengeDns, ZoneAccess},
     revoke,
 };
@@ -44,6 +41,7 @@ const DNS_COMMAND: &str = "dns";
 const RELAY_ENV: &str = "CAUDRA_RELAY";
 const ISSUER_ENV: &str = "CAUDRA_ISSUER";
 const HELP_WORDS: [&str; 5] = ["help", "-h", "--help", "-V", "--version"];
+const DEFAULT_RELAY_HOST: &str = "relay.caudra.net";
 
 /// The caudra connect relay: an SNI router, device tunnels, a signed API and a certificate
 /// issuer, which can run on a host of its own.
@@ -130,11 +128,12 @@ impl FromStr for IssuerTarget {
 
 #[derive(Args)]
 struct RelayArgs {
-    /// The zone under which each device gets the address `<name>.<zone>`.
+    /// The zone under which each device gets the address `<name>.<zone>`. A relay for one
+    /// location of a remote issuer serves `<location>.<issuer's device zone>`.
     #[arg(long, env = "CAUDRA_RELAY_DEVICE_ZONE", default_value = DEFAULT_DEVICE_ZONE)]
     device_zone: String,
     /// The relay's own host, which serves the API and the device tunnels.
-    #[arg(long, env = "CAUDRA_RELAY_HOST", default_value_t = default_relay_host())]
+    #[arg(long, env = "CAUDRA_RELAY_HOST", default_value = DEFAULT_RELAY_HOST)]
     relay_host: String,
     /// An additional host that redirects every HTTPS request to --apex-redirect.
     #[arg(long, env = "CAUDRA_RELAY_APEX_HOST", requires = "apex_redirect")]
@@ -277,21 +276,24 @@ struct RelayArgs {
 
 #[derive(Args)]
 struct IssuerArgs {
-    /// The address the relay reaches the issuer at, on a private network.
+    /// The address the relays reach the issuer at, on a private network.
     #[arg(long, env = "CAUDRA_ISSUER_LISTEN")]
     listen: SocketAddr,
-    /// SHA-256 of the relay's certificate DER, 64 hexadecimal characters. All zeros admits no
-    /// relay.
-    #[arg(long, env = "CAUDRA_ISSUER_PEER_CERT_SHA256")]
-    peer_cert_sha256: CertPin,
-    /// The issuer's identity toward the relay: a self-signed certificate and its key in one PEM
-    /// file, created on first start.
+    /// The relays the issuer admits, as `<location>=<sha256>` entries separated by commas, each
+    /// the SHA-256 of a relay's certificate DER in 64 hexadecimal characters. A relay serves
+    /// the devices at `<name>.<location>.<device zone>`. One bare `<sha256>` admits a single
+    /// relay for `<name>.<device zone>`. An all-zero pin admits no relay.
+    #[arg(long, env = "CAUDRA_ISSUER_RELAYS")]
+    relays: RelayPins,
+    /// The issuer's identity toward the relays: a self-signed certificate and its key in one
+    /// PEM file, created on first start.
     #[arg(long, env = "CAUDRA_ISSUER_IDENTITY")]
     identity: PathBuf,
     /// The SQLite registry of devices, names, certificates and quotas.
     #[arg(long, env = "CAUDRA_ISSUER_DB")]
     db: PathBuf,
-    /// The zone under which each device gets the address `<name>.<zone>`.
+    /// The zone under which each device gets the address `<name>.<location>.<zone>`, or
+    /// `<name>.<zone>` for a relay without a location.
     #[arg(long, env = "CAUDRA_ISSUER_DEVICE_ZONE", default_value = DEFAULT_DEVICE_ZONE)]
     device_zone: String,
     /// The ACME directory URL of the certificate authority.
@@ -453,13 +455,6 @@ fn at_least_one() -> RangedU64ValueParser<usize> {
     RangedU64ValueParser::new().range(1..)
 }
 
-fn default_relay_host() -> String {
-    Url::parse(DEFAULT_RELAY_URL)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;
@@ -517,6 +512,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
                 access.connect(http.clone()),
                 http.clone(),
                 &args.device_zone,
+                &[String::new()],
             ));
             let issuer = AcmeIssuer::spawn(
                 args.acme_account(),
@@ -579,6 +575,7 @@ async fn run_issuer(args: IssuerArgs) -> Result<()> {
         access.connect(http.clone()),
         http.clone(),
         &args.device_zone,
+        &args.relays.locations(),
     ));
     let issuer = AcmeIssuer::spawn(
         AcmeAccount {
@@ -606,9 +603,10 @@ async fn run_issuer(args: IssuerArgs) -> Result<()> {
     let server = IssuerServer::new(
         authority,
         &identity,
-        args.peer_cert_sha256,
+        args.relays,
         Duration::from_secs(args.drain_secs),
-    )?;
+    )
+    .await?;
     let shutdown = shutdown_signal()?;
     let listener = TcpListener::bind(args.listen)
         .await
@@ -776,7 +774,7 @@ mod tests {
     const ISSUER_REQUIRED: [&str; 14] = [
         "--listen",
         "10.20.0.3:8443",
-        "--peer-cert-sha256",
+        "--relays",
         ZERO_PIN,
         "--identity",
         "identity.pem",
@@ -791,6 +789,8 @@ mod tests {
     ];
     const ZERO_PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     const PLACEHOLDER_PIN: &str = "REPLACE_WITH_RELAY_CERT_SHA256";
+    const LABELED_RELAYS: &str = "eu=1111111111111111111111111111111111111111111111111111111111111111,us=2222222222222222222222222222222222222222222222222222222222222222";
+    const MIXED_RELAYS: &str = "1111111111111111111111111111111111111111111111111111111111111111,us=2222222222222222222222222222222222222222222222222222222222222222";
     const ZERO: &str = "0";
     const ONE: &str = "1";
     const APEX_HOST: &str = "caudra.net";
@@ -950,6 +950,13 @@ mod tests {
         };
         assert_eq!(args.target, DEVICE_NAME);
         assert_eq!(args.device, !device.is_empty());
+    }
+
+    #[test_case(LABELED_RELAYS, true ; "labeled")]
+    #[test_case(MIXED_RELAYS, false ; "mixed")]
+    fn the_issuer_takes_a_relay_per_location(relays: &str, accepted: bool) {
+        let args = ISSUER_REQUIRED.map(|arg| if arg == ZERO_PIN { relays } else { arg });
+        assert_eq!(parse([ISSUER].into_iter().chain(args)).is_ok(), accepted);
     }
 
     #[test]

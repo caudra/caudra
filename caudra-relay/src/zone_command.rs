@@ -2,15 +2,17 @@
 //! shares.
 
 use std::{
+    collections::HashSet,
     io::{self, Write},
+    iter,
     net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
 use caudra_connect::api::DEFAULT_DEVICE_ZONE;
 use caudra_relay::dns::{
-    ZoneAccess, ZoneApi, ZoneSpec, at_or_below, below, diff, digest, is_lets_encrypt_account,
-    overlap, plan,
+    Location, RelayAddresses, Relays, ZoneAccess, ZoneApi, ZoneSpec, at_or_below, below, diff,
+    digest, is_dns_label, is_lets_encrypt_account, overlap, plan,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, WrapErr, bail};
@@ -27,6 +29,17 @@ const APPLY_STOPPED: &str =
     "a change failed, so the changes after it, deletes included, were not made";
 const STILL_DIFFERS: &str = "every change was made, but the zone still differs";
 const DEVICE_ZONE_OUTSIDE_DOMAIN: &str = "with the porkbun DNS provider, the device zone must lie below --dns-zone, the registered domain whose records Porkbun's API addresses";
+const LOCATION_FORMAT: &str =
+    "expected <id>=<ipv4>,<ipv6>, with the id a lower-case DNS label such as eu";
+const LOCATION_TWICE: &str = "a location is named twice";
+const APEX_LOCATION_REQUIRED: &str =
+    "--apex-redirect with --location needs --apex-location, the location whose relay serves it";
+const APEX_LOCATION_UNKNOWN: &str = "--apex-location names no --location";
+const APEX_LOCATION_SINGLE: &str = "--apex-location picks a --location relay, so it needs --location instead of --relay-ipv4 and --relay-ipv6";
+const APEX_LOCATION_UNUSED: &str =
+    "--apex-location names where --apex-redirect points, so it needs --apex-redirect";
+const LOCATION_SEPARATOR: char = '=';
+const ADDRESS_SEPARATOR: char = ',';
 
 /// Which DNS host holds the zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -120,7 +133,8 @@ pub struct ApplyArgs {
 }
 
 /// The zone the relay needs. Every record outside it is deleted, except NS, SOA, the issuer's
-/// `_acme-challenge` TXT records, and each device name's CNAME to `_relay.<device zone>`.
+/// `_acme-challenge` TXT records, and each device name's CNAME to `_relay.<device zone>`, or to
+/// `_relay.<location>.<device zone>` with a relay per location.
 #[derive(Args)]
 pub struct ZoneArgs {
     /// The DNS host that holds the zone.
@@ -152,18 +166,43 @@ pub struct ZoneArgs {
     /// The relay's own host. Defaults to `relay.<zone>`.
     #[arg(long, env = "CAUDRA_DNS_RELAY_HOST")]
     relay_host: Option<String>,
-    /// The relay's floating IPv4 address.
-    #[arg(long, env = "CAUDRA_DNS_RELAY_IPV4")]
-    relay_ipv4: Ipv4Addr,
-    /// The relay's floating IPv6 address.
-    #[arg(long, env = "CAUDRA_DNS_RELAY_IPV6")]
-    relay_ipv6: Ipv6Addr,
+    /// The relay's floating IPv4 address, for a single relay at the relay host.
+    #[arg(
+        long,
+        env = "CAUDRA_DNS_RELAY_IPV4",
+        required_unless_present = "locations",
+        conflicts_with = "locations"
+    )]
+    relay_ipv4: Option<Ipv4Addr>,
+    /// The relay's floating IPv6 address, for a single relay at the relay host.
+    #[arg(
+        long,
+        env = "CAUDRA_DNS_RELAY_IPV6",
+        required_unless_present = "locations",
+        conflicts_with = "locations"
+    )]
+    relay_ipv6: Option<Ipv6Addr>,
+    /// A relay of its own for a location, as `<id>=<ipv4>,<ipv6>`, at `<id>.<relay host>` for
+    /// the device names `<name>.<id>.<device zone>`. Repeat it per location, or separate them
+    /// with spaces in the environment variable. Replaces --relay-ipv4 and --relay-ipv6.
+    #[arg(
+        long = "location",
+        env = "CAUDRA_DNS_LOCATIONS",
+        value_delimiter = ' ',
+        value_parser = parse_location
+    )]
+    locations: Vec<Location>,
+    /// The location whose relay serves the apex redirect, with --location and
+    /// --apex-redirect.
+    #[arg(long, env = "CAUDRA_DNS_APEX_LOCATION")]
+    apex_location: Option<String>,
     /// The issuer's production Let's Encrypt account URL, the only account CAA lets issue for
     /// device names.
     #[arg(long, env = "CAUDRA_DNS_ACME_ACCOUNT_URL", value_parser = lets_encrypt_account)]
     acme_account_url: String,
     /// Publish the relay's addresses at the zone apex too, for a relay started with
-    /// --apex-host and --apex-redirect. This only adds the A and AAAA records.
+    /// --apex-host and --apex-redirect, the --apex-location relay's with --location. This only
+    /// adds the A and AAAA records.
     #[arg(long, env = "CAUDRA_DNS_APEX_REDIRECT")]
     apex_redirect: bool,
 }
@@ -181,7 +220,8 @@ impl ZoneArgs {
         }
     }
 
-    /// The desired zone, with the relay host and the device zone inside it and apart.
+    /// The desired zone, with every relay host and device zone, a location's included, inside
+    /// it and apart.
     fn spec(&self) -> Result<ZoneSpec> {
         let zone = host_name(&self.zone);
         let device_zone = host_name(&self.device_zone);
@@ -189,24 +229,89 @@ impl ZoneArgs {
             .relay_host
             .as_deref()
             .map_or_else(|| format!("{RELAY_LABEL}.{zone}"), host_name);
-        for name in [&device_zone, &relay_host] {
+        let (relays, apex) = self.relays()?;
+        let ids: Vec<&str> = match &relays {
+            Relays::Single(_) => Vec::new(),
+            Relays::Regional(locations) => locations
+                .iter()
+                .map(|location| location.id.as_str())
+                .collect(),
+        };
+        let within = |parent: &str| -> Vec<String> {
+            iter::once(parent.to_owned())
+                .chain(ids.iter().map(|id| format!("{id}.{parent}")))
+                .collect()
+        };
+        let (relay_hosts, device_zones) = (within(&relay_host), within(&device_zone));
+        for name in device_zones.iter().chain(&relay_hosts) {
             if !below(name, &zone) {
                 bail!("{name} is not a name below the zone {zone}");
             }
         }
-        if overlap(&relay_host, &device_zone) {
+        if relay_hosts
+            .iter()
+            .any(|host| device_zones.iter().any(|devices| overlap(host, devices)))
+        {
             bail!(HOSTS_OVERLAP);
         }
         Ok(ZoneSpec {
             zone,
             device_zone,
             relay_host,
-            relay_ipv4: self.relay_ipv4,
-            relay_ipv6: self.relay_ipv6,
+            relays,
             acme_account_url: self.acme_account_url.clone(),
-            apex_redirect: self.apex_redirect,
+            apex,
         })
     }
+
+    /// The relays, one or a relay per location, and the one the apex points at when it
+    /// redirects.
+    fn relays(&self) -> Result<(Relays, Option<RelayAddresses>)> {
+        if let (Some(ipv4), Some(ipv6)) = (self.relay_ipv4, self.relay_ipv6) {
+            if self.apex_location.is_some() {
+                bail!(APEX_LOCATION_SINGLE);
+            }
+            let relay = RelayAddresses { ipv4, ipv6 };
+            let apex = self.apex_redirect.then(|| relay.clone());
+            return Ok((Relays::Single(relay), apex));
+        }
+        let mut ids = HashSet::new();
+        if !self
+            .locations
+            .iter()
+            .all(|location| ids.insert(location.id.as_str()))
+        {
+            bail!(LOCATION_TWICE);
+        }
+        let apex = match (&self.apex_location, self.apex_redirect) {
+            (None, false) => None,
+            (None, true) => bail!(APEX_LOCATION_REQUIRED),
+            (Some(_), false) => bail!(APEX_LOCATION_UNUSED),
+            (Some(id), true) => match self.locations.iter().find(|location| location.id == *id) {
+                Some(location) => Some(location.addresses.clone()),
+                None => bail!("{APEX_LOCATION_UNKNOWN}: {id}"),
+            },
+        };
+        Ok((Relays::Regional(self.locations.clone()), apex))
+    }
+}
+
+/// A location's relay as `<id>=<ipv4>,<ipv6>`.
+fn parse_location(text: &str) -> Result<Location, &'static str> {
+    let (id, addresses) = text.split_once(LOCATION_SEPARATOR).ok_or(LOCATION_FORMAT)?;
+    let (ipv4, ipv6) = addresses
+        .split_once(ADDRESS_SEPARATOR)
+        .ok_or(LOCATION_FORMAT)?;
+    if !is_dns_label(id) {
+        return Err(LOCATION_FORMAT);
+    }
+    Ok(Location {
+        id: id.to_owned(),
+        addresses: RelayAddresses {
+            ipv4: ipv4.parse().map_err(|_| LOCATION_FORMAT)?,
+            ipv6: ipv6.parse().map_err(|_| LOCATION_FORMAT)?,
+        },
+    })
 }
 
 fn host_name(name: &str) -> String {
@@ -275,7 +380,8 @@ async fn execute(
             spec.zone
         );
     }
-    let changes = diff(&desired, &live, &spec.device_zone);
+    let aliases = spec.aliases();
+    let changes = diff(&desired, &live, &aliases);
     if changes.is_empty() {
         writeln!(out, "{} matches, nothing to change", spec.zone)?;
         return Ok(());
@@ -308,7 +414,7 @@ async fn execute(
         }
         writeln!(out, "done: {change}")?;
     }
-    let left = plan(zone, &desired, &spec.device_zone)
+    let left = plan(zone, &desired, &aliases)
         .await
         .wrap_err_with(|| format!("listing the records of {} again", spec.zone))?;
     for change in &left {
@@ -327,18 +433,21 @@ async fn execute(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use caudra_relay::dns::{
-        ALIAS, CNAME, NS, Record, RecordData, ZoneApi, ZoneSpec, diff, digest, fake::FakeZone, plan,
+        ALIAS, CAA, CNAME, Location, NS, Record, RecordData, RelayAddresses, Relays, ZoneApi,
+        ZoneSpec, diff, digest, fake::FakeZone, plan,
     };
     use clap::Parser;
     use color_eyre::eyre::Result;
     use test_case::test_case;
 
     use super::{
+        APEX_LOCATION_REQUIRED, APEX_LOCATION_SINGLE, APEX_LOCATION_UNKNOWN, APEX_LOCATION_UNUSED,
         APPLY_STOPPED, Action, DEVICE_ZONE_OUTSIDE_DOMAIN, DnsCommand, DnsFlags, DnsHost,
-        HOSTS_OVERLAP, OUTSIDE_ZONE, PLAN_CHANGED, ZoneArgs, check_device_zone, execute,
+        HOSTS_OVERLAP, LOCATION_TWICE, OUTSIDE_ZONE, PLAN_CHANGED, ZoneArgs, check_device_zone,
+        execute,
     };
 
     const ACCOUNT: &str = "https://acme-v02.api.letsencrypt.org/acme/acct/1";
@@ -369,6 +478,18 @@ mod tests {
     const NOT_DONE: &str = "not done: - ";
     const TTL: u32 = 600;
     const STRAY_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+    const LOCATION: &str = "--location";
+    const APEX_LOCATION: &str = "--apex-location";
+    const EU_RELAY: &str = "eu=192.0.2.1,2001:db8::1";
+    const US_RELAY: &str = "us=198.51.100.1,2001:db8::2";
+    const EU: &str = "eu";
+    const EU_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const EU_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    const US_IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+    const US_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    const EU_CHALLENGE: &str = "_acme-challenge.quiet-otter-7f3k.eu.d.caudra.net";
+    const EU_DEVICE: &str = "quiet-otter-7f3k.eu.d.caudra.net";
+    const EU_ALIAS_TARGET: &str = "_relay.eu.d.caudra.net";
 
     #[derive(Parser)]
     struct Dns {
@@ -382,11 +503,21 @@ mod tests {
             .chunks(2)
             .filter(|pair| !extra.contains(&pair[0]))
             .flatten();
-        let dns = Dns::try_parse_from(["dns", "plan"].iter().chain(required).chain(extra.iter()))?;
+        parse_plan(required.chain(extra.iter()))
+    }
+
+    fn parse_plan<'a>(args: impl Iterator<Item = &'a &'a str>) -> clap::error::Result<ZoneArgs> {
+        let dns = Dns::try_parse_from(["dns", "plan"].iter().chain(args))?;
         match dns.command {
             DnsCommand::Plan(args) => Ok(*args),
             DnsCommand::Apply(apply) => Ok(apply.zone),
         }
+    }
+
+    /// Parses `dns plan` with the regional form's flags instead of the relay's addresses.
+    fn regional_args(extra: &[&str]) -> clap::error::Result<ZoneArgs> {
+        let account = ["--acme-account-url", ACCOUNT];
+        parse_plan(account.iter().chain(extra))
     }
 
     fn flags(provider: DnsHost, values: [Option<&str>; 4]) -> DnsFlags<'_> {
@@ -459,7 +590,7 @@ mod tests {
         digest(&diff(
             &desired,
             &zone.list().await.unwrap(),
-            &spec.device_zone,
+            &spec.aliases(),
         ))
     }
 
@@ -541,7 +672,7 @@ mod tests {
     #[test_case(&[APEX_REDIRECT], true ; "apex_redirect")]
     fn the_apex_follows_the_flag(extra: &[&str], apex_redirect: bool) {
         assert_eq!(
-            zone_args(extra).unwrap().spec().unwrap().apex_redirect,
+            zone_args(extra).unwrap().spec().unwrap().apex.is_some(),
             apex_redirect
         );
     }
@@ -559,7 +690,7 @@ mod tests {
         applied.unwrap();
 
         assert_eq!(
-            plan(&zone, &spec.records(zone.min_ttl()), &spec.device_zone)
+            plan(&zone, &spec.records(zone.min_ttl()), &spec.aliases())
                 .await
                 .unwrap(),
             Vec::new()
@@ -611,5 +742,116 @@ mod tests {
         assert!(result.unwrap_err().to_string().starts_with(OUTSIDE_ZONE));
         assert!(out.is_empty());
         assert_eq!(zone.snapshot(), foreign);
+    }
+
+    #[test_case(&[LOCATION, EU_RELAY, LOCATION, US_RELAY] ; "repeated")]
+    #[test_case(&[LOCATION, "eu=192.0.2.1,2001:db8::1 us=198.51.100.1,2001:db8::2"] ; "space_separated")]
+    fn locations_give_a_relay_per_location(extra: &[&str]) {
+        let spec = regional_args(extra).unwrap().spec().unwrap();
+        let Relays::Regional(locations) = spec.relays else {
+            panic!("expected a relay per location");
+        };
+        assert_eq!(
+            locations,
+            [
+                Location {
+                    id: EU.into(),
+                    addresses: RelayAddresses {
+                        ipv4: EU_IPV4,
+                        ipv6: EU_IPV6,
+                    },
+                },
+                Location {
+                    id: "us".into(),
+                    addresses: RelayAddresses {
+                        ipv4: US_IPV4,
+                        ipv6: US_IPV6,
+                    },
+                },
+            ]
+        );
+        assert_eq!(spec.apex, None);
+    }
+
+    #[test_case(&[LOCATION, EU_RELAY, "--relay-ipv4", "192.0.2.1", "--relay-ipv6", "2001:db8::1"] ; "both_forms")]
+    #[test_case(&[LOCATION, EU_RELAY, "--relay-ipv4", "192.0.2.1"] ; "location_and_ipv4")]
+    #[test_case(&[] ; "neither_form")]
+    #[test_case(&["--relay-ipv4", "192.0.2.1"] ; "ipv4_alone")]
+    #[test_case(&[LOCATION, "EU=192.0.2.1,2001:db8::1"] ; "upper_case_id")]
+    #[test_case(&[LOCATION, "eu.west=192.0.2.1,2001:db8::1"] ; "dotted_id")]
+    #[test_case(&[LOCATION, "eu=192.0.2.1"] ; "missing_ipv6")]
+    #[test_case(&[LOCATION, "eu=2001:db8::1,192.0.2.1"] ; "swapped_addresses")]
+    #[test_case(&[LOCATION, "192.0.2.1,2001:db8::1"] ; "missing_id")]
+    fn exactly_one_relay_form_with_valid_locations_parses(extra: &[&str]) {
+        assert!(regional_args(extra).is_err());
+    }
+
+    #[test_case(&[LOCATION, EU_RELAY, LOCATION, EU_RELAY], LOCATION_TWICE ; "location_twice")]
+    #[test_case(&[LOCATION, EU_RELAY, APEX_REDIRECT], APEX_LOCATION_REQUIRED ; "redirect_without_apex_location")]
+    #[test_case(&[LOCATION, EU_RELAY, APEX_REDIRECT, APEX_LOCATION, "us"], APEX_LOCATION_UNKNOWN ; "unknown_apex_location")]
+    #[test_case(&[LOCATION, EU_RELAY, APEX_LOCATION, EU], APEX_LOCATION_UNUSED ; "apex_location_without_redirect")]
+    #[test_case(&["--relay-ipv4", "192.0.2.1", "--relay-ipv6", "2001:db8::1", APEX_LOCATION, EU], APEX_LOCATION_SINGLE ; "apex_location_without_locations")]
+    fn regional_specs_are_refused(extra: &[&str], error: &str) {
+        let refused = regional_args(extra).unwrap().spec().unwrap_err();
+        assert!(refused.to_string().starts_with(error), "{refused}");
+    }
+
+    #[test]
+    fn the_apex_points_at_its_locations_relay() {
+        let spec = regional_args(&[
+            LOCATION,
+            EU_RELAY,
+            LOCATION,
+            US_RELAY,
+            APEX_REDIRECT,
+            APEX_LOCATION,
+            "us",
+        ])
+        .unwrap()
+        .spec()
+        .unwrap();
+        assert_eq!(
+            spec.apex,
+            Some(RelayAddresses {
+                ipv4: US_IPV4,
+                ipv6: US_IPV6,
+            })
+        );
+    }
+
+    #[test_case(&["--device-zone", "d.example.net"] ; "device_zone_elsewhere")]
+    #[test_case(&["--relay-host", DEVICE_ZONE] ; "relay_host_is_the_device_zone")]
+    #[test_case(&["--relay-host", "eu.d.caudra.net"] ; "relay_host_is_a_locations_device_zone")]
+    fn regional_names_lie_below_the_zone_and_apart(extra: &[&str]) {
+        let args: Vec<&str> = [LOCATION, EU_RELAY].iter().chain(extra).copied().collect();
+        assert!(regional_args(&args).unwrap().spec().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_regional_plan_keeps_a_locations_aliases_and_converges() {
+        let alias = record(EU_DEVICE, RecordData::Cname(EU_ALIAS_TARGET.into()));
+        let challenge = record(EU_CHALLENGE, RecordData::Txt(CHALLENGE_VALUE.into()));
+        let zone = FakeZone::with(
+            parked()
+                .into_iter()
+                .chain([alias.clone(), challenge.clone()])
+                .collect(),
+        );
+        let spec = regional_args(&[LOCATION, EU_RELAY, LOCATION, US_RELAY])
+            .unwrap()
+            .spec()
+            .unwrap();
+        let reviewed = current_plan(&zone, &spec).await;
+
+        let (applied, _) = run_on(&zone, &spec, Action::Apply(&reviewed)).await;
+
+        applied.unwrap();
+        let kept = zone.snapshot();
+        assert!(kept.contains(&alias) && kept.contains(&challenge));
+        assert!(
+            !kept
+                .iter()
+                .any(|kept| kept.name == RELAY_HOST && kept.data.kind() != CAA)
+        );
     }
 }

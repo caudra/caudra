@@ -42,12 +42,16 @@ use crate::{
     certificates::key_and_csr,
     forward::{DeviceAuthority, IssuerLink, issuer_http},
     identity::Identity,
-    issuer_server::IssuerServer,
+    issuer_server::{IssuerServer, IssuerStartError, RelayPins},
+    registry::{Changes, DeviceState},
+    relay::SyncError,
     relay::{APEX_HSTS, MAX_TUNNEL_HANDSHAKES_PER_ADDRESS},
     revoke,
     testing::{
-        FakeDns, LocalIssuer, TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology, local_relay,
+        FakeDns, LocalIssuer, RegionalIssuer, SplitIssuer, TEST_DEVICE_ZONE, TEST_RELAY_HOST,
+        TestRelay, Topology, local_relay,
     },
+    throttle::ClientKey,
     tls::crypto_provider,
     unix_now,
 };
@@ -69,6 +73,14 @@ const BEFORE_RESTART: u64 = 2 * MAX_FUTURE_SKEW_SECS;
 const APEX_HOST: &str = "caudra.test";
 const APEX_REDIRECT: &str = "https://caudra.ai/landing?from=relay#intro";
 const APEX_PATH: &str = "/anything/nested?query=value";
+const EU: &str = "eu";
+const US: &str = "us";
+const UNKNOWN_DEVICE_ANSWER: (StatusCode, ErrorCode) =
+    (StatusCode::NOT_FOUND, ErrorCode::UnknownDevice);
+/// When a device that expires in a test was last seen.
+const LONG_AGO: u64 = 0;
+/// A daily quota per address that the first registration uses up.
+const ONE_REGISTRATION: u32 = 1;
 
 struct Registered {
     key: Arc<DeviceKey>,
@@ -782,12 +794,9 @@ async fn error_code(response: reqwest::Response) -> (StatusCode, ErrorCode) {
     (status, response.json::<ErrorBody>().await.unwrap().code)
 }
 
-fn sync_body() -> Vec<u8> {
-    serde_json::to_vec(&SyncRequest {
-        seen: Vec::new(),
-        since: 0,
-    })
-    .unwrap()
+/// A sync from the first cursor that reports `seen` online.
+fn sync_body(seen: Vec<String>) -> Vec<u8> {
+    serde_json::to_vec(&SyncRequest { seen, since: 0 }).unwrap()
 }
 
 #[test_case(Caller::Relay, true, true ; "pinned_both_ways")]
@@ -799,13 +808,13 @@ async fn the_issuer_and_the_relay_admit_only_the_peer_they_pin(
     trusts_issuer: bool,
     admitted: bool,
 ) {
-    let mut relay = TestRelay::start_in(Topology::Split, Limits::default())
+    let relay = TestRelay::start_in(Topology::Split, Limits::default())
         .await
         .unwrap();
     let split = relay.split().unwrap();
     let (stranger, _) = Identity::generate(STRANGER).unwrap();
     let identity = match caller {
-        Caller::Relay => &split.relay_identity,
+        Caller::Relay => split.relay_identity(),
         Caller::Stranger => &stranger,
     };
     let trusted = match trusts_issuer {
@@ -816,7 +825,7 @@ async fn the_issuer_and_the_relay_admit_only_the_peer_they_pin(
         .unwrap()
         .post(split.url().join(PATH_SYNC).unwrap())
         .header(CONTENT_TYPE, JSON)
-        .body(sync_body())
+        .body(sync_body(Vec::new()))
         .send()
         .await;
     assert_eq!(
@@ -844,6 +853,7 @@ async fn an_issuer_with_an_all_zero_pin_starts_and_admits_no_relay() {
         ZERO_PIN.parse().unwrap(),
         Duration::ZERO,
     )
+    .await
     .unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("https://{}{PATH_SYNC}", listener.local_addr().unwrap());
@@ -853,7 +863,7 @@ async fn an_issuer_with_an_all_zero_pin_starts_and_admits_no_relay() {
         .unwrap()
         .post(url)
         .header(CONTENT_TYPE, JSON)
-        .body(sync_body())
+        .body(sync_body(Vec::new()))
         .send()
         .await;
 
@@ -878,7 +888,7 @@ async fn a_relay_with_an_all_zero_issuer_pin_starts_and_answers_busy() {
 
 #[tokio::test]
 async fn a_relay_can_neither_forge_nor_replay_a_device_request() {
-    let mut relay = TestRelay::start_in(Topology::Split, Limits::default())
+    let relay = TestRelay::start_in(Topology::Split, Limits::default())
         .await
         .unwrap();
     let registered = register(&relay).await;
@@ -888,7 +898,7 @@ async fn a_relay_can_neither_forge_nor_replay_a_device_request() {
     let signed = serde_json::to_vec(&signed).unwrap();
     let swapped = serde_json::to_vec(&swapped).unwrap();
     let split = relay.split().unwrap();
-    let as_relay = issuer_http(&split.relay_identity, split.issuer_identity.pin()).unwrap();
+    let as_relay = issuer_http(split.relay_identity(), split.issuer_identity.pin()).unwrap();
     let url = split.url().join(&path).unwrap();
     let send = |headers: HeaderMap, body: Vec<u8>| {
         as_relay
@@ -965,7 +975,7 @@ async fn an_unreachable_issuer_answers_busy_and_spends_no_quota() {
         new_certificates_per_week: 1,
         ..Limits::default()
     };
-    let mut relay = TestRelay::start_in(Topology::Split, limits).await.unwrap();
+    let relay = TestRelay::start_in(Topology::Split, limits).await.unwrap();
     let key = Arc::new(DeviceKey::generate().unwrap());
     let client = RelayClient::new(
         relay.http_client().unwrap(),
@@ -1240,4 +1250,437 @@ async fn a_restarted_issuer_refuses_requests_signed_before_it_started() {
 
     assert_eq!(replayed.status, StatusCode::UNAUTHORIZED);
     assert_eq!(fresh.status, StatusCode::OK);
+}
+
+/// Asks `split` for every device, as the relay of `location` with `seen` online.
+async fn sync_as(split: &SplitIssuer, location: &str, seen: Vec<String>) -> reqwest::Response {
+    issuer_http(
+        split.identity_of(location).unwrap(),
+        split.issuer_identity.pin(),
+    )
+    .unwrap()
+    .post(split.url().join(PATH_SYNC).unwrap())
+    .header(CONTENT_TYPE, JSON)
+    .body(sync_body(seen))
+    .send()
+    .await
+    .unwrap()
+}
+
+/// The same device key, asking `relay` instead of the relay that registered it.
+fn client_at(relay: &TestRelay, registered: &Registered) -> RelayClient {
+    RelayClient::new(
+        relay.http_client().unwrap(),
+        relay.relay_url().clone(),
+        Arc::clone(&registered.key),
+    )
+}
+
+#[tokio::test]
+async fn a_device_lives_only_in_the_location_whose_relay_registered_it() {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let america = regions.relay(US).await.unwrap();
+
+    let (registered, _, _) = online_device(&europe).await;
+    let host = &registered.device.host;
+    assert_eq!(
+        *host,
+        format!("{}.{EU}.{TEST_DEVICE_ZONE}", registered.device.name)
+    );
+    round_trip(&mut connect(&europe, host).await.unwrap()).await;
+
+    america.sync_mirror().await.unwrap();
+    assert_eq!(
+        america
+            .mirror()
+            .mirrored(registered.device.id.clone())
+            .await
+            .unwrap(),
+        DeviceState::Unknown
+    );
+    assert!(connect(&america, host).await.is_err());
+    let elsewhere = client_at(&america, &registered);
+    let (_, order) = order_for(host, None);
+    assert_eq!(api_error(elsewhere.device().await), UNKNOWN_DEVICE_ANSWER);
+    assert_eq!(
+        api_error(elsewhere.order_certificate(&order).await),
+        UNKNOWN_DEVICE_ANSWER
+    );
+    assert_eq!(
+        api_error(elsewhere.certificate().await),
+        UNKNOWN_DEVICE_ANSWER
+    );
+    assert_eq!(api_error(elsewhere.forget().await), UNKNOWN_DEVICE_ANSWER);
+    assert_eq!(api_error(elsewhere.register().await), UNKNOWN_DEVICE_ANSWER);
+    match america.tunnel(&registered.key).await {
+        Err(ConnectError::Refused { code, .. }) => assert_eq!(code, RefuseCode::UnknownDevice),
+        Err(error) => panic!("expected an unknown device refusal, got {error}"),
+        Ok(_) => panic!("expected an unknown device refusal, got a tunnel"),
+    }
+    assert_eq!(registered.client.device().await.unwrap(), registered.device);
+}
+
+#[test_case(EU, true ; "the_registering_location")]
+#[test_case(US, false ; "another_location")]
+#[tokio::test]
+async fn the_issuer_answers_a_relays_sync_for_the_location_its_pin_names(
+    location: &str,
+    listed: bool,
+) {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let registered = register(&europe).await;
+
+    let answer: Changes = sync_as(regions.split(), location, Vec::new())
+        .await
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.location, location);
+    let ids: Vec<String> = answer.changes.into_iter().map(|change| change.id).collect();
+    assert_eq!(ids.contains(&registered.device.id), listed);
+}
+
+#[tokio::test]
+async fn a_relay_pinned_for_another_location_mirrors_nothing() {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let america = regions.relay(US).await.unwrap();
+    let registered = register(&america).await;
+    let misplaced = regions.relay_for(US, EU).await.unwrap();
+
+    assert!(matches!(
+        misplaced.sync_mirror().await,
+        Err(SyncError::Location { location, .. }) if location == US
+    ));
+    assert_eq!(
+        misplaced
+            .mirror()
+            .mirrored(registered.device.id)
+            .await
+            .unwrap(),
+        DeviceState::Unknown
+    );
+}
+
+/// Retires the device of `location`, as its authority does once it goes unseen for too long.
+async fn expire(registry: &Registry, device: &Device, location: &str) {
+    registry
+        .touch(vec![device.id.clone()], location.into(), LONG_AGO)
+        .await
+        .unwrap();
+    let now = unix_now();
+    let retired = registry.expire(now, now).await.unwrap();
+    assert!(retired.contains(&device.name));
+}
+
+#[test_case(true ; "after_its_certificate_was_issued")]
+#[test_case(false ; "while_its_order_is_outstanding")]
+#[tokio::test]
+async fn an_expired_key_cannot_move_to_another_location(completed: bool) {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let america = regions.relay(US).await.unwrap();
+    let registered = register(&europe).await;
+    match completed {
+        true => {
+            issue(&registered, None).await;
+        }
+        false => {
+            let orders = europe.issuer().orders();
+            orders.hold();
+            let client = client_at(&europe, &registered);
+            let host = registered.device.host.clone();
+            tokio::spawn(async move {
+                let (_, order) = order_for(&host, None);
+                client.order_certificate(&order).await
+            });
+            orders.arrived().await;
+        }
+    }
+    let registry = europe.authority().registry();
+
+    expire(registry, &registered.device, EU).await;
+
+    let elsewhere = client_at(&america, &registered);
+    let (_, order) = order_for(&registered.device.host, None);
+    assert_eq!(api_error(elsewhere.register().await), UNKNOWN_DEVICE_ANSWER);
+    assert_eq!(
+        api_error(elsewhere.certificate().await),
+        UNKNOWN_DEVICE_ANSWER
+    );
+    assert_eq!(
+        api_error(elsewhere.order_certificate(&order).await),
+        UNKNOWN_DEVICE_ANSWER
+    );
+    assert_eq!(
+        registry.device(registered.device.id.clone()).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_relay_mirrors_the_expiry_of_its_device_whatever_another_location_tries() {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let america = regions.relay(US).await.unwrap();
+    let registered = register(&europe).await;
+    europe.sync_mirror().await.unwrap();
+    let mirrored = || europe.mirror().mirrored(registered.device.id.clone());
+    assert!(matches!(mirrored().await.unwrap(), DeviceState::Bound(_)));
+
+    expire(europe.authority().registry(), &registered.device, EU).await;
+    assert_eq!(
+        api_error(client_at(&america, &registered).register().await),
+        UNKNOWN_DEVICE_ANSWER
+    );
+    europe.sync_mirror().await.unwrap();
+
+    assert_eq!(mirrored().await.unwrap(), DeviceState::Unknown);
+}
+
+/// The status and body of a request `signer` signs, through `relay`.
+async fn signed_answer(
+    relay: &TestRelay,
+    signer: &DeviceKey,
+    method: Method,
+    path: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Bytes) {
+    let answer = relay
+        .http_client()
+        .unwrap()
+        .request(method.clone(), relay.relay_url().join(path).unwrap())
+        .headers(forwarded_headers(signer, &method, path, &body))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    (answer.status(), answer.bytes().await.unwrap())
+}
+
+/// The status and body of registering `key` through `relay`, signed by `signer`.
+async fn registration_answer(
+    relay: &TestRelay,
+    key: &DeviceKey,
+    signer: &DeviceKey,
+) -> (StatusCode, Bytes) {
+    let body = serde_json::to_vec(&RegisterRequest {
+        public_key: key.public_key(),
+    })
+    .unwrap();
+    signed_answer(relay, signer, Method::POST, PATH_DEVICES, body).await
+}
+
+/// How a registration for a key is tried.
+#[derive(Debug, Clone, Copy)]
+enum Attempt {
+    /// Once the address registered as many devices today as it may.
+    OverQuota,
+    /// Signed by another key.
+    BadSignature,
+    /// Signed by the key.
+    Signed,
+}
+
+#[test_case(Attempt::OverQuota, StatusCode::TOO_MANY_REQUESTS ; "over_quota")]
+#[test_case(Attempt::BadSignature, StatusCode::UNAUTHORIZED ; "bad_signature")]
+#[test_case(Attempt::Signed, StatusCode::NOT_FOUND ; "signed")]
+#[tokio::test]
+async fn a_key_of_another_location_answers_as_one_that_does_not_exist(
+    attempt: Attempt,
+    status: StatusCode,
+) {
+    let limits = match attempt {
+        Attempt::OverQuota => Limits {
+            registrations_per_ip_per_day: ONE_REGISTRATION,
+            ..Limits::default()
+        },
+        Attempt::BadSignature | Attempt::Signed => Limits::default(),
+    };
+    let regions = RegionalIssuer::start_with(&[EU, US], limits).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let america = regions.relay(US).await.unwrap();
+    let foreign = register(&europe).await;
+    let absent = DeviceKey::generate().unwrap();
+    let stranger = DeviceKey::generate().unwrap();
+
+    let (foreign_answer, absent_answer) = match attempt {
+        Attempt::OverQuota => (
+            registration_answer(&america, &foreign.key, &foreign.key).await,
+            registration_answer(&america, &absent, &absent).await,
+        ),
+        Attempt::BadSignature => (
+            registration_answer(&america, &foreign.key, &stranger).await,
+            registration_answer(&america, &absent, &stranger).await,
+        ),
+        Attempt::Signed => (
+            registration_answer(&america, &foreign.key, &foreign.key).await,
+            signed_answer(
+                &america,
+                &absent,
+                Method::GET,
+                &device_path(&absent.device_id()),
+                Vec::new(),
+            )
+            .await,
+        ),
+    };
+
+    assert_eq!(foreign_answer.0, status);
+    assert_eq!(foreign_answer, absent_answer);
+}
+
+async fn assert_unknown_and_refused(relay: &TestRelay, registered: &Registered) {
+    assert_eq!(
+        relay
+            .mirror()
+            .mirrored(registered.device.id.clone())
+            .await
+            .unwrap(),
+        DeviceState::Unknown
+    );
+    match relay.tunnel(&registered.key).await {
+        Err(ConnectError::Refused { code, .. }) => assert_eq!(code, RefuseCode::UnknownDevice),
+        Err(error) => panic!("expected an unknown device refusal, got {error}"),
+        Ok(_) => panic!("expected an unknown device refusal, got a tunnel"),
+    }
+    assert!(connect(relay, &registered.device.host).await.is_err());
+}
+
+#[tokio::test]
+async fn a_relay_pinned_for_another_location_closes_the_tunnels_it_admitted_before_its_sync() {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let (registered, key_pkcs8, _) = online_device(&europe).await;
+    let chain = registered.client.certificate().await.unwrap().chain_pem;
+    regions.split().stop().await;
+    let misplaced = europe.reconfigure(US, EU).await.unwrap();
+    let tunnel = misplaced.tunnel(&registered.key).await.unwrap();
+    let (serving, _) = serve_device(tunnel, &chain.unwrap(), key_pkcs8);
+    regions.split().restart().await.unwrap();
+
+    assert!(matches!(
+        misplaced.sync_mirror().await,
+        Err(SyncError::Location { .. })
+    ));
+
+    serving.await.unwrap();
+    assert_unknown_and_refused(&misplaced, &registered).await;
+}
+
+#[test_case(EU, US ; "zone_changed")]
+#[test_case(US, US ; "pin_and_zone_changed")]
+#[tokio::test]
+async fn a_relay_restarted_for_another_zone_forgets_its_mirror_before_it_syncs(
+    location: &str,
+    zone_location: &str,
+) {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let (registered, _, _) = online_device(&europe).await;
+    regions.split().stop().await;
+
+    let moved = europe.reconfigure(location, zone_location).await.unwrap();
+
+    assert_unknown_and_refused(&moved, &registered).await;
+}
+
+#[tokio::test]
+async fn a_relay_answered_for_another_location_syncs_only_in_the_background() {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let misplaced = regions.relay_for(US, EU).await.unwrap();
+    misplaced.zone_mismatched().await;
+    let mismatches = misplaced.mirror_zone_mismatches();
+
+    register(&misplaced).await;
+
+    assert_eq!(misplaced.mirror_zone_mismatches(), mismatches);
+}
+
+/// Whether a relay's pin is set at the issuer, or a placeholder of zeros.
+#[derive(Debug, Clone, Copy)]
+enum Pin {
+    Set,
+    Unset,
+}
+
+#[test_case(&[(EU, Pin::Set)], &[(US, 2)] ; "a_location_without_a_relay")]
+#[test_case(&[(EU, Pin::Set), (US, Pin::Unset)], &[(US, 2)] ; "a_location_with_an_unset_pin")]
+#[test_case(&[(EU, Pin::Set), (US, Pin::Set)], &[] ; "a_relay_for_every_location")]
+#[tokio::test]
+async fn an_issuer_starts_only_with_a_relay_for_every_location_its_devices_live_in(
+    pinned: &[(&str, Pin)],
+    stranded: &[(&str, u64)],
+) {
+    let db = TempDir::new().unwrap();
+    let registry = Registry::open(&db.path().join(DB_FILE)).unwrap();
+    let config = AuthorityConfig::new(
+        TEST_DEVICE_ZONE.to_owned(),
+        &Limits::default(),
+        DEFAULT_INACTIVE_AFTER,
+    );
+    let register_in = |location: &str| {
+        registry.register(
+            DeviceKey::generate().unwrap().public_key(),
+            location.into(),
+            ClientKey::new(Ipv4Addr::LOCALHOST.into()),
+            config.registrations,
+            unix_now(),
+        )
+    };
+    for location in [EU, US, US] {
+        register_in(location).await.unwrap();
+    }
+    let revoked = register_in(US).await.unwrap();
+    registry.revoke(revoked.id, unix_now()).await.unwrap();
+    let issuer = Arc::new(LocalIssuer::new(Arc::new(FakeDns::default())).unwrap());
+    let authority = Authority::start(config, registry, issuer).await.unwrap();
+    let (identity, _) = Identity::generate(STRANGER).unwrap();
+    let pins = pinned
+        .iter()
+        .map(|&(location, pin)| {
+            let pin = match pin {
+                Pin::Set => Identity::generate(STRANGER).unwrap().0.pin(),
+                Pin::Unset => ZERO_PIN.parse().unwrap(),
+            };
+            (location.to_owned(), pin)
+        })
+        .collect();
+    let relays = RelayPins::new(pins).unwrap();
+
+    let refused = match IssuerServer::new(authority, &identity, relays, Duration::ZERO).await {
+        Ok(_) => Vec::new(),
+        Err(IssuerStartError::Stranded(stranded)) => stranded,
+        Err(error) => panic!("expected a refusal for stranded devices, got {error}"),
+    };
+
+    let stranded: Vec<(String, u64)> = stranded
+        .iter()
+        .map(|&(location, count)| (location.to_owned(), count))
+        .collect();
+    assert_eq!(refused, stranded);
+}
+
+#[test_case(EU, false ; "its_own_relay")]
+#[test_case(US, true ; "another_locations_relay")]
+#[tokio::test]
+async fn only_the_relay_of_a_devices_location_keeps_it_alive(seen_by: &str, expired: bool) {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let registered = register(&europe).await;
+    let registry = europe.authority().registry();
+    let id = registered.device.id.clone();
+    registry
+        .touch(vec![id.clone()], EU.into(), LONG_AGO)
+        .await
+        .unwrap();
+    let synced_from = unix_now();
+
+    let answer = sync_as(regions.split(), seen_by, vec![id]).await;
+
+    assert_eq!(answer.status(), StatusCode::OK);
+    let retired = registry.expire(synced_from, unix_now()).await.unwrap();
+    assert_eq!(retired.contains(&registered.device.name), expired);
 }

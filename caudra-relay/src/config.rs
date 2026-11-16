@@ -5,7 +5,7 @@ use color_eyre::eyre::{Result, bail};
 use http::HeaderValue;
 use url::Url;
 
-use crate::dns::{at_or_below, overlap};
+use crate::dns::{at_or_below, is_dns_label, overlap};
 
 pub const DEFAULT_DRAIN: Duration = Duration::from_secs(80);
 pub const MAX_DRAIN: Duration = Duration::from_secs(90);
@@ -24,7 +24,6 @@ const DEFAULT_STREAMS_PER_CLIENT: usize = MAX_RELAY_STREAMS / 2;
 const DEFAULT_BANDWIDTH_PER_DEVICE: u64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_DNS_NAME: usize = 253;
-const MAX_DNS_LABEL: usize = 63;
 const APEX_PAIR_REQUIRED: &str = "--apex-host and --apex-redirect must be set together";
 const APEX_HOST_INVALID: &str = "--apex-host must be a DNS name that is neither the relay host nor the device zone, nor below either";
 const HOSTS_OVERLAP: &str = "the relay host and the device zone must not be equal or lie one below the other, or device names would collide with the relay's own";
@@ -126,15 +125,7 @@ impl RelayConfig {
         if host.len() > MAX_DNS_NAME
             || !host.contains('.')
             || host.parse::<IpAddr>().is_ok()
-            || host.split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > MAX_DNS_LABEL
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
+            || !host.split('.').all(is_dns_label)
             || at_or_below(&host, &self.relay_host)
             || at_or_below(&host, &self.device_zone)
         {
@@ -169,6 +160,16 @@ impl RelayConfig {
             .map(|(host, redirect)| (host.as_str(), redirect))
     }
 
+    /// Whether the relay may mirror the devices an authority answers for, which live under
+    /// `device_zone`: only those of its own device zone. An authority that names no zone
+    /// predates locations and may answer only for no location.
+    pub fn serves(&self, device_zone: &str, location: &str) -> bool {
+        match device_zone {
+            "" => location.is_empty(),
+            zone => zone.eq_ignore_ascii_case(&self.device_zone),
+        }
+    }
+
     /// The device name an SNI addresses, if it is a single label under the device zone.
     pub fn device_name<'a>(&self, sni: &'a str) -> Option<&'a str> {
         sni.strip_suffix(self.device_zone.as_str())?
@@ -187,6 +188,7 @@ mod tests {
 
     const RELAY_HOST: &str = "relay.caudra.net";
     const DEVICE_ZONE: &str = "d.caudra.net";
+    const EU_ZONE: &str = "eu.d.caudra.net";
     const APEX_HOST: &str = "caudra.net";
     const REDIRECT: &str = "https://caudra.ai/path?query=value#fragment";
 
@@ -253,6 +255,24 @@ mod tests {
             checked.err().map(|error| error.to_string()).as_deref(),
             error
         );
+    }
+
+    #[test_case(DEVICE_ZONE, DEVICE_ZONE, "", true ; "no_location")]
+    #[test_case(EU_ZONE, EU_ZONE, "eu", true ; "own_location")]
+    #[test_case(EU_ZONE, "EU.D.Caudra.Net", "eu", true ; "own_location_but_for_case")]
+    #[test_case(EU_ZONE, "us.d.caudra.net", "us", false ; "another_location")]
+    #[test_case(DEVICE_ZONE, EU_ZONE, "eu", false ; "zone_without_a_location")]
+    #[test_case(EU_ZONE, DEVICE_ZONE, "", false ; "no_location_for_a_zone_with_one")]
+    #[test_case(DEVICE_ZONE, "", "", true ; "authority_before_locations")]
+    #[test_case(EU_ZONE, "", "eu", false ; "location_without_a_zone")]
+    fn a_relay_serves_only_its_device_zone(
+        device_zone: &str,
+        answered_zone: &str,
+        location: &str,
+        served: bool,
+    ) {
+        let config = RelayConfig::new(RELAY_HOST, device_zone);
+        assert_eq!(config.serves(answered_zone, location), served);
     }
 
     #[test_case("quiet-otter-7f3k.d.caudra.net", Some("quiet-otter-7f3k") ; "device")]

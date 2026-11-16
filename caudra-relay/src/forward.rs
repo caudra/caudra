@@ -4,7 +4,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Extension, Router,
     body::{Body, Bytes, to_bytes},
     http::{
         HeaderValue, Method, Request, StatusCode,
@@ -18,9 +18,8 @@ use thiserror::Error;
 use url::Url;
 
 use crate::{
-    authority::{Authority, PATH_SYNC, SyncRequest},
+    authority::{Authority, PATH_SYNC, RelayLocation, SyncAnswer, SyncRequest},
     identity::{CertPin, Identity, IdentityError},
-    registry::Changes,
 };
 
 /// A forwarded request waits this long for the issuer, which answers an order within seconds.
@@ -131,7 +130,9 @@ impl From<DeviceAuthority> for IssuerLink {
     fn from(authority: DeviceAuthority) -> Self {
         match authority {
             DeviceAuthority::Local(authority) => Self::Local {
-                router: authority.router(),
+                router: authority
+                    .router()
+                    .layer(Extension(RelayLocation::default())),
                 authority,
             },
             DeviceAuthority::Remote(remote) => Self::Remote(remote),
@@ -186,7 +187,7 @@ impl IssuerLink {
     }
 
     /// Reports the devices seen online and returns the devices changed after cursor `since`.
-    pub async fn sync(&self, seen: Vec<String>, since: u64) -> Result<Changes, Unreachable> {
+    pub async fn sync(&self, seen: Vec<String>, since: u64) -> Result<SyncAnswer, Unreachable> {
         let body = serde_json::to_vec(&SyncRequest { seen, since })?;
         let request = Request::builder()
             .method(Method::POST)

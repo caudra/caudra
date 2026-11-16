@@ -14,11 +14,12 @@ use url::Url;
 use super::{CAA, QUOTE, Record, RecordData, TXT, ZoneApi, ZoneRecord, host_name, parse_caa};
 use crate::issuer::{DnsError, DnsProvider, TxtRecord};
 
-/// The label below the device zone that a device name points at while it holds a challenge
-/// record. The `*.<device zone>` wildcard answers it with the relay's addresses and no CAA, so a
-/// CA that follows the alias to look up CAA climbs on to the device zone's own records. The
-/// relay host would not do: its CAA allows only TLS-ALPN-01. A device label holds only letters,
-/// digits and hyphens, so the label never names a device.
+/// The label below the device zone, or below a location in it, that a device name points at
+/// while it holds a challenge record. The `*.<device zone>` wildcard, or `*.<location>.<device
+/// zone>`, answers it with the relay's addresses and no CAA, so a CA that follows the alias to
+/// look up CAA climbs on to the device zone's own records. The relay host would not do: its CAA
+/// allows only TLS-ALPN-01. A device label holds only letters, digits and hyphens, so the label
+/// never names a device.
 pub const RELAY_ALIAS_LABEL: &str = "_relay";
 
 /// Cloudflare's public resolver, asked over DNS-over-HTTPS whether a new record is visible.
@@ -37,8 +38,9 @@ const CAA_ACCOUNT: &str = "accounturi";
 const CAA_METHODS: &str = "validationmethods";
 const DNS_01: &str = "dns-01";
 
-/// Changes TXT records through a [`ZoneApi`], and only `_acme-challenge.<name>.<device zone>`,
-/// each with its [`ChallengeAlias`] at `<name>.<device zone>`.
+/// Changes TXT records through a [`ZoneApi`], and only `_acme-challenge.<name>.<device zone>`
+/// or `_acme-challenge.<name>.<location>.<device zone>`, each with its [`ChallengeAlias`] at the
+/// device name.
 pub struct ChallengeDns {
     zone: Arc<dyn ZoneApi>,
     http: reqwest::Client,
@@ -47,13 +49,18 @@ pub struct ChallengeDns {
     alias: ChallengeAlias,
 }
 
-/// A challenge TXT at `_acme-challenge.<name>.<device zone>` makes `<name>.<device zone>` an
-/// empty non-terminal, which the `*.<device zone>` wildcard no longer answers (RFC 4592), and
-/// resolvers may cache that empty answer. While the TXT exists, a CNAME from the device name to
-/// [`RELAY_ALIAS_LABEL`] keeps it resolving to the relay.
-pub(super) struct ChallengeAlias {
+/// A challenge TXT at `_acme-challenge.<device name>` makes the device name an empty
+/// non-terminal, which the wildcard of its location no longer answers (RFC 4592), and resolvers
+/// may cache that empty answer. While the TXT exists, a CNAME from the device name to
+/// [`RELAY_ALIAS_LABEL`] in its location keeps it resolving to its location's relay.
+///
+/// Device names are `<name>.<location>.<device zone>` for each of `locations`, and
+/// `<name>.<device zone>` for the empty location. Any other name is not a device's, so neither
+/// its challenge record nor its alias is the issuer's to change.
+#[derive(Debug, Clone)]
+pub struct ChallengeAlias {
     device_zone: String,
-    target: String,
+    locations: Vec<String>,
 }
 
 /// A listed alias, the device label it serves, and whether a challenge record still needs it.
@@ -68,9 +75,12 @@ struct ListedAlias<'a> {
 enum CaaWarning {
     /// The device zone's CAA records, which do not bind issuance to the account and DNS-01.
     Unbound(Vec<String>),
-    /// CAA records at the alias target, which a CA uses for a device name during its challenge
+    /// CAA records at an alias target, which a CA uses for a device name during its challenge
     /// in place of the device zone's.
-    AtAliasTarget(Vec<String>),
+    AtAliasTarget {
+        name: String,
+        records: Vec<String>,
+    },
     Unread {
         name: String,
         error: String,
@@ -97,7 +107,14 @@ struct Answer {
 }
 
 impl ChallengeDns {
-    pub fn new(zone: Arc<dyn ZoneApi>, http: reqwest::Client, device_zone: &str) -> Self {
+    /// Answers challenges for the device names of `locations` under `device_zone`, the empty
+    /// location for names right below it.
+    pub fn new(
+        zone: Arc<dyn ZoneApi>,
+        http: reqwest::Client,
+        device_zone: &str,
+        locations: &[String],
+    ) -> Self {
         let deadline = zone.propagation_deadline();
         Self {
             zone,
@@ -108,7 +125,7 @@ impl ChallengeDns {
                 poll: PROPAGATION_POLL,
                 deadline,
             },
-            alias: ChallengeAlias::new(device_zone),
+            alias: ChallengeAlias::new(device_zone, locations),
         }
     }
 
@@ -196,24 +213,29 @@ impl ChallengeDns {
     }
 
     /// What is wrong with the CAA records a CA would use for device names: the device zone's,
-    /// and any at the alias target, which a CA reaches through a device name's alias first.
+    /// and any at each location's alias target, which a CA reaches through a device name's
+    /// alias first.
     async fn caa_warnings(&self, account_url: &str) -> Vec<CaaWarning> {
         let unread = |name: &str, error: DnsError| CaaWarning::Unread {
             name: name.to_owned(),
             error: error.to_string(),
         };
         let zone = self.alias.device_zone.as_str();
-        let target = self.alias.target.as_str();
         let mut warnings = Vec::new();
         match self.resolve(zone, CAA).await {
             Ok(records) if caa_binds(&records, account_url) => {}
             Ok(records) => warnings.push(CaaWarning::Unbound(records)),
             Err(error) => warnings.push(unread(zone, error)),
         }
-        match self.resolve(target, CAA).await {
-            Ok(records) if records.is_empty() => {}
-            Ok(records) => warnings.push(CaaWarning::AtAliasTarget(records)),
-            Err(error) => warnings.push(unread(target, error)),
+        for target in self.alias.targets() {
+            match self.resolve(&target, CAA).await {
+                Ok(records) if records.is_empty() => {}
+                Ok(records) => warnings.push(CaaWarning::AtAliasTarget {
+                    name: target,
+                    records,
+                }),
+                Err(error) => warnings.push(unread(&target, error)),
+            }
         }
         warnings
     }
@@ -228,27 +250,56 @@ impl ChallengeDns {
 }
 
 impl ChallengeAlias {
-    pub(super) fn new(device_zone: &str) -> Self {
-        let device_zone = host_name(device_zone);
+    /// The aliases of device names in `locations` under `device_zone`, the empty location for
+    /// names right below it.
+    pub fn new(device_zone: &str, locations: &[String]) -> Self {
         Self {
-            target: format!("{RELAY_ALIAS_LABEL}.{device_zone}"),
-            device_zone,
+            device_zone: host_name(device_zone),
+            locations: locations
+                .iter()
+                .map(|location| location.to_ascii_lowercase())
+                .collect(),
         }
     }
 
-    /// The label of `name`, in lower case, when `name` is a device name: one label of letters,
-    /// digits and hyphens below the device zone, in any case and with or without the final dot.
-    /// Wildcards and underscore labels such as the alias target never qualify.
+    /// `_relay.<location>.<device zone>`, or `_relay.<device zone>` for the empty location.
+    fn target(&self, location: &str) -> String {
+        match location {
+            "" => format!("{RELAY_ALIAS_LABEL}.{}", self.device_zone),
+            location => format!("{RELAY_ALIAS_LABEL}.{location}.{}", self.device_zone),
+        }
+    }
+
+    /// The alias target of every location.
+    fn targets(&self) -> Vec<String> {
+        self.locations
+            .iter()
+            .map(|location| self.target(location))
+            .collect()
+    }
+
+    /// The device label of `name` and its location after it, as `<name>` or
+    /// `<name>.<location>`, in lower case, when `name` is a device name: one label of letters,
+    /// digits and hyphens below one of the locations, in any case and with or without the final
+    /// dot. Wildcards, underscore labels such as the alias target, unknown locations and deeper
+    /// names never qualify.
     fn device_label(&self, name: &str) -> Option<String> {
         let name = host_name(name);
-        let label = name
+        let relative = name
             .strip_suffix(self.device_zone.as_str())?
             .strip_suffix('.')?;
+        let (label, location) = relative.split_once('.').unwrap_or((relative, ""));
         let valid = !label.is_empty()
             && label
                 .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-        valid.then(|| label.to_owned())
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && self.locations.iter().any(|known| known == location);
+        valid.then(|| relative.to_owned())
+    }
+
+    /// The location of a device label [`ChallengeAlias::device_label`] returned.
+    fn location(label: &str) -> &str {
+        label.split_once('.').map_or("", |(_, location)| location)
     }
 
     /// The device label whose challenge record `name` is.
@@ -264,18 +315,17 @@ impl ChallengeAlias {
         Record::new(
             &format!("{label}.{}", self.device_zone),
             ttl,
-            RecordData::Cname(self.target.clone()),
+            RecordData::Cname(self.target(Self::location(label))),
         )
     }
 
-    /// The device label `record` points at the target, when it is an alias.
+    /// The device label `record` points at its location's target, when it is an alias.
     pub(super) fn pinned(&self, record: &Record) -> Option<String> {
-        match &record.data {
-            RecordData::Cname(target) if host_name(target) == self.target => {
-                self.device_label(&record.name)
-            }
-            _ => None,
-        }
+        let RecordData::Cname(target) = &record.data else {
+            return None;
+        };
+        self.device_label(&record.name)
+            .filter(|label| host_name(target) == self.target(Self::location(label)))
     }
 
     /// The aliases in `listed`, each needed while a challenge TXT for its device name is listed
@@ -428,7 +478,6 @@ impl DnsProvider for ChallengeDns {
 
     async fn check_caa(&self, account_url: &str) {
         let zone = self.alias.device_zone.as_str();
-        let target = self.alias.target.as_str();
         let warnings = self.caa_warnings(account_url).await;
         if warnings.is_empty() {
             info!(
@@ -444,8 +493,8 @@ impl DnsProvider for ChallengeDns {
                     ?records,
                     "CAA on the device zone does not bind issuance to this ACME account and DNS-01, so whoever controls the relay could get certificates for device names"
                 ),
-                CaaWarning::AtAliasTarget(records) => warn!(
-                    name = target,
+                CaaWarning::AtAliasTarget { name, records } => warn!(
+                    name,
                     ?records,
                     "the alias target has CAA records, which a CA uses for a device name during its challenge in place of the device zone's, so orders may fail. Remove them, such as a wildcard CAA record in the device zone"
                 ),
@@ -495,6 +544,13 @@ mod tests {
     const OTHER_NAME: &str = "_acme-challenge.swift-owl-9xyz.d.caudra.net";
     const OTHER_DEVICE: &str = "swift-owl-9xyz.d.caudra.net";
     const ALIAS_TARGET: &str = "_relay.d.caudra.net";
+    const EU: &str = "eu";
+    const US: &str = "us";
+    const EU_NAME: &str = "_acme-challenge.quiet-otter-7f3k.eu.d.caudra.net";
+    const EU_LABEL: &str = "quiet-otter-7f3k.eu";
+    const EU_DEVICE: &str = "quiet-otter-7f3k.eu.d.caudra.net";
+    const EU_TARGET: &str = "_relay.eu.d.caudra.net";
+    const US_TARGET: &str = "_relay.us.d.caudra.net";
     /// The ids [`FakeZone`] gives the first and second records it holds.
     const FIRST_ID: &str = "0";
     const SECOND_ID: &str = "1";
@@ -585,7 +641,22 @@ mod tests {
                 poll: Duration::ZERO,
                 deadline: Duration::ZERO,
             },
-            ..ChallengeDns::new(zone, reqwest::Client::new(), DEVICE_ZONE)
+            ..ChallengeDns::new(zone, reqwest::Client::new(), DEVICE_ZONE, &no_location())
+        }
+    }
+
+    fn no_location() -> Vec<String> {
+        vec![String::new()]
+    }
+
+    fn regions() -> Vec<String> {
+        vec![EU.into(), US.into()]
+    }
+
+    fn regional(zone: Arc<dyn ZoneApi>, resolver: String) -> ChallengeDns {
+        ChallengeDns {
+            alias: ChallengeAlias::new(DEVICE_ZONE, &regions()),
+            ..challenges(zone, resolver)
         }
     }
 
@@ -643,7 +714,7 @@ mod tests {
         pinned: bool,
     ) {
         assert_eq!(
-            ChallengeAlias::new(DEVICE_ZONE)
+            ChallengeAlias::new(DEVICE_ZONE, &no_location())
                 .pinned(&cname(name, target))
                 .is_some(),
             pinned
@@ -652,12 +723,67 @@ mod tests {
 
     #[test]
     fn the_alias_target_is_the_reserved_label_in_the_device_zone() {
-        let aliases = ChallengeAlias::new("D.Caudra.Net.");
-        assert_eq!(aliases.target, format!("{RELAY_ALIAS_LABEL}.{DEVICE_ZONE}"));
+        let aliases = ChallengeAlias::new("D.Caudra.Net.", &no_location());
+        assert_eq!(
+            aliases.targets(),
+            [format!("{RELAY_ALIAS_LABEL}.{DEVICE_ZONE}")]
+        );
         assert_eq!(
             aliases.pinned(&aliases.record(LABEL, ttl())).as_deref(),
             Some(LABEL)
         );
+    }
+
+    #[test_case(EU_NAME, Some(EU_LABEL) ; "device_in_a_location")]
+    #[test_case("_ACME-Challenge.Quiet-Otter-7F3K.EU.D.Caudra.Net.", Some(EU_LABEL) ; "mixed_case")]
+    #[test_case(NAME, None ; "no_location")]
+    #[test_case("_acme-challenge.quiet-otter-7f3k.ap.d.caudra.net", None ; "unknown_location")]
+    #[test_case("_acme-challenge.a.b.eu.d.caudra.net", None ; "nested_device")]
+    #[test_case("_acme-challenge._relay.eu.d.caudra.net", None ; "alias_target")]
+    #[test_case("_acme-challenge.*.eu.d.caudra.net", None ; "wildcard")]
+    #[test_case("_acme-challenge.eu.d.caudra.net", None ; "location_itself")]
+    fn only_device_challenge_records_in_a_location_may_change(name: &str, label: Option<&str>) {
+        let dns = regional(Arc::new(FakeZone::default()), RESOLVER_PATH.into());
+        assert_eq!(dns.check_name(name).ok().as_deref(), label);
+    }
+
+    #[test_case(EU_DEVICE, EU_TARGET, true ; "device_to_its_locations_target")]
+    #[test_case("Quiet-Otter-7F3K.EU.D.Caudra.Net.", "_Relay.EU.D.Caudra.Net.", true ; "mixed_case_and_final_dot")]
+    #[test_case("swift-owl-9xyz.us.d.caudra.net", US_TARGET, true ; "another_location")]
+    #[test_case(EU_DEVICE, US_TARGET, false ; "device_to_another_locations_target")]
+    #[test_case(EU_DEVICE, ALIAS_TARGET, false ; "device_to_the_zone_target")]
+    #[test_case(DEVICE, ALIAS_TARGET, false ; "no_location")]
+    #[test_case("quiet-otter-7f3k.ap.d.caudra.net", "_relay.ap.d.caudra.net", false ; "unknown_location")]
+    #[test_case("a.b.eu.d.caudra.net", EU_TARGET, false ; "nested_device")]
+    #[test_case("*.eu.d.caudra.net", EU_TARGET, false ; "wildcard")]
+    #[test_case(EU_TARGET, EU_TARGET, false ; "the_target_itself")]
+    #[test_case("_RELAY.eu.d.caudra.net", EU_TARGET, false ; "the_target_in_upper_case")]
+    #[test_case("eu.d.caudra.net", EU_TARGET, false ; "the_location_itself")]
+    #[test_case("quiet_otter.eu.d.caudra.net", EU_TARGET, false ; "underscore_label")]
+    fn only_device_names_pointing_at_their_locations_target_are_aliases(
+        name: &str,
+        target: &str,
+        pinned: bool,
+    ) {
+        assert_eq!(
+            ChallengeAlias::new(DEVICE_ZONE, &regions())
+                .pinned(&cname(name, target))
+                .is_some(),
+            pinned
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_in_a_location_points_at_its_locations_target() {
+        let zone = Arc::new(FakeZone::default());
+        let dns = regional(zone.clone(), RESOLVER_PATH.into());
+        let record = dns.set_txt(EU_NAME, VALUE).await.unwrap();
+        assert_eq!(
+            zone.snapshot(),
+            vec![cname(EU_DEVICE, EU_TARGET), txt(EU_NAME, VALUE)]
+        );
+        dns.remove_txt(&record).await.unwrap();
+        assert!(zone.snapshot().is_empty());
     }
 
     #[tokio::test]
@@ -949,7 +1075,7 @@ mod tests {
 
     #[test_case(&[BOUND], &[], &[] ; "bound")]
     #[test_case(&[ANY_ACCOUNT], &[], &[CaaWarning::Unbound(vec![ANY_ACCOUNT.into()])] ; "unbound")]
-    #[test_case(&[BOUND], &[ANY_ACCOUNT], &[CaaWarning::AtAliasTarget(vec![ANY_ACCOUNT.into()])] ; "caa_at_the_alias_target")]
+    #[test_case(&[BOUND], &[ANY_ACCOUNT], &[CaaWarning::AtAliasTarget { name: ALIAS_TARGET.into(), records: vec![ANY_ACCOUNT.into()] }] ; "caa_at_the_alias_target")]
     #[tokio::test]
     async fn checks_caa_on_the_device_zone_and_the_alias_target(
         device_zone: &[&str],
@@ -973,6 +1099,36 @@ mod tests {
             format!("{}{RESOLVER_PATH}", server.uri()),
         );
         assert_eq!(dns.caa_warnings(ACCOUNT).await, warnings);
+    }
+
+    #[tokio::test]
+    async fn checks_caa_at_every_locations_alias_target() {
+        let server = MockServer::start().await;
+        for (name, records) in [
+            (DEVICE_ZONE, vec![BOUND.to_owned()]),
+            (EU_TARGET, Vec::new()),
+            (US_TARGET, vec![ANY_ACCOUNT.to_owned()]),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(RESOLVER_PATH))
+                .and(query_param("name", name))
+                .and(query_param("type", CAA))
+                .respond_with(resolution(&records))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let dns = regional(
+            Arc::new(FakeZone::default()),
+            format!("{}{RESOLVER_PATH}", server.uri()),
+        );
+        assert_eq!(
+            dns.caa_warnings(ACCOUNT).await,
+            [CaaWarning::AtAliasTarget {
+                name: US_TARGET.into(),
+                records: vec![ANY_ACCOUNT.into()],
+            }]
+        );
     }
 
     /// The CAA data `0 <tag> "<value>"` in RFC 3597's generic form.
@@ -1042,7 +1198,12 @@ mod tests {
             CLOUDFLARE_ZONE.into(),
             server.uri(),
         ));
-        let dns = Arc::new(ChallengeDns::new(zone, reqwest::Client::new(), DEVICE_ZONE));
+        let dns = Arc::new(ChallengeDns::new(
+            zone,
+            reqwest::Client::new(),
+            DEVICE_ZONE,
+            &no_location(),
+        ));
         assert_eq!(
             dns.find_txt(NAME, VALUE).await.unwrap(),
             vec![TxtRecord {

@@ -17,6 +17,12 @@
 //! follows the CNAME when it looks up CAA, and the relay host's CAA allows only TLS-ALPN-01.
 //! Nothing is published at `_relay.<device zone>` itself, so its CAA lookup comes back empty
 //! and the CA climbs on to the device zone's CAA.
+//!
+//! With a relay per location, each relay is `<location>.<relay host>` and serves the device
+//! names `<name>.<location>.<device zone>`, which `*.<location>.<device zone>` answers, and a
+//! device name's alias points at `_relay.<location>.<device zone>`. The relay host keeps only
+//! its CAA, and no CAA sits at a location's names, so a CA climbs to the relay host's and the
+//! device zone's.
 
 use std::{
     fmt,
@@ -52,18 +58,42 @@ const EXCLUSIVE_TYPES: [&str; 2] = [CNAME, ALIAS];
 /// How much of the plan's SHA-256 its digest shows.
 const PLAN_DIGEST_BYTES: usize = 16;
 
+/// Where one relay listens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayAddresses {
+    pub ipv4: Ipv4Addr,
+    pub ipv6: Ipv6Addr,
+}
+
+/// A location with a relay of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    /// A DNS label, as the issuer names the location.
+    pub id: String,
+    pub addresses: RelayAddresses,
+}
+
+/// The relays device names reach.
+#[derive(Debug, Clone)]
+pub enum Relays {
+    /// One relay at the relay host, for device names right below the device zone.
+    Single(RelayAddresses),
+    /// A relay per location at `<location>.<relay host>`, for device names below
+    /// `<location>.<device zone>`.
+    Regional(Vec<Location>),
+}
+
 /// What the zone holds once `caudra-relay dns apply` ran.
 #[derive(Debug, Clone)]
 pub struct ZoneSpec {
     pub zone: String,
     pub device_zone: String,
     pub relay_host: String,
-    pub relay_ipv4: Ipv4Addr,
-    pub relay_ipv6: Ipv6Addr,
+    pub relays: Relays,
     /// The issuer's ACME account, the only one CAA lets issue for device names.
     pub acme_account_url: String,
-    /// Whether the relay serves the apex redirect, so the apex points at the relay too.
-    pub apex_redirect: bool,
+    /// The relay that serves the apex redirect, which the apex points at.
+    pub apex: Option<RelayAddresses>,
 }
 
 /// One step toward the desired zone.
@@ -83,10 +113,10 @@ impl ZoneSpec {
     pub fn records(&self, min_ttl: u32) -> Vec<Record> {
         let ttl = TTL.max(min_ttl);
         let record = |name: &str, data: RecordData| Record::new(name, ttl, data);
-        let addresses = |name: &str| {
+        let addresses = |name: &str, relay: &RelayAddresses| {
             [
-                record(name, RecordData::A(self.relay_ipv4)),
-                record(name, RecordData::Aaaa(self.relay_ipv6)),
+                record(name, RecordData::A(relay.ipv4)),
+                record(name, RecordData::Aaaa(relay.ipv6)),
             ]
         };
         let caa = |name: &str, tag: &str, value: &str| {
@@ -110,19 +140,37 @@ impl ZoneSpec {
         };
         let txt = |name: &str, text: &str| record(name, RecordData::Txt(text.to_owned()));
         let zone = self.zone.as_str();
-        let devices = format!("{WILDCARD}.{}", self.device_zone);
         let device_caa = format!(
             "letsencrypt.org; accounturi={}; validationmethods=dns-01",
             self.acme_account_url
         );
+        let relays: Vec<(String, String, &RelayAddresses)> = match &self.relays {
+            Relays::Single(relay) => vec![(
+                self.relay_host.clone(),
+                format!("{WILDCARD}.{}", self.device_zone),
+                relay,
+            )],
+            Relays::Regional(locations) => locations
+                .iter()
+                .map(|location| {
+                    (
+                        format!("{}.{}", location.id, self.relay_host),
+                        format!("{WILDCARD}.{}.{}", location.id, self.device_zone),
+                        &location.addresses,
+                    )
+                })
+                .collect(),
+        };
         let mut records = Vec::new();
-        records.extend(addresses(&self.relay_host));
-        records.extend(addresses(&devices));
+        for (relay_host, devices, relay) in &relays {
+            records.extend(addresses(relay_host, relay));
+            records.extend(addresses(devices, relay));
+        }
         records.push(caa(&self.device_zone, CAA_ISSUE, &device_caa));
         records.push(caa(&self.device_zone, CAA_ISSUE_WILD, CAA_NO_CA));
         records.push(caa(&self.relay_host, CAA_ISSUE, RELAY_CAA));
-        if self.apex_redirect {
-            records.extend(addresses(zone));
+        if let Some(apex) = &self.apex {
+            records.extend(addresses(zone, apex));
         }
         records.push(caa(zone, CAA_ISSUE, RELAY_CAA));
         records.push(caa(zone, CAA_ISSUE_WILD, CAA_NO_CA));
@@ -130,8 +178,20 @@ impl ZoneSpec {
         records.push(txt(zone, NO_MAIL_SPF));
         records.push(txt(&format!("{DMARC_LABEL}.{zone}"), DMARC));
         records.push(txt(&format!("{DKIM_WILDCARD}.{zone}"), NO_DKIM));
-        records.push(null_mx(&devices));
+        records.extend(relays.iter().map(|(_, devices, _)| null_mx(devices)));
         records
+    }
+
+    /// The device name aliases the issuer keeps in this zone, which the plan leaves alone.
+    pub fn aliases(&self) -> ChallengeAlias {
+        let locations = match &self.relays {
+            Relays::Single(_) => vec![String::new()],
+            Relays::Regional(locations) => locations
+                .iter()
+                .map(|location| location.id.clone())
+                .collect(),
+        };
+        ChallengeAlias::new(&self.device_zone, &locations)
     }
 }
 
@@ -152,15 +212,14 @@ fn protected(record: &Record, alias: &ChallengeAlias) -> bool {
     }
 }
 
-/// The changes that turn `live` into `desired`, leaving protected records alone, with the
-/// device names under `device_zone`. A record that differs is updated in place where the name
-/// holds a record of the same type, or a CNAME or ALIAS that no other record may sit beside, so
-/// no name goes dark. Updates come first, then creates, then deletes.
-pub fn diff(desired: &[Record], live: &[ZoneRecord], device_zone: &str) -> Vec<Change> {
-    let alias = ChallengeAlias::new(device_zone);
+/// The changes that turn `live` into `desired`, leaving protected records alone, `aliases`
+/// among them. A record that differs is updated in place where the name holds a record of the
+/// same type, or a CNAME or ALIAS that no other record may sit beside, so no name goes dark.
+/// Updates come first, then creates, then deletes.
+pub fn diff(desired: &[Record], live: &[ZoneRecord], aliases: &ChallengeAlias) -> Vec<Change> {
     let mut unmatched: Vec<&ZoneRecord> = live
         .iter()
-        .filter(|listed| !protected(&listed.record, &alias))
+        .filter(|listed| !protected(&listed.record, aliases))
         .collect();
     let mut missing = Vec::new();
     for wanted in desired {
@@ -218,9 +277,9 @@ pub fn digest(changes: &[Change]) -> String {
 pub async fn plan(
     zone: &dyn ZoneApi,
     desired: &[Record],
-    device_zone: &str,
+    aliases: &ChallengeAlias,
 ) -> Result<Vec<Change>, DnsError> {
-    Ok(diff(desired, &zone.list().await?, device_zone))
+    Ok(diff(desired, &zone.list().await?, aliases))
 }
 
 impl Change {
@@ -262,12 +321,12 @@ mod tests {
     };
 
     use super::{
-        CAA_ISSUE, CAA_ISSUE_WILD, CAA_NO_CA, Change, DMARC, NO_DKIM, NO_MAIL_SPF, RELAY_CAA,
-        ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
+        CAA_ISSUE, CAA_ISSUE_WILD, CAA_NO_CA, Change, DMARC, Location, NO_DKIM, NO_MAIL_SPF,
+        RELAY_CAA, RelayAddresses, Relays, ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
     };
     use crate::dns::{
-        ALIAS, CNAME, CloudflareDns, MX, NS, PorkbunDns, RELAY_ALIAS_LABEL, Record, RecordData,
-        TXT, ZoneApi, ZoneRecord,
+        ALIAS, CNAME, ChallengeAlias, CloudflareDns, MX, NS, PorkbunDns, RELAY_ALIAS_LABEL, Record,
+        RecordData, TXT, ZoneApi, ZoneRecord,
         fake::{FAKE_MIN_TTL, FakeZone},
     };
 
@@ -297,16 +356,52 @@ mod tests {
     /// The id [`FakeZone`] gives the stray record of [`porkbun_default`].
     const STRAY_ID: &str = "5";
     const PARKING: &str = "pixie.porkbun.com";
+    const EU: &str = "eu";
+    const US: &str = "us";
+    const US_IPV4: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+    const US_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    const EU_DEVICE: &str = "quiet-otter-7f3k.eu.d.caudra.net";
+    const EU_ALIAS_TARGET: &str = "_relay.eu.d.caudra.net";
 
     fn spec(apex_redirect: bool) -> ZoneSpec {
         ZoneSpec {
             zone: ZONE.into(),
             device_zone: DEVICE_ZONE.into(),
             relay_host: RELAY_HOST.into(),
-            relay_ipv4: IPV4,
-            relay_ipv6: IPV6,
+            relays: Relays::Single(relay()),
             acme_account_url: ACCOUNT.into(),
-            apex_redirect,
+            apex: apex_redirect.then(relay),
+        }
+    }
+
+    fn relay() -> RelayAddresses {
+        RelayAddresses {
+            ipv4: IPV4,
+            ipv6: IPV6,
+        }
+    }
+
+    fn aliases() -> ChallengeAlias {
+        spec(false).aliases()
+    }
+
+    fn regional_spec() -> ZoneSpec {
+        ZoneSpec {
+            relays: Relays::Regional(vec![
+                Location {
+                    id: EU.into(),
+                    addresses: relay(),
+                },
+                Location {
+                    id: US.into(),
+                    addresses: RelayAddresses {
+                        ipv4: US_IPV4,
+                        ipv6: US_IPV6,
+                    },
+                },
+            ]),
+            apex: Some(relay()),
+            ..spec(false)
         }
     }
 
@@ -393,6 +488,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_relay_per_location_serves_its_own_device_names() {
+        let a = |name, address| record(name, RecordData::A(address));
+        let aaaa = |name, address| record(name, RecordData::Aaaa(address));
+        assert_eq!(
+            regional_spec().records(TTL),
+            vec![
+                a("eu.relay.caudra.net", IPV4),
+                aaaa("eu.relay.caudra.net", IPV6),
+                a("*.eu.d.caudra.net", IPV4),
+                aaaa("*.eu.d.caudra.net", IPV6),
+                a("us.relay.caudra.net", US_IPV4),
+                aaaa("us.relay.caudra.net", US_IPV6),
+                a("*.us.d.caudra.net", US_IPV4),
+                aaaa("*.us.d.caudra.net", US_IPV6),
+                caa(DEVICE_ZONE, CAA_ISSUE, DEVICE_CAA),
+                caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+                caa(RELAY_HOST, CAA_ISSUE, RELAY_CAA),
+                a(ZONE, IPV4),
+                aaaa(ZONE, IPV6),
+                caa(ZONE, CAA_ISSUE, RELAY_CAA),
+                caa(ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+                mx(ZONE, 0, "."),
+                txt(ZONE, NO_MAIL_SPF),
+                txt("_dmarc.caudra.net", DMARC),
+                txt("*._domainkey.caudra.net", NO_DKIM),
+                mx("*.eu.d.caudra.net", 0, "."),
+                mx("*.us.d.caudra.net", 0, "."),
+            ]
+        );
+    }
+
+    #[test_case(EU_DEVICE, EU_ALIAS_TARGET, true ; "alias_in_a_location")]
+    #[test_case(EU_DEVICE, "_relay.us.d.caudra.net", false ; "alias_to_another_location")]
+    #[test_case(DEVICE, ALIAS_TARGET, false ; "alias_without_a_location")]
+    #[test_case("quiet-otter-7f3k.ap.d.caudra.net", "_relay.ap.d.caudra.net", false ; "unknown_location")]
+    fn the_regional_plan_leaves_only_its_locations_aliases_alone(
+        name: &str,
+        target: &str,
+        kept: bool,
+    ) {
+        let live = listed(&[record(name, RecordData::Cname(target.into()))]);
+        let deleted = match kept {
+            true => Vec::new(),
+            false => vec![Change::Delete(live[0].clone())],
+        };
+        assert_eq!(diff(&[], &live, &regional_spec().aliases()), deleted);
+    }
+
     #[test_case(false, 0 ; "relay_only")]
     #[test_case(true, 2 ; "apex_redirect")]
     fn the_apex_points_at_the_relay_only_when_it_redirects(apex_redirect: bool, addresses: usize) {
@@ -440,7 +584,7 @@ mod tests {
     #[test]
     fn a_matching_zone_needs_no_change() {
         let desired = spec(true).records(TTL);
-        assert_eq!(diff(&desired, &listed(&desired), DEVICE_ZONE), Vec::new());
+        assert_eq!(diff(&desired, &listed(&desired), &aliases()), Vec::new());
     }
 
     #[test]
@@ -451,7 +595,7 @@ mod tests {
             txt("_dmarc.caudra.net", DMARC),
         ];
         let live = listed(&porkbun_default());
-        let changes = diff(&desired, &live, DEVICE_ZONE);
+        let changes = diff(&desired, &live, &aliases());
         assert_eq!(
             changes,
             vec![
@@ -476,7 +620,7 @@ mod tests {
     #[test_case(record(ZONE, RecordData::Other { kind: "SOA".into(), content: PORKBUN_NS.into() }) ; "soa")]
     #[test_case(txt(CHALLENGE, CHALLENGE_VALUE) ; "challenge")]
     fn diff_leaves_protected_records_alone(protected: Record) {
-        assert_eq!(diff(&[], &listed(&[protected]), DEVICE_ZONE), Vec::new());
+        assert_eq!(diff(&[], &listed(&[protected]), &aliases()), Vec::new());
     }
 
     #[test_case(DEVICE, ALIAS_TARGET, true, true ; "beside_its_challenge_record")]
@@ -499,7 +643,7 @@ mod tests {
             true => Vec::new(),
             false => vec![Change::Delete(live[0].clone())],
         };
-        assert_eq!(diff(&[], &live, DEVICE_ZONE), deleted);
+        assert_eq!(diff(&[], &live, &aliases()), deleted);
     }
 
     #[test]
@@ -525,7 +669,7 @@ mod tests {
         );
         let longer = Record::new(RELAY_HOST, PORKBUN_TTL, RecordData::A(IPV4));
         for live in [proxied, longer] {
-            let changes = diff(slice::from_ref(&wanted), &listed(&[live]), DEVICE_ZONE);
+            let changes = diff(slice::from_ref(&wanted), &listed(&[live]), &aliases());
             assert!(matches!(changes.as_slice(), [Change::Update { .. }]));
         }
     }
@@ -539,7 +683,7 @@ mod tests {
                 caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
             ],
             &live,
-            DEVICE_ZONE,
+            &aliases(),
         )
         .iter()
         .map(ToString::to_string)
@@ -558,13 +702,10 @@ mod tests {
     async fn apply_brings_the_zone_to_the_plan_and_keeps_protected_records() {
         let zone = FakeZone::with(porkbun_default());
         let desired = spec(true).records(zone.min_ttl());
-        for change in plan(&zone, &desired, DEVICE_ZONE).await.unwrap() {
+        for change in plan(&zone, &desired, &aliases()).await.unwrap() {
             change.apply(&zone).await.unwrap();
         }
-        assert_eq!(
-            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
-            Vec::new()
-        );
+        assert_eq!(plan(&zone, &desired, &aliases()).await.unwrap(), Vec::new());
         let kept = zone.snapshot();
         assert!(kept.contains(&txt(CHALLENGE, CHALLENGE_VALUE)));
         assert!(kept.iter().any(|record| record.data.kind() == NS));
@@ -577,12 +718,12 @@ mod tests {
         let zone = FakeZone::with(live).refusing(STRAY_ID);
         let desired = spec(false).records(zone.min_ttl());
         let mut failed = 0;
-        for change in plan(&zone, &desired, DEVICE_ZONE).await.unwrap() {
+        for change in plan(&zone, &desired, &aliases()).await.unwrap() {
             failed += usize::from(change.apply(&zone).await.is_err());
         }
         assert_eq!(failed, 1);
         assert_eq!(
-            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
+            plan(&zone, &desired, &aliases()).await.unwrap(),
             vec![Change::Delete(ZoneRecord {
                 id: STRAY_ID.into(),
                 record: record(UNKNOWN, RecordData::A(OLD_IPV4)),
@@ -606,7 +747,7 @@ mod tests {
         );
         let live = listed(slice::from_ref(&alias));
         assert_eq!(
-            diff(&wanted, &live, DEVICE_ZONE),
+            diff(&wanted, &live, &aliases()),
             vec![
                 Change::Update {
                     id: live[0].id.clone(),
@@ -630,7 +771,7 @@ mod tests {
         let line = diff(
             &[record(ZONE, RecordData::A(IPV4))],
             &listed(&[alias]),
-            DEVICE_ZONE,
+            &aliases(),
         )
         .remove(0);
         assert_eq!(
@@ -643,11 +784,8 @@ mod tests {
     fn the_digest_follows_the_planned_changes() {
         let desired = spec(true).records(TTL);
         let live = listed(&porkbun_default());
-        let planned = diff(&desired, &live, DEVICE_ZONE);
-        assert_eq!(
-            digest(&planned),
-            digest(&diff(&desired, &live, DEVICE_ZONE))
-        );
+        let planned = diff(&desired, &live, &aliases());
+        assert_eq!(digest(&planned), digest(&diff(&desired, &live, &aliases())));
         assert_ne!(digest(&planned), digest(&planned[1..]));
     }
 
@@ -707,15 +845,12 @@ mod tests {
         );
         let desired = [txt(ZONE, NO_MAIL_SPF)]
             .map(|record| Record::new(&record.name, zone.min_ttl(), record.data));
-        let changes = plan(&zone, &desired, DEVICE_ZONE).await.unwrap();
+        let changes = plan(&zone, &desired, &aliases()).await.unwrap();
         assert_eq!(changes.len(), 2);
         for change in &changes {
             change.apply(&zone).await.unwrap();
         }
-        assert_eq!(
-            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
-            Vec::new()
-        );
+        assert_eq!(plan(&zone, &desired, &aliases()).await.unwrap(), Vec::new());
     }
 
     fn cloudflare_listing(records: &[serde_json::Value]) -> ResponseTemplate {
@@ -775,7 +910,7 @@ mod tests {
             record(RELAY_HOST, RecordData::A(IPV4)),
             txt("_dmarc.caudra.net", DMARC),
         ];
-        let changes = plan(&zone, &desired, DEVICE_ZONE).await.unwrap();
+        let changes = plan(&zone, &desired, &aliases()).await.unwrap();
         assert!(matches!(
             changes.as_slice(),
             [Change::Update { .. }, Change::Create(_)]
@@ -783,9 +918,6 @@ mod tests {
         for change in &changes {
             change.apply(&zone).await.unwrap();
         }
-        assert_eq!(
-            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
-            Vec::new()
-        );
+        assert_eq!(plan(&zone, &desired, &aliases()).await.unwrap(), Vec::new());
     }
 }

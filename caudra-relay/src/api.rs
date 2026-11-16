@@ -52,7 +52,7 @@ use crate::{
     authority::HEADER_CLIENT,
     certificates::CsrError,
     forward::Answer,
-    registry::{DeviceRecord, DeviceState, RegistryError},
+    registry::{Binding, DeviceState, RegistryError},
     relay::{Admission, AdmissionCell, Shared, SyncError, sync_mirror},
     throttle::{ClientKey, Slot},
 };
@@ -112,7 +112,17 @@ pub enum ApiError {
     #[error("expected a WebSocket upgrade offering {SUBPROTOCOL}")]
     Upgrade,
     #[error(transparent)]
-    Registry(#[from] RegistryError),
+    Registry(RegistryError),
+}
+
+/// A device bound in another location answers as one that does not exist, to the letter.
+impl From<RegistryError> for ApiError {
+    fn from(error: RegistryError) -> Self {
+        match error {
+            RegistryError::OtherLocation => Self::UnknownDevice,
+            error => Self::Registry(error),
+        }
+    }
 }
 
 impl ApiError {
@@ -345,12 +355,16 @@ async fn forward(
 /// Syncs the mirror at once when the answer says the authority registered, revoked or no longer
 /// knows a device the mirror holds otherwise, so a new device's tunnel is admitted and a revoked
 /// one's closes. The sync carries each change with its version, so no answer that arrives late
-/// undoes a newer change.
+/// undoes a newer change. Syncs nothing while the authority answers for another device zone,
+/// which only the background sync retries.
 async fn mirror_answer(
     shared: &Shared,
     request: &SignedRequest,
     answer: &Answer,
 ) -> Result<(), SyncError> {
+    if *shared.zone_mismatch.borrow() {
+        return Ok(());
+    }
     let registering = request.uri.path() == PATH_DEVICES;
     let id = match registering {
         true => request
@@ -540,24 +554,25 @@ where
     )
     .await;
     drop(handshake);
-    let (record, tunnel) = match admitted {
+    let (id, binding, tunnel) = match admitted {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(end)) => return end,
         Err(_) => return TunnelEnd::Timeout,
     };
     shared.metrics.tunnel_admitted();
-    let registration = shared.tunnels.insert(
-        record.name.clone(),
-        record.id.clone(),
-        tunnel,
-        &shared.config.limits,
-    );
+    let name = binding.name;
+    let registration =
+        shared
+            .tunnels
+            .insert(name.clone(), id.clone(), tunnel, &shared.config.limits);
+    // Every kick follows the mirror change it acts on, so a kick that ran before this insert
+    // left a change this second look sees, and one after it finds this tunnel.
     let revoked_meanwhile = !matches!(
-        shared.registry.mirrored(record.id.clone()).await,
-        Ok(DeviceState::Bound(binding)) if binding.name == record.name
+        shared.registry.mirrored(id).await,
+        Ok(DeviceState::Bound(binding)) if binding.name == name
     );
     if revoked_meanwhile {
-        shared.tunnels.remove(&record.name, registration.generation);
+        shared.tunnels.remove(&name, registration.generation);
         return TunnelEnd::Revoked;
     }
     let end = tokio::select! {
@@ -568,7 +583,7 @@ where
         }
         () = shared.closing.cancelled() => TunnelEnd::Shutdown,
     };
-    shared.tunnels.remove(&record.name, registration.generation);
+    shared.tunnels.remove(&name, registration.generation);
     end
 }
 
@@ -577,7 +592,7 @@ async fn authenticate<I, E>(
     shared: &Shared,
     upgrade: impl Future<Output = Result<I, E>>,
     device_log: &mut Option<String>,
-) -> Result<(DeviceRecord, RelayTunnel), TunnelEnd>
+) -> Result<(String, Binding, RelayTunnel), TunnelEnd>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -591,13 +606,8 @@ where
     };
     *device_log = Some(pending.device().to_owned());
     let id = pending.device().to_owned();
-    let record = match shared.registry.mirrored(id.clone()).await {
-        Ok(DeviceState::Bound(binding)) => DeviceRecord {
-            id,
-            name: binding.name,
-            public_key: binding.public_key,
-            revoked: false,
-        },
+    let binding = match shared.registry.mirrored(id.clone()).await {
+        Ok(DeviceState::Bound(binding)) => binding,
         Ok(DeviceState::Revoked) => {
             let _ = pending.refuse(RefuseCode::Revoked, REVOKED).await;
             return Err(TunnelEnd::Revoked);
@@ -614,9 +624,12 @@ where
             return Err(TunnelEnd::RegistryFailed);
         }
     };
-    let ready = Ready::new(record.name.clone(), shared.config.device_host(&record.name));
-    match pending.admit(&record.public_key, ready).await {
-        Ok(tunnel) => Ok((record, tunnel)),
+    let ready = Ready::new(
+        binding.name.clone(),
+        shared.config.device_host(&binding.name),
+    );
+    match pending.admit(&binding.public_key, ready).await {
+        Ok(tunnel) => Ok((id, binding, tunnel)),
         Err(_) => Err(TunnelEnd::Unauthorized),
     }
 }

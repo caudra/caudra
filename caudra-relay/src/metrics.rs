@@ -62,6 +62,7 @@ pub struct Metrics {
     bytes_to_clients: AtomicU64,
     tunnels_admitted: AtomicU64,
     tunnels_kicked: AtomicU64,
+    mirror_zone_mismatches: AtomicU64,
 }
 
 /// Counts a stream as open until dropped.
@@ -94,6 +95,16 @@ impl Metrics {
     /// Counts a tunnel the relay closed because its device lost admission or reconnected.
     pub fn tunnel_kicked(&self) {
         self.tunnels_kicked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a sync the authority answered for a device zone other than the relay's.
+    pub fn mirror_zone_mismatch(&self) {
+        self.mirror_zone_mismatches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn mirror_zone_mismatches(&self) -> u64 {
+        self.mirror_zone_mismatches.load(Ordering::Relaxed)
     }
 
     #[cfg(debug_assertions)]
@@ -135,6 +146,10 @@ impl Metrics {
                 &self.tunnels_admitted,
             ),
             ("caudra_relay_tunnels_kicked_total", &self.tunnels_kicked),
+            (
+                "caudra_relay_mirror_zone_mismatches_total",
+                &self.mirror_zone_mismatches,
+            ),
         ] {
             metric(name, "counter", counter.load(Ordering::Relaxed));
         }

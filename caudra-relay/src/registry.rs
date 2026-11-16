@@ -31,7 +31,8 @@ const STATE_PENDING: &str = "pending";
 const STATE_ISSUED: &str = "issued";
 const STATE_FAILED: &str = "failed";
 const STATE_REVOKED: &str = "revoked";
-/// The quota key that counts registrations from every client together.
+/// Before a location, the quota key that counts registrations from every client of that
+/// location together.
 const ALL_CLIENTS: &str = "*";
 const REVOKED_DURING_ORDER: &str = "the device was revoked while its order ran";
 /// Each entry upgrades the schema by one version, in order.
@@ -135,10 +136,29 @@ const MIGRATIONS: &[&str] = &[
         SELECT id, name, public_key, revoked, 0 FROM mirror_before;
     DROP TABLE mirror_before;
 ",
+    "
+    ALTER TABLE devices ADD COLUMN location TEXT NOT NULL DEFAULT '';
+    ALTER TABLE device_changes ADD COLUMN location TEXT NOT NULL DEFAULT '';
+    CREATE INDEX device_changes_location ON device_changes (location, version);
+    CREATE TABLE device_locations (
+        id TEXT PRIMARY KEY,
+        location TEXT NOT NULL
+    );
+    INSERT INTO device_locations (id, location) SELECT id, '' FROM devices;
+    INSERT OR IGNORE INTO device_locations (id, location) SELECT device, '' FROM device_changes;
+    INSERT OR IGNORE INTO device_locations (id, location)
+        SELECT DISTINCT device, '' FROM certificates;
+    CREATE TABLE mirror_source (
+        id INTEGER PRIMARY KEY CHECK (id = 0),
+        device_zone TEXT NOT NULL
+    );
+",
 ];
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
+    #[error("the device is bound in another location")]
+    OtherLocation,
     #[error("registry database failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("registry task failed: {0}")]
@@ -182,6 +202,8 @@ pub struct DeviceRecord {
     pub name: String,
     pub public_key: PublicKey,
     pub revoked: bool,
+    /// The location whose relay serves the device, empty for a deployment without locations.
+    pub location: String,
 }
 
 /// A name and key the authority binds to a device id.
@@ -210,11 +232,15 @@ pub struct DeviceChange {
     pub state: DeviceState,
 }
 
-/// The changes after a cursor, and the cursor to ask from next.
+/// The changes after a cursor in one location, and the cursor to ask from next.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
     pub changes: Vec<DeviceChange>,
     pub cursor: u64,
+    /// The location the changes are of, empty for a deployment without locations and from an
+    /// authority that names none.
+    #[serde(default)]
+    pub location: String,
 }
 
 /// A certificate marked revoked whose revocation the CA has not confirmed yet.
@@ -300,11 +326,13 @@ impl Registry {
             .await?
     }
 
-    /// Registers `public_key` under a fresh name, or returns its existing device. Only new
-    /// devices count against `client`'s and the authority's daily quotas.
+    /// Registers `public_key` under a fresh name in `location`, or returns its existing device
+    /// there. Only new devices count against `client`'s and the location's daily quotas. A key
+    /// stays bound to the location it first registered in, even after its device expired.
     pub async fn register(
         &self,
         public_key: PublicKey,
+        location: String,
         client: ClientKey,
         limits: RegistrationLimits,
         now: u64,
@@ -314,6 +342,16 @@ impl Registry {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let id = public_key.device_id();
+            let bound: Option<String> = transaction
+                .query_row(
+                    "SELECT location FROM device_locations WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if bound.is_some_and(|bound| bound != location) {
+                return Err(RegistryError::OtherLocation);
+            }
             if let Some(device) = device(&transaction, &id)? {
                 if device.revoked {
                     return Err(RegistryError::Revoked);
@@ -325,35 +363,46 @@ impl Registry {
                 transaction.commit()?;
                 return Ok(device);
             }
-            check_registration_quota(&transaction, &client, limits, since)?;
+            check_registration_quota(&transaction, &client, &location, limits, since)?;
             let name = fresh_name(&transaction)?;
             transaction.execute(
-                "INSERT INTO devices (id, name, public_key, created, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                params![id, name, public_key.to_string(), now],
+                "INSERT INTO devices (id, name, public_key, created, last_seen, location)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                params![id, name, public_key.to_string(), now, location],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO device_locations (id, location) VALUES (?1, ?2)",
+                params![id, location],
             )?;
             record_change(&transaction, &id)?;
             for (key, _) in client.limits(limits.per_ip) {
                 record_quota(&transaction, SCOPE_REGISTRATION, key, now)?;
             }
-            record_quota(&transaction, SCOPE_REGISTRATION, ALL_CLIENTS, now)?;
+            record_quota(
+                &transaction,
+                SCOPE_REGISTRATION,
+                &location_budget_key(&location),
+                now,
+            )?;
             transaction.commit()?;
             Ok(DeviceRecord {
                 id,
                 name,
                 public_key,
                 revoked: false,
+                location,
             })
         })
         .await
     }
 
-    /// Fails as [`Registry::register`] would for want of quota, without registering: an
-    /// unknown device needs room in `client`'s daily quota. It says nothing about a known
-    /// device, revoked or not, before the request's signature is checked.
+    /// Fails as [`Registry::register`] would for want of quota, without registering: a device
+    /// unknown in `location` needs room in `client`'s and the location's daily quotas. A device
+    /// of another location answers exactly as one that was never registered.
     pub async fn check_registration(
         &self,
         id: String,
+        location: String,
         client: ClientKey,
         limits: RegistrationLimits,
         now: u64,
@@ -362,9 +411,23 @@ impl Registry {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             match device(&transaction, &id)? {
-                Some(_) => Ok(()),
-                None => check_registration_quota(&transaction, &client, limits, since),
+                Some(device) if device.location == location => Ok(()),
+                _ => check_registration_quota(&transaction, &client, &location, limits, since),
             }
+        })
+        .await
+    }
+
+    /// How many devices that are not revoked each location holds, by location.
+    pub async fn live_devices_by_location(&self) -> Result<Vec<(String, u64)>> {
+        self.call(|connection| {
+            Ok(connection
+                .prepare(
+                    "SELECT location, COUNT(*) FROM devices WHERE revoked = 0
+                     GROUP BY location ORDER BY location",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, unix_int(row.get(1)?))))?
+                .collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -391,14 +454,15 @@ impl Registry {
         .await
     }
 
-    pub async fn touch(&self, ids: Vec<String>, now: u64) -> Result<()> {
+    /// Marks the devices of `location` among `ids` seen at `now`.
+    pub async fn touch(&self, ids: Vec<String>, location: String, now: u64) -> Result<()> {
         let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             for id in ids {
                 transaction.execute(
-                    "UPDATE devices SET last_seen = ?2 WHERE id = ?1",
-                    params![id, now],
+                    "UPDATE devices SET last_seen = ?2 WHERE id = ?1 AND location = ?3",
+                    params![id, now, location],
                 )?;
             }
             transaction.commit()?;
@@ -752,15 +816,16 @@ impl Registry {
         .await
     }
 
-    /// Every device changed after version `since`, as of one moment. Since 0, that is every
-    /// device the authority ever bound.
-    pub async fn changes(&self, since: u64) -> Result<Changes> {
+    /// Every device of `location` changed after version `since`, as of one moment. Since 0,
+    /// that is every device the authority ever bound there. The cursor is the version of the
+    /// location's latest change, so it says nothing of other locations.
+    pub async fn changes(&self, since: u64, location: String) -> Result<Changes> {
         let since = sql_int(since);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let cursor: i64 = transaction.query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM device_changes",
-                [],
+                "SELECT COALESCE(MAX(version), 0) FROM device_changes WHERE location = ?1",
+                [&location],
                 |row| row.get(0),
             )?;
             let changes = transaction
@@ -768,9 +833,10 @@ impl Registry {
                     "SELECT device_changes.version, device_changes.device, devices.name,
                      devices.public_key, devices.revoked
                      FROM device_changes LEFT JOIN devices ON devices.id = device_changes.device
-                     WHERE device_changes.version > ?1 ORDER BY device_changes.version",
+                     WHERE device_changes.version > ?1 AND device_changes.location = ?2
+                     ORDER BY device_changes.version",
                 )?
-                .query_map([since], |row| {
+                .query_map(params![since, location], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
@@ -791,7 +857,42 @@ impl Registry {
             Ok(Changes {
                 changes,
                 cursor: unix_int(cursor),
+                location,
             })
+        })
+        .await
+    }
+
+    /// Records that the mirror holds the devices of `device_zone`, first forgetting every
+    /// mirrored device when it held another zone's or does not say whose. Returns whether it
+    /// forgot any.
+    pub async fn claim_mirror(&self, device_zone: String) -> Result<bool> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let held: Option<String> = transaction
+                .query_row("SELECT device_zone FROM mirror_source", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let forgotten = match held {
+                Some(held) if held == device_zone => 0,
+                _ => transaction.execute("DELETE FROM mirror", [])?,
+            };
+            transaction.execute(
+                "INSERT OR REPLACE INTO mirror_source (id, device_zone) VALUES (0, ?1)",
+                [&device_zone],
+            )?;
+            transaction.commit()?;
+            Ok(forgotten > 0)
+        })
+        .await
+    }
+
+    /// Forgets every mirrored device, so the next sync lists them all again.
+    pub async fn clear_mirror(&self) -> Result<()> {
+        self.call(|connection| {
+            connection.execute("DELETE FROM mirror", [])?;
+            Ok(())
         })
         .await
     }
@@ -1043,6 +1144,11 @@ fn unix_int(sql: i64) -> u64 {
 }
 
 fn migrate(connection: &mut Connection) -> Result<()> {
+    migrate_to(connection, MIGRATIONS.len())
+}
+
+/// Upgrades the schema to version `target`, refusing a database newer than this relay knows.
+fn migrate_to(connection: &mut Connection, target: usize) -> Result<()> {
     connection
         .execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
     let version: i64 = connection.query_row(
@@ -1054,7 +1160,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     if applied > MIGRATIONS.len() {
         return Err(RegistryError::Newer(version));
     }
-    for (version, migration) in (1_i64..).zip(MIGRATIONS).skip(applied) {
+    for (version, migration) in (1_i64..).zip(&MIGRATIONS[..target]).skip(applied) {
         let transaction = connection.transaction()?;
         transaction.execute_batch(migration)?;
         transaction.execute(
@@ -1069,34 +1175,30 @@ fn migrate(connection: &mut Connection) -> Result<()> {
 fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
     let row = connection
         .query_row(
-            "SELECT name, public_key, revoked FROM devices WHERE id = ?1",
+            "SELECT name, public_key, revoked, location FROM devices WHERE id = ?1",
             [id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get(2)?,
+                    row.get(3)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(name, public_key, revoked)| device_record(id.to_owned(), name, &public_key, revoked))
-        .transpose()
-}
-
-fn device_record(
-    id: String,
-    name: String,
-    public_key: &str,
-    revoked: bool,
-) -> Result<DeviceRecord> {
-    let public_key = PublicKey::parse(public_key).map_err(|_| RegistryError::Key(id.clone()))?;
-    Ok(DeviceRecord {
-        id,
-        name,
-        public_key,
-        revoked,
+    row.map(|(name, public_key, revoked, location)| {
+        let public_key =
+            PublicKey::parse(&public_key).map_err(|_| RegistryError::Key(id.to_owned()))?;
+        Ok(DeviceRecord {
+            id: id.to_owned(),
+            name,
+            public_key,
+            revoked,
+            location,
+        })
     })
+    .transpose()
 }
 
 fn device_state(
@@ -1155,10 +1257,11 @@ fn current_certificate(
         .optional()?)
 }
 
-/// Checks the quota of the client's address and, for IPv6, of its /48, then the authority's.
+/// Checks the quota of the client's address and, for IPv6, of its /48, then the location's.
 fn check_registration_quota(
     transaction: &Transaction<'_>,
     client: &ClientKey,
+    location: &str,
     limits: RegistrationLimits,
     since: i64,
 ) -> Result<()> {
@@ -1167,16 +1270,24 @@ fn check_registration_quota(
             return Err(RegistryError::RegistrationQuota);
         }
     }
-    if quota_used(transaction, SCOPE_REGISTRATION, ALL_CLIENTS, since)? >= limits.total {
+    let budget_key = location_budget_key(location);
+    if quota_used(transaction, SCOPE_REGISTRATION, &budget_key, since)? >= limits.total {
         return Err(RegistryError::RegistrationBudget);
     }
     Ok(())
 }
 
-/// Gives the device the next change version, which the relay's mirror asks for.
+/// The quota key of every registration in `location`, which no client address matches.
+fn location_budget_key(location: &str) -> String {
+    format!("{ALL_CLIENTS}{location}")
+}
+
+/// Gives the device the next change version, which the mirror of the relay of the location
+/// its key is bound to asks for.
 fn record_change(transaction: &Transaction<'_>, id: &str) -> Result<()> {
     transaction.execute(
-        "INSERT OR REPLACE INTO device_changes (device) VALUES (?1)",
+        "INSERT OR REPLACE INTO device_changes (device, location)
+         VALUES (?1, COALESCE((SELECT location FROM device_locations WHERE id = ?1), ''))",
         [id],
     )?;
     Ok(())
@@ -1269,16 +1380,20 @@ fn record_quota(transaction: &Transaction<'_>, scope: &str, key: &str, now: i64)
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        path::Path,
+    };
 
     use caudra_connect::{DeviceKey, api::CertificateState};
+    use rusqlite::{Connection, params};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
         Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState, FailedOrder,
-        OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError, RenewalWindow,
-        Result, WEEK_SECS,
+        MIGRATIONS, OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError,
+        RenewalWindow, Result, WEEK_SECS, migrate_to, sql_int,
     };
     use crate::{
         certificates::Issued,
@@ -1309,6 +1424,13 @@ mod tests {
     const DB_FILE: &str = "relay.db";
     const OTHER_KEY_HASH: &str = "other-key-hash";
     const MIRRORED_NAME: &str = "quiet-otter-7f3k";
+    const NO_LOCATION: &str = "";
+    const EU: &str = "eu";
+    const US: &str = "us";
+    /// The schema version before devices had a location.
+    const BEFORE_LOCATIONS: usize = 5;
+    const EU_ZONE: &str = "eu.d.caudra.net";
+    const US_ZONE: &str = "us.d.caudra.net";
 
     fn registry() -> (TempDir, Registry) {
         let directory = TempDir::new().unwrap();
@@ -1345,7 +1467,9 @@ mod tests {
         now: u64,
     ) -> Result<DeviceRecord> {
         let key = DeviceKey::generate().unwrap().public_key();
-        registry.register(key, client, REGISTRATIONS, now).await
+        registry
+            .register(key, NO_LOCATION.into(), client, REGISTRATIONS, now)
+            .await
     }
 
     #[tokio::test]
@@ -1425,7 +1549,13 @@ mod tests {
         assert_eq!(retired, vec![device.name.clone()]);
         assert_eq!(registry.device(device.id.clone()).await.unwrap(), None);
         let again = registry
-            .register(device.public_key, client(), REGISTRATIONS, NOW + 2)
+            .register(
+                device.public_key,
+                NO_LOCATION.into(),
+                client(),
+                REGISTRATIONS,
+                NOW + 2,
+            )
             .await
             .unwrap();
         assert_ne!(again.name, device.name);
@@ -1437,12 +1567,24 @@ mod tests {
         let device = register(&registry, NOW).await.unwrap();
         registry.revoke(device.id.clone(), NOW).await.unwrap();
         registry
-            .check_registration(device.id.clone(), client(), REGISTRATIONS, NOW)
+            .check_registration(
+                device.id.clone(),
+                NO_LOCATION.into(),
+                client(),
+                REGISTRATIONS,
+                NOW,
+            )
             .await
             .unwrap();
         assert!(matches!(
             registry
-                .register(device.public_key, client(), REGISTRATIONS, NOW)
+                .register(
+                    device.public_key,
+                    NO_LOCATION.into(),
+                    client(),
+                    REGISTRATIONS,
+                    NOW
+                )
                 .await,
             Err(RegistryError::Revoked)
         ));
@@ -1565,24 +1707,23 @@ mod tests {
     async fn checking_a_registration_follows_the_quota_without_using_it() {
         let (_directory, registry) = registry();
         let key = DeviceKey::generate().unwrap().public_key();
+        let check = |id: String, location: &str| {
+            registry.check_registration(id, location.into(), client(), REGISTRATIONS, NOW)
+        };
         for _ in 0..LIMIT {
-            registry
-                .check_registration(key.device_id(), client(), REGISTRATIONS, NOW)
-                .await
-                .unwrap();
+            check(key.device_id(), NO_LOCATION).await.unwrap();
         }
         register(&registry, NOW).await.unwrap();
         let device = register(&registry, NOW).await.unwrap();
         assert!(matches!(
-            registry
-                .check_registration(key.device_id(), client(), REGISTRATIONS, NOW)
-                .await,
+            check(key.device_id(), NO_LOCATION).await,
             Err(RegistryError::RegistrationQuota)
         ));
-        registry
-            .check_registration(device.id, client(), REGISTRATIONS, NOW)
-            .await
-            .unwrap();
+        check(device.id.clone(), NO_LOCATION).await.unwrap();
+        assert!(matches!(
+            check(device.id, EU).await,
+            Err(RegistryError::RegistrationQuota)
+        ));
     }
 
     #[tokio::test]
@@ -1633,6 +1774,29 @@ mod tests {
         register_from(&registry, subnet(0), NOW + DAY_SECS + 1)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_location_has_a_daily_registration_budget_of_its_own() {
+        let (_directory, registry) = registry();
+        let register_at = |index: u32, location: &str| {
+            let address = Ipv4Addr::from(u32::from(CLIENT) + index);
+            registry.register(
+                DeviceKey::generate().unwrap().public_key(),
+                location.into(),
+                ClientKey::new(IpAddr::V4(address)),
+                REGISTRATIONS,
+                NOW,
+            )
+        };
+        for index in 0..REGISTRATIONS.total {
+            register_at(index, EU).await.unwrap();
+        }
+        assert!(matches!(
+            register_at(REGISTRATIONS.total, EU).await,
+            Err(RegistryError::RegistrationBudget)
+        ));
+        register_at(REGISTRATIONS.total, US).await.unwrap();
     }
 
     async fn issue_to(registry: &Registry, device: &DeviceRecord) {
@@ -1728,7 +1892,7 @@ mod tests {
     async fn changes_carry_each_device_after_the_cursor_with_a_growing_version() {
         let (_directory, registry) = registry();
         let device = register(&registry, NOW).await.unwrap();
-        let first = registry.changes(0).await.unwrap();
+        let first = registry.changes(0, NO_LOCATION.into()).await.unwrap();
         assert_eq!(
             first.changes,
             vec![DeviceChange {
@@ -1741,7 +1905,10 @@ mod tests {
             }]
         );
         registry.revoke(device.id.clone(), NOW).await.unwrap();
-        let second = registry.changes(first.cursor).await.unwrap();
+        let second = registry
+            .changes(first.cursor, NO_LOCATION.into())
+            .await
+            .unwrap();
         assert_eq!(
             second.changes,
             vec![DeviceChange {
@@ -1842,5 +2009,223 @@ mod tests {
                 .unwrap(),
             DeviceState::Bound(_)
         ));
+    }
+
+    async fn register_in(registry: &Registry, location: &str, now: u64) -> DeviceRecord {
+        let key = DeviceKey::generate().unwrap().public_key();
+        registry
+            .register(key, location.into(), client(), REGISTRATIONS, now)
+            .await
+            .unwrap()
+    }
+
+    /// Each key's bound location and the schema versions applied, as the database file holds them.
+    fn bindings_and_versions(path: &Path) -> (Vec<(String, String)>, Vec<i64>) {
+        let connection = Connection::open(path).unwrap();
+        let bindings = connection
+            .prepare("SELECT id, location FROM device_locations ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let versions = connection
+            .prepare("SELECT version FROM schema_version ORDER BY version")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (bindings, versions)
+    }
+
+    #[tokio::test]
+    async fn devices_from_before_locations_stay_bound_to_no_location() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DB_FILE);
+        let key = DeviceKey::generate().unwrap().public_key();
+        let expired = DeviceKey::generate().unwrap().public_key();
+        let mut connection = Connection::open(&path).unwrap();
+        migrate_to(&mut connection, BEFORE_LOCATIONS).unwrap();
+        connection
+            .execute(
+                "INSERT INTO devices (id, name, public_key, created, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![
+                    key.device_id(),
+                    MIRRORED_NAME,
+                    key.to_string(),
+                    sql_int(NOW)
+                ],
+            )
+            .unwrap();
+        for id in [key.device_id(), expired.device_id()] {
+            connection
+                .execute("INSERT INTO device_changes (device) VALUES (?1)", [id])
+                .unwrap();
+        }
+        drop(connection);
+
+        let registry = Registry::open(&path).unwrap();
+
+        let device = registry.device(key.device_id()).await.unwrap().unwrap();
+        assert_eq!(
+            (device.name.as_str(), device.location.as_str()),
+            (MIRRORED_NAME, NO_LOCATION)
+        );
+        let listed = registry.changes(0, NO_LOCATION.into()).await.unwrap();
+        assert_eq!(listed.changes.len(), 2);
+        assert!(
+            registry
+                .changes(0, EU.into())
+                .await
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        let mut bound = vec![
+            (key.device_id(), NO_LOCATION.to_owned()),
+            (expired.device_id(), NO_LOCATION.to_owned()),
+        ];
+        bound.sort();
+        let upgraded = bindings_and_versions(&path);
+        let all_versions: Vec<i64> = (1..).take(MIGRATIONS.len()).collect();
+        assert_eq!(upgraded, (bound, all_versions));
+        assert!(matches!(
+            registry
+                .register(expired, EU.into(), client(), REGISTRATIONS, NOW)
+                .await,
+            Err(RegistryError::OtherLocation)
+        ));
+        drop(registry);
+
+        Registry::open(&path).unwrap();
+
+        assert_eq!(bindings_and_versions(&path), upgraded);
+    }
+
+    #[test_case(Some(EU_ZONE), EU_ZONE, false ; "the_same_zone")]
+    #[test_case(Some(EU_ZONE), US_ZONE, true ; "another_zone")]
+    #[test_case(None, EU_ZONE, true ; "an_unknown_zone")]
+    #[tokio::test]
+    async fn a_mirror_claimed_for_another_zone_forgets_its_devices(
+        held: Option<&str>,
+        claimed: &str,
+        forgotten: bool,
+    ) {
+        let (_directory, registry) = registry();
+        if let Some(held) = held {
+            registry.claim_mirror(held.into()).await.unwrap();
+        }
+        let key = DeviceKey::generate().unwrap();
+        registry
+            .apply_changes(vec![bound(1, &key)], None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registry.claim_mirror(claimed.into()).await.unwrap(),
+            forgotten
+        );
+
+        let state = registry.mirrored(key.public_key().device_id()).await;
+        assert_eq!(state.unwrap() == DeviceState::Unknown, forgotten);
+        assert!(!registry.claim_mirror(claimed.into()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_device_registers_again_only_in_its_own_location() {
+        let (_directory, registry) = registry();
+        let device = register_in(&registry, EU, NOW).await;
+        let again = |location: &str| {
+            registry.register(
+                device.public_key.clone(),
+                location.into(),
+                client(),
+                REGISTRATIONS,
+                NOW,
+            )
+        };
+        assert_eq!(again(EU).await.unwrap(), device);
+        assert!(matches!(again(US).await, Err(RegistryError::OtherLocation)));
+    }
+
+    #[test_case(true ; "after_its_certificate_was_issued")]
+    #[test_case(false ; "while_its_order_is_outstanding")]
+    #[tokio::test]
+    async fn an_expired_key_registers_again_only_in_its_own_location(completed: bool) {
+        let (_directory, registry) = registry();
+        let device = register_in(&registry, EU, NOW).await;
+        let row = registry
+            .begin_order(order(&device, KEY_HASH, None), LIMITS, NOW)
+            .await
+            .unwrap();
+        if completed {
+            registry.finish_order(row, Ok(issued()), NOW).await.unwrap();
+        }
+        registry.expire(NOW + 1, NOW + 1).await.unwrap();
+        let again = |location: &str| {
+            registry.register(
+                device.public_key.clone(),
+                location.into(),
+                client(),
+                REGISTRATIONS,
+                NOW + 2,
+            )
+        };
+
+        assert!(matches!(again(US).await, Err(RegistryError::OtherLocation)));
+        assert_eq!(registry.device(device.id.clone()).await.unwrap(), None);
+        let america = registry.changes(0, US.into()).await.unwrap();
+        assert!(america.changes.is_empty());
+        let renewed = again(EU).await.unwrap();
+        assert_ne!(renewed.name, device.name);
+    }
+
+    #[tokio::test]
+    async fn changes_carry_only_their_locations_devices_under_their_own_cursor() {
+        let (_directory, registry) = registry();
+        let european = register_in(&registry, EU, NOW).await;
+        let american = register_in(&registry, US, NOW).await;
+        registry.expire(NOW + 1, NOW + 1).await.unwrap();
+
+        let europe = registry.changes(0, EU.into()).await.unwrap();
+        let america = registry.changes(0, US.into()).await.unwrap();
+
+        let ids = |changes: &[DeviceChange]| -> Vec<String> {
+            changes.iter().map(|change| change.id.clone()).collect()
+        };
+        assert_eq!(ids(&europe.changes), vec![european.id]);
+        assert_eq!(ids(&america.changes), vec![american.id]);
+        assert!(
+            europe
+                .changes
+                .iter()
+                .all(|change| change.state == DeviceState::Unknown)
+        );
+        let latest = |changes: &[DeviceChange]| changes.last().map(|change| change.version);
+        assert_eq!(Some(europe.cursor), latest(&europe.changes));
+        assert_eq!(Some(america.cursor), latest(&america.changes));
+        assert_ne!(europe.cursor, america.cursor);
+        let elsewhere = registry.changes(0, NO_LOCATION.into()).await.unwrap();
+        assert_eq!(elsewhere.cursor, 0);
+        assert_eq!(
+            (europe.location.as_str(), america.location.as_str()),
+            (EU, US)
+        );
+    }
+
+    #[test_case(EU, false ; "own_location")]
+    #[test_case(US, true ; "another_location")]
+    #[tokio::test]
+    async fn only_a_devices_own_location_marks_it_seen(seen_by: &str, expired: bool) {
+        let (_directory, registry) = registry();
+        let device = register_in(&registry, EU, NOW).await;
+        registry
+            .touch(vec![device.id.clone()], seen_by.into(), NOW + 2)
+            .await
+            .unwrap();
+        let retired = registry.expire(NOW + 1, NOW + 2).await.unwrap();
+        assert_eq!(retired.contains(&device.name), expired);
     }
 }

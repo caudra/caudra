@@ -131,6 +131,12 @@ impl Tunnels {
         }
     }
 
+    pub fn kick_all(&self) {
+        for (_, entry) in self.online().drain() {
+            entry.kicked.cancel();
+        }
+    }
+
     /// Resolves once `name` is online. The device hears `Ready` just before the relay
     /// registers its tunnel, so tests wait here before they dial it.
     #[cfg(debug_assertions)]

@@ -38,10 +38,11 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     api::{self, ClientAddr},
+    authority::SyncAnswer,
     certificates::{Issued, issue},
     config::RelayConfig,
     forward::{DeviceAuthority, IssuerLink, Unreachable},
@@ -127,6 +128,8 @@ pub(crate) struct Shared {
     pub synced: watch::Sender<u64>,
     /// The authority's cursor as of the mirror's last sync, held while a sync runs.
     pub mirror_cursor: AsyncMutex<u64>,
+    /// True while the authority's last answer was for a device zone other than the relay's.
+    pub zone_mismatch: watch::Sender<bool>,
     /// Client connections and certificate orders, which a shutdown drains.
     pub tasks: TaskTracker,
     /// Stops accepting connections and winds down idle API connections.
@@ -174,6 +177,12 @@ impl Relay {
             None => None,
         };
         let acceptor = TlsAcceptor::from(Arc::new(server_config(Arc::clone(&slot))?));
+        if registry.claim_mirror(config.device_zone.clone()).await? {
+            info!(
+                device_zone = config.device_zone,
+                "forgot the mirrored devices of another device zone"
+            );
+        }
         let limits = &config.limits;
         let shared = Arc::new(Shared {
             throttles: Throttles {
@@ -187,6 +196,7 @@ impl Relay {
             ready: watch::channel(current.is_some()).0,
             synced: watch::channel(0).0,
             mirror_cursor: AsyncMutex::new(0),
+            zone_mismatch: watch::channel(false).0,
             config,
             registry,
             link: IssuerLink::from(authority),
@@ -439,7 +449,15 @@ async fn keep_mirror(shared: Arc<Shared>) {
                 sleep(SYNC_INTERVAL).await;
             }
             Err(error) => {
-                warn!(%error, full, retry_secs = retry.as_secs(), "mirroring the authority's devices failed");
+                let retry_secs = retry.as_secs();
+                match error {
+                    SyncError::Location { .. } => {
+                        error!(%error, retry_secs, "refused to mirror another location's devices");
+                    }
+                    _ => {
+                        warn!(%error, full, retry_secs, "mirroring the authority's devices failed");
+                    }
+                }
                 sleep(retry).await;
                 retry = (retry * 2).min(SYNC_INTERVAL);
             }
@@ -449,14 +467,31 @@ async fn keep_mirror(shared: Arc<Shared>) {
 
 /// Mirrors the devices the authority changed since the last sync, or with `full` every device
 /// it binds, which also reports the devices online. Tunnels of devices the authority revoked or
-/// no longer knows close. One sync runs at a time.
+/// no longer knows close. When the authority answers for a device zone other than the relay's,
+/// it forgets every mirrored device and closes every tunnel, so no device the relay mirrored for
+/// another location stays reachable. One sync runs at a time.
 pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncError> {
     let mut cursor = shared.mirror_cursor.lock().await;
     let (since, seen) = match full {
         true => (0, shared.tunnels.devices()),
         false => (*cursor, Vec::new()),
     };
-    let changes = shared.link.sync(seen, since).await?;
+    let SyncAnswer {
+        changes,
+        device_zone: answered_zone,
+    } = shared.link.sync(seen, since).await?;
+    if !shared.config.serves(&answered_zone, &changes.location) {
+        shared.metrics.mirror_zone_mismatch();
+        shared.zone_mismatch.send_replace(true);
+        shared.registry.clear_mirror().await?;
+        *cursor = 0;
+        shared.tunnels.kick_all();
+        return Err(SyncError::Location {
+            device_zone: shared.config.device_zone.clone(),
+            answered_zone,
+            location: changes.location,
+        });
+    }
     let changed = changes.changes.len();
     let lost = shared
         .registry
@@ -474,12 +509,21 @@ pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncE
             "mirrored the authority's devices"
         );
     }
+    shared.zone_mismatch.send_replace(false);
     shared.synced.send_modify(|count| *count += 1);
     Ok(())
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum SyncError {
+    #[error(
+        "the authority answers for location {location:?}, whose devices live under {answered_zone:?}, but this relay's device zone is {device_zone}. Set the device zone to that location's, or pin this relay for its own location at the issuer"
+    )]
+    Location {
+        device_zone: String,
+        answered_zone: String,
+        location: String,
+    },
     #[error(transparent)]
     Unreachable(#[from] Unreachable),
     #[error(transparent)]

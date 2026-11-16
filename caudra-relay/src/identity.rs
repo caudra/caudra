@@ -63,7 +63,7 @@ pub struct PinError;
 
 /// The SHA-256 of a certificate's DER. The all-zero pin is valid and matches nothing, so a
 /// host can start, create its identity and log its pin before it knows its peer's.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CertPin([u8; SHA256_OUTPUT_LEN]);
 
 impl CertPin {
@@ -165,11 +165,11 @@ impl Identity {
         CertPin::of(&self.cert)
     }
 
-    /// The issuer's side: presents this identity and admits only the client `peer` pins.
-    pub fn server_config(&self, peer: CertPin) -> Result<ServerConfig, IdentityError> {
+    /// The issuer's side: presents this identity and admits only the clients `peers` pin.
+    pub fn server_config(&self, peers: &[CertPin]) -> Result<ServerConfig, IdentityError> {
         let mut config = ServerConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
-            .with_client_cert_verifier(Arc::new(PinnedPeer::new(peer)))
+            .with_client_cert_verifier(Arc::new(PinnedPeer::new(peers.to_vec())))
             .with_single_cert(vec![self.cert.clone()], self.key.clone_key())?;
         config.alpn_protocols = vec![ALPN_HTTP1.to_vec()];
         Ok(config)
@@ -181,7 +181,7 @@ impl Identity {
         let mut config = ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedPeer::new(peer)))
+            .with_custom_certificate_verifier(Arc::new(PinnedPeer::new(vec![peer])))
             .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())?;
         config.alpn_protocols = vec![ALPN_HTTP1.to_vec()];
         Ok(config)
@@ -224,23 +224,23 @@ fn save_new(path: &Path, pem: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Accepts exactly the one certificate its pin names, on either end of a connection.
+/// Accepts exactly the certificates its pins name, on either end of a connection.
 #[derive(Debug)]
 struct PinnedPeer {
-    pin: CertPin,
+    pins: Vec<CertPin>,
     provider: Arc<CryptoProvider>,
 }
 
 impl PinnedPeer {
-    fn new(pin: CertPin) -> Self {
+    fn new(pins: Vec<CertPin>) -> Self {
         Self {
-            pin,
+            pins,
             provider: crypto_provider(),
         }
     }
 
     fn check(&self, end_entity: &CertificateDer<'_>) -> Result<(), rustls::Error> {
-        match self.pin.matches(end_entity) {
+        match self.pins.iter().any(|pin| pin.matches(end_entity)) {
             true => Ok(()),
             false => Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,

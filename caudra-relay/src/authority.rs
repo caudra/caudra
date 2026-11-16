@@ -14,7 +14,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{FromRequestParts, Path, State},
     http::{StatusCode, request::Parts},
     routing::{get, post},
@@ -99,10 +99,25 @@ impl AuthorityConfig {
         }
     }
 
-    fn device_host(&self, name: &str) -> String {
-        format!("{name}.{}", self.device_zone)
+    /// `<name>.<location>.<device zone>`, or `<name>.<device zone>` without a location.
+    pub(crate) fn device_host(&self, name: &str, location: &str) -> String {
+        format!("{name}.{}", self.location_zone(location))
+    }
+
+    /// `<location>.<device zone>`, or the device zone without a location.
+    fn location_zone(&self, location: &str) -> String {
+        match location {
+            "" => self.device_zone.clone(),
+            location => format!("{location}.{}", self.device_zone),
+        }
     }
 }
+
+/// The location of the relay a request came through, which only the authority's listener
+/// sets: from the pin of the relay's certificate on a remote issuer, and empty in process.
+/// Never read from a request's body or headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RelayLocation(pub String);
 
 /// What the relay reports when it asks for the devices that changed.
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,6 +126,17 @@ pub(crate) struct SyncRequest {
     pub seen: Vec<String>,
     /// The cursor of the relay's last answer, or 0 for every device.
     pub since: u64,
+}
+
+/// What the authority answers a relay's sync.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SyncAnswer {
+    #[serde(flatten)]
+    pub changes: Changes,
+    /// The zone the location's devices live under, which must be the relay's device zone.
+    /// Empty from an authority that predates locations, which answers only for no location.
+    #[serde(default)]
+    pub device_zone: String,
 }
 
 pub struct Authority {
@@ -225,6 +251,16 @@ impl Authority {
         text
     }
 
+    /// The locations of live devices that `served` lacks, each with how many it holds.
+    pub(crate) async fn stranded(
+        &self,
+        served: &[String],
+    ) -> Result<Vec<(String, u64)>, RegistryError> {
+        let mut live = self.registry.live_devices_by_location().await?;
+        live.retain(|(location, _)| !served.contains(location));
+        Ok(live)
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_nonces(&self) -> usize {
         self.verifier.tracked()
@@ -237,29 +273,32 @@ impl Authority {
 
     fn device_json(&self, device: DeviceRecord) -> Json<Device> {
         Json(Device {
-            host: self.config.device_host(&device.name),
+            host: self.config.device_host(&device.name, &device.location),
             id: device.id,
             name: device.name,
         })
     }
 
-    /// The device named in the path, once `request` proves to be signed by its key.
+    /// The device named in the path, once `request` proves to be signed by its key. A device
+    /// of another location is unknown here.
     async fn signed_device(
         &self,
         request: &SignedRequest,
         id: String,
+        location: String,
     ) -> Result<DeviceRecord, ApiError> {
         let device = self
             .registry
             .device(id)
             .await?
+            .filter(|device| device.location == location)
             .ok_or(ApiError::UnknownDevice)?;
         request.verify(&self.verifier, &device.public_key)?;
         if device.revoked {
             return Err(ApiError::Revoked);
         }
         self.registry
-            .touch(vec![device.id.clone()], unix_now())
+            .touch(vec![device.id.clone()], location, unix_now())
             .await?;
         Ok(device)
     }
@@ -284,6 +323,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ForwardedClient {
 
 async fn register(
     State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
     ForwardedClient(client): ForwardedClient,
     request: SignedRequest,
 ) -> Result<Json<Device>, ApiError> {
@@ -293,6 +333,7 @@ async fn register(
         .registry
         .check_registration(
             body.public_key.device_id(),
+            location.clone(),
             client.clone(),
             limits,
             unix_now(),
@@ -301,26 +342,28 @@ async fn register(
     request.verify(&authority.verifier, &body.public_key)?;
     let device = authority
         .registry
-        .register(body.public_key, client, limits, unix_now())
+        .register(body.public_key, location, client, limits, unix_now())
         .await?;
     Ok(authority.device_json(device))
 }
 
 async fn device(
     State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
     Path(id): Path<String>,
     request: SignedRequest,
 ) -> Result<Json<Device>, ApiError> {
-    let device = authority.signed_device(&request, id).await?;
+    let device = authority.signed_device(&request, id, location).await?;
     Ok(authority.device_json(device))
 }
 
 async fn forget(
     State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
     Path(id): Path<String>,
     request: SignedRequest,
 ) -> Result<StatusCode, ApiError> {
-    let device = authority.signed_device(&request, id).await?;
+    let device = authority.signed_device(&request, id, location).await?;
     let queued = authority
         .registry
         .revoke(device.id.clone(), unix_now())
@@ -339,13 +382,14 @@ async fn forget(
 
 async fn order(
     State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
     Path(id): Path<String>,
     request: SignedRequest,
 ) -> Result<(StatusCode, Json<CertificateStatus>), ApiError> {
-    let device = authority.signed_device(&request, id).await?;
+    let device = authority.signed_device(&request, id, location).await?;
     let order: CertificateOrder = request.json()?;
     let csr = decode_csr(&order.csr)?;
-    let host = authority.config.device_host(&device.name);
+    let host = authority.config.device_host(&device.name, &device.location);
     let key_hash = check_csr(&csr, &host)?;
     if !authority.issuer.ready() {
         return Err(ApiError::IssuerUnavailable);
@@ -474,10 +518,11 @@ async fn renewal_moved_earlier(
 
 async fn certificate(
     State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
     Path(id): Path<String>,
     request: SignedRequest,
 ) -> Result<Json<CertificateStatus>, ApiError> {
-    let device = authority.signed_device(&request, id).await?;
+    let device = authority.signed_device(&request, id, location).await?;
     let status = authority
         .registry
         .certificate(device.id)
@@ -612,13 +657,21 @@ pub async fn revoke(
     })
 }
 
-/// Counts the devices the relay saw as seen, and answers the devices changed since its cursor.
+/// Counts the devices of the relay's location it saw as seen, and answers the devices of its
+/// location changed since its cursor.
 async fn sync(
     State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
     Json(request): Json<SyncRequest>,
-) -> Result<Json<Changes>, ApiError> {
+) -> Result<Json<SyncAnswer>, ApiError> {
     if !request.seen.is_empty() {
-        authority.registry.touch(request.seen, unix_now()).await?;
+        authority
+            .registry
+            .touch(request.seen, location.clone(), unix_now())
+            .await?;
     }
-    Ok(Json(authority.registry.changes(request.since).await?))
+    Ok(Json(SyncAnswer {
+        device_zone: authority.config.location_zone(&location),
+        changes: authority.registry.changes(request.since, location).await?,
+    }))
 }

@@ -16,10 +16,12 @@ use std::{
 
 use async_trait::async_trait;
 
-pub use challenges::{ChallengeDns, RELAY_ALIAS_LABEL};
+pub use challenges::{ChallengeAlias, ChallengeDns, RELAY_ALIAS_LABEL};
 pub use cloudflare::CloudflareDns;
 pub use porkbun::PorkbunDns;
-pub use zone::{Change, ZoneSpec, diff, digest, is_lets_encrypt_account, plan};
+pub use zone::{
+    Change, Location, RelayAddresses, Relays, ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
+};
 
 use crate::issuer::DnsError;
 
@@ -42,6 +44,7 @@ const CAA_FIELDS: usize = 3;
 const GENERIC_DATA: &str = "\\#";
 const HEX_RADIX: u32 = 16;
 const HEX_DIGITS_PER_BYTE: usize = 2;
+const MAX_DNS_LABEL: usize = 63;
 
 /// What a record holds, by type. Hosts store content differently, so each maps its own format
 /// to and from this one.
@@ -245,6 +248,18 @@ pub fn at_or_below(name: &str, zone: &str) -> bool {
 /// Whether one name is the other or lies below it, so their records would share a namespace.
 pub fn overlap(first: &str, second: &str) -> bool {
     at_or_below(first, second) || below(second, first)
+}
+
+/// Whether `label` is one lower-case DNS label of letters, digits and hyphens, neither starting
+/// nor ending with a hyphen, as a location or a name below a zone.
+pub fn is_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_DNS_LABEL
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// A host name lower case and without the final dot. The root stays `.`.

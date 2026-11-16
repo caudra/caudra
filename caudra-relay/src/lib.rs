@@ -38,7 +38,7 @@ pub use config::{DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, Limits, MAX_DRAIN, Relay
 pub use forward::{DeviceAuthority, RemoteIssuer, RemoteIssuerError};
 pub use identity::{CertPin, Identity, IdentityError, PinError};
 pub use issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, Revoker, TxtRecord};
-pub use issuer_server::IssuerServer;
+pub use issuer_server::{IssuerServer, IssuerStartError, RelayPins, RelaysError};
 pub use registry::{Registry, RegistryError};
 pub use relay::{OwnCertificate, Relay, RelayError};
 pub use tls::AlpnChallenges;
