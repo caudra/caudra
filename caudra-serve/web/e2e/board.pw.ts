@@ -5,6 +5,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { UNSCRIPTED_REPLY } from "./model"
+import { closeTabList, tabsOf } from "./tabs"
 
 const DEFAULT_LANES = ["Backlog", "Todo", "In progress", "Review", "Done"]
 const FIRST = "Fix the login form"
@@ -23,6 +24,13 @@ const LINK_TIMEOUT = 15_000
 const BRANCH = "login"
 const DEVICE_TOKEN = "caudra-device-token"
 const exec = promisify(execFile)
+
+/** Closes the tab with test id `testId`, which a phone reaches through the list of every tab. */
+async function closeTab(page: Page, testId: string) {
+  await (await tabsOf(page)).getByTestId(testId).locator("..").getByTestId("close-tab").click()
+  await closeTabList(page)
+  await expect(page.getByTestId(testId)).toHaveCount(0)
+}
 
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -177,8 +185,7 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await archived.click()
   await expect(card(lane("Done"), SECOND)).toBeVisible()
 
-  await page.getByTestId("board-tab").locator("..").getByTestId("close-tab").click()
-  await expect(page.getByTestId("board-tab")).toHaveCount(0)
+  await closeTab(page, "board-tab")
   expect(errors).toEqual([])
 })
 
@@ -275,7 +282,7 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
   await expect(dialog).toBeHidden()
 
-  for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await page.getByTestId(tab).locator("..").getByTestId("close-tab").click()
+  for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await closeTab(page, tab)
   expect(errors).toEqual([])
 })
 
