@@ -5,7 +5,7 @@ import { useShallow } from "zustand/react/shallow"
 import { Badge } from "@/components/ui/badge"
 import type { NodeId } from "@/lib/node"
 import { OFFLINE, ONLINE, PAUSED } from "@/nodes/nodes-panel"
-import { machineOf, REVOKED, useApp, type Reach } from "@/store"
+import { machineOf, REVOKED, useApp, type Machine, type Reach } from "@/store"
 
 export const REACH_TEXT: Record<Reach, string> = {
   revoked: REVOKED,
@@ -17,7 +17,7 @@ export const REACH_TEXT: Record<Reach, string> = {
   version: "Version mismatch",
 }
 
-const REACH_ICONS: Record<Reach, ReactNode> = {
+export const REACH_ICONS: Record<Reach, ReactNode> = {
   revoked: <OctagonXIcon aria-hidden />,
   online: <MonitorIcon aria-hidden />,
   reconnecting: <LoaderCircleIcon aria-hidden className="animate-spin" />,
@@ -27,14 +27,20 @@ const REACH_ICONS: Record<Reach, ReactNode> = {
   version: <OctagonXIcon aria-hidden />,
 }
 
+/** `machine`'s name, and how it reaches the page unless it is online. */
+export function machineLine(machine: Machine): string {
+  return machine.reach === "online" ? machine.label : `${machine.label} · ${REACH_TEXT[machine.reach]}`
+}
+
 /** The linked machine a session works on and how it reaches the page;
  * nothing for the server's own. */
-export function MachineChip({ node, sessionId }: { node: NodeId; sessionId: string }) {
+export function MachineChip({ node, sessionId, className }: { node: NodeId; sessionId: string; className?: string }) {
   const machine = useApp(useShallow((state) => machineOf(state, node, sessionId)))
   if (machine === null) return null
   return (
     <Badge
       variant={machine.reach === "online" ? "secondary" : "outline"}
+      className={className}
       title={REACH_TEXT[machine.reach]}
       data-testid="node-chip"
       data-reach={machine.reach}

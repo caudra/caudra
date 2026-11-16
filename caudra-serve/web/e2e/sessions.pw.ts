@@ -315,6 +315,9 @@ test("manage conversations, search messages, fork and finish a background turn",
   await flow.getByTestId("new-session").click()
   await expect(flow).not.toBeVisible()
   await expect.poll(routed).not.toBe(beforeWorktree)
-  await expect(chatOf(routed()).getByTestId("session-cwd")).not.toHaveText(root)
+  const tab = page.locator(`[data-testid="chat-tab"][data-session-id="${routed()}"]`).first()
+  const cwdOf = async () => (await tab.getAttribute("title"))?.split("\n").at(-1) ?? ""
+  await expect.poll(cwdOf).toMatch(/^\//)
+  expect(await cwdOf()).not.toBe(root)
   expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
 
 import { Clock } from "@/chat/clock-leaf"
 import { NO_PREFILL } from "@/chat/prefill"
@@ -78,8 +78,8 @@ function ActivityText({ sessionId, activity }: { sessionId: string; activity: Ac
 
 /** One line over the composer that never changes height: what the turn is
  * doing and for how long, how full the context is, and what the session
- * spent, with the counts behind those a click away. */
-export const StatusStrip = memo(function StatusStrip({ session, todoPanel, todos }: { session: ChatSession; todoPanel: string; todos: readonly Todo[] }) {
+ * spent, with the counts behind those a click away, then the chat's `actions`. */
+export const StatusStrip = memo(function StatusStrip({ session, todoPanel, todos, actions }: { session: ChatSession; todoPanel: string; todos: readonly Todo[]; actions?: ReactNode }) {
   const activity = activityOf(session)
   const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
   const { usage, totals } = session
@@ -106,6 +106,7 @@ export const StatusStrip = memo(function StatusStrip({ session, todoPanel, todos
             </PopoverContent>
           </Popover>
         )}
+        {actions}
       </div>
     </div>
   )

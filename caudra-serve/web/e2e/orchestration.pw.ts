@@ -52,6 +52,7 @@ import {
   OPEN_CONVERSATION,
   STOP_CHILD,
 } from "../src/chat/children/words"
+import { SESSION_MENU } from "../src/lib/menu-labels"
 import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
@@ -275,9 +276,14 @@ test("two children stream into their cards and conversations, take guidance and 
   await expect(view).not.toContainText(CHILD_B_STARTED)
   await shoot(page, info, CHILD_SHOTS, phone ? "08-phone-sheet" : "06-split")
   if (!phone) {
+    const sessionMenu = page.getByRole("button", { name: SESSION_MENU, exact: true }).filter({ visible: true })
+    await expect(view.getByRole("button", { name: SESSION_MENU, exact: true })).toHaveCount(0)
+    await expect(sessionMenu).toHaveCount(1)
     await page.setViewportSize(IN_PLACE_VIEWPORT)
     await expect(view).toHaveAttribute("data-mode", "inplace")
     await expect(view.getByTestId("back-to-main")).toHaveText(BACK_TO_MAIN)
+    await expect(sessionMenu).toHaveCount(1)
+    await expect(view.getByRole("button", { name: SESSION_MENU, exact: true })).toBeInViewport({ ratio: 1 })
     await shoot(page, info, CHILD_SHOTS, "07-in-place")
   }
   await expect(view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_CONVERSATION, exact: true }))).toBeFocused()

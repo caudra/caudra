@@ -5,11 +5,13 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { IMAGE_PROMPT, IMAGE_REPLY, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { RENAME_SESSION, SESSION_MENU } from "../src/lib/menu-labels"
 
 const exec = promisify(execFile)
 const DRAG_STEPS = 8
 const EDGE_INSET = 12
 const MIDDLE = "middle"
+const RENAMED = "Stop the second artifact upload"
 
 async function signIn(page: Page, cwd: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -147,4 +149,29 @@ test("a phone switches between chat tabs, and closing one leaves its session lis
   await expect.poll(() => routed(page)).toBe(first)
   await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${second}"]`)).toBeVisible()
+})
+
+test("a chat tab's tooltip names its directory, and the tab's and the strip's menus rename its session", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a tab's context menu needs a mouse")
+  const root = await projectRoot(`chat-tab-rename-${info.project.name}`)
+  await signIn(page, root)
+  const tab = tabOf(page, routed(page))
+  await expect.poll(async () => (await tab.getAttribute("title"))?.split("\n").at(-1)).toBe(root)
+
+  await tab.click({ button: "right" })
+  await page.getByRole("menuitem", { name: RENAME_SESSION, exact: true }).click()
+  const title = page.getByRole("textbox", { name: "Session title", exact: true })
+  await title.fill(RENAMED)
+  await title.press("Enter")
+  await expect(tab).toContainText(RENAMED)
+  await expect(title).toHaveCount(0)
+  await expect(tab).toBeFocused()
+
+  const sessionMenu = shownChat(page).getByRole("button", { name: SESSION_MENU, exact: true })
+  await sessionMenu.click()
+  await page.getByRole("menuitem", { name: RENAME_SESSION, exact: true }).click()
+  await expect(title).toHaveValue(RENAMED)
+  await page.keyboard.press("Escape")
+  await expect(title).toHaveCount(0)
+  await expect(sessionMenu).toBeFocused()
 })

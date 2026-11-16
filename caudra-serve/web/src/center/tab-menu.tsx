@@ -48,11 +48,13 @@ import {
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { copy } from "@/lib/clipboard"
 import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { RENAME_SESSION } from "@/lib/menu-labels"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { usePanel } from "@/router"
-import { LOADING_SESSION, OPEN_IN_TERMINAL } from "@/chat/chat-pane"
+import { OPEN_IN_TERMINAL } from "@/chat/chat-actions"
+import { LOADING_SESSION } from "@/chat/chat-pane"
 import { newTerminalRefusal, StoreContext, terminalKey, terminalRefusal, useApp, type AppState } from "@/store"
 import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
@@ -396,18 +398,25 @@ function EditorItems({ kind }: { kind: MenuKind }) {
   )
 }
 
-/** A chat tab's own items: its session in Caudra's terminal UI. */
+/** A chat tab's own items: renaming its session, and the session in Caudra's terminal UI. */
 function ChatItems({ sessionId, kind }: { sessionId: string; kind: MenuKind }) {
   const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const loaded = useApp((state) => state.sessions[sessionId] !== undefined)
   const refusal = useApp((state) => {
     const session = state.sessions[sessionId]
     return session === undefined ? LOADING_SESSION : terminalRefusal(state, session)
   })
   const openInTerminal = useApp((state) => state.openInTerminal)
+  const setRenaming = useApp((state) => state.setRenaming)
   return (
-    <Item disabled={refusal !== null} onSelect={() => void openInTerminal(sessionId)}>
-      {OPEN_IN_TERMINAL}
-    </Item>
+    <>
+      <Item disabled={!loaded} onSelect={() => setRenaming(sessionId)}>
+        {RENAME_SESSION}
+      </Item>
+      <Item disabled={refusal !== null} onSelect={() => void openInTerminal(sessionId)}>
+        {OPEN_IN_TERMINAL}
+      </Item>
+    </>
   )
 }
 

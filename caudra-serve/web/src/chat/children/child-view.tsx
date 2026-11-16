@@ -198,9 +198,10 @@ function useTodosReadBack(sessionId: string, subagentId: string) {
 }
 
 /** The conversation of the child `subagentId` of `sessionId`, as its own
- * list, with its composer, and `seat` where the parent's seat cannot show.
+ * list, with its composer, `seat` where the parent's seat cannot show, and
+ * the parent chat's `actions` in its head where it covers the parent's strip.
  * On a phone it is a dialog over the page, which keeps focus inside it. */
-export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessionId: string; subagentId: string; mode: ChildMode; ready: boolean; seat?: ReactNode }) {
+export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }: { sessionId: string; subagentId: string; mode: ChildMode; ready: boolean; seat?: ReactNode; actions?: ReactNode }) {
   const parent = useContext(ParentContext)!
   const subagent = useSubagent(subagentId)
   const standing = useStanding(subagentId)
@@ -252,6 +253,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessio
         </span>
         {subagent && <ChildFacts subagent={subagent} />}
         {subagent && <ChildUsage subagent={subagent} />}
+        {actions}
       </header>
       {earlier !== null && (
         <div className="child-bar">

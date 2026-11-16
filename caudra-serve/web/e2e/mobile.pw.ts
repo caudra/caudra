@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
-import { APP_MENU, SESSION_MENU } from "../src/lib/menu-labels"
+import { APP_MENU, RENAME_SESSION, SESSION_MENU } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
@@ -126,7 +126,6 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   const send = (await page.getByTestId("send").boundingBox())!
   expect.soft(send.y + send.height).toBeLessThanOrEqual(viewport.height * KEYBOARD_HEIGHT_RATIO)
   if (phoneLayout) {
-    await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
     await expect.soft(page.getByRole("tablist", { name: "Open tabs", exact: true })).toBeHidden()
     await expect.soft(page.getByRole("navigation", { name: "Workspace", exact: true })).toBeHidden()
   }
@@ -136,7 +135,6 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   if (phoneLayout) {
     expect.soft((await page.getByRole("navigation", { name: "Workspace", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(MIN_TOUCH_TARGET + BORDER_PX)
     expect.soft((await page.getByRole("tablist", { name: "Open tabs", exact: true }).boundingBox())!.height).toBeLessThan(2 * MIN_TOUCH_TARGET)
-    expect.soft((await page.locator(".chat-header").filter({ visible: true }).boundingBox())!.height).toBeLessThan(2 * MIN_TOUCH_TARGET)
   }
   if (touch) {
     const prompt = page.getByTestId("prompt")
@@ -359,7 +357,9 @@ test("with a finger, nothing but a tap on a field raises the keyboard", async ({
   await page.keyboard.press("Escape")
   await expect(page.getByRole("dialog")).toHaveCount(0)
 
-  await page.getByRole("button", { name: "Rename session", exact: true }).filter({ visible: true }).tap()
+  await page.getByRole("button", { name: SESSION_MENU, exact: true }).filter({ visible: true }).tap()
+  await page.getByRole("menuitem", { name: RENAME_SESSION, exact: true }).tap()
+  await expect(page.getByTestId("rename-session-dialog")).toBeVisible()
   expect.soft(await typing(), "renaming").toBe(false)
   await page.keyboard.press("Escape")
 

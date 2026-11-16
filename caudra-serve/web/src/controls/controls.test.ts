@@ -6,7 +6,6 @@ import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
 import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
 import { DENSITY_GROUP } from "@/chat/density"
 import { fromText, PromptAttribution } from "@/composer/prompt-actions"
-import { SESSION_CONTROLS, SessionControls } from "@/controls/button"
 import ControlsPanel from "@/controls/panel"
 import { ForkWarning } from "@/sessions/fork-button"
 import { StoreContext, type AppStore } from "@/store"
@@ -61,7 +60,6 @@ function rendered(store: AppStore, element: ReactElement): string {
 test("a headless session offers its view settings and none of the native controls", async () => {
   const [store] = await opened(listing(HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES))
 
-  expect(rendered(store, createElement(SessionControls, { open: () => undefined }))).toContain(SESSION_CONTROLS)
   const panel = rendered(store, createElement(ControlsPanel, { sessionId: SESSION, close: () => undefined }))
   expect(panel).toContain(DENSITY_GROUP)
   for (const section of ADOPTED_SECTIONS) expect(panel).not.toContain(section)

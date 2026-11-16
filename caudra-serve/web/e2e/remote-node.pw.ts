@@ -6,6 +6,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
+import { checkMachineChip } from "./menus"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -94,7 +95,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const phone = info.project.name.startsWith("phone")
   const machine = await nodeMachine(runtime, info.project.name)
-  const label = `Build box ${info.project.name}`
+  const label = `Build box ${info.project.name} in the third rack of the east data hall`
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
@@ -167,7 +168,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await flow.getByRole("combobox", { name: "Model for new session", exact: true }).selectOption(MODEL)
       await flow.getByTestId("new-session").click()
       await expect(page.getByTestId("prompt")).toBeVisible()
-      await expect(page.getByTestId("node-chip").filter({ visible: true }).first()).toContainText(label)
+      await checkMachineChip(page, (chip) => expect(chip).toContainText(label))
       await showProjects()
       await expect(projects.getByTestId("project")).toHaveText(basename(machine.root))
       await hideProjects()
@@ -249,7 +250,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`)).toHaveCount(0)
       if (phone) await panels.getByRole("button", { name: "Tabs", exact: true }).click()
       await expect(page.getByTestId("machine-notice").filter({ visible: true })).toHaveAttribute("data-reach", "revoked")
-      await expect(page.getByTestId("node-chip").filter({ visible: true }).first()).toHaveAttribute("data-reach", "revoked")
+      await checkMachineChip(page, (chip) => expect(chip).toHaveAttribute("data-reach", "revoked"))
       await page.getByTestId("prompt").fill(DRAFT)
       await expect(page.getByTestId("send").filter({ visible: true })).toBeDisabled()
       await expect(page.getByTestId("prompt")).toHaveValue(DRAFT)

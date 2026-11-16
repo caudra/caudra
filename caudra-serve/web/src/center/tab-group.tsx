@@ -65,7 +65,7 @@ import { nodeOf, SELF_NODE } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { COARSE_POINTER } from "@/lib/soft-keyboard"
 import { NO_PROJECTS } from "@/projects/api"
-import { sessionTitle } from "@/chat/chat-pane"
+import { sessionTitle, UNTITLED_SESSION } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
@@ -193,7 +193,7 @@ export function useTabFace(tab: CenterTab): TabFace {
       return {
         icon: pill === "working" ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <MessageSquareIcon aria-hidden />,
         label: sessionTitle({ title: chatTitle }),
-        title: chatTitle ?? undefined,
+        title: [chatTitle || UNTITLED_SESSION, machine, chatCwd].filter((line) => line !== null).join("\n"),
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}

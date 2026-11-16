@@ -199,7 +199,6 @@ button, [role="button"] { touch-action: manipulation; }
     padding-left: env(safe-area-inset-left);
     padding-right: env(safe-area-inset-right);
   }
-  [data-short-viewport] .app-shell:has(.composer textarea:focus) .chat-header { display: none; }
   [data-short-viewport] .app-shell:has(.composer textarea:focus, .xterm-helper-textarea:focus, .workbench .cm-editor.cm-focused) :is(.tab-bar, .bottom-bar) { display: none; }
   [data-slot="sidebar"] { padding-bottom: env(safe-area-inset-bottom); }
   :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {

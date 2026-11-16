@@ -77,6 +77,9 @@ export interface SessionsState {
   archiveSessions: (rows: ListedSession[]) => Promise<void>
   reorderPin: (id: string, before: string | null) => Promise<void>
   sessionRenamed: (id: string, title: string) => void
+  /** The session whose rename dialog is open, which its chat tab's menus and its Session menu open. */
+  renaming: string | null
+  setRenaming: (id: string | null) => void
   /** The project or worktree row the sidebar lists, or every project while
    * none is picked. */
   group: SessionGroup | null
@@ -398,6 +401,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     }
 
     return {
+      renaming: null,
+      setRenaming: (renaming) => set({ renaming }),
       archived: null,
       archivedCursor: null,
       archiveLoading: false,
