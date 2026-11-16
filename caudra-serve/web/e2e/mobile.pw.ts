@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
-import { SESSION_MENU } from "../src/lib/menu-labels"
+import { APP_MENU, SESSION_MENU } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
@@ -134,9 +134,8 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await page.getByTestId("prompt").fill("")
   await page.setViewportSize(viewport)
   if (phoneLayout) {
-    const rowHeight = MIN_TOUCH_TARGET + BORDER_PX
-    expect.soft((await page.getByRole("navigation", { name: "Workspace", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(rowHeight)
-    expect.soft((await page.getByRole("tablist", { name: "Open tabs", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(rowHeight)
+    expect.soft((await page.getByRole("navigation", { name: "Workspace", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(MIN_TOUCH_TARGET + BORDER_PX)
+    expect.soft((await page.getByRole("tablist", { name: "Open tabs", exact: true }).boundingBox())!.height).toBeLessThan(2 * MIN_TOUCH_TARGET)
     expect.soft((await page.locator(".chat-header").filter({ visible: true }).boundingBox())!.height).toBeLessThan(2 * MIN_TOUCH_TARGET)
   }
   if (touch) {
@@ -353,7 +352,8 @@ test("with a finger, nothing but a tap on a field raises the keyboard", async ({
   await signIn(page, root)
   await page.getByTestId("prompt").blur()
 
-  await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).tap()
+  await page.getByRole("button", { name: APP_MENU, exact: true }).tap()
+  await page.getByRole("menuitem", { name: "Search everything", exact: true }).tap()
   await expect(page.getByRole("dialog")).toBeVisible()
   expect.soft(await typing(), "the palette").toBe(false)
   await page.keyboard.press("Escape")

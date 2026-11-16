@@ -180,7 +180,7 @@ function Sidebar({
             <SheetTitle>Sidebar</SheetTitle>
             <SheetDescription>Displays the mobile sidebar.</SheetDescription>
           </SheetHeader>
-          <div {...drag.surface} data-testid="sidebar-sheet" className="flex h-full w-full touch-pan-y touch-pinch-zoom flex-col">{children}</div>
+          <div {...drag.surface} data-testid="sidebar-sheet" className="flex h-full w-full touch-pan-y touch-pinch-zoom flex-col [&_[data-slot=sidebar-content]]:touch-pan-y [&_[data-slot=sidebar-content]]:touch-pinch-zoom">{children}</div>
         </SheetContent>
       </Sheet>
     )
