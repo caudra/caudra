@@ -39,15 +39,16 @@ const EVENTS_METRIC: &str = "caudra_issuer_abuse_events_total";
 const PAUSED_METRIC: &str = "caudra_issuer_auto_suspend_paused";
 const PREFIX_SEPARATOR: char = '/';
 const IPV4_PREFIX: &str = "32";
-const IPV6_PREFIX: &str = "64";
+const IPV6_PREFIX: &str = "48";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error(
-    "a banned network is an IPv4 address, optionally /32, or an IPv6 /64, such as 2001:db8:1:2::/64"
+    "a banned network is an IPv4 address, optionally /32, or an IPv6 address or /48, such as 2001:db8:1::/48"
 )]
 pub struct NetworkError;
 
-/// The network a ban names, as registrations record it: an IPv4 address or an IPv6 /64.
+/// The network a ban names, as registrations record it: an IPv4 address or the IPv6 /48 around
+/// an address.
 pub fn parse_network(text: &str) -> Result<String, NetworkError> {
     let (address, prefix) = match text.trim().split_once(PREFIX_SEPARATOR) {
         Some((address, prefix)) => (address, Some(prefix)),
@@ -64,7 +65,7 @@ pub fn parse_network(text: &str) -> Result<String, NetworkError> {
     if prefix.is_some_and(|prefix| prefix != expected) {
         return Err(NetworkError);
     }
-    Ok(ClientKey::new(ip).address)
+    Ok(ClientKey::new(ip).site().to_owned())
 }
 
 /// The operator's webhook that hears of every abuse event.
@@ -232,11 +233,12 @@ mod tests {
 
     #[test_case("203.0.113.7", Some("203.0.113.7") ; "ipv4")]
     #[test_case("203.0.113.7/32", Some("203.0.113.7") ; "ipv4_slash_32")]
-    #[test_case("2001:db8:1:2::/64", Some("2001:db8:1:2::/64") ; "ipv6_slash_64")]
-    #[test_case("2001:db8:1:2::99", Some("2001:db8:1:2::/64") ; "ipv6_address")]
-    #[test_case("2001:db8::/64", Some("2001:db8:0:0::/64") ; "ipv6_compressed")]
+    #[test_case("2001:db8:1::/48", Some("2001:db8:1::/48") ; "ipv6_slash_48")]
+    #[test_case("2001:db8:1:2::99", Some("2001:db8:1::/48") ; "ipv6_address")]
+    #[test_case("2001:db8::/48", Some("2001:db8:0::/48") ; "ipv6_compressed")]
     #[test_case("203.0.113.0/24", None ; "ipv4_wider")]
-    #[test_case("2001:db8::/48", None ; "ipv6_wider")]
+    #[test_case("2001:db8:1:2::/64", None ; "ipv6_narrower")]
+    #[test_case("2001:db8::/32", None ; "ipv6_wider")]
     #[test_case("example.com", None ; "name")]
     fn bans_name_the_networks_registrations_record(text: &str, network: Option<&str>) {
         assert_eq!(parse_network(text).ok().as_deref(), network);

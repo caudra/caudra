@@ -18,6 +18,12 @@ const PAUSED: &str = "1";
 const RESUMED_AFTER_KEY: &str = "auto_suspend_resumed_after";
 const EVENT_COLUMNS: &str =
     "id, device_id, name, source, detail, reason, observed_at, action FROM abuse_events";
+/// How the detail of a refusal event starts, which tells it from a review event of the cap.
+/// Refusal events recorded before review events existed start the same way.
+const CAPPED_DETAIL: &str = "client networks capped until ";
+const FLAGGED_DETAIL: &str = "client networks reached ";
+const FLAGGED_DETAIL_END: &str = " in 24 h";
+const LIKE_ANY: &str = "%";
 const REASONS: [(SuspensionReason, &str); 6] = [
     (SuspensionReason::Phishing, "phishing"),
     (SuspensionReason::Malware, "malware"),
@@ -165,6 +171,25 @@ pub struct Suspension {
 pub struct CappedDevice {
     pub id: String,
     pub until: u64,
+}
+
+/// A device that reached a relay's review threshold of client networks at `at`, and how many
+/// networks it counted then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlaggedDevice {
+    pub id: String,
+    pub networks: u32,
+    pub at: u64,
+}
+
+/// The detail of the cap event for a device a relay refused client networks for until `until`.
+pub(crate) fn capped_detail(until: u64) -> String {
+    format!("{CAPPED_DETAIL}{until}")
+}
+
+/// The detail of the cap event for a device that reached `networks` client networks.
+pub(crate) fn flagged_detail(networks: u32) -> String {
+    format!("{FLAGGED_DETAIL}{networks}{FLAGGED_DETAIL_END}")
 }
 
 impl Registry {
@@ -422,7 +447,8 @@ impl Registry {
     }
 
     /// Marks the live devices of `location` among `capped` capped until their time, and
-    /// records a review event for each that got none in the last day. Returns those events.
+    /// records a review event for each that got no refusal event in the last day. Returns those
+    /// events.
     pub async fn record_caps(
         &self,
         capped: Vec<CappedDevice>,
@@ -431,6 +457,7 @@ impl Registry {
     ) -> Result<Vec<AbuseEvent>> {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
+            let refusals = format!("{CAPPED_DETAIL}{LIKE_ANY}");
             let mut events = Vec::new();
             for capped in capped {
                 let marked = transaction.execute(
@@ -438,34 +465,60 @@ impl Registry {
                      WHERE id = ?1 AND location = ?3 AND revoked = 0",
                     params![capped.id, sql_int(capped.until), location],
                 )?;
-                let recent: bool = transaction.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM abuse_events
-                     WHERE device_id = ?1 AND source = ?2 AND observed_at > ?3)",
-                    params![
-                        capped.id,
-                        AbuseSource::Cap.label(),
-                        sql_int(now.saturating_sub(DAY_SECS))
-                    ],
-                    |row| row.get(0),
-                )?;
-                if marked == 0 || recent {
+                if marked == 0 {
                     continue;
                 }
-                let Some(device) = device(&transaction, &capped.id)? else {
-                    continue;
-                };
-                let hit = Hit {
-                    device,
-                    source: AbuseSource::Cap,
-                    detail: format!("client networks capped until {}", capped.until),
-                    reason: SuspensionReason::Cap,
-                    suspend: false,
-                    reference: None,
-                };
-                events.push(insert_event(&transaction, &hit, AbuseAction::Review, now)?);
+                events.extend(cap_event(
+                    &transaction,
+                    &capped.id,
+                    capped_detail(capped.until),
+                    Some(&refusals),
+                    now,
+                )?);
             }
             transaction.commit()?;
             Ok(events)
+        })
+        .await
+    }
+
+    /// Records a review event for each live device of `location` among `flagged` that got no
+    /// cap event in the last day. Returns those events, and the ids of the flagged devices of
+    /// `location`, whose flags need no further report.
+    pub async fn record_flags(
+        &self,
+        flagged: Vec<FlaggedDevice>,
+        location: String,
+        now: u64,
+    ) -> Result<(Vec<AbuseEvent>, Vec<String>)> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let mut events = Vec::new();
+            let mut recorded = Vec::new();
+            for flagged in flagged {
+                let revoked: Option<bool> = transaction
+                    .query_row(
+                        "SELECT revoked FROM devices WHERE id = ?1 AND location = ?2",
+                        params![flagged.id, location],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(revoked) = revoked else {
+                    continue;
+                };
+                if !revoked {
+                    events.extend(cap_event(
+                        &transaction,
+                        &flagged.id,
+                        flagged_detail(flagged.networks),
+                        None,
+                        now,
+                    )?);
+                }
+                recorded.push(flagged.id);
+            }
+            transaction.commit()?;
+            Ok((events, recorded))
         })
         .await
     }
@@ -616,6 +669,45 @@ fn open_review(transaction: &Transaction<'_>, hit: &Hit) -> Result<bool> {
     )?)
 }
 
+/// Records a cap event for review with `detail` for device `id`, unless the device got a cap
+/// event in the last day whose detail matches the `covered_by` pattern, or any cap event in
+/// that day without one.
+fn cap_event(
+    transaction: &Transaction<'_>,
+    id: &str,
+    detail: String,
+    covered_by: Option<&str>,
+    now: u64,
+) -> Result<Option<AbuseEvent>> {
+    let covered: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM abuse_events
+         WHERE device_id = ?1 AND source = ?2 AND observed_at > ?3
+         AND (?4 IS NULL OR detail LIKE ?4))",
+        params![
+            id,
+            AbuseSource::Cap.label(),
+            sql_int(now.saturating_sub(DAY_SECS)),
+            covered_by
+        ],
+        |row| row.get(0),
+    )?;
+    if covered {
+        return Ok(None);
+    }
+    let Some(device) = device(transaction, id)? else {
+        return Ok(None);
+    };
+    let hit = Hit {
+        device,
+        source: AbuseSource::Cap,
+        detail,
+        reason: SuspensionReason::Cap,
+        suspend: false,
+        reference: None,
+    };
+    insert_event(transaction, &hit, AbuseAction::Review, now).map(Some)
+}
+
 fn insert_event(
     transaction: &Transaction<'_>,
     hit: &Hit,
@@ -670,7 +762,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{AbuseAction, AbuseSource, CappedDevice, HOUR_SECS, Hit, Reported};
+    use super::{
+        AbuseAction, AbuseEvent, AbuseSource, CappedDevice, FlaggedDevice, HOUR_SECS, Hit,
+        Reported, capped_detail, flagged_detail,
+    };
     use crate::{
         registry::{
             DAY_SECS, DeviceRecord, Registrant, RegistrationLimits, Registry, RegistryError, Work,
@@ -697,6 +792,7 @@ mod tests {
     const DETAIL: &str = "https://quiet-otter-7f3k.d.caudra.net/login";
     const SCAN_ID: &str = "0193a1b2-scan";
     const OTHER_SCAN_ID: &str = "0193a1b3-scan";
+    const FLAGGED_NETWORKS: u32 = 32;
 
     fn registry() -> (TempDir, Registry) {
         let directory = TempDir::new().unwrap();
@@ -1116,5 +1212,65 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_review_threshold_asks_for_review_once_a_day_and_never_hides_a_refusal() {
+        let (_directory, registry) = registry();
+        let european = register(&registry, EU, CLIENT, Work::Exempt, NOW)
+            .await
+            .unwrap();
+        let flagged = || {
+            vec![FlaggedDevice {
+                id: european.id.clone(),
+                networks: FLAGGED_NETWORKS,
+                at: NOW,
+            }]
+        };
+        let until = NOW + DAY_SECS;
+        let capped = vec![CappedDevice {
+            id: european.id.clone(),
+            until,
+        }];
+        let details = |events: Vec<AbuseEvent>| {
+            events
+                .into_iter()
+                .map(|event| (event.source, event.action, event.detail))
+                .collect::<Vec<_>>()
+        };
+        let reviewed = |detail: String| vec![(AbuseSource::Cap, AbuseAction::Review, detail)];
+        let flagged_once = reviewed(flagged_detail(FLAGGED_NETWORKS));
+
+        let record = |location: &str, now| {
+            let recorded = registry.record_flags(flagged(), location.into(), now);
+            async move {
+                let (events, devices) = recorded.await.unwrap();
+                (details(events), devices)
+            }
+        };
+        let own = vec![european.id.clone()];
+
+        assert_eq!(record(US, NOW).await, (Vec::new(), Vec::new()));
+        assert_eq!(record(EU, NOW).await, (flagged_once.clone(), own.clone()));
+        assert_eq!(record(EU, NOW + HOUR_SECS).await, (Vec::new(), own.clone()));
+        let refused = registry
+            .record_caps(capped, EU.into(), NOW + HOUR_SECS)
+            .await;
+        assert_eq!(details(refused.unwrap()), reviewed(capped_detail(until)));
+        assert_eq!(
+            record(EU, NOW + DAY_SECS + 1).await,
+            (Vec::new(), own.clone())
+        );
+        assert_eq!(
+            record(EU, NOW + HOUR_SECS + DAY_SECS + 1).await,
+            (flagged_once, own.clone())
+        );
+
+        let after_a_day_more = NOW + HOUR_SECS + 2 * DAY_SECS + 2;
+        registry
+            .revoke(european.id.clone(), after_a_day_more)
+            .await
+            .unwrap();
+        assert_eq!(record(EU, after_a_day_more).await, (Vec::new(), own));
     }
 }

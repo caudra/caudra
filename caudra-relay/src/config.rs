@@ -3,6 +3,7 @@ use std::{net::IpAddr, time::Duration};
 use caudra_connect::relay_side::MAX_RELAY_STREAMS;
 use color_eyre::eyre::{Result, bail};
 use http::HeaderValue;
+use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -26,7 +27,8 @@ const DEFAULT_CONNECTIONS_PER_IP: usize = 256;
 const DEFAULT_STREAMS_PER_CLIENT: usize = MAX_RELAY_STREAMS / 2;
 const DEFAULT_BANDWIDTH_PER_DEVICE: u64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY: u32 = 32;
+const DEFAULT_CLIENT_NETWORKS_REVIEW_AT: u32 = 32;
+const DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY: u32 = 256;
 const MAX_DNS_NAME: usize = 253;
 const APEX_PAIR_REQUIRED: &str = "--apex-host and --apex-redirect must be set together";
 const APEX_HOST_INVALID: &str = "--apex-host must be a DNS name that is neither the relay host nor the device zone, nor below either";
@@ -36,11 +38,20 @@ const HTTPS_PREFIX: &str = "https://";
 const SECURITY_CONTACT_INVALID: &str = "--apex-security-contact must be an email address";
 const SECURITY_CONTACT_WITHOUT_APEX: &str = "--apex-security-contact needs --apex-host";
 
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LimitsError {
+    #[error("--client-networks-review-at and --client-networks-per-device must be at least 1")]
+    ClientNetworksZero,
+    #[error("--client-networks-review-at must not be greater than --client-networks-per-device")]
+    ReviewAboveCap,
+}
+
 /// Quotas the relay enforces per client address and per device. Whatever one IPv4 address or
-/// IPv6 /64 may use, its IPv6 /48 may use four times over.
+/// IPv6 /64 may use, its IPv6 /48 may use four times over, except where a limit names the /48.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// New devices one IPv4 address or IPv6 /64 may register in any 24 hours.
+    /// New devices one IPv4 address or IPv6 /64 may register in any 24 hours, and four times
+    /// as many from one IPv6 /48.
     pub registrations_per_ip_per_day: u32,
     /// New devices from every address together in any 24 hours, by the addresses the relay
     /// reports, so a relay that invents addresses still registers no more.
@@ -69,8 +80,25 @@ pub struct Limits {
     /// A spliced stream that carries nothing in either direction for this long is closed.
     pub idle_timeout: Duration,
     /// Client networks, each an IPv4 address or IPv6 /48, active for one device within the last
+    /// 24 hours at which the relay asks its authority to review the device. Clients are still
+    /// admitted.
+    pub client_networks_review_at: u32,
+    /// Client networks, each an IPv4 address or IPv6 /48, active for one device within the last
     /// 24 hours. Clients from networks beyond it are refused.
     pub client_networks_per_device_per_day: u32,
+}
+
+impl Limits {
+    /// Refuses client network thresholds of zero, and a review threshold above the cap.
+    pub fn check(&self) -> Result<(), LimitsError> {
+        if self.client_networks_review_at == 0 || self.client_networks_per_device_per_day == 0 {
+            return Err(LimitsError::ClientNetworksZero);
+        }
+        if self.client_networks_review_at > self.client_networks_per_device_per_day {
+            return Err(LimitsError::ReviewAboveCap);
+        }
+        Ok(())
+    }
 }
 
 impl Default for Limits {
@@ -88,6 +116,7 @@ impl Default for Limits {
             streams_per_client: DEFAULT_STREAMS_PER_CLIENT,
             bandwidth_per_device: DEFAULT_BANDWIDTH_PER_DEVICE,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            client_networks_review_at: DEFAULT_CLIENT_NETWORKS_REVIEW_AT,
             client_networks_per_device_per_day: DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY,
         }
     }
@@ -230,7 +259,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        APEX_HOST_INVALID, APEX_PAIR_REQUIRED, APEX_REDIRECT_INVALID, HOSTS_OVERLAP, RelayConfig,
+        APEX_HOST_INVALID, APEX_PAIR_REQUIRED, APEX_REDIRECT_INVALID,
+        DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY, DEFAULT_CLIENT_NETWORKS_REVIEW_AT,
+        HOSTS_OVERLAP, Limits, LimitsError, RelayConfig,
     };
 
     const RELAY_HOST: &str = "relay.caudra.net";
@@ -302,6 +333,25 @@ mod tests {
             checked.err().map(|error| error.to_string()).as_deref(),
             error
         );
+    }
+
+    #[test_case(DEFAULT_CLIENT_NETWORKS_REVIEW_AT, DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY, None ; "defaults")]
+    #[test_case(256, 256, None ; "review_at_the_cap")]
+    #[test_case(257, 256, Some(LimitsError::ReviewAboveCap) ; "review_above_the_cap")]
+    #[test_case(0, 256, Some(LimitsError::ClientNetworksZero) ; "review_at_zero")]
+    #[test_case(0, 0, Some(LimitsError::ClientNetworksZero) ; "both_zero")]
+    #[test_case(1, 0, Some(LimitsError::ClientNetworksZero) ; "cap_at_zero")]
+    fn client_network_thresholds_are_positive_and_review_comes_first(
+        review_at: u32,
+        cap: u32,
+        error: Option<LimitsError>,
+    ) {
+        let limits = Limits {
+            client_networks_review_at: review_at,
+            client_networks_per_device_per_day: cap,
+            ..Limits::default()
+        };
+        assert_eq!(limits.check().err(), error);
     }
 
     #[test_case(DEVICE_ZONE, DEVICE_ZONE, "", true ; "no_location")]

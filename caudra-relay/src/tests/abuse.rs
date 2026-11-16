@@ -43,10 +43,13 @@ use crate::{
     abuse_monitor::{AbuseMonitor, MonitorConfig, URLSCAN_MAX_PAGES},
     authority::{Authority, AuthorityConfig},
     network_cap::ACCESS_DENIED_ALERT,
-    registry::{DAY_SECS, DeviceRecord, HOUR_SECS, Hit, RegistrationLimits, Reported, Work},
+    registry::{
+        DAY_SECS, DeviceRecord, HOUR_SECS, Hit, RegistrationLimits, Reported, Work, capped_detail,
+        flagged_detail,
+    },
     relay::{PATH_SECURITY_TXT, SECURITY_TXT_VALIDITY, TEXT_PLAIN, security_txt},
     revoke_queued,
-    testing::{TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology},
+    testing::{RegionalIssuer, TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology},
     throttle::ClientKey,
     unix_now,
 };
@@ -55,6 +58,9 @@ const LOCALHOST: &str = "127.0.0.1";
 /// A client network no test connection comes from.
 const OTHER_NETWORK: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const NO_LOCATION: &str = "";
+/// The device zone of a relay the test relay was once configured as.
+const OTHER_DEVICE_ZONE: &str = "eu.d.test";
+const OTHER_NETWORK_MAC: &str = "other-network-mac";
 const BAN_DAYS: u64 = 1;
 const FORGED_NONCE: &str = "forged";
 const WEB_RISK_KEY: &str = "web-risk-key";
@@ -78,6 +84,7 @@ const SCANNED_AT: u64 = 1_731_536_060;
 /// `SCAN_TIME` less the overlap a search starts with, escaped for the query.
 const SEARCH_SINCE: &str = "date:>2024-11-13T22\\:03\\:20Z";
 const EU: &str = "eu";
+const US: &str = "us";
 const FOREIGN_HOST: &str = "phish.example.com";
 const LOGIN_PATH: &str = "login";
 const SECURITY_CONTACT: &str = "security@caudra.test";
@@ -136,9 +143,193 @@ async fn record(relay: &TestRelay, registered: &Registered) -> DeviceRecord {
 /// A cap a device fills with one network.
 fn one_network() -> Limits {
     Limits {
+        client_networks_review_at: 1,
         client_networks_per_device_per_day: 1,
         ..Limits::default()
     }
+}
+
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn a_device_at_the_review_threshold_is_flagged_once_and_still_takes_clients(
+    topology: Topology,
+) {
+    let limits = Limits {
+        client_networks_review_at: 1,
+        client_networks_per_device_per_day: 2,
+        ..Limits::default()
+    };
+    let relay = TestRelay::start_in(topology, limits).await.unwrap();
+    let (registered, _, _) = online_device(&relay).await;
+
+    for _ in 0..2 {
+        let mut client = connect(&relay, &registered.device.host).await.unwrap();
+        round_trip(&mut client).await;
+    }
+    assert!(
+        relay
+            .admits_client(&registered.device.id, OTHER_NETWORK)
+            .await
+    );
+    relay.sync_mirror().await.unwrap();
+
+    assert_eq!(
+        (
+            relay.client_network_reviews(),
+            relay.client_network_refusals()
+        ),
+        (1, 0)
+    );
+    let status = registered.client.device().await.unwrap();
+    assert_eq!(status.client_networks_capped_until, None);
+    assert_eq!(cap_events(&relay).await, vec![flagged_detail(1)]);
+}
+
+#[test_case(false ; "after_a_failed_sync")]
+#[test_case(true ; "after_a_restart")]
+#[tokio::test]
+async fn a_flag_stays_pending_until_the_authority_records_it(restart: bool) {
+    let relay = TestRelay::start_in(Topology::Split, one_network())
+        .await
+        .unwrap();
+    let (registered, _, _) = online_device(&relay).await;
+    relay.split().unwrap().stop().await;
+    assert!(
+        relay
+            .admits_client(&registered.device.id, OTHER_NETWORK)
+            .await
+    );
+    assert!(relay.sync_mirror().await.is_err());
+    let relay = match restart {
+        true => relay.restart().await.unwrap(),
+        false => relay,
+    };
+    assert_eq!(pending_flags(&relay).await, 1);
+
+    relay.split().unwrap().restart().await.unwrap();
+    relay.sync_mirror().await.unwrap();
+
+    assert_eq!(pending_flags(&relay).await, 0);
+    assert_eq!(cap_events(&relay).await, vec![flagged_detail(1)]);
+}
+
+#[tokio::test]
+async fn an_answer_from_an_authority_that_predates_flags_leaves_them_pending() {
+    let relay = TestRelay::start_in(Topology::Split, one_network())
+        .await
+        .unwrap();
+    let (registered, _, _) = online_device(&relay).await;
+    let split = relay.split().unwrap();
+    split.answer_as_before_flags(true);
+    assert!(
+        relay
+            .admits_client(&registered.device.id, OTHER_NETWORK)
+            .await
+    );
+    relay.sync_mirror().await.unwrap();
+    assert_eq!(
+        (pending_flags(&relay).await, cap_events(&relay).await),
+        (1, Vec::new())
+    );
+
+    split.answer_as_before_flags(false);
+    relay.sync_mirror().await.unwrap();
+    assert_eq!(
+        (pending_flags(&relay).await, cap_events(&relay).await),
+        (0, vec![flagged_detail(1)])
+    );
+}
+
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn flags_raised_for_another_device_zone_are_neither_sent_nor_acknowledged(
+    topology: Topology,
+) {
+    let limits = one_network();
+    let relay = TestRelay::start_in(topology, limits.clone()).await.unwrap();
+    let (registered, _, _) = online_device(&relay).await;
+    let mirror = relay.mirror();
+    mirror
+        .admit_client_network(
+            OTHER_DEVICE_ZONE.into(),
+            registered.device.id.clone(),
+            OTHER_NETWORK_MAC.into(),
+            limits.client_networks_review_at,
+            limits.client_networks_per_device_per_day,
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    relay.sync_mirror().await.unwrap();
+
+    let elsewhere = mirror
+        .pending_client_network_flags(OTHER_DEVICE_ZONE.into())
+        .await
+        .unwrap();
+    assert_eq!((elsewhere.len(), pending_flags(&relay).await), (1, 0));
+    assert!(cap_events(&relay).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_flag_for_a_device_of_another_location_stays_pending() {
+    let regions = RegionalIssuer::start(&[EU, US]).await.unwrap();
+    let europe = regions.relay(EU).await.unwrap();
+    let america = regions.relay(US).await.unwrap();
+    let own = register(&europe).await;
+    let foreign = register(&america).await;
+    let zone = format!("{EU}.{TEST_DEVICE_ZONE}");
+    let limits = one_network();
+    for registered in [&own, &foreign] {
+        europe
+            .mirror()
+            .admit_client_network(
+                zone.clone(),
+                registered.device.id.clone(),
+                OTHER_NETWORK_MAC.into(),
+                limits.client_networks_review_at,
+                limits.client_networks_per_device_per_day,
+                unix_now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    europe.sync_mirror().await.unwrap();
+
+    let pending = europe
+        .mirror()
+        .pending_client_network_flags(zone)
+        .await
+        .unwrap();
+    let ids: Vec<String> = pending.into_iter().map(|flag| flag.id).collect();
+    assert_eq!(ids, vec![foreign.device.id.clone()]);
+    assert_eq!(cap_events(&europe).await, vec![flagged_detail(1)]);
+}
+
+async fn pending_flags(relay: &TestRelay) -> usize {
+    relay
+        .mirror()
+        .pending_client_network_flags(TEST_DEVICE_ZONE.into())
+        .await
+        .unwrap()
+        .len()
+}
+
+/// The details of the cap events waiting for review, oldest first.
+async fn cap_events(relay: &TestRelay) -> Vec<String> {
+    let events = relay
+        .authority()
+        .registry()
+        .abuse_events(true, 0)
+        .await
+        .unwrap();
+    events
+        .into_iter()
+        .filter(|event| event.source == AbuseSource::Cap && event.action == AbuseAction::Review)
+        .map(|event| event.detail)
+        .collect()
 }
 
 #[test_case(Topology::Local ; "local")]
@@ -173,15 +364,9 @@ async fn a_capped_device_answers_new_networks_with_an_alert_and_hears_until_when
         .client_networks_capped_until
         .unwrap();
     assert!((started + DAY_SECS..=unix_now() + DAY_SECS).contains(&until));
-    let events = relay
-        .authority()
-        .registry()
-        .abuse_events(true, 0)
-        .await
-        .unwrap();
     assert_eq!(
-        (events.len(), events[0].source, events[0].action),
-        (1, AbuseSource::Cap, AbuseAction::Review)
+        cap_events(&relay).await,
+        vec![flagged_detail(1), capped_detail(until)]
     );
 }
 

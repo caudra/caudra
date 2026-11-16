@@ -1,6 +1,7 @@
 //! The relay: accepts TLS connections, routes them by SNI, and drains on shutdown.
 
 use std::{
+    collections::HashSet,
     future::Future,
     io,
     net::SocketAddr,
@@ -44,12 +45,12 @@ use crate::{
     api::{self, ClientAddr},
     authority::SyncAnswer,
     certificates::{Issued, issue},
-    config::RelayConfig,
+    config::{LimitsError, RelayConfig},
     forward::{DeviceAuthority, IssuerLink, Unreachable},
     issuer::{IssueError, Issuer},
     metrics::{Metrics, Outcome, write_metric},
     network_cap::{ACCESS_DENIED_ALERT, NetworkCap},
-    registry::{Registry, RegistryError, RelayCertificate},
+    registry::{Pruned, Registry, RegistryError, RelayCertificate},
     secret::{Secret, SecretError},
     sni::{ClientHello, read_client_hello},
     splice::{Traffic, splice},
@@ -90,6 +91,7 @@ const NO_CERTIFICATE: &str = "waiting for the relay certificate";
 pub(crate) const APEX_HSTS: &str = "max-age=63072000; includeSubDomains; preload";
 const CERTIFICATE_NAMES_MISMATCH: &str = "the issued certificate does not name exactly its host";
 const NETWORK_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const REVIEWS_METRIC: &str = "caudra_relay_client_network_reviews_total";
 const REFUSALS_METRIC: &str = "caudra_relay_client_network_refusals_total";
 const NETWORK_ERRORS_METRIC: &str = "caudra_relay_client_network_errors_total";
 pub(crate) const PATH_SECURITY_TXT: &str = "/.well-known/security.txt";
@@ -110,6 +112,8 @@ pub enum RelayError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Secret(#[from] SecretError),
+    #[error(transparent)]
+    Limits(#[from] LimitsError),
 }
 
 /// Per-address request rates, checked before any signature.
@@ -182,6 +186,7 @@ impl Relay {
         authority: DeviceAuthority,
         own: OwnCertificate,
     ) -> Result<Self, RelayError> {
+        config.limits.check()?;
         let slot = Arc::new(CertificateSlot::new(own.challenges));
         let relay_host = config.relay_host.clone();
         let current = load_certificate(&registry, &slot, &relay_host).await?;
@@ -206,7 +211,12 @@ impl Relay {
         };
         let limits = &config.limits;
         let shared = Arc::new(Shared {
-            network_cap: NetworkCap::new(network_key, limits.client_networks_per_device_per_day),
+            network_cap: NetworkCap::new(
+                network_key,
+                config.device_zone.clone(),
+                limits.client_networks_review_at,
+                limits.client_networks_per_device_per_day,
+            ),
             location: watch::channel(String::new()).0,
             security_contact: config.security_contact().map(str::to_owned),
             throttles: Throttles {
@@ -275,6 +285,7 @@ impl Relay {
                         .render(metrics.tunnels.len(), metrics.draining.is_cancelled());
                     let cap = &metrics.network_cap;
                     for (name, count) in [
+                        (REVIEWS_METRIC, cap.reviews()),
                         (REFUSALS_METRIC, cap.refusals()),
                         (NETWORK_ERRORS_METRIC, cap.errors()),
                     ] {
@@ -478,7 +489,18 @@ async fn prune_client_networks(shared: Arc<Shared>) {
     loop {
         ticks.tick().await;
         match shared.network_cap.prune(&shared.registry, unix_now()).await {
-            Ok(pruned) => debug!(pruned, "pruned the client networks idle for a day"),
+            Ok(Pruned {
+                networks,
+                unreported_flags,
+            }) => {
+                debug!(networks, "pruned the client networks idle for a day");
+                if unreported_flags > 0 {
+                    warn!(
+                        unreported_flags,
+                        "dropped client network flags the authority never recorded, so their reviews never happened"
+                    );
+                }
+            }
             Err(error) => warn!(%error, "pruning the client networks failed"),
         }
     }
@@ -528,11 +550,25 @@ pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncE
         true => (0, shared.tunnels.devices()),
         false => (*cursor, Vec::new()),
     };
+    let device_zone = &shared.config.device_zone;
+    let flagged = shared
+        .registry
+        .pending_client_network_flags(device_zone.clone())
+        .await
+        .unwrap_or_else(|error| {
+            shared.network_cap.flag_report_failed();
+            warn!(%error, "reading the client network flags to report failed");
+            Vec::new()
+        });
     let capped = shared.network_cap.take_unreported();
-    let answer = shared.link.sync(seen, since, capped.clone()).await;
+    let answer = shared
+        .link
+        .sync(seen, since, capped.clone(), flagged.clone())
+        .await;
     let SyncAnswer {
         changes,
         device_zone: answered_zone,
+        flags_recorded,
     } = answer.inspect_err(|_| shared.network_cap.unreported_again(capped))?;
     if !shared.config.serves(&answered_zone, &changes.location) {
         shared.metrics.mirror_zone_mismatch();
@@ -545,6 +581,26 @@ pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncE
             answered_zone,
             location: changes.location,
         });
+    }
+    let flags_recorded: HashSet<String> = flags_recorded.into_iter().collect();
+    let recorded: Vec<_> = flagged
+        .into_iter()
+        .filter(|flag| flags_recorded.contains(&flag.id))
+        .collect();
+    if !recorded.is_empty() {
+        let devices = recorded.len();
+        if let Err(error) = shared
+            .registry
+            .client_network_flags_reported(device_zone.clone(), recorded)
+            .await
+        {
+            shared.network_cap.flag_report_failed();
+            warn!(
+                devices,
+                %error,
+                "marking the client network flags the authority recorded failed, keeping them pending"
+            );
+        }
     }
     shared.location.send_replace(changes.location.clone());
     let changed = changes.changes.len();

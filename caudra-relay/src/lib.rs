@@ -45,7 +45,9 @@ pub use authority::{
     Authority, AuthorityConfig, CaRevocation, Revocation, RevokeError, Revoked, revoke,
     revoke_queued,
 };
-pub use config::{DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, Limits, MAX_DRAIN, RelayConfig};
+pub use config::{
+    DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, Limits, LimitsError, MAX_DRAIN, RelayConfig,
+};
 pub use forward::{DeviceAuthority, RemoteIssuer, RemoteIssuerError};
 pub use identity::{CertPin, Identity, IdentityError, PinError};
 pub use issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, Revoker, TxtRecord};

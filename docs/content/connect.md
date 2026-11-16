@@ -156,7 +156,7 @@ The default relay orders from Let's Encrypt, which limits how many new certifica
 
 ## Abuse and limits
 
-Connect is for reaching your own server, not for serving the public. Each device accepts at most 32 distinct client networks in a rolling 24-hour window. One IPv4 address or one IPv6 /48 counts as a network. When the device reaches that cap, the relay refuses new networks until one of the counted networks has not connected for 24 hours. Networks already counted keep working. `caudra connect status` and Devices show when new networks can connect again.
+Connect is for reaching your own server, not for serving the public. The relay counts the distinct client networks that connect to each device in a rolling 24-hour window. One IPv4 address or one IPv6 /48 counts as a network. Scanners that read public certificate logs find a new device within seconds, and their networks count too. A device that reaches 32 networks is flagged for review and keeps accepting new networks. Beyond 256 networks, the relay refuses new networks until one of the counted networks has not connected for 24 hours. Networks already counted keep working. `caudra connect status` and Devices show when new networks can connect again.
 
 Registration requires proof of work. Your server solves it locally, which takes a few seconds once per new device. Status stays at Registering while it works. A relay can also ban a network from registering devices or close a location to new registrations. Existing devices keep working when registration is closed. Caudra shows the refusal and retries with backoff.
 
@@ -168,20 +168,22 @@ Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse 
 
 ## Limits
 
-`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. A network is one IPv4 address or one IPv6 /64. Each IPv6 /48 also gets four times a network's limit, which covers all the /64s inside it.
+`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. New servers, registration attempts, API requests, and connections count one IPv4 address or one IPv6 /64 as a network. Each IPv6 /48 also gets four times that limit, shared by all the /64s inside it. Network bans and the client networks of a server count one IPv4 address or a whole IPv6 /48 as a network.
 
 | Limit | Default | Flag |
 |---|---|---|
-| New servers from one network | 10 a day | `--registrations-per-ip` |
+| New servers from one IPv4 address or IPv6 /64 | 10 a day, and 40 from one IPv6 /48 | `--registrations-per-ip` |
 | New servers from all networks together | 1000 a day | `--registrations-per-day` |
 | Registration attempts from one network, refused ones included | 30 an hour | `--registration-attempts-per-ip` |
 | API requests from one network | 120 a minute | `--api-requests-per-ip` |
 | Certificate orders per server, renewals excluded | 3 a week | `--orders-per-week` |
 | New certificates across all servers, renewals excluded | 40 a week | `--new-certificates-per-week` |
 | Connections open at once per server | 32, the most allowed | `--streams-per-device` |
-| Connections open at once from one client network to one server | 16 | `--streams-per-client` |
+| Connections open at once from one network to one server | 16 | `--streams-per-client` |
 | Connections to the relay from one network | 256 | `--connections-per-ip` |
 | Connections to the relay in total | 16384 | `--max-connections` |
+| Client networks of one server at which the relay flags it for review, counted as in [Abuse and limits](#abuse-and-limits) | 32 a day | `--client-networks-review-at` |
+| Client networks of one server before the relay refuses new ones | 256 a day | `--client-networks-per-device` |
 | Bandwidth per server, both directions together | 2 MiB a second | `--bandwidth-per-device`, in bytes |
 | Time a connection may carry nothing before it closes | 10 minutes | `--idle-secs` |
 | Time without contact before the relay retires a server's name | 90 days | `--inactive-days` |
@@ -315,7 +317,7 @@ Run the issuer with these flags, each of which also reads the variable beside it
 | `--metrics` | - | `127.0.0.1:9091` | The address of Prometheus `/metrics` and `/healthz`, which answer as soon as the issuer listens |
 | `--drain-secs` | `CAUDRA_ISSUER_DRAIN_SECS` | `80`, at most `90` | How long `SIGTERM` waits for requests and orders in flight |
 | `--inactive-days` | `CAUDRA_ISSUER_INACTIVE_DAYS` | `90` | Days without contact before the issuer retires a server's name |
-| `--registrations-per-ip` | `CAUDRA_ISSUER_REGISTRATIONS_PER_IP` | `10` | New servers from one network a day, by the address the relay saw |
+| `--registrations-per-ip` | `CAUDRA_ISSUER_REGISTRATIONS_PER_IP` | `10` | New servers from one IPv4 address or IPv6 /64 a day, by the address the relay saw. An IPv6 /48 gets four times as many |
 | `--registrations-per-day` | `CAUDRA_ISSUER_REGISTRATIONS_PER_DAY` | `1000` | New servers from all networks together a day |
 | `--orders-per-week` | `CAUDRA_ISSUER_ORDERS_PER_WEEK` | `3` | Certificate orders per server a week, renewals excluded |
 | `--new-certificates-per-week` | `CAUDRA_ISSUER_NEW_CERTIFICATES_PER_WEEK` | `40` | New certificates across all servers a week, renewals excluded |

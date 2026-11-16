@@ -1,8 +1,9 @@
 //! The relay's daily cap on the client networks that reach each device. A network is an IPv4
 //! address or an IPv6 /48, which the relay records only as a keyed hash, and it counts while it
-//! was active in the last day. A client from a network beyond the cap gets a TLS `access_denied`
-//! alert instead of the device, and the relay reports the device to its authority once per
-//! window.
+//! was active in the last day. The network that brings a device to the review threshold raises a
+//! flag in the database, which the relay reports to its authority until acknowledged, and is
+//! still admitted. A client from a network beyond the cap gets a TLS `access_denied` alert
+//! instead of the device, and the relay reports the device to its authority once per window.
 //!
 //! Each device's admitted networks and how long it stays capped are kept in memory, so most
 //! connections, and every connection to a capped device, are decided without the database.
@@ -23,7 +24,7 @@ use tracing::warn;
 
 use crate::{
     registry::{
-        CLIENT_NETWORK_REFRESH_SECS, CappedDevice, DAY_SECS, NetworkAdmission, Registry,
+        CLIENT_NETWORK_REFRESH_SECS, CappedDevice, DAY_SECS, NetworkAdmission, Pruned, Registry,
         RegistryError,
     },
     secret::Secret,
@@ -71,10 +72,14 @@ enum Known {
 
 pub(crate) struct NetworkCap {
     secret: Secret,
+    /// The relay's device zone, whose authority hears of the flags this cap raises.
+    device_zone: String,
+    review_at: u32,
     cap: u32,
     devices: Mutex<HashMap<String, DeviceNetworks>>,
     /// Devices capped since the last sync told the authority.
     unreported: Mutex<Vec<CappedDevice>>,
+    reviews: AtomicU64,
     refusals: AtomicU64,
     errors: AtomicU64,
     error_logged: Mutex<Option<Instant>>,
@@ -85,12 +90,15 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NetworkCap {
-    pub fn new(secret: Secret, cap: u32) -> Self {
+    pub fn new(secret: Secret, device_zone: String, review_at: u32, cap: u32) -> Self {
         Self {
             secret,
+            device_zone,
+            review_at,
             cap,
             devices: Mutex::default(),
             unreported: Mutex::default(),
+            reviews: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             error_logged: Mutex::default(),
@@ -100,9 +108,7 @@ impl NetworkCap {
     /// The keyed hash of the network around `ip`, in hexadecimal: its IPv4 address, or its
     /// IPv6 /48, so one site cannot fill a device's cap from the /64s it holds.
     fn mac(&self, ip: IpAddr) -> String {
-        let key = ClientKey::new(ip);
-        let network = key.network.unwrap_or(key.address);
-        let tag = self.secret.sign(network.as_bytes());
+        let tag = self.secret.sign(ClientKey::new(ip).site().as_bytes());
         tag.as_ref().iter().fold(String::new(), |mut hex, byte| {
             let _ = write!(hex, "{byte:02x}");
             hex
@@ -150,11 +156,25 @@ impl NetworkCap {
             Known::Unknown => {}
         }
         let admission = registry
-            .admit_client_network(device.to_owned(), mac.clone(), self.cap, now)
+            .admit_client_network(
+                self.device_zone.clone(),
+                device.to_owned(),
+                mac.clone(),
+                self.review_at,
+                self.cap,
+                now,
+            )
             .await;
         match admission {
             Ok(NetworkAdmission::Admitted { last_seen }) => {
                 self.remember(device, mac, last_seen, now);
+                true
+            }
+            Ok(NetworkAdmission::Added { flagged }) => {
+                self.remember(device, mac, now, now);
+                if flagged {
+                    self.flagged(device);
+                }
                 true
             }
             Ok(NetworkAdmission::Capped { until, counted }) => {
@@ -209,6 +229,17 @@ impl NetworkCap {
         });
     }
 
+    /// Counts and logs a device whose new network raised a review flag.
+    fn flagged(&self, device: &str) {
+        self.reviews.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            device,
+            review_at = self.review_at,
+            cap = self.cap,
+            "the device reached the review threshold of daily client networks, still admitting them"
+        );
+    }
+
     fn failed(&self, device: &str, error: &RegistryError) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         let mut logged = locked(&self.error_logged);
@@ -224,6 +255,11 @@ impl NetworkCap {
         );
     }
 
+    /// Counts a database failure while reading or acknowledging the flags a sync reports.
+    pub fn flag_report_failed(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The devices capped since the last call, for the next sync to report.
     pub fn take_unreported(&self) -> Vec<CappedDevice> {
         mem::take(&mut *locked(&self.unreported))
@@ -235,9 +271,13 @@ impl NetworkCap {
     }
 
     /// Forgets what left the window at `now`, in memory and in `registry`.
-    pub async fn prune(&self, registry: &Registry, now: u64) -> Result<usize, RegistryError> {
+    pub async fn prune(&self, registry: &Registry, now: u64) -> Result<Pruned, RegistryError> {
         forget_idle(&mut locked(&self.devices), now);
         registry.prune_client_networks(now).await
+    }
+
+    pub fn reviews(&self) -> u64 {
+        self.reviews.load(Ordering::Relaxed)
     }
 
     pub fn refusals(&self) -> u64 {
@@ -289,14 +329,17 @@ mod tests {
 
     use super::{DeviceNetworks, MAX_DEVICES, NetworkCap, make_room};
     use crate::{
-        registry::{DAY_SECS, HOUR_SECS, Registry},
+        registry::{DAY_SECS, FlaggedDevice, HOUR_SECS, Registry},
         secret::Secret,
     };
 
     const DB_FILE: &str = "relay.db";
+    const DEVICE_ZONE: &str = "d.caudra.net";
     const DEVICE: &str = "device-id";
     const OTHER_DEVICE: &str = "other-device-id";
     const CAP: u32 = 2;
+    const REVIEW_AT: u32 = 2;
+    const ABOVE_REVIEW: u32 = 3;
     const NOW: u64 = 1_700_000_000;
     const MAC_HEX_CHARS: usize = 64;
     const MAPPED: Ipv6Addr = Ipv4Addr::new(203, 0, 113, 1).to_ipv6_mapped();
@@ -313,8 +356,12 @@ mod tests {
         Registry::open(&directory.path().join(DB_FILE)).unwrap()
     }
 
+    fn with_secret(secret: Secret, review_at: u32, cap: u32) -> NetworkCap {
+        NetworkCap::new(secret, DEVICE_ZONE.into(), review_at, cap)
+    }
+
     fn cap(limit: u32) -> NetworkCap {
-        NetworkCap::new(Secret::random().unwrap(), limit)
+        with_secret(Secret::random().unwrap(), limit, limit)
     }
 
     #[tokio::test]
@@ -331,6 +378,70 @@ mod tests {
         assert_eq!(cap.refusals(), 2);
         assert_eq!(cap.take_unreported().len(), 1);
         assert!(cap.take_unreported().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaching_the_review_threshold_flags_a_device_once_per_crossing_and_admits_it() {
+        let directory = TempDir::new().unwrap();
+        let registry = open(&directory);
+        let cap = with_secret(Secret::random().unwrap(), REVIEW_AT, ABOVE_REVIEW);
+        let flag = |at| FlaggedDevice {
+            id: DEVICE.into(),
+            networks: REVIEW_AT,
+            at,
+        };
+        let first = NOW + HOUR_SECS;
+
+        assert!(cap.admit(&registry, DEVICE, v4(1), NOW).await);
+        assert!(
+            registry
+                .pending_client_network_flags(DEVICE_ZONE.into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(cap.admit(&registry, DEVICE, v4(2), first).await);
+        let pending = registry
+            .pending_client_network_flags(DEVICE_ZONE.into())
+            .await
+            .unwrap();
+        assert_eq!(pending, vec![flag(first)]);
+        registry
+            .client_network_flags_reported(DEVICE_ZONE.into(), pending)
+            .await
+            .unwrap();
+        assert!(
+            registry
+                .pending_client_network_flags(DEVICE_ZONE.into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let back_to_review = NOW + DAY_SECS;
+        assert!(cap.admit(&registry, DEVICE, v4(3), back_to_review).await);
+        assert!(cap.admit(&registry, DEVICE, v4(4), back_to_review).await);
+        assert!(!cap.admit(&registry, DEVICE, v4(5), back_to_review).await);
+        assert!(
+            registry
+                .pending_client_network_flags(DEVICE_ZONE.into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!((cap.reviews(), cap.refusals()), (1, 1));
+
+        let next_day = back_to_review + DAY_SECS;
+        assert!(cap.admit(&registry, DEVICE, v4(6), next_day).await);
+        assert!(cap.admit(&registry, DEVICE, v4(7), next_day).await);
+        assert_eq!(
+            registry
+                .pending_client_network_flags(DEVICE_ZONE.into())
+                .await
+                .unwrap(),
+            vec![flag(next_day)]
+        );
+        assert_eq!(cap.reviews(), 2);
     }
 
     #[tokio::test]
@@ -357,12 +468,12 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let registry = open(&directory);
         let secret = Secret::random().unwrap();
-        let first = NetworkCap::new(secret.clone(), CAP);
+        let first = with_secret(secret.clone(), CAP, CAP);
         assert!(first.admit(&registry, DEVICE, v4(1), NOW).await);
         assert!(first.admit(&registry, DEVICE, v4(2), NOW + HOUR_SECS).await);
         let returning = NOW + DAY_SECS - 1;
         assert!(first.admit(&registry, DEVICE, v4(1), returning).await);
-        let fresh = NetworkCap::new(secret, CAP);
+        let fresh = with_secret(secret, CAP, CAP);
         let cap = match remembered {
             true => &first,
             false => &fresh,
@@ -397,11 +508,11 @@ mod tests {
         let address = v4(1);
         {
             let registry = open(&directory);
-            let cap = NetworkCap::new(secret.clone(), 1);
+            let cap = with_secret(secret.clone(), 1, 1);
             assert!(cap.admit(&registry, DEVICE, address, NOW).await);
         }
         let registry = open(&directory);
-        let cap = NetworkCap::new(secret, 1);
+        let cap = with_secret(secret, 1, 1);
         assert!(cap.admit(&registry, DEVICE, address, NOW + HOUR_SECS).await);
         assert!(!cap.admit(&registry, DEVICE, v4(2), NOW + HOUR_SECS).await);
         drop(registry);
@@ -432,8 +543,17 @@ mod tests {
         let registry = open(&directory);
         let cap = cap(1);
         assert!(cap.admit(&registry, DEVICE, v4(1), NOW).await);
-        assert_eq!(cap.prune(&registry, NOW + HOUR_SECS).await.unwrap(), 0);
-        assert_eq!(cap.prune(&registry, NOW + DAY_SECS).await.unwrap(), 1);
+        assert_eq!(
+            cap.prune(&registry, NOW + HOUR_SECS)
+                .await
+                .unwrap()
+                .networks,
+            0
+        );
+        assert_eq!(
+            cap.prune(&registry, NOW + DAY_SECS).await.unwrap().networks,
+            1
+        );
         assert!(cap.admit(&registry, DEVICE, v4(2), NOW + DAY_SECS).await);
     }
 

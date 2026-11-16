@@ -13,10 +13,18 @@ use std::{
 };
 
 use async_trait::async_trait;
+use axum::{
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{StatusCode, header::CONTENT_LENGTH},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
 use caudra_connect::{
     ConnectError, DeviceKey, Tunnel, api::RenewalWindow, client::tunnel_request,
     wire::websocket_config,
 };
+use color_eyre::eyre::Result as EyreResult;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, IsCa, KeyPair,
     KeyUsagePurpose, SerialNumber, date_time_ymd,
@@ -26,6 +34,7 @@ use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, CertificateSigningRequestDer, ServerName, pem::PemObject},
 };
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -41,7 +50,7 @@ use url::Url;
 use crate::relay::{SyncError, sync_mirror};
 use crate::{
     Limits, Registry, RelayConfig, RelayError,
-    authority::{Authority, AuthorityConfig},
+    authority::{Authority, AuthorityConfig, PATH_SYNC, SyncRequest},
     certificates::{issue, key_and_csr, parse_leaf},
     forward::{DeviceAuthority, RemoteIssuer},
     identity::{CertPin, Identity},
@@ -70,6 +79,7 @@ const BACKDATE: Duration = Duration::from_secs(60);
 const SERIAL_BYTES: usize = 16;
 const REFUSED_BEFORE_ORDERING: &str = "the test CA refused the order before creating it";
 const NO_LOCATION: &str = "";
+const FLAGS_RECORDED_FIELD: &str = "flags_recorded";
 const NOT_REMOTE: &str = "only the relay of a remote issuer dials it as a location's relay";
 
 /// An rcgen CA that signs CSRs at once, after a DNS-01 round trip through its [`DnsProvider`],
@@ -388,6 +398,8 @@ pub struct SplitIssuer {
     /// The issuer certificate the relay trusts, its pin unless a test swaps it.
     relay_trusts: CertPin,
     serving: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
+    /// Whether the issuer answers syncs as an authority from before client network flags.
+    before_flags: Arc<AtomicBool>,
     _db: TempDir,
 }
 
@@ -421,6 +433,7 @@ impl SplitIssuer {
             issuer_identity,
             relays,
             serving: Mutex::default(),
+            before_flags: Arc::default(),
             _db: db,
         };
         split.serve(listener).await?;
@@ -434,6 +447,7 @@ impl SplitIssuer {
             .map(|(location, identity)| (location.clone(), identity.pin()))
             .collect();
         let relays = RelayPins::new(pins).map_err(io::Error::other)?;
+        let before_flags = Arc::clone(&self.before_flags);
         let server = IssuerServer::new(
             Arc::clone(&self.authority),
             &self.issuer_identity,
@@ -441,7 +455,13 @@ impl SplitIssuer {
             Duration::ZERO,
         )
         .await
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)?
+        .map_router(|router| {
+            router.layer(middleware::from_fn_with_state(
+                before_flags,
+                sync_before_flags,
+            ))
+        });
         let stop = CancellationToken::new();
         let serving = tokio::spawn(server.serve(listener, stop.clone().cancelled_owned()));
         *self.serving.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, serving));
@@ -476,6 +496,13 @@ impl SplitIssuer {
             .map_err(|error| io::Error::other(error).into())
     }
 
+    /// Whether the issuer answers syncs as an authority from before client network flags: it
+    /// drops the flags a relay reports and leaves `flags_recorded` out of its answer.
+    #[cfg(test)]
+    pub(crate) fn answer_as_before_flags(&self, before: bool) {
+        self.before_flags.store(before, Ordering::Relaxed);
+    }
+
     /// Stops the issuer and returns once it accepts no more connections.
     pub async fn stop(&self) {
         let serving = self
@@ -494,6 +521,39 @@ impl SplitIssuer {
         let listener = TcpListener::bind(self.addr).await?;
         self.serve(listener).await
     }
+}
+
+async fn sync_before_flags(
+    State(before_flags): State<Arc<AtomicBool>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() != PATH_SYNC || !before_flags.load(Ordering::Relaxed) {
+        return next.run(request).await;
+    }
+    sync_without_flags(request, next)
+        .await
+        .unwrap_or_else(|error| {
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        })
+}
+
+async fn sync_without_flags(request: Request, next: Next) -> EyreResult<Response> {
+    let (mut parts, body) = request.into_parts();
+    let mut sync: SyncRequest = serde_json::from_slice(&to_bytes(body, usize::MAX).await?)?;
+    sync.flagged.clear();
+    parts.headers.remove(CONTENT_LENGTH);
+    let request = Request::from_parts(parts, Body::from(serde_json::to_vec(&sync)?));
+    let (mut parts, body) = next.run(request).await.into_parts();
+    let mut answer: Value = serde_json::from_slice(&to_bytes(body, usize::MAX).await?)?;
+    if let Some(fields) = answer.as_object_mut() {
+        fields.remove(FLAGS_RECORDED_FIELD);
+    }
+    parts.headers.remove(CONTENT_LENGTH);
+    Ok(Response::from_parts(
+        parts,
+        Body::from(serde_json::to_vec(&answer)?),
+    ))
 }
 
 /// One issuer for a relay per location, each relay at `<location>.relay.test` for the devices
@@ -848,6 +908,12 @@ impl TestRelay {
         self.shared.metrics.tunnels_kicked()
     }
 
+    /// How many times a device reached the relay's review threshold of client networks.
+    #[cfg(test)]
+    pub(crate) fn client_network_reviews(&self) -> u64 {
+        self.shared.network_cap.reviews()
+    }
+
     /// How many clients the relay refused for a device past its daily cap of client networks.
     #[cfg(test)]
     pub(crate) fn client_network_refusals(&self) -> u64 {
@@ -915,6 +981,21 @@ impl TestRelay {
             ..
         } = self;
         Self::launch_relay(config, issuer, dns, upstream, false, TempDir::new()?).await
+    }
+
+    /// Stops the relay and starts it again over its registry, as a relay host restarted.
+    #[cfg(test)]
+    pub(crate) async fn restart(mut self) -> Result<Self, RelayError> {
+        self.halt().await;
+        let Self {
+            config,
+            issuer,
+            dns,
+            upstream,
+            db,
+            ..
+        } = self;
+        Self::launch_relay(config, issuer, dns, upstream, false, db).await
     }
 
     /// Stops a relay of a remote issuer and starts it again over its registry, dialing the

@@ -221,6 +221,13 @@ impl IssuerServer {
         })
     }
 
+    /// The server with `map` applied to the router that answers the relays.
+    #[cfg(debug_assertions)]
+    pub(crate) fn map_router(mut self, map: impl FnOnce(Router) -> Router) -> Self {
+        self.router = map(self.router);
+        self
+    }
+
     /// `/metrics`, and `/healthz`, which answer as soon as they listen.
     pub fn metrics_router(&self) -> Router {
         let authority = Arc::clone(&self.authority);

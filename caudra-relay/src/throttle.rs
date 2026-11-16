@@ -49,6 +49,12 @@ impl ClientKey {
         }
     }
 
+    /// The IPv4 address, or the IPv6 /48 around the address, which network bans, the client
+    /// network cap and the network a device registered from count as one network.
+    pub fn site(&self) -> &str {
+        self.network.as_deref().unwrap_or(&self.address)
+    }
+
     /// Each key with the limit it counts against, when one address may use `limit`.
     pub fn limits(&self, limit: u32) -> impl Iterator<Item = (&str, u32)> {
         let network_limit = limit.saturating_mul(u32::from(IPV6_NETWORK_FACTOR));

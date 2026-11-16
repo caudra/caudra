@@ -22,10 +22,12 @@ mod abuse;
 mod client_networks;
 
 pub use abuse::{
-    AbuseAction, AbuseEvent, AbuseSource, CappedDevice, Hit, Reported, Suspension, parse_reason,
-    reason_label, reason_named,
+    AbuseAction, AbuseEvent, AbuseSource, CappedDevice, FlaggedDevice, Hit, Reported, Suspension,
+    parse_reason, reason_label, reason_named,
 };
-pub use client_networks::{CLIENT_NETWORK_REFRESH_SECS, NetworkAdmission};
+#[cfg(test)]
+pub(crate) use abuse::{capped_detail, flagged_detail};
+pub use client_networks::{CLIENT_NETWORK_REFRESH_SECS, NetworkAdmission, Pruned};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HOUR_SECS: u64 = 60 * 60;
@@ -210,6 +212,32 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (device_id, network_mac)
     );
     CREATE INDEX client_networks_last_seen ON client_networks (last_seen);
+",
+    "
+    CREATE TABLE client_network_flags (
+        device_zone TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        networks INTEGER NOT NULL,
+        flagged_at INTEGER NOT NULL,
+        reported INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_zone, device_id)
+    );
+    UPDATE devices
+        SET network = rtrim(substr(network, 1, length(network) - 5), '0123456789abcdef') || ':/48'
+        WHERE network LIKE '%::/64';
+    INSERT INTO banned_networks (network, until, reason)
+        SELECT site, until, reason FROM (
+            SELECT site, until, reason,
+                row_number() OVER (PARTITION BY site ORDER BY until DESC, reason) AS longest_first
+            FROM (
+                SELECT rtrim(substr(network, 1, length(network) - 5), '0123456789abcdef') || ':/48'
+                    AS site, until, reason
+                FROM banned_networks WHERE network LIKE '%::/64'
+            )
+        ) WHERE longest_first = 1
+        ON CONFLICT (network) DO UPDATE SET until = excluded.until, reason = excluded.reason
+            WHERE excluded.until > banned_networks.until;
+    DELETE FROM banned_networks WHERE network LIKE '%::/64';
 ",
 ];
 
@@ -485,7 +513,7 @@ impl Registry {
                     public_key.to_string(),
                     now,
                     location,
-                    client.address
+                    client.site()
                 ],
             )?;
             transaction.execute(
@@ -1415,7 +1443,8 @@ fn bound_location(transaction: &Transaction<'_>, id: &str) -> Result<Option<Stri
 }
 
 /// Refuses a banned client network and a location closed to registrations, then checks the
-/// quota of the client's address and, for IPv6, of its /48, then the location's.
+/// quota of the client's IPv4 address or IPv6 /64 and, for IPv6, of its /48, then the
+/// location's.
 fn check_new_registration(
     transaction: &Transaction<'_>,
     client: &ClientKey,
@@ -1426,7 +1455,7 @@ fn check_new_registration(
 ) -> Result<()> {
     let banned: bool = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM banned_networks WHERE network = ?1 AND until > ?2)",
-        params![client.address, now],
+        params![client.site(), now],
         |row| row.get(0),
     )?;
     if banned {
@@ -1583,14 +1612,11 @@ mod tests {
 
     use super::{
         Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState, FailedOrder,
-        MIGRATIONS, NetworkAdmission, OrderLimits, OrderRequest, RegistrationLimits, Registry,
-        RegistryError, RenewalWindow, Result, WEEK_SECS, Work, migrate_to, sql_int,
+        FlaggedDevice, MIGRATIONS, NetworkAdmission, OrderLimits, OrderRequest, RegistrationLimits,
+        Registry, RegistryError, RenewalWindow, Result, WEEK_SECS, Work,
+        client_networks::PENDING_FLAG_LIFETIME_SECS, migrate_to, sql_int, unix_int,
     };
-    use crate::{
-        certificates::Issued,
-        issuer::TxtRecord,
-        throttle::{ClientKey, IPV6_NETWORK_FACTOR},
-    };
+    use crate::{Limits, certificates::Issued, issuer::TxtRecord, throttle::ClientKey};
 
     const CLIENT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
     const NETWORK: [u16; 3] = [0x2001, 0xdb8, 1];
@@ -1622,9 +1648,27 @@ mod tests {
     const BEFORE_LOCATIONS: usize = 5;
     /// The schema version before suspensions, bans and client network caps.
     const BEFORE_ABUSE_CONTROLS: usize = 6;
+    /// The schema version before networks were IPv6 /48s and client network flags were kept.
+    const BEFORE_SLASH_48_NETWORKS: usize = 7;
+    const PHISHING: &str = "phishing";
+    const MALWARE: &str = "malware";
+    const LONG_BAN_DAYS: u64 = 7;
+    /// An IPv6 /48 whose /64s were banned until the same time for different reasons.
+    const TIED_SITE: u16 = 2;
+    /// An IPv6 /48 banned as a whole before the migration, longer than one of its /64s.
+    const BANNED_SITE: u16 = 3;
     const BAN_DAYS: u64 = 1;
     const EU_ZONE: &str = "eu.d.caudra.net";
     const US_ZONE: &str = "us.d.caudra.net";
+    /// New servers one IPv4 address registers in a day by default.
+    const IPV4_DAILY_SERVERS: u16 = 10;
+    /// New servers one IPv6 /64 registers in a day by default, as many as an IPv4 address.
+    const SLASH_64_DAILY_SERVERS: u16 = 10;
+    /// New servers one IPv6 /48 registers in a day by default, four times an IPv4 address's.
+    const SLASH_48_DAILY_SERVERS: u16 = 40;
+    const REVIEW_AT: u32 = 1;
+    const FLAGGED_DEVICE: &str = "flagged-device-id";
+    const OTHER_FLAGGED_DEVICE: &str = "other-flagged-device-id";
 
     fn registry() -> (TempDir, Registry) {
         let directory = TempDir::new().unwrap();
@@ -1699,20 +1743,39 @@ mod tests {
         register(&registry, NOW + DAY_SECS + 1).await.unwrap();
     }
 
+    #[test_case(|_| client(), || subnet(0), IPV4_DAILY_SERVERS ; "ipv4_address")]
+    #[test_case(|_| subnet(0), || subnet(1), SLASH_64_DAILY_SERVERS ; "one_ipv6_slash_64")]
+    #[test_case(subnet, client, SLASH_48_DAILY_SERVERS ; "ipv6_slash_48_across_its_slash_64s")]
     #[tokio::test]
-    async fn registration_quota_also_counts_an_ipv6_network() {
+    async fn a_network_registers_its_daily_new_servers_by_default_then_is_refused(
+        from: fn(u16) -> ClientKey,
+        other: fn() -> ClientKey,
+        servers: u16,
+    ) {
         let (_directory, registry) = registry();
-        let network_limit = LIMIT * u32::from(IPV6_NETWORK_FACTOR);
-        let mut index = 0;
-        while register_from(&registry, subnet(index), NOW).await.is_ok() {
-            index += 1;
+        let defaults = Limits::default();
+        let limits = RegistrationLimits {
+            per_ip: defaults.registrations_per_ip_per_day,
+            total: defaults.registrations_per_day,
+        };
+        let register_with = |client: ClientKey| {
+            registry.register(
+                DeviceKey::generate().unwrap().public_key(),
+                NO_LOCATION.into(),
+                client,
+                limits,
+                Work::Exempt,
+                NOW,
+            )
+        };
+        for index in 0..servers {
+            register_with(from(index)).await.unwrap();
         }
-        assert_eq!(u32::from(index), network_limit);
         assert!(matches!(
-            register_from(&registry, subnet(index + 1), NOW).await,
+            register_with(from(servers)).await,
             Err(RegistryError::RegistrationQuota)
         ));
-        register(&registry, NOW).await.unwrap();
+        register_with(other()).await.unwrap();
     }
 
     #[test_case(false, true ; "before_the_ca")]
@@ -2364,10 +2427,17 @@ mod tests {
         );
         assert!(matches!(
             registry
-                .admit_client_network(device.id.clone(), KEY_HASH.into(), LIMIT, NOW)
+                .admit_client_network(
+                    EU_ZONE.into(),
+                    device.id.clone(),
+                    KEY_HASH.into(),
+                    1,
+                    LIMIT,
+                    NOW
+                )
                 .await
                 .unwrap(),
-            NetworkAdmission::Admitted { .. }
+            NetworkAdmission::Added { flagged: true }
         ));
         let suspension = registry
             .suspend(
@@ -2385,6 +2455,196 @@ mod tests {
         );
         let (_, versions) = bindings_and_versions(&path);
         assert_eq!(versions.len(), MIGRATIONS.len());
+    }
+
+    #[test_case(false ; "longest_ban_first")]
+    #[test_case(true ; "longest_ban_last")]
+    #[tokio::test]
+    async fn stored_ipv6_slash_64_networks_become_their_slash_48_keeping_the_longest_ban(
+        longest_last: bool,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DB_FILE);
+        let key = DeviceKey::generate().unwrap().public_key();
+        let mut connection = Connection::open(&path).unwrap();
+        migrate_to(&mut connection, BEFORE_SLASH_48_NETWORKS).unwrap();
+        connection
+            .execute(
+                "INSERT INTO devices (id, name, public_key, created, last_seen, network)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                params![
+                    key.device_id(),
+                    MIRRORED_NAME,
+                    key.to_string(),
+                    sql_int(NOW),
+                    subnet(1).address
+                ],
+            )
+            .unwrap();
+        let in_site = |site: u16, index: u16| {
+            let [first, second, _] = NETWORK;
+            ClientKey::new(IpAddr::V6(Ipv6Addr::new(
+                first, second, site, index, 0, 0, 0, 1,
+            )))
+        };
+        let short = NOW + DAY_SECS;
+        let longest = NOW + LONG_BAN_DAYS * DAY_SECS;
+        let pairs = [
+            [
+                (subnet(1).address, short, PHISHING),
+                (subnet(2).address, longest, MALWARE),
+            ],
+            [
+                (in_site(TIED_SITE, 1).address, short, PHISHING),
+                (in_site(TIED_SITE, 2).address, short, MALWARE),
+            ],
+            [
+                (in_site(BANNED_SITE, 1).address, short, MALWARE),
+                (in_site(BANNED_SITE, 0).site().to_owned(), longest, PHISHING),
+            ],
+        ];
+        let ipv4 = (client().address, short, PHISHING);
+        let rows = pairs.into_iter().flat_map(|mut pair| {
+            if !longest_last {
+                pair.reverse();
+            }
+            pair
+        });
+        for (network, until, reason) in rows.chain([ipv4.clone()]) {
+            connection
+                .execute(
+                    "INSERT INTO banned_networks (network, until, reason) VALUES (?1, ?2, ?3)",
+                    params![network, sql_int(until), reason],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let registry = Registry::open(&path).unwrap();
+        drop(registry);
+
+        let connection = Connection::open(&path).unwrap();
+        let stored: String = connection
+            .query_row(
+                "SELECT network FROM devices WHERE id = ?1",
+                [key.device_id()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let banned: Vec<(String, u64, String)> = connection
+            .prepare("SELECT network, until, reason FROM banned_networks ORDER BY network")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, unix_int(row.get(1)?), row.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let site = subnet(1).site().to_owned();
+        assert_eq!(stored, site);
+        let owned = |(network, until, reason): (String, u64, &str)| (network, until, reason.into());
+        let site_of = |site| in_site(site, 0).site().to_owned();
+        assert_eq!(
+            banned,
+            vec![
+                owned((site, longest, MALWARE)),
+                owned((site_of(TIED_SITE), short, MALWARE)),
+                owned((site_of(BANNED_SITE), longest, PHISHING)),
+                owned(ipv4)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_clears_only_the_flags_it_names_in_its_zone() {
+        let (_directory, registry) = registry();
+        let admit = |zone: &str, device: &str, mac: &str, now| {
+            registry.admit_client_network(
+                zone.into(),
+                device.into(),
+                mac.into(),
+                REVIEW_AT,
+                LIMIT,
+                now,
+            )
+        };
+        let pending = |zone: &str| registry.pending_client_network_flags(zone.into());
+        let flag = |id: &str, at| FlaggedDevice {
+            id: id.into(),
+            networks: REVIEW_AT,
+            at,
+        };
+        admit(EU_ZONE, FLAGGED_DEVICE, KEY_HASH, NOW).await.unwrap();
+        admit(US_ZONE, OTHER_FLAGGED_DEVICE, KEY_HASH, NOW)
+            .await
+            .unwrap();
+        let mut read = pending(EU_ZONE).await.unwrap();
+        assert_eq!(read, vec![flag(FLAGGED_DEVICE, NOW)]);
+        read.extend(pending(US_ZONE).await.unwrap());
+
+        let reflagged = NOW + DAY_SECS + 1;
+        assert!(matches!(
+            admit(EU_ZONE, FLAGGED_DEVICE, OTHER_KEY_HASH, reflagged)
+                .await
+                .unwrap(),
+            NetworkAdmission::Added { flagged: true }
+        ));
+        registry
+            .client_network_flags_reported(EU_ZONE.into(), read)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                pending(EU_ZONE).await.unwrap(),
+                pending(US_ZONE).await.unwrap()
+            ),
+            (
+                vec![flag(FLAGGED_DEVICE, reflagged)],
+                vec![flag(OTHER_FLAGGED_DEVICE, NOW)]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_flags_of_any_zone_are_forgotten_after_their_lifetime() {
+        let (_directory, registry) = registry();
+        for (zone, device) in [(EU_ZONE, FLAGGED_DEVICE), (US_ZONE, OTHER_FLAGGED_DEVICE)] {
+            registry
+                .admit_client_network(
+                    zone.into(),
+                    device.into(),
+                    KEY_HASH.into(),
+                    REVIEW_AT,
+                    LIMIT,
+                    NOW,
+                )
+                .await
+                .unwrap();
+        }
+        let pending = || async {
+            let mut pending = Vec::new();
+            for zone in [EU_ZONE, US_ZONE] {
+                pending.extend(
+                    registry
+                        .pending_client_network_flags(zone.into())
+                        .await
+                        .unwrap(),
+                );
+            }
+            pending.len()
+        };
+
+        let pruned = registry
+            .prune_client_networks(NOW + PENDING_FLAG_LIFETIME_SECS - 1)
+            .await
+            .unwrap();
+        assert_eq!((pruned.unreported_flags, pending().await), (0, 2));
+        let pruned = registry
+            .prune_client_networks(NOW + PENDING_FLAG_LIFETIME_SECS)
+            .await
+            .unwrap();
+        assert_eq!((pruned.unreported_flags, pending().await), (2, 0));
     }
 
     #[test_case(Some(EU_ZONE), EU_ZONE, false ; "the_same_zone")]

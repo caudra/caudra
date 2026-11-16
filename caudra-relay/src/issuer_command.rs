@@ -33,7 +33,7 @@ pub struct SuspendArgs {
     /// A note for the registry, which the device never sees.
     #[arg(long)]
     note: Option<String>,
-    /// Also bans the network the device registered from, an IPv4 address or IPv6 /64, from
+    /// Also bans the network the device registered from, an IPv4 address or IPv6 /48, from
     /// registering new devices for this many days.
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u64).range(1..))]
     ban_network: Option<u64>,
@@ -43,7 +43,8 @@ pub struct SuspendArgs {
 
 #[derive(Args)]
 pub struct UnbanArgs {
-    /// The banned network: an IPv4 address or an IPv6 /64.
+    /// The banned network: an IPv4 address, or an IPv6 address or /48, which names the /48
+    /// around it.
     #[arg(long, value_parser = network)]
     network: String,
     #[command(flatten)]
@@ -356,7 +357,8 @@ mod tests {
         assert_eq!(suspension_reason(text).is_ok(), accepted);
     }
 
-    #[test_case("2001:db8::1/64", true ; "ipv6_slash_64")]
+    #[test_case("2001:db8:1::/48", true ; "ipv6_slash_48")]
+    #[test_case("2001:db8::1/64", false ; "ipv6_slash_64")]
     #[test_case("10.0.0.0/8", false ; "wider_ipv4")]
     fn unban_takes_a_registration_network(text: &str, accepted: bool) {
         assert_eq!(network(text).is_ok(), accepted);

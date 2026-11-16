@@ -43,9 +43,9 @@ use crate::{
     metrics::write_metric,
     registration_work::{self, DEFAULT_REGISTRATION_WORK_BITS},
     registry::{
-        AbuseAction, CappedDevice, Changes, DeviceRecord, FailedOrder, Hit, OrderLimits,
-        OrderRequest, Registrant, RegistrationLimits, Registry, RegistryError, Reported, Work,
-        reason_label,
+        AbuseAction, CappedDevice, Changes, DeviceRecord, FailedOrder, FlaggedDevice, Hit,
+        OrderLimits, OrderRequest, Registrant, RegistrationLimits, Registry, RegistryError,
+        Reported, Work, reason_label,
     },
     secret::Secret,
     throttle::ClientKey,
@@ -146,6 +146,10 @@ pub(crate) struct SyncRequest {
     /// Devices the relay refused client networks for since its last sync.
     #[serde(default)]
     pub capped: Vec<CappedDevice>,
+    /// Devices that reached the relay's review threshold of client networks since its last
+    /// sync.
+    #[serde(default)]
+    pub flagged: Vec<FlaggedDevice>,
 }
 
 /// What the authority answers a relay's sync.
@@ -157,6 +161,11 @@ pub(crate) struct SyncAnswer {
     /// Empty from an authority that predates locations, which answers only for no location.
     #[serde(default)]
     pub device_zone: String,
+    /// The devices of the request's flags that the authority recorded, which excludes devices
+    /// of other locations. Empty from an authority that predates flags, so the relay keeps
+    /// them pending.
+    #[serde(default)]
+    pub flags_recorded: Vec<String>,
 }
 
 pub struct Authority {
@@ -808,6 +817,18 @@ async fn sync(
             .touch(request.seen, location.clone(), unix_now())
             .await?;
     }
+    let (events, flags_recorded) = match request.flagged.is_empty() {
+        true => (Vec::new(), Vec::new()),
+        false => {
+            authority
+                .registry
+                .record_flags(request.flagged, location.clone(), unix_now())
+                .await?
+        }
+    };
+    for event in &events {
+        authority.abuse.record(event);
+    }
     if !request.capped.is_empty() {
         let events = authority
             .registry
@@ -820,5 +841,6 @@ async fn sync(
     Ok(Json(SyncAnswer {
         device_zone: authority.config.location_zone(&location),
         changes: authority.registry.changes(request.since, location).await?,
+        flags_recorded,
     }))
 }

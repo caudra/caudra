@@ -23,6 +23,7 @@ use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject},
 };
+use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::{
@@ -38,7 +39,7 @@ use x509_parser::parse_x509_certificate;
 use crate::{
     CaRevocation, DEFAULT_INACTIVE_AFTER, DeferredIssuer, Limits, Registry, RelayConfig,
     Revocation, RevokeError,
-    authority::{Authority, AuthorityConfig, HEADER_CLIENT, PATH_SYNC, SyncRequest},
+    authority::{Authority, AuthorityConfig, HEADER_CLIENT, PATH_SYNC, SyncAnswer, SyncRequest},
     certificates::key_and_csr,
     forward::{DeviceAuthority, IssuerLink, issuer_http},
     identity::Identity,
@@ -803,6 +804,7 @@ fn sync_body(seen: Vec<String>) -> Vec<u8> {
         seen,
         since: 0,
         capped: Vec::new(),
+        flagged: Vec::new(),
     })
     .unwrap()
 }
@@ -839,6 +841,30 @@ async fn the_issuer_and_the_relay_admit_only_the_peer_they_pin(
     assert_eq!(
         answer.map(|answer| answer.status()).ok(),
         admitted.then_some(StatusCode::OK)
+    );
+}
+
+#[tokio::test]
+async fn the_issuer_answers_a_sync_from_a_relay_that_predates_flags() {
+    let relay = TestRelay::start_in(Topology::Split, Limits::default())
+        .await
+        .unwrap();
+    let split = relay.split().unwrap();
+    let answer = issuer_http(split.relay_identity(), split.issuer_identity.pin())
+        .unwrap()
+        .post(split.url().join(PATH_SYNC).unwrap())
+        .json(&json!({ "seen": [], "since": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(
+        answer
+            .json::<SyncAnswer>()
+            .await
+            .unwrap()
+            .flags_recorded
+            .is_empty()
     );
 }
 

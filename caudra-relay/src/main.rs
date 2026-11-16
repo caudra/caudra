@@ -317,6 +317,16 @@ struct RelayArgs {
     /// Seconds a spliced stream may carry nothing before it is closed.
     #[arg(long, env = "CAUDRA_RELAY_IDLE_SECS", default_value_t = Limits::default().idle_timeout.as_secs())]
     idle_secs: u64,
+    /// Client networks, each an IPv4 address or IPv6 /48, active for one device within any 24
+    /// hours at which the issuer records a review event for the device. Clients are still
+    /// admitted. At most --client-networks-per-device. [default: 32, or
+    /// --client-networks-per-device when that is lower]
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_CLIENT_NETWORKS_REVIEW_AT",
+        value_parser = clap::value_parser!(u32).range(1..),
+    )]
+    client_networks_review_at: Option<u32>,
     /// Client networks, each an IPv4 address or IPv6 /48, that may be active for one device
     /// within any 24 hours. Clients from further networks get a TLS access_denied alert.
     #[arg(
@@ -397,8 +407,8 @@ struct IssuerArgs {
     /// Days without contact before a device is expired and its name retired.
     #[arg(long, env = "CAUDRA_ISSUER_INACTIVE_DAYS", default_value_t = DEFAULT_INACTIVE_AFTER.as_secs() / SECS_PER_DAY)]
     inactive_days: u64,
-    /// New devices per IPv4 address or IPv6 /64 per day, by the address the relay saw. An IPv6
-    /// /48 may register four times as many.
+    /// New devices per IPv4 address or IPv6 /64 per day, by the address the relay saw. An
+    /// IPv6 /48 may register four times as many.
     #[arg(long, env = "CAUDRA_ISSUER_REGISTRATIONS_PER_IP", default_value_t = Limits::default().registrations_per_ip_per_day)]
     registrations_per_ip: u32,
     /// New devices per day from every address together, by the addresses the relay reports.
@@ -523,6 +533,11 @@ impl RelayArgs {
             streams_per_client: self.streams_per_client,
             bandwidth_per_device: self.bandwidth_per_device,
             idle_timeout: Duration::from_secs(self.idle_secs),
+            client_networks_review_at: self.client_networks_review_at.unwrap_or_else(|| {
+                Limits::default()
+                    .client_networks_review_at
+                    .min(self.client_networks_per_device)
+            }),
             client_networks_per_device_per_day: self.client_networks_per_device,
         }
     }
@@ -597,6 +612,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
     config.set_apex(args.apex_host.as_deref(), args.apex_redirect.as_deref())?;
     config.set_security_contact(args.apex_security_contact.as_deref())?;
     let mode = args.mode()?;
+    config.limits = args.limits();
     config.client_network_key = Some(load_key(&beside(
         args.identity.as_deref().unwrap_or(&args.db),
         CLIENT_NETWORK_KEY_FILE,
@@ -611,7 +627,6 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
     let registry = Registry::open(&args.db)
         .wrap_err_with(|| format!("opening the registry {}", args.db.display()))?;
     let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
-    config.limits = args.limits();
     config.drain = Duration::from_secs(args.drain_secs);
     config.inactive_after = Duration::from_secs(args.inactive_days * SECS_PER_DAY);
     let shutdown = shutdown_signal()?;
@@ -955,6 +970,7 @@ mod tests {
     #[test_case("--connections-per-ip" ; "connections_per_ip")]
     #[test_case("--streams-per-device" ; "streams_per_device")]
     #[test_case("--streams-per-client" ; "streams_per_client")]
+    #[test_case("--client-networks-review-at" ; "client_networks_review_at")]
     #[test_case("--client-networks-per-device" ; "client_networks_per_device")]
     fn connection_and_stream_caps_refuse_zero(flag: &str) {
         let with = |value| {
@@ -965,6 +981,32 @@ mod tests {
         };
         assert!(parse(with(ZERO)).is_err());
         assert!(parse(with(ONE)).is_ok());
+    }
+
+    #[test_case(&[], 32, true ; "defaults")]
+    #[test_case(&["--client-networks-per-device", "16"], 16, true ; "default_review_follows_a_lower_cap")]
+    #[test_case(&["--client-networks-review-at", "300", "--client-networks-per-device", "300"], 300, true ; "review_at_a_raised_cap")]
+    #[test_case(&["--client-networks-review-at", "257"], 257, false ; "explicit_review_above_the_cap")]
+    fn the_review_threshold_defaults_to_at_most_the_client_network_cap(
+        flags: &[&str],
+        review_at: u32,
+        accepted: bool,
+    ) {
+        let cli = parse(
+            RELAY_REQUIRED
+                .into_iter()
+                .chain(CLOUDFLARE)
+                .chain(flags.iter().copied()),
+        )
+        .unwrap();
+        let Command::Relay(args) = cli.command else {
+            panic!("expected the relay");
+        };
+        let limits = args.limits();
+        assert_eq!(
+            (limits.client_networks_review_at, limits.check().is_ok()),
+            (review_at, accepted)
+        );
     }
 
     #[test_case(&[] ; "bare")]
@@ -1092,7 +1134,7 @@ mod tests {
     #[test_case(&["suspend", DEVICE, DEVICE_NAME, "--reason", "spam"], &REVOKE_REQUIRED, false ; "suspend_for_an_unknown_reason")]
     #[test_case(&["suspend", DEVICE, DEVICE_NAME, "--reason", "c2", "--ban-network", ZERO], &REVOKE_REQUIRED, false ; "ban_for_no_days")]
     #[test_case(&["suspend", DEVICE, DEVICE_NAME, "--reason", "c2"], &DB, false ; "suspend_without_the_account")]
-    #[test_case(&["unban", "--network", "2001:db8:1:2::/64"], &DB, true ; "unban")]
+    #[test_case(&["unban", "--network", "2001:db8:1::/48"], &DB, true ; "unban")]
     #[test_case(&["unban", "--network", "10.0.0.0/8"], &DB, false ; "unban_a_wider_network")]
     #[test_case(&["registrations", "close", "--location", "eu"], &DB_AND_RELAYS, true ; "close")]
     #[test_case(&["registrations", "open"], &DB_AND_RELAYS, true ; "open")]
