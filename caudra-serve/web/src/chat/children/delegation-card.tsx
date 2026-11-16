@@ -1,5 +1,5 @@
 import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo, useState, type ReactNode } from "react"
+import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
@@ -8,6 +8,7 @@ import { Details } from "@/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
 import { headerOf } from "@/chat/tools/model"
+import { Nest, useNestingDepth } from "@/chat/tools/nesting"
 import { toolEntry } from "@/chat/tools/registry"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
@@ -33,6 +34,8 @@ const NO_THINKING = new Set(["off", "none"])
 /** Names the button that opened a child's conversation, for focus to return to. */
 export const OPENS_CHILD = "data-opens-child"
 const NO_STEPS: readonly string[] = []
+/** A link in a child's frame: a row tall under a fine pointer, a touch target under any other. */
+export const COMPACT_LINK = "pointer-fine:min-h-6"
 /** Each conversation's calls by its turns, which are new whenever an item
  * joins, so a store change elsewhere walks no transcript. */
 const stepsByTurns = new WeakMap<Turns, readonly string[]>()
@@ -51,7 +54,8 @@ export function stepKeys(transcript: Transcript | undefined): readonly string[] 
   return keys
 }
 
-function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
+/** A line of facts about a child or a task, leaving out the ones it does not know. */
+export function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
   const shown = facts.filter((fact) => fact !== undefined)
   if (shown.length === 0) return null
   return (
@@ -159,9 +163,27 @@ function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
   return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} subagentId={subagentId} id={key} depth={depth} />} />
 }
 
+/** The frame every card of work done apart shares, a delegation's, a Vendor
+ * child's and a background task's: its `head` line, then what it holds one
+ * level deeper. On the timeline it is a box; under another row, a row whose
+ * body hangs on one rail. */
+export function ChildFrame({ head, tone, children, ...section }: { head: ReactNode; tone: Standing["tone"]; children: ReactNode } & Omit<ComponentProps<"section">, "className">) {
+  const depth = useNestingDepth()
+  return (
+    <section {...section} className="delegation" data-nested={depth > 0 || undefined}>
+      <div className="tool-header delegation-head" data-tone={tone ?? undefined}>
+        {head}
+      </div>
+      <Nest>
+        <div className="delegation-body">{children}</div>
+      </Nest>
+    </section>
+  )
+}
+
 /** What the child said last, folded under what it is: its result, its
  * blocker, how it failed, or a report it sent. A failure says why unfolded. */
-function Ending({ subagent }: { subagent: Subagent }) {
+export function Ending({ subagent }: { subagent: Subagent }) {
   const ending = childEnding(subagent)
   if (ending === null) return null
   return (
@@ -195,14 +217,15 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
   const label = subagent?.label || subagentId
   const [said, setSaid] = useState<string | null>(null)
   return (
-    <section ref={held} className="delegation" data-testid="delegation-card" data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined}>
-      <div className="tool-header delegation-head" data-tone={standing.tone ?? undefined}>
+    <ChildFrame ref={held} data-testid="delegation-card" data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
+      <>
         <StandingIcons standing={standing} />
         <span className="tool-verb">{working && !subagent?.background ? DELEGATING : DELEGATED}</span>
         <span className="tool-target delegation-label" title={label}>{label}</span>
         <Qualifier text={standing.word} hidden />
         {subagent && <ChildTime subagent={subagent} />}
-      </div>
+      </>
+    }>
       {subagent && <ChildFacts subagent={subagent} />}
       {subagent?.prompt && (
         <div className="delegation-brief">
@@ -232,6 +255,6 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
           {said}
         </p>
       )}
-    </section>
+    </ChildFrame>
   )
 })

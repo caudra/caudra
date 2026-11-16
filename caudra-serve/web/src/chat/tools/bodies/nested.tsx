@@ -7,6 +7,7 @@ import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
 import { ToolHeader } from "@/chat/tools/header"
 import { exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
+import { Nest } from "@/chat/tools/nesting"
 import { useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
 import { toolEntry } from "@/chat/tools/registry"
@@ -72,12 +73,14 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance}>
       <ToolHeader parts={shown} icon={entry.icon} open={open} onToggle={() => setOpen(!open)} />
       {open && (
-        <div className="tool-body">
-          {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
-          {output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
-          {call.error && <Text text={call.error} />}
-          <ProvenanceNote call={call} />
-        </div>
+        <Nest>
+          <div className="tool-body">
+            {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
+            {output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
+            {call.error && <Text text={call.error} />}
+            <ProvenanceNote call={call} />
+          </div>
+        </Nest>
       )}
     </section>
   )

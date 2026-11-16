@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { shoot } from "./timeline"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
@@ -21,6 +22,11 @@ const PAUSED = "Paused"
 const SHOW_RAW = "Show raw"
 const LOAD_FULL = "Load full output"
 const NOT_APPLIED = "Not applied"
+const NESTING_SHOTS = "g2-nesting"
+const MIN_TOUCH_PX = 44
+/** The tallest a row under another row may be under a mouse. */
+const MAX_NESTED_ROW_PX = 28
+const NO_BORDER = ["0px", "0px", "0px", "0px"]
 
 /** The command block of the call the scripted model streams. */
 const DRAFTED_CODE = '[data-row-key*="tool:fixture-"] [data-testid="code-block"] code'
@@ -304,6 +310,66 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
   await expect(deferred.locator('[data-card-kind="Shell"]')).toContainText("Exit 101")
 
   expect(shots).toHaveLength(10)
+  await page.getByTestId("stop").click()
+})
+
+/** Rows under other rows draw no box, open from the keyboard, and stay a finger's size under a finger. */
+test("calls inside calls are rows on a rail, never boxes", async ({ page }, info) => {
+  await start(page)
+  const touch = info.project.use.hasTouch === true
+  const borders = (element: Locator) => element.evaluate((node) => {
+    const style = getComputedStyle(node)
+    return [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
+  })
+
+  const read = fixture("read")
+  await call(page, "chat-tools-alone", "failed", { toolName: "file_read", card: read.card })
+  await reply(page, "between-runs", "Then two reads at once.")
+  await call(page, "chat-tools-first", "failed", { toolName: "file_read", card: read.card })
+  await call(page, "chat-tools-second", "failed", { toolName: "file_read", card: read.card })
+  const alone = toolRow(page, "chat-tools-alone").getByTestId("tool-card")
+  await expect(alone).toHaveAttribute("data-frame", "card")
+  expect(await borders(alone)).not.toEqual(NO_BORDER)
+  const grouped = page.locator('[data-row-key="work:tool:chat-tools-first"]').getByTestId("tool-card")
+  await expect(grouped).toHaveCount(2)
+  for (const row of await grouped.all()) {
+    await expect(row).toHaveAttribute("data-frame", "row")
+    await expect(row).toHaveAttribute("data-nested", "true")
+    await expect(row).toHaveAttribute("data-open", "true")
+    expect(await borders(row)).toEqual(NO_BORDER)
+  }
+  await shoot(page, info, NESTING_SHOTS, "work-group", page.getByTestId("timeline"))
+
+  await call(page, "chat-tools-batch", "completed", fixture("batch"))
+  const batch = toolRow(page, "chat-tools-batch")
+  const toggle = batch.locator(".tool-toggle").first()
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await toggle.click()
+  const nested = batch.getByTestId("nested-call")
+  await expect(nested).toHaveCount(5)
+  for (const row of await nested.all()) expect(await borders(row)).toEqual(NO_BORDER)
+  const failed = batch.locator('[data-testid="nested-call"][data-status="failed"]')
+  await expect(failed.locator(":scope > .tool-header")).toHaveAttribute("data-tone", "failed")
+  const failedColor = await alone.locator(".tool-qualifier").evaluate((node) => getComputedStyle(node).color)
+  await expect(failed.locator(".tool-qualifier")).toHaveCSS("color", failedColor)
+  const code = failed.getByTestId("code-block")
+  await expect(code).toHaveAttribute("data-framed-by-parent", "true")
+  expect(await borders(code)).toEqual(NO_BORDER)
+  await failed.scrollIntoViewIfNeeded()
+  await shoot(page, info, NESTING_SHOTS, "batch-with-error", batch)
+
+  const first = nested.first().locator(".tool-toggle")
+  const height = (await first.boundingBox())!.height
+  if (touch) expect(height).toBeGreaterThanOrEqual(MIN_TOUCH_PX)
+  else expect(height).toBeLessThanOrEqual(MAX_NESTED_ROW_PX)
+  await first.focus()
+  await expect(first).toHaveAttribute("aria-expanded", "false")
+  await page.keyboard.press("Enter")
+  await expect(first).toHaveAttribute("aria-expanded", "true")
+  await expect(nested.first().locator(".tool-body")).toBeVisible()
+  await page.keyboard.press("Space")
+  await expect(first).toHaveAttribute("aria-expanded", "false")
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page.getByTestId("stop").click()
 })
 

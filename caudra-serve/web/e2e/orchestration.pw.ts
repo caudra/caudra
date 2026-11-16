@@ -261,6 +261,8 @@ test("two children stream into their cards and conversations, take guidance and 
     await expect(card).toHaveAttribute("data-state", "working")
     await expect(card.getByTestId("delegation-step")).toHaveCount(1)
     await expect(card.getByTestId("clock")).toBeVisible()
+    await expect(card).not.toHaveAttribute("data-nested")
+    await expect(card).toHaveCSS("border-top-width", "1px")
   }
   await shoot(page, info, CHILD_SHOTS, "01-card-running", first)
   await shoot(page, info, CHILD_SHOTS, "05-two-children")
@@ -471,7 +473,12 @@ test("in a session whose children have no sessions of their own, each child's ca
     await expect(ownRows).toHaveCount(0)
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
-    for (const card of [first, second]) await expect(card.getByTestId("delegation-step")).toHaveCount(2)
+    for (const card of [first, second]) {
+      await expect(card.getByTestId("delegation-step")).toHaveCount(2)
+      await expect(card).toHaveAttribute("data-nested", "true")
+      await expect(card).toHaveCSS("border-top-width", "0px")
+      await expect(card.locator(":scope > .delegation-body")).toHaveCSS("border-left-width", "1px")
+    }
     await shoot(page, info, VENDOR_SHOTS, "01-children-under-their-calls")
 
     await page.getByTestId("prompt").fill(PLAN_WAIT_PROMPT)

@@ -22,6 +22,9 @@ const SECOND_TURN = "Go to turn 2"
 const READ_CARD = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read" }
 const FIRST_RUN = ["fold-r1", "fold-r2"]
 const SECOND_RUN = ["fold-r3", "fold-r4"]
+const JOINED_RUN = ["join-r1", "join-r2"]
+/** A read that failed, which draws a box while it is alone in its run. */
+const FAILED = "failed"
 const READING = "Fold paragraph 4."
 const ELSEWHERE = "A prompt sent from the terminal."
 const SHOTS = "p7-fold"
@@ -99,11 +102,11 @@ async function say(page: Page, text: string, id = "stream-polish", role = "agent
   await tell(page, { sessionUpdate: role, messageId: id, content: { type: "text", text } })
 }
 
-/** Runs the reads `ids` to the end, which join one run under a sentence. */
-async function reads(page: Page, ids: string[]) {
+/** Runs the reads `ids` to `status`, which join one run under a sentence. */
+async function reads(page: Page, ids: string[], status = "completed") {
   for (const id of ids)
     await tell(page, { sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "file_read", card: READ_CARD } } })
-  for (const id of ids) await tell(page, { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
+  for (const id of ids) await tell(page, { sessionUpdate: "tool_call_update", toolCallId: id, status })
 }
 
 /** A command that waits for approval near the end of the transcript, and the server's ask about it. */
@@ -149,6 +152,21 @@ test("wheeling back to the bottom resumes following new rows and stream growth",
   await releaseByWheel(page)
   await page.mouse.wheel(0, WHEEL_END_PX)
   await followsGrowth(page)
+  await page.getByTestId("stop").click()
+})
+
+test("a second call joining a run of one, whose box becomes a row under the run's sentence, keeps a following reader at the end", async ({ page }) => {
+  await start(page)
+  await say(page, paragraphs("Join"))
+  await reads(page, JOINED_RUN.slice(0, 1), FAILED)
+  const calls = run(page, JOINED_RUN[0]!).getByTestId("tool-card")
+  await expect(calls).toHaveAttribute("data-frame", "card")
+  await atEnd(page)
+  await reads(page, JOINED_RUN.slice(1), FAILED)
+  await expect(calls).toHaveCount(JOINED_RUN.length)
+  await expect(calls.first()).toHaveAttribute("data-frame", "row")
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "following")
+  await expect.poll(() => page.getByTestId("message-list").evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(BOTTOM_SLOP_PX)
   await page.getByTestId("stop").click()
 })
 

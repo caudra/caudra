@@ -5,6 +5,7 @@ import { foldsAway, standsOut, useDensity } from "@/chat/density"
 import { useFoldOutOfSight } from "@/chat/near"
 import type { GroupRow } from "@/chat/timeline"
 import { StateSlot } from "@/chat/tools/header"
+import { Nest } from "@/chat/tools/nesting"
 import { useOpen } from "@/chat/tools/pins"
 import { ToolRow } from "@/chat/tools/row"
 import { workSummary } from "@/chat/tools/summary"
@@ -16,7 +17,7 @@ import { ServicesContext, useTools, useTranscript } from "@/chat/transcript"
  * the session's density folds that turn's work and it is out of view;
  * folded, it still shows the calls `standsOut` picks. A run of one draws the
  * same shape without its sentence, so its call keeps its node when a second
- * joins. */
+ * joins and moves under the sentence, one level deeper. */
 export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const tools = useTools(row.ids)
@@ -40,13 +41,15 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
           </button>
         </div>
       )}
-      {shown.length > 0 && (
-        <div className="work-group-calls">
-          {shown.map((id) => (
-            <ToolRow key={id} id={id} />
-          ))}
-        </div>
-      )}
+      <Nest when={!single}>
+        {shown.length > 0 && (
+          <div className="work-group-calls">
+            {shown.map((id) => (
+              <ToolRow key={id} id={id} />
+            ))}
+          </div>
+        )}
+      </Nest>
     </section>
   )
 })

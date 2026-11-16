@@ -339,6 +339,14 @@ export function tierOf(call: ToolCallState): Tier {
   return output !== null && CARD_OUTPUTS.has(Object.keys(output)[0]) ? "card" : "row"
 }
 
+/** The frame a call of `tier` draws `depth` levels under the timeline: only
+ * a call on the timeline itself draws a card or a window as a box; deeper,
+ * it is a row whose open body shows on a tint. The tier still decides what
+ * the call shows and whether it follows its output. */
+export function frameOf(tier: Tier, depth: number): Tier {
+  return depth === 0 ? tier : "row"
+}
+
 /** Whether the call's row takes the larger of the list's size classes from
  * the start: a write shows its body, and a windowed call its tail. */
 export function opensWide(call: ToolCallState): boolean {

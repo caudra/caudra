@@ -1,7 +1,9 @@
+import { ChevronRightIcon } from "lucide-react"
 import { createContext, useState, type ReactNode } from "react"
 
 import type { ToolOutput } from "@/acp/structured"
 import { BoundedText } from "@/chat/show-more"
+import { Nest } from "@/chat/tools/nesting"
 import { Button } from "@/components/ui/button"
 
 type Keys<T> = T extends unknown ? keyof T : never
@@ -55,12 +57,20 @@ export function Caption({ children }: { children: ReactNode }) {
   return <p className="tool-caption">{children}</p>
 }
 
+/** A line that opens to what it holds, one level deeper, on a tint rather than in a box. */
 export function Details({ title, children, open = false }: { title: ReactNode; children: ReactNode; open?: boolean }) {
   const [expanded, setExpanded] = useState(open)
   return (
-    <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)} className="min-w-0 rounded-md border p-2">
-      <summary className="text-xs">{title}</summary>
-      {expanded && <div className="mt-2 flex min-w-0 flex-col gap-2">{children}</div>}
+    <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)} className="tool-details">
+      <summary>
+        <ChevronRightIcon className="tool-chevron" aria-hidden />
+        {title}
+      </summary>
+      {expanded && (
+        <Nest>
+          <div className="tool-details-body">{children}</div>
+        </Nest>
+      )}
     </details>
   )
 }

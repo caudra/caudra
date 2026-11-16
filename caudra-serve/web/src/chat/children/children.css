@@ -2,15 +2,37 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
+  gap: 0.125rem;
+}
+.delegation:not([data-nested]) {
   gap: 0.375rem;
   padding: 0.375rem 0.625rem 0.5rem 0.25rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--card);
 }
-.delegation[aria-current] {
+.delegation:not([data-nested])[aria-current] {
   border-color: color-mix(in oklab, var(--foreground) 30%, var(--border));
   box-shadow: inset 2px 0 0 var(--muted-foreground);
+}
+.delegation-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+/* Under another row the card is no box: its head is a row, and what it holds
+ * hangs on one rail under the head's state icon. */
+.delegation[data-nested] > .delegation-body {
+  margin-left: var(--rail-indent);
+  padding-left: 0.25rem;
+  border-left: 1px solid var(--border);
+}
+.delegation[data-nested][aria-current] > .delegation-body {
+  border-left-color: var(--muted-foreground);
+}
+.delegation[data-nested] > .delegation-head {
+  min-height: 1.5rem;
 }
 .delegation-head {
   gap: 0.5rem;
@@ -44,27 +66,16 @@
   min-width: 0;
   flex-direction: column;
   gap: 0.375rem;
-  padding-inline: 0.375rem;
   font-size: 0.8125rem;
-}
-@media (max-width: 767px), (pointer: coarse) {
-  /* One line of summary text centred in its 44px touch target, with nothing below it while folded. */
-  .delegation details {
-    padding-block: 0;
-  }
-  .delegation details[open] {
-    padding-bottom: 0.5rem;
-  }
-  .delegation summary {
-    padding-block: 14px;
-  }
 }
 .delegation-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
+  padding-inline: 0.375rem;
 }
 .delegation-error {
+  padding-inline: 0.375rem;
   font-size: 0.8125rem;
   color: var(--destructive);
   overflow-wrap: anywhere;
@@ -91,9 +102,6 @@
   font-size: 0.75rem;
   line-height: 1.5rem;
   color: var(--muted-foreground);
-}
-.delegation > button {
-  margin-left: 0.375rem;
 }
 
 .child-view {
