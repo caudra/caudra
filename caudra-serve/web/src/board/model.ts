@@ -16,6 +16,8 @@ const FNV_PRIME = 0x01000193
 const CHANGE_REQUEST_URL = /^\/(.+?)\/(?:-\/merge_requests|pulls?)\/(\d+)\/?$/
 /** `owner/repo#12`, or `#12` in the worktree's own repository. */
 const CHANGE_REQUEST_SHORT = /^(?:([^\s#]+\/[^\s#]+))?#(\d+)$/
+/** How a session came to be linked to a card. */
+export const LINK_HOW: Record<CardSession["how"], string> = { launched: "Started from this card", manual: "Linked", agent: "Linked by its agent" }
 /** How many reads in a row may fail before the page waits for the next
  * clock the stream tells, or for the stream to come back. */
 export const BOARD_READ_TRIES = 3

@@ -41,6 +41,12 @@ Each saved edit or move raises the card's revision, and saving a draft with anot
 
 The filter bar above the lanes finds cards by title or description, by label, and by linked session. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Clear filters** shows every card again.
 
+## Copy as Markdown
+
+To paste a card into a chat, an issue, or a document, choose **Copy as Markdown** in the card's menu, or the copy button next to the title in the card dialog. The text has the card's title as a heading, its lane and labels, its description as written, and lists of its linked sessions, commits, branches, and pull requests. Parts the card lacks are left out. The dialog copies what it shows, including edits you have not saved and the commits that linked sessions made. The card menu copies the saved card and lists only pinned commits.
+
+**Export** at the right of the filter bar copies the whole board as Markdown, or downloads it as `<repository>-board.md`. The export holds the cards that the filters show, lane by lane, each with its labels, description, linked sessions, and references. While a filter is on, a line under the title names it, and the export skips lanes that show no card.
+
 ## Sessions
 
 A card can link any number of sessions, and a session can link any number of cards.

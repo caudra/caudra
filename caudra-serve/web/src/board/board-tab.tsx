@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
-import { ActivityIcon, ArchiveIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
+import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
 import { UNTITLED } from "@/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
@@ -12,7 +12,9 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import { usePhoneLayout } from "@/hooks/use-mobile"
+import { copy } from "@/lib/clipboard"
 import { nodeOf } from "@/lib/node"
+import { downloadBlob } from "@/media/client"
 import { worktreeName, type Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
 import { projectsOf, useApp } from "@/store"
@@ -25,8 +27,11 @@ import { worktreeRefOf } from "@/workbench/use-worktree"
 import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } from "./api"
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
+import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
 import { activityOf, boardLabels, boardRepositories, boardSessions, cardDraft, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { useBoard } from "./use-board"
+
+const MARKDOWN_TYPE = "text/markdown;charset=utf-8"
 
 type BoardTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "board" }> }
 
@@ -77,6 +82,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const actions: BoardActions = {
     openCard: setOpened,
     startSession,
+    copyCard: card => copy(cardMarkdown(card, board.lanes), COPIED_CARD, true, COPY_SOURCE),
     moveCard: (card, lane, place) => void change(() => api.moveCard(card, lane, place), movedCard(board, card, lane, place)),
     archiveCard: (card, archived) => void change(() => api.updateCard(card.id, card.revision, { archived })),
     deleteCard: card => setDialog({
@@ -120,7 +126,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const card = opened === null ? undefined : board.cards.find(item => item.id === opened)
 
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-    <FilterBar board={board} tree={worktree} filter={filter} setFilter={setFilter} />
+    <FilterBar board={board} tree={worktree} filter={filter} setFilter={setFilter} working={working} />
     <div data-testid="board-lanes" className="flex min-h-0 flex-1 items-start gap-3 overflow-x-auto p-3"
       onDragOver={overLanes} onDrop={dropLane} onDragEnd={() => { dragged.current = null; setLaneDropAt(null) }}
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setLaneDropAt(null) }}>
@@ -139,7 +145,9 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   </div>
 }
 
-function FilterBar({ board, tree, filter, setFilter }: { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+type FilterBarProps = { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void; working: (session: string) => boolean }
+
+function FilterBar({ board, tree, filter, setFilter, working }: FilterBarProps) {
   const labels = boardLabels(board.cards)
   const toggle = (label: string, picked: boolean) => setFilter({ ...filter, labels: picked ? [...filter.labels, label] : filter.labels.filter(other => other !== label) })
   return <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
@@ -170,15 +178,37 @@ function FilterBar({ board, tree, filter, setFilter }: { board: Board; tree: Wor
       <ArchiveIcon />Show archived
     </Button>
     {filtering(filter) && <Button variant="ghost" size="xs" className="rounded-sm" onClick={() => setFilter(NO_FILTER)}>Clear filters</Button>}
+    <span className="flex-1" />
+    <ExportMenu board={board} tree={tree} filter={filter} working={working} />
   </div>
+}
+
+/** The repositories whose boards `tree`'s machine shows, the one `tree` checks out, and its name. */
+function useBoardRepositories(tree: Worktree) {
+  const projects = useApp(state => projectsOf(state, nodeOf(tree)))
+  const { repositories, current } = boardRepositories(projects ?? [], tree)
+  return { repositories, current, name: current?.project.name ?? worktreeName(tree) }
+}
+
+/** Copies or downloads the cards the filter shows as Markdown. */
+function ExportMenu({ board, tree, filter, working }: { board: Board; tree: Worktree; filter: BoardFilter; working: (session: string) => boolean }) {
+  const { name } = useBoardRepositories(tree)
+  const markdown = () => boardMarkdown(board, name, filter, working)
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <Button variant="ghost" size="xs" className="rounded-sm"><FileDownIcon />Export</Button>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="end" className="w-52">
+      <DropdownMenuItem onSelect={() => copy(markdown(), COPIED_BOARD, true, COPY_SOURCE)}>Copy as Markdown</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => downloadBlob(new Blob([markdown()], { type: MARKDOWN_TYPE }), `${name}-board.md`)}>Download as Markdown</DropdownMenuItem>
+    </DropdownMenuContent>
+  </DropdownMenu>
 }
 
 /** Shows the board of another repository on the same machine, in its own tab. */
 function RepositoryPicker({ tree }: { tree: Worktree }) {
-  const projects = useApp(state => projectsOf(state, nodeOf(tree)))
   const openInTab = useOpenInTab()
-  const { repositories, current } = boardRepositories(projects ?? [], tree)
-  const name = current?.project.name ?? worktreeName(tree)
+  const { repositories, current, name } = useBoardRepositories(tree)
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
       <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={`Repository: ${name}`}>

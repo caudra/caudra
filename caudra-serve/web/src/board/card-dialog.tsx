@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { XIcon } from "lucide-react"
+import { ClipboardCopyIcon, XIcon } from "lucide-react"
 
 import { Markdown } from "@/chat/markdown"
 import { Button } from "@/components/ui/button"
@@ -9,12 +9,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useFocusReturn } from "@/hooks/use-focus-return"
+import { copy } from "@/lib/clipboard"
 import { errorMessage } from "@/workbench/model"
 import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import { staleCard, type Board, type BoardApi, type BoardCard } from "./api"
-import { CardLinks } from "./card-links"
+import { CardLinks, useCardCommits } from "./card-links"
 import { LabelChip } from "./lane"
+import { cardMarkdown, COPIED_CARD, COPY_SOURCE } from "./markdown"
 import { withLabel } from "./model"
 
 type Draft = { title: string; description: string; labels: string[]; lane: string }
@@ -50,6 +52,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const returnFocus = useFocusReturn(true)
+  const commits = useCardCommits(api, card.id, board.clock, tree)
   const archived = base.archivedAt !== null
   const edit = (fields: Partial<Draft>) => setDraft(current => ({ ...current, ...fields }))
   /** Makes `pending` against `against`, the card as last read. */
@@ -80,12 +83,16 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
     run(pending, newer, mine)
   }
   const addLabel = () => { edit({ labels: withLabel(draft.labels, label) }); setLabel("") }
+  const copyCard = () => copy(cardMarkdown({ ...card, ...draft }, board.lanes, commits ?? []), COPIED_CARD, true, COPY_SOURCE)
 
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" onCloseAutoFocus={returnFocus}>
       <form className="space-y-4" onSubmit={event => { event.preventDefault(); run({ kind: "save" }, base) }}>
         <DialogHeader>
-          <DialogTitle>Edit card</DialogTitle>
+          <div className="flex items-center gap-1 pr-8">
+            <DialogTitle className="flex-1">Edit card</DialogTitle>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="Copy as Markdown" title="Copy as Markdown" onClick={copyCard}><ClipboardCopyIcon /></Button>
+          </div>
           <DialogDescription>{archived ? "Archived. Unarchive it to show it on the board again." : "Changes show on the board when you save."}</DialogDescription>
         </DialogHeader>
         {conflict && <div role="alert" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
@@ -131,7 +138,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
             {draft.description.trim() ? <Markdown text={draft.description} density="document" /> : <p className="text-sm text-muted-foreground">Nothing to preview.</p>}
           </TabsContent>
         </Tabs>
-        <CardLinks card={card} clock={board.clock} api={api} client={client} tree={tree} apply={apply} start={() => start(card)} close={close} />
+        <CardLinks card={card} commits={commits} api={api} client={client} tree={tree} apply={apply} start={() => start(card)} close={close} />
         {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
         <DialogFooter className="gap-2 sm:justify-between">
           <div className="flex gap-2">

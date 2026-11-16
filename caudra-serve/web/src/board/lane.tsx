@@ -19,6 +19,7 @@ const MENU_BUTTON = "opacity-0 group-hover:opacity-100 group-focus-within:opacit
 export interface BoardActions {
   openCard: (card: string) => void
   startSession: (card: BoardCard) => void
+  copyCard: (card: BoardCard) => void
   moveCard: (card: string, lane: string, place: Place) => void
   archiveCard: (card: BoardCard, archived: boolean) => void
   deleteCard: (card: BoardCard) => void
@@ -163,6 +164,7 @@ function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore,
         <DropdownMenuContent align="end" className="w-48">
           <DropdownMenuItem onSelect={() => actions.openCard(card.id)}>Open</DropdownMenuItem>
           <DropdownMenuItem onSelect={() => actions.startSession(card)}>Start session</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => actions.copyCard(card)}>Copy as Markdown</DropdownMenuItem>
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>Move to lane</DropdownMenuSubTrigger>
             <DropdownMenuPortal>

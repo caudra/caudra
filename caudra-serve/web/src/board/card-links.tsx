@@ -17,19 +17,18 @@ import { useOpenInTab } from "@/workbench/open"
 import { originTarget } from "@/workbench/source-control/graph/origin"
 import { worktreeRefOf } from "@/workbench/use-worktree"
 import type { Board, BoardApi, BoardCard, CardCommit, CardRef, CardSession } from "./api"
-import { activityOf, changeRequestRef, type Activity } from "./model"
+import { activityOf, changeRequestRef, LINK_HOW, type Activity } from "./model"
 import { PickList } from "./pick-list"
 import { useSettledSessions } from "./use-board"
 
-const HOW: Record<CardSession["how"], string> = { launched: "Started from this card", manual: "Linked", agent: "Linked by its agent" }
 const ACTIVITY: Record<Activity, string> = { working: "Working", waiting: "Waiting for you", open: "Open" }
 const REF_KINDS = { branch: "Branch", change_request: "Change request" } as const
 type AddedKind = keyof typeof REF_KINDS
 
 type CardLinksProps = {
   card: BoardCard
-  /** The board's clock, which moves as linked sessions change. */
-  clock: number
+  /** The commits the linked sessions made, null while they are read. */
+  commits: CardCommit[] | null
   api: BoardApi
   client: ReturnType<typeof workbenchClient>
   tree: Worktree
@@ -42,14 +41,12 @@ type CardLinksProps = {
 
 /** What a card is linked to: sessions, the commits they made and those
  * pinned, and branches and change requests. Changes apply at once. */
-export function CardLinks({ card, clock, api, client, tree, apply, start, close }: CardLinksProps) {
+export function CardLinks({ card, commits, api, client, tree, apply, start, close }: CardLinksProps) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const open = useApp(state => state.open)
   const openInTab = useOpenInTab()
   const openChangeRequest = useOpenChangeRequest()
-  const sessions = useSettledSessions(nodeOf(tree))
-  const commits = useCardCommits(api, card.id, clock, sessions)
   const change = (run: () => Promise<Board>) => {
     if (busy) return
     setBusy(true)
@@ -71,7 +68,7 @@ export function CardLinks({ card, clock, api, client, tree, apply, start, close 
         : card.sessions.map(link => <Row key={link.session} remove={{ label: `Unlink ${link.title || UNTITLED}`, run: () => change(() => api.unlinkSession(card.id, link.session)), disabled: busy }}>
           <button type="button" className="min-w-0 truncate text-left hover:underline" aria-label={`Open session ${link.title || UNTITLED}`} onClick={() => openSession(link)}>{link.title || UNTITLED}</button>
           <SessionState session={link.session} />
-          <span className="shrink-0 text-xs text-muted-foreground">{HOW[link.how]}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">{LINK_HOW[link.how]}</span>
         </Row>)}
     </Section>
     <Section title="Commits">
@@ -100,9 +97,10 @@ export function CardLinks({ card, clock, api, client, tree, apply, start, close 
   </div>
 }
 
-/** The commits the card's linked sessions made, read again as the board or
- * its node's sessions change. */
-function useCardCommits(api: BoardApi, card: string, clock: number, sessions: number): CardCommit[] | null {
+/** The commits the card's linked sessions made, read again as the board's
+ * `clock` or the sessions of `tree`'s node change. */
+export function useCardCommits(api: BoardApi, card: string, clock: number, tree: Worktree): CardCommit[] | null {
+  const sessions = useSettledSessions(nodeOf(tree))
   const [commits, setCommits] = useState<CardCommit[] | null>(null)
   useEffect(() => {
     let current = true
