@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { expectTabCount } from "./tabs"
+
 const GIT_TIMEOUT = 20_000
 const CONFLICTED = "notes.txt"
 const DELETED = "gone.txt"
@@ -83,7 +85,7 @@ test("the merge editor accepts incoming, current and a hand edit, completes the 
   await expect(conflict("Result", 3)).toContainText("Manually edited")
 
   await page.getByRole("button", { name: "Complete Merge", exact: true }).click()
-  await expect(page.getByTestId("merge-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("merge-tab"), 0)
   await expect.poll(() => git("diff", "--name-only", "--diff-filter=U"), { timeout: GIT_TIMEOUT }).toBe(DELETED)
   expect(await readFile(join(root, CONFLICTED), "utf8")).toBe(RESOLVED)
   expect(await git("diff", "--cached", "--name-only")).toContain(CONFLICTED)

@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { expectTabCount, openNewTab } from "./tabs"
+
 const UNTITLED = "Untitled-1"
 const FOLDER = "notes/new"
 const SAVED = "untitled-1.rs"
@@ -64,8 +66,7 @@ const languageButton = (page: Page) => page.getByTestId("language-button").filte
 
 /** Opens a new file and types into it. A phone keeps its keyboard down until the editor is tapped. */
 async function newFile(page: Page, phone: boolean) {
-  await page.getByRole("button", { name: "New tab", exact: true }).filter({ visible: true }).first().click()
-  await page.getByTestId("new-file").click()
+  await openNewTab(page, "new-file")
   if (phone) {
     await expect(editor(page)).toBeVisible()
     await expect(editor(page)).not.toBeFocused()
@@ -106,7 +107,7 @@ test("a new file detects its language, keeps its text through a reload, and save
   await dialog.getByRole("button", { name: "Save", exact: true }).click()
 
   await expect(page.locator(`[data-testid="file-tab"][data-path="${FOLDER}/${SAVED}"]`)).toBeVisible()
-  await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("untitled-tab"), 0)
   expect(await readFile(join(root, FOLDER, SAVED), "utf8")).toBe(RUST)
   expect(await page.evaluate((key) => localStorage.getItem(key), DRAFTS_KEY)).toBeNull()
 
@@ -119,7 +120,7 @@ test("a new file detects its language, keeps its text through a reload, and save
   await replacing.getByRole("button", { name: "Save", exact: true }).click()
   await expect(replacing.getByRole("heading", { name: `Replace ${SAVED}?` })).toBeVisible()
   await replacing.getByRole("button", { name: "Replace", exact: true }).click()
-  await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("untitled-tab"), 0)
   expect(await readFile(join(root, FOLDER, SAVED), "utf8")).toBe(REPLACEMENT)
   await page.getByRole("button", { name: `Close ${SAVED}` }).filter({ visible: true }).click()
 })
@@ -148,6 +149,6 @@ test("Alt+N opens the New picker, and closing an untitled file with text asks to
   await expect(page.getByRole("heading", { name: `Save changes to ${UNTITLED}?` })).toBeVisible()
   await page.getByRole("button", { name: "Don't save", exact: true }).click()
 
-  await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("untitled-tab"), 0)
   expect(await page.evaluate((key) => localStorage.getItem(key), DRAFTS_KEY)).toBeNull()
 })
