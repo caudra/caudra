@@ -87,7 +87,7 @@ test("keyboard reaches every region with a visible focus, focus returns, motion 
 
   const manifestHref = await page.locator('link[rel="manifest"]').getAttribute("href")
   const manifest = await (await page.request.get(manifestHref!)).json()
-  expect(manifest).toMatchObject({ name: "Caudra", short_name: "Caudra", start_url: "/", display: "standalone" })
+  expect(manifest).toMatchObject({ name: "Caudra", short_name: "Caudra", start_url: "/", display: "standalone", display_override: ["fullscreen", "standalone"] })
   expect(manifest.icons.map((icon: { sizes: string; purpose?: string }) => `${icon.sizes} ${icon.purpose ?? "any"}`)).toEqual(expect.arrayContaining(["192x192 any", "512x512 any", "512x512 maskable"]))
   for (const icon of [...manifest.icons, { src: "/favicon.ico" }, { src: "/apple-touch-icon.png" }]) {
     const response = await page.request.get(icon.src)

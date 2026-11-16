@@ -1,10 +1,11 @@
 import { createContext, useContext, useId, type ComponentProps, type ReactNode } from "react"
-import { EllipsisVerticalIcon, PanelLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { EllipsisVerticalIcon, MaximizeIcon, MinimizeIcon, PanelLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { EXIT_FULL_SCREEN, FULL_SCREEN, toggleFullscreen, useFullscreen } from "@/hooks/use-fullscreen"
 import { APP_MENU } from "@/lib/menu-labels"
 import { ActivityMark, activityLabel } from "@/sessions/activity-mark"
 import { useActivityBesidesOpen } from "@/sessions/use-organized"
@@ -112,10 +113,11 @@ export function NewSessionButton({ tip }: { tip?: TipSide }) {
   )
 }
 
-/** The phone's menu for what the wide sidebar's buttons do, at the end of the tab bar. */
+/** The phone's menu for what the wide sidebar's buttons do, at the end of the tab bar, and for full screen where the browser offers it. */
 export function AppMenu() {
   const { openPalette, newSession } = useShell()
   const online = useApp((state) => state.connection === "online")
+  const fullscreen = useFullscreen()
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -132,6 +134,12 @@ export function AppMenu() {
           <PlusIcon />
           {NEW_SESSION}
         </DropdownMenuItem>
+        {fullscreen !== null && (
+          <DropdownMenuItem onSelect={toggleFullscreen}>
+            {fullscreen ? <MinimizeIcon /> : <MaximizeIcon />}
+            {fullscreen ? EXIT_FULL_SCREEN : FULL_SCREEN}
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   )

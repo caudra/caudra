@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { AppMenu, NEW_SESSION, SEARCH_EVERYTHING, ShellContext, type Shell } from "@/components/shell"
+import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/hooks/use-fullscreen"
 import { APP_MENU } from "@/lib/menu-labels"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
@@ -13,10 +14,28 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
+const STUBBED = ["fullscreenEnabled", "fullscreenElement", "exitFullscreen"] as const
+
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  for (const key of STUBBED) delete (document as unknown as Record<string, unknown>)[key]
+  delete (document.documentElement as Partial<HTMLElement>).requestFullscreen
 })
+
+/** A browser whose Fullscreen API is `enabled`, and whose requests change `fullscreenElement` as one does. */
+function stubFullscreen(enabled: boolean) {
+  let element: Element | null = null
+  const change = (next: Element | null) => {
+    element = next
+    document.dispatchEvent(new Event("fullscreenchange"))
+    return Promise.resolve()
+  }
+  Object.defineProperty(document, "fullscreenEnabled", { configurable: true, get: () => enabled })
+  Object.defineProperty(document, "fullscreenElement", { configurable: true, get: () => element })
+  Object.defineProperty(document, "exitFullscreen", { configurable: true, value: () => change(null) })
+  document.documentElement.requestFullscreen = () => change(document.documentElement)
+}
 
 async function mount(connection: "online" | "unreachable") {
   const store: AppStore = createAppStore({
@@ -74,4 +93,23 @@ test("the phone's menu searches everything and starts a session", async () => {
 test("the phone's menu waits for the server before it searches or starts a session", async () => {
   await mount("unreachable")
   for (const name of [SEARCH_EVERYTHING, NEW_SESSION]) expect(menuItem(name).getAttribute("aria-disabled")).toBe("true")
+})
+
+test("a browser without full screen leaves it out of the menu", async () => {
+  stubFullscreen(false)
+  await mount("online")
+  expect(menuItem(FULL_SCREEN)).toBeUndefined()
+})
+
+test("full screen fills the screen, then the item offers to leave it", async () => {
+  stubFullscreen(true)
+  await mount("online")
+
+  await select(FULL_SCREEN)
+  expect(document.fullscreenElement).toBe(document.documentElement)
+
+  const trigger = document.querySelector<HTMLElement>(`[aria-label="${APP_MENU}"]`)!
+  await act(async () => trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+  await select(EXIT_FULL_SCREEN)
+  expect(document.fullscreenElement).toBeNull()
 })
