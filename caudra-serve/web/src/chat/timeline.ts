@@ -12,7 +12,6 @@ export type SingleKind =
   | "usage"
   | "compaction"
   | "notice"
-  | "plan"
   | "subagent"
   | "task"
   | "ask"
@@ -188,7 +187,6 @@ function itemText(item: ChatItem | undefined): string {
   if (item === undefined) return ""
   if (item.type === "message" || item.type === "notice") return item.text
   if (item.type === "tool") return `${item.call.toolName} ${item.call.title}`
-  if (item.type === "plan") return item.entries.map((entry) => entry.content).join(" ")
   if (item.type === "subagent") return `${item.subagent.label} ${item.subagent.activity ?? ""}`
   if (item.type === "task") return `${item.task.command ?? item.task.taskId} ${item.task.output ?? ""}`
   return ""

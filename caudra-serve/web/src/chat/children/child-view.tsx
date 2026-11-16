@@ -1,7 +1,10 @@
 import { ChevronLeftIcon, XIcon } from "lucide-react"
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
 
 import { MessageList } from "@/chat/message-list"
+import { todosBefore, todosOf } from "@/chat/todos/model"
+import { TodoChip, TodoPanel } from "@/chat/todos/panel"
+import { todoSource } from "@/chat/todos/panel-setting"
 import { Qualifier } from "@/chat/tools/header"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
@@ -94,10 +97,11 @@ export function ChildComposer({ sessionId, subagent, ready }: { sessionId: strin
   )
 }
 
-/** What the child's provider has read of its prompt, on a row of its own
- * over the composer that keeps its height while empty, as the parent's strip
- * does, so nothing moves or hides as the bar comes and goes. */
-function ChildPrefill({ subagentId }: { subagentId: string }) {
+/** What the child's provider has read of its prompt, and its todo list's
+ * progress, on a row of its own over the composer that keeps its height
+ * while empty, as the parent's strip does, so nothing moves or hides as the
+ * bar comes and goes. */
+function ChildStrip({ subagentId, todos }: { subagentId: string; todos: ReactNode }) {
   const progress = useParent((session) => session?.childPrefill[subagentId]?.progress ?? null)
   const perSecond = useParent((session) => session?.childPrefill[subagentId]?.rate.perSecond ?? null)
   return (
@@ -109,6 +113,7 @@ function ChildPrefill({ subagentId }: { subagentId: string }) {
             <PrefillMeter progress={progress} perSecond={perSecond} />
           </span>
         )}
+        {todos}
       </div>
     </div>
   )
@@ -178,6 +183,20 @@ function useEscapeCloses(view: RefObject<HTMLElement | null>, mode: ChildMode, c
   }, [view, mode, close])
 }
 
+/** Reads the child's earlier pages, one at a time, while none it holds has
+ * its todo list and the start is not reached. A read that failed is not
+ * asked again. */
+function useTodosReadBack(sessionId: string, subagentId: string) {
+  const before = useParent((session) => todosBefore(session, subagentId))
+  const readEarlier = useApp((state) => state.readEarlier)
+  const asked = useRef<number | null>(null)
+  useEffect(() => {
+    if (before === null || before === asked.current) return
+    asked.current = before
+    readEarlier(sessionId, subagentId)
+  }, [before, readEarlier, sessionId, subagentId])
+}
+
 /** The conversation of the child `subagentId` of `sessionId`, as its own
  * list, with its composer, and `seat` where the parent's seat cannot show.
  * On a phone it is a dialog over the page, which keeps focus inside it. */
@@ -204,7 +223,11 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessio
   const sheet = mode === "sheet"
   useFocusHandoff(view, subagentId)
   useEscapeCloses(view, mode, close)
+  useTodosReadBack(sessionId, subagentId)
   const label = subagent?.label || subagentId
+  const todos = useParent((session) => todosOf(session, subagentId))
+  const todoPanel = useId()
+  const working = subagent?.state === "working"
   const Title: ElementType = sheet ? SheetTitle : "h2"
   const body = (
     <>
@@ -238,16 +261,13 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessio
         </div>
       )}
       <ServicesContext value={services}>
-        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} running={subagent?.state === "working"} />
+        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} running={working} />
       </ServicesContext>
+      <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}
       <UnreadGuidance sessionId={sessionId} taskId={subagentId} />
-      {subagent?.state === "working" && (
-        <>
-          <ChildPrefill subagentId={subagentId} />
-          <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />
-        </>
-      )}
+      {(working || todos.length > 0) && <ChildStrip subagentId={subagentId} todos={<TodoChip panel={todoPanel} source={todoSource(sessionId, subagentId)} items={todos} task={label} />} />}
+      {subagent?.state === "working" && <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />}
     </>
   )
   const marks = { "data-mode": mode, "data-testid": "child-view", "data-child": subagentId }

@@ -1,5 +1,6 @@
 import type { AbandonReason, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
+import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import type { CountFact } from "@/chat/count-details"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
@@ -312,7 +313,7 @@ export function headerOf(call: ToolCallState): HeaderParts {
     abandoned: false,
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
     verb,
-    target: targetOf(call, verb),
+    target: call.toolName === TODO_TOOL ? todoTarget(call) : targetOf(call, verb),
     literal: !!toolEntry(call.structured?.card?.family, call.toolName).literal,
     qualifier: qualifierOf(call, output, problem),
     annotation: resultHolds(call.structured?.annotation || null, resultTokens),

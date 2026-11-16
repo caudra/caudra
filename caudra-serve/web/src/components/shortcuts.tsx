@@ -8,6 +8,8 @@ import { NEW_PICKER_TITLE, NewTabPicker } from "@/center/new-tab-picker"
 import { useChatActions, useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
+import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
+import { showTodoSheet, todoSource, useTodoPanel } from "@/chat/todos/panel-setting"
 import { useDocumentTitle } from "@/components/document-title"
 import { settingsActions } from "@/components/settings-menu"
 import { ShellContext, type Shell } from "@/components/shell"
@@ -23,8 +25,10 @@ import { DevicesPanel } from "@/devices/devices-panel"
 import { requestDocsSearch } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
 import { useFocusReturn } from "@/hooks/use-focus-return"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import {
-  altNewContext,
+  altLetterContext,
+  CHAT_KEYS,
   dispatchKey,
   EDITOR_KEYS,
   editorContext,
@@ -125,6 +129,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const tabBindings = useTabBindings()
   const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
+  const [todoPanel, setTodoPanel] = useTodoPanel()
+  const shownChild = useApp((state) => (active === null ? null : (state.openChildren[active] ?? null)))
+  const todosShown = useApp((state) => active !== null && hasTodos(state.sessions[active], shownChild))
+  const phone = usePhoneLayout()
   useDocumentTitle(organized.needs.length)
   useLeaveGuard()
   useEffect(() => {
@@ -156,7 +164,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       id: "new-tab-alt",
       keys: NEW_TAB_KEYS.alt,
       label: `${NEW_TAB_LABEL} in a browser tab`,
-      when: (context) => altNewContext(context, mac),
+      when: (context) => altLetterContext(context, mac),
       run: () => setNewTab(true),
     },
     {
@@ -254,6 +262,13 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       label: "Toggle word wrap",
       when: editorContext,
       run: () => setWordWrap(!wordWrap),
+    },
+    {
+      id: "todos",
+      keys: CHAT_KEYS.todos,
+      label: TOGGLE_TODOS,
+      when: (context) => todosShown && altLetterContext(context, mac),
+      run: () => (phone ? showTodoSheet(todoSource(active!, shownChild)) : setTodoPanel(!todoPanel)),
     },
     {
       id: "cite",

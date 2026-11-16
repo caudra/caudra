@@ -52,7 +52,6 @@ test("rows keep the order their items arrived in, and calls that collapse share 
 test("every kind of item gets a row of its kind, sized by kind", () => {
   const derived = deriveRows(null, session(
     prompt("u1"), thought("a1", "Hmm."), reply("a1", "Yes."), call("w1", { ...GROUPED, write: true }), call("s1", { ...GROUPED, collapsed: false, window: true }, "python_execution"), call("m1", null, "mcp"),
-    says({ sessionUpdate: "plan", entries: [{ content: "Step", priority: "medium", status: "pending" }] }),
     { type: "notice", text: "Noted." },
     { type: "subagent", report: { sessionId: "s", subagentId: "child", state: "working" } },
     { type: "background-task", report: { sessionId: "s", taskId: "job", command: "build" } }
@@ -60,7 +59,7 @@ test("every kind of item gets a row of its kind, sized by kind", () => {
 
   expect(derived.rows.map((row) => [row.kind, row.size])).toEqual([
     ["prompt", "prompt:0"], ["thinking", "thinking"], ["reply", "reply:0"], ["tool", "tool:open"], ["tool", "tool:open"], ["tool", "tool"],
-    ["plan", "plan"], ["notice", "notice"], ["subagent", "subagent"], ["task", "task"],
+    ["notice", "notice"], ["subagent", "subagent"], ["task", "task"],
   ])
 })
 

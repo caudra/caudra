@@ -17,7 +17,6 @@ import { Thinking } from "@/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "@/chat/show-more"
 import { ChildControls } from "@/chat/subagent-card"
-import { OutputBody } from "@/chat/tools/bodies/output"
 import { WorkGroup } from "@/chat/tools/group"
 import { Qualifier, StateSlot } from "@/chat/tools/header"
 import { STATE_LABELS } from "@/chat/tools/model"
@@ -204,12 +203,6 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
         <p className="border-y py-2 text-center text-xs text-muted-foreground" role="status">
           {item.complete ? "Context compacted" : "Compacting context…"}
         </p>
-      )
-    case "plan":
-      return (
-        <div data-testid="plan">
-          <OutputBody output={{ TodoList: item.entries }} scope={item.key} />
-        </div>
       )
     case "subagent":
       return <VendorCard subagent={item.subagent} />

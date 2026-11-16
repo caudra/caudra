@@ -25,7 +25,7 @@
 .timeline-row[data-kind="reply"] {
   padding-top: 0.875rem;
 }
-.timeline-row:is([data-kind="notice"], [data-kind="ask"], [data-kind="compaction"], [data-kind="plan"], [data-kind="task"], [data-kind="subagent"]) {
+.timeline-row:is([data-kind="notice"], [data-kind="ask"], [data-kind="compaction"], [data-kind="task"], [data-kind="subagent"]) {
   padding-top: 0.5rem;
 }
 [data-density="compact"] .timeline-row[data-kind="prompt"]:not([data-row-index="0"]) {

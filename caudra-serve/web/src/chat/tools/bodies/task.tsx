@@ -1,29 +1,18 @@
 import { formatElapsed } from "@/chat/clock"
 import { Markdown } from "@/chat/markdown"
 import { ChildControls } from "@/chat/subagent-card"
+import { TodoRow } from "@/chat/todos/row"
 import { JsonTree } from "@/chat/tools/bodies/json-tree"
 import { Details, Entries, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
 import { Badge } from "@/components/ui/badge"
 import { TaskLink } from "@/orchestration/task-link"
 
-const TODO_MARKS = {
-  completed: "✓",
-  in_progress: "◐",
-  pending: "○",
-  cancelled: "○",
-} as const
 const ACTIVE_TASKS = new Set(["queued", "running", "cancelling"])
 
 export function TodoBody({ value }: BodyProps<OutputOf<"TodoList">>) {
   return (
-    <Entries entries={value} list="ol" className="flex flex-col gap-2">
-      {(todo, index) => (
-        <li key={index} data-status={todo.status} className="flex gap-2">
-          <span aria-label={todo.status}>{TODO_MARKS[todo.status]}</span>
-          <span className={todo.status === "completed" || todo.status === "cancelled" ? "text-muted-foreground line-through" : ""}>{todo.content}</span>
-          <span className="ml-auto text-muted-foreground">{todo.priority}</span>
-        </li>
-      )}
+    <Entries entries={value} list="ol" className="flex flex-col gap-1">
+      {(todo, index) => <TodoRow key={index} todo={todo} />}
     </Entries>
   )
 }

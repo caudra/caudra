@@ -121,7 +121,6 @@ export interface NoticeItem {
 export type TimelineEventItem =
   | { type: "usage"; key: string; event: Extract<StructuredEvent, { type: "turnUsage" }> }
   | { type: "compaction"; key: string; complete: boolean }
-  | { type: "plan"; key: string; entries: PlanEntry[] }
   /** `answer` says what this page answered, where it answered. */
   | { type: "ask"; key: string; ask: Ask; settled: boolean; answer?: string }
   /** A Vendor child's card, `anchored` while the call that started it shows and draws it, so it takes no row. */

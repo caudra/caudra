@@ -1,5 +1,5 @@
 import { EllipsisVerticalIcon, MessageSquareIcon, SlidersHorizontalIcon, SquareTerminalIcon } from "lucide-react"
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
 
 import { BTW_FEATURE } from "@/acp/btw"
 import type { EditRequest } from "@/acp/changes"
@@ -14,6 +14,8 @@ import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
+import { NO_TODOS, todosOf } from "@/chat/todos/model"
+import { TodoPanel } from "@/chat/todos/panel"
 import { SESSION_CONTROLS, SessionControls, SessionControlsPanel } from "@/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "@/chat/turn/footer"
@@ -275,6 +277,8 @@ function Session({ session }: { session: ChatSession }) {
   // closes. Hiding the parent instead would leave its buttons unfocusable for
   // a frame after, while their visibility transitions back.
   const covered = child !== null && mode === "inplace"
+  const todoPanel = useId()
+  const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
     <fieldset disabled={!writable} className="contents">
       <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
@@ -311,6 +315,7 @@ function Session({ session }: { session: ChatSession }) {
             <ServicesContext value={services}>
               <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
             </ServicesContext>
+            <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">
               {session.readiness === "held" && session.blockedBy !== null && (
                 <HeldBanner session={session} holder={session.blockedBy} />
@@ -325,7 +330,7 @@ function Session({ session }: { session: ChatSession }) {
               )}
               {!seatInChild && seat}
             </div>
-            <StatusStrip session={session} />
+            <StatusStrip session={session} todoPanel={todoPanel} todos={todos} />
             <Composer session={session} ready={ready} />
           </div>
           {mode !== "sheet" && childView}

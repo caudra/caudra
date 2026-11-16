@@ -338,7 +338,6 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
         }
         case "plan":
           session.plan = update.entries
-          put(draft, { type: "plan", key: `plan:${session.turn?.promptId ?? "session"}`, entries: update.entries })
           return
         case "config_option_update":
           session.configOptions = update.configOptions

@@ -1,6 +1,7 @@
 import { cn } from "cn"
 import { LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 
+import { doneCount, todosOf } from "@/chat/todos/model"
 import { formatTokens } from "@/chat/turn/facts"
 import { useNow } from "@/hooks/use-now"
 import { nodeOf } from "@/lib/node"
@@ -28,13 +29,13 @@ export function planProgress(done: number, total: number): string {
 export function RailCard({ session, pill }: { session: ListedSession; pill: Attention | null }) {
   const now = useNow()
   const status = useSessionStatus(session.id)
-  const plan = useApp((state) => state.sessions[session.id]?.plan)
+  const plan = useApp((state) => todosOf(state.sessions[session.id], null))
   const usage = useApp((state) => state.sessions[session.id]?.usage ?? null)
   const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
   const listed = status?.subagents.slice(0, CARD_SUBAGENTS) ?? []
   const more = status === undefined ? 0 : status.subagents.length - listed.length + status.more
   const shells = status?.shells ?? 0
-  const done = plan?.filter((entry) => entry.status === "completed").length ?? 0
+  const done = doneCount(plan)
   const updated = session.updatedAt && age(session.updatedAt, now)
   const title = useSessionLabel(session)
   return (
@@ -63,7 +64,7 @@ export function RailCard({ session, pill }: { session: ListedSession; pill: Atte
           {shellsLabel(shells)}
         </p>
       )}
-      {plan !== undefined && plan.length > 0 && (
+      {plan.length > 0 && (
         <p className="text-muted-foreground" data-testid="card-plan">
           {planProgress(done, plan.length)}
         </p>

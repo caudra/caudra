@@ -128,6 +128,25 @@ export const DRAFT_COMMAND = 'echo "alpha" && echo "beta gamma"'
 const DRAFT_CUTS = [18, 25, 35, 45]
 const DRAFT_ARGUMENTS = JSON.stringify({ command: DRAFT_COMMAND })
 const DRAFT_PARTS = [0, ...DRAFT_CUTS].map((from, at) => DRAFT_ARGUMENTS.slice(from, DRAFT_CUTS[at]))
+export const TODOS_PROMPT = "Keep a todo list for the browser todo check."
+export const TODOS_REPLY = "The todo list for the browser check is written."
+export const TODO_ITEMS = [
+  { content: "Read the parser", status: "completed", priority: "high" },
+  { content: "Fix the bug", status: "in_progress", priority: "high" },
+  { content: "Run the tests", status: "pending", priority: "medium" },
+] as const
+const TODOS_ARGUMENTS = JSON.stringify({ todos: TODO_ITEMS })
+/** Where the model pauses while it writes the list: after its first item. */
+const TODOS_CUT = TODOS_ARGUMENTS.indexOf("}") + 1
+export const TODOS_PARENT_PROMPT = "Start a child that keeps its own todo list."
+export const TODOS_PARENT_REPLY = "The child kept its own todo list."
+export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
+export const TODOS_CHILD_LABEL = "Plan the fix"
+const TODOS_CHILD_REPLY = "The child's todo list is written."
+export const TODOS_CHILD_ITEMS = [
+  { content: "Find the callers", status: "in_progress", priority: "high" },
+  { content: "Map the callees", status: "pending", priority: "medium" },
+] as const
 /** What the card shows of the command once each of its parts arrived. */
 export const DRAFT_SHOWN = ["echo ", 'echo "alpha', 'echo "alpha" && echo ', 'echo "alpha" && echo "beta gam', DRAFT_COMMAND]
 export const BTW_QUESTION = "Which files did the scripted turn write?"
@@ -267,6 +286,9 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
   { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
+  { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
+  { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
+  { prompt: TODOS_CHILD_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_CHILD_ITEMS } } }, { text: TODOS_CHILD_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
   { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },

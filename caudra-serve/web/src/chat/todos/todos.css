@@ -1,0 +1,81 @@
+.todo-row {
+  --todo-mark: var(--muted-foreground);
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 0.5rem;
+  line-height: 1.25rem;
+}
+.todo-row[data-status="completed"] {
+  --todo-mark: var(--git-added);
+}
+.todo-row[data-status="in_progress"] {
+  --todo-mark: var(--tool-warning);
+}
+.todo-mark {
+  flex: none;
+  width: 0.875rem;
+  height: 1.25rem;
+  color: var(--todo-mark);
+}
+.todo-text {
+  min-width: 0;
+}
+.todo-row:is([data-status="completed"], [data-status="cancelled"]) .todo-text {
+  color: var(--muted-foreground);
+}
+.todo-row[data-status="cancelled"] .todo-text {
+  text-decoration: line-through;
+}
+.todo-row[data-status="in_progress"] .todo-text {
+  font-weight: 500;
+}
+
+.todo-dock {
+  width: 100%;
+  flex: none;
+  padding: 0 1rem 0.5rem;
+}
+.todo-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  padding: 0.25rem 0.25rem 0.375rem 0.75rem;
+  border-inline-start: 2px solid var(--border);
+  font-size: 0.8125rem;
+}
+.todo-panel-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+}
+.todo-panel-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-list {
+  position: relative;
+  max-height: calc(var(--todo-rows) * 1.25rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.todo-panel .todo-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-sheet {
+  gap: 0.5rem;
+  padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom));
+}
+.todo-sheet .todo-list {
+  max-height: 60dvh;
+}
