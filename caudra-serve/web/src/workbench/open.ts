@@ -1,6 +1,6 @@
 import { toast } from "sonner"
 
-import { chatTabId, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
+import { chatTabId, worktreeRef, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { usePanel } from "@/router"
@@ -27,7 +27,7 @@ export function onMiddleClick(open: (intent: OpenIntent) => void): (event: Gestu
   return event => { if (event.button === MIDDLE_BUTTON) open(openIntent(event, true)) }
 }
 
-/** Opens files, diffs, merges, commits and the commit graph in tabs. A phone
+/** Opens files, diffs, merges, commits, the commit graph and the board in tabs. A phone
  * shows the tabs, which its panels cover. Opened from tab `source`, they open
  * where `source` stays in sight, except on a phone, which shows one tab and
  * never splits. */
@@ -39,6 +39,7 @@ export function useOpenInTab(source?: TabId) {
   const openGraph = useApp(state => state.openGraph)
   const openCommit = useApp(state => state.openCommit)
   const openMerge = useApp(state => state.openMerge)
+  const openCenterTab = useApp(state => state.openCenterTab)
   const revealInFiles = useApp(state => state.revealInFiles)
   const where: Placing = phone ? { side: false } : source === undefined ? {} : { source }
   const show = () => { if (phone) setPanel("chat") }
@@ -50,6 +51,7 @@ export function useOpenInTab(source?: TabId) {
     revealFolder: (worktree: WorktreeRef, path: string) => { revealInFiles(worktree, path); setPanel("files") },
     diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, { ...options, ...where }); show() },
     graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
+    board: (worktree: WorktreeRef) => { openCenterTab({ kind: "board", ...worktreeRef(worktree) }, { focus: true }); show() },
     commit: (worktree: WorktreeRef, id: string, intent?: OpenIntent) => { openCommit(worktree, id, { ...intent, ...where }); show() },
     merge: (worktree: WorktreeRef, path: string, conflict?: number) => { openMerge(worktree, path, conflict); show() },
   }

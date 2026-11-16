@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import {
+  BOARD_EVENT,
   BROWSER_EVENT,
   INFO_EVENT,
   NODE_EVENT,
@@ -46,6 +47,7 @@ test.each([
   [INFO_EVENT, INFO, { kind: INFO_EVENT, info: INFO }],
   [PROJECTS_EVENT, { node: SELF_NODE, tree: [PROJECT] }, { kind: PROJECTS_EVENT, node: SELF_NODE, tree: [PROJECT] }],
   [SESSIONS_EVENT, { node: SELF_NODE, clock: 7 }, { kind: SESSIONS_EVENT, node: SELF_NODE, clock: 7 }],
+  [BOARD_EVENT, { node: SELF_NODE, repository: PROJECT.root, clock: 3 }, { kind: BOARD_EVENT, node: SELF_NODE, repository: PROJECT.root, clock: 3 }],
   [TERMINALS_EVENT, { node: SELF_NODE, terminals: [TERMINAL] }, { kind: TERMINALS_EVENT, node: SELF_NODE, terminals: [TERMINAL] }],
   [BROWSER_EVENT, NEWS, { kind: BROWSER_EVENT, browser: NEWS }],
 ])("a %s event is told", (name, data, told) => {

@@ -1,0 +1,127 @@
+import { useState } from "react"
+import { XIcon } from "lucide-react"
+
+import { Markdown } from "@/chat/markdown"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Textarea } from "@/components/ui/textarea"
+import { useFocusReturn } from "@/hooks/use-focus-return"
+import { errorMessage } from "@/workbench/model"
+import { staleCard, type Board, type BoardApi, type BoardCard, type BoardLane } from "./api"
+import { LabelChip } from "./lane"
+import { withLabel } from "./model"
+
+type Draft = { title: string; description: string; labels: string[]; lane: string }
+
+function draftOf(card: BoardCard): Draft {
+  return { title: card.title, description: card.description, labels: card.labels, lane: card.lane }
+}
+
+type CardDialogProps = {
+  card: BoardCard
+  lanes: BoardLane[]
+  api: BoardApi
+  /** Shows the board a change answered. */
+  apply: (board: Board) => void
+  remove: (card: BoardCard) => void
+  close: () => void
+}
+
+/** Edits a card. An edit refused because the card changed meanwhile keeps the
+ * draft and shows the newer card, to take theirs or save over it. */
+export function CardDialog({ card, lanes, api, apply, remove, close }: CardDialogProps) {
+  const [base, setBase] = useState(card)
+  const [draft, setDraft] = useState(() => draftOf(card))
+  const [newer, setNewer] = useState<BoardCard | null>(null)
+  const [label, setLabel] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const returnFocus = useFocusReturn(true)
+  const archived = base.archivedAt !== null
+  const edit = (fields: Partial<Draft>) => setDraft(current => ({ ...current, ...fields }))
+  const run = (change: () => Promise<Board>) => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    change().then(board => { apply(board); close() }, (failure: unknown) => {
+      const current = staleCard(failure)
+      if (current) setNewer(current)
+      else setError(errorMessage(failure))
+    }).finally(() => setBusy(false))
+  }
+  const save = (against: BoardCard) => run(async () => {
+    const board = await api.updateCard(card.id, against.revision, { title: draft.title, description: draft.description, labels: withLabel(draft.labels, label) })
+    return draft.lane === against.lane ? board : api.moveCard(card.id, draft.lane, {})
+  })
+  const takeTheirs = (current: BoardCard) => { setBase(current); setDraft(draftOf(current)); setNewer(null) }
+  const keepMine = (current: BoardCard) => { setBase(current); setNewer(null); save(current) }
+  const addLabel = () => { edit({ labels: withLabel(draft.labels, label) }); setLabel("") }
+
+  return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
+    <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" onCloseAutoFocus={returnFocus}>
+      <form className="space-y-4" onSubmit={event => { event.preventDefault(); save(base) }}>
+        <DialogHeader>
+          <DialogTitle>Edit card</DialogTitle>
+          <DialogDescription>{archived ? "Archived. Unarchive it to show it on the board again." : "Changes show on the board when you save."}</DialogDescription>
+        </DialogHeader>
+        {newer && <div role="alert" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+          <p>This card changed since you opened it. Your draft is kept. The newer version:</p>
+          <div className="space-y-1 rounded border bg-background p-2">
+            <p className="font-medium break-words">{newer.title}</p>
+            {newer.labels.length > 0 && <p className="flex flex-wrap gap-1">{newer.labels.map(item => <LabelChip key={item} label={item} />)}</p>}
+            {newer.description && <p className="line-clamp-4 whitespace-pre-wrap break-words text-muted-foreground">{newer.description}</p>}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => takeTheirs(newer)}>Use theirs</Button>
+            <Button type="button" size="sm" disabled={busy} onClick={() => keepMine(newer)}>Keep mine</Button>
+          </div>
+        </div>}
+        <Input aria-label="Title" value={draft.title} required disabled={busy} onChange={event => edit({ title: event.target.value })} />
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-1" role="list" aria-label="Labels">
+            {draft.labels.map(item => <span role="listitem" key={item} className="inline-flex items-center">
+              <LabelChip label={item} className="pr-0.5" />
+              <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove label ${item}`} disabled={busy} onClick={() => edit({ labels: draft.labels.filter(other => other !== item) })}><XIcon /></Button>
+            </span>)}
+          </div>
+          <Input aria-label="Add label" placeholder="Add a label, then Enter" value={label} disabled={busy} className="h-8 text-sm"
+            onChange={event => setLabel(event.target.value)}
+            onKeyDown={event => {
+              if ((event.key === "Enter" || event.key === ",") && !event.nativeEvent.isComposing && label.trim()) { event.preventDefault(); addLabel() }
+            }} />
+        </div>
+        <Select value={draft.lane} disabled={busy} onValueChange={lane => edit({ lane })}>
+          <SelectTrigger aria-label="Lane" className="w-full"><SelectValue /></SelectTrigger>
+          <SelectContent>{lanes.map(lane => <SelectItem key={lane.id} value={lane.id}>{lane.name}</SelectItem>)}</SelectContent>
+        </Select>
+        <Tabs defaultValue="edit">
+          <TabsList aria-label="Description">
+            <TabsTrigger value="edit">Edit</TabsTrigger>
+            <TabsTrigger value="preview">Preview</TabsTrigger>
+          </TabsList>
+          <TabsContent value="edit">
+            <Textarea aria-label="Description" placeholder="Describe the work in Markdown" value={draft.description} disabled={busy} className="min-h-40 text-sm"
+              onChange={event => edit({ description: event.target.value })} />
+          </TabsContent>
+          <TabsContent value="preview" className="min-h-40 rounded-md border p-3" data-testid="card-preview">
+            {draft.description.trim() ? <Markdown text={draft.description} density="document" /> : <p className="text-sm text-muted-foreground">Nothing to preview.</p>}
+          </TabsContent>
+        </Tabs>
+        {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
+        <DialogFooter className="gap-2 sm:justify-between">
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={() => run(() => api.updateCard(card.id, base.revision, { archived: !archived }))}>{archived ? "Unarchive" : "Archive"}</Button>
+            <Button type="button" variant="outline" className="min-h-11 text-destructive sm:min-h-9" disabled={busy} onClick={() => remove(base)}>Delete…</Button>
+          </div>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={close}>Cancel</Button>
+            <Button type="submit" className="min-h-11 sm:min-h-9" disabled={busy || !draft.title.trim()}>{busy ? "Saving…" : "Save"}</Button>
+          </div>
+        </DialogFooter>
+      </form>
+    </DialogContent>
+  </Dialog>
+}

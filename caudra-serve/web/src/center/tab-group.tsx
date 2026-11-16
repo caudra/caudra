@@ -7,6 +7,7 @@ import {
   GitGraphIcon,
   GitPullRequestIcon,
   GlobeIcon,
+  KanbanIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
   MessageSquarePlusIcon,
@@ -86,6 +87,7 @@ export const UNSAVED = "Unsaved changes"
 const ALL_PROJECTS = "All projects"
 const NEW_BROWSER_TAB = "New tab"
 const GRAPH = "Graph"
+const BOARD = "Board"
 const ZONE_CLASS: Record<DropZone, string> = {
   left: "inset-y-0 left-0 w-1/2",
   right: "inset-y-0 right-0 w-1/2",
@@ -284,6 +286,10 @@ export function useTabFace(tab: CenterTab): TabFace {
     case "graph": {
       const name = worktreeName ?? GRAPH
       return { icon: <GitGraphIcon aria-hidden />, label: name, title: `Graph of ${name}`, data: { "data-testid": "graph-tab" }, heading: GRAPH, place: [worktreeName] }
+    }
+    case "board": {
+      const name = worktreeName ?? BOARD
+      return { icon: <KanbanIcon aria-hidden />, label: name, title: `Board of ${name}`, data: { "data-testid": "board-tab" }, heading: BOARD, place: [worktreeName] }
     }
     case "commit": {
       const short = tab.id.slice(0, SHORT_HASH)

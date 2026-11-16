@@ -52,7 +52,8 @@ import { issueConnections } from "@/integrations/issues/model"
 import { useOpenPullRequests } from "@/integrations/change-requests/open"
 import { searchNoun } from "@/integrations/change-requests/search-model"
 import { sameHost } from "@/integrations/connection"
-import { useWorktree } from "@/workbench/use-worktree"
+import { useOpenInTab } from "@/workbench/open"
+import { useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
 import { CHANGE_LANGUAGE } from "@/workbench/language-names"
 import { useWordWrap } from "@/workbench/word-wrap-setting"
 import { useLeaveGuard } from "@/components/leave-guard"
@@ -88,6 +89,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "issues" | null>(null)
   const worktree = useWorktree()
   const openPullRequests = useOpenPullRequests()
+  const openInTab = useOpenInTab()
   const { data: integrations } = useIntegrations()
   const requestsNoun = searchNoun((integrations?.connections ?? []).filter(connection => !worktree?.remote || sameHost(connection.host, worktree.remote.host)).flatMap(connection => {
     const descriptor = integrations?.integrations.find(descriptor => descriptor.id === connection.integration)
@@ -301,6 +303,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
               ...chatActions,
               ...settingsActions(shell, online),
+              ...(online && worktree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(worktree)) }] : []),
               ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
               ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
             ]}

@@ -27,6 +27,7 @@ const LanguagePicker = lazy(() => import("@/workbench/language-picker"))
 const SaveAsDialog = lazy(() => import("@/workbench/save-as-dialog"))
 const DiffTab = lazy(() => import("@/workbench/diff-tab"))
 const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
+const BoardTab = lazy(() => import("@/board/board-tab"))
 const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
 const MergeTab = lazy(() => import("@/merge/merge-tab"))
 const ChangeRequestTab = lazy(() => import("@/integrations/change-requests/tab"))
@@ -165,6 +166,12 @@ function TabContent({ id }: { id: TabId }) {
       return (
         <Suspense fallback={<p className={LOADING}>Loading graph…</p>}>
           <GraphTab id={id} tab={tab} />
+        </Suspense>
+      )
+    case "board":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading board…</p>}>
+          <BoardTab id={id} tab={tab} />
         </Suspense>
       )
     case "commit":

@@ -1,3 +1,4 @@
+mod board;
 mod caudra;
 mod conflict;
 mod diffs;
@@ -257,6 +258,33 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/status", get(git::status))
         .route("/worktrees/{id}/git/graph", get(git::graph))
         .route("/worktrees/{id}/git/origins", get(git::origins))
+        .route("/worktrees/{id}/board", get(board::board))
+        .route(
+            "/worktrees/{id}/board/lane/create",
+            post(board::create_lane),
+        )
+        .route(
+            "/worktrees/{id}/board/lane/update",
+            post(board::update_lane),
+        )
+        .route("/worktrees/{id}/board/lane/move", post(board::move_lane))
+        .route(
+            "/worktrees/{id}/board/lane/delete",
+            post(board::delete_lane),
+        )
+        .route(
+            "/worktrees/{id}/board/card/create",
+            post(board::create_card),
+        )
+        .route(
+            "/worktrees/{id}/board/card/update",
+            post(board::update_card),
+        )
+        .route("/worktrees/{id}/board/card/move", post(board::move_card))
+        .route(
+            "/worktrees/{id}/board/card/delete",
+            post(board::delete_card),
+        )
         .route("/worktrees/{id}/git/refs", get(git::refs))
         .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))
