@@ -325,16 +325,16 @@ function OrganizedSessions() {
             <Rows items={organized.pinned} />
           </section>
         )}
+        {organized.working.length > 0 && (
+          <Shelf name="working" label={WORKING} count={organized.working.length}>
+            <Rows items={organized.working} />
+          </Shelf>
+        )}
         {organized.recent.length > 0 && (
           <section aria-label={RECENT} data-section="recent">
             <h3 className={HEADING}>{RECENT}</h3>
             <Rows items={organized.recent} />
           </section>
-        )}
-        {organized.working.length > 0 && (
-          <Shelf name="working" label={WORKING} count={organized.working.length}>
-            <Rows items={organized.working} />
-          </Shelf>
         )}
       </div>
     </SelectionContext.Provider>
