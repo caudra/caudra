@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::super::board::{BOTH_PLACES, NO_LANE_CHANGE};
-use super::{Fixture, GIT_DIR, MODEL, ORIGIN_CWD, TranscriptMessage};
+use super::{
+    Fixture, GIT_DIR, MODEL, ORIGIN_CWD, SECOND, TWO_LINES, TranscriptMessage, spool_made,
+};
 
 const BOARD: &str = "board";
 const CREATE_LANE: &str = "board/lane/create";
@@ -19,6 +21,13 @@ const CREATE_CARD: &str = "board/card/create";
 const UPDATE_CARD: &str = "board/card/update";
 const MOVE_CARD: &str = "board/card/move";
 const DELETE_CARD: &str = "board/card/delete";
+const LINK_SESSION: &str = "board/card/link";
+const UNLINK_SESSION: &str = "board/card/unlink";
+const ADD_REF: &str = "board/card/ref/add";
+const REMOVE_REF: &str = "board/card/ref/remove";
+const CARD_COMMITS: &str = "board/card/commits";
+const SESSION_CARDS: &str = "board/session";
+const COMMIT_CARDS: &str = "board/commit";
 const BACKLOG: &str = "Backlog";
 const TODO: &str = "Todo";
 const REVIEW: &str = "Review";
@@ -43,6 +52,14 @@ const NOT_FOUND: &str = "not_found";
 const INVALID: &str = "invalid";
 const LANE_NOT_EMPTY: &str = "lane_not_empty";
 const MANUAL: &str = "manual";
+const LAUNCHED: &str = "launched";
+const SESSION_TITLE: &str = "Fix the upload retries";
+const BRANCH: &str = "branch";
+const CHANGE_REQUEST: &str = "change_request";
+const COMMIT: &str = "commit";
+const BRANCH_NAME: &str = "feature/uploads";
+const CHANGE_REQUEST_URL: &str = "https://example.com/team/repo/pull/7";
+const SHORT_COMMIT: &str = "abc1234";
 
 fn lanes(board: &Value) -> Vec<(&str, bool)> {
     board["lanes"]
@@ -259,4 +276,137 @@ fn cards_list_only_the_linked_sessions_this_node_shows(_: ()) {
     assert_eq!(sessions[0]["session"], json!(shown));
     assert_eq!(sessions[0]["how"], MANUAL);
     assert!(sessions[0]["linkedAt"].is_u64());
+}
+
+fn card_id(board: &Value, title: &str) -> String {
+    card(board, title)["id"].as_str().unwrap().to_owned()
+}
+
+#[test_case(false, MANUAL; "manual")]
+#[test_case(true, LAUNCHED; "launched")]
+fn a_shown_session_is_linked_with_its_title_and_unlinked(launched: bool, how: &str) {
+    let fixture = Fixture::new();
+    let created = card_id(&fixture.ok(CREATE_CARD, json!({"title": TITLE})), TITLE);
+    let mut database = SessionDatabase::open_state(&fixture.server.state_dir).unwrap();
+    let mut session = Session::<TranscriptMessage, Value, Value>::new(MODEL, ORIGIN_CWD);
+    session.title = SESSION_TITLE.to_owned();
+    database.save(&session, None).unwrap();
+
+    let board = fixture.ok(
+        LINK_SESSION,
+        json!({"card": created, "session": session.id, "launched": launched}),
+    );
+
+    let link = &card(&board, TITLE)["sessions"][0];
+    assert_eq!(link["session"], json!(session.id));
+    assert_eq!(link["how"], how);
+    assert_eq!(link["title"], SESSION_TITLE);
+    assert_eq!(link["cwd"], ORIGIN_CWD);
+    let board = fixture.ok(
+        UNLINK_SESSION,
+        json!({"card": created, "session": session.id}),
+    );
+    assert_eq!(card(&board, TITLE)["sessions"], json!([]));
+}
+
+#[test_case(true; "hidden")]
+#[test_case(false; "unsaved")]
+fn linking_a_session_this_node_does_not_show_is_refused(saved: bool) {
+    let fixture = Fixture::new();
+    let created = card_id(&fixture.ok(CREATE_CARD, json!({"title": TITLE})), TITLE);
+    let session = Session::<TranscriptMessage, Value, Value>::new(MODEL, ORIGIN_CWD);
+    if saved {
+        let mut database = SessionDatabase::open_state(&fixture.server.state_dir).unwrap();
+        database.save(&session, None).unwrap();
+    }
+    let _private = saved.then(|| {
+        SessionLease::acquire_private(&fixture.server.state_dir, session.id, true).unwrap()
+    });
+
+    refused(
+        &fixture,
+        LINK_SESSION,
+        json!({"card": created, "session": session.id}),
+        StatusCode::NOT_FOUND,
+        NOT_FOUND,
+    );
+}
+
+#[test_case((); "refs")]
+fn refs_are_added_once_and_removed(_: ()) {
+    let fixture = Fixture::new();
+    let created = card_id(&fixture.ok(CREATE_CARD, json!({"title": TITLE})), TITLE);
+    let commit = fixture.head();
+    for (kind, value) in [
+        (BRANCH, BRANCH_NAME),
+        (CHANGE_REQUEST, CHANGE_REQUEST_URL),
+        (COMMIT, commit.as_str()),
+        (BRANCH, BRANCH_NAME),
+    ] {
+        fixture.ok(
+            ADD_REF,
+            json!({"card": created, "kind": kind, "value": value}),
+        );
+    }
+    refused(
+        &fixture,
+        ADD_REF,
+        json!({"card": created, "kind": COMMIT, "value": SHORT_COMMIT}),
+        StatusCode::BAD_REQUEST,
+        INVALID,
+    );
+
+    let board = fixture.ok(
+        REMOVE_REF,
+        json!({"card": created, "kind": BRANCH, "value": BRANCH_NAME}),
+    );
+
+    assert_eq!(
+        card(&board, TITLE)["refs"],
+        json!([
+            {"kind": CHANGE_REQUEST, "value": CHANGE_REQUEST_URL},
+            {"kind": COMMIT, "value": commit},
+        ])
+    );
+}
+
+#[test_case(false; "shown")]
+#[test_case(true; "hidden")]
+fn cards_and_commits_name_each_other_through_sessions_and_pins(hidden: bool) {
+    let fixture = Fixture::new();
+    let made = fixture.commit_file(TWO_LINES, SECOND);
+    let maker = spool_made(&fixture, &made);
+    fixture.ok(CREATE_CARD, json!({"title": TITLE}));
+    let board = fixture.ok(CREATE_CARD, json!({"title": OTHER_TITLE}));
+    let [linked, pinning] = [TITLE, OTHER_TITLE].map(|title| card_id(&board, title));
+    fixture.ok(LINK_SESSION, json!({"card": linked, "session": maker.id}));
+    fixture.ok(
+        ADD_REF,
+        json!({"card": pinning, "kind": COMMIT, "value": made}),
+    );
+    let _private = hidden
+        .then(|| SessionLease::acquire_private(&fixture.server.state_dir, maker.id, true).unwrap());
+
+    let commits = fixture.json(&format!("{CARD_COMMITS}?card={linked}"))["commits"].clone();
+    let cards = fixture.json(&format!("{COMMIT_CARDS}?commit={made}"));
+
+    let pinned = json!({"id": pinning, "title": OTHER_TITLE, "pinned": true});
+    if hidden {
+        assert_eq!(commits, json!([]));
+        assert_eq!(cards["cards"], json!([pinned]));
+    } else {
+        assert_eq!(
+            commits,
+            json!([{"commit": made, "session": maker.id, "title": maker.title, "cwd": ORIGIN_CWD}])
+        );
+        let mut named = cards["cards"].as_array().unwrap().clone();
+        named.sort_by_key(|card| card["title"].as_str().unwrap().to_owned());
+        assert_eq!(named, [json!({"id": linked, "title": TITLE}), pinned]);
+        assert_eq!(
+            fixture.json(&format!("{SESSION_CARDS}?session={}", maker.id))["cards"],
+            json!([{"id": linked, "title": TITLE}])
+        );
+    }
+    assert_eq!(cards["repository"], board["repository"]);
+    assert!(cards["clock"].as_u64() > board["clock"].as_u64());
 }

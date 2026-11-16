@@ -1,5 +1,5 @@
-import { Fragment, useMemo, useRef, useState, type DragEvent } from "react"
-import { ArchiveIcon, ListFilterIcon, PlusIcon, TagIcon } from "lucide-react"
+import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { ActivityIcon, ArchiveIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
 import type { TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
@@ -10,39 +10,70 @@ import {
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useFocusReturn } from "@/hooks/use-focus-return"
-import { nodeOf, type NodeId } from "@/lib/node"
+import { usePhoneLayout } from "@/hooks/use-mobile"
+import { nodeOf } from "@/lib/node"
+import { usePanel } from "@/router"
+import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "@/workbench/dialogs"
+import type { HostedWorkbench } from "@/workbench/editors"
 import { HostedTab } from "@/workbench/hosted-tab"
-import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/workbench/model"
-import { boardApi, type Board, type BoardApi, type BoardLane } from "./api"
+import { worktreeRefOf } from "@/workbench/use-worktree"
+import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } from "./api"
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
-import { boardLabels, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardSessions, cardDraft, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { useBoard } from "./use-board"
 
 type BoardTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "board" }> }
 
 /** The personal board of the worktree's repository in a tab: lanes of cards, side by side. */
 export default function BoardTab({ id, tab }: BoardTabProps) {
-  return <HostedTab id={id} tab={tab}>{hosted => <BoardView client={hosted.client} node={nodeOf(tab)} />}</HostedTab>
+  return <HostedTab id={id} tab={tab}>{hosted => <BoardView id={id} hosted={hosted} />}</HostedTab>
 }
 
-function BoardView({ client, node }: { client: ReturnType<typeof workbenchClient>; node: NodeId }) {
+/** Whether the session `status` tells of works or waits on the reader now. */
+function useWorking(): (session: string) => boolean {
+  const statuses = useApp(state => state.statuses)
+  return session => {
+    const activity = activityOf(statuses[session])
+    return activity === "working" || activity === "waiting"
+  }
+}
+
+function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: HostedWorkbench }) {
   const api = useMemo(() => boardApi(client), [client])
-  const { board, error, apply, change } = useBoard(api, node)
+  const { board, error, apply, change } = useBoard(api, nodeOf(worktree))
+  const requested = useApp(state => state.boardCardRequests[id])
+  const tookCard = useApp(state => state.tookBoardCard)
+  const launchFromCard = useApp(state => state.launchFromCard)
+  const working = useWorking()
+  const phone = usePhoneLayout()
+  const { setPanel } = usePanel()
   const [filter, setFilter] = useState<BoardFilter>(NO_FILTER)
   const [opened, setOpened] = useState<string | null>(null)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const [deleting, setDeleting] = useState<BoardLane | null>(null)
   const [laneDropAt, setLaneDropAt] = useState<number | null>(null)
   const dragged = useRef<Dragged | null>(null)
+  const loaded = board !== null
+  useEffect(() => {
+    if (requested === undefined || !loaded) return
+    setOpened(requested)
+    tookCard(id)
+  }, [requested, loaded, tookCard, id])
   if (board === null) return <p className="wb-empty">{error ?? "Loading board…"}</p>
 
   const laneIds = board.lanes.map(lane => lane.id)
   const held = (lane: string) => board.cards.filter(card => card.lane === lane).length
+  const startSession = (card: BoardCard) => {
+    setOpened(null)
+    launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, cardDraft(card))
+    if (phone) setPanel("chat")
+  }
   const actions: BoardActions = {
     openCard: setOpened,
+    startSession,
     moveCard: (card, lane, place) => void change(() => api.moveCard(card, lane, place), movedCard(board, card, lane, place)),
     archiveCard: (card, archived) => void change(() => api.updateCard(card.id, card.revision, { archived })),
     deleteCard: card => setDialog({
@@ -92,14 +123,14 @@ function BoardView({ client, node }: { client: ReturnType<typeof workbenchClient
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setLaneDropAt(null) }}>
       {board.lanes.map((lane, index) => <Fragment key={lane.id}>
         {laneDropAt === index && <div aria-hidden className="w-0.5 shrink-0 self-stretch rounded bg-primary" />}
-        <LaneColumn lane={lane} lanes={board.lanes} cards={board.cards.filter(item => item.lane === lane.id && shows(filter, item))}
-          actions={actions} dragged={() => dragged.current} startDrag={startDrag} />
+        <LaneColumn lane={lane} lanes={board.lanes} cards={board.cards.filter(item => item.lane === lane.id && shows(filter, item, working))}
+          actions={actions} dragged={() => dragged.current} startDrag={startDrag} working={working} />
       </Fragment>)}
       {laneDropAt === board.lanes.length && <div aria-hidden className="w-0.5 shrink-0 self-stretch rounded bg-primary" />}
       <Button variant="outline" className="shrink-0" onClick={() => actions.addLane({})}><PlusIcon />Add lane</Button>
     </div>
-    {card && <CardDialog key={card.id} card={card} lanes={board.lanes} api={api} apply={apply}
-      remove={removed => { setOpened(null); actions.deleteCard(removed) }} close={() => setOpened(null)} />}
+    {card && <CardDialog key={card.id} card={card} board={board} api={api} client={client} tree={worktree} apply={apply}
+      remove={removed => { setOpened(null); actions.deleteCard(removed) }} start={startSession} close={() => setOpened(null)} />}
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
     {deleting && <DeleteLaneDialog key={deleting.id} lane={deleting} lanes={board.lanes} cards={held(deleting.id)} api={api} apply={apply} close={() => setDeleting(null)} />}
   </div>
@@ -127,11 +158,38 @@ function FilterBar({ board, filter, setFilter }: { board: Board; filter: BoardFi
             onCheckedChange={picked => toggle(label, picked)}>{label}</DropdownMenuCheckboxItem>)}
       </DropdownMenuContent>
     </DropdownMenu>
+    <SessionFilter board={board} filter={filter} setFilter={setFilter} />
+    <Button variant="ghost" size="xs" className="rounded-sm aria-pressed:bg-accent" aria-pressed={filter.working} onClick={() => setFilter({ ...filter, working: !filter.working })}>
+      <ActivityIcon />Working now
+    </Button>
     <Button variant="ghost" size="xs" className="rounded-sm aria-pressed:bg-accent" aria-pressed={filter.archived} onClick={() => setFilter({ ...filter, archived: !filter.archived })}>
       <ArchiveIcon />Show archived
     </Button>
     {filtering(filter) && <Button variant="ghost" size="xs" className="rounded-sm" onClick={() => setFilter(NO_FILTER)}>Clear filters</Button>}
   </div>
+}
+
+const UNTITLED = "Untitled session"
+
+/** Picks the session whose cards the board shows, among those linked to any card. */
+function SessionFilter({ board, filter, setFilter }: { board: Board; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+  const sessions = boardSessions(board.cards)
+  const picked = sessions.find(link => link.session === filter.session)
+  const label = picked ? picked.title || UNTITLED : null
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={label ? `Filter by session: ${label}` : "Filter by session"}>
+        <MessagesSquareIcon /><span className="truncate">{label ?? "Session"}</span>
+      </Button>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="start" className="max-h-80 w-64 overflow-y-auto">
+      {sessions.length === 0 ? <DropdownMenuItem disabled>No linked sessions yet</DropdownMenuItem>
+        : sessions.map(link => <DropdownMenuCheckboxItem key={link.session} checked={filter.session === link.session}
+          onCheckedChange={checked => setFilter({ ...filter, session: checked ? link.session : null })}>
+          <span className="truncate">{link.title || UNTITLED}</span>
+        </DropdownMenuCheckboxItem>)}
+    </DropdownMenuContent>
+  </DropdownMenu>
 }
 
 type DeleteLaneProps = { lane: BoardLane; lanes: BoardLane[]; cards: number; api: BoardApi; apply: (board: Board) => void; close: () => void }

@@ -18,6 +18,7 @@ const MENU_BUTTON = "opacity-0 group-hover:opacity-100 group-focus-within:opacit
 /** What a lane and its cards can ask the board to do. */
 export interface BoardActions {
   openCard: (card: string) => void
+  startSession: (card: BoardCard) => void
   moveCard: (card: string, lane: string, place: Place) => void
   archiveCard: (card: BoardCard, archived: boolean) => void
   deleteCard: (card: BoardCard) => void
@@ -41,6 +42,8 @@ type LaneProps = {
   actions: BoardActions
   dragged: () => Dragged | null
   startDrag: (event: DragEvent, item: Dragged) => void
+  /** Whether a linked session works now. */
+  working: (session: string) => boolean
 }
 
 /** The index among `elements` that a pointer at `position` along `axis` falls before. */
@@ -52,7 +55,7 @@ export function dropIndex(elements: Element[], position: number, axis: "x" | "y"
   return found < 0 ? elements.length : found
 }
 
-export function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag }: LaneProps) {
+export function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag, working }: LaneProps) {
   const [renaming, setRenaming] = useState(false)
   const [dropAt, setDropAt] = useState<number | null>(null)
   const ids = lanes.map(item => item.id)
@@ -116,7 +119,7 @@ export function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag }: 
     <ul aria-label={`${lane.name} cards`} className="flex min-h-12 flex-1 flex-col gap-1.5 overflow-y-auto p-2"
       onDragOver={over} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropAt(null) }} onDrop={drop}>
       {cards.map((card, index) => <CardItem key={card.id} card={card} lane={lane} lanes={lanes} up={stepPlace(cardIds, card.id, -1)} down={stepPlace(cardIds, card.id, 1)}
-        actions={actions} startDrag={startDrag} dropBefore={dropAt === index} />)}
+        actions={actions} startDrag={startDrag} dropBefore={dropAt === index} working={card.sessions.some(link => working(link.session))} />)}
       {dropAt === cards.length && <li aria-hidden className="h-0.5 shrink-0 rounded bg-primary" />}
     </ul>
     <AddCard lane={lane} create={title => actions.createCard(lane.id, title)} />
@@ -132,9 +135,11 @@ type CardProps = {
   actions: BoardActions
   startDrag: (event: DragEvent, item: Dragged) => void
   dropBefore: boolean
+  /** Whether a linked session works now. */
+  working: boolean
 }
 
-function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore }: CardProps) {
+function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore, working }: CardProps) {
   const archived = card.archivedAt !== null
   return <>
     {dropBefore && <li aria-hidden className="h-0.5 shrink-0 rounded bg-primary" />}
@@ -145,8 +150,8 @@ function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore 
         <span className="text-sm break-words">{card.title}</span>
         {(card.labels.length > 0 || card.sessions.length > 0 || archived) && <span className="flex flex-wrap items-center gap-1">
           {card.labels.map(label => <LabelChip key={label} label={label} />)}
-          {card.sessions.length > 0 && <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground" aria-label={`${card.sessions.length} linked sessions`}>
-            <MessagesSquareIcon aria-hidden className="size-3" />{card.sessions.length}
+          {card.sessions.length > 0 && <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground" aria-label={`${card.sessions.length} linked sessions${working ? ", working" : ""}`}>
+            <MessagesSquareIcon aria-hidden className={cn("size-3", working && "text-violet-600 dark:text-violet-400")} />{card.sessions.length}
           </span>}
           {archived && <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground"><ArchiveIcon aria-hidden className="size-3" />Archived</span>}
         </span>}
@@ -157,6 +162,7 @@ function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore 
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-48">
           <DropdownMenuItem onSelect={() => actions.openCard(card.id)}>Open</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => actions.startSession(card)}>Start session</DropdownMenuItem>
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>Move to lane</DropdownMenuSubTrigger>
             <DropdownMenuPortal>

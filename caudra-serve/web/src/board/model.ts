@@ -1,4 +1,5 @@
-import type { Board, BoardCard, Place } from "./api"
+import type { SessionStatus } from "@/events/stream"
+import type { Board, BoardCard, CardSession, Place } from "./api"
 
 /** Chip colours from the theme's chart palette, so labels read in light and dark themes. */
 export const LABEL_TONES = [
@@ -10,16 +11,22 @@ export const LABEL_TONES = [
 ] as const
 const FNV_OFFSET = 0x811c9dc5
 const FNV_PRIME = 0x01000193
+/** A change request's page on a forge: GitHub's `pull`, Gitea's and Forgejo's `pulls`, GitLab's `-/merge_requests`. */
+const CHANGE_REQUEST_URL = /^\/(.+?)\/(?:-\/merge_requests|pulls?)\/(\d+)\/?$/
+/** `owner/repo#12`, or `#12` in the worktree's own repository. */
+const CHANGE_REQUEST_SHORT = /^(?:([^\s#]+\/[^\s#]+))?#(\d+)$/
 
-/** Which cards a board shows. `session` keeps the cards linked to that session. */
+/** Which cards a board shows. `session` keeps the cards linked to that
+ * session, and `working` those linked to a session at work now. */
 export interface BoardFilter {
   query: string
   labels: string[]
   archived: boolean
   session: string | null
+  working: boolean
 }
 
-export const NO_FILTER: BoardFilter = { query: "", labels: [], archived: false, session: null }
+export const NO_FILTER: BoardFilter = { query: "", labels: [], archived: false, session: null, working: false }
 
 /** The tone of `label`, the same for the same text wherever it shows. */
 export function labelTone(label: string): (typeof LABEL_TONES)[number] {
@@ -30,17 +37,57 @@ export function labelTone(label: string): (typeof LABEL_TONES)[number] {
 
 /** Whether `filter` shows `card`: every word of its query in the title or
  * description, any of its labels, and archived cards only when asked. */
-export function shows(filter: BoardFilter, card: BoardCard): boolean {
+export function shows(filter: BoardFilter, card: BoardCard, working: (session: string) => boolean = () => false): boolean {
   if (card.archivedAt !== null && !filter.archived) return false
   if (filter.labels.length > 0 && !filter.labels.some(label => card.labels.includes(label))) return false
   if (filter.session !== null && !card.sessions.some(link => link.session === filter.session)) return false
+  if (filter.working && !card.sessions.some(link => working(link.session))) return false
   const text = `${card.title}\n${card.description}`.toLowerCase()
   return filter.query.toLowerCase().split(/\s+/).every(word => text.includes(word))
 }
 
 /** Whether `filter` hides any card. */
 export function filtering(filter: BoardFilter): boolean {
-  return filter.query.trim() !== "" || filter.labels.length > 0 || filter.archived !== NO_FILTER.archived || filter.session !== null
+  return filter.query.trim() !== "" || filter.labels.length > 0 || filter.archived !== NO_FILTER.archived || filter.session !== null || filter.working
+}
+
+/** What an open session does: works, waits on the reader, or rests. */
+export type Activity = "working" | "waiting" | "open"
+
+/** What the session `status` tells of does, or null where it is open nowhere. */
+export function activityOf(status: SessionStatus | undefined): Activity | null {
+  if (status === undefined || status.holder === null) return null
+  if (status.state === "working") return "working"
+  return typeof status.state === "object" && status.state !== null ? "waiting" : "open"
+}
+
+/** Every session linked to a card on the board, once each, in the order first linked. */
+export function boardSessions(cards: BoardCard[]): CardSession[] {
+  const seen = new Map<string, CardSession>()
+  for (const link of cards.flatMap(card => card.sessions).sort((a, b) => a.linkedAt - b.linkedAt)) if (!seen.has(link.session)) seen.set(link.session, link)
+  return [...seen.values()]
+}
+
+/** What a session started from `card` is first asked: its title, then its description. */
+export function cardDraft(card: Pick<BoardCard, "title" | "description">): string {
+  return [card.title.trim(), card.description.trim()].filter(Boolean).join("\n\n")
+}
+
+/** The change request `value` names, as a change-request tab opens it: a
+ * forge URL, or `owner/repo#12` and `#12` on `remote`, the worktree's own
+ * host and repository. Null when it names none. */
+export function changeRequestRef(value: string, remote?: { host: string; path: string } | null): { host: string; repo: string; number: number } | null {
+  const text = value.trim()
+  const short = CHANGE_REQUEST_SHORT.exec(text)
+  if (short) {
+    const repo = short[1] ?? remote?.path
+    return remote && repo ? { host: remote.host.toLowerCase(), repo, number: Number(short[2]) } : null
+  }
+  let url: URL
+  try { url = new URL(text) } catch { return null }
+  const page = CHANGE_REQUEST_URL.exec(url.pathname)
+  if (!/^https?:$/.test(url.protocol) || !page) return null
+  return { host: url.host.toLowerCase(), repo: page[1]!, number: Number(page[2]) }
 }
 
 /** Every label on the board, sorted. */

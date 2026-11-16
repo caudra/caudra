@@ -444,7 +444,7 @@ impl Operation {
                 let commits = database.card_commits(repository, id).map_err(runtime)?;
                 value["commits"] = commits
                     .iter()
-                    .map(|(commit, session)| json!({"commit": commit, "session": session}))
+                    .map(|(commit, origin)| json!({"commit": commit, "session": origin.session}))
                     .collect();
                 return Ok(value);
             }

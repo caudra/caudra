@@ -10,7 +10,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import { errorMessage } from "@/workbench/model"
-import { staleCard, type Board, type BoardApi, type BoardCard, type BoardLane } from "./api"
+import type { Worktree } from "@/projects/api"
+import type { workbenchClient } from "@/workbench/client"
+import { staleCard, type Board, type BoardApi, type BoardCard } from "./api"
+import { CardLinks } from "./card-links"
 import { LabelChip } from "./lane"
 import { withLabel } from "./model"
 
@@ -22,17 +25,21 @@ function draftOf(card: BoardCard): Draft {
 
 type CardDialogProps = {
   card: BoardCard
-  lanes: BoardLane[]
+  board: Board
   api: BoardApi
+  client: ReturnType<typeof workbenchClient>
+  tree: Worktree
   /** Shows the board a change answered. */
   apply: (board: Board) => void
   remove: (card: BoardCard) => void
+  start: (card: BoardCard) => void
   close: () => void
 }
 
 /** Edits a card. An edit refused because the card changed meanwhile keeps the
- * draft and shows the newer card, to take theirs or save over it. */
-export function CardDialog({ card, lanes, api, apply, remove, close }: CardDialogProps) {
+ * draft and shows the newer card, to take theirs or save over it. Links apply
+ * at once, apart from the draft. */
+export function CardDialog({ card, board, api, client, tree, apply, remove, start, close }: CardDialogProps) {
   const [base, setBase] = useState(card)
   const [draft, setDraft] = useState(() => draftOf(card))
   const [newer, setNewer] = useState<BoardCard | null>(null)
@@ -95,7 +102,7 @@ export function CardDialog({ card, lanes, api, apply, remove, close }: CardDialo
         </div>
         <Select value={draft.lane} disabled={busy} onValueChange={lane => edit({ lane })}>
           <SelectTrigger aria-label="Lane" className="w-full"><SelectValue /></SelectTrigger>
-          <SelectContent>{lanes.map(lane => <SelectItem key={lane.id} value={lane.id}>{lane.name}</SelectItem>)}</SelectContent>
+          <SelectContent>{board.lanes.map(lane => <SelectItem key={lane.id} value={lane.id}>{lane.name}</SelectItem>)}</SelectContent>
         </Select>
         <Tabs defaultValue="edit">
           <TabsList aria-label="Description">
@@ -110,6 +117,7 @@ export function CardDialog({ card, lanes, api, apply, remove, close }: CardDialo
             {draft.description.trim() ? <Markdown text={draft.description} density="document" /> : <p className="text-sm text-muted-foreground">Nothing to preview.</p>}
           </TabsContent>
         </Tabs>
+        <CardLinks card={card} clock={board.clock} api={api} client={client} tree={tree} apply={apply} start={() => start(card)} close={close} />
         {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
         <DialogFooter className="gap-2 sm:justify-between">
           <div className="flex gap-2">

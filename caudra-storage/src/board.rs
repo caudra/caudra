@@ -17,6 +17,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
+use crate::commit_origins::CommitOrigin;
 use crate::id::CaudraId;
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, id_from_row, to_i64,
@@ -107,22 +108,25 @@ const DELETE_CARD: &str = "DELETE FROM board_cards WHERE repository = ?1 AND id 
 /// The sessions and references of the cards a query selects, both keyed by
 /// that query's `?1`.
 const BOARD_EXTRAS: [&str; 2] = [
-    "SELECT link.card_id, link.session_id, link.how, link.linked_at \
+    "SELECT link.card_id, link.session_id, link.how, link.linked_at, session.title, session.cwd \
      FROM board_card_sessions AS link JOIN board_cards AS card ON card.id = link.card_id \
+     JOIN sessions AS session ON session.id = link.session_id \
      WHERE card.repository = ?1 ORDER BY link.linked_at, link.session_id",
     "SELECT card_ref.card_id, card_ref.kind, card_ref.value \
      FROM board_card_refs AS card_ref JOIN board_cards AS card ON card.id = card_ref.card_id \
      WHERE card.repository = ?1 ORDER BY card_ref.kind, card_ref.value",
 ];
 const CARD_EXTRAS: [&str; 2] = [
-    "SELECT card_id, session_id, how, linked_at \
-     FROM board_card_sessions WHERE card_id = ?1 ORDER BY linked_at, session_id",
+    "SELECT link.card_id, link.session_id, link.how, link.linked_at, session.title, session.cwd \
+     FROM board_card_sessions AS link JOIN sessions AS session ON session.id = link.session_id \
+     WHERE link.card_id = ?1 ORDER BY link.linked_at, link.session_id",
     "SELECT card_id, kind, value FROM board_card_refs WHERE card_id = ?1 ORDER BY kind, value",
 ];
 const SESSION_EXTRAS: [&str; 2] = [
-    "SELECT card_id, session_id, how, linked_at FROM board_card_sessions \
-     WHERE card_id IN (SELECT card_id FROM board_card_sessions WHERE session_id = ?1) \
-     ORDER BY linked_at, session_id",
+    "SELECT link.card_id, link.session_id, link.how, link.linked_at, session.title, session.cwd \
+     FROM board_card_sessions AS link JOIN sessions AS session ON session.id = link.session_id \
+     WHERE link.card_id IN (SELECT card_id FROM board_card_sessions WHERE session_id = ?1) \
+     ORDER BY link.linked_at, link.session_id",
     "SELECT card_id, kind, value FROM board_card_refs \
      WHERE card_id IN (SELECT card_id FROM board_card_sessions WHERE session_id = ?1) \
      ORDER BY kind, value",
@@ -137,11 +141,21 @@ const ADD_REF: &str = "INSERT INTO board_card_refs (card_id, kind, value) VALUES
 const REMOVE_REF: &str =
     "DELETE FROM board_card_refs WHERE card_id = ?1 AND kind = ?2 AND value = ?3";
 
-const CARD_COMMITS: &str = "SELECT origin.commit_id, origin.session_id \
+const CARD_COMMITS: &str = "SELECT origin.commit_id, origin.session_id, session.title, session.cwd \
      FROM board_card_sessions AS link \
      JOIN commit_origins AS origin ON origin.session_id = link.session_id \
+     JOIN sessions AS session ON session.id = origin.session_id \
      WHERE link.card_id = ?1 AND origin.repository = ?2 \
      ORDER BY origin.recorded_at DESC, origin.commit_id";
+const COMMIT_CARDS: &str = "SELECT card.id, card.title, NULL \
+     FROM board_card_refs AS card_ref JOIN board_cards AS card ON card.id = card_ref.card_id \
+     WHERE card.repository = ?1 AND card_ref.kind = ?3 AND card_ref.value = ?2 \
+     UNION ALL \
+     SELECT card.id, card.title, link.session_id \
+     FROM commit_origins AS origin \
+     JOIN board_card_sessions AS link ON link.session_id = origin.session_id \
+     JOIN board_cards AS card ON card.id = link.card_id \
+     WHERE origin.repository = ?1 AND origin.commit_id = ?2 AND card.repository = ?1";
 
 const LANE_SIBLINGS: Siblings = Siblings {
     position: "SELECT position FROM board_lanes WHERE repository = ?1 AND id = ?2",
@@ -259,11 +273,24 @@ pub struct BoardCard {
     pub refs: Vec<CardRef>,
 }
 
+/// A session linked to a card, with its title and directory as the session
+/// list knows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardSession {
     pub session: CaudraId,
     pub how: LinkKind,
     pub linked_at: u64,
+    pub title: String,
+    pub cwd: String,
+}
+
+/// A card that names a commit: one pinning it when `session` is `None`, else
+/// one linked to the session that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitCard {
+    pub card: CaudraId,
+    pub title: String,
+    pub session: Option<CaudraId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -738,13 +765,13 @@ impl SessionDatabase {
         Ok(cards)
     }
 
-    /// The commits the card's linked sessions made in the repository, as
-    /// `(commit, session)`, newest recorded first.
+    /// The commits the card's linked sessions made in the repository, each
+    /// with the session that made it, newest recorded first.
     pub fn card_commits(
         &self,
         repository: &Path,
         card: CaudraId,
-    ) -> Result<Vec<(String, CaudraId)>, BoardError> {
+    ) -> Result<Vec<(String, CommitOrigin)>, BoardError> {
         let repository = repository.to_string_lossy();
         let connection = self.connection();
         require_card(connection, &repository, card)?;
@@ -752,7 +779,45 @@ impl SessionDatabase {
             connection,
             CARD_COMMITS,
             params![card.as_bytes().as_slice(), repository],
-            |row| Ok((row.get(0)?, id_from_row(row, 1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    CommitOrigin {
+                        session: id_from_row(row, 1)?,
+                        title: row.get(2)?,
+                        cwd: row.get(3)?,
+                    },
+                ))
+            },
+        )?)
+    }
+
+    /// The repository's cards that pin `commit` or are linked to the session
+    /// that made it, a card once for each way.
+    pub fn commit_cards(
+        &self,
+        repository: &Path,
+        commit: &str,
+    ) -> Result<Vec<CommitCard>, BoardError> {
+        Ok(collect(
+            self.connection(),
+            COMMIT_CARDS,
+            params![
+                repository.to_string_lossy(),
+                commit,
+                RefKind::Commit.as_str()
+            ],
+            |row| {
+                Ok(CommitCard {
+                    card: id_from_row(row, 0)?,
+                    title: row.get(1)?,
+                    session: row
+                        .get::<_, Option<Vec<u8>>>(2)?
+                        .is_some()
+                        .then(|| id_from_row(row, 2))
+                        .transpose()?,
+                })
+            },
         )?)
     }
 
@@ -1037,6 +1102,8 @@ fn link_from_row(row: &Row<'_>) -> Result<(CaudraId, CardSession), SessionError>
             session: id_from_row(row, 1)?,
             how: parse_column(row, 2, HOW_FIELD)?,
             linked_at: from_i64(row.get(3)?, LINKED_AT_FIELD)?,
+            title: row.get(4)?,
+            cwd: row.get(5)?,
         },
     ))
 }
@@ -1740,11 +1807,74 @@ mod tests {
         let commits = database.card_commits(repository(), created.id).unwrap();
 
         assert_eq!(
-            commits,
-            [
-                (OTHER_COMMIT.to_owned(), maker.id),
-                (COMMIT.to_owned(), maker.id)
-            ]
+            commits
+                .iter()
+                .map(|(commit, origin)| (commit.as_str(), origin.session, origin.cwd.as_str()))
+                .collect::<Vec<_>>(),
+            [(OTHER_COMMIT, maker.id, CWD), (COMMIT, maker.id, CWD)]
+        );
+    }
+
+    #[test]
+    fn commit_cards_are_those_pinning_it_or_linked_to_its_maker() {
+        let (_temp, mut database) = open();
+        let maker = session(&mut database);
+        let pinning = card(&database, FIRST);
+        let linked = card(&database, SECOND);
+        card(&database, THIRD);
+        database
+            .add_card_ref(
+                repository(),
+                pinning.id,
+                CardRef {
+                    kind: RefKind::Commit,
+                    value: COMMIT.to_owned(),
+                },
+            )
+            .unwrap();
+        database
+            .add_card_ref(
+                repository(),
+                linked.id,
+                CardRef {
+                    kind: RefKind::Branch,
+                    value: COMMIT.to_owned(),
+                },
+            )
+            .unwrap();
+        database
+            .link_card_session(repository(), linked.id, maker.id, LinkKind::Manual)
+            .unwrap();
+        for repository in [REPOSITORY, OTHER_REPOSITORY] {
+            database
+                .connection()
+                .execute(
+                    RECORD_ORIGIN,
+                    params![
+                        repository,
+                        COMMIT,
+                        maker.id.as_bytes().as_slice(),
+                        OLDER_RECORDED_AT
+                    ],
+                )
+                .unwrap();
+        }
+
+        let mut cards = database.commit_cards(repository(), COMMIT).unwrap();
+        cards.sort_by(|left, right| left.title.cmp(&right.title));
+
+        assert_eq!(
+            cards
+                .iter()
+                .map(|found| (found.title.as_str(), found.session))
+                .collect::<Vec<_>>(),
+            [(FIRST, None), (SECOND, Some(maker.id))]
+        );
+        assert!(
+            database
+                .commit_cards(repository(), OTHER_COMMIT)
+                .unwrap()
+                .is_empty()
         );
     }
 

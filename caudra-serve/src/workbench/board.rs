@@ -7,19 +7,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use caudra_files::fs::confined::Root;
+use caudra_files::scm::ops;
 use caudra_files::scm::repo::Repo;
 use caudra_storage::board::{
     Board, BoardCard, BoardError, BoardLane, CardEdit, CardRef, CardSession, LinkKind, NewCard,
     Placement, RefKind,
 };
+use caudra_storage::commit_spool::CommitSpool;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionDatabase;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use super::git::CommitOriginReply;
 use super::{Access, ApiError, run};
 use crate::node::NodeState;
 use crate::sessions::SessionVisibility;
@@ -196,6 +199,8 @@ struct SessionReply {
     session: CaudraId,
     how: LinkKind,
     linked_at: u64,
+    title: String,
+    cwd: String,
 }
 
 impl From<CardSession> for SessionReply {
@@ -204,6 +209,8 @@ impl From<CardSession> for SessionReply {
             session: link.session,
             how: link.how,
             linked_at: link.linked_at,
+            title: link.title,
+            cwd: link.cwd,
         }
     }
 }
@@ -316,12 +323,92 @@ pub(super) struct CardDelete {
     card: CaudraId,
 }
 
+#[derive(Deserialize)]
+pub(super) struct SessionLink {
+    card: CaudraId,
+    session: CaudraId,
+    /// Whether the session was started from the card, rather than linked to
+    /// it afterwards.
+    #[serde(default)]
+    launched: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SessionUnlink {
+    card: CaudraId,
+    session: CaudraId,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RefChange {
+    card: CaudraId,
+    kind: RefKind,
+    value: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CardQuery {
+    card: CaudraId,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SessionQuery {
+    session: CaudraId,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CommitQuery {
+    commit: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct CardCommitsReply {
+    /// Newest recorded first.
+    commits: Vec<CardCommitReply>,
+}
+
+#[derive(Serialize)]
+struct CardCommitReply {
+    commit: String,
+    #[serde(flatten)]
+    origin: CommitOriginReply,
+}
+
+/// Cards of this worktree's board, with the clock the board had when they
+/// were read, so the page reads them again once the board moves on.
+#[derive(Debug, Serialize)]
+pub(super) struct CardsReply {
+    repository: String,
+    clock: u64,
+    cards: Vec<CardSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct CardSummary {
+    id: CaudraId,
+    title: String,
+    /// Whether the card pins the commit asked about.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
+}
+
+impl From<BoardCard> for CardSummary {
+    fn from(card: BoardCard) -> Self {
+        Self {
+            id: card.id,
+            title: card.title,
+            pinned: false,
+        }
+    }
+}
+
 /// The board of one repository in the node's store, and the sessions the
 /// node shows.
 struct Scope {
     database: SessionDatabase,
     repository: PathBuf,
     visible: SessionVisibility,
+    spool: CommitSpool,
 }
 
 impl Scope {
@@ -335,6 +422,33 @@ impl Scope {
                 .session_visibility()
                 .snapshot(&node.state_dir)
                 .map_err(internal)?,
+            spool: CommitSpool::new(&node.state_dir),
+        })
+    }
+
+    /// Refuses `session` as unknown unless the node shows it.
+    fn shown(&self, session: CaudraId) -> Result<(), BoardError> {
+        if self.visible.contains(session) {
+            Ok(())
+        } else {
+            Err(BoardError::SessionNotFound(session))
+        }
+    }
+
+    /// Stores the commits sessions made since the spool was last read, so
+    /// they count as made. The board only reads them, so a spool that
+    /// cannot be read leaves them for later.
+    fn ingest_commits(&self) {
+        if let Err(error) = self.database.ingest_commit_spool(&self.spool) {
+            tracing::warn!(%error, "could not store the commits waiting in the commit spool");
+        }
+    }
+
+    fn cards(&self, cards: Vec<CardSummary>) -> Result<CardsReply, BoardError> {
+        Ok(CardsReply {
+            repository: self.repository.to_string_lossy().into_owned(),
+            clock: self.database.board_clock(&self.repository)?,
+            cards,
         })
     }
 
@@ -364,23 +478,33 @@ fn repository(root: &Root) -> PathBuf {
         .unwrap_or_else(|_| root.path().to_path_buf())
 }
 
-/// Runs `change` on the board of worktree `id`, then answers the board. A
-/// board lives in the node's store, never in the worktree, so it only reads
-/// the worktree.
+/// Answers what `work` reads of the board of worktree `id`. A board lives in
+/// the node's store, never in the worktree, so it only reads the worktree.
+async fn in_scope<T: Send + 'static>(
+    state: Arc<NodeState>,
+    id: String,
+    work: impl FnOnce(&Scope) -> Result<T, BoardError> + Send + 'static,
+) -> Result<Json<T>, BoardRefusal> {
+    let node = Arc::clone(&state);
+    run(state, id, Access::Read, move |root, _| {
+        let scope = Scope::open(&node, root)?;
+        Ok(work(&scope).map_err(|error| BoardRefusal::of(error, &scope.visible)))
+    })
+    .await?
+    .map(Json)
+}
+
+/// Runs `change` on the board of worktree `id`, then answers the board.
 async fn on_board(
     state: Arc<NodeState>,
     id: String,
     change: impl FnOnce(&Scope) -> Result<(), BoardError> + Send + 'static,
 ) -> Result<Json<BoardReply>, BoardRefusal> {
-    let node = Arc::clone(&state);
-    run(state, id, Access::Read, move |root, _| {
-        let scope = Scope::open(&node, root)?;
-        Ok(change(&scope)
-            .and_then(|()| scope.board())
-            .map_err(|error| BoardRefusal::of(error, &scope.visible)))
+    in_scope(state, id, move |scope| {
+        change(scope)?;
+        scope.board()
     })
-    .await?
-    .map(Json)
+    .await
 }
 
 pub(super) async fn board(
@@ -519,6 +643,153 @@ pub(super) async fn delete_card(
 ) -> Result<Json<BoardReply>, BoardRefusal> {
     on_board(state, id, move |scope| {
         scope.database.delete_card(&scope.repository, request.card)
+    })
+    .await
+}
+
+pub(super) async fn link_session(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<SessionLink>,
+) -> Result<Json<BoardReply>, BoardRefusal> {
+    let how = if request.launched {
+        LinkKind::Launched
+    } else {
+        LinkKind::Manual
+    };
+    on_board(state, id, move |scope| {
+        scope.shown(request.session)?;
+        scope
+            .database
+            .link_card_session(&scope.repository, request.card, request.session, how)
+    })
+    .await
+}
+
+pub(super) async fn unlink_session(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<SessionUnlink>,
+) -> Result<Json<BoardReply>, BoardRefusal> {
+    on_board(state, id, move |scope| {
+        scope
+            .database
+            .unlink_card_session(&scope.repository, request.card, request.session)
+    })
+    .await
+}
+
+pub(super) async fn add_ref(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<RefChange>,
+) -> Result<Json<BoardReply>, BoardRefusal> {
+    on_board(state, id, move |scope| {
+        let reference = CardRef {
+            kind: request.kind,
+            value: request.value,
+        };
+        scope
+            .database
+            .add_card_ref(&scope.repository, request.card, reference)
+    })
+    .await
+}
+
+pub(super) async fn remove_ref(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<RefChange>,
+) -> Result<Json<BoardReply>, BoardRefusal> {
+    on_board(state, id, move |scope| {
+        let reference = CardRef {
+            kind: request.kind,
+            value: request.value,
+        };
+        scope
+            .database
+            .remove_card_ref(&scope.repository, request.card, &reference)
+    })
+    .await
+}
+
+/// The commits the sessions linked to a card made, those the node shows.
+pub(super) async fn card_commits(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<CardQuery>,
+) -> Result<Json<CardCommitsReply>, BoardRefusal> {
+    in_scope(state, id, move |scope| {
+        scope.ingest_commits();
+        let commits = scope
+            .database
+            .card_commits(&scope.repository, query.card)?
+            .into_iter()
+            .filter(|(_, origin)| scope.visible.contains(origin.session))
+            .map(|(commit, origin)| CardCommitReply {
+                commit,
+                origin: origin.into(),
+            })
+            .collect();
+        Ok(CardCommitsReply { commits })
+    })
+    .await
+}
+
+/// The cards of this worktree's board linked to a session the node shows.
+/// It only reads, so a repository without a board yet keeps none.
+pub(super) async fn session_cards(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<SessionQuery>,
+) -> Result<Json<CardsReply>, BoardRefusal> {
+    in_scope(state, id, move |scope| {
+        scope.shown(query.session)?;
+        let repository = scope.repository.to_string_lossy();
+        let cards = scope
+            .database
+            .session_cards(query.session)?
+            .into_iter()
+            .filter(|(of, _)| *of == repository)
+            .map(|(_, card)| card.into())
+            .collect();
+        scope.cards(cards)
+    })
+    .await
+}
+
+/// The cards of this worktree's board that pin a commit or are linked to the
+/// session that made it, where the node shows that session.
+pub(super) async fn commit_cards(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<CommitQuery>,
+) -> Result<Json<CardsReply>, BoardRefusal> {
+    ops::checked_id(&query.commit).map_err(ApiError::from)?;
+    in_scope(state, id, move |scope| {
+        scope.ingest_commits();
+        let mut cards: Vec<CardSummary> = Vec::new();
+        for found in scope
+            .database
+            .commit_cards(&scope.repository, &query.commit)?
+        {
+            if found
+                .session
+                .is_some_and(|session| !scope.visible.contains(session))
+            {
+                continue;
+            }
+            let pinned = found.session.is_none();
+            match cards.iter_mut().find(|card| card.id == found.card) {
+                Some(card) => card.pinned |= pinned,
+                None => cards.push(CardSummary {
+                    id: found.card,
+                    title: found.title,
+                    pinned,
+                }),
+            }
+        }
+        scope.cards(cards)
     })
     .await
 }

@@ -2,6 +2,7 @@ import { EllipsisVerticalIcon, MessageSquareIcon, SlidersHorizontalIcon, SquareT
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 
 import { BTW_FEATURE } from "@/acp/btw"
+import { SessionCards } from "@/board/named-cards"
 import type { EditRequest } from "@/acp/changes"
 import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
 
@@ -289,6 +290,7 @@ function Session({ session }: { session: ChatSession }) {
             <div className="flex min-w-0 flex-1 basis-40 items-center gap-2">
               <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
               <MachineChip node={session.node} sessionId={session.id} />
+              <SessionCards sessionId={session.id} />
               <p className="min-w-0 flex-1 basis-24 truncate font-mono text-xs text-muted-foreground" title={session.cwd ?? undefined} data-testid="session-cwd">
                 {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
               </p>

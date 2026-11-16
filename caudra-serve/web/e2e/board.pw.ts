@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { UNSCRIPTED_REPLY } from "./model"
+
 const DEFAULT_LANES = ["Backlog", "Todo", "In progress", "Review", "Done"]
 const FIRST = "Fix the login form"
 const EDITED = "Fix the login form on Safari"
@@ -12,6 +14,12 @@ const LABEL = "bug"
 const DESCRIPTION = "Safari drops the **cookie**."
 const RENAMED = "QA"
 const ADDED = "Blocked"
+const PINNED = "Add the login form"
+const LINKED_PROMPT = "Note what the login form needs."
+const CHANGE_REQUEST = "https://github.com/team/app/pull/12"
+const REPLY_TIMEOUT = 30_000
+/** The server tells the page a new session is saved within a poll or two. */
+const LINK_TIMEOUT = 15_000
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -147,5 +155,102 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
 
   await page.getByTestId("board-tab").locator("..").getByTestId("close-tab").click()
   await expect(page.getByTestId("board-tab")).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test("link a session and a commit to a card, follow the links both ways, and start a session from the card", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const { runtime, root } = await fixture(`board-links-${info.project.name}`)
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
+  await writeFile(join(root, "login.ts"), "export const login = true\n")
+  await git("add", ".")
+  await git("commit", "-q", "-m", PINNED)
+  const commit = (await git("rev-parse", "HEAD")).stdout.trim()
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+  await page.getByTestId("prompt").fill(LINKED_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "More Actions…", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Open Board", exact: true }).click()
+  const backlog = page.getByRole("region", { name: "Backlog", exact: true })
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(FIRST)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const card = backlog.getByTestId("board-card").filter({ hasText: FIRST })
+  await card.getByRole("button", { name: FIRST, exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Edit card", exact: true })
+  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await card.getByRole("button", { name: FIRST, exact: true }).click()
+  const sessions = dialog.getByRole("region", { name: "Sessions", exact: true })
+  await sessions.getByRole("button", { name: "Link session…", exact: true }).click()
+  await page.getByRole("list", { name: "Sessions", exact: true }).getByRole("button").first().click()
+  await expect(sessions).toContainText("Linked")
+  await dialog.getByRole("combobox", { name: "Reference kind", exact: true }).click()
+  await page.getByRole("option", { name: "Change request", exact: true }).click()
+  await dialog.getByRole("textbox", { name: "Add change request", exact: true }).fill(CHANGE_REQUEST)
+  await dialog.getByRole("textbox", { name: "Add change request", exact: true }).press("Enter")
+  await expect(dialog.getByRole("list", { name: "References", exact: true })).toContainText(CHANGE_REQUEST)
+  await expect(dialog).toBeVisible()
+
+  await sessions.getByRole("button", { name: /^Open session / }).click()
+  await expect(dialog).toBeHidden()
+  const chips = page.getByTestId("session-cards").filter({ visible: true })
+  await expect(chips).toContainText(FIRST)
+  await chips.getByRole("button", { name: `Open card ${FIRST}`, exact: true }).click()
+  await expect(page.getByTestId("board-tab")).toHaveAttribute("aria-selected", "true")
+  await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(FIRST)
+
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(SECOND)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const unlinked = backlog.getByTestId("board-card").filter({ hasText: SECOND })
+  await expect(unlinked).toBeVisible()
+  await page.getByRole("button", { name: "Filter by session", exact: true }).click()
+  await page.getByRole("menuitemcheckbox").first().click()
+  await expect(unlinked).toBeHidden()
+  await expect(card).toBeVisible()
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click()
+  await expect(unlinked).toBeVisible()
+
+  await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Start session", exact: true }).click()
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
+  await page.getByTestId("new-session").filter({ visible: true }).click()
+  const prompt = page.getByTestId("prompt").filter({ visible: true })
+  await expect(prompt).toHaveValue(`${FIRST}\n\n${DESCRIPTION}`)
+  await page.getByTestId("send").filter({ visible: true }).click()
+  await expect(page.getByTestId("chat").filter({ visible: true }).getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+  await expect(page.getByTestId("session-cards").filter({ visible: true })).toContainText(FIRST, { timeout: LINK_TIMEOUT })
+
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "More Actions…", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Open Graph", exact: true }).click()
+  const commits = page.getByRole("grid", { name: "Commits", exact: true })
+  await commits.getByRole("row", { name: PINNED, exact: true }).click()
+  await commits.focus()
+  await page.keyboard.press("Enter")
+  const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
+  await expect(header).toContainText(commit)
+  await header.getByRole("button", { name: "Link to card…", exact: true }).click()
+  const picker = page.getByRole("dialog", { name: "Link commit to card", exact: true })
+  await picker.getByRole("button", { name: new RegExp(`^${FIRST}`) }).click()
+  await expect(picker).toBeHidden()
+  await header.getByRole("button", { name: `Open card ${FIRST}`, exact: true }).click()
+  await expect(dialog.getByRole("region", { name: "Commits", exact: true }).getByRole("button", { name: `Open commit ${commit.slice(0, 7)}`, exact: true })).toBeVisible()
+  await expect(sessions).toContainText("Started from this card")
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await page.getByTestId(tab).locator("..").getByTestId("close-tab").click()
   expect(errors).toEqual([])
 })

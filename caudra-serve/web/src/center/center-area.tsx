@@ -124,6 +124,7 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
 function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
   const { shown, focused } = useTabShown(id)
+  const launched = useApp((state) => state.launchedSession)
   if (tab === undefined) return null
   switch (tab.kind) {
     case "chat":
@@ -131,7 +132,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} />
+          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":

@@ -1,11 +1,17 @@
 import { describe, expect, test } from "bun:test"
 
 import type { Board, BoardCard } from "./api"
-import { boardLabels, dropPlace, filtering, LABEL_TONES, labelTone, movedCard, movedLane, NO_FILTER, shows, stepPlace, withLabel } from "./model"
+import { boardLabels, boardSessions, cardDraft, changeRequestRef, dropPlace, filtering, LABEL_TONES, labelTone, movedCard, movedLane, NO_FILTER, shows, stepPlace, withLabel } from "./model"
 
 const TODO = "todo"
 const DONE = "done"
 const SESSION = "session-1"
+const OTHER_SESSION = "session-2"
+const REMOTE = { host: "GitHub.com", path: "team/app" }
+
+function link(session: string, linkedAt: number, title = session) {
+  return { session, how: "manual" as const, linkedAt, title, cwd: "/work/repo" }
+}
 
 function card(id: string, lane: string, fields: Partial<BoardCard> = {}): BoardCard {
   return { id, lane, title: id, description: "", labels: [], revision: 1, createdAt: 0, updatedAt: 0, archivedAt: null, sessions: [], refs: [], ...fields }
@@ -31,7 +37,7 @@ describe("labelTone", () => {
 })
 
 describe("shows", () => {
-  const upload = card("u", TODO, { title: "Retry the upload", description: "Fails on **slow** links", labels: ["bug"], sessions: [{ session: SESSION, how: "manual", linkedAt: 1 }] })
+  const upload = card("u", TODO, { title: "Retry the upload", description: "Fails on **slow** links", labels: ["bug"], sessions: [link(SESSION, 1)] })
   const archived = card("x", TODO, { archivedAt: 5 })
 
   test.each([
@@ -41,8 +47,14 @@ describe("shows", () => {
     ["no picked label", { labels: ["docs"] }, false],
     ["the linked session", { session: SESSION }, true],
     ["another session", { session: "other" }, false],
+    ["a linked session at work", { working: true }, true],
   ])("%s", (_, filter, expected) => {
-    expect(shows({ ...NO_FILTER, ...filter }, upload)).toBe(expected)
+    expect(shows({ ...NO_FILTER, ...filter }, upload, session => session === SESSION)).toBe(expected)
+  })
+
+  test("working hides cards whose sessions all rest", () => {
+    expect(shows({ ...NO_FILTER, working: true }, upload, () => false)).toBe(false)
+    expect(filtering({ ...NO_FILTER, working: true })).toBe(true)
   })
 
   test("hides archived cards unless asked", () => {
@@ -121,4 +133,38 @@ test.each([
   ["skips one already there", ["bug"], "bug", ["bug"]],
 ])("withLabel %s", (_, labels, label, expected) => {
   expect(withLabel(labels, label)).toEqual(expected)
+})
+
+describe("boardSessions", () => {
+  test("lists each linked session once, oldest link first", () => {
+    const cards = [card("a", TODO, { sessions: [link(OTHER_SESSION, 5), link(SESSION, 9)] }), card("b", DONE, { sessions: [link(SESSION, 2)] })]
+    expect(boardSessions(cards).map(session => [session.session, session.linkedAt])).toEqual([[SESSION, 2], [OTHER_SESSION, 5]])
+  })
+})
+
+describe("cardDraft", () => {
+  test.each([
+    ["title and description", { title: " Fix it ", description: "Steps\n" }, "Fix it\n\nSteps"],
+    ["title alone", { title: "Fix it", description: "  " }, "Fix it"],
+  ])("%s", (_, card, expected) => {
+    expect(cardDraft(card)).toBe(expected)
+  })
+})
+
+describe("changeRequestRef", () => {
+  test.each([
+    ["a GitHub pull request", "https://github.com/team/app/pull/12", { host: "github.com", repo: "team/app", number: 12 }],
+    ["a Gitea pull request", "https://codeberg.org/team/app/pulls/3/", { host: "codeberg.org", repo: "team/app", number: 3 }],
+    ["a GitLab merge request in a subgroup", "https://gitlab.example.com:8443/group/sub/app/-/merge_requests/7", { host: "gitlab.example.com:8443", repo: "group/sub/app", number: 7 }],
+    ["owner/repo#n on the worktree's host", "other/lib#4", { host: "github.com", repo: "other/lib", number: 4 }],
+    ["#n in the worktree's repository", "#9", { host: "github.com", repo: "team/app", number: 9 }],
+    ["an issue page", "https://github.com/team/app/issues/12", null],
+    ["plain text", "PR 12", null],
+  ])("%s", (_, value, expected) => {
+    expect(changeRequestRef(value, REMOTE)).toEqual(expected)
+  })
+
+  test("a short reference needs the worktree's remote", () => {
+    expect(changeRequestRef("#9")).toBeNull()
+  })
 })

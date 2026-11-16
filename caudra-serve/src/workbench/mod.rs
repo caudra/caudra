@@ -285,6 +285,22 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             "/worktrees/{id}/board/card/delete",
             post(board::delete_card),
         )
+        .route("/worktrees/{id}/board/card/link", post(board::link_session))
+        .route(
+            "/worktrees/{id}/board/card/unlink",
+            post(board::unlink_session),
+        )
+        .route("/worktrees/{id}/board/card/ref/add", post(board::add_ref))
+        .route(
+            "/worktrees/{id}/board/card/ref/remove",
+            post(board::remove_ref),
+        )
+        .route(
+            "/worktrees/{id}/board/card/commits",
+            get(board::card_commits),
+        )
+        .route("/worktrees/{id}/board/session", get(board::session_cards))
+        .route("/worktrees/{id}/board/commit", get(board::commit_cards))
         .route("/worktrees/{id}/git/refs", get(git::refs))
         .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))
