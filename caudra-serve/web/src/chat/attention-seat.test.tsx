@@ -3,9 +3,11 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { AskAnswer } from "@/acp/connection"
-import { DEFERRED_ANSWER, questionReply, type AskedQuestion, type QuestionDelivery } from "@/acp/controls"
-import { ADD_NOTE, asideText, DEFERRED_QUESTION, DISMISS, LATER, PUT_ASIDE, SHOW_ASIDE, SKIP, STOP_AGENT } from "@/chat/ask-words"
-import { askAbout, askAction, attend, type AskAction } from "@/chat/attention"
+import { BTW_FEATURE } from "@/acp/btw"
+import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE, DEFERRED_ANSWER, questionReply, type AskedQuestion, type QuestionDelivery } from "@/acp/controls"
+import { ADD_NOTE, ASK_ABOUT, asideText, DEFERRED_QUESTION, DISMISS, LATER, PUT_ASIDE, SHOW_ASIDE, SKIP, STOP_AGENT } from "@/chat/ask-words"
+import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "@/chat/attention"
+import { clarification } from "@/chat/clarify"
 import { SHOWN_LINES } from "@/chat/budget"
 import { askedBy } from "@/chat/attention"
 import { askPosition, AttentionSeat, NEXT_ASK } from "@/chat/attention-seat"
@@ -243,6 +245,8 @@ describe("a key press on an ask", () => {
     ["Option+S in a text field on a Mac", press("KeyS", { altKey: true }, field()), true, true, null],
     ["Alt+N outside the seat", press("KeyN", { altKey: true }), false, false, null],
     ["F4 outside the seat", press("F4"), false, false, "later"],
+    ["F2 outside the seat", press("F2"), false, false, "about"],
+    ["F2 in a text field", press("F2", {}, field()), true, false, "about"],
     ["a held F4", press("F4", { repeat: true }), false, false, null],
     ["Shift+F4", press("F4", { shiftKey: true }), false, false, null],
     ["Alt+N while an input method composes", press("KeyN", { altKey: true, isComposing: true }), true, false, null],
@@ -268,6 +272,36 @@ describe("a question's footer", () => {
     const { shown } = seat([ask])
 
     expect(labels(shown())).toEqual(offered)
+  })
+
+  test.each<[string, string[], Ask, boolean]>([
+    ["the agent's question where the session takes a side question about it", [BTW_CLARIFY_FEATURE], native(1), true],
+    ["an MCP form where the session takes a side question about it", [BTW_CLARIFY_FEATURE], form, true],
+    ["the agent's question where the session takes none", [BTW_FEATURE], native(1), false],
+    ["a secret", [BTW_CLARIFY_FEATURE], { ...native(1), questions: [{ ...REGION, options: [], answer: { kind: "secret", name: "TOKEN" } }] }, false],
+  ])("%s offers Ask about this: %p", (_name, features, ask, offered) => {
+    const { shown, store } = seat([ask])
+    act(() => store.getState().patchControls(SEAT_SESSION, { features }))
+
+    expect(labels(shown()).includes(ASK_ABOUT)).toBe(offered)
+    expect(shown().querySelector('[data-testid="ask-keys"]')?.textContent?.includes(ASK_KEYS.about.label) ?? false).toBe(offered)
+  })
+
+  test.each<[string, QuestionAsk, string[], string | undefined]>([
+    ["the main agent's question, over the conversation", native(1), [BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE], undefined],
+    ["a subagent's question, over its task", { ...native(1), subagentId: SUBAGENT.id }, [BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE], SUBAGENT.id],
+    ["a subagent's question where the session asks no task", { ...native(1), subagentId: SUBAGENT.id }, [BTW_CLARIFY_FEATURE], undefined],
+  ])("F2 from anywhere on the page opens the side question about %s", (_name, ask, features, taskId) => {
+    const { composer, store } = seat([ask])
+    act(() => {
+      store.getState().patchControls(SEAT_SESSION, { features })
+      store.setState({ activeSessionId: SEAT_SESSION })
+    })
+
+    keyed(composer, "F2")
+
+    expect(store.getState().btwOpen).toBe(SEAT_SESSION)
+    expect(store.getState().btwAbout).toEqual({ requestId: ask.requestId, context: clarification(ask)!, ...(taskId !== undefined && { taskId }) })
   })
 
   test("offers Stop agent only while the run goes on", () => {

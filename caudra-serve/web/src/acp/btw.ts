@@ -22,7 +22,8 @@ const aside = {
 export const btwAskSchema = z.object({
   sessionId: z.string(),
   question: z.string(),
-  newThread: z.boolean().optional()
+  newThread: z.boolean().optional(),
+  clarify: z.object({ context: z.string() }).optional()
 })
 /** A native owner names the run answering, which a stop must name. */
 export const btwAskedSchema = z.object({ asideId: z.string(), runId: count.optional() })

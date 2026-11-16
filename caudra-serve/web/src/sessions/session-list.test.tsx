@@ -3,8 +3,11 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
+import { BTW_CLARIFY_FEATURE, type AskedQuestion } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
+import { AttentionSeat } from "@/chat/attention-seat"
 import { emptySession } from "@/chat/reducer"
+import type { Ask } from "@/chat/types"
 import { APP_TITLE, documentTitle } from "@/lib/document-title"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { LONG_PRESS_MS } from "@/lib/long-press"
@@ -29,15 +32,19 @@ import {
 } from "@/sessions/session-list"
 import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
-import { ARCHIVE, ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { RENAME_KEY } from "@/sessions/rename-form"
+import { ARCHIVE, ARCHIVE_KEY } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import type { InstanceTarget } from "@/nodes/routing"
+import { SEAT_SESSION, seatSession } from "@/test/seat"
 import { hold, lift, tap, type At } from "@/test/touch"
 
 const HELD_PATH = heldPath()
+const TITLE_INPUT = 'input[aria-label="Session title"]'
+const WAITING_QUESTION: AskedQuestion = { question: "Which region?", header: "Region", options: [{ label: "eu", description: "" }], multiple: false, optional: false, default: [] }
 const SEARCH_PATH = searchPath()
 
 const APP = "/work/app"
@@ -864,10 +871,30 @@ test("the archive key archives the focused row and moves the focus on, and the r
 
   press(row("s2"), RENAME_KEY)
 
-  const titleInput = (await loaded(container, 'input[aria-label="Session title"]')) as HTMLElement
+  const titleInput = (await loaded(container, TITLE_INPUT)) as HTMLElement
   press(titleInput, "Escape")
 
   expect(document.activeElement).toBe(row("s2"))
+})
+
+test("F2 renames the focused row and does nothing in its title, even while a question waits for a side question about it", async () => {
+  const { store, container, row } = await listedRows()
+  const ask: Ask = { kind: "question", requestId: 1, nativeId: "q", message: "", questions: [WAITING_QUESTION], source: null, subagentId: null }
+  act(() => {
+    store.setState({ sessions: { ...store.getState().sessions, [SEAT_SESSION]: seatSession([ask]) }, activeSessionId: SEAT_SESSION })
+    store.getState().patchControls(SEAT_SESSION, { features: [BTW_CLARIFY_FEATURE] })
+  })
+  mount(store, <AttentionSeat sessionId={SEAT_SESSION} asks={[ask]} subagents={[]} items={{}} answer={() => undefined} />)
+  const pressF2 = (target: HTMLElement) =>
+    act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key: RENAME_KEY, code: RENAME_KEY, bubbles: true, cancelable: true })))
+  row("s3").focus()
+
+  pressF2(row("s3"))
+  const titleInput = (await loaded(container, TITLE_INPUT)) as HTMLElement
+  pressF2(titleInput)
+
+  expect(store.getState().btwOpen).toBeNull()
+  expect(container.querySelector(TITLE_INPUT)).toBe(titleInput)
 })
 
 test("rows picked with Shift and Mod archive together, and one Undo restores them all", async () => {

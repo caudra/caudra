@@ -1377,6 +1377,7 @@ impl Starter<'_> {
             mcp,
             shares_mcp,
             tab: self.ctx.tab.is_some(),
+            native_questions: self.ctx.client.native_questions,
             published: false,
             private: false,
             stop_fence: None,

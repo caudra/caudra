@@ -1,15 +1,31 @@
-import { NotebookPenIcon, SquareIcon } from "lucide-react"
+import { MessageSquareIcon, NotebookPenIcon, SquareIcon } from "lucide-react"
 import type { ComponentProps, ReactNode } from "react"
 
-import { ADD_NOTE, EDIT_NOTE, HIDE_NOTE, NOTE_HINT, NOTE_LABEL, NOTE_PLACEHOLDER, STOP_AGENT, STOP_HINT, TIP_NOTE, TIP_STOP } from "@/chat/ask-words"
+import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import {
+  ADD_NOTE,
+  ASK_ABOUT,
+  ASK_ABOUT_HINT,
+  EDIT_NOTE,
+  HIDE_NOTE,
+  NOTE_HINT,
+  NOTE_LABEL,
+  NOTE_PLACEHOLDER,
+  STOP_AGENT,
+  STOP_HINT,
+  TIP_ASK_ABOUT,
+  TIP_NOTE,
+  TIP_STOP,
+} from "@/chat/ask-words"
 import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "@/chat/attention"
 import { askingChild } from "@/chat/children/session"
+import { clarification, clarifiedTask } from "@/chat/clarify"
 import type { AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { CardFooter } from "@/components/ui/card"
 import { Textarea } from "@/components/ui/textarea"
-import { useApp } from "@/store"
+import { sessionFeatures, useApp } from "@/store"
 
 const HINT_SEPARATOR = " · "
 
@@ -78,8 +94,20 @@ function useStopFromAsk(sessionId: string, ask: Ask): (() => void) | null {
   return working ? () => stopFromAsk(sessionId, ask.requestId, asker) : null
 }
 
+/** Opens the side question panel about `ask`'s form, where the session takes one. */
+function useAskAbout(sessionId: string, ask: Ask): (() => void) | null {
+  const offered = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_CLARIFY_FEATURE))
+  const tasks = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_TASKS_FEATURE))
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const context = offered ? clarification(ask) : null
+  if (context === null) return null
+  const taskId = tasks ? clarifiedTask(ask) : undefined
+  return () => setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }) })
+}
+
 /** An ask's footer: its answers, then Later and Dismiss, and at the end the
- * note and Stop, with a row naming their keys where a keyboard has them.
+ * note, a side question about the form, and Stop, with a row naming their
+ * keys where a keyboard has them.
  * An ask that offers no note or no Later passes null. */
 export function AskFooter({
   children,
@@ -97,9 +125,11 @@ export function AskFooter({
   note: FooterNote | null
 }) {
   const stop = useStopFromAsk(seat.sessionId, ask)
+  const about = useAskAbout(seat.sessionId, ask)
   const hints = [
     later && `${ASK_KEYS.later.label} ${later.hint}`,
     note && `${ASK_KEYS.note.label} ${NOTE_HINT}`,
+    about && `${ASK_KEYS.about.label} ${ASK_ABOUT_HINT}`,
     stop && `${ASK_KEYS.stop.label} ${STOP_HINT}`,
     dismiss && `${ASK_KEYS.dismiss.label} ${dismiss.hint}`,
   ].filter(Boolean)
@@ -133,6 +163,12 @@ export function AskFooter({
             >
               <NotebookPenIcon aria-hidden />
               {noteLabel(note.draft)}
+            </KeyedButton>
+          )}
+          {about !== null && (
+            <KeyedButton action="about" tip={TIP_ASK_ABOUT} onClick={about} variant="ghost" data-testid="ask-about">
+              <MessageSquareIcon aria-hidden />
+              {ASK_ABOUT}
             </KeyedButton>
           )}
           {stop !== null && (

@@ -11,15 +11,17 @@ const NOTE_BOX_ATTRIBUTE = "data-ask-note"
 const TEXT_FIELD = "input:not([type=radio]):not([type=checkbox]), textarea, select, [contenteditable]"
 
 /** An ask's actions a key presses, by `event.code`, so a Mac's Option never
- * types a character instead. F4 works wherever the ask shows; the rest only
- * from inside the seat, where Alt+N is not New. */
+ * types a character instead. F2 and F4 work wherever the ask shows; the rest
+ * only from inside the seat, where Alt+N is not New. */
 export const ASK_KEYS = {
+  about: { code: "F2", alt: false, label: "F2", shortcut: "F2" },
   later: { code: "F4", alt: false, label: "F4", shortcut: "F4" },
   note: { code: "KeyN", alt: true, label: "Alt+N", shortcut: "Alt+N" },
   stop: { code: "KeyS", alt: true, label: "Alt+S", shortcut: "Alt+S" },
   dismiss: { code: "Escape", alt: false, label: "Esc", shortcut: "Escape" },
 } as const
 export type AskAction = keyof typeof ASK_KEYS
+const ANYWHERE: ReadonlySet<AskAction> = new Set(["about", "later"])
 
 const listeners = new Set<Listener>()
 
@@ -88,7 +90,7 @@ type KeyPress = Pick<KeyboardEvent, "code" | "target" | "altKey" | "ctrlKey" | "
 export function askAction(event: KeyPress, inside: boolean, mac: boolean): AskAction | null {
   if (event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.shiftKey) return null
   const action = (Object.keys(ASK_KEYS) as AskAction[]).find((each) => ASK_KEYS[each].code === event.code && ASK_KEYS[each].alt === event.altKey)
-  if (action === undefined || (!inside && action !== "later")) return null
+  if (action === undefined || (!inside && !ANYWHERE.has(action))) return null
   const target = event.target instanceof Element ? event.target : null
   const typing = target?.matches(TEXT_FIELD) ?? false
   if (ASK_KEYS[action].alt) return mac && typing ? null : action

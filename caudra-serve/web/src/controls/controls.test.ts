@@ -27,6 +27,7 @@ const MODEL = "anthropic/claude-sonnet"
 const QUESTION = "what does the retry loop back off to?"
 const ANSWER = "Thirty seconds, doubling from one."
 const PROMPT_ID = "m4"
+const FORM = "About: 1/1 · Region\nWhich region?\n(single answer)\n- eu\n- us"
 const INTERNAL_ERROR = -32603
 const UNKNOWN_RUN = `unknown workflow run "${WORKFLOW_RUN}"`
 const WORKFLOW_ERRORS_KEEP_THEIR_TYPED_DETAIL = {
@@ -159,4 +160,15 @@ test("a side question about a task names its run when stopped and shows the fina
     runId: RUN_ID,
     steps: [{ type: "text", text: ANSWER }],
   })
+})
+
+test("a side question about a form sends the form, and leaves a new thread to the next question", async () => {
+  const [store, agent] = await adopted()
+  agent.answers[BTW_ASK] = AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER.asked
+
+  store.getState().receiveBtw(SESSION, { type: "new-thread" })
+  await store.getState().askBtw(SESSION, QUESTION, undefined, FORM)
+
+  expect(agent.requests(BTW_ASK)).toEqual([{ sessionId: SESSION, question: QUESTION, clarify: { context: FORM } }])
+  expect(store.getState().btwThreads[SESSION]).toMatchObject({ fresh: true, exchanges: [{ clarifying: true }] })
 })

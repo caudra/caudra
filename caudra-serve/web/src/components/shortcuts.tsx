@@ -49,7 +49,8 @@ import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "@/lib/toast"
 import { recordVisit } from "@/palette/ranking"
 import { shownOrder, stepped } from "@/sessions/organization"
-import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { RENAME_KEY } from "@/sessions/rename-form"
+import { ARCHIVE_KEY } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
 import { useIntegrations } from "@/integrations/use-integrations"
@@ -79,6 +80,7 @@ const FIELD_KEYS = [
   ["Archive focused session", ARCHIVE_KEY],
   ["Select sessions to archive together", "shift or mod click"],
   ["Reorder focused pin", "alt+shift+↑ / ↓"],
+  ["Ask a side question about the shown question", ASK_KEYS.about.label.toLowerCase()],
   ["Answer a question later, or show the next deferred one", ASK_KEYS.later.label.toLowerCase()],
   ["Write a note on the focused question", ASK_KEYS.note.label.toLowerCase()],
   ["Stop the agent that asked the focused question", ASK_KEYS.stop.label.toLowerCase()],

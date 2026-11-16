@@ -59,6 +59,7 @@ mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
+mod questions;
 pub(crate) mod remote;
 mod reverts;
 mod start_stack;
@@ -229,6 +230,12 @@ enum Reply {
         id: &'static str,
         patch: &'static str,
     },
+    /// Calls the tool `name` with `input`, as the model wrote them.
+    Call {
+        id: &'static str,
+        name: &'static str,
+        input: Value,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
@@ -326,6 +333,7 @@ impl Provider for ScriptedModel {
                     FILE_APPLY_PATCH_TOOL_NAME,
                     json!({ "patchText": patch }),
                 ),
+                Reply::Call { id, name, input } => call(event_tx, id, name, input),
                 Reply::Task { id } => call(
                     event_tx,
                     id,

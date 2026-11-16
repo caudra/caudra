@@ -260,7 +260,7 @@ pub fn kept_note(name: &str) -> String {
     format!("The value stays out of the chat. This session's shell commands receive it as ${name}.")
 }
 
-fn saved(name: &str) -> String {
+pub fn saved(name: &str) -> String {
     format!(
         "${name} is set for this session's shell commands. Use it as ${name} and never print it."
     )

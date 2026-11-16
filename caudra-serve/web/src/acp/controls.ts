@@ -25,6 +25,7 @@ export const QUEUE_REPLACE_FEATURE = "queue/replace"
 export const QUEUE_CONTENT_FEATURE = "queue/content"
 export const BTW_TASKS_FEATURE = "btw/tasks"
 export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
+export const BTW_CLARIFY_FEATURE = "btw/clarify"
 /** Listed only to a client that announced `caudra/taskQueue`, so never an initialize feature. */
 export const TASK_QUEUE_FEATURE = "task/queue"
 

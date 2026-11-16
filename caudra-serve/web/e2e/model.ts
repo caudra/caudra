@@ -213,6 +213,12 @@ export const ASK_ANSWER_REPLY = "The deploy region is settled."
 export const ASK_LATER_PROMPT = "Ask which region to deploy to, and carry on if it waits."
 export const ASK_LATER_REPLY = "The deploy goes on while the region question waits."
 export const ASK_KEYS_PROMPT = "Ask which region and which release name, one after the other."
+export const WEB_ASK_NOTE_PROMPT = "From the browser, ask the region and take a note with it."
+export const WEB_ASK_LATER_PROMPT = "From the browser, ask the region and go on while it waits."
+export const WEB_ASK_ABOUT_PROMPT = "From the browser, ask the region and explain it on the side."
+export const WEB_ASK_REPLY = "The browser's region question is handled."
+export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
+export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -351,6 +357,11 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "question", arguments: { questions: [ASK_RELEASE] } } },
     { text: ASK_LATER_REPLY },
   ] },
+  ...[WEB_ASK_NOTE_PROMPT, WEB_ASK_LATER_PROMPT, WEB_ASK_ABOUT_PROMPT].map((prompt) => ({
+    prompt,
+    turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: WEB_ASK_REPLY }],
+  })),
+  { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

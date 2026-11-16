@@ -834,6 +834,7 @@ impl TestServer {
             mcp: Live::default(),
             shares_mcp: false,
             tab: false,
+            native_questions: false,
             published: false,
             private: false,
             stop_fence: None,

@@ -25,6 +25,7 @@ import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "@/lib/scroller"
 import { placeLabel } from "@/projects/api"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
+import { RENAME_KEY } from "@/sessions/rename-form"
 import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
 import { SelectionContext } from "@/sessions/selection"
 import {
@@ -44,7 +45,6 @@ const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
-export const RENAME_KEY = "F2"
 export const SESSION_LIST = '[data-testid="sessions"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
 export function actionFailed(error: unknown) {

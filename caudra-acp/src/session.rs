@@ -155,6 +155,9 @@ pub(crate) struct SessionState {
     pub(crate) shares_mcp: bool,
     /// A native tab opened the session, so its agent asks its questions itself.
     pub(crate) tab: bool,
+    /// The client that started the session announced `caudra/nativeQuestions`, so its agent asks
+    /// its own questions too, and an MCP server's still go out as elicitations.
+    pub(crate) native_questions: bool,
     /// The tab holds a [`crate::tabs::Publication`] for the session, so a host serving tabs
     /// shows it to its clients.
     pub(crate) published: bool,
@@ -218,6 +221,12 @@ impl SessionState {
 
     pub(crate) fn mode_id(&self) -> &'static str {
         acp_mode_id(self.current_mode.get().is_planning())
+    }
+
+    /// Whether the session asks its clients the agent's questions as `_caudra/question`, whose
+    /// form a side question may be about.
+    pub(crate) fn asks_natively(&self) -> bool {
+        self.tab || self.native_questions
     }
 
     /// The modes a response carries, whose current one the client holds from then on, as does
@@ -704,6 +713,7 @@ impl SessionState {
             resources: handle.resources.clone(),
             media: MediaStore::new(&handle.state_dir),
             tab: self.tab,
+            native_questions: self.native_questions,
             slot: self.tab && self.stop_fence.is_some(),
         }
     }
@@ -855,6 +865,9 @@ pub(crate) struct PumpSource {
     /// client's question tools, so the pump shows them to the session's clients and tells
     /// them who settled each.
     tab: bool,
+    /// The agent asks its own questions, as a tab's does, but an MCP server's question reaches
+    /// the clients as the elicitation its call sends, so the pump shows only the agent's.
+    native_questions: bool,
     /// A tab runs the session in a slot it may publish, so the pump shows the session's clients
     /// the prompts the tab sends itself.
     slot: bool,
@@ -976,6 +989,7 @@ impl EventPump {
         // those whose prompt was answered without them. Their events name no
         // prompt, and their end, should it ever come, answers nothing.
         let mut answerless: HashSet<u64> = HashSet::new();
+        let mut shown_questions: HashSet<String> = HashSet::new();
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
@@ -1198,9 +1212,11 @@ impl EventPump {
             if let AgentEvent::AsideStep(_) = &event {
                 continue;
             }
-            if source.tab && !(subagent.is_some() && child.sessions()) {
+            if (source.tab || source.native_questions) && !(subagent.is_some() && child.sessions())
+            {
                 match &event {
-                    AgentEvent::Question(question) => {
+                    AgentEvent::Question(question) if source.tab || question.source.is_none() => {
+                        shown_questions.insert(question.request_id.clone());
                         present_native_question(
                             &outbound,
                             &pending,
@@ -1210,7 +1226,9 @@ impl EventPump {
                         );
                         continue;
                     }
-                    AgentEvent::QuestionResolved { request_id, by } => {
+                    AgentEvent::QuestionResolved { request_id, by }
+                        if shown_questions.remove(request_id) || source.tab =>
+                    {
                         resolve_presented_question(&outbound, &pending, request_id);
                         outbound.notify_ext(
                             NATIVE_QUESTION_RESOLVED,
@@ -1223,7 +1241,9 @@ impl EventPump {
                         );
                         continue;
                     }
-                    AgentEvent::QuestionClosed { request_id } => {
+                    AgentEvent::QuestionClosed { request_id }
+                        if shown_questions.remove(request_id) || source.tab =>
+                    {
                         resolve_presented_question(&outbound, &pending, request_id);
                         outbound.notify_ext(
                             NATIVE_QUESTION_RESOLVED,
@@ -1236,7 +1256,7 @@ impl EventPump {
                         );
                         continue;
                     }
-                    AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
+                    AgentEvent::PermissionRequestResolved { request_id, by, .. } if source.tab => {
                         resolve_presented_permission(&outbound, &pending, request_id);
                         if let Some(update) = calls.answered(request_id) {
                             turn.update(update, !answerless.contains(&run_id), run);
@@ -2148,6 +2168,7 @@ mod tests {
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
+    use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
     use caudra_agent::session::scheduler::{DELIVERY_NOTICE_AFTER, DeliveryRetry};
     use caudra_agent::session::{
         EnvelopeSender, SessionEvents, SessionGoal, SessionReadResources,
@@ -2448,6 +2469,7 @@ mod tests {
                 }),
                 media: MediaStore::new(&state_dir()),
                 tab: false,
+                native_questions: false,
                 slot: false,
             },
             drain_timeout: DRAIN_TIMEOUT,
@@ -2620,6 +2642,39 @@ mod tests {
         }));
     }
 
+    /// Where an agent asks its questions as `_caudra/question`.
+    #[derive(Clone, Copy)]
+    enum NativeAsker {
+        /// A tab, whose MCP servers ask through it too.
+        Tab,
+        /// A session a client that announced `caudra/nativeQuestions` started, which shows only
+        /// the agent's own questions natively.
+        Flagged,
+    }
+
+    impl NativeAsker {
+        fn session(self) -> Box<TestServer> {
+            let mut test = Box::new(TestServer::with_session());
+            match self {
+                Self::Tab => test.session_mut().tab = true,
+                Self::Flagged => test.session_mut().native_questions = true,
+            }
+            test
+        }
+
+        /// A secret and a yes-or-no question, from an MCP server where the asker shows its
+        /// servers' questions natively and from the agent's own tool where it does not.
+        fn question(self, delivery: QuestionDelivery) -> QuestionEvent {
+            match self {
+                Self::Tab => native_question(delivery),
+                Self::Flagged => QuestionEvent {
+                    source: None,
+                    ..native_question(delivery)
+                },
+            }
+        }
+    }
+
     fn native_question(delivery: QuestionDelivery) -> QuestionEvent {
         QuestionEvent {
             questions: vec![
@@ -2661,17 +2716,30 @@ mod tests {
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
-        native_questions_replay_and_resolve(native_wins, subagent, delivery);
+        native_questions_replay_and_resolve(NativeAsker::Tab, native_wins, subagent, delivery);
+    }
+
+    /// A session a flagged client started asks every client attached, one that cannot render
+    /// the question included, and the first answer from any of them settles it once.
+    #[test_case(false, QuestionDelivery::Blocking; "acp_answers_blocking")]
+    #[test_case(true, QuestionDelivery::Blocking; "native_answers_blocking")]
+    #[test_case(false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
+    #[test_case(true, QuestionDelivery::Deferred { task_id: TASK_CALL.into(), docked: true }; "native_answers_deferred")]
+    fn flagged_native_questions_replay_and_resolve_without_broadcasting_answers(
+        native_wins: bool,
+        delivery: QuestionDelivery,
+    ) {
+        native_questions_replay_and_resolve(NativeAsker::Flagged, native_wins, false, delivery);
     }
 
     fn native_questions_replay_and_resolve(
+        asker: NativeAsker,
         native_wins: bool,
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
         smol::block_on(async {
-            let mut test = Box::new(TestServer::with_session());
-            test.session_mut().tab = true;
+            let mut test = asker.session();
             let (publisher, _, events) = SessionEvents::channel(Default::default());
             let pump = EventPump {
                 events,
@@ -2681,7 +2749,7 @@ mod tests {
             let (broker_tx, broker_rx) = flume::unbounded();
             let sender = EventSender::new(broker_tx, PROMPTED_RUN);
             let broker = test.session().owner.answers();
-            let mut question = native_question(delivery);
+            let mut question = asker.question(delivery);
             let answer = broker.ask(&sender, question.clone()).await;
             question.request_id = answer.request_id().to_owned();
             let mut asked = broker_rx.try_recv().unwrap();
@@ -2786,16 +2854,13 @@ mod tests {
         });
     }
 
-    #[test_case(true; "answered_natively")]
-    #[test_case(false; "withdrawn_natively")]
-    fn tab_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
-        native_questions_dismiss_cards(answered);
-    }
-
-    fn native_questions_dismiss_cards(answered: bool) {
+    #[test_case(NativeAsker::Tab, true; "tab_answered_natively")]
+    #[test_case(NativeAsker::Tab, false; "tab_withdrawn_natively")]
+    #[test_case(NativeAsker::Flagged, true; "flagged_answered_natively")]
+    #[test_case(NativeAsker::Flagged, false; "flagged_withdrawn_natively")]
+    fn native_questions_dismiss_cards_without_an_acp_response(asker: NativeAsker, answered: bool) {
         smol::block_on(async {
-            let mut test = Box::new(TestServer::with_session());
-            test.session_mut().tab = true;
+            let mut test = asker.session();
             let (other, other_frames) = test.connect();
             assert!(
                 test.session()
@@ -2814,7 +2879,7 @@ mod tests {
             let sender = EventSender::new(publisher, PROMPTED_RUN);
             let broker = test.session().owner.answers();
             let answer = broker
-                .ask(&sender, native_question(QuestionDelivery::Blocking))
+                .ask(&sender, asker.question(QuestionDelivery::Blocking))
                 .await;
             let request_id = answer.request_id().to_owned();
             let opener = native_question_frame(&test.frames).await;
@@ -2899,6 +2964,71 @@ mod tests {
             let methods: Vec<_> = asked.iter().map(|frame| &frame["method"]).collect();
             assert_eq!(methods, [ELICITATION_METHOD], "{ASKED_ONCE}");
             drop(publisher);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
+    }
+
+    /// A session a flagged client started asks the agent's own questions natively, but an MCP
+    /// server's still go out as the form its call sends, and only once.
+    #[test]
+    fn a_flagged_session_asks_an_mcp_servers_question_once_as_a_form() {
+        smol::block_on(async {
+            let mut test = NativeAsker::Flagged.session();
+            test.session().outbound.renders(&AskCaps {
+                form: true,
+                ..AskCaps::default()
+            });
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = smol::spawn(
+                EventPump {
+                    events,
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run(),
+            );
+            let client = ClientProfile {
+                elicits_form: true,
+                native_questions: true,
+                ..ClientProfile::default()
+            };
+            let mut ctx = stub_ctx(&AgentMode::Build);
+            ctx.session_id = Some(test.session().owner.session().clone());
+            ctx.answers = Some(test.session().owner.answers());
+            ctx.event_tx = EventSender::new(publisher.clone(), PROMPTED_RUN);
+            let elicitor = client
+                .mcp_elicitors(&test.session().outbound, &test.session().pending)
+                .and_then(|elicitors| elicitors.for_call(&ctx))
+                .unwrap();
+            let request = ElicitRequest {
+                mode: ElicitMode::Form {
+                    schema: json!({"type": "object", "properties": {TITLE: {"type": "string"}}}),
+                },
+                message: TITLE.into(),
+                kind: None,
+            };
+            let (_, asked) = future::zip(elicitor.elicit(SHELL_TOOL, request), async {
+                let mut asked = vec![native_question_frame(&test.frames).await];
+                publisher
+                    .send(envelope(AgentEvent::TextDelta {
+                        text: END_MARKER.into(),
+                    }))
+                    .unwrap();
+                loop {
+                    let frame = native_question_frame(&test.frames).await;
+                    if frame["params"]["update"]["content"]["text"] == END_MARKER {
+                        break;
+                    }
+                    asked.push(frame);
+                }
+                test.server.handle_response(
+                    &json!({"id": asked[0]["id"], "result": {"action": "cancel"}}),
+                );
+                asked
+            })
+            .await;
+            let methods: Vec<_> = asked.iter().map(|frame| &frame["method"]).collect();
+            assert_eq!(methods, [ELICITATION_METHOD], "{ASKED_ONCE}");
+            drop((publisher, ctx, elicitor));
             settled(PUMP_DID_NOT_CLOSE, pump).await;
         });
     }
