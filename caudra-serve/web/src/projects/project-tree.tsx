@@ -23,6 +23,7 @@ import {
   SidebarMenuSub,
   SidebarMenuSubButton,
   SidebarMenuSubItem,
+  useSidebar,
 } from "@/components/ui/sidebar"
 import { copy } from "@/lib/clipboard"
 import { HOLD_FOR_MENU } from "@/lib/long-press"
@@ -38,6 +39,7 @@ import { usePlaceActivity } from "@/projects/use-place-activity"
 import { useLeaveSession } from "@/router"
 import { ActivityMark } from "@/sessions/activity-mark"
 import { Note } from "@/sessions/session-list"
+import { useOpenInTab } from "@/workbench/open"
 import { worktreeRefOf } from "@/workbench/use-worktree"
 import {
   ADDING,
@@ -58,6 +60,7 @@ export const ADD_PROJECT = "Add project"
 export const NEW_WORKTREE = "New worktree"
 export const NEW_CHAT = "New chat"
 export const REMOVE = "Remove"
+export const OPEN_BOARD = "Open board"
 const LISTING_PROJECTS = "Listing projects…"
 const ADD = "Add"
 const BRANCH_NAME = "Branch, or empty for a new name"
@@ -88,6 +91,18 @@ export function usePick(): (group: SessionGroup | null) => void {
     if (store.getState().center === before) leaveSession()
     else follow()
     picked()
+  }
+}
+
+/** Opens the board of `tree` and closes what holds the tree. */
+function useOpenBoard(): (tree: Worktree) => void {
+  const openInTab = useOpenInTab()
+  const picked = useContext(PickedContext)
+  const { setOpenMobile } = useSidebar()
+  return (tree) => {
+    openInTab.board(worktreeRefOf(tree))
+    picked()
+    setOpenMobile(false)
   }
 }
 
@@ -246,6 +261,7 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
   const picked = usePicked(worktreeGroup(worktree))
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
+  const openBoard = useOpenBoard()
   const [removing, setRemoving] = useState(false)
   const newChat = () => void chatIn(worktreeGroup(worktree))
   return (
@@ -254,6 +270,7 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
         items={
           <>
             <ContextMenuItem disabled={!reachable} onSelect={newChat}>{NEW_CHAT}</ContextMenuItem>
+            <ContextMenuItem disabled={!reachable} onSelect={() => openBoard(worktree)}>{OPEN_BOARD}</ContextMenuItem>
             <ContextMenuItem onSelect={() => copy(worktree.root, PATH)}>{COPY_PATH}</ContextMenuItem>
             <ContextMenuSeparator />
             <ContextMenuItem variant="destructive" disabled={!reachable} onSelect={() => setRemoving(true)}>{REMOVE}…</ContextMenuItem>
@@ -292,6 +309,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   const createWorktree = useApp((state) => state.createWorktree)
+  const openBoard = useOpenBoard()
   const [creating, setCreating] = useState(false)
   const [removing, setRemoving] = useState(false)
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
@@ -305,6 +323,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
           <>
             <ContextMenuItem disabled={!reachable} onSelect={newChat}>{NEW_CHAT}</ContextMenuItem>
             {project.worktrees !== null && <ContextMenuItem disabled={!reachable} onSelect={() => setCreating(true)}>{NEW_WORKTREE}…</ContextMenuItem>}
+            {main && <ContextMenuItem disabled={!reachable} onSelect={() => openBoard(main)}>{OPEN_BOARD}</ContextMenuItem>}
             <ContextMenuItem onSelect={() => copy(project.root, PATH)}>{COPY_PATH}</ContextMenuItem>
             <ContextMenuSeparator />
             <ContextMenuItem variant="destructive" disabled={!reachable} onSelect={() => setRemoving(true)}>{REMOVE}…</ContextMenuItem>

@@ -138,6 +138,20 @@ export function placeLabel(cwd: string, projects: Project[]): string {
   return placeOf(cwd, projects)?.label ?? baseName(cwd)
 }
 
+/** The project and checkout that hold `directory`, by the longest root that
+ * holds it, a checkout's over its project's. A linked worktree outside its
+ * main checkout still finds its project. */
+export function checkoutAt(directory: string, projects: Project[]): { project: Project; worktree?: Worktree } | undefined {
+  let found: { project: Project; worktree?: Worktree; root: string } | undefined
+  for (const project of projects) {
+    for (const worktree of [undefined, ...(project.worktrees ?? [])]) {
+      const root = worktree?.root ?? project.root
+      if (holds(root, directory) && root.length >= (found?.root.length ?? 0)) found = { project, worktree, root }
+    }
+  }
+  return found
+}
+
 export function holds(root: string, path: string): boolean {
   return path === root || path.startsWith(`${root}/`)
 }

@@ -13,10 +13,13 @@ The board lives in the session database in your [state directory](/docs/configur
 
 ## Open the board
 
+- In the sidebar's project list, right-click a project or worktree row, or touch and hold it, and choose **Open board**. A project row opens the board of its main checkout.
 - In **Changes**, open **More Actions…** and choose **Open Board**.
-- In the command palette, run **Open board**.
+- In the command palette, run **Open board**. It opens the board of the open session's worktree, else of the picked project or worktree. A directory outside every worktree uses the main checkout of the project that holds it.
 
-The board opens as a tab for the worktree you have picked. Every worktree of the repository shows the same cards.
+The board opens as a tab for that worktree. Every worktree of the repository shows the same cards.
+
+The repository menu at the left of the filter bar names the board's repository and lists every git repository on the same machine. Pick one to open its board in a new tab, or to show its tab when it is already open.
 
 ## Lanes
 

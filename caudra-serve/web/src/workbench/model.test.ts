@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 
-import type { Project } from "@/projects/api"
+import type { Project, Worktree } from "@/projects/api"
 import { WorkbenchError } from "./client"
-import { dirty, fileLocation, notInGit, noWorktreeReason, OUTSIDE_GIT, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
+import { boardWorktree, dirty, fileLocation, notInGit, noWorktreeReason, OUTSIDE_GIT, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
 import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
@@ -117,6 +117,20 @@ test.each([null, "s"])("worktree selection for session %s stays within its insta
   ] }]
   expect(selectedWorktree(projects, sessionId, "/main/src", SECOND_INSTANCE)?.instance).toBe(SECOND_INSTANCE)
   expect(selectedWorktree(projects, sessionId, "/main/src", "missing-instance")).toBeNull()
+})
+
+const BOARD_MAIN: Worktree = { id: "main", main: true, root: "/app", branch: "main", sessions: [] }
+const BOARD_LINKED: Worktree = { id: "linked", main: false, root: "/app-linked", branch: "feature", sessions: [] }
+const BOARD_PROJECTS: Project[] = [OUTSIDE, { id: "app", name: "app", root: "/app/sub", sessions: [], worktrees: [BOARD_MAIN, BOARD_LINKED] }]
+
+test.each<[string, Worktree | null, (string | null)[], string | undefined]>([
+  ["the worktree found already", BOARD_LINKED, [null, "/app"], BOARD_LINKED.id],
+  ["the main checkout of the project the session is in", null, ["/app/sub/docs", null], BOARD_MAIN.id],
+  ["the main checkout of the picked project", null, [null, "/app/sub"], BOARD_MAIN.id],
+  ["none outside git", null, ["/notes", "/notes"], undefined],
+  ["none with nothing open or picked", null, [null, null], undefined],
+])("the palette's board is %s", (_, worktree, cwds, board) => {
+  expect(boardWorktree(worktree, cwds.map(cwd => ({ projects: BOARD_PROJECTS, cwd })))?.id).toBe(board)
 })
 
 test.each<[string, Project[] | null, string | null, string | null, string | null]>([

@@ -43,8 +43,8 @@ export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision"
 export type CenterTab =
   /** A session's chat, on the machine and instance it was shown on. */
   | { kind: "chat"; session: string; node: NodeId; instance?: string }
-  /** A chat yet to start, which asks where, beside `cwd` on `node` when given. */
-  | { kind: "chat-new"; nonce: string; node?: NodeId; cwd?: string }
+  /** A chat yet to start, which asks where, beside `cwd` on `node` and `instance` when given. */
+  | { kind: "chat-new"; nonce: string; node?: NodeId; instance?: string; cwd?: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "pull-requests"; host?: string; repo?: string }
   | { kind: "terminal"; id: number; node: NodeId }
@@ -691,7 +691,7 @@ const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).opti
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
-  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), cwd: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional(), cwd: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),

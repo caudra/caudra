@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { CenterTab } from "@/center/model"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { goneTabs, type Project, type Worktree } from "@/projects/api"
+import { checkoutAt, goneTabs, type Project, type Worktree } from "@/projects/api"
 
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
 const IN_APP = "s-app"
@@ -39,6 +39,17 @@ test.each<[string, boolean, CenterTab]>([
   ["a terminal", false, TERMINAL],
 ])("whether removing a project closes %s: %p", (_, closes, tab) => {
   expect(goneTabs(SELF_NODE, [APP, NOTES], [NOTES], cwdOf)(tab)).toBe(closes)
+})
+
+test.each<[string, string, string | undefined, string | undefined]>([
+  ["a linked worktree outside the main checkout", "/work/app.worktrees/login", "app", "login"],
+  ["a folder in a linked worktree", "/work/app.worktrees/login/src", "app", "login"],
+  ["the main checkout", "/work/app", "app", "app"],
+  ["a project outside git", "/work/notes/drafts", "notes", undefined],
+  ["a sibling that shares a prefix", "/work/application", undefined, undefined],
+])("checkoutAt finds %s", (_, directory, project, worktree) => {
+  const found = checkoutAt(directory, [APP, NOTES])
+  expect([found?.project.id, found?.worktree?.id]).toEqual([project, worktree])
 })
 
 test("a removed worktree closes its own tabs but not its sessions' chats, which move to the main checkout", () => {

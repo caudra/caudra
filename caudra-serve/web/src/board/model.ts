@@ -1,4 +1,5 @@
 import type { SessionStatus } from "@/events/stream"
+import type { Project, Worktree } from "@/projects/api"
 import type { Board, BoardCard, CardSession, Place } from "./api"
 
 /** Chip colours from the theme's chart palette, so labels read in light and dark themes. */
@@ -36,6 +37,21 @@ export const NO_FILTER: BoardFilter = { query: "", labels: [], archived: false, 
  * failed since. */
 export function readAgain(told: number | undefined, read: number | undefined, reading: boolean, failures: number): boolean {
   return told !== undefined && read !== undefined && told > read && !reading && failures < BOARD_READ_TRIES
+}
+
+/** A repository a board can switch to: its project, and the main checkout whose board tab opens. */
+export interface BoardRepository {
+  project: Project
+  main: Worktree
+}
+
+/** The repositories among `projects` listed by `tree`'s instance, and the one `tree` checks out. */
+export function boardRepositories(projects: Project[], tree: Pick<Worktree, "id" | "instance">): { repositories: BoardRepository[]; current?: BoardRepository } {
+  const repositories = projects.flatMap(project => {
+    const main = project.instance === tree.instance ? project.worktrees?.find(worktree => worktree.main) : undefined
+    return main === undefined ? [] : [{ project, main }]
+  })
+  return { repositories, current: repositories.find(({ project }) => project.worktrees?.some(worktree => worktree.id === tree.id)) }
 }
 
 /** The tone of `label`, the same for the same text wherever it shows. */

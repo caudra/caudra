@@ -27,6 +27,7 @@ const TERMINAL_SERVICE = "terminal"
 const NO_NODES: LinkedNode[] = []
 
 export const REVOKED = "Revoked"
+export const ONLINE = "Online"
 export const OFFLINE = "Offline"
 export const PAUSED = "Control paused"
 export const NO_NEW_SESSIONS = "Allows no new sessions"

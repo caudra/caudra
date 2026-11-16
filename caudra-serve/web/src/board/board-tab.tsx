@@ -1,29 +1,31 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
-import { ActivityIcon, ArchiveIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
+import { ActivityIcon, ArchiveIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
 import { UNTITLED } from "@/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
-  DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { nodeOf } from "@/lib/node"
+import { worktreeName, type Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
-import { useApp } from "@/store"
+import { projectsOf, useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "@/workbench/dialogs"
 import type { HostedWorkbench } from "@/workbench/editors"
 import { HostedTab } from "@/workbench/hosted-tab"
 import { errorMessage } from "@/workbench/model"
+import { useOpenInTab } from "@/workbench/open"
 import { worktreeRefOf } from "@/workbench/use-worktree"
 import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } from "./api"
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
-import { activityOf, boardLabels, boardSessions, cardDraft, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardRepositories, boardSessions, cardDraft, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { useBoard } from "./use-board"
 
 type BoardTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "board" }> }
@@ -118,7 +120,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const card = opened === null ? undefined : board.cards.find(item => item.id === opened)
 
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-    <FilterBar board={board} filter={filter} setFilter={setFilter} />
+    <FilterBar board={board} tree={worktree} filter={filter} setFilter={setFilter} />
     <div data-testid="board-lanes" className="flex min-h-0 flex-1 items-start gap-3 overflow-x-auto p-3"
       onDragOver={overLanes} onDrop={dropLane} onDragEnd={() => { dragged.current = null; setLaneDropAt(null) }}
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setLaneDropAt(null) }}>
@@ -137,10 +139,11 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   </div>
 }
 
-function FilterBar({ board, filter, setFilter }: { board: Board; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+function FilterBar({ board, tree, filter, setFilter }: { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
   const labels = boardLabels(board.cards)
   const toggle = (label: string, picked: boolean) => setFilter({ ...filter, labels: picked ? [...filter.labels, label] : filter.labels.filter(other => other !== label) })
   return <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
+    <RepositoryPicker tree={tree} />
     <div className="relative flex min-w-40 flex-1 items-center sm:max-w-80">
       <ListFilterIcon aria-hidden className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
       <Input aria-label="Filter cards" placeholder="Filter by title or description" value={filter.query} className="h-7 rounded-sm pl-7 text-[13px] md:text-[13px]"
@@ -168,6 +171,31 @@ function FilterBar({ board, filter, setFilter }: { board: Board; filter: BoardFi
     </Button>
     {filtering(filter) && <Button variant="ghost" size="xs" className="rounded-sm" onClick={() => setFilter(NO_FILTER)}>Clear filters</Button>}
   </div>
+}
+
+/** Shows the board of another repository on the same machine, in its own tab. */
+function RepositoryPicker({ tree }: { tree: Worktree }) {
+  const projects = useApp(state => projectsOf(state, nodeOf(tree)))
+  const openInTab = useOpenInTab()
+  const { repositories, current } = boardRepositories(projects ?? [], tree)
+  const name = current?.project.name ?? worktreeName(tree)
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={`Repository: ${name}`}>
+        <FolderGitIcon /><span className="truncate">{name}</span>
+      </Button>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="start" className="max-h-80 w-64 overflow-y-auto">
+      <DropdownMenuRadioGroup value={current?.main.id ?? ""} onValueChange={id => {
+        const picked = repositories.find(({ main }) => main.id === id)
+        if (picked !== undefined) openInTab.board(worktreeRefOf(picked.main))
+      }}>
+        {repositories.map(({ project, main }) => <DropdownMenuRadioItem key={main.id} value={main.id} title={project.root}>
+          <span className="truncate">{project.name}</span>
+        </DropdownMenuRadioItem>)}
+      </DropdownMenuRadioGroup>
+    </DropdownMenuContent>
+  </DropdownMenu>
 }
 
 /** Picks the session whose cards the board shows, among those linked to any card. */

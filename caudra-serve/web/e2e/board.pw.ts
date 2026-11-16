@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { UNSCRIPTED_REPLY } from "./model"
@@ -20,6 +20,8 @@ const CHANGE_REQUEST = "https://github.com/team/app/pull/12"
 const REPLY_TIMEOUT = 30_000
 /** The server tells the page a new session is saved within a poll or two. */
 const LINK_TIMEOUT = 15_000
+const BRANCH = "login"
+const DEVICE_TOKEN = "caudra-device-token"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -252,5 +254,73 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   await expect(dialog).toBeHidden()
 
   for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await page.getByTestId(tab).locator("..").getByTestId("close-tab").click()
+  expect(errors).toEqual([])
+})
+
+type ListedProject = { worktrees: { root: string; sessions: { id: string; cwd: string }[] }[] | null }
+
+/** Sends `init` to the server's own `/api/n/self/projects` as the signed-in page. */
+function projectsRequest<T>(page: Page, init: { method?: string; body?: string } = {}): Promise<T> {
+  return page.evaluate(async ({ key, init }) => {
+    const response = await fetch("/api/n/self/projects", { ...init, headers: { Authorization: `Bearer ${localStorage.getItem(key)}`, "Content-Type": "application/json" } })
+    if (!response.ok) throw new Error(`projects answered ${response.status}`)
+    return response.json()
+  }, { key: DEVICE_TOKEN, init })
+}
+
+test("open a linked worktree's board from the sidebar, switch repositories, and start a session in that worktree", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const phone = info.project.name === "phone"
+  const { runtime, root } = await fixture(`board-linked-${info.project.name}`)
+  /** Lists before the linked worktree's repository, which a new chat must not fall back to. */
+  const other = await fixture(`board-another-${info.project.name}`)
+  const linked = join(runtime.project, `board-worktrees-${info.project.name}`, BRANCH)
+  await exec("git", ["worktree", "add", "-q", "-b", BRANCH, linked], { cwd: root, env: runtime.env })
+  const linkedRoot = await realpath(linked)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  await signIn(page, runtime, root)
+  await projectsRequest(page, { method: "POST", body: JSON.stringify({ path: other.root }) })
+  await page.reload()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+
+  const openBoardFromSidebar = async () => {
+    if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    await page.getByTestId("scope").filter({ visible: true }).click()
+    const project = page.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
+    await project.getByTestId("worktree").filter({ hasText: BRANCH }).getByRole("button").first().click({ button: "right" })
+    await page.getByRole("menuitem", { name: "Open board", exact: true }).click()
+    await expect(page.getByTestId("scope-projects")).toBeHidden()
+  }
+  const repository = page.getByRole("button", { name: /^Repository: / }).filter({ visible: true })
+  const switchTo = async (name: string) => {
+    await repository.click()
+    await page.getByRole("menuitemradio", { name, exact: true }).click()
+    await expect(repository).toHaveAccessibleName(`Repository: ${name}`)
+  }
+  await openBoardFromSidebar()
+  await expect(repository).toHaveAccessibleName(`Repository: ${basename(root)}`)
+  await switchTo(basename(other.root))
+  await switchTo(basename(root))
+  await openBoardFromSidebar()
+
+  const backlog = page.getByRole("region", { name: "Backlog", exact: true }).filter({ visible: true })
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(FIRST)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const card = backlog.getByTestId("board-card").filter({ hasText: FIRST })
+  await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Start session", exact: true }).click()
+  const form = page.getByTestId("new-session-flow").filter({ visible: true })
+  await expect(form).toContainText(`Branch ${BRANCH} · ${linkedRoot}`)
+  await form.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt").filter({ visible: true })).toHaveValue(FIRST)
+  await page.getByTestId("send").filter({ visible: true }).click()
+  await expect(page.getByTestId("chat").filter({ visible: true }).getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+
+  await expect.poll(async () => {
+    const projects = await projectsRequest<ListedProject[]>(page)
+    return projects.flatMap(project => project.worktrees ?? []).find(tree => tree.root === linkedRoot)?.sessions.map(session => session.cwd)
+  }, { timeout: LINK_TIMEOUT }).toEqual([linkedRoot])
   expect(errors).toEqual([])
 })

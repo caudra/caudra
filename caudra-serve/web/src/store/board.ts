@@ -104,7 +104,8 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       },
       cardLaunches: {},
       launchFromCard: (origin, cwd, text) => {
-        const tab: CenterTab = { kind: "chat-new", nonce: randomId(), node: origin.worktree.node, cwd }
+        const { node, instance } = origin.worktree
+        const tab: CenterTab = { kind: "chat-new", nonce: randomId(), node, ...(instance === undefined ? {} : { instance }), cwd }
         set({ cardLaunches: { ...get().cardLaunches, [tabId(tab)]: { ...origin, text } } })
         get().openCenterTab(tab, { focus: true })
       },
