@@ -22,12 +22,13 @@ use caudra_integrations::transport::{Request, Response, Transport, TransportErro
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{OpenSession, SessionLease};
+use flate2::read::GzDecoder;
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use futures_util::{SinkExt, StreamExt};
 use http::header::ORIGIN;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, Request as ClientRequest, RequestBuilder};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite, ReadBuf};
@@ -132,6 +133,19 @@ pub(crate) struct Reply {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: String,
+}
+
+pub(crate) struct RawReply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+/// What a gzipped body inflates to.
+pub(crate) fn gunzip(body: &[u8]) -> Vec<u8> {
+    let mut inflated = Vec::new();
+    GzDecoder::new(body).read_to_end(&mut inflated).unwrap();
+    inflated
 }
 
 /// A server on a free loopback port over a state directory of its own, and a
@@ -455,14 +469,7 @@ impl TestServer {
         path: &str,
         build: impl FnOnce(RequestBuilder) -> RequestBuilder,
     ) -> Reply {
-        let mut request = build(self.request(method, path)).build().unwrap();
-        if let Some(origin) = origin
-            && !request.headers().contains_key(ORIGIN)
-        {
-            request
-                .headers_mut()
-                .insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
-        }
+        let request = self.prepared(origin, method, path, build);
         self.runtime.block_on(async {
             let response = self.client.execute(request).await.unwrap();
             Reply {
@@ -471,6 +478,44 @@ impl TestServer {
                 body: response.text().await.unwrap(),
             }
         })
+    }
+
+    /// As [`Self::send`], or as [`Self::send_without_origin`] with no
+    /// `origin`, the body left as the server encoded it.
+    pub(crate) fn send_raw(
+        &self,
+        origin: Option<String>,
+        method: Method,
+        path: &str,
+        build: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> RawReply {
+        let request = self.prepared(origin, method, path, build);
+        self.runtime.block_on(async {
+            let response = self.client.execute(request).await.unwrap();
+            RawReply {
+                status: response.status(),
+                headers: response.headers().clone(),
+                body: response.bytes().await.unwrap().to_vec(),
+            }
+        })
+    }
+
+    fn prepared(
+        &self,
+        origin: Option<String>,
+        method: Method,
+        path: &str,
+        build: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> ClientRequest {
+        let mut request = build(self.request(method, path)).build().unwrap();
+        if let Some(origin) = origin
+            && !request.headers().contains_key(ORIGIN)
+        {
+            request
+                .headers_mut()
+                .insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        }
+        request
     }
 
     pub(crate) fn login_code(&self) -> String {

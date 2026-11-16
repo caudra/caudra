@@ -29,8 +29,8 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    RANGE, REFERRER_POLICY,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
 };
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use serde_json::value::to_raw_value;
@@ -62,7 +62,7 @@ use crate::projects::PROJECTS_PATH;
 use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
 use crate::sessions::tests::Message as TranscriptMessage;
-use crate::test_server::{Reply, TestServer, projects_of, self_path};
+use crate::test_server::{RawReply, Reply, TestServer, gunzip, projects_of, self_path};
 
 mod caudra;
 mod conflict;
@@ -161,6 +161,13 @@ const ORIGIN_TITLE: &str = "Fix the retry loop";
 const ORIGIN_CWD: &str = "/work/repo";
 const MODEL: &str = "test/model";
 const GIT_DIR: &str = ".git";
+const GZIP: &str = "gzip";
+const GZIP_REFUSED: &str = "gzip;q=0";
+const LISTED: &str = "listed-with-a-name-long-enough-to-add-up";
+/// Files whose quick-open list outgrows the kibibyte the node gzips from.
+const MANY_LISTED: usize = 40;
+/// Bytes of a file well past that kibibyte.
+const LARGE_FILE_BYTES: usize = 4096;
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -300,6 +307,23 @@ impl Fixture {
             (Some(ahead as u64), Some(behind as u64)),
             "{upstream}"
         );
+    }
+
+    /// `suffix` as a page that accepts `accept` receives it, the body as
+    /// the node encoded it.
+    fn send_raw(&self, method: Method, suffix: &str, accept: Option<&str>) -> RawReply {
+        self.server.send_raw(
+            Some(self.server.origin()),
+            method,
+            &self.url(suffix),
+            |request| {
+                let request = request.bearer_auth(&self.token);
+                match accept {
+                    Some(accept) => request.header(ACCEPT_ENCODING, accept),
+                    None => request,
+                }
+            },
+        )
     }
 
     fn ticket(&self, stream: &str) -> String {
@@ -2739,4 +2763,56 @@ fn write_and_check_web_contract_fixture(_: ()) {
         fs::write(&path, &rendered).unwrap();
     }
     assert_eq!(fs::read_to_string(path).unwrap(), rendered);
+}
+
+#[test_case(MANY_LISTED, Some(GZIP), Some(GZIP) ; "large_with_gzip_accepted")]
+#[test_case(1, Some(GZIP), None ; "small")]
+#[test_case(MANY_LISTED, None, None ; "gzip_not_accepted")]
+#[test_case(MANY_LISTED, Some(GZIP_REFUSED), None ; "gzip_refused")]
+fn reads_are_gzipped_only_when_large_and_accepted(
+    files: usize,
+    accept: Option<&str>,
+    sent_as: Option<&str>,
+) {
+    let fixture = Fixture::new();
+    for index in 0..files {
+        fs::write(
+            fixture.root.path().join(format!("{LISTED}-{index:03}.txt")),
+            ORIGINAL,
+        )
+        .unwrap();
+    }
+    let query = format!("quick-open?q={LISTED}");
+
+    let reply = fixture.send_raw(Method::GET, &query, accept);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply
+            .headers
+            .get(CONTENT_ENCODING)
+            .map(|value| value.to_str().unwrap()),
+        sent_as
+    );
+    let body = match sent_as {
+        Some(_) => gunzip(&reply.body),
+        None => reply.body,
+    };
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), files);
+    assert_eq!(listed, fixture.json(&query));
+}
+
+/// File bytes go as they are, ranges and all, and a ticket is a secret.
+#[test_case(Method::GET, "read?path=hello.txt" ; "file")]
+#[test_case(Method::GET, "git/blob?path=hello.txt&side=new" ; "blob")]
+#[test_case(Method::POST, "watch/ticket" ; "stream_ticket")]
+fn file_bytes_and_tickets_are_never_gzipped(method: Method, suffix: &str) {
+    let fixture = Fixture::new();
+    fixture.commit_file(&ORIGINAL.repeat(LARGE_FILE_BYTES / ORIGINAL.len()), SECOND);
+
+    let reply = fixture.send_raw(method, suffix, Some(GZIP));
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers.get(CONTENT_ENCODING), None);
 }

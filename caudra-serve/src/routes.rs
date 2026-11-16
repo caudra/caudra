@@ -29,6 +29,7 @@ use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, request_host, require_cli,
     require_credential, require_known_host, require_same_origin,
 };
+use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
@@ -137,7 +138,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
         .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
-        .merge(docs::routes())
+        .merge(compressed_api())
         .merge(detect_language::routes())
         .merge(integrations::routes())
         .merge(remote_media::ticket_routes())
@@ -168,6 +169,15 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(same_origin)
         .layer(middleware::from_fn_with_state(state, require_known_host))
         .layer(middleware::from_fn(harden_responses))
+}
+
+/// The hub's large reads, [`compressed`]. A route joins only if none of its
+/// responses carries a secret: compressed beside text an attacker can
+/// influence, a secret leaks through the response's size (BREACH). So
+/// sign-in, tickets, invitations, devices, connections, nodes and sockets
+/// stay out.
+fn compressed_api() -> Router<Arc<AppState>> {
+    compressed(docs::routes().merge(integrations::reads()))
 }
 
 /// Hands a request under `/api/n/<node>/` to that node.

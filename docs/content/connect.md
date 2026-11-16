@@ -132,7 +132,9 @@ The default relay orders from Let's Encrypt, which limits how many new certifica
 
 A server whose name the relay retired cannot connect, and `caudra connect status` shows the relay's error. Run `caudra connect forget`, then `caudra connect`, to register a new name.
 
-Each browser request and each open page holds one of a server's connections while it lasts. Many open tabs, or many nodes that reach one hub through the relay, can use up its 32. Further connections are closed until some finish.
+A browser that speaks HTTP/2 uses one connection to a server for its pages, requests and live updates. Other browsers hold one connection for each request and each open socket, so many open tabs can use up the server's 32. Each node that reaches a hub through the relay also holds one. The relay refuses further connections until some finish.
+
+The server compresses the web UI and large API responses, so the bandwidth limit goes further.
 
 All traffic passes through the relay. Peer-to-peer connections that skip it are not available yet.
 

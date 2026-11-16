@@ -402,6 +402,7 @@ rmcp = { version = "=3.7.0", default-features = false, features = ["server", "tr
 schemars = "1.2.1"
 socket2 = "0.6.5"
 subtle = "2.6.1"
+tower-http = { version = "0.6.11", default-features = false }
 tree-sitter-astro-next = "0.1.1"
 tree-sitter-cmake = "0.7.5"
 tree-sitter-cuda = "0.21.2"

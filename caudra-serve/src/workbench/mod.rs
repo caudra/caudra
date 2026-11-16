@@ -235,7 +235,10 @@ async fn run<T: Send + 'static>(
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
-pub(crate) fn routes() -> Router<Arc<NodeState>> {
+/// What the workbench reads of a worktree: its tree, git state, diffs and
+/// code intelligence. No answer here carries a secret, so the node gzips
+/// them. File and blob bytes, tickets and every change stay in [`routes`].
+pub(crate) fn reads() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/worktrees/{id}/intel/status", get(intel::status))
         .route("/worktrees/{id}/intel/file", get(intel::file))
@@ -247,14 +250,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/intel/completion", get(intel::query))
         .route("/worktrees/{id}/caudra", get(caudra::mounts))
         .route("/worktrees/{id}/tree", get(files::tree))
-        .route("/worktrees/{id}/read", get(files::read))
-        .route("/worktrees/{id}/write", post(files::write))
-        .route("/worktrees/{id}/create", post(files::create))
-        .route("/worktrees/{id}/rename", post(files::rename))
-        .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/quick-open", get(files::quick_open))
         .route("/worktrees/{id}/replace/preview", post(replace::preview))
-        .route("/worktrees/{id}/replace/apply", post(replace::apply))
         .route("/worktrees/{id}/git/status", get(git::status))
         .route("/worktrees/{id}/git/graph", get(git::graph))
         .route("/worktrees/{id}/git/origins", get(git::origins))
@@ -262,23 +259,34 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
-        .route("/worktrees/{id}/git/blob", get(git::blob))
         .route("/worktrees/{id}/git/range", get(git::range))
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
+        .route(
+            "/worktrees/{id}/git/commit",
+            get(git::commit_detail).post(git::commit),
+        )
+        .route(TEMPLATES_PATH, get(git::templates))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+}
+
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
+    Router::new()
+        .route("/worktrees/{id}/read", get(files::read))
+        .route("/worktrees/{id}/write", post(files::write))
+        .route("/worktrees/{id}/create", post(files::create))
+        .route("/worktrees/{id}/rename", post(files::rename))
+        .route("/worktrees/{id}/delete", post(files::delete))
+        .route("/worktrees/{id}/replace/apply", post(replace::apply))
+        .route("/worktrees/{id}/git/blob", get(git::blob))
         .route("/worktrees/{id}/git/resolve", post(conflict::resolve))
         .route("/worktrees/{id}/git/stage", post(git::stage))
         .route("/worktrees/{id}/git/unstage", post(git::unstage))
         .route("/worktrees/{id}/git/discard", post(git::discard))
         .route("/worktrees/{id}/git/hunk", post(git::hunk))
-        .route(
-            "/worktrees/{id}/git/commit",
-            get(git::commit_detail).post(git::commit),
-        )
         .route("/worktrees/{id}/git/undo-commit", post(git::undo_commit))
         .route("/worktrees/{id}/git/fetch", post(git::fetch))
         .route("/worktrees/{id}/git/push", post(git::push))
         .route(PUBLISH_PATH, post(git::publish))
-        .route(TEMPLATES_PATH, get(git::templates))
         .route("/worktrees/{id}/git/pull", post(git::pull))
         .route("/worktrees/{id}/git/switch", post(git::switch))
         .route("/worktrees/{id}/git/branch", post(git::branch))

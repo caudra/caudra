@@ -260,12 +260,10 @@ struct RepositorySearchQuery {
     cursor: Option<String>,
 }
 
-pub(crate) fn routes() -> Router<Arc<AppState>> {
+/// What the web UI reads of the connected services. No answer here carries
+/// a credential, so the hub gzips them.
+pub(crate) fn reads() -> Router<Arc<AppState>> {
     Router::new()
-        .route(INTEGRATIONS_PATH, get(overview))
-        .route(CONNECTIONS_PATH, post(connect))
-        .route(CONNECTION_PATH, delete(disconnect))
-        .route(CONNECTION_PROBE_PATH, post(probe))
         .route(REPOSITORY_PATH, get(repository))
         .route(
             CHANGE_REQUESTS_PATH,
@@ -283,66 +281,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(FILES_PATH, get(files))
         .route(FILE_PATH, get(file))
         .route(THREADS_PATH, get(threads))
-        .route(
-            COMMENTS_PATH,
-            post(comment).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            REPLIES_PATH,
-            post(reply).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            RESOLVED_PATH,
-            put(resolve).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            REVIEWS_PATH,
-            post(review).layer(DefaultBodyLimit::max(REVIEW_BODY_LIMIT)),
-        )
-        .route(
-            MERGE_PATH,
-            post(merge).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            STATE_PATH,
-            put(set_state).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
         .route(ISSUES_PATH, get(issues))
         .route(ISSUE_PATH, get(issue))
-        .route(
-            COMMENT_PATH,
-            patch(edit_comment)
-                .delete(delete_comment)
-                .layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            REACTIONS_PATH,
-            put(react).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
         .route(REVIEWER_CANDIDATES_PATH, get(reviewer_candidates))
-        .route(
-            REVIEWERS_PATH,
-            post(set_reviewers).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
         .route(LABELS_PATH, get(label_candidates))
-        .route(
-            CHANGE_LABELS_PATH,
-            post(set_labels).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            UPDATE_BRANCH_PATH,
-            post(update_branch).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(BRANCH_PATH, delete(delete_branch))
-        .route(
-            AUTO_MERGE_PATH,
-            put(set_auto_merge).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(REVERT_PATH, post(revert))
-        .route(
-            APPROVE_WORKFLOWS_PATH,
-            post(approve_workflows).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
         .route(
             VIEWED_PATH,
             get(viewed)
@@ -367,6 +309,71 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
                 .layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
         .route(OWNERS_PATH, get(owners))
+}
+
+/// The connections, which hold credentials, and every change to a service.
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(INTEGRATIONS_PATH, get(overview))
+        .route(CONNECTIONS_PATH, post(connect))
+        .route(CONNECTION_PATH, delete(disconnect))
+        .route(CONNECTION_PROBE_PATH, post(probe))
+        .route(
+            COMMENTS_PATH,
+            post(comment).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            REPLIES_PATH,
+            post(reply).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            RESOLVED_PATH,
+            put(resolve).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            REVIEWS_PATH,
+            post(review).layer(DefaultBodyLimit::max(REVIEW_BODY_LIMIT)),
+        )
+        .route(
+            MERGE_PATH,
+            post(merge).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            STATE_PATH,
+            put(set_state).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            COMMENT_PATH,
+            patch(edit_comment)
+                .delete(delete_comment)
+                .layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            REACTIONS_PATH,
+            put(react).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            REVIEWERS_PATH,
+            post(set_reviewers).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            CHANGE_LABELS_PATH,
+            post(set_labels).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            UPDATE_BRANCH_PATH,
+            post(update_branch).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(BRANCH_PATH, delete(delete_branch))
+        .route(
+            AUTO_MERGE_PATH,
+            put(set_auto_merge).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(REVERT_PATH, post(revert))
+        .route(
+            APPROVE_WORKFLOWS_PATH,
+            post(approve_workflows).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
 }
 
 /// What can be connected, what is, and whether the request came over
@@ -1236,7 +1243,7 @@ mod tests {
     use caudra_integrations::transport::{Request, Response, Transport, TransportError};
     use caudra_storage::integrations::{connections_path, credential_path};
     #[cfg(debug_assertions)]
-    use http::header::CONTENT_TYPE;
+    use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -1251,6 +1258,8 @@ mod tests {
     use super::{MENTIONS_PATH, REFERENCES_PATH};
     #[cfg(debug_assertions)]
     use crate::remote_media::TICKETS_PATH;
+    #[cfg(debug_assertions)]
+    use crate::test_server::gunzip;
     use crate::test_server::{Reply, TestServer};
 
     const TOKEN: &str = "ghp_canary4711";
@@ -1281,6 +1290,8 @@ mod tests {
     /// `CAUDRA_INTEGRATIONS_FIXTURES` at.
     #[cfg(debug_assertions)]
     const E2E_FIXTURES: &str = "web/e2e/fixtures/integrations";
+    #[cfg(debug_assertions)]
+    const GZIP: &str = "gzip";
     #[cfg(debug_assertions)]
     const E2E_HEAD: &str = "c0ffee0000000000000000000000000000000007";
     #[cfg(debug_assertions)]
@@ -2808,6 +2819,25 @@ mod tests {
             saved.contains(JIRA_EMAIL) && !saved.contains(TOKEN),
             "{saved}"
         );
+    }
+
+    /// A change request is long, so the hub gzips it for a browser that
+    /// accepts gzip.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn change_requests_are_gzipped() {
+        let (server, token) = fixture_server();
+        assert_eq!(connect(&server, &token, TOKEN).status, StatusCode::CREATED);
+        let path = change_path("");
+
+        let reply = server.send_raw(Some(server.origin()), Method::GET, &path, |request| {
+            request.bearer_auth(&token).header(ACCEPT_ENCODING, GZIP)
+        });
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers[CONTENT_ENCODING], GZIP);
+        let inflated: Value = serde_json::from_slice(&gunzip(&reply.body)).unwrap();
+        assert_eq!(inflated, read(&server, &token, &path));
     }
 
     #[cfg(debug_assertions)]
