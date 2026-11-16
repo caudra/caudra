@@ -4,6 +4,8 @@
 //! DNS-01 challenges, runs in the relay or, split off, in `caudra-relay issuer` on a host of
 //! its own that only the relay reaches.
 
+mod abuse;
+mod abuse_monitor;
 mod acme;
 mod api;
 mod authority;
@@ -16,8 +18,11 @@ mod issuer;
 mod issuer_server;
 mod metrics;
 mod names;
+mod network_cap;
+mod registration_work;
 mod registry;
 mod relay;
+mod secret;
 mod sni;
 mod splice;
 #[cfg(debug_assertions)]
@@ -30,20 +35,31 @@ mod tunnels;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use abuse::{
+    AUTO_SUSPEND_MAX_PER_HOUR, AlertWebhook, DEFAULT_ABUSE_CONTACT, DEFAULT_ALERT_BACKOFF,
+    NetworkError, parse_network,
+};
+pub use abuse_monitor::{AbuseMonitor, MonitorConfig, MonitorError};
 pub use acme::{AcmeAccount, AcmeIssuer, AcmeRevoker, Challenges, LETS_ENCRYPT_DIRECTORY, Solver};
 pub use authority::{
     Authority, AuthorityConfig, CaRevocation, Revocation, RevokeError, Revoked, revoke,
+    revoke_queued,
 };
 pub use config::{DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, Limits, MAX_DRAIN, RelayConfig};
 pub use forward::{DeviceAuthority, RemoteIssuer, RemoteIssuerError};
 pub use identity::{CertPin, Identity, IdentityError, PinError};
 pub use issuer::{DeferredIssuer, DnsError, DnsProvider, IssueError, Issuer, Revoker, TxtRecord};
 pub use issuer_server::{IssuerServer, IssuerStartError, RelayPins, RelaysError};
-pub use registry::{Registry, RegistryError};
+pub use registration_work::DEFAULT_REGISTRATION_WORK_BITS;
+pub use registry::{
+    AbuseAction, AbuseEvent, AbuseSource, DeviceRecord, Registry, RegistryError, Suspension,
+    reason_label, reason_named,
+};
 pub use relay::{OwnCertificate, Relay, RelayError};
+pub use secret::{Secret, SecretError};
 pub use tls::AlpnChallenges;
 
-pub(crate) fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())

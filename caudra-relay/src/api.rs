@@ -26,8 +26,8 @@ use axum::{
 use caudra_connect::{
     ConnectError, PublicKey, RelayTunnel, RequestParts, SignedHeaders, Verifier, VerifyError,
     api::{
-        ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH, PATH_TUNNEL, RegisterRequest,
-        certificate_path, device_path,
+        ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH, PATH_REGISTER_CHALLENGE, PATH_TUNNEL,
+        RegisterRequest, SuspensionReason, certificate_path, device_path,
     },
     relay_side,
     signing::{HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP},
@@ -52,7 +52,8 @@ use crate::{
     authority::HEADER_CLIENT,
     certificates::CsrError,
     forward::Answer,
-    registry::{Binding, DeviceState, RegistryError},
+    registration_work::WorkError,
+    registry::{Binding, DeviceState, RegistryError, reason_label},
     relay::{Admission, AdmissionCell, Shared, SyncError, sync_mirror},
     throttle::{ClientKey, Slot},
 };
@@ -112,6 +113,13 @@ pub enum ApiError {
     #[error("expected a WebSocket upgrade offering {SUBPROTOCOL}")]
     Upgrade,
     #[error(transparent)]
+    Work(#[from] WorkError),
+    #[error("the device was suspended for {}; to appeal, write to {contact}", reason_label(*.reason))]
+    Suspended {
+        reason: SuspensionReason,
+        contact: String,
+    },
+    #[error(transparent)]
     Registry(RegistryError),
 }
 
@@ -163,6 +171,15 @@ impl ApiError {
             Self::Signature(_) => ErrorCode::Unauthorized,
             Self::UnknownDevice => ErrorCode::UnknownDevice,
             Self::Revoked | Self::Registry(RegistryError::Revoked) => ErrorCode::Revoked,
+            Self::Suspended { .. } => ErrorCode::Suspended,
+            Self::Work(WorkError::Required) | Self::Registry(RegistryError::WorkRequired) => {
+                ErrorCode::WorkRequired
+            }
+            Self::Work(WorkError::Invalid) | Self::Registry(RegistryError::NonceUsed) => {
+                ErrorCode::InvalidWork
+            }
+            Self::Registry(RegistryError::Banned) => ErrorCode::Banned,
+            Self::Registry(RegistryError::RegistrationClosed) => ErrorCode::RegistrationClosed,
             Self::Body(_) | Self::BodyTimeout | Self::Upgrade => ErrorCode::InvalidRequest,
             Self::Csr(_) => ErrorCode::InvalidCsr,
             Self::NoCertificate => ErrorCode::NoCertificate,
@@ -191,13 +208,18 @@ impl IntoResponse for ApiError {
             }
             _ => self.to_string(),
         };
+        let status = self.status();
+        let (reason, contact) = match self {
+            Self::Suspended { reason, contact } => (Some(reason), Some(contact)),
+            _ => (None, None),
+        };
         (
-            self.status(),
+            status,
             Json(ErrorBody {
                 code,
                 message,
-                reason: None,
-                contact: None,
+                reason,
+                contact,
             }),
         )
             .into_response()
@@ -207,6 +229,7 @@ impl IntoResponse for ApiError {
 pub(crate) fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route(PATH_DEVICES, post(forward))
+        .route(PATH_REGISTER_CHALLENGE, post(forward))
         .route(&device_path(ID), get(forward).delete(forward))
         .route(&certificate_path(ID), post(forward).get(forward))
         .route(PATH_TUNNEL, get(tunnel))
@@ -236,8 +259,17 @@ async fn throttle(State(shared): State<Arc<Shared>>, request: Request, next: Nex
     if !allowed {
         return ApiError::Throttled.into_response();
     }
-    next.run(request).await
+    let response = next.run(request).await;
+    if registering && response.extensions().get::<WorkMissing>().is_some() {
+        shared.throttles.registrations.refund(&key);
+    }
+    response
 }
+
+/// Marks the answer to a registration that lacked valid work, which counts as no attempt: the
+/// device fetches a challenge and tries again.
+#[derive(Debug, Clone, Copy)]
+struct WorkMissing;
 
 pub(crate) async fn log_request(request: Request, next: Next) -> Response {
     let started = Instant::now();
@@ -350,7 +382,7 @@ async fn forward(
     State(shared): State<Arc<Shared>>,
     Extension(ClientAddr(client)): Extension<ClientAddr>,
     request: SignedRequest,
-) -> Result<Answer, ApiError> {
+) -> Result<Response, ApiError> {
     let answer = shared
         .link
         .send(request.forwarded(client.ip())?)
@@ -362,7 +394,19 @@ async fn forward(
     if let Err(error) = mirror_answer(&shared, &request, &answer).await {
         warn!(%error, "mirroring the issuer's answer failed");
     }
-    Ok(answer)
+    let work_missing = answer.status == StatusCode::BAD_REQUEST
+        && answer_code(&answer) == Some(ErrorCode::WorkRequired);
+    let mut response = answer.into_response();
+    if work_missing {
+        response.extensions_mut().insert(WorkMissing);
+    }
+    Ok(response)
+}
+
+fn answer_code(answer: &Answer) -> Option<ErrorCode> {
+    serde_json::from_slice::<ErrorBody>(&answer.body)
+        .ok()
+        .map(|body| body.code)
 }
 
 /// Syncs the mirror at once when the answer says the authority registered, revoked or no longer
@@ -389,11 +433,6 @@ async fn mirror_answer(
     let Some(id) = id else {
         return Ok(());
     };
-    let code = || {
-        serde_json::from_slice::<ErrorBody>(&answer.body)
-            .ok()
-            .map(|body| body.code)
-    };
     let admitted = async {
         Ok::<_, RegistryError>(matches!(
             shared.registry.mirrored(id).await?,
@@ -404,7 +443,10 @@ async fn mirror_answer(
         StatusCode::NO_CONTENT => request.method == Method::DELETE,
         StatusCode::OK if registering => !admitted.await?,
         StatusCode::GONE | StatusCode::NOT_FOUND
-            if matches!(code(), Some(ErrorCode::Revoked | ErrorCode::UnknownDevice)) =>
+            if matches!(
+                answer_code(answer),
+                Some(ErrorCode::Revoked | ErrorCode::Suspended | ErrorCode::UnknownDevice)
+            ) =>
         {
             admitted.await?
         }

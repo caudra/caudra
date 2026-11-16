@@ -7,14 +7,14 @@ use std::{
     pin::{Pin, pin},
     sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
     Extension, Router,
     http::{
         HeaderValue, StatusCode,
-        header::{LOCATION, STRICT_TRANSPORT_SECURITY},
+        header::{CONTENT_TYPE, LOCATION, STRICT_TRANSPORT_SECURITY},
     },
     routing::get,
 };
@@ -38,7 +38,7 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     api::{self, ClientAddr},
@@ -47,8 +47,10 @@ use crate::{
     config::RelayConfig,
     forward::{DeviceAuthority, IssuerLink, Unreachable},
     issuer::{IssueError, Issuer},
-    metrics::{Metrics, Outcome},
+    metrics::{Metrics, Outcome, write_metric},
+    network_cap::{ACCESS_DENIED_ALERT, NetworkCap},
     registry::{Registry, RegistryError, RelayCertificate},
+    secret::{Secret, SecretError},
     sni::{ClientHello, read_client_hello},
     splice::{Traffic, splice},
     throttle::{ClientKey, RateLimit, Slot, Slots},
@@ -87,6 +89,14 @@ const HEALTHY: &str = "ok";
 const NO_CERTIFICATE: &str = "waiting for the relay certificate";
 pub(crate) const APEX_HSTS: &str = "max-age=63072000; includeSubDomains; preload";
 const CERTIFICATE_NAMES_MISMATCH: &str = "the issued certificate does not name exactly its host";
+const NETWORK_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const REFUSALS_METRIC: &str = "caudra_relay_client_network_refusals_total";
+const NETWORK_ERRORS_METRIC: &str = "caudra_relay_client_network_errors_total";
+pub(crate) const PATH_SECURITY_TXT: &str = "/.well-known/security.txt";
+pub(crate) const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
+const ABUSE_POLICY: &str = "https://caudra.ai/connect-abuse/";
+/// How long the apex's `security.txt` stays valid after each request, as RFC 9116 asks.
+pub(crate) const SECURITY_TXT_VALIDITY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -98,6 +108,8 @@ pub enum RelayError {
     Tls(#[from] rustls::Error),
     #[error("relay I/O failed: {0}")]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Secret(#[from] SecretError),
 }
 
 /// Per-address request rates, checked before any signature.
@@ -114,6 +126,11 @@ pub(crate) struct Shared {
     pub link: IssuerLink,
     pub tunnels: Tunnels,
     pub metrics: Metrics,
+    pub network_cap: NetworkCap,
+    /// The location the authority last answered for, for connection logs.
+    pub location: watch::Sender<String>,
+    /// Whom the apex host's [`PATH_SECURITY_TXT`] names, which it serves only with one.
+    pub security_contact: Option<String>,
     pub throttles: Throttles,
     /// Connections open on the TLS listener, taken before each accept.
     pub connections: Arc<Semaphore>,
@@ -183,8 +200,15 @@ impl Relay {
                 "forgot the mirrored devices of another device zone"
             );
         }
+        let network_key = match config.client_network_key.clone() {
+            Some(key) => key,
+            None => Secret::random()?,
+        };
         let limits = &config.limits;
         let shared = Arc::new(Shared {
+            network_cap: NetworkCap::new(network_key, limits.client_networks_per_device_per_day),
+            location: watch::channel(String::new()).0,
+            security_contact: config.security_contact().map(str::to_owned),
             throttles: Throttles {
                 requests: RateLimit::new(limits.api_requests_per_ip_per_minute, MINUTE),
                 registrations: RateLimit::new(limits.registration_attempts_per_ip_per_hour, HOUR),
@@ -225,6 +249,7 @@ impl Relay {
         }
         background.spawn(keep_mirror(Arc::clone(&shared)));
         background.spawn(sweep_buckets(Arc::clone(&shared)));
+        background.spawn(prune_client_networks(Arc::clone(&shared)));
         if let Some(authority) = shared.link.local() {
             background.spawn(Arc::clone(authority).maintain());
         }
@@ -248,6 +273,13 @@ impl Relay {
                     let mut text = metrics
                         .metrics
                         .render(metrics.tunnels.len(), metrics.draining.is_cancelled());
+                    let cap = &metrics.network_cap;
+                    for (name, count) in [
+                        (REFUSALS_METRIC, cap.refusals()),
+                        (NETWORK_ERRORS_METRIC, cap.errors()),
+                    ] {
+                        write_metric(&mut text, name, "counter", count);
+                    }
                     if let Some(authority) = metrics.link.local() {
                         text.push_str(&authority.render_metrics());
                     }
@@ -432,6 +464,26 @@ async fn sweep_buckets(shared: Arc<Shared>) {
     }
 }
 
+/// The apex host's RFC 9116 `security.txt`, valid for a year from `now`.
+pub(crate) fn security_txt(contact: &str, now: SystemTime) -> String {
+    let expires = humantime::format_rfc3339_seconds(now + SECURITY_TXT_VALIDITY);
+    format!(
+        "Contact: mailto:{contact}\nPolicy: {ABUSE_POLICY}\nPreferred-Languages: en\nExpires: {expires}\n"
+    )
+}
+
+/// Forgets the client networks that left their devices' windows, every hour.
+async fn prune_client_networks(shared: Arc<Shared>) {
+    let mut ticks = interval(NETWORK_PRUNE_INTERVAL);
+    loop {
+        ticks.tick().await;
+        match shared.network_cap.prune(&shared.registry, unix_now()).await {
+            Ok(pruned) => debug!(pruned, "pruned the client networks idle for a day"),
+            Err(error) => warn!(%error, "pruning the client networks failed"),
+        }
+    }
+}
+
 /// Mirrors every device the authority binds at start and hourly, reporting the devices online,
 /// and the devices it changed every minute in between, retrying with backoff while the
 /// authority does not answer.
@@ -476,10 +528,12 @@ pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncE
         true => (0, shared.tunnels.devices()),
         false => (*cursor, Vec::new()),
     };
+    let capped = shared.network_cap.take_unreported();
+    let answer = shared.link.sync(seen, since, capped.clone()).await;
     let SyncAnswer {
         changes,
         device_zone: answered_zone,
-    } = shared.link.sync(seen, since).await?;
+    } = answer.inspect_err(|_| shared.network_cap.unreported_again(capped))?;
     if !shared.config.serves(&answered_zone, &changes.location) {
         shared.metrics.mirror_zone_mismatch();
         shared.zone_mismatch.send_replace(true);
@@ -492,6 +546,7 @@ pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncE
             location: changes.location,
         });
     }
+    shared.location.send_replace(changes.location.clone());
     let changed = changes.changes.len();
     let lost = shared
         .registry
@@ -609,6 +664,7 @@ async fn connection(
     admission: Admission,
 ) {
     let started = Instant::now();
+    let started_at = unix_now();
     let traffic = Traffic::default();
     let mut log = ConnectionLog::default();
     let admission = AdmissionCell::new(admission);
@@ -622,16 +678,32 @@ async fn connection(
     let bytes_in = traffic.from_client.load(Ordering::Relaxed);
     let bytes_out = traffic.to_client.load(Ordering::Relaxed);
     shared.metrics.connection(outcome, bytes_in, bytes_out);
-    info!(
-        peer = %peer.ip(),
-        sni = log.sni,
-        device = log.device,
-        bytes_in,
-        bytes_out,
-        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        outcome = outcome.label(),
-        "connection closed"
-    );
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let end = outcome.label();
+    match log.device {
+        Some(device) => info!(
+            device,
+            client = %peer.ip(),
+            location = %*shared.location.borrow(),
+            sni = log.sni,
+            started_at,
+            duration_ms,
+            bytes_in,
+            bytes_out,
+            end,
+            "client connection"
+        ),
+        None => debug!(
+            client = %peer.ip(),
+            sni = log.sni,
+            started_at,
+            duration_ms,
+            bytes_in,
+            bytes_out,
+            end,
+            "connection closed"
+        ),
+    }
 }
 
 async fn route(
@@ -663,7 +735,7 @@ async fn route(
         && sni == host
     {
         let redirect = redirect.clone();
-        let apex = Router::new().fallback(move || {
+        let moved = move || {
             let redirect = redirect.clone();
             async move {
                 (
@@ -677,7 +749,26 @@ async fn route(
                     ],
                 )
             }
-        });
+        };
+        let mut apex = Router::new().fallback(moved.clone());
+        if let Some(contact) = shared.security_contact.clone() {
+            let serve_security_txt = move || {
+                let text = security_txt(&contact, SystemTime::now());
+                async move {
+                    (
+                        [
+                            (CONTENT_TYPE, HeaderValue::from_static(TEXT_PLAIN)),
+                            (
+                                STRICT_TRANSPORT_SECURITY,
+                                HeaderValue::from_static(APEX_HSTS),
+                            ),
+                        ],
+                        text,
+                    )
+                }
+            };
+            apex = apex.route(PATH_SECURITY_TXT, get(serve_security_txt).fallback(moved));
+        }
         return match serve_api(shared, Replay::new(hello, stream), acceptor, apex).await {
             Outcome::Api => Outcome::Apex,
             outcome => outcome,
@@ -693,6 +784,15 @@ async fn route(
         return Outcome::Offline;
     };
     log.device = Some(route.device.clone());
+    if !shared
+        .network_cap
+        .admit(&shared.registry, &route.device, peer.ip(), unix_now())
+        .await
+    {
+        let _ = stream.write_all(&ACCESS_DENIED_ALERT).await;
+        let _ = stream.shutdown().await;
+        return Outcome::Capped;
+    }
     splice_to_device(
         shared,
         stream,

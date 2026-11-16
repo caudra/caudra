@@ -9,7 +9,7 @@ use std::{
 
 use caudra_connect::{
     PublicKey,
-    api::{CertificateState, CertificateStatus, RenewalWindow},
+    api::{CertificateState, CertificateStatus, RenewalWindow, SuspensionReason},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,20 @@ use tokio::task::{JoinError, spawn_blocking};
 
 use crate::{certificates::Issued, issuer::TxtRecord, names::random_name, throttle::ClientKey};
 
+mod abuse;
+mod client_networks;
+
+pub use abuse::{
+    AbuseAction, AbuseEvent, AbuseSource, CappedDevice, Hit, Reported, Suspension, parse_reason,
+    reason_label, reason_named,
+};
+pub use client_networks::{CLIENT_NETWORK_REFRESH_SECS, NetworkAdmission};
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const DAY_SECS: u64 = 24 * 60 * 60;
+pub(crate) const HOUR_SECS: u64 = 60 * 60;
+pub(crate) const DAY_SECS: u64 = 24 * HOUR_SECS;
 const WEEK_SECS: u64 = 7 * DAY_SECS;
+const YEAR_SECS: u64 = 365 * DAY_SECS;
 const NAME_ATTEMPTS: usize = 16;
 const SCOPE_REGISTRATION: &str = "registration";
 const SCOPE_ORDER: &str = "order";
@@ -153,6 +164,53 @@ const MIGRATIONS: &[&str] = &[
         device_zone TEXT NOT NULL
     );
 ",
+    "
+    ALTER TABLE devices ADD COLUMN network TEXT;
+    ALTER TABLE devices ADD COLUMN suspended_reason TEXT;
+    ALTER TABLE devices ADD COLUMN suspended_note TEXT;
+    ALTER TABLE devices ADD COLUMN suspended_at INTEGER;
+    ALTER TABLE devices ADD COLUMN capped_until INTEGER;
+    ALTER TABLE devices ADD COLUMN web_risk_checked INTEGER;
+    CREATE TABLE used_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires INTEGER NOT NULL
+    );
+    CREATE TABLE banned_networks (
+        network TEXT PRIMARY KEY,
+        until INTEGER NOT NULL,
+        reason TEXT NOT NULL
+    );
+    CREATE TABLE closed_registrations (
+        location TEXT PRIMARY KEY,
+        closed INTEGER NOT NULL
+    );
+    CREATE TABLE abuse_events (
+        id INTEGER PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        source TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        reference TEXT,
+        resolved_at INTEGER
+    );
+    CREATE INDEX abuse_events_device ON abuse_events (device_id, source, observed_at);
+    CREATE INDEX abuse_events_reference ON abuse_events (source, reference);
+    CREATE INDEX abuse_events_action ON abuse_events (action, observed_at);
+    CREATE TABLE abuse_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE client_networks (
+        device_id TEXT NOT NULL,
+        network_mac TEXT NOT NULL,
+        last_seen INTEGER NOT NULL,
+        PRIMARY KEY (device_id, network_mac)
+    );
+    CREATE INDEX client_networks_last_seen ON client_networks (last_seen);
+",
 ];
 
 #[derive(Debug, Error)]
@@ -175,6 +233,14 @@ pub enum RegistryError {
     RegistrationQuota,
     #[error("the authority registered as many devices today as it allows")]
     RegistrationBudget,
+    #[error("this network may not register devices")]
+    Banned,
+    #[error("this location takes no new devices for now; try again later")]
+    RegistrationClosed,
+    #[error("the work's nonce was used already")]
+    NonceUsed,
+    #[error("a new device key must carry proof of work; fetch a challenge and solve it")]
+    WorkRequired,
     #[error("too many new certificate orders for this device this week")]
     OrderQuota,
     #[error("device was revoked")]
@@ -195,6 +261,17 @@ pub enum RegistryError {
 
 type Result<T, E = RegistryError> = std::result::Result<T, E>;
 
+/// Whom a registration names, as [`Registry::check_registration`] finds it.
+#[derive(Debug)]
+pub enum Registrant {
+    /// A device of this location, which registers again without work.
+    Known(DeviceRecord),
+    /// A key bound to another location, which never registers here.
+    Foreign,
+    /// A key never registered, which needs work.
+    New,
+}
+
 /// A device as its authority binds it, and as the relay mirrors it for tunnels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
@@ -204,6 +281,31 @@ pub struct DeviceRecord {
     pub revoked: bool,
     /// The location whose relay serves the device, empty for a deployment without locations.
     pub location: String,
+    /// Why an operator or the abuse checks suspended the revoked device.
+    #[serde(default)]
+    pub suspended: Option<SuspensionReason>,
+    /// Until when the relay refuses client networks beyond the device's daily cap.
+    #[serde(default)]
+    pub capped_until: Option<u64>,
+}
+
+/// A registration challenge's nonce, spent by the registration its work carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkNonce {
+    pub nonce: String,
+    pub expires: u64,
+}
+
+/// What a registration carries toward adding a new device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Work {
+    /// No work: only a device the registry still holds registers again.
+    Missing,
+    /// Verified work, whose nonce only one registration spends.
+    Spent(WorkNonce),
+    /// A test that is not about work adds devices without it.
+    #[cfg(test)]
+    Exempt,
 }
 
 /// A name and key the authority binds to a device id.
@@ -316,7 +418,7 @@ impl Registry {
         })
     }
 
-    async fn call<T, F>(&self, work: F) -> Result<T>
+    pub(crate) async fn call<T, F>(&self, work: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -327,7 +429,8 @@ impl Registry {
     }
 
     /// Registers `public_key` under a fresh name in `location`, or returns its existing device
-    /// there. Only new devices count against `client`'s and the location's daily quotas. A key
+    /// there. Only new devices count against `client`'s and the location's daily quotas, need a
+    /// network that is not banned, a location open to registrations, and `work` spent. A key
     /// stays bound to the location it first registered in, even after its device expired.
     pub async fn register(
         &self,
@@ -335,6 +438,7 @@ impl Registry {
         location: String,
         client: ClientKey,
         limits: RegistrationLimits,
+        work: Work,
         now: u64,
     ) -> Result<DeviceRecord> {
         let since = sql_int(now.saturating_sub(DAY_SECS));
@@ -342,14 +446,7 @@ impl Registry {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let id = public_key.device_id();
-            let bound: Option<String> = transaction
-                .query_row(
-                    "SELECT location FROM device_locations WHERE id = ?1",
-                    [&id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if bound.is_some_and(|bound| bound != location) {
+            if bound_location(&transaction, &id)?.is_some_and(|bound| bound != location) {
                 return Err(RegistryError::OtherLocation);
             }
             if let Some(device) = device(&transaction, &id)? {
@@ -363,12 +460,33 @@ impl Registry {
                 transaction.commit()?;
                 return Ok(device);
             }
-            check_registration_quota(&transaction, &client, &location, limits, since)?;
+            check_new_registration(&transaction, &client, &location, limits, since, now)?;
+            match work {
+                Work::Missing => return Err(RegistryError::WorkRequired),
+                Work::Spent(nonce) => {
+                    let spent = transaction.execute(
+                        "INSERT OR IGNORE INTO used_nonces (nonce, expires) VALUES (?1, ?2)",
+                        params![nonce.nonce, sql_int(nonce.expires)],
+                    )?;
+                    if spent == 0 {
+                        return Err(RegistryError::NonceUsed);
+                    }
+                }
+                #[cfg(test)]
+                Work::Exempt => {}
+            }
             let name = fresh_name(&transaction)?;
             transaction.execute(
-                "INSERT INTO devices (id, name, public_key, created, last_seen, location)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-                params![id, name, public_key.to_string(), now, location],
+                "INSERT INTO devices (id, name, public_key, created, last_seen, location, network)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+                params![
+                    id,
+                    name,
+                    public_key.to_string(),
+                    now,
+                    location,
+                    client.address
+                ],
             )?;
             transaction.execute(
                 "INSERT OR IGNORE INTO device_locations (id, location) VALUES (?1, ?2)",
@@ -391,13 +509,16 @@ impl Registry {
                 public_key,
                 revoked: false,
                 location,
+                suspended: None,
+                capped_until: None,
             })
         })
         .await
     }
 
-    /// Fails as [`Registry::register`] would for want of quota, without registering: a device
-    /// unknown in `location` needs room in `client`'s and the location's daily quotas. A device
+    /// The device `location` holds for `id`, or fails as [`Registry::register`] would for a new
+    /// device, without registering: a new device needs a network that is not banned, a location
+    /// open to registrations, and room in `client`'s and the location's daily quotas. A device
     /// of another location answers exactly as one that was never registered.
     pub async fn check_registration(
         &self,
@@ -406,14 +527,27 @@ impl Registry {
         client: ClientKey,
         limits: RegistrationLimits,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Registrant> {
         let since = sql_int(now.saturating_sub(DAY_SECS));
         self.call(move |connection| {
             let transaction = connection.transaction()?;
-            match device(&transaction, &id)? {
-                Some(device) if device.location == location => Ok(()),
-                _ => check_registration_quota(&transaction, &client, &location, limits, since),
+            if let Some(device) = device(&transaction, &id)?
+                && device.location == location
+            {
+                return Ok(Registrant::Known(device));
             }
+            check_new_registration(
+                &transaction,
+                &client,
+                &location,
+                limits,
+                since,
+                sql_int(now),
+            )?;
+            Ok(match bound_location(&transaction, &id)? {
+                Some(bound) if bound != location => Registrant::Foreign,
+                _ => Registrant::New,
+            })
         })
         .await
     }
@@ -477,14 +611,7 @@ impl Registry {
         let now = sql_int(now);
         self.call(move |connection| {
             let transaction = connection.transaction()?;
-            transaction.execute("UPDATE devices SET revoked = 1 WHERE id = ?1", [&id])?;
-            retire_name(&transaction, &id, now)?;
-            record_change(&transaction, &id)?;
-            transaction.execute(
-                "UPDATE certificates SET state = ?2, error = ?3 WHERE device = ?1 AND state = ?4",
-                params![id, STATE_FAILED, REVOKED_DURING_ORDER, STATE_PENDING],
-            )?;
-            let queued = revoke_issued(&transaction, &id, false, now)?;
+            let queued = revoke_device(&transaction, &id, now)?;
             transaction.commit()?;
             Ok(queued)
         })
@@ -492,14 +619,20 @@ impl Registry {
     }
 
     /// Removes devices unseen since `cutoff`, retiring their names for good, and forgets quota
-    /// events no window looks at any more. Returns the retired names.
+    /// events no window looks at any more, spent nonces and bans that expired, and abuse events
+    /// older than a year. Suspended devices stay, so their keys keep hearing why. Returns the
+    /// retired names.
     pub async fn expire(&self, cutoff: u64, now: u64) -> Result<Vec<String>> {
         let quota_cutoff = sql_int(now.saturating_sub(WEEK_SECS));
+        let abuse_cutoff = sql_int(now.saturating_sub(YEAR_SECS));
         let (cutoff, now) = (sql_int(cutoff), sql_int(now));
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let expired: Vec<(String, String)> = transaction
-                .prepare("SELECT id, name FROM devices WHERE last_seen < ?1")?
+                .prepare(
+                    "SELECT id, name FROM devices
+                     WHERE last_seen < ?1 AND suspended_reason IS NULL",
+                )?
                 .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             for (id, _) in &expired {
@@ -512,6 +645,12 @@ impl Registry {
                 transaction.execute("DELETE FROM devices WHERE id = ?1", [id])?;
             }
             transaction.execute("DELETE FROM quota_events WHERE at < ?1", [quota_cutoff])?;
+            transaction.execute("DELETE FROM used_nonces WHERE expires <= ?1", [now])?;
+            transaction.execute("DELETE FROM banned_networks WHERE until <= ?1", [now])?;
+            transaction.execute(
+                "DELETE FROM abuse_events WHERE observed_at < ?1",
+                [abuse_cutoff],
+            )?;
             transaction.commit()?;
             Ok(expired.into_iter().map(|(_, name)| name).collect())
         })
@@ -1135,11 +1274,11 @@ impl Registry {
 
 /// SQLite stores signed integers. Unix seconds and change versions fit until long after anyone
 /// reads this.
-fn sql_int(unsigned: u64) -> i64 {
+pub(crate) fn sql_int(unsigned: u64) -> i64 {
     i64::try_from(unsigned).unwrap_or(i64::MAX)
 }
 
-fn unix_int(sql: i64) -> u64 {
+pub(crate) fn unix_int(sql: i64) -> u64 {
     u64::try_from(sql).unwrap_or_default()
 }
 
@@ -1175,7 +1314,8 @@ fn migrate_to(connection: &mut Connection, target: usize) -> Result<()> {
 fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
     let row = connection
         .query_row(
-            "SELECT name, public_key, revoked, location FROM devices WHERE id = ?1",
+            "SELECT name, public_key, revoked, location, suspended_reason, capped_until
+             FROM devices WHERE id = ?1",
             [id],
             |row| {
                 Ok((
@@ -1183,21 +1323,27 @@ fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
                     row.get::<_, String>(1)?,
                     row.get(2)?,
                     row.get(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(name, public_key, revoked, location)| {
-        let public_key =
-            PublicKey::parse(&public_key).map_err(|_| RegistryError::Key(id.to_owned()))?;
-        Ok(DeviceRecord {
-            id: id.to_owned(),
-            name,
-            public_key,
-            revoked,
-            location,
-        })
-    })
+    row.map(
+        |(name, public_key, revoked, location, suspended, capped_until)| {
+            let public_key =
+                PublicKey::parse(&public_key).map_err(|_| RegistryError::Key(id.to_owned()))?;
+            Ok(DeviceRecord {
+                id: id.to_owned(),
+                name,
+                public_key,
+                revoked,
+                location,
+                suspended: suspended.map(|reason| parse_reason(&reason)),
+                capped_until: capped_until.map(unix_int),
+            })
+        },
+    )
     .transpose()
 }
 
@@ -1257,14 +1403,43 @@ fn current_certificate(
         .optional()?)
 }
 
-/// Checks the quota of the client's address and, for IPv6, of its /48, then the location's.
-fn check_registration_quota(
+/// The location `id` first registered in, which it stays bound to.
+fn bound_location(transaction: &Transaction<'_>, id: &str) -> Result<Option<String>> {
+    Ok(transaction
+        .query_row(
+            "SELECT location FROM device_locations WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Refuses a banned client network and a location closed to registrations, then checks the
+/// quota of the client's address and, for IPv6, of its /48, then the location's.
+fn check_new_registration(
     transaction: &Transaction<'_>,
     client: &ClientKey,
     location: &str,
     limits: RegistrationLimits,
     since: i64,
+    now: i64,
 ) -> Result<()> {
+    let banned: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM banned_networks WHERE network = ?1 AND until > ?2)",
+        params![client.address, now],
+        |row| row.get(0),
+    )?;
+    if banned {
+        return Err(RegistryError::Banned);
+    }
+    let closed: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM closed_registrations WHERE location = ?1)",
+        [location],
+        |row| row.get(0),
+    )?;
+    if closed {
+        return Err(RegistryError::RegistrationClosed);
+    }
     for (key, limit) in client.limits(limits.per_ip) {
         if quota_used(transaction, SCOPE_REGISTRATION, key, since)? >= limit {
             return Err(RegistryError::RegistrationQuota);
@@ -1291,6 +1466,19 @@ fn record_change(transaction: &Transaction<'_>, id: &str) -> Result<()> {
         [id],
     )?;
     Ok(())
+}
+
+/// Revokes the device and retires its name, fails its pending orders, and marks its unexpired
+/// certificates revoked and queues them for the CA. Returns how many it queued.
+fn revoke_device(transaction: &Transaction<'_>, id: &str, now: i64) -> Result<usize> {
+    transaction.execute("UPDATE devices SET revoked = 1 WHERE id = ?1", [id])?;
+    retire_name(transaction, id, now)?;
+    record_change(transaction, id)?;
+    transaction.execute(
+        "UPDATE certificates SET state = ?2, error = ?3 WHERE device = ?1 AND state = ?4",
+        params![id, STATE_FAILED, REVOKED_DURING_ORDER, STATE_PENDING],
+    )?;
+    revoke_issued(transaction, id, false, now)
 }
 
 /// Marks the device's unexpired issued certificates revoked, all of them or only the newest,
@@ -1385,15 +1573,18 @@ mod tests {
         path::Path,
     };
 
-    use caudra_connect::{DeviceKey, api::CertificateState};
+    use caudra_connect::{
+        DeviceKey,
+        api::{CertificateState, SuspensionReason},
+    };
     use rusqlite::{Connection, params};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
         Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState, FailedOrder,
-        MIGRATIONS, OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError,
-        RenewalWindow, Result, WEEK_SECS, migrate_to, sql_int,
+        MIGRATIONS, NetworkAdmission, OrderLimits, OrderRequest, RegistrationLimits, Registry,
+        RegistryError, RenewalWindow, Result, WEEK_SECS, Work, migrate_to, sql_int,
     };
     use crate::{
         certificates::Issued,
@@ -1429,6 +1620,9 @@ mod tests {
     const US: &str = "us";
     /// The schema version before devices had a location.
     const BEFORE_LOCATIONS: usize = 5;
+    /// The schema version before suspensions, bans and client network caps.
+    const BEFORE_ABUSE_CONTROLS: usize = 6;
+    const BAN_DAYS: u64 = 1;
     const EU_ZONE: &str = "eu.d.caudra.net";
     const US_ZONE: &str = "us.d.caudra.net";
 
@@ -1468,7 +1662,14 @@ mod tests {
     ) -> Result<DeviceRecord> {
         let key = DeviceKey::generate().unwrap().public_key();
         registry
-            .register(key, NO_LOCATION.into(), client, REGISTRATIONS, now)
+            .register(
+                key,
+                NO_LOCATION.into(),
+                client,
+                REGISTRATIONS,
+                Work::Exempt,
+                now,
+            )
             .await
     }
 
@@ -1554,6 +1755,7 @@ mod tests {
                 NO_LOCATION.into(),
                 client(),
                 REGISTRATIONS,
+                Work::Exempt,
                 NOW + 2,
             )
             .await
@@ -1583,6 +1785,7 @@ mod tests {
                     NO_LOCATION.into(),
                     client(),
                     REGISTRATIONS,
+                    Work::Exempt,
                     NOW
                 )
                 .await,
@@ -1786,6 +1989,7 @@ mod tests {
                 location.into(),
                 ClientKey::new(IpAddr::V4(address)),
                 REGISTRATIONS,
+                Work::Exempt,
                 NOW,
             )
         };
@@ -2014,7 +2218,14 @@ mod tests {
     async fn register_in(registry: &Registry, location: &str, now: u64) -> DeviceRecord {
         let key = DeviceKey::generate().unwrap().public_key();
         registry
-            .register(key, location.into(), client(), REGISTRATIONS, now)
+            .register(
+                key,
+                location.into(),
+                client(),
+                REGISTRATIONS,
+                Work::Exempt,
+                now,
+            )
             .await
             .unwrap()
     }
@@ -2093,7 +2304,14 @@ mod tests {
         assert_eq!(upgraded, (bound, all_versions));
         assert!(matches!(
             registry
-                .register(expired, EU.into(), client(), REGISTRATIONS, NOW)
+                .register(
+                    expired,
+                    EU.into(),
+                    client(),
+                    REGISTRATIONS,
+                    Work::Exempt,
+                    NOW
+                )
                 .await,
             Err(RegistryError::OtherLocation)
         ));
@@ -2102,6 +2320,71 @@ mod tests {
         Registry::open(&path).unwrap();
 
         assert_eq!(bindings_and_versions(&path), upgraded);
+    }
+
+    #[tokio::test]
+    async fn a_registry_from_before_abuse_controls_upgrades_with_its_devices() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DB_FILE);
+        let key = DeviceKey::generate().unwrap().public_key();
+        let mut connection = Connection::open(&path).unwrap();
+        migrate_to(&mut connection, BEFORE_ABUSE_CONTROLS).unwrap();
+        connection
+            .execute(
+                "INSERT INTO devices (id, name, public_key, created, last_seen, location)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                params![
+                    key.device_id(),
+                    MIRRORED_NAME,
+                    key.to_string(),
+                    sql_int(NOW),
+                    EU
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO device_locations (id, location) VALUES (?1, ?2)",
+                params![key.device_id(), EU],
+            )
+            .unwrap();
+        drop(connection);
+
+        let registry = Registry::open(&path).unwrap();
+
+        let device = registry.device(key.device_id()).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                device.name.as_str(),
+                device.location.as_str(),
+                device.suspended,
+                device.capped_until
+            ),
+            (MIRRORED_NAME, EU, None, None)
+        );
+        assert!(matches!(
+            registry
+                .admit_client_network(device.id.clone(), KEY_HASH.into(), LIMIT, NOW)
+                .await
+                .unwrap(),
+            NetworkAdmission::Admitted { .. }
+        ));
+        let suspension = registry
+            .suspend(
+                device,
+                SuspensionReason::Phishing,
+                None,
+                Some(BAN_DAYS),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (suspension.device.suspended, suspension.banned),
+            (Some(SuspensionReason::Phishing), None)
+        );
+        let (_, versions) = bindings_and_versions(&path);
+        assert_eq!(versions.len(), MIGRATIONS.len());
     }
 
     #[test_case(Some(EU_ZONE), EU_ZONE, false ; "the_same_zone")]
@@ -2143,6 +2426,7 @@ mod tests {
                 location.into(),
                 client(),
                 REGISTRATIONS,
+                Work::Exempt,
                 NOW,
             )
         };
@@ -2170,6 +2454,7 @@ mod tests {
                 location.into(),
                 client(),
                 REGISTRATIONS,
+                Work::Exempt,
                 NOW + 2,
             )
         };

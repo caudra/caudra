@@ -43,7 +43,7 @@ use crate::{
     forward::{DeviceAuthority, IssuerLink, issuer_http},
     identity::Identity,
     issuer_server::{IssuerServer, IssuerStartError, RelayPins},
-    registry::{Changes, DeviceState},
+    registry::{Changes, DeviceState, Work},
     relay::SyncError,
     relay::{APEX_HSTS, MAX_TUNNEL_HANDSHAKES_PER_ADDRESS},
     revoke,
@@ -55,6 +55,8 @@ use crate::{
     tls::crypto_provider,
     unix_now,
 };
+
+mod abuse;
 
 const PING: &[u8] = b"ping through the relay";
 const UNKNOWN_HOST: &str = "example.com";
@@ -797,7 +799,12 @@ async fn error_code(response: reqwest::Response) -> (StatusCode, ErrorCode) {
 
 /// A sync from the first cursor that reports `seen` online.
 fn sync_body(seen: Vec<String>) -> Vec<u8> {
-    serde_json::to_vec(&SyncRequest { seen, since: 0 }).unwrap()
+    serde_json::to_vec(&SyncRequest {
+        seen,
+        since: 0,
+        capped: Vec::new(),
+    })
+    .unwrap()
 }
 
 #[test_case(Caller::Relay, true, true ; "pinned_both_ways")]
@@ -1629,6 +1636,7 @@ async fn an_issuer_starts_only_with_a_relay_for_every_location_its_devices_live_
             location.into(),
             ClientKey::new(Ipv4Addr::LOCALHOST.into()),
             config.registrations,
+            Work::Exempt,
             unix_now(),
         )
     };

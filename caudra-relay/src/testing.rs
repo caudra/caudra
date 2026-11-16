@@ -56,6 +56,8 @@ use crate::{
 
 pub const TEST_RELAY_HOST: &str = "relay.test";
 pub const TEST_DEVICE_ZONE: &str = "d.test";
+/// The registration work test authorities ask of a new device key.
+pub const TEST_WORK_BITS: u8 = 4;
 const DB_FILE: &str = "relay.db";
 const ISSUER_DB_FILE: &str = "issuer.db";
 const ISSUER_NAME: &str = "caudra-issuer";
@@ -281,6 +283,14 @@ impl Revoker for LocalIssuer {
     }
 }
 
+/// The authority `config` asks for, with work cheap enough that tests solve it at once.
+fn test_authority(config: &RelayConfig) -> AuthorityConfig {
+    AuthorityConfig {
+        work_bits: TEST_WORK_BITS,
+        ..AuthorityConfig::from(config)
+    }
+}
+
 /// A relay over `registry` whose device authority runs in process, both ordering through
 /// `issuer`, as a relay with a local issuer starts. Not yet serving.
 #[cfg(test)]
@@ -290,7 +300,7 @@ pub(crate) async fn local_relay(
     issuer: Arc<dyn Issuer>,
 ) -> Result<Relay, RelayError> {
     let authority = Authority::start(
-        AuthorityConfig::from(&config),
+        test_authority(&config),
         registry.clone(),
         Arc::clone(&issuer),
     )
@@ -505,7 +515,7 @@ impl RegionalIssuer {
         let issuer = Arc::new(LocalIssuer::new(dns.clone()).map_err(IssueError::from)?);
         let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
         config.limits = limits;
-        let config = AuthorityConfig::from(&config);
+        let config = test_authority(&config);
         let split = SplitIssuer::start(config, Arc::clone(&issuer), None, locations).await?;
         Ok(Self {
             split: Arc::new(split),
@@ -638,7 +648,7 @@ impl TestRelay {
             Topology::Split => Upstream::Remote {
                 split: Arc::new(
                     SplitIssuer::start(
-                        AuthorityConfig::from(&config),
+                        test_authority(&config),
                         Arc::clone(&issuer),
                         relay_trusts,
                         &[NO_LOCATION],
@@ -701,12 +711,9 @@ impl TestRelay {
         };
         let (relay, authority) = match &upstream {
             Upstream::Local => {
-                let authority = Authority::start(
-                    AuthorityConfig::from(&config),
-                    registry.clone(),
-                    relay_issuer,
-                )
-                .await?;
+                let authority =
+                    Authority::start(test_authority(&config), registry.clone(), relay_issuer)
+                        .await?;
                 let local = DeviceAuthority::Local(Arc::clone(&authority));
                 let relay = Relay::start(config.clone(), registry, local, own).await?;
                 (relay, authority)
@@ -839,6 +846,22 @@ impl TestRelay {
     #[cfg(test)]
     pub(crate) fn tunnels_kicked(&self) -> u64 {
         self.shared.metrics.tunnels_kicked()
+    }
+
+    /// How many clients the relay refused for a device past its daily cap of client networks.
+    #[cfg(test)]
+    pub(crate) fn client_network_refusals(&self) -> u64 {
+        self.shared.network_cap.refusals()
+    }
+
+    /// Whether the relay's cap takes a client of `device` from `ip` now, as a connection from
+    /// that address would be decided.
+    #[cfg(test)]
+    pub(crate) async fn admits_client(&self, device: &str, ip: Ipv4Addr) -> bool {
+        self.shared
+            .network_cap
+            .admit(&self.shared.registry, device, ip.into(), unix_now())
+            .await
     }
 
     /// How many syncs the authority answered for another device zone.

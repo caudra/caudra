@@ -16,6 +16,7 @@ use caudra_relay::dns::{
 };
 use clap::{Args, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, WrapErr, bail};
+use url::Url;
 
 pub const DEFAULT_DNS_ZONE: &str = "caudra.net";
 const DNS_ENV: &str = "CAUDRA_DNS";
@@ -38,6 +39,8 @@ const APEX_LOCATION_UNKNOWN: &str = "--apex-location names no --location";
 const APEX_LOCATION_SINGLE: &str = "--apex-location picks a --location relay, so it needs --location instead of --relay-ipv4 and --relay-ipv6";
 const APEX_LOCATION_UNUSED: &str =
     "--apex-location names where --apex-redirect points, so it needs --apex-redirect";
+const NOT_A_PULL_REQUEST: &str = "expected the https URL of a Public Suffix List pull request";
+const HTTPS: &str = "https";
 const LOCATION_SEPARATOR: char = '=';
 const ADDRESS_SEPARATOR: char = ',';
 
@@ -205,6 +208,10 @@ pub struct ZoneArgs {
     /// adds the A and AAAA records.
     #[arg(long, env = "CAUDRA_DNS_APEX_REDIRECT")]
     apex_redirect: bool,
+    /// The Public Suffix List pull request that adds the device zone, published as the TXT
+    /// record `_psl.<device zone>` the list's reviewers check.
+    #[arg(long, env = "CAUDRA_DNS_PSL_PULL", value_parser = psl_pull)]
+    psl_pull: Option<String>,
 }
 
 impl ZoneArgs {
@@ -261,6 +268,7 @@ impl ZoneArgs {
             relays,
             acme_account_url: self.acme_account_url.clone(),
             apex,
+            psl_pull: self.psl_pull.clone(),
         })
     }
 
@@ -316,6 +324,13 @@ fn parse_location(text: &str) -> Result<Location, &'static str> {
 
 fn host_name(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn psl_pull(url: &str) -> Result<String, &'static str> {
+    match Url::parse(url) {
+        Ok(parsed) if parsed.scheme() == HTTPS => Ok(url.to_owned()),
+        _ => Err(NOT_A_PULL_REQUEST),
+    }
 }
 
 fn lets_encrypt_account(url: &str) -> Result<String, &'static str> {
@@ -490,6 +505,7 @@ mod tests {
     const EU_CHALLENGE: &str = "_acme-challenge.quiet-otter-7f3k.eu.d.caudra.net";
     const EU_DEVICE: &str = "quiet-otter-7f3k.eu.d.caudra.net";
     const EU_ALIAS_TARGET: &str = "_relay.eu.d.caudra.net";
+    const PSL_PULL: &str = "https://github.com/publicsuffix/list/pull/1";
 
     #[derive(Parser)]
     struct Dns {
@@ -664,8 +680,18 @@ mod tests {
     #[test_case(&["--acme-account-url", "https://acme-staging-v02.api.letsencrypt.org/acme/acct/1"] ; "staging_account")]
     #[test_case(&["--relay-ipv4", "2001:db8::1"] ; "ipv6_as_ipv4")]
     #[test_case(&["--dns-provider", "route53"] ; "unknown_provider")]
+    #[test_case(&["--psl-pull", "github.com/publicsuffix/list/pull/1"] ; "psl_pull_without_scheme")]
     fn refuses_bad_flags(extra: &[&str]) {
         assert!(zone_args(extra).is_err());
+    }
+
+    #[test]
+    fn the_psl_pull_request_reaches_the_spec() {
+        let spec = zone_args(&["--psl-pull", PSL_PULL])
+            .unwrap()
+            .spec()
+            .unwrap();
+        assert_eq!(spec.psl_pull.as_deref(), Some(PSL_PULL));
     }
 
     #[test_case(&[], false ; "relay_only")]

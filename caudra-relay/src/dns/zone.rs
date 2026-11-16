@@ -51,6 +51,8 @@ const DMARC_LABEL: &str = "_dmarc";
 const NO_DKIM: &str = "v=DKIM1; p=";
 const DKIM_WILDCARD: &str = "*._domainkey";
 const WILDCARD: &str = "*";
+/// Where the Public Suffix List checks a request to list the device zone.
+const PSL_LABEL: &str = "_psl";
 const NULL_MX_PRIORITY: u16 = 0;
 const CAA_FLAGS: u8 = 0;
 /// Types that hold a name alone, so another record there needs this one gone first.
@@ -94,6 +96,9 @@ pub struct ZoneSpec {
     pub acme_account_url: String,
     /// The relay that serves the apex redirect, which the apex points at.
     pub apex: Option<RelayAddresses>,
+    /// The Public Suffix List pull request that lists the device zone, which `_psl.<device
+    /// zone>` names.
+    pub psl_pull: Option<String>,
 }
 
 /// One step toward the desired zone.
@@ -179,6 +184,9 @@ impl ZoneSpec {
         records.push(txt(&format!("{DMARC_LABEL}.{zone}"), DMARC));
         records.push(txt(&format!("{DKIM_WILDCARD}.{zone}"), NO_DKIM));
         records.extend(relays.iter().map(|(_, devices, _)| null_mx(devices)));
+        if let Some(pull) = &self.psl_pull {
+            records.push(txt(&format!("{PSL_LABEL}.{}", self.device_zone), pull));
+        }
         records
     }
 
@@ -362,6 +370,8 @@ mod tests {
     const US_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
     const EU_DEVICE: &str = "quiet-otter-7f3k.eu.d.caudra.net";
     const EU_ALIAS_TARGET: &str = "_relay.eu.d.caudra.net";
+    const PSL_PULL: &str = "https://github.com/publicsuffix/list/pull/1";
+    const PSL_NAME: &str = "_psl.d.caudra.net";
 
     fn spec(apex_redirect: bool) -> ZoneSpec {
         ZoneSpec {
@@ -371,6 +381,7 @@ mod tests {
             relays: Relays::Single(relay()),
             acme_account_url: ACCOUNT.into(),
             apex: apex_redirect.then(relay),
+            psl_pull: None,
         }
     }
 
@@ -486,6 +497,17 @@ mod tests {
                 mx(DEVICES, 0, "."),
             ]
         );
+    }
+
+    #[test]
+    fn a_psl_pull_request_is_named_below_the_device_zone() {
+        let records = ZoneSpec {
+            psl_pull: Some(PSL_PULL.into()),
+            ..spec(false)
+        }
+        .records(TTL);
+        assert_eq!(records.last(), Some(&txt(PSL_NAME, PSL_PULL)));
+        assert_eq!(&records[..records.len() - 1], spec(false).records(TTL));
     }
 
     #[test]

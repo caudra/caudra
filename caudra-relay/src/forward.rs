@@ -20,6 +20,7 @@ use url::Url;
 use crate::{
     authority::{Authority, PATH_SYNC, RelayLocation, SyncAnswer, SyncRequest},
     identity::{CertPin, Identity, IdentityError},
+    registry::CappedDevice,
 };
 
 /// A forwarded request waits this long for the issuer, which answers an order within seconds.
@@ -186,9 +187,19 @@ impl IssuerLink {
         }
     }
 
-    /// Reports the devices seen online and returns the devices changed after cursor `since`.
-    pub async fn sync(&self, seen: Vec<String>, since: u64) -> Result<SyncAnswer, Unreachable> {
-        let body = serde_json::to_vec(&SyncRequest { seen, since })?;
+    /// Reports the devices seen online and those capped, and returns the devices changed after
+    /// cursor `since`.
+    pub async fn sync(
+        &self,
+        seen: Vec<String>,
+        since: u64,
+        capped: Vec<CappedDevice>,
+    ) -> Result<SyncAnswer, Unreachable> {
+        let body = serde_json::to_vec(&SyncRequest {
+            seen,
+            since,
+            capped,
+        })?;
         let request = Request::builder()
             .method(Method::POST)
             .uri(PATH_SYNC)

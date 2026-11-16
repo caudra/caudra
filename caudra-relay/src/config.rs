@@ -5,7 +5,10 @@ use color_eyre::eyre::{Result, bail};
 use http::HeaderValue;
 use url::Url;
 
-use crate::dns::{at_or_below, is_dns_label, overlap};
+use crate::{
+    dns::{at_or_below, is_dns_label, overlap},
+    secret::Secret,
+};
 
 pub const DEFAULT_DRAIN: Duration = Duration::from_secs(80);
 pub const MAX_DRAIN: Duration = Duration::from_secs(90);
@@ -23,12 +26,15 @@ const DEFAULT_CONNECTIONS_PER_IP: usize = 256;
 const DEFAULT_STREAMS_PER_CLIENT: usize = MAX_RELAY_STREAMS / 2;
 const DEFAULT_BANDWIDTH_PER_DEVICE: u64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY: u32 = 32;
 const MAX_DNS_NAME: usize = 253;
 const APEX_PAIR_REQUIRED: &str = "--apex-host and --apex-redirect must be set together";
 const APEX_HOST_INVALID: &str = "--apex-host must be a DNS name that is neither the relay host nor the device zone, nor below either";
 const HOSTS_OVERLAP: &str = "the relay host and the device zone must not be equal or lie one below the other, or device names would collide with the relay's own";
 const APEX_REDIRECT_INVALID: &str = "--apex-redirect must be an absolute https URL";
 const HTTPS_PREFIX: &str = "https://";
+const SECURITY_CONTACT_INVALID: &str = "--apex-security-contact must be an email address";
+const SECURITY_CONTACT_WITHOUT_APEX: &str = "--apex-security-contact needs --apex-host";
 
 /// Quotas the relay enforces per client address and per device. Whatever one IPv4 address or
 /// IPv6 /64 may use, its IPv6 /48 may use four times over.
@@ -62,6 +68,9 @@ pub struct Limits {
     pub bandwidth_per_device: u64,
     /// A spliced stream that carries nothing in either direction for this long is closed.
     pub idle_timeout: Duration,
+    /// Client networks, each an IPv4 address or IPv6 /48, active for one device within the last
+    /// 24 hours. Clients from networks beyond it are refused.
+    pub client_networks_per_device_per_day: u32,
 }
 
 impl Default for Limits {
@@ -79,6 +88,7 @@ impl Default for Limits {
             streams_per_client: DEFAULT_STREAMS_PER_CLIENT,
             bandwidth_per_device: DEFAULT_BANDWIDTH_PER_DEVICE,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            client_networks_per_device_per_day: DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY,
         }
     }
 }
@@ -90,6 +100,11 @@ pub struct RelayConfig {
     /// Devices live at `<name>.<device_zone>`.
     pub device_zone: String,
     apex: Option<(String, HeaderValue)>,
+    /// The address the apex host's `/.well-known/security.txt` names.
+    security_contact: Option<String>,
+    /// Keys the hashes of the client networks the relay records. Without one, each start makes
+    /// a key of its own.
+    pub client_network_key: Option<Secret>,
     pub limits: Limits,
     /// How long a shutdown waits for open streams, at most [`MAX_DRAIN`].
     pub drain: Duration,
@@ -103,6 +118,8 @@ impl RelayConfig {
             relay_host: relay_host.into(),
             device_zone: device_zone.into(),
             apex: None,
+            security_contact: None,
+            client_network_key: None,
             limits: Limits::default(),
             drain: DEFAULT_DRAIN,
             inactive_after: DEFAULT_INACTIVE_AFTER,
@@ -144,6 +161,36 @@ impl RelayConfig {
         };
         self.apex = Some((host, header));
         Ok(())
+    }
+
+    /// Sets the address the apex host's `security.txt` names, which needs an apex host.
+    pub fn set_security_contact(&mut self, contact: Option<&str>) -> Result<()> {
+        let Some(contact) = contact else {
+            self.security_contact = None;
+            return Ok(());
+        };
+        if self.apex.is_none() {
+            bail!(SECURITY_CONTACT_WITHOUT_APEX);
+        }
+        let valid = contact
+            .chars()
+            .all(|character| character.is_ascii_graphic())
+            && contact.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && !domain.contains('@')
+                    && domain.contains('.')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+            });
+        if !valid {
+            bail!(SECURITY_CONTACT_INVALID);
+        }
+        self.security_contact = Some(contact.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn security_contact(&self) -> Option<&str> {
+        self.security_contact.as_deref()
     }
 
     /// Refuses a relay host and a device zone whose names overlap.

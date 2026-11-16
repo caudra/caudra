@@ -23,7 +23,8 @@ use caudra_connect::{
     Verifier,
     api::{
         CertificateOrder, CertificateState, CertificateStatus, Device, PATH_DEVICES,
-        RegisterRequest, certificate_path, device_path,
+        PATH_REGISTER_CHALLENGE, RegisterRequest, RegistrationChallenge, SuspensionReason,
+        certificate_path, device_path,
     },
     signing::MAX_FUTURE_SKEW_SECS,
 };
@@ -34,15 +35,19 @@ use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
 use crate::{
+    abuse::{AUTO_SUSPEND_MAX_PER_HOUR, Abuse, AlertWebhook, DEFAULT_ABUSE_CONTACT},
     api::{ApiError, SignedRequest},
     certificates::{check_csr, decode_csr, issue, leaf},
     config::{Limits, RelayConfig},
     issuer::{IssueError, Issuer, Revoker},
     metrics::write_metric,
+    registration_work::{self, DEFAULT_REGISTRATION_WORK_BITS},
     registry::{
-        Changes, DeviceRecord, FailedOrder, OrderLimits, OrderRequest, RegistrationLimits,
-        Registry, RegistryError,
+        AbuseAction, CappedDevice, Changes, DeviceRecord, FailedOrder, Hit, OrderLimits,
+        OrderRequest, Registrant, RegistrationLimits, Registry, RegistryError, Reported, Work,
+        reason_label,
     },
+    secret::Secret,
     throttle::ClientKey,
     unix_now,
 };
@@ -58,6 +63,7 @@ const ORDER_ANSWER_WAIT: Duration = Duration::from_secs(5);
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How often revocations the CA has not confirmed yet are sent again.
 const REVOCATION_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const PAUSED_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const ID: &str = "{id}";
 const RESTARTED: &str = "the issuer restarted before the order finished";
 const NO_CLIENT: &str = "the relay named no client address";
@@ -71,6 +77,13 @@ pub struct AuthorityConfig {
     pub orders: OrderLimits,
     /// Devices unseen for this long are expired and their names retired.
     pub inactive_after: Duration,
+    /// The zero bits a new device key's registration work needs.
+    pub work_bits: u8,
+    /// Seals registration challenges. Without one, each start makes a key of its own.
+    pub work_key: Option<Secret>,
+    /// Where a suspended device's owner appeals.
+    pub abuse_contact: String,
+    pub abuse_webhook: Option<AlertWebhook>,
 }
 
 impl From<&RelayConfig> for AuthorityConfig {
@@ -96,6 +109,10 @@ impl AuthorityConfig {
                 total: limits.new_certificates_per_week,
             },
             inactive_after,
+            work_bits: DEFAULT_REGISTRATION_WORK_BITS,
+            work_key: None,
+            abuse_contact: DEFAULT_ABUSE_CONTACT.to_owned(),
+            abuse_webhook: None,
         }
     }
 
@@ -105,7 +122,7 @@ impl AuthorityConfig {
     }
 
     /// `<location>.<device zone>`, or the device zone without a location.
-    fn location_zone(&self, location: &str) -> String {
+    pub(crate) fn location_zone(&self, location: &str) -> String {
         match location {
             "" => self.device_zone.clone(),
             location => format!("{location}.{}", self.device_zone),
@@ -126,6 +143,9 @@ pub(crate) struct SyncRequest {
     pub seen: Vec<String>,
     /// The cursor of the relay's last answer, or 0 for every device.
     pub since: u64,
+    /// Devices the relay refused client networks for since its last sync.
+    #[serde(default)]
+    pub capped: Vec<CappedDevice>,
 }
 
 /// What the authority answers a relay's sync.
@@ -144,6 +164,8 @@ pub struct Authority {
     registry: Registry,
     issuer: Arc<dyn Issuer>,
     verifier: Verifier,
+    work_key: Secret,
+    abuse: Abuse,
     /// Certificate orders and CA revocations in flight, which a shutdown drains.
     tasks: TaskTracker,
     certificates_issued: AtomicU64,
@@ -160,7 +182,14 @@ impl Authority {
     ) -> Result<Arc<Self>, RegistryError> {
         registry.fail_pending_orders(RESTARTED).await?;
         let not_before = unix_now().saturating_sub(MAX_FUTURE_SKEW_SECS);
+        let work_key = match config.work_key.clone() {
+            Some(key) => key,
+            None => Secret::random().map_err(|_| RegistryError::Random)?,
+        };
+        let paused = registry.auto_suspend_paused().await?;
         Ok(Arc::new(Self {
+            abuse: Abuse::start(config.abuse_webhook.clone(), paused),
+            work_key,
             config,
             registry,
             issuer,
@@ -175,6 +204,7 @@ impl Authority {
     pub(crate) fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route(PATH_DEVICES, post(register))
+            .route(PATH_REGISTER_CHALLENGE, post(challenge))
             .route(&device_path(ID), get(device).delete(forget))
             .route(&certificate_path(ID), post(order).get(certificate))
             .route(PATH_SYNC, post(sync))
@@ -182,13 +212,20 @@ impl Authority {
     }
 
     /// Retires devices unseen for the configured time, every hour, for good, and sends the CA
-    /// the revocations it has not confirmed yet, every few minutes.
+    /// the revocations it has not confirmed yet, every few minutes. Reads every minute whether
+    /// an operator paused or resumed automatic suspensions.
     pub async fn maintain(self: Arc<Self>) {
         let mut expiry = interval(EXPIRY_INTERVAL);
         let mut revocations = interval(REVOCATION_RETRY_INTERVAL);
+        let mut paused = interval(PAUSED_REFRESH_INTERVAL);
         loop {
             tokio::select! {
                 _ = expiry.tick() => self.expire().await,
+                _ = paused.tick() => {
+                    if let Err(error) = self.refresh_paused().await {
+                        warn!(%error, "reading whether automatic suspensions are paused failed");
+                    }
+                }
                 _ = revocations.tick() => {
                     if let Err(error) = revoke_queued(&self.registry, self.issuer.as_ref(), None).await {
                         warn!(%error, "reading the queued CA revocations failed");
@@ -248,7 +285,71 @@ impl Authority {
         ] {
             write_metric(&mut text, name, "counter", counter.load(Ordering::Relaxed));
         }
+        self.abuse.render(&mut text);
         text
+    }
+
+    pub(crate) fn config(&self) -> &AuthorityConfig {
+        &self.config
+    }
+
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Records `hit`, suspending its device unless the breaker holds automatic suspensions,
+    /// and tells the operator. `None` when the registry had recorded it already.
+    pub(crate) async fn report(
+        self: &Arc<Self>,
+        hit: Hit,
+    ) -> Result<Option<Reported>, RegistryError> {
+        let Some(reported) = self
+            .registry
+            .report(hit, AUTO_SUSPEND_MAX_PER_HOUR, unix_now())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let event = &reported.event;
+        if reported.tripped {
+            error!(
+                max_per_hour = AUTO_SUSPEND_MAX_PER_HOUR,
+                device = event.device_id,
+                "too many automatic suspensions in an hour, pausing them until `caudra-relay issuer abuse resume`"
+            );
+        }
+        if reported.held {
+            self.abuse.set_paused(true);
+        }
+        if event.action == AbuseAction::Suspended {
+            warn!(
+                device = event.device_id,
+                name = event.name,
+                source = event.source.label(),
+                reason = reason_label(event.reason),
+                detail = event.detail,
+                "suspended a device"
+            );
+        }
+        self.abuse.record(event);
+        if reported.queued > 0 {
+            self.revoke_in_background(event.device_id.clone());
+        }
+        Ok(Some(reported))
+    }
+
+    /// Reads whether automatic suspensions are paused, which an operator may have changed.
+    pub(crate) async fn refresh_paused(&self) -> Result<bool, RegistryError> {
+        let paused = self.registry.auto_suspend_paused().await?;
+        self.abuse.set_paused(paused);
+        Ok(paused)
+    }
+
+    fn suspended(&self, reason: SuspensionReason) -> ApiError {
+        ApiError::Suspended {
+            reason,
+            contact: self.config.abuse_contact.clone(),
+        }
     }
 
     /// The locations of live devices that `served` lacks, each with how many it holds.
@@ -267,16 +368,17 @@ impl Authority {
     }
 
     #[cfg(test)]
-    pub(crate) fn registry(&self) -> &Registry {
-        &self.registry
+    pub(crate) async fn alerts_delivered(&self, count: u64) {
+        self.abuse.delivered(count).await;
     }
 
     fn device_json(&self, device: DeviceRecord) -> Json<Device> {
+        let now = unix_now();
         Json(Device {
             host: self.config.device_host(&device.name, &device.location),
             id: device.id,
             name: device.name,
-            client_networks_capped_until: None,
+            client_networks_capped_until: device.capped_until.filter(|&until| until > now),
         })
     }
 
@@ -296,7 +398,10 @@ impl Authority {
             .ok_or(ApiError::UnknownDevice)?;
         request.verify(&self.verifier, &device.public_key)?;
         if device.revoked {
-            return Err(ApiError::Revoked);
+            return Err(match device.suspended {
+                Some(reason) => self.suspended(reason),
+                None => ApiError::Revoked,
+            });
         }
         self.registry
             .touch(vec![device.id.clone()], location, unix_now())
@@ -330,22 +435,54 @@ async fn register(
 ) -> Result<Json<Device>, ApiError> {
     let body: RegisterRequest = request.json()?;
     let limits = authority.config.registrations;
-    authority
+    let now = unix_now();
+    let registrant = authority
         .registry
         .check_registration(
             body.public_key.device_id(),
             location.clone(),
             client.clone(),
             limits,
-            unix_now(),
+            now,
         )
         .await?;
     request.verify(&authority.verifier, &body.public_key)?;
+    let work = match registrant {
+        Registrant::Known(DeviceRecord {
+            suspended: Some(reason),
+            ..
+        }) => return Err(authority.suspended(reason)),
+        Registrant::Known(_) | Registrant::Foreign => Work::Missing,
+        Registrant::New => Work::Spent(registration_work::check(
+            &authority.work_key,
+            &location,
+            body.work.as_ref(),
+            &body.public_key,
+            authority.config.work_bits,
+            now,
+        )?),
+    };
     let device = authority
         .registry
-        .register(body.public_key, location, client, limits, unix_now())
+        .register(body.public_key, location, client, limits, work, now)
         .await?;
     Ok(authority.device_json(device))
+}
+
+/// A registration challenge sealed for the location of the relay that asked. Any client may
+/// fetch one, as only the work on it proves anything.
+async fn challenge(
+    State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
+) -> Result<Json<RegistrationChallenge>, ApiError> {
+    let challenge = registration_work::challenge(
+        &authority.work_key,
+        &location,
+        authority.config.work_bits,
+        unix_now(),
+    )
+    .map_err(|_| RegistryError::Random)?;
+    Ok(Json(challenge))
 }
 
 async fn device(
@@ -670,6 +807,15 @@ async fn sync(
             .registry
             .touch(request.seen, location.clone(), unix_now())
             .await?;
+    }
+    if !request.capped.is_empty() {
+        let events = authority
+            .registry
+            .record_caps(request.capped, location.clone(), unix_now())
+            .await?;
+        for event in &events {
+            authority.abuse.record(event);
+        }
     }
     Ok(Json(SyncAnswer {
         device_zone: authority.config.location_zone(&location),

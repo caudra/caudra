@@ -138,6 +138,20 @@ impl RateLimit {
         }
         fits
     }
+
+    /// Gives back a request [`RateLimit::allow`] counted for `client` in the current window.
+    pub fn refund(&self, client: &ClientKey) {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<String> = client
+            .limits(self.limit)
+            .map(|(key, limit)| windows.bucket(key, limit).0.to_owned())
+            .collect();
+        for key in keys {
+            if let Some(count) = windows.current.get_mut(&key) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// Counts what each address, and each IPv6 /48, holds open at once, up to `limit` each.

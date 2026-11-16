@@ -189,7 +189,7 @@ impl Identity {
 }
 
 #[cfg(unix)]
-fn check_owner_only(path: &Path, file: &File) -> Result<(), IdentityError> {
+pub(crate) fn check_owner_only(path: &Path, file: &File) -> Result<(), IdentityError> {
     let mode = file.metadata()?.permissions().mode() & PERMISSION_BITS;
     match mode & SHARED_MODE_BITS {
         0 => Ok(()),
@@ -201,13 +201,13 @@ fn check_owner_only(path: &Path, file: &File) -> Result<(), IdentityError> {
 }
 
 #[cfg(not(unix))]
-fn check_owner_only(_path: &Path, _file: &File) -> Result<(), IdentityError> {
+pub(crate) fn check_owner_only(_path: &Path, _file: &File) -> Result<(), IdentityError> {
     Ok(())
 }
 
 /// Writes `pem` to a temporary file beside `path`, owner-only, and moves it into place unless
 /// `path` exists by then, so a crash never leaves a partial identity behind.
-fn save_new(path: &Path, pem: &str) -> io::Result<()> {
+pub(crate) fn save_new(path: &Path, pem: &str) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

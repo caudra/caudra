@@ -20,10 +20,12 @@ pub enum Outcome {
     Failed,
     /// A CA's TLS-ALPN-01 validation handshake, closed once it completed.
     Validation,
+    /// A client from a network beyond the device's daily cap, refused with a TLS alert.
+    Capped,
 }
 
 impl Outcome {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Api,
         Self::Apex,
         Self::Spliced,
@@ -35,6 +37,7 @@ impl Outcome {
         Self::Timeout,
         Self::Failed,
         Self::Validation,
+        Self::Capped,
     ];
 
     pub fn label(self) -> &'static str {
@@ -50,6 +53,7 @@ impl Outcome {
             Self::Timeout => "timeout",
             Self::Failed => "failed",
             Self::Validation => "validation",
+            Self::Capped => "capped",
         }
     }
 }
