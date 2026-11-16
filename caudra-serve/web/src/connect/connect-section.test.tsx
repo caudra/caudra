@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CONNECT_DISABLE_PATH, CONNECT_PATH, connectApi, connectChangeSchema, type ConnectStatus } from "@/connect/api"
+import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, SUSPENDED_CONNECT, SUSPENDED_LABEL, connectApi, connectChangeSchema, type ConnectStatus } from "@/connect/api"
 import { ConnectSection, CONNECT_UNAVAILABLE, connectLabel } from "@/connect/connect-section"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
@@ -10,9 +10,12 @@ const HOST = "device.example.test"
 const NOW = Date.UTC(2026, 10, 15)
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
+const CONTACT = "abuse@caudra.ai"
+const SUSPENSION = { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: REFUSED, time: NOW }
+const CAP_DURATION = 60_000
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 afterEach(() => {
@@ -27,12 +30,18 @@ function server(initial = OFF, readStatus?: () => Promise<Response>) {
     status: initial,
     refusal: false,
     staleOnce: null as ConnectStatus | null,
+    suspendOnce: false,
     fetch: async (path: string, init?: RequestInit) => {
       if (!path.startsWith(CONNECT_PATH)) return new Promise<Response>(() => undefined)
       const method = init?.method ?? "GET"
       asked.push({ path, method, token: new Headers(init?.headers).get("Authorization") })
       if (init?.body) bodies.push(JSON.parse(String(init.body)))
       if (method === "GET" && readStatus) return readStatus()
+      if (method === "POST" && fake.suspendOnce) {
+        fake.suspendOnce = false
+        fake.status = { ...OFF, suspended: SUSPENSION }
+        return new Response(SUSPENDED_CONNECT, { status: 409 })
+      }
       if (method === "POST" && fake.staleOnce) {
         fake.status = fake.staleOnce
         fake.staleOnce = null
@@ -74,7 +83,8 @@ async function click(label: string, parent: ParentNode = document) {
 test.each<[Partial<ConnectStatus>, string]>([
   [{ state: "unavailable" }, "Off"],
   [{ state: "off" }, "Off"],
-  [{ state: "registering" }, "Connecting"],
+  [{ state: "registering" }, "Registering"],
+  [{ suspended: SUSPENSION }, SUSPENDED_LABEL],
   [{ state: "connecting" }, "Connecting"],
   [{ state: "online" }, "Waiting for certificate"],
   [{ state: "online", certificate_valid_until: NOW }, "Waiting for certificate"],
@@ -91,6 +101,40 @@ test("an unavailable experiment explains how to enable it and offers no actions"
   const container = await mount(store)
   expect(container.textContent).toContain(CONNECT_UNAVAILABLE)
   expect(container.querySelectorAll("button")).toHaveLength(0)
+})
+
+test("a suspension survives a refresh and must be forgotten before enabling", async () => {
+  const { store, asked } = server({ ...OFF, host: HOST, suspended: SUSPENSION })
+  const container = await mount(store)
+  await act(async () => store.getState().refreshConnect())
+  expect(container.textContent).toContain(SUSPENDED_CONNECT)
+  expect(container.textContent).toContain(CONTACT)
+  expect(container.querySelector('[data-testid="connect-status"]')?.textContent).toBe(SUSPENDED_LABEL)
+  expect(container.querySelector('[data-testid="connect-url"]')).toBeNull()
+  expect(container.textContent).toContain(SUSPENSION.message)
+  await click("Enable", container)
+  expect(asked.some(({ method }) => method === "POST")).toBe(false)
+  await click("Forget", container)
+  await act(async () => (document.querySelector('[data-testid="confirm-forget-connect"]') as HTMLElement).click())
+  expect(store.getState().connectStatus?.suspended).toBeNull()
+  await click("Enable", container)
+  expect(asked.some(({ method }) => method === "POST")).toBe(true)
+})
+
+test.each([true, false])("a network cap notice is shown only before it expires: %s", async (future) => {
+  const until = Date.now() + (future ? CAP_DURATION : -CAP_DURATION)
+  const { store } = server({ ...ONLINE, client_networks_capped_until: until })
+  const container = await mount(store)
+  expect(container.textContent?.includes(CAP_NOTICE)).toBe(future)
+})
+
+test("a suspension discovered during enable does not ask to move", async () => {
+  const { store, fake } = server()
+  const container = await mount(store)
+  fake.suspendOnce = true
+  await click("Enable", container)
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+  expect(store.getState().connectStatus?.suspended).toEqual(SUSPENSION)
 })
 
 test.each(["tunnel_error", "certificate_error"] as const)("recovering %s does not hide the other error", async (first) => {

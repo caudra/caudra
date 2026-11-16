@@ -14,8 +14,10 @@ mod tunnel;
 
 #[cfg(debug_assertions)]
 use std::env;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 #[cfg(debug_assertions)]
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -28,19 +30,22 @@ use caudra_config::connect::{
     ConnectWriteError, LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice, set_connect_enabled,
     set_connect_location,
 };
-use caudra_connect::api::DEFAULT_DEVICE_ZONE;
+use caudra_connect::api::{DEFAULT_DEVICE_ZONE, ErrorCode, SuspensionReason};
 use caudra_connect::location::{HOSTED_LOCATIONS, Location, NoLocation, fastest, probe};
 use caudra_connect::{ConnectError, DeviceKey, RelayClient};
 use caudra_storage::private_file::PrivateFileError;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use http::StatusCode;
 use jiff::Timestamp;
 use reqwest::Client as HttpClient;
 use rustls::crypto::CryptoProvider;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
-use tokio::task::{JoinError, JoinHandle, spawn_blocking};
+use tokio::task::{JoinError, spawn_blocking};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::{ParseError as UrlError, Url};
@@ -72,6 +77,8 @@ pub const CA_FILE_VAR: &str = "CAUDRA_CONNECT_CA_FILE";
 pub const RELAY_ADDRESS_VAR: &str = "CAUDRA_CONNECT_RELAY_ADDRESS";
 const TUNNEL_RETRY_FIRST: Duration = Duration::from_millis(500);
 const TUNNEL_RETRY_LAST: Duration = Duration::from_secs(30);
+const REGISTRATION_RETRY_FIRST: Duration = Duration::from_secs(60);
+const REGISTRATION_RETRY_LAST: Duration = Duration::from_secs(10 * 60);
 const POLL_FIRST: Duration = Duration::from_secs(2);
 const POLL_LAST: Duration = Duration::from_secs(60);
 /// A CA that refused stays refused for a while, so retries back off far.
@@ -92,6 +99,15 @@ const GONE: u16 = 410;
 const MAX_DEVICE_LABEL: usize = 63;
 const RETIREMENT_RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETIREMENT_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
+const SUSPENDED_DEVICE: &str =
+    "This device is suspended. Run `caudra connect forget` before enabling connect again.";
+const REGISTRATION_BANNED: &str = "This client network is banned from registering devices.";
+const HOSTED_ABUSE_CONTACT: &str = "abuse@caudra.ai";
+const REGISTRATION_RETRY: &str = "Registration will retry later.";
+const SUSPENSION_LABEL: &str = "caudra connect is suspended";
+const CONTACT_LABEL: &str = "Contact";
+const CORRUPT_SUSPENSION: &str = "The saved suspension record cannot be read. Run `caudra connect forget` before enabling connect again.";
+const REGISTRATION_CLOSED: &str = "This relay location is closed to new devices. Existing devices keep working. Registration will retry later.";
 pub const STALE_CONNECT: &str =
     "The connect device changed since confirmation. Refresh its status and confirm the move again.";
 const WRONG_DEVICE_HOST: &str = "the relay returned a device host outside the configured device zone or inconsistent with its name";
@@ -133,6 +149,27 @@ pub(crate) enum ConnectFailure {
     Json(#[from] serde_json::Error),
     #[error("could not build the relay client: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("{SUSPENDED_DEVICE}")]
+    Suspended,
+}
+
+impl ConnectFailure {
+    fn is_suspension(&self) -> bool {
+        matches!(
+            self,
+            Self::Suspended | Self::Relay(ConnectError::Suspended { .. })
+        )
+    }
+
+    fn registration_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Relay(ConnectError::Api {
+                code: ErrorCode::Banned | ErrorCode::RegistrationClosed,
+                ..
+            })
+        )
+    }
 }
 
 /// Why a connect route did nothing.
@@ -145,13 +182,15 @@ pub(crate) enum ConnectRefusal {
     #[error("{UNAVAILABLE}")]
     Unavailable,
     #[error("{0}")]
+    Suspended(Suspension),
+    #[error("{0}")]
     Failed(#[from] ConnectFailure),
 }
 
 impl ConnectRefusal {
     fn status(&self) -> StatusCode {
         match self {
-            Self::Stale => StatusCode::CONFLICT,
+            Self::Stale | Self::Suspended(_) => StatusCode::CONFLICT,
             Self::OwnLocation => StatusCode::BAD_REQUEST,
             Self::Unavailable => StatusCode::CONFLICT,
             Self::Failed(_) => StatusCode::BAD_GATEWAY,
@@ -195,6 +234,69 @@ pub(crate) struct ConnectStatus {
     pub certificate_valid_until: Option<u64>,
     pub tunnel_error: Option<String>,
     pub certificate_error: Option<String>,
+    #[serde(default)]
+    pub suspended: Option<Suspension>,
+    /// UTC milliseconds, matching `certificate_valid_until`.
+    #[serde(default)]
+    pub client_networks_capped_until: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct Suspension {
+    pub reason: SuspensionReason,
+    pub contact: String,
+    pub message: String,
+    /// UTC milliseconds since the Unix epoch.
+    pub time: u64,
+}
+
+impl Suspension {
+    fn unknown() -> Self {
+        Self {
+            reason: SuspensionReason::Other,
+            contact: String::new(),
+            message: CORRUPT_SUSPENSION.into(),
+            time: 0,
+        }
+    }
+
+    fn reason_label(&self) -> &'static str {
+        match self.reason {
+            SuspensionReason::Phishing => "phishing",
+            SuspensionReason::Malware => "malware",
+            SuspensionReason::C2 => "command and control",
+            SuspensionReason::Report => "abuse report",
+            SuspensionReason::Cap => "client network cap",
+            SuspensionReason::Other => "other",
+        }
+    }
+}
+
+impl Display for Suspension {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            formatter,
+            "{SUSPENSION_LABEL} ({}). {}",
+            self.reason_label(),
+            self.message
+        )?;
+        if !self.contact.is_empty() {
+            write!(formatter, " {CONTACT_LABEL} {}.", self.contact)?;
+        }
+        write!(formatter, "\n{SUSPENDED_DEVICE}")
+    }
+}
+
+impl Serialize for Suspension {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_struct("Suspension", 6)?;
+        fields.serialize_field("reason", &self.reason)?;
+        fields.serialize_field("reason_label", self.reason_label())?;
+        fields.serialize_field("contact", &self.contact)?;
+        fields.serialize_field("message", &self.message)?;
+        fields.serialize_field("time", &self.time)?;
+        fields.end()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,11 +481,17 @@ pub(crate) struct Connect {
     status: watch::Sender<ConnectStatus>,
     links: Option<Arc<LinkHub>>,
     serving: OnceLock<Serving>,
-    running: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
+    running: Mutex<Option<Arc<RunningConnect>>>,
     /// Held by enabling, disabling, and forgetting, one at a time.
     control: Arc<AsyncMutex<()>>,
+    writes: Arc<Mutex<()>>,
     retirement_wake: Notify,
     sign_ins: SignInLimits,
+}
+
+struct RunningConnect {
+    stop: CancellationToken,
+    finished: Shared<BoxFuture<'static, ()>>,
 }
 
 impl Connect {
@@ -440,8 +548,11 @@ impl Connect {
             certificate_valid_until: None,
             tunnel_error: None,
             certificate_error: None,
+            suspended: None,
+            client_networks_capped_until: None,
         };
         if let Some(config) = &config {
+            status.suspended = store.suspension();
             let kept = store
                 .finish_retirement()
                 .and_then(|()| store.device())
@@ -474,7 +585,9 @@ impl Connect {
                 })
                 .and_then(|()| store.certificate())
                 .and_then(|kept| match kept {
-                    Some(kept) if now() < kept.not_after => certificates.install(&kept),
+                    Some(kept) if status.suspended.is_none() && now() < kept.not_after => {
+                        certificates.install(&kept)
+                    }
                     _ => Ok(()),
                 });
             if let Err(error) = kept {
@@ -502,6 +615,7 @@ impl Connect {
             serving: OnceLock::new(),
             running: Mutex::default(),
             control: Arc::new(AsyncMutex::new(())),
+            writes: Arc::default(),
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
         }
@@ -533,7 +647,11 @@ impl Connect {
     }
 
     pub(crate) fn status(&self) -> ConnectStatus {
-        self.status.borrow().clone()
+        let mut status = self.status.borrow().clone();
+        status.client_networks_capped_until = status
+            .client_networks_capped_until
+            .filter(|until| *until > milliseconds(now()));
+        status
     }
 
     /// Whether a Host field names the host browsers reach this server under
@@ -586,6 +704,11 @@ impl Connect {
         let control = Arc::clone(&self.control).lock_owned().await;
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
+        }
+        if let Some(suspension) = self.status().suspended.or_else(|| self.store.suspension()) {
+            self.status
+                .send_modify(|status| status.suspended = Some(suspension.clone()));
+            return Err(ConnectRefusal::Suspended(suspension));
         }
         let choice = self
             .choice
@@ -676,17 +799,30 @@ impl Connect {
                     .send_modify(|status| status.location_auto = location == LocationChoice::Auto);
             }
         }
+        if let Some(suspension) = self.status().suspended {
+            return Err(ConnectRefusal::Suspended(suspension));
+        }
         let control = self.persist_enabled(control, true).await?;
+        if let Some(suspension) = self.status().suspended {
+            self.persist_enabled(control, false).await?;
+            return Err(ConnectRefusal::Suspended(suspension));
+        }
         self.start();
         drop(control);
         let mut status = self.status.subscribe();
         let settled = status.wait_for(|status| {
-            status.state == ConnectState::Online || status.tunnel_error.is_some()
+            status.state == ConnectState::Online
+                || status.tunnel_error.is_some()
+                || status.suspended.is_some()
         });
         if time::timeout(ENABLE_WAIT, settled).await.is_err() {
             tracing::debug!(wait = ?ENABLE_WAIT, "connect is not online yet");
         }
-        Ok(self.status())
+        let status = self.status();
+        if let Some(suspension) = status.suspended {
+            return Err(ConnectRefusal::Suspended(suspension));
+        }
+        Ok(status)
     }
 
     /// Closes the tunnel and withdraws the connect address, keeping the
@@ -727,6 +863,8 @@ impl Connect {
             status.certificate_valid_until = None;
             status.tunnel_error = None;
             status.certificate_error = None;
+            status.suspended = None;
+            status.client_networks_capped_until = None;
         });
         let mut status = self.status();
         status.retirement_queued = retired;
@@ -739,7 +877,9 @@ impl Connect {
         work: impl FnOnce(Store) -> Result<T, ConnectFailure> + Send + 'static,
     ) -> Result<(OwnedMutexGuard<()>, T), ConnectFailure> {
         let store = self.store.clone();
+        let writes = Arc::clone(&self.writes);
         spawn_blocking(move || {
+            let _writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
             let result = work(store)?;
             Ok((control, result))
         })
@@ -765,6 +905,9 @@ impl Connect {
     }
 
     fn start(self: &Arc<Self>) {
+        if self.status().suspended.is_some() {
+            return;
+        }
         let (Some(serving), Some(_)) = (self.serving.get(), &self.config) else {
             return;
         };
@@ -786,17 +929,31 @@ impl Connect {
         let task = serving
             .runtime
             .spawn(Arc::clone(self).run(choice, stop.clone()));
-        *running = Some((stop, task));
-    }
-
-    async fn stop(&self) {
-        let running = self.running().take();
-        if let Some((stop, task)) = running {
-            stop.cancel();
+        let finished = async move {
             if let Err(error) = task.await {
                 tracing::error!(%error, "connect ended uncleanly");
             }
         }
+        .boxed()
+        .shared();
+        *running = Some(Arc::new(RunningConnect { stop, finished }));
+    }
+
+    async fn stop(&self) {
+        let running = self.running().clone();
+        if let Some(active) = &running {
+            active.stop.cancel();
+            active.finished.clone().await;
+        }
+        let mut current = self.running();
+        if current.as_ref().is_some_and(|current| {
+            running
+                .as_ref()
+                .is_none_or(|active| !Arc::ptr_eq(active, current))
+        }) {
+            return;
+        }
+        *current = None;
         if let Some(links) = &self.links
             && let Err(error) = links.set_connect_address(None)
         {
@@ -807,24 +964,145 @@ impl Connect {
     }
 
     async fn run(self: Arc<Self>, choice: RelayChoice, stop: CancellationToken) {
-        let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
-        let session = loop {
-            let registered = tokio::select! {
-                () = stop.cancelled() => return,
-                registered = self.register(&choice) => registered,
-            };
-            match registered {
-                Ok(session) => break session,
-                Err(error) => self.failed(&error),
-            }
-            if stopped(retry.next(), &stop).await {
-                return;
-            }
+        let Some(session) = self
+            .register_with_retry(&stop, || self.register(&choice))
+            .await
+        else {
+            return;
         };
-        tokio::join!(
+        let result = tokio::try_join!(
             self.maintain_certificate(&session, &stop),
             tunnel::run(&self, &session, &stop),
         );
+        if let Err(error) = result {
+            self.suspend(error, &stop).await;
+        }
+    }
+
+    async fn register_with_retry<F: Future<Output = Result<Session, ConnectFailure>>>(
+        &self,
+        stop: &CancellationToken,
+        mut register: impl FnMut() -> F,
+    ) -> Option<Session> {
+        let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
+        let mut refusal_retry = Backoff::new(REGISTRATION_RETRY_FIRST, REGISTRATION_RETRY_LAST);
+        loop {
+            let registered = tokio::select! {
+                () = stop.cancelled() => return None,
+                registered = register() => registered,
+            };
+            let wait = match registered {
+                Ok(session) => return Some(session),
+                Err(error) if error.is_suspension() => {
+                    self.suspend(error, stop).await;
+                    return None;
+                }
+                Err(error) => {
+                    self.failed(&error);
+                    if error.registration_refused() {
+                        refusal_retry.next()
+                    } else {
+                        retry.next()
+                    }
+                }
+            };
+            if stopped(wait, stop).await {
+                return None;
+            }
+        }
+    }
+
+    async fn suspend(&self, error: ConnectFailure, stop: &CancellationToken) {
+        let from_store = matches!(error, ConnectFailure::Suspended);
+        let suspension = match error {
+            ConnectFailure::Relay(ConnectError::Suspended {
+                reason,
+                contact,
+                message,
+            }) => Suspension {
+                reason,
+                contact,
+                message,
+                time: milliseconds(now()),
+            },
+            ConnectFailure::Suspended => {
+                self.store.suspension().unwrap_or_else(Suspension::unknown)
+            }
+            error => {
+                self.failed(&error);
+                return;
+            }
+        };
+        stop.cancel();
+        let generation = self.store.generation();
+        self.status.send_modify(|status| {
+            status.state = ConnectState::Off;
+            status.suspended = Some(suspension.clone());
+            status.certificate_valid_until = None;
+            status.client_networks_capped_until = None;
+            status.tunnel_error = None;
+            status.certificate_error = None;
+        });
+        self.certificates.clear();
+        if let Some(links) = &self.links
+            && let Err(error) = links.set_connect_address(None)
+        {
+            tracing::warn!(%error, "could not withdraw the suspended connect address");
+        }
+        let store = self.store.clone();
+        let path = self.config_path.clone();
+        let writes = Arc::clone(&self.writes);
+        let saved_suspension = suspension.clone();
+        let saved = spawn_blocking(move || -> Result<bool, ConnectFailure> {
+            let _writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let generation = generation?;
+            if !store.is_generation_active(generation.as_deref())? {
+                return Ok(false);
+            }
+            if generation.is_none() && store.suspension().is_none() {
+                return Ok(false);
+            }
+            let saved = if from_store {
+                Ok(())
+            } else {
+                store.save_suspension(&saved_suspension)
+            };
+            let disabled = path
+                .ok_or(ConnectFailure::NoConfigPath)
+                .and_then(|path| set_connect_enabled(&path, false).map_err(ConnectFailure::from));
+            saved.and(disabled).map(|()| true)
+        })
+        .await;
+        match saved
+            .map_err(ConnectFailure::from)
+            .and_then(|result| result)
+        {
+            Ok(false) => self.status.send_modify(|status| {
+                if status.suspended.as_ref() == Some(&suspension) {
+                    status.suspended = None;
+                }
+            }),
+            Err(error) => {
+                tracing::error!(%error, "could not persist the connect suspension");
+                self.status
+                    .send_modify(|status| status.tunnel_error = Some(error.to_string()));
+            }
+            Ok(true) => {}
+        }
+    }
+
+    async fn poll_device(&self, session: &Session) -> Result<(), ConnectFailure> {
+        match session.client.device().await {
+            Ok(device) => self.status.send_modify(|status| {
+                status.client_networks_capped_until = device
+                    .client_networks_capped_until
+                    .filter(|until| *until > now())
+                    .map(milliseconds);
+            }),
+            Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
+            Err(error) => tracing::warn!(%error, "could not read connect device status"),
+        }
+        Ok(())
     }
 
     /// The device the relay registered, registering it first when none is
@@ -834,6 +1112,9 @@ impl Connect {
         let locations = self.locations.clone();
         let (mut control, (mut kept, previous)) = self
             .store_work(control, move |store| {
+                if store.suspension().is_some() {
+                    return Err(ConnectFailure::Suspended);
+                }
                 store.finish_retirement()?;
                 let mut kept = store.device()?;
                 if let Some(device) = &mut kept
@@ -919,6 +1200,9 @@ impl Connect {
                             &error,
                             ConnectError::Api {
                                 status: 400..500,
+                                ..
+                            } | ConnectError::Api {
+                                code: ErrorCode::RegistrationClosed,
                                 ..
                             }
                         ) && !previously_sent
@@ -1044,7 +1328,10 @@ impl Connect {
         );
         if retiring.name.is_none() {
             match client.forget().await {
-                Ok(()) | Err(ConnectError::Api { status: GONE, .. }) => return Ok(()),
+                Ok(())
+                | Err(ConnectError::Api { status: GONE, .. } | ConnectError::Suspended { .. }) => {
+                    return Ok(());
+                }
                 Err(ConnectError::Api {
                     status: NOT_FOUND, ..
                 }) if !retiring.sent => return Ok(()),
@@ -1054,7 +1341,9 @@ impl Connect {
                 Err(error) => return Err(error.into()),
             }
             let registered = match client.register().await {
-                Err(ConnectError::Api { status: GONE, .. }) => return Ok(()),
+                Err(ConnectError::Api { status: GONE, .. } | ConnectError::Suspended { .. }) => {
+                    return Ok(());
+                }
                 result => result?,
             };
             retiring.name = Some(registered.name);
@@ -1068,6 +1357,7 @@ impl Connect {
                 status: NOT_FOUND | GONE,
                 ..
             })
+            | Err(ConnectError::Suspended { .. })
             | Ok(()) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -1150,7 +1440,11 @@ impl Connect {
         validate_device(device, zone)
     }
 
-    async fn maintain_certificate(&self, session: &Session, stop: &CancellationToken) {
+    async fn maintain_certificate(
+        &self,
+        session: &Session,
+        stop: &CancellationToken,
+    ) -> Result<(), ConnectFailure> {
         let manager = CertificateManager {
             relay: &session.client,
             store: &self.store,
@@ -1159,7 +1453,16 @@ impl Connect {
         };
         let mut waits = CertificateWaits::default();
         loop {
-            let result = manager.advance(now()).await;
+            let result = tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                result = async {
+                    self.poll_device(session).await?;
+                    manager.advance(now()).await
+                } => result,
+            };
+            if result.as_ref().is_err_and(ConnectFailure::is_suspension) {
+                return result.map(drop);
+            }
             let error = result.as_ref().err().map(ToString::to_string);
             if let Err(error) = &result {
                 tracing::warn!(%error, "connect certificate failed; retrying");
@@ -1169,18 +1472,37 @@ impl Connect {
             self.status
                 .send_if_modified(|status| status.certificate_progress(valid_until, error));
             if stopped(wait, stop).await {
-                return;
+                return Ok(());
             }
         }
     }
 
     fn failed(&self, error: &ConnectFailure) {
         tracing::warn!(%error, "connect failed; retrying");
+        let message = match error {
+            ConnectFailure::Relay(ConnectError::Api {
+                code: ErrorCode::Banned,
+                message,
+                ..
+            }) => {
+                let contact = if self.status().hosted {
+                    format!(" {CONTACT_LABEL} {HOSTED_ABUSE_CONTACT} to appeal.")
+                } else {
+                    String::new()
+                };
+                format!("{REGISTRATION_BANNED} {message}{contact} {REGISTRATION_RETRY}")
+            }
+            ConnectFailure::Relay(ConnectError::Api {
+                code: ErrorCode::RegistrationClosed,
+                ..
+            }) => REGISTRATION_CLOSED.to_owned(),
+            error => error.to_string(),
+        };
         self.status
-            .send_modify(|status| status.tunnel_error = Some(error.to_string()));
+            .send_modify(|status| status.tunnel_error = Some(message));
     }
 
-    fn running(&self) -> MutexGuard<'_, Option<(CancellationToken, JoinHandle<()>)>> {
+    fn running(&self) -> MutexGuard<'_, Option<Arc<RunningConnect>>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1289,7 +1611,9 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::HashSet;
     use std::fs;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::PoisonError;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::sync_channel;
     use std::time::Duration;
@@ -1298,9 +1622,15 @@ mod tests {
     use caudra_config::ConnectConfig;
     use caudra_config::config_file::{CONFIG_FILE, load_global_config};
     use caudra_config::connect::{LocationChoice, RelayChoice};
-    use caudra_connect::api::{DEFAULT_DEVICE_ZONE, Device, PATH_HEALTH, RegisterRequest};
+    use caudra_connect::api::{
+        DEFAULT_DEVICE_ZONE, Device, ErrorBody, ErrorCode, PATH_HEALTH, RegisterRequest,
+        SuspensionReason,
+    };
     use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
+    use caudra_connect::relay_side::accept as accept_device;
+    use caudra_connect::wire::{RefuseCode, SUBPROTOCOL};
     use caudra_connect::{ConnectError, PublicKey, RelayClient};
+    use futures_util::{FutureExt, poll};
     use http::StatusCode;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1309,16 +1639,19 @@ mod tests {
     use tokio::runtime::{Builder, Handle};
     use tokio::sync::mpsc;
     use tokio::sync::oneshot;
-    use tokio::task::JoinHandle;
+    use tokio::task::{JoinHandle, spawn_blocking};
     use tokio::time::Instant as TokioInstant;
-    use tokio::time::timeout;
+    use tokio::time::{advance, pause, resume, timeout};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role};
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CERTIFICATE_RETRY_FIRST, CertificateWaits, Connect, ConnectFailure, ConnectLink,
-        ConnectRefusal, ConnectState, ConnectStatus, GONE, MISMATCH_RETRY, NOT_FOUND,
-        PendingRegistration, RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, RelayNetwork,
-        WRONG_DEVICE_HOST, adopt_location, device_fits,
+        CERTIFICATE_RETRY_FIRST, CORRUPT_SUSPENSION, CertificateWaits, Connect, ConnectFailure,
+        ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_WAIT, GONE,
+        MISMATCH_RETRY, NOT_FOUND, PendingRegistration, REGISTRATION_BANNED, REGISTRATION_CLOSED,
+        RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, RelayNetwork, RunningConnect, Serving,
+        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits, milliseconds, now,
         store::{CONNECT_DIRECTORY, StoredDevice, private_state},
     };
     use url::Url;
@@ -1336,6 +1669,529 @@ mod tests {
     const CONTENT_LENGTH: &str = "content-length:";
     const KEY_FILE: &str = "device-key.der";
     const BROKEN_KEY: &[u8] = b"invalid key";
+    const ABUSE_CONTACT: &str = "abuse@caudra.ai";
+    const ABUSE_MESSAGE: &str = "This device was reported for phishing.";
+    const CAP_DURATION: u64 = 3600;
+    const SUSPENSION_FILE: &str = "suspension.json";
+    const BEFORE_DEADLINE: Duration = Duration::from_millis(1);
+    const REFUSAL_DELAYS: [Duration; 6] = [
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        Duration::from_secs(240),
+        Duration::from_secs(480),
+        Duration::from_secs(600),
+        Duration::from_secs(600),
+    ];
+
+    #[test_case(false, false; "stored_record")]
+    #[test_case(true, false; "corrupt_record")]
+    #[test_case(false, true; "retirement_read_fails")]
+    #[tokio::test]
+    async fn stored_suspensions_stop_registration_even_if_other_state_is_broken(
+        corrupt_record: bool,
+        corrupt_key: bool,
+    ) {
+        let (state, connect) = connect(ConnectState::Registering);
+        connect.store.device_key().unwrap();
+        let suspension = Suspension {
+            reason: SuspensionReason::Report,
+            contact: ABUSE_CONTACT.into(),
+            message: ABUSE_MESSAGE.into(),
+            time: NOW,
+        };
+        connect.store.save_suspension(&suspension).unwrap();
+        if corrupt_record {
+            fs::write(
+                state.path().join(CONNECT_DIRECTORY).join(SUSPENSION_FILE),
+                BROKEN_KEY,
+            )
+            .unwrap();
+        }
+        if corrupt_key {
+            fs::write(
+                state.path().join(CONNECT_DIRECTORY).join(KEY_FILE),
+                BROKEN_KEY,
+            )
+            .unwrap();
+        }
+        let restarted = Connect::new(
+            connect.config.clone(),
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        );
+        assert!(restarted.status().suspended.is_some());
+        let control = Arc::clone(&connect.control).lock_owned().await;
+        drop(connect.persist_enabled(control, true).await.unwrap());
+        let stop = CancellationToken::new();
+        let choice = RelayChoice::Own(RELAY.parse().unwrap());
+        let registered = connect
+            .register_with_retry(&stop, || connect.register(&choice))
+            .await;
+        assert!(registered.is_none());
+        assert!(stop.is_cancelled());
+        let status = connect.status();
+        assert_eq!(status.state, ConnectState::Off);
+        if corrupt_record {
+            assert_eq!(status.suspended.unwrap().message, CORRUPT_SUSPENSION);
+        } else {
+            assert_eq!(status.suspended, Some(suspension));
+        }
+        assert!(
+            !load_global_config(&state.path().join(CONFIG_FILE))
+                .unwrap()
+                .settings
+                .into_config(false)
+                .unwrap()
+                .connect
+                .enabled
+        );
+    }
+
+    #[test_case(false; "forget")]
+    #[test_case(true; "replace_generation")]
+    #[tokio::test]
+    async fn delayed_suspension_cannot_resurrect_a_forgotten_device(replace: bool) {
+        timeout(TEST_BUDGET + ENABLE_WAIT, async {
+            let (state, connect) = connect(ConnectState::Online);
+            let connect = Arc::new(connect);
+            let key = connect.store.device_key().unwrap();
+            let control = Arc::clone(&connect.control).lock_owned().await;
+            drop(connect.persist_enabled(control, true).await.unwrap());
+            let (locked, lock_seen) = oneshot::channel();
+            let (release, released) = sync_channel(1);
+            let (changed, change_seen) = oneshot::channel();
+            let writes = Arc::clone(&connect.writes);
+            let store = connect.store.clone();
+            let blocked = spawn_blocking(move || {
+                let _guard = writes.lock().unwrap_or_else(PoisonError::into_inner);
+                locked.send(()).unwrap();
+                released.recv().unwrap();
+                if replace {
+                    store.retire(now()).unwrap();
+                    store.device_key().unwrap();
+                }
+                changed.send(()).unwrap();
+            });
+            lock_seen.await.unwrap();
+            let stopping = CancellationToken::new();
+            let worker = Arc::clone(&connect);
+            let stop = stopping.clone();
+            let task = tokio::spawn(async move {
+                worker
+                    .suspend(ConnectError::api(GONE, &suspension_body()).into(), &stop)
+                    .await;
+            });
+            let finished = async move {
+                task.await.unwrap();
+            }
+            .boxed()
+            .shared();
+            let active = Arc::new(RunningConnect {
+                stop: stopping,
+                finished,
+            });
+            *connect.running() = Some(Arc::clone(&active));
+            let mut watch = connect.status.subscribe();
+            watch
+                .wait_for(|status| status.suspended.is_some())
+                .await
+                .unwrap();
+            let mut disable = pin!(connect.disable());
+            let mut forget = pin!(connect.forget());
+            assert!(poll!(disable.as_mut()).is_pending());
+            assert!(poll!(forget.as_mut()).is_pending());
+            assert!(Arc::ptr_eq(connect.running().as_ref().unwrap(), &active));
+            assert!(connect.store.suspension().is_none());
+            assert!(matches!(
+                connect.enable().await,
+                Err(ConnectRefusal::Suspended(_))
+            ));
+            release.send(()).unwrap();
+            change_seen.await.unwrap();
+            active.finished.clone().await;
+            if replace {
+                assert!(connect.store.suspension().is_none());
+                assert!(connect.status().suspended.is_none());
+                assert!(
+                    load_global_config(&state.path().join(CONFIG_FILE))
+                        .unwrap()
+                        .settings
+                        .into_config(false)
+                        .unwrap()
+                        .connect
+                        .enabled
+                );
+            }
+            let (disabled, forgotten) = tokio::join!(disable, forget);
+            disabled.unwrap();
+            assert!(forgotten.unwrap().suspended.is_none());
+            blocked.await.unwrap();
+            assert!(connect.store.suspension().is_none());
+            assert!(connect.running().is_none());
+            pause();
+            assert!(connect.enable().await.unwrap().suspended.is_none());
+            resume();
+            assert_ne!(
+                connect.store.device_key().unwrap().device_id(),
+                key.device_id()
+            );
+            assert!(
+                load_global_config(&state.path().join(CONFIG_FILE))
+                    .unwrap()
+                    .settings
+                    .into_config(false)
+                    .unwrap()
+                    .connect
+                    .enabled
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    fn suspension_body() -> Vec<u8> {
+        serde_json::to_vec(&ErrorBody {
+            code: ErrorCode::Suspended,
+            reason: Some(SuspensionReason::Phishing),
+            contact: Some(ABUSE_CONTACT.into()),
+            message: ABUSE_MESSAGE.into(),
+        })
+        .unwrap()
+    }
+
+    #[test_case((); "state_write_failure")]
+    #[tokio::test]
+    async fn suspension_disables_config_even_when_its_record_cannot_be_saved(_: ()) {
+        let (state, connect) = connect(ConnectState::Online);
+        connect.store.device_key().unwrap();
+        fs::create_dir(state.path().join(CONNECT_DIRECTORY).join(SUSPENSION_FILE)).unwrap();
+        let control = Arc::clone(&connect.control).lock_owned().await;
+        drop(connect.persist_enabled(control, true).await.unwrap());
+        connect
+            .suspend(
+                ConnectError::api(GONE, &suspension_body()).into(),
+                &CancellationToken::new(),
+            )
+            .await;
+        let status = connect.status();
+        assert_eq!(status.state, ConnectState::Off);
+        assert!(status.suspended.is_some());
+        assert!(status.tunnel_error.is_some());
+        assert!(
+            !load_global_config(&state.path().join(CONFIG_FILE))
+                .unwrap()
+                .settings
+                .into_config(false)
+                .unwrap()
+                .connect
+                .enabled
+        );
+    }
+
+    enum SuspensionCall {
+        Registration,
+        Device,
+        Certificate,
+        Tunnel(RefuseCode),
+    }
+
+    #[test_case(SuspensionCall::Registration; "registration")]
+    #[test_case(SuspensionCall::Device; "device_poll")]
+    #[test_case(SuspensionCall::Certificate; "certificate_order")]
+    #[test_case(SuspensionCall::Tunnel(RefuseCode::Revoked); "revoked_handshake")]
+    #[test_case(SuspensionCall::Tunnel(RefuseCode::UnknownDevice); "unknown_device_handshake")]
+    #[tokio::test]
+    async fn suspension_stops_connect_and_survives_restart(call: SuspensionCall) {
+        timeout(TEST_BUDGET, async {
+            let registered = !matches!(call, SuspensionCall::Registration);
+            let (state, connect) = connect(ConnectState::Registering);
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let relay: Url = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let choice = RelayChoice::Own(relay.clone());
+            let key = connect.store.device_key().unwrap();
+            if registered {
+                connect
+                    .store
+                    .save_device(&StoredDevice {
+                        id: key.device_id(),
+                        name: DEVICE_NAME.into(),
+                        host: HOST.into(),
+                        relay,
+                        location: None,
+                    })
+                    .unwrap();
+            }
+            let (seen, mut requests) = mpsc::unbounded_channel();
+            let device = Device {
+                id: key.device_id(),
+                name: DEVICE_NAME.into(),
+                host: HOST.into(),
+                client_networks_capped_until: None,
+            };
+            let answers = tokio::spawn(async move {
+                let mut refused_tunnel = false;
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (headers, _) = request(&mut stream).await;
+                    seen.send(headers.clone()).unwrap();
+                    let certificate = headers.contains("/certificate");
+                    let tunnel = headers.starts_with("GET /v1/tunnel ");
+                    if tunnel && let SuspensionCall::Tunnel(code) = call {
+                        let key = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("sec-websocket-key").then(|| value.trim())
+                        }).unwrap();
+                        let accept = derive_accept_key(key.as_bytes());
+                        stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: {accept}\r\nsec-websocket-protocol: {SUBPROTOCOL}\r\n\r\n").as_bytes()).await.unwrap();
+                        let socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                        accept_device(socket, "127.0.0.1").await.unwrap().refuse(code, ABUSE_MESSAGE).await.unwrap();
+                        refused_tunnel = true;
+                        continue;
+                    }
+                    let suspend = match call {
+                        SuspensionCall::Registration => headers.starts_with("POST /v1/devices "),
+                        SuspensionCall::Device => !certificate && !tunnel,
+                        SuspensionCall::Certificate => certificate,
+                        SuspensionCall::Tunnel(_) => refused_tunnel && !certificate,
+                    };
+                    if suspend {
+                        respond(&mut stream, StatusCode::GONE, &suspension_body()).await;
+                    } else if certificate || tunnel {
+                        respond(&mut stream, StatusCode::SERVICE_UNAVAILABLE, &[]).await;
+                    } else {
+                        respond(
+                            &mut stream,
+                            StatusCode::OK,
+                            &serde_json::to_vec(&device).unwrap(),
+                        )
+                        .await;
+                    }
+                }
+            });
+            let connect = Arc::new(connect);
+            let stop = CancellationToken::new();
+            assert!(
+                connect
+                    .serving
+                    .set(Serving {
+                        router: Router::new(),
+                        stop: stop.clone(),
+                        runtime: Handle::current()
+                    })
+                    .is_ok()
+            );
+            Arc::clone(&connect).run(choice.clone(), stop.clone()).await;
+            assert!(stop.is_cancelled());
+            let status = connect.status();
+            assert_eq!(status.state, ConnectState::Off);
+            let suspension = status.suspended.unwrap();
+            assert_eq!(suspension.reason, SuspensionReason::Phishing);
+            assert_eq!(suspension.contact, ABUSE_CONTACT);
+            assert_eq!(suspension.message, ABUSE_MESSAGE);
+            assert!(suspension.time > NOW);
+            assert_eq!(
+                connect.store.suspension(),
+                Some(suspension.clone())
+            );
+            assert_eq!(
+                connect.store.device_key().unwrap().public_key(),
+                key.public_key()
+            );
+            assert_eq!(connect.store.device().unwrap().is_some(), registered);
+            assert!(connect.link().is_none());
+            let config = load_global_config(&state.path().join(CONFIG_FILE))
+                .unwrap()
+                .settings
+                .into_config(false)
+                .unwrap();
+            assert!(!config.connect.enabled);
+            let refusal = connect.enable().await.unwrap_err();
+            assert_eq!(refusal.status(), StatusCode::CONFLICT);
+            assert_eq!(refusal.to_string(), suspension.to_string());
+            let restarted = Arc::new(Connect::new(
+                connect.config.clone(),
+                RelayNetwork::default(),
+                state.path(),
+                None,
+            ));
+            assert_eq!(restarted.status().suspended, Some(suspension));
+            restarted.serve(Router::new(), CancellationToken::new(), Handle::current());
+            assert!(restarted.running().is_none());
+            assert!(matches!(
+                restarted.register(&choice).await,
+                Err(ConnectFailure::Suspended)
+            ));
+            let mut registration_count = 0;
+            while let Ok(headers) = requests.try_recv() {
+                if headers.starts_with("POST /v1/devices ") {
+                    registration_count += 1;
+                }
+            }
+            assert_eq!(registration_count, usize::from(!registered));
+            answers.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case(false, false; "registered_device")]
+    #[test_case(true, false; "pending_registration_delete")]
+    #[test_case(true, true; "pending_registration_recovery")]
+    #[tokio::test]
+    async fn forget_finishes_a_suspended_device(pending: bool, recover: bool) {
+        timeout(TEST_BUDGET, async {
+            let (_state, connect) = connect(ConnectState::Off);
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let relay = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let key = connect.store.device_key().unwrap();
+            if pending {
+                connect
+                    .store
+                    .save_registration(Some(&PendingRegistration {
+                        relay,
+                        location: None,
+                        sent: true,
+                    }))
+                    .unwrap();
+            } else {
+                connect
+                    .store
+                    .save_device(&StoredDevice {
+                        id: key.device_id(),
+                        name: DEVICE_NAME.into(),
+                        host: HOST.into(),
+                        relay,
+                        location: None,
+                    })
+                    .unwrap();
+            }
+            let answer = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(request(&mut stream).await.0.starts_with("DELETE "));
+                if recover {
+                    respond(&mut stream, StatusCode::NOT_FOUND, &[]).await;
+                    (stream, _) = listener.accept().await.unwrap();
+                    assert!(request(&mut stream).await.0.starts_with("POST "));
+                }
+                respond(&mut stream, StatusCode::GONE, &suspension_body()).await;
+            });
+            connect
+                .suspend(
+                    ConnectError::api(GONE, &suspension_body()).into(),
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(connect.forget().await.unwrap().suspended.is_none());
+            assert!(!connect.retry_retirements().await.unwrap());
+            assert!(!connect.store.has_retirements().unwrap());
+            assert!(connect.store.suspension().is_none());
+            answer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case(ErrorCode::Banned, false; "own_banned")]
+    #[test_case(ErrorCode::Banned, true; "hosted_banned")]
+    #[test_case(ErrorCode::RegistrationClosed, false; "registration_closed")]
+    #[tokio::test(start_paused = true)]
+    async fn registration_refusals_explain_and_back_off(code: ErrorCode, hosted: bool) {
+        let (_state, connect) = connect(ConnectState::Registering);
+        connect.status.send_modify(|status| status.hosted = hosted);
+        let (sent, mut attempts) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let mut running = pin!(connect.register_with_retry(&stop, || async {
+            sent.send(TokioInstant::now()).unwrap();
+            Err(ConnectError::Api {
+                code,
+                status: StatusCode::FORBIDDEN.as_u16(),
+                message: ABUSE_MESSAGE.into(),
+            }
+            .into())
+        }));
+        assert!(poll!(running.as_mut()).is_pending());
+        let mut previous = attempts.try_recv().unwrap();
+        let message = connect.status().tunnel_error.unwrap();
+        if code == ErrorCode::Banned {
+            assert!(message.contains(REGISTRATION_BANNED));
+            assert!(message.contains(ABUSE_MESSAGE));
+            assert_eq!(message.contains(ABUSE_CONTACT), hosted);
+        } else {
+            assert_eq!(message, REGISTRATION_CLOSED);
+        }
+        for delay in REFUSAL_DELAYS {
+            advance(delay - BEFORE_DEADLINE).await;
+            assert!(poll!(running.as_mut()).is_pending());
+            assert!(attempts.try_recv().is_err());
+            advance(BEFORE_DEADLINE).await;
+            assert!(poll!(running.as_mut()).is_pending());
+            let next = attempts.try_recv().unwrap();
+            assert_eq!(next.duration_since(previous), delay);
+            previous = next;
+        }
+        stop.cancel();
+        assert!(running.await.is_none());
+    }
+
+    #[test_case(true; "capped")]
+    #[test_case(false; "expired")]
+    #[tokio::test]
+    async fn device_poll_reports_only_a_future_network_cap(capped: bool) {
+        timeout(TEST_BUDGET, async {
+            let (_state, connect) = connect(ConnectState::Online);
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let relay = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let key = Arc::new(connect.store.device_key().unwrap());
+            let until = if capped { now() + CAP_DURATION } else { NOW };
+            let device = StoredDevice {
+                id: key.device_id(),
+                name: DEVICE_NAME.into(),
+                host: HOST.into(),
+                relay,
+                location: None,
+            };
+            let reply = Device {
+                id: device.id.clone(),
+                name: device.name.clone(),
+                host: device.host.clone(),
+                client_networks_capped_until: Some(until),
+            };
+            let answer = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(request(&mut stream).await.0.starts_with("GET "));
+                respond(
+                    &mut stream,
+                    StatusCode::OK,
+                    &serde_json::to_vec(&reply).unwrap(),
+                )
+                .await;
+            });
+            let session = Session {
+                client: RelayClient::new(
+                    connect.http_client(&device.relay, false).await.unwrap(),
+                    device.relay.clone(),
+                    Arc::clone(&key),
+                ),
+                key,
+                device,
+            };
+            connect.poll_device(&session).await.unwrap();
+            assert_eq!(
+                connect.status().client_networks_capped_until,
+                capped.then_some(milliseconds(until))
+            );
+            answer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test_case((); "cancelled_store_work")]
     #[tokio::test]

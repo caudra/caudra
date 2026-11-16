@@ -78,6 +78,7 @@ mod tests {
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
     use caudra_config::connect::{OWN_LOCATION_CONFLICT, RelayChoice};
+    use caudra_connect::api::SuspensionReason;
     use caudra_connect::location::EU_LOCATION_ID;
     use http::{Method, StatusCode};
     use serde_json::json;
@@ -86,8 +87,41 @@ mod tests {
     use super::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectStatus};
     use crate::connect::relay_tests::LocalRelay;
     use crate::connect::store::Store;
-    use crate::connect::{ConnectState, STALE_CONNECT, UNAVAILABLE};
+    use crate::connect::{ConnectState, STALE_CONNECT, SUSPENDED_DEVICE, Suspension, UNAVAILABLE};
     use crate::test_server::TestServer;
+
+    const CONTACT: &str = "abuse@example.test";
+    const MESSAGE: &str = "This device was reported for abuse.";
+
+    #[test_case((); "suspension_conflict")]
+    fn enabling_a_suspended_device_returns_its_reason_and_contact(_: ()) {
+        let relay = LocalRelay::start();
+        let mut access = relay.access();
+        access.connect.as_mut().unwrap().enabled = false;
+        let server = TestServer::start_with_access(access);
+        let suspension = Suspension {
+            reason: SuspensionReason::Report,
+            contact: CONTACT.into(),
+            message: MESSAGE.into(),
+            time: 0,
+        };
+        Store::new(server.state_dir.persistent_path())
+            .save_suspension(&suspension)
+            .unwrap();
+        let reply = server.send(Method::POST, CONNECT_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+        assert_eq!(reply.body.trim(), suspension.to_string());
+        assert!(reply.body.contains(CONTACT));
+        assert!(reply.body.contains(MESSAGE));
+        assert!(reply.body.contains(SUSPENDED_DEVICE));
+        let reply = server.send(Method::GET, CONNECT_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+        let status: ConnectStatus = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(status.suspended, Some(suspension));
+    }
 
     #[test_case("asia", StatusCode::UNPROCESSABLE_ENTITY; "unknown_location")]
     #[test_case(EU_LOCATION_ID, StatusCode::BAD_REQUEST; "own_relay")]

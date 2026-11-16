@@ -14,7 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -29,9 +29,11 @@ function needsMove(status: ConnectStatus, location?: LocationChoice): boolean {
 }
 
 export function connectLabel(status: ConnectStatus, now: number): string {
+  if (status.suspended) return SUSPENDED_LABEL
   if (status.state === "unavailable") return "Off"
   if (status.state === "off") return "Off"
   if (status.tunnel_error || status.certificate_error) return "Error"
+  if (status.state === "registering") return "Registering"
   if (status.state !== "online") return "Connecting"
   return status.certificate_valid_until !== null && status.certificate_valid_until > now ? "Online" : "Waiting for certificate"
 }
@@ -59,14 +61,22 @@ export function ConnectSection() {
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-medium">{CONNECT_INTERFACE}</h3>
         <Badge variant="secondary" role="status" data-testid="connect-status">
-          {busy === "enable" ? "Connecting" : error ? "Error" : status ? connectLabel(status, Date.now()) : "Loading…"}
+          {status?.suspended ? SUSPENDED_LABEL : busy === "enable" ? "Connecting" : error ? "Error" : status ? connectLabel(status, Date.now()) : "Loading…"}
         </Badge>
       </div>
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
-      {status?.host && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
+      {status?.host && !status.suspended && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
+      {status?.suspended && <p role="alert" className="text-xs text-destructive" data-testid="connect-suspension">
+        {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message} {status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact}. </>}{SUSPENDED_CONNECT}
+      </p>}
+      {status?.client_networks_capped_until != null && status.client_networks_capped_until > Date.now() && (
+        <p className="text-xs text-muted-foreground" data-testid="connect-cap">
+          {CAP_NOTICE} {new Date(status.client_networks_capped_until).toLocaleString()}. {KNOWN_NETWORKS}
+        </p>
+      )}
       {available && status.hosted && (
         <>
-          <Select value={status.move_required ? "" : status.location_auto ? "auto" : status.location?.id ?? "auto"} disabled={busy !== null} onValueChange={(value) => {
+          <Select value={status.move_required ? "" : status.location_auto ? "auto" : status.location?.id ?? "auto"} disabled={busy !== null || status.suspended !== null} onValueChange={(value) => {
             const location = locationChoiceSchema.parse(value)
             if (needsMove(status, location)) setPending({ location, deviceId: status.device_id })
             else void enable(location)
@@ -101,14 +111,14 @@ export function ConnectSection() {
       {available && status.certificate_error && <p role="alert" className="text-xs text-destructive">Certificate: {status.certificate_error}</p>}
       {available && (
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => {
+          <Button size="sm" variant="outline" disabled={busy !== null || status.suspended !== null} onClick={() => {
             if (active) void change("disable")
             else if (status.move_required) setPending({ deviceId: status.device_id })
             else void enable()
           }}>
             {active ? "Disable" : "Enable"}
           </Button>
-          {(status.host || status.tunnel_error || status.certificate_error) && (
+          {(status.host || status.suspended || status.tunnel_error || status.certificate_error) && (
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button size="sm" variant="outline" disabled={busy !== null}>Forget</Button>

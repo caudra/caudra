@@ -43,7 +43,7 @@ export function createConnectSlice(fetch: Fetch, storage: TokenStorage): StateCr
             try {
               const connectStatus = await api.status()
               set({ connectStatus })
-              return connectStatus
+              if (!connectStatus.suspended) return connectStatus
             } catch (refreshError) {
               set({ connectError: failureText(refreshError, get().refresh) })
             }

@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use axum::Router;
 use caudra_connect::client::tunnel_request;
-use caudra_connect::wire::{HANDSHAKE_DEADLINE, MAX_STREAMS, StreamOpen, websocket_config};
+use caudra_connect::wire::{
+    HANDSHAKE_DEADLINE, MAX_STREAMS, RefuseCode, StreamOpen, websocket_config,
+};
 use caudra_connect::{ConnectError, DeviceKey, Tunnel, TunnelStream};
 use caudra_proxy::ProxyRoute;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -56,24 +58,34 @@ const WRONG_READY_HOST: &str = "the tunnel host differs from the registered devi
 /// Keeps the tunnel open until `stop`: online while it lasts, dialled again
 /// from half a second up to half a minute apart. The connect address stays
 /// in the link address list across a drop, so nodes keep it as a fallback.
-pub(super) async fn run(connect: &Connect, session: &Session, stop: &CancellationToken) {
+pub(super) async fn run(
+    connect: &Connect,
+    session: &Session,
+    stop: &CancellationToken,
+) -> Result<(), ConnectFailure> {
     let Some(serving) = connect.serving.get() else {
-        return;
+        return Ok(());
     };
     let acceptor = match acceptor(Arc::clone(&connect.certificates)) {
         Ok(acceptor) => acceptor,
-        Err(error) => return connect.failed(&error),
+        Err(error) => {
+            connect.failed(&error);
+            return Ok(());
+        }
     };
     let tls = match client_tls(&connect.network) {
         Ok(tls) => tls,
-        Err(error) => return connect.failed(&error),
+        Err(error) => {
+            connect.failed(&error);
+            return Ok(());
+        }
     };
     let address = Url::parse(&format!("{HTTPS_SCHEME}{}", session.device.host)).ok();
     let slots = Arc::new(Semaphore::new(MAX_STREAMS));
     let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
     loop {
         let dialled = tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => return Ok(()),
             dialled = dial(
                 &session.device.relay,
                 connect.network.relay_address,
@@ -94,7 +106,7 @@ pub(super) async fn run(connect: &Connect, session: &Session, stop: &Cancellatio
                 }
                 let ended = loop {
                     let accepted = tokio::select! {
-                        () = stop.cancelled() => return,
+                        () = stop.cancelled() => return Ok(()),
                         accepted = tunnel.accept() => accepted,
                     };
                     let (open, stream) = match accepted {
@@ -116,13 +128,26 @@ pub(super) async fn run(connect: &Connect, session: &Session, stop: &Cancellatio
                 };
                 connect.failed(&ended.into());
             }
+            Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
+            Err(
+                error @ ConnectError::Refused {
+                    code: RefuseCode::Revoked | RefuseCode::UnknownDevice,
+                    ..
+                },
+            ) => {
+                tokio::select! {
+                    () = stop.cancelled() => return Ok(()),
+                    result = connect.poll_device(session) => result?,
+                }
+                connect.failed(&error.into());
+            }
             Err(error) => connect.failed(&error.into()),
         }
         connect
             .status
             .send_modify(|status| status.state = ConnectState::Connecting);
         if stopped(retry.next(), stop).await {
-            return;
+            return Ok(());
         }
     }
 }

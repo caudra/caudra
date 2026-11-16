@@ -154,6 +154,18 @@ Before the server presents a certificate and shows its browser link, it checks t
 
 The default relay orders from Let's Encrypt, which limits how many new certificates one domain gets each week. Renewals do not count. In a week when many new servers register, a new name may wait for its certificate. `caudra connect status` says so, and linked nodes work meanwhile. While the relay cannot reach the certificate authority, it turns orders away without counting them, and the server tries again later.
 
+## Abuse and limits
+
+Connect is for reaching your own server, not for serving the public. Each device accepts at most 32 distinct client networks in a rolling 24-hour window. One IPv4 address or one IPv6 /48 counts as a network. When the device reaches that cap, the relay refuses new networks until one of the counted networks has not connected for 24 hours. Networks already counted keep working. `caudra connect status` and Devices show when new networks can connect again.
+
+Registration requires proof of work. Your server solves it locally, which takes a few seconds once per new device. Status stays at Registering while it works. A relay can also ban a network from registering devices or close a location to new registrations. Existing devices keep working when registration is closed. Caudra shows the refusal and retries with backoff.
+
+If the relay suspends a device, connect turns off, its address stops working, and the relay revokes its certificate. Caudra keeps the device files and the suspension record on disk. Restarting or enabling connect does not register another device. Run `caudra connect forget`, then `caudra connect`, to start over. Contact [abuse@caudra.ai](mailto:abuse@caudra.ai) to appeal a suspension.
+
+Hosted relays log one line per connection with the device, client address, time, duration, and bytes transferred. They never log content. These logs are kept for 30 days.
+
+Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse report page](https://caudra.ai/connect-abuse/).
+
 ## Limits
 
 `caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. A network is one IPv4 address or one IPv6 /64. Each IPv6 /48 also gets four times a network's limit, which covers all the /64s inside it.

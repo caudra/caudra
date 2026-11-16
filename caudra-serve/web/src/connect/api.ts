@@ -5,6 +5,11 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const CONNECT_PATH = "/api/connect"
 export const CONNECT_DISABLE_PATH = `${CONNECT_PATH}/disable`
+export const SUSPENDED_LABEL = "Suspended"
+export const CONTACT_LABEL = "Contact"
+export const SUSPENDED_CONNECT = "Connect is off and this address no longer works. Run caudra connect forget before enabling it again."
+export const CAP_NOTICE = "New client networks are refused until"
+export const KNOWN_NETWORKS = "Networks already seen keep working."
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -22,6 +27,14 @@ export const connectStatusSchema = z.object({
   certificate_valid_until: z.number().int().nonnegative().nullable(),
   tunnel_error: z.string().nullable(),
   certificate_error: z.string().nullable(),
+  suspended: z.object({
+    reason: z.string(),
+    reason_label: z.string(),
+    contact: z.string(),
+    message: z.string(),
+    time: z.number().int().nonnegative(),
+  }).nullable().default(null),
+  client_networks_capped_until: z.number().int().nonnegative().nullable().default(null),
 })
 
 export type ConnectStatus = z.infer<typeof connectStatusSchema>

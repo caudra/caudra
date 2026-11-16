@@ -220,8 +220,10 @@ impl<R: Relay> CertificateManager<'_, R> {
     /// so a fresh order replaces nothing. A relay that does not answer leaves
     /// it kept.
     async fn revoked(&self, kept: &StoredCertificate) -> Result<bool, ConnectFailure> {
-        let Ok(status) = self.relay.certificate().await else {
-            return Ok(false);
+        let status = match self.relay.certificate().await {
+            Ok(status) => status,
+            Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
+            Err(_) => return Ok(false),
         };
         let revoked = status.state == CertificateState::Revoked && status.cert_id == kept.cert_id;
         if revoked {
@@ -457,6 +459,7 @@ mod tests {
     use caudra_connect::ConnectError;
     use caudra_connect::api::{
         CertificateOrder, CertificateState, CertificateStatus, ErrorCode, RenewalWindow,
+        SuspensionReason,
     };
     use rcgen::{
         BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, DnValue,
@@ -489,6 +492,8 @@ mod tests {
     const CONFLICT: u16 = 409;
     const NOT_FOUND: u16 = 404;
     const TOO_MANY_REQUESTS: u16 = 429;
+    const ABUSE_CONTACT: &str = "abuse@caudra.ai";
+    const SUSPENDED_MESSAGE: &str = "Device suspended";
 
     /// A CA that signs whatever CSR it is handed.
     struct CertificateAuthority {
@@ -554,6 +559,7 @@ mod tests {
         Refuse,
         /// An API error with this status and code.
         Error(u16, ErrorCode),
+        Suspended,
     }
 
     /// A relay that answers each call from a script and records the orders.
@@ -588,6 +594,13 @@ mod tests {
                 .ok_or(ConnectError::Protocol(NO_MORE_ANSWERS))?;
             let last_csr = self.orders().last().map(|order| order.csr.clone());
             Ok(match answer {
+                Answer::Suspended => {
+                    return Err(ConnectError::Suspended {
+                        reason: SuspensionReason::Phishing,
+                        contact: ABUSE_CONTACT.into(),
+                        message: SUSPENDED_MESSAGE.into(),
+                    });
+                }
                 Answer::Error(status, code) => {
                     return Err(ConnectError::Api {
                         status,
@@ -642,6 +655,39 @@ mod tests {
             cert_id,
             error: None,
         }
+    }
+
+    #[test_case(None; "order")]
+    #[test_case(Some(Answer::Pending); "pending_poll")]
+    #[test_case(Some(Answer::Issue); "revocation_check")]
+    #[tokio::test]
+    async fn suspension_propagates_without_discarding_kept_state(first: Option<Answer>) {
+        let directory = private_state();
+        let store = Store::new(directory.path());
+        let answers: Vec<_> = first.into_iter().chain([Answer::Suspended]).collect();
+        let relay = FakeRelay::new(&answers);
+        let certificates = Certificates::default();
+        let manager = CertificateManager {
+            relay: &relay,
+            store: &store,
+            certificates: &certificates,
+            host: HOST,
+        };
+        if first.is_some() {
+            manager.advance(NOT_BEFORE).await.unwrap();
+        }
+        let certificate = store.certificate().unwrap();
+        let order = store.order().unwrap();
+        let error = manager.advance(NOT_BEFORE).await.unwrap_err();
+        assert!(matches!(
+            error,
+            ConnectFailure::Relay(ConnectError::Suspended { .. })
+        ));
+        assert_eq!(store.certificate().unwrap(), certificate);
+        if first.is_some() {
+            assert_eq!(store.order().unwrap(), order);
+        }
+        assert_eq!(relay.orders().len(), 1);
     }
 
     impl Relay for FakeRelay {

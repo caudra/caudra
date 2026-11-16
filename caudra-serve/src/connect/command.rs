@@ -33,6 +33,8 @@ const NO_REGISTRATION_LINE: &str = "This device is forgotten. No relay registrat
 const RETIRING_LINE: &str = "This device is forgotten locally. Revocation is pending and caudra serve will retry it, even while connect is off.";
 const MOVE_CONSEQUENCES: &str = "The relay assigns the new name after registration. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working.";
 const AUTO_DESTINATION: &str = "<closest-location>";
+const CAP_NOTICE: &str = "New client networks are refused until";
+const KNOWN_NETWORKS: &str = "Networks already seen keep working.";
 
 /// Turns connect on in the running server, and answers its status, a link
 /// that signs a browser in once the browser address has its certificate,
@@ -55,6 +57,9 @@ pub fn connect_enable(
         )
         .map_err(refused)?;
     let mut lines = status_lines(&status);
+    if status.suspended.is_some() {
+        return Err(ServeError::ConnectRefused { reason: lines });
+    }
     let reply = client.login_code(&running.record, REQUEST_TIMEOUT)?;
     match reply.connect {
         Some(link) if link.certified => {
@@ -109,6 +114,11 @@ pub fn connect_location_change(
     if !status.hosted && location.is_some_and(|location| *location != LocationChoice::Auto) {
         return Err(ServeError::ConnectRefused {
             reason: OWN_LOCATION_CONFLICT.to_owned(),
+        });
+    }
+    if status.suspended.is_some() {
+        return Err(ServeError::ConnectRefused {
+            reason: status_lines(&status),
         });
     }
     let mut preview = ConnectPreview {
@@ -189,7 +199,13 @@ pub fn connect_disable(running: &Running) -> Result<String, ServeError> {
             CONNECT_DISABLE_PATH,
             REQUEST_TIMEOUT,
         )
-        .map(|_| DISABLED_LINE.to_owned())
+        .map(|status| {
+            if status.suspended.is_some() {
+                status_lines(&status)
+            } else {
+                DISABLED_LINE.to_owned()
+            }
+        })
         .map_err(refused)
 }
 
@@ -265,6 +281,9 @@ pub fn connect_forget(
 }
 
 fn status_lines(status: &ConnectStatus) -> String {
+    if let Some(suspension) = &status.suspended {
+        return suspension.to_string();
+    }
     let relay = status.relay.as_deref().unwrap_or_default();
     let address = status
         .host
@@ -308,6 +327,13 @@ fn status_lines(status: &ConnectStatus) -> String {
     if let Some(error) = &status.certificate_error {
         lines.push_str(&format!("\nCertificate error: {error}"));
     }
+    if let Some(until) = status
+        .client_networks_capped_until
+        .and_then(|until| Timestamp::from_millisecond(i64::try_from(until).ok()?).ok())
+        .filter(|until| *until > Timestamp::now())
+    {
+        lines.push_str(&format!("\n{CAP_NOTICE} {until}. {KNOWN_NETWORKS}"));
+    }
     lines
 }
 
@@ -327,6 +353,7 @@ fn refused(error: ServeError) -> ServeError {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::process;
     use std::sync::Arc;
     use std::thread;
 
@@ -336,18 +363,22 @@ mod tests {
     use caudra_config::connect::{
         LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice, set_connect_enabled,
     };
-    use caudra_connect::api::DEFAULT_DEVICE_ZONE;
+    use caudra_connect::api::{DEFAULT_DEVICE_ZONE, SuspensionReason};
     use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS};
+    use http::StatusCode;
+    use jiff::Timestamp;
     use test_case::test_case;
     use tokio::runtime::Builder;
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        AUTO_DESTINATION, Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE, MOVE_CONSEQUENCES,
-        NO_REGISTRATION_LINE, RETIRING_LINE, RelayNetwork, connect_forget, connect_location_change,
-        status_lines,
+        AUTO_DESTINATION, CAP_NOTICE, Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE,
+        KNOWN_NETWORKS, MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, RelayNetwork,
+        connect_forget, connect_location_change, refused, status_lines,
     };
+    use crate::ServeError;
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
+    use crate::connect::{SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
@@ -360,6 +391,65 @@ mod tests {
         b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     const REVOKED_RESPONSE: &[u8] =
         b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    const CONTACT: &str = "abuse@caudra.ai";
+    const SUSPENSION_MESSAGE: &str = "This device was reported for phishing.";
+    const CAP_DURATION: u64 = 60_000;
+
+    #[test_case((); "suspension_conflict")]
+    fn a_suspension_conflict_is_a_cli_error_not_a_success_status(_: ()) {
+        let error = refused(ServeError::Refused {
+            pid: process::id(),
+            status: StatusCode::CONFLICT,
+            said: SUSPENSION_MESSAGE.into(),
+        });
+        assert!(
+            matches!(error, ServeError::ConnectRefused { reason } if reason == SUSPENSION_MESSAGE)
+        );
+    }
+
+    #[test_case((); "suspended")]
+    fn suspension_status_and_offline_enable_explain_forget(_: ()) {
+        let mut suspended = status(ConnectState::Off, None);
+        let suspension = Suspension {
+            reason: SuspensionReason::Phishing,
+            contact: CONTACT.into(),
+            message: SUSPENSION_MESSAGE.into(),
+            time: VALID_UNTIL,
+        };
+        suspended.suspended = Some(suspension.clone());
+        let lines = status_lines(&suspended);
+        assert!(lines.contains(SUSPENSION_LABEL));
+        assert!(lines.contains(SUSPENSION_MESSAGE));
+        assert!(lines.contains(suspension.reason_label()));
+        assert!(lines.contains(CONTACT));
+        assert!(lines.contains(SUSPENDED_DEVICE));
+        assert!(!lines.contains(WAITING_LINE));
+        let state = private_state();
+        Store::new(state.path())
+            .save_suspension(&suspension)
+            .unwrap();
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Own(RELAY.parse().unwrap()),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        let error = connect_location_change(None, state.path(), config, None).unwrap_err();
+        assert!(error.to_string().contains(SUSPENSION_LABEL));
+        assert!(error.to_string().contains(SUSPENDED_DEVICE));
+    }
+
+    #[test_case(true; "future")]
+    #[test_case(false; "expired")]
+    fn cap_status_shows_the_expiry_only_in_the_future(future: bool) {
+        let mut capped = status(ConnectState::Online, None);
+        capped.client_networks_capped_until = Some(if future {
+            u64::try_from(Timestamp::now().as_millisecond()).unwrap() + CAP_DURATION
+        } else {
+            0
+        });
+        assert_eq!(status_lines(&capped).contains(CAP_NOTICE), future);
+        assert_eq!(status_lines(&capped).contains(KNOWN_NETWORKS), future);
+    }
 
     #[test_case((); "unrelated_retirement")]
     fn offline_forget_does_not_claim_to_revoke_an_unrelated_retirement(_: ()) {
@@ -499,6 +589,8 @@ mod tests {
             certificate_valid_until: until,
             tunnel_error: None,
             certificate_error: None,
+            suspended: None,
+            client_networks_capped_until: None,
         }
     }
 

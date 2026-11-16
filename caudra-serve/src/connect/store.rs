@@ -25,11 +25,12 @@ use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
 use url::Url;
 
-use super::ConnectFailure;
+use super::{ConnectFailure, Suspension};
 
 pub(crate) const CONNECT_DIRECTORY: &str = "connect";
 const KEY_FILE: &str = "device-key.der";
 const DEVICE_FILE: &str = "device.json";
+const SUSPENSION_FILE: &str = "suspension.json";
 const REGISTRATION_FILE: &str = "registration.json";
 const RETIRING_DIRECTORY: &str = "connect-retiring";
 const RETIRING_EXTENSION: &str = "json";
@@ -159,6 +160,47 @@ impl Store {
 
     pub(crate) fn save_device(&self, device: &StoredDevice) -> Result<(), ConnectFailure> {
         self.save_json(DEVICE_FILE, Some(device))
+    }
+
+    pub(crate) fn suspension(&self) -> Option<Suspension> {
+        match self.json(SUSPENSION_FILE) {
+            Ok(suspension) => suspension,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the connect suspension");
+                Some(Suspension::unknown())
+            }
+        }
+    }
+
+    pub(crate) fn generation(&self) -> Result<Option<Vec<u8>>, ConnectFailure> {
+        self.load(KEY_FILE)
+    }
+
+    pub(crate) fn is_generation_active(
+        &self,
+        expected: Option<&[u8]>,
+    ) -> Result<bool, ConnectFailure> {
+        let kept = self.generation()?;
+        if kept.as_deref() != expected {
+            return Ok(false);
+        }
+        if let Some(bytes) = kept
+            && let Ok(key) = DeviceKey::from_pkcs8(&bytes)
+        {
+            let id = key.device_id();
+            if self
+                .retiring_store()
+                .load(&format!("{id}.{RETIRING_EXTENSION}"))?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn save_suspension(&self, suspension: &Suspension) -> Result<(), ConnectFailure> {
+        self.save_json(SUSPENSION_FILE, Some(suspension))
     }
 
     pub(crate) fn registration(&self) -> Result<Option<PendingRegistration>, ConnectFailure> {

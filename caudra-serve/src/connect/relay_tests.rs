@@ -150,12 +150,12 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         );
         connect.retry_retirements().await.unwrap();
         assert!(first.client.device().await.is_err());
-        let running = connect.running().as_ref().unwrap().1.id();
+        let running = Arc::clone(connect.running().as_ref().unwrap());
         let kept = connect
             .enable_at(Some(LocationChoice::Auto), moved.device_id)
             .await
             .unwrap();
-        assert_eq!(connect.running().as_ref().unwrap().1.id(), running);
+        assert!(Arc::ptr_eq(connect.running().as_ref().unwrap(), &running));
         assert_eq!(connect.store.device().unwrap().unwrap(), second);
         assert_eq!(kept.location.unwrap().id, US_LOCATION_ID);
         assert!(kept.location_auto);

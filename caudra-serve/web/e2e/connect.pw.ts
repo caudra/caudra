@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import type { ConnectStatus } from "../src/connect/api"
+import { CAP_NOTICE, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus } from "../src/connect/api"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -13,13 +13,93 @@ const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null }
+const CONTACT = "abuse@caudra.ai"
+const SUSPENSION_MESSAGE = "This device was reported for phishing."
+const BANNED = "This client network is banned from registering devices. Contact abuse@caudra.ai to appeal. Registration will retry later."
+const CLOSED = "This relay location is closed to new devices. Existing devices keep working. Registration will retry later."
+const CAP_DURATION = 60_000
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
+}
+
+test("a suspended device stays off until forgotten", async ({ page }) => {
+  let status: ConnectStatus = { ...OFF, suspended: { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: SUSPENSION_MESSAGE, time: Date.now() } }
+  const changes: string[] = []
+  await page.route("**/api/connect", async (route) => {
+    const method = route.request().method()
+    if (method !== "GET") changes.push(method)
+    if (method === "DELETE") status = OFF
+    if (method === "POST") status = { ...OFF, state: "registering" }
+    await route.fulfill({ json: status })
+  })
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await expect(section.getByTestId("connect-status")).toHaveText(SUSPENDED_LABEL)
+  await expect(section.getByTestId("connect-url")).toHaveCount(0)
+  await expect(section.getByTestId("connect-suspension")).toContainText(SUSPENSION_MESSAGE)
+  await expect(section.getByTestId("connect-suspension")).toContainText(CONTACT)
+  await expect(section.getByTestId("connect-suspension")).toContainText(SUSPENDED_CONNECT)
+  await expect(section.getByRole("button", { name: "Enable", exact: true })).toBeDisabled()
+  await expect(section.getByRole("combobox", { name: "Location" })).toBeDisabled()
+  await section.getByRole("button", { name: "Forget", exact: true }).click()
+  await page.getByTestId("confirm-forget-connect").click()
+  await expect(section.getByTestId("connect-status")).toHaveText("Off")
+  await section.getByRole("button", { name: "Enable", exact: true }).click()
+  await expect(section.getByTestId("connect-status")).toHaveText("Registering")
+  expect(changes).toEqual(["DELETE", "POST"])
+})
+
+test("a suspension discovered by enable is not a location move", async ({ page }) => {
+  let status = OFF
+  await page.route("**/api/connect", async (route) => {
+    if (route.request().method() === "POST") {
+      status = { ...OFF, host: HOST, suspended: { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: SUSPENSION_MESSAGE, time: Date.now() } }
+      await route.fulfill({ status: 409, body: SUSPENSION_MESSAGE })
+      return
+    }
+    await route.fulfill({ json: status })
+  })
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await section.getByRole("button", { name: "Enable", exact: true }).click()
+  await expect(section.getByTestId("connect-status")).toHaveText(SUSPENDED_LABEL)
+  await expect(section.getByTestId("connect-suspension")).toContainText(SUSPENSION_MESSAGE)
+  await expect(section.getByTestId("connect-url")).toHaveCount(0)
+  await expect(section.getByRole("button", { name: "Enable", exact: true })).toBeDisabled()
+  await expect(page.getByTestId("confirm-move-connect")).toHaveCount(0)
+})
+
+test("a capped device keeps working for known client networks", async ({ page }) => {
+  const status: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: Date.now() + CAP_DURATION, client_networks_capped_until: Date.now() + CAP_DURATION }
+  await page.route("**/api/connect", (route) => route.fulfill({ json: status }))
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await expect(section.getByTestId("connect-status")).toHaveText("Online")
+  await expect(section.getByTestId("connect-cap")).toContainText(CAP_NOTICE)
+  await expect(section.getByTestId("connect-cap")).toContainText(KNOWN_NETWORKS)
+})
+
+for (const [name, message] of [["banned", BANNED], ["closed", CLOSED]]) {
+  test(`registration explains a ${name} relay refusal`, async ({ page }) => {
+    await page.route("**/api/connect", (route) => route.fulfill({ json: { ...OFF, state: "registering", tunnel_error: message } }))
+    await signIn(page)
+    await openSettings(page)
+    await page.getByTestId("open-devices").click()
+    const section = page.getByTestId("connect-section")
+    await expect(section.getByTestId("connect-status")).toHaveText("Error")
+    await expect(section.getByRole("alert")).toContainText(message)
+  })
 }
 
 test("Devices manages connect and offers certified sign-in links", async ({ page }) => {
