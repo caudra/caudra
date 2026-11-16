@@ -164,7 +164,19 @@ test("manage conversations, search messages, fork and finish a background turn",
   await pickProject()
   await expect(row(first)).toBeVisible()
   await expect(row(first).getByTestId("session-snippet")).toHaveText(IMAGE_PROMPT)
+  const card = page.getByTestId("rail-card")
+  if (!phone) {
+    await row(first).hover()
+    await expect(card.getByTestId("card-first-prompt")).toContainText(SMOKE_PROMPT)
+    await expect(card.getByTestId("card-last-prompt")).toContainText(IMAGE_PROMPT)
+    await row(second).hover()
+    await expect(card.getByTestId("card-first-prompt")).toContainText(IMAGE_PROMPT)
+    await expect(card.getByTestId("card-last-prompt")).toHaveCount(0)
+    await row(second).click()
+    await expect(card).not.toBeVisible()
+  }
   await action(first, "Rename")
+  await expect(card).not.toBeVisible()
   const title = `Research ${info.project.name}`
   await page.getByRole("textbox", { name: "Session title", exact: true }).fill(title)
   await page.getByRole("button", { name: "Save", exact: true }).click()

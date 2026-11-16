@@ -29,6 +29,7 @@ import { toast } from "sonner"
 import { endDrag, startSessionDrag } from "@/center/dnd"
 import { modelsOf } from "@/chat/machine/selectors"
 import { Button } from "@/components/ui/button"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import type { ModelCatalog } from "@/composer/catalog"
 import { useTouchTargets } from "@/hooks/use-mobile"
@@ -38,6 +39,7 @@ import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "@/lib/scroller"
 import { placeLabel, placeOf } from "@/projects/api"
 import { promptSnippet, sessionLabel, type ListedSession } from "@/sessions/api"
+import { RailCard } from "@/sessions/rail-card"
 import {
   age,
   ATTENTION_LABELS,
@@ -59,6 +61,8 @@ import {
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
+/** How long a pointer rests on a row before its card opens. */
+const ROW_CARD_DELAY_MS = 600
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
 const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
@@ -285,7 +289,14 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
+  const [card, setCard] = useState(false)
+  const dismissed = useRef(false)
+  const dismissCard = () => {
+    dismissed.current = true
+    setCard(false)
+  }
   const showMenu = () => {
+    dismissCard()
     setActivated(true)
     setMenu(true)
   }
@@ -310,10 +321,14 @@ export function SessionRow({ session }: { session: ListedSession }) {
       size="lg"
       isActive={active}
       draggable={!touch && !renaming}
-      onDragStart={(event) => startSessionDrag(event.dataTransfer, session)}
+      onDragStart={(event) => {
+        dismissCard()
+        startSessionDrag(event.dataTransfer, session)
+      }}
       onDragEnd={endDrag}
       {...middleClickOpens(open, session)}
       onClick={(event) => {
+        dismissCard()
         if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
           selection.pick(session.id, event.shiftKey)
           return
@@ -326,6 +341,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         if (event.key === RENAME_KEY) {
           event.preventDefault()
+          dismissCard()
           setRenaming(true)
         } else if (event.key === ARCHIVE_KEY && archive !== null) {
           event.preventDefault()
@@ -400,6 +416,28 @@ export function SessionRow({ session }: { session: ListedSession }) {
       </span>
     </SidebarMenuButton>
   )
+  const row = touch ? (
+    content
+  ) : (
+    <HoverCard
+      open={card}
+      onOpenChange={(next) => setCard(next && !dismissed.current)}
+      openDelay={ROW_CARD_DELAY_MS}
+      closeDelay={0}
+    >
+      <HoverCardTrigger
+        asChild
+        onPointerLeave={() => {
+          dismissed.current = false
+        }}
+      >
+        {content}
+      </HoverCardTrigger>
+      <HoverCardContent side="right" align="start" className="w-72 data-closed:animate-none">
+        <RailCard session={session} pill={pill} />
+      </HoverCardContent>
+    </HoverCard>
+  )
   const plain = (
     <SidebarMenuItem
       {...press}
@@ -410,7 +448,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       }}
     >
       <div className="flex min-w-0 items-center">
-        {content}
+        {row}
         <ArchiveButton session={session} />
         <ActionsTrigger title={title} onClick={showMenu} />
       </div>
@@ -420,7 +458,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   return activated || renaming || session.pinned ? (
     <Suspense fallback={plain}>
       <SessionActions session={session} menu={menu} setMenu={setMenu} renaming={renaming} setRenaming={setRenaming}>
-        {content}
+        {row}
       </SessionActions>
     </Suspense>
   ) : (

@@ -1,6 +1,6 @@
 import { SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { Fragment, lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "@/components/ui/button"
@@ -13,8 +13,9 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
+import { useNow } from "@/hooks/use-now"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
-import { shownOrder, type Section } from "@/sessions/organization"
+import { recentGroups, shownOrder, type Section } from "@/sessions/organization"
 import { picked, selectedLabel, SelectionContext, type Selection } from "@/sessions/selection"
 import {
   actionFailed,
@@ -185,6 +186,20 @@ function Rows({ items }: { items: ListedSession[] }) {
       ))}
     </SidebarMenu>
   )
+}
+
+/** Recent's rows under a heading for each day group they span, when they span more than one. */
+function RecentRows({ items }: { items: ListedSession[] }) {
+  const groups = recentGroups(items, useNow())
+  if (groups.length < 2) return <Rows items={items} />
+  return groups.map((group) => (
+    <Fragment key={group.rows[0]!.id}>
+      <h4 className="px-2 pt-2 pb-0.5 text-xs text-muted-foreground/80" data-testid="recent-divider">
+        {group.group}
+      </h4>
+      <Rows items={group.rows} />
+    </Fragment>
+  ))
 }
 
 function SectionHeading({ label, count }: { label: string; count?: number }) {
@@ -389,7 +404,7 @@ function OrganizedSessions() {
           )}
           {organized.recent.length > 0 ? (
             <Shelf name="recent" label={RECENT} count={organized.recent.length} holdsOpen={holding(organized.recent, activeId)}>
-              <Rows items={organized.recent} />
+              <RecentRows items={organized.recent} />
               {showMore}
             </Shelf>
           ) : (

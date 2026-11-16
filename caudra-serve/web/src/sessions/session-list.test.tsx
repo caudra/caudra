@@ -534,6 +534,36 @@ test("rows from one checkout with one model have no colour bar or model name, an
   expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe(MODEL_NAME)
 })
 
+const RECENT_DIVIDER = '[data-testid="recent-divider"]'
+const DAYS_AGO_THIS_WEEK = 4
+const DAYS_AGO_OLDER = 30
+
+test("Recent heads each day group its rows span, in their order, and draws no heading for one group", () => {
+  const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+  const rows = [
+    { ...listedIn("today", APP), updatedAt: daysAgo(0) },
+    { ...listedIn("week", APP), updatedAt: daysAgo(DAYS_AGO_THIS_WEEK) },
+    { ...listedIn("old", APP), updatedAt: daysAgo(DAYS_AGO_OLDER) },
+    listedIn("undated", APP),
+  ]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  store.setState({ listed: rows })
+  const container = mount(store, <SessionList />)
+
+  expect([...container.querySelectorAll(RECENT_DIVIDER)].map((divider) => divider.textContent)).toEqual([
+    "Today",
+    "This week",
+    "Older",
+  ])
+  expect([...container.querySelectorAll<HTMLElement>(SESSION_ROW)].map((row) => row.dataset.sessionId)).toEqual(
+    rows.map((row) => row.id)
+  )
+
+  act(() => store.setState({ listed: rows.slice(2) }))
+
+  expect(container.querySelector(RECENT_DIVIDER)).toBeNull()
+})
+
 test("the open row lists the shells its session runs in place of the counts", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
   await store.getState().refreshSessions()
