@@ -119,8 +119,8 @@ pub struct ApplyArgs {
     plan_digest: String,
 }
 
-/// The zone the relay needs. Every record outside it is deleted, except NS, SOA and the
-/// issuer's `_acme-challenge` TXT records.
+/// The zone the relay needs. Every record outside it is deleted, except NS, SOA, the issuer's
+/// `_acme-challenge` TXT records, and each device name's CNAME to `_relay.<device zone>`.
 #[derive(Args)]
 pub struct ZoneArgs {
     /// The DNS host that holds the zone.
@@ -275,7 +275,7 @@ async fn execute(
             spec.zone
         );
     }
-    let changes = diff(&desired, &live);
+    let changes = diff(&desired, &live, &spec.device_zone);
     if changes.is_empty() {
         writeln!(out, "{} matches, nothing to change", spec.zone)?;
         return Ok(());
@@ -308,7 +308,7 @@ async fn execute(
         }
         writeln!(out, "done: {change}")?;
     }
-    let left = plan(zone, &desired)
+    let left = plan(zone, &desired, &spec.device_zone)
         .await
         .wrap_err_with(|| format!("listing the records of {} again", spec.zone))?;
     for change in &left {
@@ -456,7 +456,11 @@ mod tests {
 
     async fn current_plan(zone: &FakeZone, spec: &ZoneSpec) -> String {
         let desired = spec.records(zone.min_ttl());
-        digest(&diff(&desired, &zone.list().await.unwrap()))
+        digest(&diff(
+            &desired,
+            &zone.list().await.unwrap(),
+            &spec.device_zone,
+        ))
     }
 
     async fn run_on(zone: &FakeZone, spec: &ZoneSpec, action: Action<'_>) -> (Result<()>, String) {
@@ -555,7 +559,9 @@ mod tests {
         applied.unwrap();
 
         assert_eq!(
-            plan(&zone, &spec.records(zone.min_ttl())).await.unwrap(),
+            plan(&zone, &spec.records(zone.min_ttl()), &spec.device_zone)
+                .await
+                .unwrap(),
             Vec::new()
         );
         let kept = zone.snapshot();

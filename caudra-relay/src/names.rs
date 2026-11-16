@@ -48,6 +48,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{ADJECTIVES, NOUNS, SUFFIX_ALPHABET, SUFFIX_LENGTH, random_name};
+    use crate::dns::RELAY_ALIAS_LABEL;
+
+    const UNDERSCORE: u8 = b'_';
 
     #[test]
     fn random_name_is_adjective_noun_and_base32_suffix() {
@@ -67,5 +70,19 @@ mod tests {
             ADJECTIVES.len()
         );
         assert_eq!(NOUNS.iter().collect::<HashSet<_>>().len(), NOUNS.len());
+    }
+
+    /// Device names point at the alias label while they hold a challenge record, so no device
+    /// may ever be named by it.
+    #[test]
+    fn the_relay_alias_label_is_never_a_device_name() {
+        assert!(RELAY_ALIAS_LABEL.as_bytes().contains(&UNDERSCORE));
+        assert!(
+            !ADJECTIVES
+                .iter()
+                .chain(NOUNS.iter())
+                .any(|word| word.as_bytes().contains(&UNDERSCORE))
+        );
+        assert!(!SUFFIX_ALPHABET.contains(&UNDERSCORE));
     }
 }

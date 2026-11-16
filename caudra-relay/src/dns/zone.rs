@@ -8,6 +8,15 @@
 //! `_acme-challenge.<name>.<device zone>` until a challenge record propagates, and resolvers
 //! would cache that answer past the issuer's deadline. `_dmarc.<zone>` with `sp=reject` already
 //! covers mail from device names.
+//!
+//! While the issuer's challenge record exists for a device name, the name holds a CNAME to
+//! `_relay.<device zone>`, which the `*.<device zone>` wildcard answers. Without it the
+//! challenge record would hide the name from the wildcard. The plan never touches such a CNAME,
+//! even without its challenge record, because the issuer may be about to add one. The issuer
+//! removes the ones it left behind. The target is not the relay host, because a CA
+//! follows the CNAME when it looks up CAA, and the relay host's CAA allows only TLS-ALPN-01.
+//! Nothing is published at `_relay.<device zone>` itself, so its CAA lookup comes back empty
+//! and the CA climbs on to the device zone's CAA.
 
 use std::{
     fmt,
@@ -16,7 +25,10 @@ use std::{
 
 use ring::digest::{SHA256, digest as sha256};
 
-use super::{ALIAS, CNAME, NS, NULL_MX, Record, RecordData, SOA, TXT, ZoneApi, ZoneRecord};
+use super::{
+    ALIAS, CNAME, NS, NULL_MX, Record, RecordData, SOA, TXT, ZoneApi, ZoneRecord,
+    challenges::ChallengeAlias,
+};
 use crate::issuer::DnsError;
 
 /// The TTL a zone asks for, raised to the host's minimum.
@@ -130,23 +142,25 @@ pub fn is_lets_encrypt_account(url: &str) -> bool {
 }
 
 /// Records the zone keeps whatever the plan says: the host's NS and SOA, and the challenge
-/// records the issuer creates and removes.
-fn protected(record: &Record) -> bool {
+/// records and device name aliases the issuer creates and removes. An alias is kept even without
+/// its challenge record, since the issuer may be about to add one.
+fn protected(record: &Record, alias: &ChallengeAlias) -> bool {
     match record.data.kind() {
         NS | SOA => true,
         TXT => record.name.starts_with(CHALLENGE_PREFIX),
-        _ => false,
+        _ => alias.pinned(record).is_some(),
     }
 }
 
-/// The changes that turn `live` into `desired`, leaving protected records alone. A record that
-/// differs is updated in place where the name holds a record of the same type, or a CNAME or
-/// ALIAS that no other record may sit beside, so no name goes dark. Updates come first, then
-/// creates, then deletes.
-pub fn diff(desired: &[Record], live: &[ZoneRecord]) -> Vec<Change> {
+/// The changes that turn `live` into `desired`, leaving protected records alone, with the
+/// device names under `device_zone`. A record that differs is updated in place where the name
+/// holds a record of the same type, or a CNAME or ALIAS that no other record may sit beside, so
+/// no name goes dark. Updates come first, then creates, then deletes.
+pub fn diff(desired: &[Record], live: &[ZoneRecord], device_zone: &str) -> Vec<Change> {
+    let alias = ChallengeAlias::new(device_zone);
     let mut unmatched: Vec<&ZoneRecord> = live
         .iter()
-        .filter(|listed| !protected(&listed.record))
+        .filter(|listed| !protected(&listed.record, &alias))
         .collect();
     let mut missing = Vec::new();
     for wanted in desired {
@@ -201,8 +215,12 @@ pub fn digest(changes: &[Change]) -> String {
 }
 
 /// The changes that bring the zone to `desired` now.
-pub async fn plan(zone: &dyn ZoneApi, desired: &[Record]) -> Result<Vec<Change>, DnsError> {
-    Ok(diff(desired, &zone.list().await?))
+pub async fn plan(
+    zone: &dyn ZoneApi,
+    desired: &[Record],
+    device_zone: &str,
+) -> Result<Vec<Change>, DnsError> {
+    Ok(diff(desired, &zone.list().await?, device_zone))
 }
 
 impl Change {
@@ -248,8 +266,8 @@ mod tests {
         ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
     };
     use crate::dns::{
-        ALIAS, CNAME, CloudflareDns, MX, NS, PorkbunDns, Record, RecordData, TXT, ZoneApi,
-        ZoneRecord,
+        ALIAS, CNAME, CloudflareDns, MX, NS, PorkbunDns, RELAY_ALIAS_LABEL, Record, RecordData,
+        TXT, ZoneApi, ZoneRecord,
         fake::{FAKE_MIN_TTL, FakeZone},
     };
 
@@ -267,6 +285,8 @@ mod tests {
     const PORKBUN_NS: &str = "curitiba.porkbun.com";
     const CHALLENGE: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
     const CHALLENGE_VALUE: &str = "challenge-digest";
+    const DEVICE: &str = "quiet-otter-7f3k.d.caudra.net";
+    const ALIAS_TARGET: &str = "_relay.d.caudra.net";
     const UNKNOWN: &str = "www.caudra.net";
     const TTL: u32 = 300;
     const PORKBUN_TTL: u32 = 600;
@@ -420,7 +440,7 @@ mod tests {
     #[test]
     fn a_matching_zone_needs_no_change() {
         let desired = spec(true).records(TTL);
-        assert_eq!(diff(&desired, &listed(&desired)), Vec::new());
+        assert_eq!(diff(&desired, &listed(&desired), DEVICE_ZONE), Vec::new());
     }
 
     #[test]
@@ -431,7 +451,7 @@ mod tests {
             txt("_dmarc.caudra.net", DMARC),
         ];
         let live = listed(&porkbun_default());
-        let changes = diff(&desired, &live);
+        let changes = diff(&desired, &live, DEVICE_ZONE);
         assert_eq!(
             changes,
             vec![
@@ -456,7 +476,41 @@ mod tests {
     #[test_case(record(ZONE, RecordData::Other { kind: "SOA".into(), content: PORKBUN_NS.into() }) ; "soa")]
     #[test_case(txt(CHALLENGE, CHALLENGE_VALUE) ; "challenge")]
     fn diff_leaves_protected_records_alone(protected: Record) {
-        assert_eq!(diff(&[], &listed(&[protected])), Vec::new());
+        assert_eq!(diff(&[], &listed(&[protected]), DEVICE_ZONE), Vec::new());
+    }
+
+    #[test_case(DEVICE, ALIAS_TARGET, true, true ; "beside_its_challenge_record")]
+    #[test_case(DEVICE, ALIAS_TARGET, false, true ; "without_its_challenge_record")]
+    #[test_case(DEVICE, RELAY_HOST, true, false ; "pointing_elsewhere")]
+    #[test_case(UNKNOWN, ALIAS_TARGET, false, false ; "outside_the_device_zone")]
+    #[test_case("_dmarc.d.caudra.net", ALIAS_TARGET, false, false ; "underscore_label")]
+    fn the_plan_leaves_every_device_alias_alone(
+        name: &str,
+        target: &str,
+        challenged: bool,
+        kept: bool,
+    ) {
+        let mut records = vec![record(name, RecordData::Cname(target.into()))];
+        if challenged {
+            records.push(txt(CHALLENGE, CHALLENGE_VALUE));
+        }
+        let live = listed(&records);
+        let deleted = match kept {
+            true => Vec::new(),
+            false => vec![Change::Delete(live[0].clone())],
+        };
+        assert_eq!(diff(&[], &live, DEVICE_ZONE), deleted);
+    }
+
+    #[test]
+    fn nothing_is_published_at_the_alias_target() {
+        let target = format!("{RELAY_ALIAS_LABEL}.{DEVICE_ZONE}");
+        assert!(
+            !spec(true)
+                .records(TTL)
+                .iter()
+                .any(|record| record.name == target)
+        );
     }
 
     #[test]
@@ -471,7 +525,7 @@ mod tests {
         );
         let longer = Record::new(RELAY_HOST, PORKBUN_TTL, RecordData::A(IPV4));
         for live in [proxied, longer] {
-            let changes = diff(slice::from_ref(&wanted), &listed(&[live]));
+            let changes = diff(slice::from_ref(&wanted), &listed(&[live]), DEVICE_ZONE);
             assert!(matches!(changes.as_slice(), [Change::Update { .. }]));
         }
     }
@@ -485,6 +539,7 @@ mod tests {
                 caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
             ],
             &live,
+            DEVICE_ZONE,
         )
         .iter()
         .map(ToString::to_string)
@@ -503,10 +558,13 @@ mod tests {
     async fn apply_brings_the_zone_to_the_plan_and_keeps_protected_records() {
         let zone = FakeZone::with(porkbun_default());
         let desired = spec(true).records(zone.min_ttl());
-        for change in plan(&zone, &desired).await.unwrap() {
+        for change in plan(&zone, &desired, DEVICE_ZONE).await.unwrap() {
             change.apply(&zone).await.unwrap();
         }
-        assert_eq!(plan(&zone, &desired).await.unwrap(), Vec::new());
+        assert_eq!(
+            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
+            Vec::new()
+        );
         let kept = zone.snapshot();
         assert!(kept.contains(&txt(CHALLENGE, CHALLENGE_VALUE)));
         assert!(kept.iter().any(|record| record.data.kind() == NS));
@@ -519,12 +577,12 @@ mod tests {
         let zone = FakeZone::with(live).refusing(STRAY_ID);
         let desired = spec(false).records(zone.min_ttl());
         let mut failed = 0;
-        for change in plan(&zone, &desired).await.unwrap() {
+        for change in plan(&zone, &desired, DEVICE_ZONE).await.unwrap() {
             failed += usize::from(change.apply(&zone).await.is_err());
         }
         assert_eq!(failed, 1);
         assert_eq!(
-            plan(&zone, &desired).await.unwrap(),
+            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
             vec![Change::Delete(ZoneRecord {
                 id: STRAY_ID.into(),
                 record: record(UNKNOWN, RecordData::A(OLD_IPV4)),
@@ -548,7 +606,7 @@ mod tests {
         );
         let live = listed(slice::from_ref(&alias));
         assert_eq!(
-            diff(&wanted, &live),
+            diff(&wanted, &live, DEVICE_ZONE),
             vec![
                 Change::Update {
                     id: live[0].id.clone(),
@@ -569,7 +627,12 @@ mod tests {
                 content: PARKING.into(),
             },
         );
-        let line = diff(&[record(ZONE, RecordData::A(IPV4))], &listed(&[alias])).remove(0);
+        let line = diff(
+            &[record(ZONE, RecordData::A(IPV4))],
+            &listed(&[alias]),
+            DEVICE_ZONE,
+        )
+        .remove(0);
         assert_eq!(
             line.to_string(),
             "~ ALIAS caudra.net pixie.porkbun.com (ttl 300) -> A caudra.net 192.0.2.1 (ttl 300)"
@@ -580,8 +643,11 @@ mod tests {
     fn the_digest_follows_the_planned_changes() {
         let desired = spec(true).records(TTL);
         let live = listed(&porkbun_default());
-        let planned = diff(&desired, &live);
-        assert_eq!(digest(&planned), digest(&diff(&desired, &live)));
+        let planned = diff(&desired, &live, DEVICE_ZONE);
+        assert_eq!(
+            digest(&planned),
+            digest(&diff(&desired, &live, DEVICE_ZONE))
+        );
         assert_ne!(digest(&planned), digest(&planned[1..]));
     }
 
@@ -641,12 +707,15 @@ mod tests {
         );
         let desired = [txt(ZONE, NO_MAIL_SPF)]
             .map(|record| Record::new(&record.name, zone.min_ttl(), record.data));
-        let changes = plan(&zone, &desired).await.unwrap();
+        let changes = plan(&zone, &desired, DEVICE_ZONE).await.unwrap();
         assert_eq!(changes.len(), 2);
         for change in &changes {
             change.apply(&zone).await.unwrap();
         }
-        assert_eq!(plan(&zone, &desired).await.unwrap(), Vec::new());
+        assert_eq!(
+            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
+            Vec::new()
+        );
     }
 
     fn cloudflare_listing(records: &[serde_json::Value]) -> ResponseTemplate {
@@ -706,7 +775,7 @@ mod tests {
             record(RELAY_HOST, RecordData::A(IPV4)),
             txt("_dmarc.caudra.net", DMARC),
         ];
-        let changes = plan(&zone, &desired).await.unwrap();
+        let changes = plan(&zone, &desired, DEVICE_ZONE).await.unwrap();
         assert!(matches!(
             changes.as_slice(),
             [Change::Update { .. }, Change::Create(_)]
@@ -714,6 +783,9 @@ mod tests {
         for change in &changes {
             change.apply(&zone).await.unwrap();
         }
-        assert_eq!(plan(&zone, &desired).await.unwrap(), Vec::new());
+        assert_eq!(
+            plan(&zone, &desired, DEVICE_ZONE).await.unwrap(),
+            Vec::new()
+        );
     }
 }

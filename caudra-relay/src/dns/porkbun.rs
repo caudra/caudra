@@ -264,7 +264,7 @@ mod tests {
 
     use super::{API_KEY_HEADER, PorkbunDns, SECRET_API_KEY_HEADER};
     use crate::{
-        dns::{CAA, MX, Record, RecordData, TXT, ZoneApi, ZoneRecord},
+        dns::{CAA, CNAME, MX, Record, RecordData, TXT, ZoneApi, ZoneRecord},
         issuer::DnsError,
     };
 
@@ -273,6 +273,8 @@ mod tests {
     const DOMAIN: &str = "caudra.net";
     const DEVICE_ZONE: &str = "d.caudra.net";
     const WILDCARD: &str = "*.d.caudra.net";
+    const DEVICE: &str = "quiet-otter-7f3k.d.caudra.net";
+    const ALIAS_TARGET: &str = "_relay.d.caudra.net";
     const CHALLENGE: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
     const VALUE: &str = "challenge-digest";
     const RECORD_ID: &str = "604064060";
@@ -335,6 +337,10 @@ mod tests {
         )
     }
 
+    fn cname() -> Record {
+        Record::new(DEVICE, TTL, RecordData::Cname(ALIAS_TARGET.into()))
+    }
+
     fn aaaa() -> Record {
         Record::new(WILDCARD, TTL, RecordData::Aaaa(IPV6))
     }
@@ -343,6 +349,7 @@ mod tests {
     #[test_case(null_mx(), serde_json::json!({ "name": "", "type": MX, "content": ".", "ttl": TTL, "prio": 0 }) ; "apex_mx_with_prio")]
     #[test_case(caa(), serde_json::json!({ "name": "d", "type": CAA, "content": "0 issuewild \";\"", "ttl": TTL }) ; "caa_presentation")]
     #[test_case(aaaa(), serde_json::json!({ "name": "*.d", "type": "AAAA", "content": IPV6.to_string(), "ttl": TTL }) ; "wildcard")]
+    #[test_case(cname(), serde_json::json!({ "name": "quiet-otter-7f3k.d", "type": CNAME, "content": ALIAS_TARGET, "ttl": TTL }) ; "cname_target")]
     #[tokio::test]
     async fn creates_edits_and_deletes_records(record: Record, body: serde_json::Value) {
         let server = MockServer::start().await;
@@ -388,12 +395,13 @@ mod tests {
                     { "id": "2", "name": DEVICE_ZONE, "type": CAA, "content": "0 issuewild \";\"", "ttl": "600", "prio": null, "notes": null },
                     { "id": "3", "name": CHALLENGE, "type": TXT, "content": VALUE, "ttl": "600", "prio": "not a number", "notes": "" },
                     { "id": "4", "name": WILDCARD, "type": "AAAA", "content": IPV6.to_string(), "ttl": "600", "prio": "", "notes": null },
+                    { "id": "5", "name": DEVICE, "type": CNAME, "content": format!("{ALIAS_TARGET}."), "ttl": "600", "prio": null, "notes": null },
                 ]
             })))
             .expect(1)
             .mount(&server)
             .await;
-        let expected: Vec<ZoneRecord> = [null_mx(), caa(), txt(), aaaa()]
+        let expected: Vec<ZoneRecord> = [null_mx(), caa(), txt(), aaaa(), cname()]
             .into_iter()
             .zip(1..)
             .map(|(record, id)| ZoneRecord {

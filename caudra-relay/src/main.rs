@@ -516,7 +516,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
             let dns = Arc::new(ChallengeDns::new(
                 access.connect(http.clone()),
                 http.clone(),
-                args.device_zone.clone(),
+                &args.device_zone,
             ));
             let issuer = AcmeIssuer::spawn(
                 args.acme_account(),
@@ -578,7 +578,7 @@ async fn run_issuer(args: IssuerArgs) -> Result<()> {
     let dns = Arc::new(ChallengeDns::new(
         access.connect(http.clone()),
         http.clone(),
-        args.device_zone.clone(),
+        &args.device_zone,
     ));
     let issuer = AcmeIssuer::spawn(
         AcmeAccount {

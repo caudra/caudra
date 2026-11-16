@@ -100,7 +100,8 @@ impl Challenges {
     }
 
     /// Removes the records an earlier run created and never removed, including those it
-    /// stopped before recording, which are found by name and value.
+    /// stopped before recording, which are found by name and value, then what the provider
+    /// kept beside them.
     pub async fn reconcile(&self) {
         let intents = match self.registry.challenge_intents().await {
             Ok(intents) => intents,
@@ -124,7 +125,7 @@ impl Challenges {
             Ok(records) => records,
             Err(error) => {
                 warn!(%error, "reading leftover challenge records failed");
-                return;
+                Vec::new()
             }
         };
         for record in records {
@@ -134,6 +135,9 @@ impl Challenges {
                     warn!(name = record.name, %error, "removing a leftover challenge record failed");
                 }
             }
+        }
+        if let Err(error) = self.dns.remove_strays().await {
+            warn!(%error, "removing DNS records no challenge needs any more failed");
         }
     }
 }

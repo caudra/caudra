@@ -16,7 +16,7 @@ use std::{
 
 use async_trait::async_trait;
 
-pub use challenges::ChallengeDns;
+pub use challenges::{ChallengeDns, RELAY_ALIAS_LABEL};
 pub use cloudflare::CloudflareDns;
 pub use porkbun::PorkbunDns;
 pub use zone::{Change, ZoneSpec, diff, digest, is_lets_encrypt_account, plan};
@@ -59,6 +59,8 @@ pub enum RecordData {
         exchange: String,
     },
     Txt(String),
+    /// The target, lower case and without the final dot.
+    Cname(String),
     /// A type this crate does not manage, or content it cannot read, kept as the host shows it.
     Other {
         kind: String,
@@ -86,6 +88,7 @@ impl RecordData {
                 None => other(),
             },
             TXT => Self::Txt(content.to_owned()),
+            CNAME => Self::Cname(host_name(content)),
             _ => other(),
         }
     }
@@ -97,6 +100,7 @@ impl RecordData {
             Self::Caa { .. } => CAA,
             Self::Mx { .. } => MX,
             Self::Txt(_) => TXT,
+            Self::Cname(_) => CNAME,
             Self::Other { kind, .. } => kind,
         }
     }
@@ -116,6 +120,7 @@ impl RecordData {
             Self::Aaaa(address) => address.to_string(),
             Self::Caa { flags, tag, value } => format!("{flags} {tag} {}", quoted(value)),
             Self::Mx { exchange, .. } => exchange.clone(),
+            Self::Cname(target) => target.clone(),
             Self::Txt(text) => text.clone(),
             Self::Other { content, .. } => content.clone(),
         }
@@ -304,7 +309,7 @@ pub mod fake {
 
     use async_trait::async_trait;
 
-    use super::{ALIAS, CNAME, Record, ZoneApi, ZoneRecord};
+    use super::{ALIAS, CNAME, Change, Record, ZoneApi, ZoneRecord};
     use crate::issuer::DnsError;
 
     pub const FAKE_MIN_TTL: u32 = 60;
@@ -316,6 +321,8 @@ pub mod fake {
     #[derive(Default)]
     pub struct FakeZone {
         records: Mutex<Vec<ZoneRecord>>,
+        /// Every change made since it started, in order.
+        changes: Mutex<Vec<Change>>,
         /// Ids whose changes, and names whose creations, fail, to stand in for a host that
         /// refuses a write.
         refused: Vec<String>,
@@ -337,6 +344,20 @@ pub mod fake {
 
         fn records(&self) -> MutexGuard<'_, Vec<ZoneRecord>> {
             self.records.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn log(&self, change: Change) {
+            self.changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(change);
+        }
+
+        pub fn changes(&self) -> Vec<Change> {
+            self.changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         fn insert(&self, record: Record) -> String {
@@ -391,20 +412,37 @@ pub mod fake {
             if taken {
                 return Err(DnsError::Api(NAME_TAKEN.to_owned()));
             }
-            Ok(self.insert(record.clone()))
+            let id = self.insert(record.clone());
+            self.log(Change::Create(record.clone()));
+            Ok(id)
         }
 
         async fn update(&self, id: &str, record: &Record) -> Result<(), DnsError> {
             self.check(id)?;
+            let mut updated = Vec::new();
             for kept in self.records().iter_mut().filter(|kept| kept.id == id) {
+                updated.push(Change::Update {
+                    id: id.to_owned(),
+                    from: kept.record.clone(),
+                    to: record.clone(),
+                });
                 kept.record = record.clone();
             }
+            updated.into_iter().for_each(|change| self.log(change));
             Ok(())
         }
 
         async fn delete(&self, id: &str) -> Result<(), DnsError> {
             self.check(id)?;
-            self.records().retain(|kept| kept.id != id);
+            let mut deleted = Vec::new();
+            self.records().retain(|kept| match kept.id == id {
+                true => {
+                    deleted.push(Change::Delete(kept.clone()));
+                    false
+                }
+                false => true,
+            });
+            deleted.into_iter().for_each(|change| self.log(change));
             Ok(())
         }
     }
@@ -444,7 +482,8 @@ mod tests {
     #[test_case("MX", ".", Some(0), "MX relay.caudra.net 0 . (ttl 600)" ; "null_mx")]
     #[test_case("TXT", "v=spf1 -all", None, r#"TXT relay.caudra.net "v=spf1 -all" (ttl 600)"# ; "txt")]
     #[test_case("A", "not an address", None, "A relay.caudra.net not an address (ttl 600)" ; "unreadable")]
-    #[test_case("CNAME", "example.com", None, "CNAME relay.caudra.net example.com (ttl 600)" ; "other_type")]
+    #[test_case("CNAME", "_Relay.D.Caudra.net.", None, "CNAME relay.caudra.net _relay.d.caudra.net (ttl 600)" ; "cname_final_dot")]
+    #[test_case("SRV", "10 5 443 example.com.", None, "SRV relay.caudra.net 10 5 443 example.com. (ttl 600)" ; "other_type")]
     #[test_case("CAA", r"\# 22 00 05 69 73 73 75 65 6c 65 74 73 65 6e 63 72 79 70 74 2e 6f 72 67", None, r#"CAA relay.caudra.net 0 issue "letsencrypt.org" (ttl 600)"# ; "caa_generic")]
     #[test_case("CAA", r"\# 22 000569737375656c657473656e63727970742e6f7267", None, r#"CAA relay.caudra.net 0 issue "letsencrypt.org" (ttl 600)"# ; "caa_generic_unspaced")]
     #[test_case("CAA", r"\# 23 00 05 69 73 73 75 65 6c 65 74 73 65 6e 63 72 79 70 74 2e 6f 72 67", None, r"CAA relay.caudra.net \# 23 00 05 69 73 73 75 65 6c 65 74 73 65 6e 63 72 79 70 74 2e 6f 72 67 (ttl 600)" ; "caa_generic_wrong_length")]

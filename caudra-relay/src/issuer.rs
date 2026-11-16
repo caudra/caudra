@@ -49,6 +49,8 @@ pub enum DnsError {
     Api(String),
     #[error("{0} is not a challenge record this relay may change")]
     OutsideZone(String),
+    #[error("record {id} is not the challenge record {name}, so it was left alone")]
+    NotChallenge { id: String, name: String },
     #[error("{name} is not in the DNS zone {zone}")]
     OutsideDomain { name: String, zone: String },
     #[error("public resolvers did not answer {0} with the challenge in time")]
@@ -101,6 +103,12 @@ pub trait DnsProvider: Send + Sync + 'static {
     /// Resolves once public resolvers answer `name` with `value`, or fails with
     /// [`DnsError::NotVisible`] at the provider's deadline.
     async fn wait_visible(&self, name: &str, value: &str) -> Result<(), DnsError>;
+
+    /// Removes what the provider keeps beside challenge records once none needs it, such as
+    /// what an interrupted run left. A provider that keeps nothing beside them has none.
+    async fn remove_strays(&self) -> Result<(), DnsError> {
+        Ok(())
+    }
 
     /// Warns unless the device zone's CAA records bind issuance to the ACME account at
     /// `account_url` and to DNS-01. Never fails. A provider without public DNS checks nothing.

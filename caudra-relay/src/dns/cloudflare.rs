@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use url::Url;
 
-use super::{A, AAAA, CAA, QUOTE, Record, RecordData, TXT, ZoneApi, ZoneRecord, quoted};
+use super::{A, AAAA, CAA, CNAME, QUOTE, Record, RecordData, TXT, ZoneApi, ZoneRecord, quoted};
 use crate::issuer::DnsError;
 
 const API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -186,7 +186,7 @@ impl<'a> RecordBody<'a> {
             content,
             data,
             priority: record.data.priority(),
-            proxied: [A, AAAA].contains(&kind).then_some(false),
+            proxied: [A, AAAA, CNAME].contains(&kind).then_some(false),
             ttl: record.ttl,
         }
     }
@@ -311,7 +311,7 @@ mod tests {
 
     use super::{CloudflareDns, PER_PAGE, PROXIED, UNIVERSAL_SSL_ON};
     use crate::{
-        dns::{AAAA, CAA, MX, Record, RecordData, TXT, ZoneApi, ZoneRecord},
+        dns::{AAAA, CAA, CNAME, MX, Record, RecordData, TXT, ZoneApi, ZoneRecord},
         issuer::DnsError,
     };
 
@@ -321,6 +321,8 @@ mod tests {
     const NAME: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
     const RELAY_HOST: &str = "relay.caudra.net";
     const DEVICE_ZONE: &str = "d.caudra.net";
+    const DEVICE: &str = "quiet-otter-7f3k.d.caudra.net";
+    const ALIAS_TARGET: &str = "_relay.d.caudra.net";
     const VALUE: &str = "challenge-digest";
     const REFUSAL: &str = "record already exists";
     const TTL: u32 = 300;
@@ -368,6 +370,10 @@ mod tests {
         Record::new(RELAY_HOST, TTL, RecordData::A(IPV4))
     }
 
+    fn cname() -> Record {
+        Record::new(DEVICE, TTL, RecordData::Cname(ALIAS_TARGET.into()))
+    }
+
     fn null_mx() -> Record {
         Record::new(
             DEVICE_ZONE,
@@ -383,6 +389,7 @@ mod tests {
     #[test_case(caa(), serde_json::json!({ "type": CAA, "name": DEVICE_ZONE, "data": { "flags": 0, "tag": ISSUE, "value": LETS_ENCRYPT }, "ttl": TTL }) ; "caa_as_data")]
     #[test_case(a(), serde_json::json!({ "type": "A", "name": RELAY_HOST, "content": IPV4.to_string(), "proxied": false, "ttl": TTL }) ; "a_dns_only")]
     #[test_case(null_mx(), serde_json::json!({ "type": MX, "name": DEVICE_ZONE, "content": ".", "priority": 0, "ttl": TTL }) ; "mx_with_priority")]
+    #[test_case(cname(), serde_json::json!({ "type": CNAME, "name": DEVICE, "content": ALIAS_TARGET, "proxied": false, "ttl": TTL }) ; "cname_dns_only")]
     #[tokio::test]
     async fn creates_updates_and_deletes_records(record: Record, body: serde_json::Value) {
         let server = MockServer::start().await;
@@ -441,6 +448,7 @@ mod tests {
                 "success": true, "errors": [], "result_info": { "page": 2, "total_pages": 2 }, "result": [
                     { "id": "3", "name": DEVICE_ZONE, "type": MX, "content": ".", "priority": 0, "ttl": TTL },
                     { "id": "4", "name": RELAY_HOST, "type": AAAA, "content": IPV6.to_string(), "ttl": TTL, "proxied": true },
+                    { "id": "5", "name": DEVICE, "type": CNAME, "content": format!("{ALIAS_TARGET}."), "ttl": TTL, "proxied": false },
                 ]
             })))
             .expect(1)
@@ -455,7 +463,7 @@ mod tests {
                 content: format!("{IPV6} {PROXIED}"),
             },
         );
-        let expected: Vec<ZoneRecord> = [txt(), caa(), null_mx(), proxied]
+        let expected: Vec<ZoneRecord> = [txt(), caa(), null_mx(), proxied, cname()]
             .into_iter()
             .zip(1..)
             .map(|(record, id)| ZoneRecord {

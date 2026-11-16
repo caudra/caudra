@@ -151,7 +151,11 @@ In the zone, point two names at the host with A and AAAA records. [`caudra-relay
 | `relay.example.net` | the relay's API and the servers' tunnels |
 | `*.d.example.net` | each server, at `<name>.d.example.net` |
 
-At Cloudflare, set both to **DNS only**. Cloudflare's proxy would end TLS itself, and the relay must receive it untouched. The issuer changes only the `_acme-challenge` TXT records under the device zone. At Porkbun, every record has a TTL of at least 600 seconds, and the issuer waits up to 5 minutes for a challenge record to reach public resolvers, rather than 2 minutes at Cloudflare.
+At Cloudflare, set both to **DNS only**. Cloudflare's proxy would end TLS itself, and the relay must receive it untouched.
+
+The issuer changes two kinds of records under the device zone. It writes a server's `_acme-challenge` TXT record, and while that record exists it also points the server's name at `_relay.d.example.net` with a CNAME. Without the CNAME, the challenge record would hide the server's name from the wildcard, and the name would stop resolving during each order. The wildcard answers `_relay.d.example.net` with the relay's addresses. The CNAME does not point at `relay.example.net`, because the certificate authority follows it when it looks up CAA records, and the relay's name allows only TLS-ALPN-01. Publish no records at `_relay.d.example.net`, so that its CAA lookup comes back empty and the device zone's CAA records apply. The issuer warns at start when it finds CAA records there. The issuer removes the CNAME with the last challenge record for that name. If creating the challenge record fails, the issuer tries to remove the new CNAME at once. At each start, it tries to remove every such CNAME that no challenge record needs.
+
+At Porkbun, every record has a TTL of at least 600 seconds, and the issuer waits up to 5 minutes for a challenge record to reach public resolvers, rather than 2 minutes at Cloudflare.
 
 The relay orders its own certificate for `relay.example.net` with the TLS-ALPN-01 challenge on port 443, whether the issuer runs in the relay or on a host of its own. It orders the certificate when it first starts and renews it. Until it has that certificate, port 443 answers only the certificate authority's challenge, and `/healthz` answers `503`. A relay that already holds a certificate keeps serving it while the certificate authority is unreachable, and replaces it only once the new one is issued.
 
@@ -168,7 +172,7 @@ Give whatever answers the challenges credentials for that alone:
 | Cloudflare | An API token with Zone, DNS, Edit on this one zone only |
 | Porkbun | An API key with the `dns` permission only, never `domains`, restricted to this domain and to the address of the host that uses it |
 
-Keep separate credentials for `caudra-relay dns` on your own machine.
+Both let the issuer write the challenge TXT records and the CNAME records at server names. Keep separate credentials for `caudra-relay dns` on your own machine.
 
 ### Start the relay
 
@@ -268,7 +272,7 @@ CAA records limit which certificate authority, account, and challenge may issue 
 
 The command owns every record in the zone. It writes the A, AAAA, and CAA records above, the domain's CAA records included, at a TTL of 300 seconds or the DNS host's minimum. The zone takes no mail. The domain and the device names get a null MX record, the domain gets `v=spf1 -all`, `_dmarc` rejects all mail, and `*._domainkey` holds an empty DKIM key. The device names get no wildcard TXT record, because it would answer for a server's `_acme-challenge` name until the challenge record spreads, and resolvers would keep that answer past the issuer's deadline. The DMARC record already covers mail from device names.
 
-The command deletes every other record, except NS and SOA records and the issuer's `_acme-challenge` records. It changes a record in place when one of the same name and type exists, so that no name stops resolving. A name that holds a CNAME, or Porkbun's ALIAS, can hold no other record, so the command changes that record's type in place instead. Apply changes records in place first, then creates records, then deletes them. It stops at the first change that fails, prints which changes it made and which it did not, and exits with an error, so it never deletes a record before the records that replace it exist. Plan lines start with `+` for a record to create, `~` for one to change, and `-` for one to delete:
+The command deletes every other record, except NS and SOA records and the issuer's `_acme-challenge` records. It also leaves every CNAME from a server's name to `_relay.d.example.net` alone, even one without a challenge record beside it, because the issuer may be about to create that record. Only the issuer removes these CNAMEs. It changes a record in place when one of the same name and type exists, so that no name stops resolving. A name that holds a CNAME, or Porkbun's ALIAS, can hold no other record, so the command changes that record's type in place instead. Apply changes records in place first, then creates records, then deletes them. It stops at the first change that fails, prints which changes it made and which it did not, and exits with an error, so it never deletes a record before the records that replace it exist. Plan lines start with `+` for a record to create, `~` for one to change, and `-` for one to delete:
 
 ```bash
 caudra-relay dns plan --dns-provider porkbun --zone example.net --device-zone d.example.net \
