@@ -17,8 +17,9 @@ use crate::{
     secret::{Secret, SecretError, random_bytes},
 };
 
-/// The zero bits a new device's work needs unless the operator sets another number.
-pub const DEFAULT_REGISTRATION_WORK_BITS: u8 = 22;
+/// The zero bits a new device's work needs unless the operator sets another number: about 2 s
+/// on average for one core with SHA extensions, and tens of seconds without them.
+pub const DEFAULT_REGISTRATION_WORK_BITS: u8 = 24;
 /// How long a challenge's nonce may be spent.
 pub const CHALLENGE_VALIDITY: Duration = Duration::from_secs(10 * 60);
 const RANDOM_BYTES: usize = 16;
