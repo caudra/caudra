@@ -168,6 +168,9 @@
   .status-usage {
     height: 2.25rem;
   }
+  [data-short-viewport] :is(.status-strip, .status-usage) {
+    height: 1.75rem;
+  }
 }
 .status-prefill {
   display: flex;

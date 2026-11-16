@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { appAction } from "./menus"
+
 const FILE = "main.rs"
 const SOURCE = "fn total() -> i32 { 1 }\n\nfn main() {\n    let value = total();\n}\n"
 const BROKEN = SOURCE.replace("total();", "total()")
@@ -164,7 +166,7 @@ test("references, outline, symbol palette and coverage work on desktop and phone
   await expect(page.getByText("Syntax checks and approximate, name-based navigation. No type checking.")).toBeVisible()
   await page.keyboard.press("Escape")
   for (const prefix of ["@", "#"]) {
-    await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+    await appAction(page, "Search everything")
     const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
     await palette.getByRole("combobox").fill(`${prefix}total`)
     await expect(palette.getByRole("option").filter({ hasText: "total" })).toHaveCount(1)

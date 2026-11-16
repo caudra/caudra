@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { turnActionsLabel } from "../src/chat/turn/facts"
+import { appAction } from "./menus"
 import {
   HOLD_PROMPT,
   HOLD_STATUS,
@@ -106,7 +107,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(chatOf(first).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(first)).toHaveAttribute("data-busy", "false")
 
-  await page.getByRole("button", { name: "New session", exact: true }).click()
+  await appAction(page, "New session")
   const flow = page.getByRole("dialog", { name: "New session", exact: true })
   await flow
     .getByLabel("Project", { exact: true })
@@ -242,7 +243,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   }
   await hideSidebar()
 
-  await page.getByRole("button", { name: "Search everything", exact: true }).click()
+  await appAction(page, "Search everything")
   const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
   await palette.getByRole("combobox").fill(SEARCH_WORD)
   const match = palette
@@ -297,7 +298,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await hideSidebar()
 
   const beforeWorktree = routed()
-  await page.getByRole("button", { name: "New session", exact: true }).click()
+  await appAction(page, "New session")
   await flow
     .getByLabel("Project", { exact: true })
     .selectOption({ label: `sessions-${info.project.name}` })

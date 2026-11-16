@@ -1,14 +1,19 @@
 import { createContext, useContext, useId, type ComponentProps, type ReactNode } from "react"
-import { PanelLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { EllipsisVerticalIcon, PanelLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { APP_MENU } from "@/lib/menu-labels"
 import { ActivityMark, activityLabel } from "@/sessions/activity-mark"
 import { useActivityBesidesOpen } from "@/sessions/use-organized"
 import { useApp } from "@/store"
 
 const TOGGLE_SIDEBAR = "Toggle Sidebar"
+export const SEARCH_EVERYTHING = "Search everything"
+export const NEW_SESSION = "New session"
+const STRIP_BUTTON = "min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
 
 /** What the page opens from anywhere: its key handler, its menus and its buttons. */
 export interface Shell {
@@ -87,8 +92,8 @@ export function SearchEverythingButton({ tip }: { tip?: TipSide }) {
   const { openPalette } = useShell()
   const online = useApp((state) => state.connection === "online")
   return (
-    <Tipped tip="Search everything" side={tip}>
-      <Button variant="ghost" size="icon-sm" aria-label="Search everything" disabled={!online} onClick={openPalette}>
+    <Tipped tip={SEARCH_EVERYTHING} side={tip}>
+      <Button variant="ghost" size="icon-sm" aria-label={SEARCH_EVERYTHING} disabled={!online} onClick={openPalette}>
         <SearchIcon />
       </Button>
     </Tipped>
@@ -99,10 +104,35 @@ export function NewSessionButton({ tip }: { tip?: TipSide }) {
   const { newSession } = useShell()
   const online = useApp((state) => state.connection === "online")
   return (
-    <Tipped tip="New session" side={tip}>
-      <Button variant="ghost" size="icon-sm" aria-label="New session" disabled={!online} onClick={newSession}>
+    <Tipped tip={NEW_SESSION} side={tip}>
+      <Button variant="ghost" size="icon-sm" aria-label={NEW_SESSION} disabled={!online} onClick={newSession}>
         <PlusIcon />
       </Button>
     </Tipped>
+  )
+}
+
+/** The phone's menu for what the wide sidebar's buttons do, at the end of the tab bar. */
+export function AppMenu() {
+  const { openPalette, newSession } = useShell()
+  const online = useApp((state) => state.connection === "online")
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button className={STRIP_BUTTON} variant="ghost" size="icon-sm" aria-label={APP_MENU}>
+          <EllipsisVerticalIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem disabled={!online} onSelect={openPalette}>
+          <SearchIcon />
+          {SEARCH_EVERYTHING}
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={newSession}>
+          <PlusIcon />
+          {NEW_SESSION}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

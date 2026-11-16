@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
+import { SESSION_MENU } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
@@ -15,6 +16,7 @@ const KEYBOARD_HEIGHT_RATIO = 0.55
 /** How far a finger drags the transcript, well past the slop that tells a drag from a tap. */
 const DISMISS_DRAG_PX = 40
 const MIN_TOUCH_TARGET = 44
+const BORDER_PX = 1
 const LANDSCAPE_TABLET_HEIGHT = 768
 const ARCHIVE = /^Archive/
 /** Two turns, the fewest that draw the turn gutter. */
@@ -123,10 +125,20 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await page.getByTestId("prompt").fill("Typing with the keyboard open")
   const send = (await page.getByTestId("send").boundingBox())!
   expect.soft(send.y + send.height).toBeLessThanOrEqual(viewport.height * KEYBOARD_HEIGHT_RATIO)
-  if (phoneLayout) await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
+  if (phoneLayout) {
+    await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
+    await expect.soft(page.getByRole("tablist", { name: "Open tabs", exact: true })).toBeHidden()
+    await expect.soft(page.getByRole("navigation", { name: "Workspace", exact: true })).toBeHidden()
+  }
   await shot("keyboard")
   await page.getByTestId("prompt").fill("")
   await page.setViewportSize(viewport)
+  if (phoneLayout) {
+    const rowHeight = MIN_TOUCH_TARGET + BORDER_PX
+    expect.soft((await page.getByRole("navigation", { name: "Workspace", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(rowHeight)
+    expect.soft((await page.getByRole("tablist", { name: "Open tabs", exact: true }).boundingBox())!.height).toBeLessThanOrEqual(rowHeight)
+    expect.soft((await page.locator(".chat-header").filter({ visible: true }).boundingBox())!.height).toBeLessThan(2 * MIN_TOUCH_TARGET)
+  }
   if (touch) {
     const prompt = page.getByTestId("prompt")
     const list = (await page.getByTestId("message-list").filter({ visible: true }).boundingBox())!
@@ -138,6 +150,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await drag.detach()
     await expect(prompt).not.toBeFocused()
     await prompt.focus()
+    if (phoneLayout) await page.getByRole("button", { name: SESSION_MENU, exact: true }).filter({ visible: true }).tap()
     await page.getByTestId("open-controls").filter({ visible: true }).tap()
     await expect(page.getByTestId("controls-panel")).toBeVisible()
     await expect(prompt).not.toBeFocused()

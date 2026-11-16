@@ -170,8 +170,7 @@
 
 html, body, #root { height: 100%; overscroll-behavior: none; }
 body { overflow: hidden; }
-.app-shell { height: 100dvh; }
-.app-header { padding-top: env(safe-area-inset-top); }
+.app-shell { height: 100dvh; padding-top: env(safe-area-inset-top); }
 .bottom-bar { padding-bottom: env(safe-area-inset-bottom); }
 button, [role="button"] { touch-action: manipulation; }
 .terminal-prediction {
@@ -192,10 +191,6 @@ button, [role="button"] { touch-action: manipulation; }
   outline-offset: -2px;
 }
 
-@media (min-width: 1024px) {
-  .app-shell { padding-top: env(safe-area-inset-top); }
-}
-
 @media (max-width: 1023px) {
   .app-shell {
     position: fixed;
@@ -205,7 +200,7 @@ button, [role="button"] { touch-action: manipulation; }
     padding-right: env(safe-area-inset-right);
   }
   [data-short-viewport] .app-shell:has(.composer textarea:focus) .chat-header { display: none; }
-  [data-short-viewport] .app-shell:has(.workbench .cm-editor.cm-focused) :is(.app-header, .bottom-bar) { display: none; }
+  [data-short-viewport] .app-shell:has(.composer textarea:focus, .xterm-helper-textarea:focus, .workbench .cm-editor.cm-focused) :is(.tab-bar, .bottom-bar) { display: none; }
   [data-slot="sidebar"] { padding-bottom: env(safe-area-inset-bottom); }
   :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {
     top: calc(var(--viewport-top, 0px) + var(--viewport-height, 100dvh) / 2);

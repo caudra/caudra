@@ -1,7 +1,5 @@
-import { Brand } from "@/components/brand"
 import { ConnectionBanner } from "@/components/connection-banner"
 import { useAppliedEffects } from "@/components/effects"
-import { DrawerToggle, NewSessionButton, SearchEverythingButton } from "@/components/shell"
 import { Shortcuts } from "@/components/shortcuts"
 import { useAppliedTheme } from "@/components/theme"
 import { Workspace } from "@/components/workspace"
@@ -24,14 +22,6 @@ export function App() {
     <TooltipProvider>
       <SidebarProvider className="app-shell min-h-0 flex-col">
         <Shortcuts>
-          {phone && (
-            <header className="app-header flex min-h-12 shrink-0 items-center gap-2 border-b px-3">
-              <DrawerToggle />
-              <Brand className="mr-auto" />
-              <SearchEverythingButton />
-              <NewSessionButton />
-            </header>
-          )}
           <ConnectionBanner />
           <Workspace />
         </Shortcuts>

@@ -11,7 +11,7 @@ const exec = promisify(execFile)
 const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
 const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Rename session", "Message", "Attach images"]
-const PHONE_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Rename session", "Message", "Attach images", "Tabs", "New tab", "Tab actions", "Files", "Changes", "Tasks"]
+const PHONE_STOPS = ["Toggle Sidebar", "New tab", "Tab actions", "Menu", "Rename session", "Session menu", "Message", "Attach images", "Tabs", "Files", "Changes", "Tasks"]
 
 type CspWindow = Window & { violations: string[] }
 

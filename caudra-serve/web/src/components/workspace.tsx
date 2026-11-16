@@ -5,6 +5,7 @@ import { usePanelRef } from "react-resizable-panels"
 import { CenterArea } from "@/center/center-area"
 import { isWorktreeTab } from "@/center/model"
 import { AppSidebar } from "@/components/app-sidebar"
+import { AppMenu, DrawerToggle } from "@/components/shell"
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { useSidebar } from "@/components/ui/sidebar"
@@ -37,6 +38,7 @@ export const PANELS = {
 const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
 const PANEL_BUTTON = "min-h-9 min-w-9 rounded-none pointer-coarse:min-h-11 pointer-coarse:min-w-11"
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
+const PHONE_TAB_BAR = { Start: DrawerToggle, End: AppMenu }
 
 type TabFit = "full" | "labels" | "icons"
 
@@ -88,8 +90,8 @@ function useTabFit(nav: RefObject<HTMLElement | null>, full: RefObject<HTMLEleme
 function TabButton({ id, phone = false, fit = "full", current, ...button }: ComponentProps<"button"> & { id: PanelSelection; phone?: boolean; fit?: TabFit; current: boolean }) {
   const { icon: Icon, label } = PANELS[id]
   return <button {...button} aria-current={current ? "page" : undefined}
-    className={`flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1 flex-col py-2" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
-    <Icon className={fit === "labels" ? "hidden" : "size-4"} /><span className={fit === "icons" ? "hidden" : undefined}>{label}</span>
+    className={`flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
+    <Icon className={fit === "labels" ? "hidden" : phone ? "size-5" : "size-4"} /><span className={phone ? "sr-only" : fit === "icons" ? "hidden" : undefined}>{label}</span>
   </button>
 }
 
@@ -227,7 +229,7 @@ export function Workspace() {
   return <DocsLinks.Provider value={open}>
     {isMobile ? <>
       <AppSidebar />
-      <main className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></main>
+      <main className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat edges={PHONE_TAB_BAR} /></main>
       <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
       <PhoneNavigation />
     </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}

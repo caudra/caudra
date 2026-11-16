@@ -6,6 +6,7 @@ import { join } from "node:path"
 
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { appAction } from "./menus"
 import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
 
 const AA_TEXT = 4.5
@@ -172,7 +173,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.keyboard.press("Control+n")
   await expect(page.getByRole("dialog", { name: "New", exact: true }).getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Escape")
-  await page.getByRole("button", { name: "New session", exact: true }).and(page.locator(":visible")).click()
+  await appAction(page, "New session")
   await page.getByRole("dialog", { name: "New session", exact: true }).getByTestId("new-session").click()
   await expect.poll(() => new URL(page.url()).pathname).not.toBe(firstSession)
   await page.goBack()
