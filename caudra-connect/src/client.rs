@@ -84,6 +84,13 @@ impl RelayClient {
         self.register_with(work).await
     }
 
+    /// Answers the device a known key already has without solving proof of work. A relay that
+    /// asks for work knows the key in no location. Bans, closed locations and quotas also answer
+    /// keys of another location, so they prove nothing.
+    pub async fn known_device(&self) -> Result<Device> {
+        self.register_with(None).await
+    }
+
     pub async fn challenge(&self) -> Result<RegistrationChallenge> {
         self.json(Method::POST, PATH_REGISTER_CHALLENGE, Vec::new())
             .await

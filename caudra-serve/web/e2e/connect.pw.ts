@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { CAP_NOTICE, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus } from "../src/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus } from "../src/connect/api"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -28,7 +28,7 @@ async function signIn(page: Page) {
 }
 
 test("a suspended device stays off until forgotten", async ({ page }) => {
-  let status: ConnectStatus = { ...OFF, suspended: { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: SUSPENSION_MESSAGE, time: Date.now() } }
+  let status: ConnectStatus = { ...OFF, suspended: { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: "", time: Date.now() } }
   const changes: string[] = []
   await page.route("**/api/connect", async (route) => {
     const method = route.request().method()
@@ -43,9 +43,7 @@ test("a suspended device stays off until forgotten", async ({ page }) => {
   const section = page.getByTestId("connect-section")
   await expect(section.getByTestId("connect-status")).toHaveText(SUSPENDED_LABEL)
   await expect(section.getByTestId("connect-url")).toHaveCount(0)
-  await expect(section.getByTestId("connect-suspension")).toContainText(SUSPENSION_MESSAGE)
-  await expect(section.getByTestId("connect-suspension")).toContainText(CONTACT)
-  await expect(section.getByTestId("connect-suspension")).toContainText(SUSPENDED_CONNECT)
+  await expect(section.getByTestId("connect-suspension")).toHaveText(`${SUSPENDED_LABEL} (phishing). ${CONTACT_LABEL} ${CONTACT} ${APPEAL}. ${SUSPENDED_CONNECT}`)
   await expect(section.getByRole("button", { name: "Enable", exact: true })).toBeDisabled()
   await expect(section.getByRole("combobox", { name: "Location" })).toBeDisabled()
   await section.getByRole("button", { name: "Forget", exact: true }).click()

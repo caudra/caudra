@@ -113,6 +113,7 @@ const HOSTED_ABUSE_CONTACT: &str = "abuse@caudra.ai";
 const REGISTRATION_RETRY: &str = "Registration will retry later.";
 const SUSPENSION_LABEL: &str = "caudra connect is suspended";
 const CONTACT_LABEL: &str = "Contact";
+const APPEAL: &str = "to appeal";
 const CORRUPT_SUSPENSION: &str = "The saved suspension record cannot be read. Run `caudra connect forget` before enabling connect again.";
 const REGISTRATION_CLOSED: &str = "This relay location is closed to new devices. Existing devices keep working. Registration will retry later.";
 pub const STALE_CONNECT: &str =
@@ -281,14 +282,12 @@ impl Suspension {
 
 impl Display for Suspension {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            formatter,
-            "{SUSPENSION_LABEL} ({}). {}",
-            self.reason_label(),
-            self.message
-        )?;
+        write!(formatter, "{SUSPENSION_LABEL} ({}).", self.reason_label())?;
+        if !self.message.is_empty() {
+            write!(formatter, " {}", self.message)?;
+        }
         if !self.contact.is_empty() {
-            write!(formatter, " {CONTACT_LABEL} {}.", self.contact)?;
+            write!(formatter, " {CONTACT_LABEL} {} {APPEAL}.", self.contact)?;
         }
         write!(formatter, "\n{SUSPENDED_DEVICE}")
     }
@@ -1024,13 +1023,11 @@ impl Connect {
         let from_store = matches!(error, ConnectFailure::Suspended);
         let suspension = match error {
             ConnectFailure::Relay(ConnectError::Suspended {
-                reason,
-                contact,
-                message,
+                reason, contact, ..
             }) => Suspension {
                 reason,
                 contact,
-                message,
+                message: String::new(),
                 time: milliseconds(now()),
             },
             ConnectFailure::Suspended => {
@@ -1354,8 +1351,15 @@ impl Connect {
                 }) => {}
                 Err(error) => return Err(error.into()),
             }
-            let registered = match client.register().await {
-                Err(ConnectError::Api { status: GONE, .. } | ConnectError::Suspended { .. }) => {
+            let registered = match client.known_device().await {
+                Err(
+                    ConnectError::Api { status: GONE, .. }
+                    | ConnectError::Api {
+                        code: ErrorCode::WorkRequired,
+                        ..
+                    }
+                    | ConnectError::Suspended { .. },
+                ) => {
                     return Ok(());
                 }
                 result => result?,
@@ -1500,7 +1504,7 @@ impl Connect {
                 ..
             }) => {
                 let contact = if self.status().hosted {
-                    format!(" {CONTACT_LABEL} {HOSTED_ABUSE_CONTACT} to appeal.")
+                    format!(" {CONTACT_LABEL} {HOSTED_ABUSE_CONTACT} {APPEAL}.")
                 } else {
                     String::new()
                 };
@@ -1638,8 +1642,8 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, load_global_config};
     use caudra_config::connect::{LocationChoice, RelayChoice};
     use caudra_connect::api::{
-        DEFAULT_DEVICE_ZONE, Device, ErrorBody, ErrorCode, PATH_HEALTH, RegisterRequest,
-        SuspensionReason,
+        DEFAULT_DEVICE_ZONE, Device, ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH,
+        RegisterRequest, SuspensionReason,
     };
     use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
     use caudra_connect::relay_side::accept as accept_device;
@@ -1662,11 +1666,12 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CERTIFICATE_RETRY_FIRST, CORRUPT_SUSPENSION, CertificateWaits, Connect, ConnectFailure,
-        ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_WAIT, GONE,
-        MISMATCH_RETRY, NOT_FOUND, PendingRegistration, REGISTRATION_BANNED, REGISTRATION_CLOSED,
-        RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, RelayNetwork, RunningConnect, Serving,
-        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits, milliseconds, now,
+        APPEAL, CERTIFICATE_RETRY_FIRST, CONTACT_LABEL, CORRUPT_SUSPENSION, CertificateWaits,
+        Connect, ConnectFailure, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus,
+        ENABLE_WAIT, GONE, MISMATCH_RETRY, NOT_FOUND, PendingRegistration, REGISTRATION_BANNED,
+        REGISTRATION_CLOSED, RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, RelayNetwork,
+        RunningConnect, Serving, Session, Suspension, WRONG_DEVICE_HOST, adopt_location,
+        device_fits, milliseconds, now,
         store::{CONNECT_DIRECTORY, StoredDevice, private_state},
     };
     use url::Url;
@@ -1686,6 +1691,7 @@ mod tests {
     const BROKEN_KEY: &[u8] = b"invalid key";
     const ABUSE_CONTACT: &str = "abuse@caudra.ai";
     const ABUSE_MESSAGE: &str = "This device was reported for phishing.";
+    const NEW_KEY_REFUSED: &str = "the relay does not take this key";
     const CAP_DURATION: u64 = 3600;
     const SUSPENSION_FILE: &str = "suspension.json";
     const BEFORE_DEADLINE: Duration = Duration::from_millis(1);
@@ -2005,7 +2011,10 @@ mod tests {
             let suspension = status.suspended.unwrap();
             assert_eq!(suspension.reason, SuspensionReason::Phishing);
             assert_eq!(suspension.contact, ABUSE_CONTACT);
-            assert_eq!(suspension.message, ABUSE_MESSAGE);
+            assert!(suspension.message.is_empty());
+            let text = suspension.to_string();
+            assert!(!text.contains(ABUSE_MESSAGE));
+            assert!(text.contains(&format!("{CONTACT_LABEL} {ABUSE_CONTACT} {APPEAL}.")));
             assert!(suspension.time > NOW);
             assert_eq!(
                 connect.store.suspension(),
@@ -2349,6 +2358,58 @@ mod tests {
             assert_eq!(connect.store.retirements().unwrap().len(), 1);
             assert!(!connect.retry_retirements().await.unwrap());
             assert!(!connect.store.has_retirements().unwrap());
+            requests.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test_case(ErrorCode::WorkRequired, StatusCode::BAD_REQUEST, false ; "work_required")]
+    #[test_case(ErrorCode::Banned, StatusCode::FORBIDDEN, true ; "banned")]
+    #[test_case(ErrorCode::RegistrationClosed, StatusCode::SERVICE_UNAVAILABLE, true ; "registration_closed")]
+    #[test_case(ErrorCode::RegistrationQuota, StatusCode::TOO_MANY_REQUESTS, true ; "registration_quota")]
+    #[tokio::test]
+    async fn only_a_request_for_work_proves_the_relay_never_saw_the_key(
+        code: ErrorCode,
+        status: StatusCode,
+        kept: bool,
+    ) {
+        timeout(TEST_BUDGET, async {
+            let (_state, connect) = connect(ConnectState::Off);
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let relay = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            connect.store.device_key().unwrap();
+            connect
+                .store
+                .save_registration(Some(&PendingRegistration {
+                    relay,
+                    location: None,
+                    sent: true,
+                }))
+                .unwrap();
+            connect.store.retire(NOW).unwrap();
+            let requests = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(request(&mut stream).await.0.starts_with("DELETE "));
+                respond(&mut stream, StatusCode::NOT_FOUND, &[]).await;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = request(&mut stream).await;
+                assert!(headers.starts_with(&format!("POST {PATH_DEVICES} ")));
+                let registration: RegisterRequest = serde_json::from_slice(&body).unwrap();
+                assert!(registration.work.is_none());
+                let refusal = serde_json::to_vec(&ErrorBody {
+                    code,
+                    reason: None,
+                    contact: None,
+                    message: NEW_KEY_REFUSED.into(),
+                })
+                .unwrap();
+                respond(&mut stream, status, &refusal).await;
+            });
+            assert_eq!(connect.retry_retirements().await.unwrap(), kept);
+            assert_eq!(connect.store.has_retirements().unwrap(), kept);
             requests.await.unwrap();
         })
         .await

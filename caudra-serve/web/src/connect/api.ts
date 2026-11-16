@@ -7,6 +7,7 @@ export const CONNECT_PATH = "/api/connect"
 export const CONNECT_DISABLE_PATH = `${CONNECT_PATH}/disable`
 export const SUSPENDED_LABEL = "Suspended"
 export const CONTACT_LABEL = "Contact"
+export const APPEAL = "to appeal"
 export const SUSPENDED_CONNECT = "Connect is off and this address no longer works. Run caudra connect forget before enabling it again."
 export const CAP_NOTICE = "New client networks are refused until"
 export const KNOWN_NETWORKS = "Networks already seen keep working."

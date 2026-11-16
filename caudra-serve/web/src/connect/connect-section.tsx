@@ -14,7 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -67,7 +67,7 @@ export function ConnectSection() {
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
       {status?.host && !status.suspended && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
       {status?.suspended && <p role="alert" className="text-xs text-destructive" data-testid="connect-suspension">
-        {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message} {status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact}. </>}{SUSPENDED_CONNECT}
+        {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message && <>{status.suspended.message} </>}{status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact} {APPEAL}. </>}{SUSPENDED_CONNECT}
       </p>}
       {status?.client_networks_capped_until != null && status.client_networks_capped_until > Date.now() && (
         <p className="text-xs text-muted-foreground" data-testid="connect-cap">
