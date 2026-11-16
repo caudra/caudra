@@ -28,7 +28,7 @@ const CHILD_STEPS = 200
 const CHILD_STEPS_EARLY = 20
 /** The recorded wire of two children of one parent, read here and never written. */
 const CHILDREN = readFileSync(new URL("./fixtures/children/transcript.jsonl", import.meta.url), "utf8").split("\n").filter((line) => line.trim() !== "")
-const CHILDREN_PARENT = "CgxTVxUagJ15PszNvTsgi"
+const CHILDREN_PARENT = "ses_01m772kew8ehktxf3z3x4w7gy7"
 /** Recorded lines, 1-based: the delegating calls and both children's first frames. */
 const CHILDREN_STARTED = 28
 const CHILD = "find-the-callers"

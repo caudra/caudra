@@ -128,7 +128,7 @@
     },
     "origins": {
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
-        "session": "8C2kCzsB2fJy9MiZos1mS",
+        "session": "ses_01040g2081040g2081040g2081",
         "title": "Fix the retry loop",
         "cwd": "/work/repo"
       }
@@ -137,7 +137,7 @@
   "origins": {
     "origins": {
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
-        "session": "8C2kCzsB2fJy9MiZos1mS",
+        "session": "ses_01040g2081040g2081040g2081",
         "title": "Fix the retry loop",
         "cwd": "/work/repo"
       }
@@ -248,7 +248,7 @@
     "web_url": "https://example.com/team/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "boundary": true,
     "origin": {
-      "session": "8C2kCzsB2fJy9MiZos1mS",
+      "session": "ses_01040g2081040g2081040g2081",
       "title": "Fix the retry loop",
       "cwd": "/work/repo"
     }

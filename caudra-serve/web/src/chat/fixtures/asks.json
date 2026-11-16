@@ -4,7 +4,7 @@
     "id": 1000,
     "method": "session/request_permission",
     "params": {
-      "sessionId": "CgK3UB96KLdmcmCKmr9ee",
+      "sessionId": "ses_01m5m68xsnejd95vb2zc20838f",
       "toolCall": {
         "toolCallId": "call_1792752777889",
         "title": "Run native tool file_edit",
@@ -52,7 +52,7 @@
     "id": 1001,
     "method": "session/request_permission",
     "params": {
-      "sessionId": "CgK3UB96KLdmcmCKmr9ee",
+      "sessionId": "ses_01m5m68xsnejd95vb2zc20838f",
       "toolCall": {
         "toolCallId": "call_1792752777957",
         "title": "Run native tool file_write",
@@ -99,7 +99,7 @@
     "id": 1002,
     "method": "session/request_permission",
     "params": {
-      "sessionId": "CgK3UB96KLdmcmCKmr9ee",
+      "sessionId": "ses_01m5m68xsnejd95vb2zc20838f",
       "toolCall": {
         "toolCallId": "call_1792752778067",
         "title": "Run native tool shell",

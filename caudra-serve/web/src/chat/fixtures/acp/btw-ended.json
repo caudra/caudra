@@ -1,34 +1,34 @@
 [
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "outcome": "answered",
     "answer": "Thirty seconds, doubling from one."
   },
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "outcome": "cancelled"
   },
   {
-    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
     "asideId": "17",
     "runId": 17,
     "threadId": 3,
     "controller": {
-      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
     "outcome": "failed",

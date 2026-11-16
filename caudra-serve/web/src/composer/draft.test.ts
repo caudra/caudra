@@ -55,6 +55,7 @@ import {
   type KnownTokens
 } from "@/composer/suggestions"
 import { Refused } from "@/lib/api"
+import { MESSAGE_ID } from "@/test/ids"
 import { UUID_V4, insecureOrigin } from "@/test/insecure"
 
 const IMAGE: ImageAttachment = {
@@ -264,9 +265,8 @@ test("PDF gates and size limits refuse before reading file bytes", async () => {
   ).toEqual([RETRY_FEATURE, PDF_FEATURE])
 })
 
-test("message ids use the server's base58 encoding of sixteen bytes", () => {
-  expect(messageId(new Uint8Array(16))).toBe("1111111111111111")
-  expect(messageId(new Uint8Array(16).fill(255))).toBe("YcVfxkQb6JRzqk5kF2tNLv")
+test("message ids are msg_ TypeIDs, as the server mints them", () => {
+  expect(messageId()).toMatch(MESSAGE_ID)
 })
 
 test.each([

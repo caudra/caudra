@@ -369,7 +369,7 @@ describe("the recorded early turn", () => {
   })
 })
 
-const PROMPT_KEY = "user:CgxAwTw6dq1uTj77zvwSw"
+const PROMPT_KEY = "user:msg_01m76p5tazeshtsenzrp7h1g4g"
 const REPLAYED_USAGE = { inputTokens: 140, outputTokens: 142, cacheWriteTokens: 144, cacheReadTokens: 146, costUsd: 0.75, priced: 1, reports: 1 }
 const LIVE_REQUEST: ChatStep = (run) =>
   message({

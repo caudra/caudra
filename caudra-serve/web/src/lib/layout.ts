@@ -43,7 +43,7 @@ export interface SessionLayout {
 export const DEFAULT_LAYOUT: SessionLayout = { panel: "chat", right: 35, sidebar: 20 }
 /** How wide the collapsed sidebar is: its buttons in one column. */
 export const SIDEBAR_RAIL_PX = 48
-const LAYOUT_PREFIX = "caudra-layout:"
+export const LAYOUT_PREFIX = "caudra-layout:"
 const MAX_LINK_VALUE = 4096
 
 export function isPanel(value: unknown): value is PanelSelection {

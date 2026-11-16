@@ -27,8 +27,11 @@ import {
   elapsed,
   isTerminal,
   lineage,
+  selectsTask,
+  selectsWorkflow,
   taskState,
   taskAgent,
+  workflowSelection,
   type Task,
   type TaskNode,
   type Workflow
@@ -267,10 +270,9 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
     [data, cancelling, subagents, features]
   )
   const rows = useMemo(() => flattened(lineage(tasks)), [tasks])
-  const selected = tasks.find(
-    (task) => task.task_id === search.task || task.invocation_id === search.task
-  )
-  const workflow = data?.workflows.find((workflow) => `workflow:${workflow.run_id}` === search.task)
+  const selection = search.task
+  const selected = selection === undefined ? undefined : tasks.find((task) => selectsTask(task, selection))
+  const workflow = selection === undefined ? undefined : data?.workflows.find((workflow) => selectsWorkflow(workflow, selection))
   const agent = selected ? taskAgent(selected, subagents) : undefined
   const select = (task?: string) => setPanel("tasks", { task })
   const readOnly = readiness !== "ready"
@@ -404,7 +406,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
               <button
                 key={workflow.run_id}
                 className="flex min-h-11 items-start justify-between gap-2 rounded-lg border p-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
-                onClick={() => select(`workflow:${workflow.run_id}`)}
+                onClick={() => select(workflowSelection(workflow))}
               >
                 <span className="min-w-0 break-words">
                   <span className="block font-medium">{workflow.display_name}</span>

@@ -16,6 +16,8 @@ import {
   guideTransition,
   lineage,
   MAX_GUIDANCE_BYTES,
+  selectsTask,
+  selectsWorkflow,
   taskAgent,
   taskState
 } from "./model"
@@ -166,5 +168,27 @@ describe("guide and replace", () => {
     expect(guidanceError(" \n")).not.toBeNull()
     expect(guidanceError("é".repeat(MAX_GUIDANCE_BYTES / 2))).toBeNull()
     expect(guidanceError("é".repeat(MAX_GUIDANCE_BYTES / 2 + 1))).not.toBeNull()
+  })
+})
+
+describe("a Tasks panel link", () => {
+  const listed = { task_id: "tsk_review", invocation_id: "inv_0vkjvr2phecyyz4a0pmkzqbyq8" }
+  const run = { run_id: "run_release" }
+
+  test.each(["tsk_review", "review", "inv_0vkjvr2phecyyz4a0pmkzqbyq8", "4Qm8Mfo2VLLqDxkCzGtGv3"])("selects the task from %s", (selection) => {
+    expect(selectsTask(listed, selection)).toBe(true)
+  })
+
+  test.each(["tsk_other", "other", "1111111111111111"])("leaves the task for %s", (selection) => {
+    expect(selectsTask(listed, selection)).toBe(false)
+  })
+
+  test.each([
+    ["workflow:run_release", true],
+    ["workflow:release", true],
+    ["workflow:other", false],
+    ["run_release", false],
+  ] as const)("selects the workflow from %s: %p", (selection, selects) => {
+    expect(selectsWorkflow(run, selection)).toBe(selects)
   })
 })

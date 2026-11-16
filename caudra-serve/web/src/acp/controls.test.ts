@@ -41,7 +41,7 @@ import {
   type TaskQueueOutcome,
 } from "@/acp/controls"
 
-const SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
+const SESSION = "ses_0vkjvr2phecyyz4a0pmkzqbyq8"
 const RUN = 7
 const NEXT_RUN = 8
 const REVISION = 3

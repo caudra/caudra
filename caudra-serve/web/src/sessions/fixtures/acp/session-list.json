@@ -1,7 +1,7 @@
 {
   "sessions": [
     {
-      "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+      "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
       "cwd": "/project",
       "title": "rename foo to bar",
       "updatedAt": "2023-11-14T22:13:20Z",
@@ -17,5 +17,5 @@
       }
     }
   ],
-  "nextCursor": "2.1700000000.4Qm8Mfo2VLLqDxkCzGtGv3"
+  "nextCursor": "2.1700000000.ses_0vkjvr2phecyyz4a0pmkzqbyq8"
 }
