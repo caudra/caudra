@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, useState } from "react"
 
 import {
   AlertDialog,
@@ -13,13 +13,20 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import type { ConnectStatus } from "@/connect/api"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
 const REFRESH_MS = 5_000
 export const CONNECT_UNAVAILABLE = "caudra connect is experimental and off on this server. Set connect = true under [experimental] in the global caudra.toml, then restart caudra serve."
-export const FORGET_CONNECT = "This revokes the public address and removes its saved credentials. Devices using that address will disconnect."
+export const FORGET_CONNECT = "This disconnects the device and queues revocation of its public address. If the relay is unreachable, caudra serve retries later, even while connect is off."
+export const MOVE_CONNECT = "Moving gives this device a new address. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working."
+
+function needsMove(status: ConnectStatus, location?: LocationChoice): boolean {
+  if (location === undefined) return status.move_required
+  return Boolean((status.host || status.device_id) && (!status.device_location || (location !== "auto" && location !== status.device_location)))
+}
 
 export function connectLabel(status: ConnectStatus, now: number): string {
   if (status.state === "unavailable") return "Off"
@@ -35,6 +42,11 @@ export function ConnectSection() {
   const busy = useApp((state) => state.connectBusy)
   const refresh = useApp((state) => state.refreshConnect)
   const change = useApp((state) => state.changeConnect)
+  const [pending, setPending] = useState<{ location?: LocationChoice; deviceId: string | null } | null>(null)
+  const enable = async (location?: LocationChoice, deviceId?: string | null) => {
+    const changed = await change("enable", location, deviceId)
+    if (changed) setPending({ location, deviceId: changed.device_id })
+  }
   useEffect(() => {
     void refresh()
     const timer = window.setInterval(() => void refresh(), REFRESH_MS)
@@ -52,12 +64,48 @@ export function ConnectSection() {
       </div>
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
       {status?.host && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
+      {available && status.hosted && (
+        <>
+          <Select value={status.move_required ? "" : status.location_auto ? "auto" : status.location?.id ?? "auto"} disabled={busy !== null} onValueChange={(value) => {
+            const location = locationChoiceSchema.parse(value)
+            if (needsMove(status, location)) setPending({ location, deviceId: status.device_id })
+            else void enable(location)
+          }}>
+            <SelectTrigger aria-label="Location" size="sm"><SelectValue placeholder="Choose a location" /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">Closest (automatic)</SelectItem>
+              <SelectItem value="eu">Europe</SelectItem>
+              <SelectItem value="us">United States</SelectItem>
+            </SelectContent>
+          </Select>
+          {status.location && <p className="text-xs text-muted-foreground" data-testid="connect-location">{status.location.name}{status.location_auto ? " · chosen automatically" : ""}</p>}
+        </>
+      )}
+      <AlertDialog open={pending !== null} onOpenChange={(open) => { if (!open) setPending(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Move caudra connect?</AlertDialogTitle>
+            <AlertDialogDescription>{status?.host && `Current address: https://${status.host}. `}{MOVE_CONNECT}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction data-testid="confirm-move-connect" onClick={() => {
+              if (pending) void enable(pending.location, pending.deviceId)
+              setPending(null)
+            }}>Move</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       {available && status.tunnel_error && <p role="alert" className="text-xs text-destructive">Tunnel: {status.tunnel_error}</p>}
       {available && status.certificate_error && <p role="alert" className="text-xs text-destructive">Certificate: {status.certificate_error}</p>}
       {available && (
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void change(active ? "disable" : "enable")}>
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => {
+            if (active) void change("disable")
+            else if (status.move_required) setPending({ deviceId: status.device_id })
+            else void enable()
+          }}>
             {active ? "Disable" : "Enable"}
           </Button>
           {(status.host || status.tunnel_error || status.certificate_error) && (

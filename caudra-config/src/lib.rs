@@ -5010,6 +5010,7 @@ pub fn global_config_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersionError};
+    use crate::connect::RelayChoice;
     use crate::decisions::{DecisionEndpoint, DecisionProtocol};
     use caudra_storage::sessions::PermissionMode;
     use std::{env, fs};
@@ -5483,7 +5484,10 @@ mod tests {
         raw.merge_global(toml::from_str("[connect]\nrelay = 'https://relay.example.net'").unwrap());
         let connect = raw.into_config(false).unwrap().connect;
         assert!(connect.enabled);
-        assert_eq!(connect.relay.as_str(), "https://relay.example.net/");
+        assert_eq!(
+            connect.relay,
+            RelayChoice::Own("https://relay.example.net/".parse().unwrap())
+        );
     }
 
     #[test]

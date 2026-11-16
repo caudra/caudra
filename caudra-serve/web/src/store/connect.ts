@@ -1,7 +1,8 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { connectApi, type ConnectAction, type ConnectStatus } from "@/connect/api"
+import { connectApi, type ConnectAction, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import type { AppState } from "@/store"
+import { Refused } from "@/lib/api"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 export interface ConnectState {
@@ -9,7 +10,7 @@ export interface ConnectState {
   connectError: string | null
   connectBusy: ConnectAction | null
   refreshConnect: () => Promise<void>
-  changeConnect: (action: ConnectAction) => Promise<void>
+  changeConnect: (action: ConnectAction, location?: LocationChoice, expectedDeviceId?: string | null) => Promise<ConnectStatus | undefined>
 }
 
 export function createConnectSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], ConnectState> {
@@ -30,14 +31,23 @@ export function createConnectSlice(fetch: Fetch, storage: TokenStorage): StateCr
           if (attempt === revision) set({ connectError: failureText(error, get().refresh) })
         }
       },
-      changeConnect: async (action) => {
+      changeConnect: async (action, location, expectedDeviceId) => {
         if (get().connectBusy) return
         revision++
         set({ connectBusy: action, connectError: null })
         try {
-          set({ connectStatus: await api.change(action) })
+          set({ connectStatus: await api.change(action, location, expectedDeviceId) })
         } catch (error) {
           set({ connectError: failureText(error, get().refresh) })
+          if (action === "enable" && error instanceof Refused && error.status === 409) {
+            try {
+              const connectStatus = await api.status()
+              set({ connectStatus })
+              return connectStatus
+            } catch (refreshError) {
+              set({ connectError: failureText(refreshError, get().refresh) })
+            }
+          }
         } finally {
           set({ connectBusy: null })
         }

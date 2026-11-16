@@ -3,7 +3,7 @@ title: "Connect"
 description: "Reach your Caudra web server and link nodes to it from anywhere through a relay that sees only encrypted traffic (experimental)."
 ---
 
-`caudra connect` gives a running [`caudra serve`](/docs/serve/) an HTTPS address of its own, such as `https://quiet-otter-7f3k.d.caudra.net`, that works from anywhere. Browsers sign in there, and [linked nodes and TUIs](/docs/serve/#linked-processes-experimental) reach the server there when they are away from its network. The server opens one connection out to a relay, and the relay sends each client down it. So it works behind NAT and firewalls, with no VPN and no inbound port.
+`caudra connect` gives a running [`caudra serve`](/docs/serve/) an HTTPS address of its own, such as `https://quiet-otter-7f3k.eu.d.caudra.net`, that works from anywhere. Browsers sign in there, and [linked nodes and TUIs](/docs/serve/#linked-processes-experimental) reach the server there when they are away from its network. The server opens one connection out to a relay, and the relay sends each client down it. So it works behind NAT and firewalls, with no VPN and no inbound port.
 
 TLS ends inside `caudra serve`, with a key that never leaves your machine. The relay forwards bytes it cannot read.
 
@@ -39,14 +39,15 @@ caudra connect
 The first time, the server registers with the relay, which gives it a random name that is never reused, and opens its tunnel. The command waits up to 15 seconds for the tunnel, then prints the address, a sign-in link, and a `caudra link` command:
 
 ```text
-caudra connect is online at https://quiet-otter-7f3k.d.caudra.net.
+caudra connect is online at https://quiet-otter-7f3k.eu.d.caudra.net.
+Location: Europe (Falkenstein, Germany) (chosen automatically).
 Its certificate is valid until 2027-04-01T00:00:00Z.
 Open this link on another device to sign it in, once, within 5 minutes:
-https://quiet-otter-7f3k.d.caudra.net/#code=Vb2…
+https://quiet-otter-7f3k.eu.d.caudra.net/#code=Vb2…
 █▀▀▀▀▀█ ▄▀ █ █▀▀▀▀▀█
 …
 Run this command where another Caudra process runs to link it, once, within 5 minutes:
-caudra link 'wss://quiet-otter-7f3k.d.caudra.net/api/link#v=1&id=…&secret=…&hub=…&via=connect'
+caudra link 'wss://quiet-otter-7f3k.eu.d.caudra.net/api/link#v=1&id=…&secret=…&hub=…&via=connect'
 ```
 
 The QR code appears only in a terminal. Until the address has its [certificate](#certificates), a line saying that it waits stands in for the sign-in link.
@@ -60,9 +61,52 @@ The Enable and Disable buttons in Devices save the same setting. The tunnel uses
 | `caudra connect` | Turn connect on, wait for the tunnel, and print the address, a sign-in link, and a `caudra link` command |
 | `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, and any tunnel or certificate error. Exits with code 1 when no server runs |
 | `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
-| `caudra connect forget` | Revoke this server at the relay and delete its keys and certificates. The relay retires the name, and the next `caudra connect` registers a new one. Works when no server runs too |
+| `caudra connect forget` | Forget this device locally and queue revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
 
 The server keeps its keys and certificates in `connect/` in the [state directory](/docs/configuration/#directory-layout), in files only your user can read.
+
+When moving or forgetting a device, Caudra first saves its old identity in owner-only files under `connect-retiring/`, then clears the active device. It never reuses a retiring device. An unreachable old relay does not block a move or `forget`.
+
+`caudra serve` retries revocation with backoff, at most an hour between attempts, even while connect is off. It keeps retrying until the relay confirms that the device is revoked or that a previously registered device is gone. Retirement records do not expire. Repeated failures are logged at most daily for each retirement. Offline `forget` tries once and reports if a later server run must finish revocation.
+
+If the original registration reply was lost, Caudra registers the same key again to recover or establish its name before revoking it. A missing-device reply alone does not finish that retirement because the original registration might still be in progress. If registration was never sent or the relay refused it, a missing-device reply finishes retirement without another registration attempt.
+
+If a relay is gone for good, its retirement keeps retrying in the background. Pending retirements are not shown by `caudra connect status`. To abandon revocation, stop `caudra serve` and delete that device's file under `connect-retiring/` in the state directory. Caudra then cannot revoke the old device if its relay returns.
+
+## Locations
+
+Hosted devices use one of two relay locations:
+
+| Location | Relay | Device address |
+|---|---|---|
+| Europe, Falkenstein, Germany (`eu`) | `https://eu.relay.caudra.net` | `<name>.eu.d.caudra.net` |
+| United States, Ashburn, Virginia (`us`) | `https://us.relay.caudra.net` | `<name>.us.d.caudra.net` |
+
+The default, **Closest (automatic)**, measures the fastest relay from where `caudra serve` runs, through any proxy or VPN. At registration it makes three fresh connections to each relay, in parallel across locations, and compares each location's lowest round-trip time. Each location has a three-second budget. Unreachable locations are skipped. If none answers, registration retries later.
+
+Auto chooses once. The device stays on that relay across restarts and network changes. To choose a location yourself, use **Location** in the Devices panel or run:
+
+```bash
+caudra connect --location eu
+caudra connect --location us
+caudra connect --location auto
+```
+
+The choice is saved as `location = "auto"`, `"eu"`, or `"us"` under `[connect]` in the global `caudra.toml`. `caudra connect status` shows the chosen region and whether auto chose it. Returning to auto keeps an existing hosted device where it is.
+
+Choosing a location in Devices also enables connect, even when it is Off. Auto is the default, so a legacy device whose relay is not one of the hosted locations moves at the next server start or enable.
+
+Moving to another location checks that the destination answers, queues the old device for revocation, and registers a new one with a new random name without waiting for revocation. The CLI and Devices panel ask for confirmation first, including plain `caudra connect` when enabling would move the device. The CLI shows the old address and the destination address pattern because the new name is assigned at registration. For scripts, pass `--yes`. If another client changes the device before confirmation is applied, refresh its status and confirm again.
+
+Editing `location` by hand moves a non-fitting device at the next server start without asking.
+
+Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working, and browsers must sign in at the new address.
+
+An EU device's tunnel, traffic, DNS answers, and relay copy stay in the EU. Each relay holds only its own region's devices. One issuer in the EU stores every device's name, public key, certificates, and registration network, including US devices. Device names are public in Certificate Transparency logs.
+
+For a self-hosted relay, set `relay` instead. `location` does not apply and must be unset or `auto`.
+
+`device_zone` applies only to self-hosted relays. Hosted locations always use `d.caudra.net` and ignore this setting.
 
 ## Browsers
 
@@ -230,7 +274,7 @@ Each flag also reads the variable beside it:
 
 The issuer holds what can obtain a certificate for a server's name: the ACME account, the DNS credentials, and the registry that binds each name to its server's key. Run it as `caudra-relay issuer` on a second host that only the relay can reach, such as over a private network, so that someone who takes over the relay host cannot obtain a certificate for an existing name.
 
-The relay passes each server's signed request on unchanged with the client address it saw, and the issuer checks the signature itself. The relay keeps a copy of each server's name, key, and revoked flag to admit tunnels. It asks the issuer for changes every minute, and at once when an answer shows its copy is out of date, and fetches the whole list every hour. A server the issuer revokes loses its tunnel within a minute. While the issuer does not answer, the relay answers registrations and orders with `503`, and the issuer counts nothing against any quota.
+The relay passes each server's signed request on unchanged with the client address it saw, and the issuer checks the signature itself. The relay keeps a copy of its own servers' names, keys, and revoked flags to admit tunnels. It asks the issuer for changes every minute, and at once when an answer shows its copy is out of date, and fetches the whole list of its own servers every hour. A server the issuer revokes loses its tunnel within a minute. While the issuer does not answer, the relay answers registrations and orders with `503`, and the issuer counts nothing against any quota.
 
 The issuer trusts the client address the relay reports and the servers the relay says it saw. Someone who takes over the relay host can therefore report false addresses, which spends other networks' registration quota, and report idle servers as seen, which keeps their names from being retired. Neither gets them a certificate. The daily limit on new servers from all networks together caps how many names such a relay can register.
 
@@ -243,10 +287,10 @@ Run the issuer with these flags, each of which also reads the variable beside it
 | Flag | Variable | Default | Meaning |
 |---|---|---|---|
 | `--listen` | `CAUDRA_ISSUER_LISTEN` | required | The address the relay reaches the issuer at |
-| `--peer-cert-sha256` | `CAUDRA_ISSUER_PEER_CERT_SHA256` | required | The SHA-256 of the relay's certificate, 64 hexadecimal characters |
+| `--relays` | `CAUDRA_ISSUER_RELAYS` | required | One bare SHA-256 pin, or location-labeled pins such as `eu=<sha256>,us=<sha256>`. Each pin is 64 hexadecimal characters |
 | `--identity` | `CAUDRA_ISSUER_IDENTITY` | required | The issuer's certificate and key toward the relay, one PEM file, created on first start |
 | `--db` | `CAUDRA_ISSUER_DB` | required | The SQLite registry of servers, retired names, certificates, and quotas |
-| `--device-zone` | `CAUDRA_ISSUER_DEVICE_ZONE` | `d.caudra.net` | The zone under which each server gets `<name>.<zone>` |
+| `--device-zone` | `CAUDRA_ISSUER_DEVICE_ZONE` | `d.caudra.net` | The base device zone. Servers get `<name>.<zone>` with a bare relay pin, or `<name>.<location>.<zone>` with labeled pins |
 | `--acme-account` | `CAUDRA_ISSUER_ACME_ACCOUNT` | required | The ACME account key that orders server certificates, created on first start |
 | `--acme-directory` | `CAUDRA_ISSUER_ACME_DIRECTORY` | Let's Encrypt | The certificate authority's ACME directory URL |
 | `--acme-contact` | `CAUDRA_ISSUER_ACME_CONTACT` | none | The email address of the ACME account |
@@ -266,6 +310,8 @@ Run the issuer with these flags, each of which also reads the variable beside it
 
 CAA records limit which certificate authority, account, and challenge may issue for each name. For Let's Encrypt, give the device zone `0 issue "letsencrypt.org; accounturi=<issuer account URL>; validationmethods=dns-01"` and `0 issuewild ";"`. Give the relay's name `0 issue "letsencrypt.org; validationmethods=tls-alpn-01"`. Give the domain itself the same record and `0 issuewild ";"`, since the relay validates the domain with TLS-ALPN-01 too. A certificate authority uses the CAA records closest to a name, so the relay's name and the device zone follow their own records and never the domain's. Without the device zone's record, someone who takes over the relay host could answer the TLS-ALPN-01 challenge for a server's name under an account of their own. The issuer looks up the device zone's CAA records when its account opens, and logs a warning unless they bind issuance to that account and DNS-01.
 
+With a bare pin, the issuer serves one relay with no location label. With `--relays eu=<sha256>,us=<sha256>`, it assigns each relay's devices to that relay's location and shares only that location's records with the relay. Each relay must set `CAUDRA_RELAY_DEVICE_ZONE` to `<location>.<issuer device zone>`, for example `eu.d.example.net`. The issuer keeps the base zone, `d.example.net`.
+
 ### Manage the zone
 
 `caudra-relay dns plan` prints the changes that would bring the whole zone to what the relay needs, and a digest of those changes, and changes nothing. Review the changes, then pass the digest to `caudra-relay dns apply --plan <digest>`. Apply plans again, and refuses and prints the new plan if the zone changed since. Otherwise it makes the changes, lists the zone again, and fails unless the zone matches. Run both from your own machine. The relay and the issuer never need these credentials. Before planning, the command checks that every record the DNS host lists lies in `--zone`, and stops otherwise, so a Cloudflare zone id for another domain changes nothing. At Cloudflare, give the token DNS Edit on the zone and SSL and Certificates Read, so that the plan can warn while Universal SSL is on. Cloudflare then serves CAA records for its own certificate authorities beside yours.
@@ -283,6 +329,10 @@ caudra-relay dns apply --plan <digest> --dns-provider porkbun --zone example.net
   --acme-account-url https://acme-v02.api.letsencrypt.org/acme/acct/<id>
 ```
 
+For multiple locations, replace `--relay-ipv4` and `--relay-ipv6` with one `--location <id>=<ipv4>,<ipv6>` per location. The single-relay and location flags cannot be combined. For example, `--location eu=192.0.2.1,2001:db8::1 --location us=192.0.2.2,2001:db8::2` publishes regional relay names and device zones. In `CAUDRA_DNS_LOCATIONS`, separate the entries with spaces. If the domain itself redirects, also pass `--apex-redirect --apex-location eu` to choose the relay that serves it.
+
+When you remove a location, delete its leftover `_acme-challenge` TXT records and `<name>.<location>.d` aliases by hand.
+
 Each flag also reads the variable beside it:
 
 | Flag | Variable | Default | Meaning |
@@ -295,10 +345,12 @@ Each flag also reads the variable beside it:
 | `--zone` | `CAUDRA_DNS_ZONE` | `caudra.net` | The domain |
 | `--device-zone` | `CAUDRA_DNS_DEVICE_ZONE` | `d.caudra.net` | The zone under which each server gets `<name>.<zone>` |
 | `--relay-host` | `CAUDRA_DNS_RELAY_HOST` | `relay.<zone>` | The relay's own name |
-| `--relay-ipv4` | `CAUDRA_DNS_RELAY_IPV4` | required | The relay's IPv4 address |
-| `--relay-ipv6` | `CAUDRA_DNS_RELAY_IPV6` | required | The relay's IPv6 address |
+| `--relay-ipv4` | `CAUDRA_DNS_RELAY_IPV4` | required without locations | The single relay's IPv4 address. Cannot be combined with `--location` |
+| `--relay-ipv6` | `CAUDRA_DNS_RELAY_IPV6` | required without locations | The single relay's IPv6 address. Cannot be combined with `--location` |
+| `--location` | `CAUDRA_DNS_LOCATIONS` | none | A location as `<id>=<ipv4>,<ipv6>`. Repeat the flag per location, or separate entries with spaces in the variable |
 | `--acme-account-url` | `CAUDRA_DNS_ACME_ACCOUNT_URL` | required | The issuer's production Let's Encrypt account URL, which the device zone's CAA record names |
 | `--apex-redirect` | `CAUDRA_DNS_APEX_REDIRECT` | off | Publish the relay's A and AAAA records at the domain itself too, for a relay started with `--apex-host` and `--apex-redirect`. It only adds these records. The redirect URL is a flag of the relay |
+| `--apex-location` | `CAUDRA_DNS_APEX_LOCATION` | required with locations and apex redirect | The location whose relay serves the domain's redirect. Cannot be used with the single-relay address flags |
 | `--plan` | `CAUDRA_DNS_PLAN` | required by `apply` | The digest that `dns plan` printed for the changes you reviewed |
 
 ### Revoke a server
@@ -319,4 +371,4 @@ relay = "https://relay.example.net"
 device_zone = "d.example.net"
 ```
 
-The relay URL must use `https`. A server that registered with another relay registers again under a new name when it starts. Run `caudra connect forget` before you switch, so that the old relay revokes the old name.
+The relay URL must use `https`. Leave `location` unset or `auto`. A server that registered with another relay checks that the new relay answers, queues the old device for background revocation, and registers under a new name when it starts. It does not wait for the old relay to answer.

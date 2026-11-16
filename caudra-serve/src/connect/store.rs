@@ -2,13 +2,19 @@
 //! device key, the device the relay registered, the self-signed certificate,
 //! the CA certificate, and an order the relay may still be working on.
 
+use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 #[cfg(all(test, unix))]
 use std::fs::Permissions;
 use std::io;
 #[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use caudra_connect::DeviceKey;
 use caudra_connect::api::RenewalWindow;
@@ -24,11 +30,16 @@ use super::ConnectFailure;
 pub(crate) const CONNECT_DIRECTORY: &str = "connect";
 const KEY_FILE: &str = "device-key.der";
 const DEVICE_FILE: &str = "device.json";
+const REGISTRATION_FILE: &str = "registration.json";
+const RETIRING_DIRECTORY: &str = "connect-retiring";
+const RETIRING_EXTENSION: &str = "json";
+const CORRUPT_EXTENSION: &str = "corrupt";
 const SELF_SIGNED_FILE: &str = "self-signed.json";
 const CERTIFICATE_FILE: &str = "certificate.json";
 const ORDER_FILE: &str = "order.json";
 const FORGOTTEN_DIRECTORY: &str = "connect-forgotten";
 const FILE_LIMIT: usize = 64 * 1024;
+const WARNING_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(all(test, unix))]
 const PRIVATE_MODE: u32 = 0o700;
 
@@ -39,6 +50,36 @@ pub(crate) struct StoredDevice {
     pub name: String,
     pub host: String,
     pub relay: Url,
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+/// The destination bound to the saved key before the registration request is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingRegistration {
+    pub relay: Url,
+    pub location: Option<String>,
+    #[serde(default = "previously_sent")]
+    pub sent: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct RetiringDevice {
+    #[serde(skip)]
+    pub path: PathBuf,
+    pub id: String,
+    pub name: Option<String>,
+    pub relay: Url,
+    pub location: Option<String>,
+    pub key: Vec<u8>,
+    pub retired_at: u64,
+    #[serde(default = "previously_sent")]
+    pub sent: bool,
+}
+
+// Older records were written before sending, without recording the outcome.
+fn previously_sent() -> bool {
+    true
 }
 
 /// The certificate the server presents until a CA certificate arrives.
@@ -88,14 +129,17 @@ pub(crate) struct PendingOrder {
     pub submitted: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Store {
     directory: PathBuf,
+    warnings: Arc<Mutex<HashMap<PathBuf, Instant>>>,
 }
 
 impl Store {
     pub(crate) fn new(state: &Path) -> Self {
         Self {
             directory: state.join(CONNECT_DIRECTORY),
+            warnings: Arc::default(),
         }
     }
 
@@ -115,6 +159,175 @@ impl Store {
 
     pub(crate) fn save_device(&self, device: &StoredDevice) -> Result<(), ConnectFailure> {
         self.save_json(DEVICE_FILE, Some(device))
+    }
+
+    pub(crate) fn registration(&self) -> Result<Option<PendingRegistration>, ConnectFailure> {
+        self.json(REGISTRATION_FILE)
+    }
+
+    pub(crate) fn save_registration(
+        &self,
+        registration: Option<&PendingRegistration>,
+    ) -> Result<(), ConnectFailure> {
+        self.save_json(REGISTRATION_FILE, registration)
+    }
+
+    pub(crate) fn retire(&self, retired_at: u64) -> Result<bool, ConnectFailure> {
+        self.finish_retirement()?;
+        let device = self.device()?;
+        let registration = device
+            .as_ref()
+            .map(|device| PendingRegistration {
+                relay: device.relay.clone(),
+                location: device.location.clone(),
+                sent: true,
+            })
+            .or(self.registration()?);
+        let retired = registration.is_some();
+        if let Some(registration) = registration {
+            let key = self.device_key()?;
+            let retiring = RetiringDevice {
+                path: self.retirement_path(&key.device_id()),
+                id: key.device_id(),
+                name: device.map(|device| device.name),
+                relay: registration.relay,
+                location: registration.location,
+                key: key.pkcs8().to_vec(),
+                retired_at,
+                sent: registration.sent,
+            };
+            self.save_retirement(&retiring)?;
+        }
+        self.wipe()?;
+        Ok(retired)
+    }
+
+    /// Finishes a retirement interrupted between its durable record and clearing the active slot.
+    pub(crate) fn finish_retirement(&self) -> Result<(), ConnectFailure> {
+        if let Some(bytes) = self.load(KEY_FILE)? {
+            let key = DeviceKey::from_pkcs8(&bytes)?;
+            if self
+                .retiring_store()
+                .load(&format!("{}.{RETIRING_EXTENSION}", key.device_id()))?
+                .is_some()
+            {
+                self.wipe()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retirements(&self) -> Result<Vec<RetiringDevice>, ConnectFailure> {
+        let store = self.retiring_store();
+        let entries = match fs::read_dir(&store.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut retiring = Vec::new();
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    self.warn_retirement(&store.directory, &error);
+                    continue;
+                }
+            };
+            if path
+                .extension()
+                .is_some_and(|ext| ext == RETIRING_EXTENSION)
+            {
+                let load = || -> Result<Option<RetiringDevice>, ConnectFailure> {
+                    let file = PrivateFile::new(path.clone(), FILE_LIMIT)?;
+                    file.load()?
+                        .data
+                        .map(|bytes| Ok(serde_json::from_slice(&bytes)?))
+                        .transpose()
+                };
+                match load() {
+                    Ok(Some(mut device)) => {
+                        device.path = path;
+                        retiring.push(device);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if !matches!(error, ConnectFailure::Json(_)) {
+                            self.warn_retirement(&path, &error);
+                            continue;
+                        }
+                        match fs::rename(&path, path.with_extension(CORRUPT_EXTENSION)) {
+                            Ok(()) => {
+                                tracing::warn!(%error, path = %path.display(), "corrupt connect retirement quarantined");
+                                #[cfg(unix)]
+                                File::open(&store.directory)?.sync_all()?;
+                            }
+                            Err(error) => self.warn_retirement(&path, &error),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(retiring)
+    }
+
+    pub(crate) fn has_retirements(&self) -> io::Result<bool> {
+        match fs::read_dir(self.retiring_store().directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    if entry?
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == RETIRING_EXTENSION)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn finish_revoke(&self, device: &RetiringDevice) -> Result<(), ConnectFailure> {
+        if self.load(KEY_FILE)?.as_deref() == Some(device.key.as_slice()) {
+            self.wipe()?;
+        }
+        self.sync_state()?;
+        Self::save_file(PrivateFile::new(device.path.clone(), FILE_LIMIT)?, None)?;
+        self.warnings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&device.path);
+        Ok(())
+    }
+
+    pub(crate) fn warn_retirement(&self, subject: &Path, error: &dyn Display) {
+        let mut warnings = self.warnings.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if warning_due(&mut warnings, subject, now) {
+            tracing::warn!(%error, path = %subject.display(), "connect retirement failed; retrying");
+        }
+    }
+
+    pub(crate) fn save_retirement(&self, device: &RetiringDevice) -> Result<(), ConnectFailure> {
+        Self::save_file(
+            PrivateFile::new(device.path.clone(), FILE_LIMIT)?,
+            Some(&serde_json::to_vec(device)?),
+        )
+    }
+
+    fn retirement_path(&self, id: &str) -> PathBuf {
+        self.retiring_store()
+            .directory
+            .join(format!("{id}.{RETIRING_EXTENSION}"))
+    }
+
+    fn retiring_store(&self) -> Self {
+        Self {
+            directory: self.directory.with_file_name(RETIRING_DIRECTORY),
+            warnings: Arc::clone(&self.warnings),
+        }
     }
 
     pub(crate) fn self_signed(&self) -> Result<Option<SelfSigned>, ConnectFailure> {
@@ -146,19 +359,32 @@ impl Store {
 
     /// Removes everything connect kept.
     pub(crate) fn wipe(&self) -> io::Result<()> {
+        self.wipe_with(|| self.sync_state())
+    }
+
+    fn wipe_with(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let forgotten = self.directory.with_file_name(FORGOTTEN_DIRECTORY);
         match fs::remove_dir_all(&forgotten) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         match fs::rename(&self.directory, &forgotten) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return sync(),
             result => result?,
         }
         match fs::remove_dir_all(&forgotten) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
+        sync()
+    }
+
+    fn sync_state(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(state) = self.directory.parent() {
+            File::open(state)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn file(&self, name: &str) -> Result<PrivateFile, PrivateFileError> {
@@ -172,7 +398,10 @@ impl Store {
     /// Writes `contents`, or removes the file for `None`, over whatever
     /// another writer saved first.
     fn save(&self, name: &str, contents: Option<&[u8]>) -> Result<(), ConnectFailure> {
-        let file = self.file(name)?;
+        Self::save_file(self.file(name)?, contents)
+    }
+
+    fn save_file(file: PrivateFile, contents: Option<&[u8]>) -> Result<(), ConnectFailure> {
         loop {
             let snapshot = file.load()?;
             match file.compare_exchange(&snapshot.revision, contents) {
@@ -194,6 +423,17 @@ impl Store {
     }
 }
 
+fn warning_due(warnings: &mut HashMap<PathBuf, Instant>, subject: &Path, now: Instant) -> bool {
+    if warnings
+        .get(subject)
+        .is_some_and(|last| now.duration_since(*last) < WARNING_INTERVAL)
+    {
+        return false;
+    }
+    warnings.insert(subject.to_owned(), now);
+    true
+}
+
 /// A state directory only its owner may write to, as the server keeps its
 /// own, so the private files in it open.
 #[cfg(test)]
@@ -206,12 +446,186 @@ pub(super) fn private_state() -> TempDir {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
+    use std::io;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::Instant;
 
-    use super::{CONNECT_DIRECTORY, FORGOTTEN_DIRECTORY, KEY_FILE, Store, private_state};
+    use super::{
+        CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FORGOTTEN_DIRECTORY, KEY_FILE,
+        PendingRegistration, RETIRING_EXTENSION, RetiringDevice, Store, StoredDevice,
+        WARNING_INTERVAL, private_state, warning_due,
+    };
     use test_case::test_case;
 
     const BLOCKED: &[u8] = b"blocked";
+    const SYNC_FAILED: &str = "state directory sync failed";
+    const OTHER_RECORD: &str = "renamed.json";
+    #[cfg(unix)]
+    const OTHER_ACCESS: u32 = 0o077;
+    const LEGACY_DEVICE: &str = r#"{"id":"id","name":"device","host":"device.d.example.net","relay":"https://relay.example.net"}"#;
+
+    #[test_case((); "legacy_device")]
+    fn a_device_saved_before_locations_still_loads(_: ()) {
+        let device: StoredDevice = serde_json::from_str(LEGACY_DEVICE).unwrap();
+        assert_eq!(device.location, None);
+    }
+
+    #[test_case((); "old_pending_record")]
+    fn a_pending_registration_without_sent_is_ambiguous(_: ()) {
+        let pending: PendingRegistration = serde_json::from_str(LEGACY_DEVICE).unwrap();
+        assert!(pending.sent);
+    }
+
+    #[test_case((); "interrupted_retirement")]
+    fn a_retirement_record_prevents_reuse_after_a_crash(_: ()) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let key = store.device_key().unwrap();
+        let device: StoredDevice = serde_json::from_str(LEGACY_DEVICE).unwrap();
+        store.save_device(&device).unwrap();
+        let retired = RetiringDevice {
+            path: store.retirement_path(&key.device_id()),
+            sent: true,
+            id: key.device_id(),
+            name: Some(device.name),
+            relay: device.relay,
+            location: None,
+            key: key.pkcs8().into(),
+            retired_at: 0,
+        };
+        store
+            .retiring_store()
+            .save_json(
+                &format!("{}.{RETIRING_EXTENSION}", retired.id),
+                Some(&retired),
+            )
+            .unwrap();
+        let restarted = Store::new(state.path());
+        restarted.finish_retirement().unwrap();
+        assert!(restarted.device().unwrap().is_none());
+        assert_ne!(
+            restarted.device_key().unwrap().public_key(),
+            key.public_key()
+        );
+        assert_eq!(restarted.retirements().unwrap().len(), 1);
+        #[cfg(unix)]
+        {
+            let directory = restarted.retiring_store().directory;
+            let path = directory.join(format!("{}.{RETIRING_EXTENSION}", retired.id));
+            for path in [directory, path] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & OTHER_ACCESS,
+                    0
+                );
+            }
+        }
+    }
+
+    #[test_case((); "sync_failure")]
+    fn retirement_wipe_syncs_after_removal_and_propagates_failure(_: ()) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let key = store.device_key().unwrap();
+        let device: StoredDevice = serde_json::from_str(LEGACY_DEVICE).unwrap();
+        store.save_device(&device).unwrap();
+        let retired = RetiringDevice {
+            path: store.retirement_path(&key.device_id()),
+            sent: true,
+            id: key.device_id(),
+            name: Some(device.name),
+            relay: device.relay,
+            location: None,
+            key: key.pkcs8().into(),
+            retired_at: 0,
+        };
+        store.save_retirement(&retired).unwrap();
+        let blocked = store.directory.with_file_name(FORGOTTEN_DIRECTORY);
+        fs::write(&blocked, BLOCKED).unwrap();
+        assert!(store.finish_revoke(&retired).is_err());
+        assert_eq!(store.retirements().unwrap().len(), 1);
+        fs::remove_file(blocked).unwrap();
+        let error = store
+            .wipe_with(|| {
+                assert!(!store.directory.exists());
+                assert!(!store.directory.with_file_name(FORGOTTEN_DIRECTORY).exists());
+                Err(io::Error::other(SYNC_FAILED))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), SYNC_FAILED);
+        assert_eq!(store.retirements().unwrap().len(), 1);
+        store.finish_revoke(&retired).unwrap();
+        assert!(store.retirements().unwrap().is_empty());
+    }
+
+    #[test_case((); "corrupt_record")]
+    fn malformed_retirement_does_not_hide_valid_records(_: ()) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        store
+            .save_device(&serde_json::from_str::<StoredDevice>(LEGACY_DEVICE).unwrap())
+            .unwrap();
+        store.retire(0).unwrap();
+        store
+            .retiring_store()
+            .save("broken.json", Some(BLOCKED))
+            .unwrap();
+        assert_eq!(store.retirements().unwrap().len(), 1);
+        assert!(store.has_retirements().unwrap());
+    }
+
+    #[test_case((); "quarantine")]
+    fn malformed_retirement_is_quarantined_and_stops_retrying(_: ()) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let retiring = store.retiring_store();
+        retiring.save(OTHER_RECORD, Some(BLOCKED)).unwrap();
+        assert!(store.has_retirements().unwrap());
+        assert!(store.retirements().unwrap().is_empty());
+        assert!(!store.has_retirements().unwrap());
+        let path = retiring.directory.join(OTHER_RECORD);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(path.with_extension(CORRUPT_EXTENSION)).unwrap(),
+            BLOCKED
+        );
+        assert!(store.retirements().unwrap().is_empty());
+    }
+
+    #[test_case((); "renamed_record")]
+    fn retirement_removes_the_loaded_path_not_the_device_id(_: ()) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        store
+            .save_device(&serde_json::from_str::<StoredDevice>(LEGACY_DEVICE).unwrap())
+            .unwrap();
+        store.retire(0).unwrap();
+        let original = store.retirements().unwrap().pop().unwrap();
+        let renamed = original.path.with_file_name(OTHER_RECORD);
+        fs::rename(&original.path, &renamed).unwrap();
+        let mut loaded = store.retirements().unwrap().pop().unwrap();
+        assert_eq!(loaded.path, renamed);
+        loaded.id = DEVICE_FILE.into();
+        store.save_retirement(&loaded).unwrap();
+        assert!(!original.path.exists());
+        store.finish_revoke(&loaded).unwrap();
+        assert!(!renamed.exists());
+        assert!(!store.has_retirements().unwrap());
+    }
+
+    #[test_case((); "daily_warning")]
+    fn retirement_warnings_are_limited_per_record(_: ()) {
+        let mut warnings = HashMap::new();
+        let now = Instant::now();
+        let path = Path::new(KEY_FILE);
+        assert!(warning_due(&mut warnings, path, now));
+        assert!(!warning_due(&mut warnings, path, now));
+        assert!(warning_due(&mut warnings, Path::new(DEVICE_FILE), now));
+        assert!(warning_due(&mut warnings, path, now + WARNING_INTERVAL));
+    }
 
     #[test]
     fn device_key_is_made_once_and_kept() {

@@ -12,7 +12,7 @@ use caudra_connect::{ConnectError, DeviceKey, Tunnel, TunnelStream};
 use caudra_proxy::ProxyRoute;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use hyper_util::rt::TokioIo;
-use reqwest::{NoProxy, Proxy};
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -327,12 +327,20 @@ where
 /// The client for the relay's API over `network`, through the proxy
 /// Caudra's own requests to `relay` take, never one the process environment
 /// names.
-pub(super) fn http_client(
-    relay: &Url,
-    network: &RelayNetwork,
-) -> Result<reqwest::Client, ConnectFailure> {
+pub(super) fn http_client(relay: &Url, network: &RelayNetwork) -> Result<Client, ConnectFailure> {
+    Ok(http_builder(relay, network)?.build()?)
+}
+
+pub(super) fn probe_client(relay: &Url, network: &RelayNetwork) -> Result<Client, ConnectFailure> {
+    Ok(http_builder(relay, network)?
+        .pool_max_idle_per_host(0)
+        .http1_only()
+        .build()?)
+}
+
+fn http_builder(relay: &Url, network: &RelayNetwork) -> Result<ClientBuilder, ConnectFailure> {
     let tls = Arc::unwrap_or_clone(client_tls(network)?);
-    let mut builder = reqwest::Client::builder()
+    let mut builder = Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(caudra_proxy::user_agent())
         .timeout(REQUEST_TIMEOUT)
@@ -344,7 +352,7 @@ pub(super) fn http_client(
         let bypass = NoProxy::from_string(&bypass.join(BYPASS_SEPARATOR));
         builder = builder.proxy(Proxy::all(proxy.to_string())?.no_proxy(bypass));
     }
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 /// Trusts the system's certificate authorities, or only those `network`

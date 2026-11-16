@@ -12,7 +12,7 @@ use http::{HeaderValue, Method, StatusCode};
 use hyper::ext::Protocol;
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
@@ -102,7 +102,13 @@ fn pair_and_link(
 }
 
 fn changed_connect(rig: &Rig, path: &str) -> ConnectStatus {
-    let reply = rig.send(Method::POST, path, None);
+    let current = rig.send(Method::GET, CONNECT_PATH, None);
+    let status: ConnectStatus = serde_json::from_str(&current.body).unwrap();
+    let reply = rig.send(
+        Method::POST,
+        path,
+        Some(json!({"expected_device_id": status.device_id})),
+    );
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     serde_json::from_str(&reply.body).unwrap()
 }

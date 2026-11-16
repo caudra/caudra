@@ -13,7 +13,7 @@ const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", relay: null, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null }
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -66,10 +66,80 @@ test("Devices manages connect and offers certified sign-in links", async ({ page
   await connect.getByRole("button", { name: "Disable", exact: true }).click()
   await expect(connect.getByTestId("connect-status")).toHaveText("Off")
   await connect.getByRole("button", { name: "Forget", exact: true }).click()
+  await expect(page.getByRole("alertdialog")).toBeVisible()
   expect(changes).not.toContain("DELETE /api/connect")
   await page.getByTestId("confirm-forget-connect").click()
   await expect(connect.getByTestId("connect-url")).toHaveCount(0)
-  expect(changes).toEqual(["POST /api/connect", "POST /api/connect/disable", "DELETE /api/connect"])
+  await expect.poll(() => changes).toEqual(["POST /api/connect", "POST /api/connect/disable", "DELETE /api/connect"])
+})
+
+test("Connect selects a location and confirms an address change", async ({ page }) => {
+  const europe = { id: "eu", name: "Europe (Falkenstein, Germany)" }
+  const unitedStates = { id: "us", name: "United States (Ashburn, Virginia)" }
+  let status: ConnectStatus = { ...OFF, state: "online", host: HOST, location: europe, device_location: europe.id }
+  const changes: unknown[] = []
+  await page.route("**/api/connect", async (route) => {
+    if (route.request().method() === "POST") {
+      const change = route.request().postDataJSON()
+      changes.push(change)
+      status = { ...status, location: change.location === "auto" ? status.location : change.location === "us" ? unitedStates : europe, device_location: change.location === "auto" ? status.device_location : change.location, location_auto: change.location === "auto" }
+    }
+    await route.fulfill({ json: status })
+  })
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await expect(section.getByRole("combobox", { name: "Location" })).toContainText("Closest (automatic)")
+  await expect(section.getByTestId("connect-location")).toHaveText(`${europe.name} · chosen automatically`)
+  await section.getByRole("combobox", { name: "Location" }).click()
+  await page.getByRole("option", { name: "United States", exact: true }).click()
+  const confirm = page.getByRole("alertdialog")
+  await expect(confirm).toContainText("Existing bookmarks and QR codes stop working.")
+  await expect(confirm).toContainText("A node that reaches it only through connect needs a new invitation.")
+  expect(changes).toEqual([])
+  await confirm.getByRole("button", { name: "Cancel" }).click()
+  await expect(confirm).toHaveCount(0)
+  expect(changes).toEqual([])
+  await section.getByRole("combobox", { name: "Location" }).click()
+  await page.getByRole("option", { name: "United States", exact: true }).click()
+  await page.getByTestId("confirm-move-connect").click()
+  await expect(section.getByTestId("connect-location")).toHaveText(unitedStates.name)
+  await expect.poll(() => changes).toEqual([{ location: "us", expected_device_id: null }])
+  await section.getByRole("combobox", { name: "Location" }).click()
+  await page.getByRole("option", { name: "Closest (automatic)", exact: true }).click()
+  await expect(page.getByRole("alertdialog")).toHaveCount(0)
+  await expect.poll(() => changes).toEqual([{ location: "us", expected_device_id: null }, { location: "auto" }])
+})
+
+test("Auto confirms a legacy address move while connect is off", async ({ page }) => {
+  let status: ConnectStatus = { ...OFF, host: HOST, move_required: true, relay: "https://relay.caudra.net" }
+  const changes: unknown[] = []
+  await page.route("**/api/connect", async (route) => {
+    if (route.request().method() === "POST") {
+      changes.push(route.request().postDataJSON())
+      status = { ...status, state: "online", move_required: false, location: { id: "eu", name: "Europe" } }
+    }
+    await route.fulfill({ json: status })
+  })
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await expect(section.getByTestId("connect-status")).toHaveText("Off")
+  await section.getByRole("combobox", { name: "Location" }).click()
+  await page.getByRole("option", { name: "Closest (automatic)", exact: true }).click()
+  const confirm = page.getByRole("alertdialog")
+  await expect(confirm).toContainText("Existing bookmarks and QR codes stop working.")
+  expect(changes).toEqual([])
+  await confirm.getByRole("button", { name: "Cancel" }).click()
+  await expect(confirm).toHaveCount(0)
+  expect(changes).toEqual([])
+  await section.getByRole("button", { name: "Enable", exact: true }).click()
+  await expect(confirm).toBeVisible()
+  await page.getByTestId("confirm-move-connect").click()
+  await expect.poll(() => changes).toEqual([{ expected_device_id: null }])
+  await expect(section.getByTestId("connect-status")).toHaveText("Waiting for certificate")
 })
 
 test("Nodes pairs through connect and remembers a direct interface", async ({ page }) => {
@@ -92,4 +162,35 @@ test("Nodes pairs through connect and remembers a direct interface", async ({ pa
   await page.keyboard.press("Escape")
   await sheet.getByTestId("pair-node").click()
   await expect(pair.getByRole("combobox", { name: "Interface" })).toHaveValue("1")
+})
+
+test("a stale confirmation refreshes the device and asks again", async ({ page }) => {
+  const changedHost = "changed.example.test"
+  let status: ConnectStatus = { ...OFF, host: HOST, device_id: "old", move_required: true, location_auto: false, location: { id: "eu", name: "Europe" } }
+  const changes: unknown[] = []
+  await page.route("**/api/connect", async (route) => {
+    if (route.request().method() === "POST") {
+      changes.push(route.request().postDataJSON())
+      if (changes.length === 1) {
+        status = { ...status, host: changedHost, device_id: "changed" }
+        await route.fulfill({ status: 409, body: "The connect device changed since confirmation." })
+        return
+      }
+      status = { ...status, state: "online", move_required: false, device_location: "eu" }
+    }
+    await route.fulfill({ json: status })
+  })
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await expect(section.getByRole("combobox", { name: "Location" })).toBeVisible()
+  await section.getByRole("button", { name: "Enable", exact: true }).click()
+  await expect(page.getByRole("alertdialog")).toContainText(HOST)
+  await page.getByTestId("confirm-move-connect").click()
+  await expect(page.getByRole("alertdialog")).toContainText(changedHost)
+  expect(changes).toEqual([{ expected_device_id: "old" }])
+  await page.getByTestId("confirm-move-connect").click()
+  await expect(section.getByTestId("connect-status")).toHaveText("Waiting for certificate")
+  expect(changes).toEqual([{ expected_device_id: "old" }, { expected_device_id: "changed" }])
 })

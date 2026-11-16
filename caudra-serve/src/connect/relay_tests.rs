@@ -2,16 +2,20 @@
 //! loopback, with a fake DNS and a local CA, and browsers that reach the
 //! server through it under the device's own name.
 
+use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use caudra_config::ConnectConfig;
-use caudra_relay::Limits;
+use caudra_config::connect::{LocationChoice, RelayChoice};
+use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
 use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay, Topology};
+use caudra_relay::{Limits, RelayConfig};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
     AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION,
@@ -27,15 +31,17 @@ use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_util::sync::CancellationToken;
 
 use super::limits::PER_NETWORK;
-use super::{CONNECT_PATH, ConnectState, ConnectStatus, HTTPS_SCHEME, RelayNetwork};
+use super::store::private_state;
+use super::{CONNECT_PATH, Connect, ConnectState, ConnectStatus, HTTPS_SCHEME, RelayNetwork};
 use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::auth::{FOREIGN_ORIGIN, TOO_MANY_SIGN_INS, UNKNOWN_HOST};
@@ -86,6 +92,78 @@ const DEVTOOLS_SOCKET: &str =
     "/api/n/self/browser/project/devtools/tab/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const NO_PROTOCOL: &str = "";
 
+#[test_case((); "two_local_relays")]
+fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
+    let eu = LocalRelay::at_location(EU_LOCATION_ID);
+    let us = LocalRelay::at_location(US_LOCATION_ID);
+    let state = private_state();
+    let locations = HOSTED_LOCATIONS
+        .iter()
+        .zip([&eu, &us])
+        .map(|(location, relay)| Location {
+            relay: Cow::Owned(format!("https://{LOCALHOST}:{}", relay.addr().port())),
+            ..location.clone()
+        })
+        .collect();
+    let config = ConnectConfig {
+        enabled: true,
+        relay: RelayChoice::Hosted(LocationChoice::Eu),
+        device_zone: TEST_DEVICE_ZONE.to_owned(),
+    };
+    let network = RelayNetwork {
+        roots_pem: Some(format!("{}\n{}", eu.relay.root_pem(), us.relay.root_pem())),
+        relay_address: None,
+    };
+    let connect = Arc::new(Connect::with_locations(
+        Some(config),
+        network,
+        state.path(),
+        None,
+        locations,
+    ));
+    eu.runtime.block_on(async {
+        let first = connect
+            .register(&RelayChoice::Hosted(LocationChoice::Eu))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.device.host,
+            format!("{}.eu.{TEST_DEVICE_ZONE}", first.device.name)
+        );
+        connect.serve(Router::new(), CancellationToken::new(), Handle::current());
+        let online = connect.enable().await.unwrap();
+        assert_eq!(online.state, ConnectState::Online);
+        let moved = connect
+            .enable_at(Some(LocationChoice::Us), online.device_id)
+            .await
+            .unwrap();
+        assert_eq!(moved.state, ConnectState::Online);
+        let second = connect.store.device().unwrap().unwrap();
+        assert_eq!(
+            second.host,
+            format!("{}.us.{TEST_DEVICE_ZONE}", second.name)
+        );
+        assert_ne!(first.device.id, second.id);
+        assert_ne!(
+            first.key.public_key(),
+            connect.store.device_key().unwrap().public_key()
+        );
+        connect.retry_retirements().await.unwrap();
+        assert!(first.client.device().await.is_err());
+        let running = connect.running().as_ref().unwrap().1.id();
+        let kept = connect
+            .enable_at(Some(LocationChoice::Auto), moved.device_id)
+            .await
+            .unwrap();
+        assert_eq!(connect.running().as_ref().unwrap().1.id(), running);
+        assert_eq!(connect.store.device().unwrap().unwrap(), second);
+        assert_eq!(kept.location.unwrap().id, US_LOCATION_ID);
+        assert!(kept.location_auto);
+        assert_eq!(kept.state, ConnectState::Online);
+        connect.disable().await.unwrap();
+    });
+}
+
 /// A relay on loopback, on a runtime of its own, that servers reach and
 /// browsers trust through [`LocalRelay::access`] and [`LocalRelay::browser`].
 pub(crate) struct LocalRelay {
@@ -94,6 +172,19 @@ pub(crate) struct LocalRelay {
 }
 
 impl LocalRelay {
+    fn at_location(id: &str) -> Self {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(RELAY_THREADS)
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = RelayConfig::new(LOCALHOST, format!("{id}.{TEST_DEVICE_ZONE}"));
+        let relay = runtime
+            .block_on(TestRelay::start_with_config(config))
+            .unwrap();
+        Self { relay, runtime }
+    }
+
     pub(crate) fn start() -> Self {
         Self::start_in(Topology::Local)
     }
@@ -127,7 +218,7 @@ impl LocalRelay {
         Access {
             connect: Some(ConnectConfig {
                 enabled: true,
-                relay: self.relay.relay_url().clone(),
+                relay: RelayChoice::Own(self.relay.relay_url().clone()),
                 device_zone: TEST_DEVICE_ZONE.to_owned(),
             }),
             connect_network: Some(RelayNetwork {

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::key::PublicKey;
 
-pub const DEFAULT_RELAY_URL: &str = "https://relay.caudra.net";
 pub const DEFAULT_DEVICE_ZONE: &str = "d.caudra.net";
 pub const PATH_DEVICES: &str = "/v1/devices";
 pub const PATH_TUNNEL: &str = "/v1/tunnel";

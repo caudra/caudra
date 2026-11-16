@@ -7,12 +7,21 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use caudra_config::connect::LocationChoice;
+use serde::{Deserialize, Serialize};
 
 use super::{ConnectRefusal, ConnectStatus};
 use crate::routes::AppState;
 
 pub(crate) const CONNECT_PATH: &str = "/api/connect";
 pub(crate) const CONNECT_DISABLE_PATH: &str = "/api/connect/disable";
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectChange {
+    pub location: Option<LocationChoice>,
+    pub expected_device_id: Option<String>,
+}
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -26,8 +35,17 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<ConnectStatus> {
 
 /// `POST /api/connect`: starts connect, and answers once the tunnel is
 /// online, failed, or took too long.
-async fn enable(State(state): State<Arc<AppState>>) -> Response {
-    answer(state.connect.enable().await)
+async fn enable(
+    State(state): State<Arc<AppState>>,
+    change: Option<Json<ConnectChange>>,
+) -> Response {
+    let change = change.map(|Json(change)| change).unwrap_or_default();
+    answer(
+        state
+            .connect
+            .enable_at(change.location, change.expected_device_id)
+            .await,
+    )
 }
 
 /// `POST /api/connect/disable`: closes the tunnel and keeps the device.
@@ -59,13 +77,42 @@ mod tests {
     use std::fs;
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
+    use caudra_config::connect::{OWN_LOCATION_CONFLICT, RelayChoice};
+    use caudra_connect::location::EU_LOCATION_ID;
     use http::{Method, StatusCode};
+    use serde_json::json;
     use test_case::test_case;
 
     use super::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectStatus};
     use crate::connect::relay_tests::LocalRelay;
-    use crate::connect::{ConnectState, UNAVAILABLE};
+    use crate::connect::store::Store;
+    use crate::connect::{ConnectState, STALE_CONNECT, UNAVAILABLE};
     use crate::test_server::TestServer;
+
+    #[test_case("asia", StatusCode::UNPROCESSABLE_ENTITY; "unknown_location")]
+    #[test_case(EU_LOCATION_ID, StatusCode::BAD_REQUEST; "own_relay")]
+    fn location_changes_validate_before_writing(location: &str, expected: StatusCode) {
+        let relay = LocalRelay::start();
+        let mut access = relay.access();
+        access.connect.as_mut().unwrap().enabled = false;
+        let server = TestServer::start_with_access(access);
+        let reply = server.send(Method::POST, CONNECT_PATH, |request| {
+            request
+                .bearer_auth(server.server.secret().expose())
+                .json(&json!({"location": location}))
+        });
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(reply.body.trim(), OWN_LOCATION_CONFLICT);
+        }
+        assert!(
+            !server
+                .state_dir
+                .persistent_path()
+                .join(CONFIG_FILE)
+                .exists()
+        );
+    }
 
     #[test]
     fn status_says_connect_is_unavailable_while_the_experiment_is_off() {
@@ -81,6 +128,40 @@ mod tests {
         assert_eq!(status.host, None);
     }
 
+    #[test_case(true, Some("stale"); "stale_move")]
+    #[test_case(true, None; "unconfirmed_move")]
+    #[test_case(false, Some("stale"); "no_move")]
+    #[test_case(false, None; "old_bundle")]
+    fn enabling_checks_staleness_only_for_moves(moves: bool, expected: Option<&str>) {
+        let relay = LocalRelay::start();
+        let server = TestServer::start_with_access(relay.access());
+        relay.online(&server);
+        let before = relay.status(&server);
+        if moves {
+            let store = Store::new(server.state_dir.persistent_path());
+            let mut device = store.device().unwrap().unwrap();
+            device.relay.set_path("/old-relay");
+            store.save_device(&device).unwrap();
+        }
+        let reply = server.send(Method::POST, CONNECT_PATH, |request| {
+            request
+                .bearer_auth(server.server.secret().expose())
+                .json(&json!({"expected_device_id": expected}))
+        });
+        assert_eq!(
+            reply.status,
+            if moves {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            }
+        );
+        if moves {
+            assert_eq!(reply.body.trim(), STALE_CONNECT);
+        }
+        assert_eq!(relay.status(&server).device_id, before.device_id);
+    }
+
     #[test_case(Method::POST, CONNECT_PATH ; "enable")]
     #[test_case(Method::POST, CONNECT_DISABLE_PATH ; "disable")]
     #[test_case(Method::DELETE, CONNECT_PATH ; "forget")]
@@ -92,6 +173,21 @@ mod tests {
 
         assert_eq!(reply.status, StatusCode::CONFLICT);
         assert_eq!(reply.body, UNAVAILABLE);
+    }
+
+    #[test_case((); "forget_receipt")]
+    fn forget_reports_a_retirement_only_when_it_queued_one(_: ()) {
+        let relay = LocalRelay::start();
+        let server = TestServer::start_with_access(relay.access());
+        relay.online(&server);
+        for retired in [true, false] {
+            let reply = server.send(Method::DELETE, CONNECT_PATH, |request| {
+                request.bearer_auth(server.server.secret().expose())
+            });
+            assert_eq!(reply.status, StatusCode::OK);
+            let status: ConnectStatus = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(status.retirement_queued, retired);
+        }
     }
 
     #[test_case(true ; "enable")]
@@ -134,7 +230,11 @@ mod tests {
         config.enabled = false;
         let contents = format!(
             "version = {CONFIG_VERSION}\n[connect]\nenabled = false\nrelay = \"{}\"\ndevice_zone = \"{}\"\n",
-            config.relay, config.device_zone
+            match &config.relay {
+                RelayChoice::Own(url) => url.as_str(),
+                _ => "",
+            },
+            config.device_zone
         );
         let server = TestServer::start_with_access(access);
         let config_path = server.state_dir.persistent_path().join(CONFIG_FILE);

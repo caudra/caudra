@@ -5,10 +5,19 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const CONNECT_PATH = "/api/connect"
 export const CONNECT_DISABLE_PATH = `${CONNECT_PATH}/disable`
+export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
+export type LocationChoice = z.infer<typeof locationChoiceSchema>
+export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
 
 export const connectStatusSchema = z.object({
   state: z.enum(["unavailable", "off", "registering", "connecting", "online"]),
+  hosted: z.boolean(),
+  device_id: z.string().nullable(),
+  device_location: z.string().nullable(),
+  move_required: z.boolean(),
   relay: z.string().nullable(),
+  location: z.object({ id: z.string(), name: z.string() }).nullable(),
+  location_auto: z.boolean(),
   host: z.string().nullable(),
   certificate_valid_until: z.number().int().nonnegative().nullable(),
   tunnel_error: z.string().nullable(),
@@ -20,14 +29,16 @@ export type ConnectAction = "enable" | "disable" | "forget"
 
 export function connectApi(fetch: Fetch, storage: TokenStorage) {
   const send = signedIn(fetch, storage)
-  async function call(path: string, method: string) {
-    return connectStatusSchema.parse(await (await send(path, { method })).json())
+  async function call(path: string, method: string, location?: LocationChoice, expected_device_id?: string | null) {
+    const body = method === "POST" && path === CONNECT_PATH ? JSON.stringify(connectChangeSchema.parse({ location, expected_device_id })) : undefined
+    return connectStatusSchema.parse(await (await send(path, { method, body, ...(body ? { headers: { "Content-Type": "application/json" } } : {}) })).json())
   }
   return {
     status: () => call(CONNECT_PATH, "GET"),
-    change: (action: ConnectAction) => call(
+    change: (action: ConnectAction, location?: LocationChoice, expectedDeviceId?: string | null) => call(
       action === "disable" ? CONNECT_DISABLE_PATH : CONNECT_PATH,
-      action === "forget" ? "DELETE" : "POST"
+      action === "forget" ? "DELETE" : "POST",
+      location, expectedDeviceId
     ),
   }
 }

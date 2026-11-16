@@ -969,8 +969,9 @@ services = ["workbench", "terminal"]
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off |
-| `device_zone` | string | `d.caudra.net` | The DNS zone for device names. Set this to your relay's device zone when hosting your own relay |
-| `relay` | string | `https://relay.caudra.net` | The relay the tunnel dials, such as a relay you host yourself. It sees host names, addresses, timing, and volume, never content |
+| `device_zone` | string | `d.caudra.net` | The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net |
+| `location` | string | `auto` | The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address |
+| `relay` | string | unset | A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content |
 
 `caudra connect` makes a running `caudra serve` reachable from anywhere through a relay that sees only encrypted traffic. It is experimental and needs `connect = true` under [`[experimental]`](#experimental-features). `caudra connect` sets `enabled` and `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot put your server on the internet. The server reads it when it starts.
 

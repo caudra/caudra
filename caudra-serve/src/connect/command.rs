@@ -1,16 +1,20 @@
 //! What `caudra connect` asks the running server, and the lines it prints.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ConnectConfig;
+use caudra_config::connect::{LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use tokio::runtime::Builder;
 use url::Url;
 
-use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
-use super::{Connect, ConnectLink, ConnectState, ConnectStatus, RelayNetwork};
+use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectChange};
+use super::{
+    Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, RelayNetwork, UNAVAILABLE,
+};
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
 use crate::{ServeError, qr};
@@ -18,24 +22,37 @@ use crate::{ServeError, qr};
 /// Enabling waits for the tunnel on the server, which answers within its
 /// own wait.
 const ENABLE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Forgetting waits for the relay to revoke the device.
-const FORGET_TIMEOUT: Duration = Duration::from_secs(40);
 const SIGN_IN_LINE: &str =
     "Open this link on another device to sign it in, once, within 5 minutes:";
 const LINK_LINE: &str =
     "Run this command where another Caudra process runs to link it, once, within 5 minutes:";
 const LINK_COMMAND: &str = "caudra link";
 const DISABLED_LINE: &str = "caudra connect is off. The device keeps its name and certificate, and caudra connect turns it on again.";
-const FORGOTTEN_LINE: &str =
-    "The relay revoked this device, and its keys and certificates are gone.";
+const FORGOTTEN_LINE: &str = "This device is forgotten. Its relay registration was revoked.";
+const NO_REGISTRATION_LINE: &str = "This device is forgotten. No relay registration was kept.";
+const RETIRING_LINE: &str = "This device is forgotten locally. Revocation is pending and caudra serve will retry it, even while connect is off.";
+const MOVE_CONSEQUENCES: &str = "The relay assigns the new name after registration. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working.";
+const AUTO_DESTINATION: &str = "<closest-location>";
 
 /// Turns connect on in the running server, and answers its status, a link
 /// that signs a browser in once the browser address has its certificate,
 /// with its QR code when `qr_codes`, and a command that links a node.
-pub fn connect_enable(running: &Running, qr_codes: bool) -> Result<String, ServeError> {
+pub fn connect_enable(
+    running: &Running,
+    qr_codes: bool,
+    location: Option<LocationChoice>,
+    expected_device_id: Option<String>,
+) -> Result<String, ServeError> {
     let client = Client::new()?;
     let status = client
-        .connect(&running.record, Method::POST, CONNECT_PATH, ENABLE_TIMEOUT)
+        .connect_change(
+            &running.record,
+            &ConnectChange {
+                location,
+                expected_device_id,
+            },
+            ENABLE_TIMEOUT,
+        )
         .map_err(refused)?;
     let mut lines = status_lines(&status);
     let reply = client.login_code(&running.record, REQUEST_TIMEOUT)?;
@@ -66,6 +83,95 @@ pub fn connect_enable(running: &Running, qr_codes: bool) -> Result<String, Serve
     Ok(lines)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConnectPreview {
+    pub device_id: Option<String>,
+    pub message: Option<String>,
+}
+
+pub fn connect_location_change(
+    running: Option<&Running>,
+    state: &Path,
+    config: ConnectConfig,
+    location: Option<&LocationChoice>,
+) -> Result<ConnectPreview, ServeError> {
+    let zone = config.device_zone.clone();
+    let own = match &config.relay {
+        RelayChoice::Own(relay) => Some(relay.clone()),
+        _ => None,
+    };
+    let status = match running {
+        Some(running) => {
+            Client::new()?.connect(&running.record, Method::GET, CONNECT_PATH, REQUEST_TIMEOUT)?
+        }
+        None => Connect::new(Some(config), RelayNetwork::from_env(), state, None).status(),
+    };
+    if !status.hosted && location.is_some_and(|location| *location != LocationChoice::Auto) {
+        return Err(ServeError::ConnectRefused {
+            reason: OWN_LOCATION_CONFLICT.to_owned(),
+        });
+    }
+    let mut preview = ConnectPreview {
+        device_id: status.device_id.clone(),
+        message: None,
+    };
+    if status.host.is_none() && status.device_id.is_none() {
+        return Ok(preview);
+    }
+    let moves = if status.hosted
+        && let Some(location) = location
+    {
+        !status
+            .device_location
+            .as_ref()
+            .is_some_and(|id| *location == LocationChoice::Auto || id == location.as_str())
+    } else {
+        status.move_required
+    };
+    if !moves {
+        return Ok(preview);
+    }
+    let current = status.host.map_or_else(
+        || {
+            format!(
+                "the pending registration at {}",
+                status.relay.as_deref().unwrap_or_default()
+            )
+        },
+        |host| format!("https://{host}"),
+    );
+    let effective = location.map(LocationChoice::as_str).unwrap_or_else(|| {
+        if status.location_auto {
+            AUTO_DESTINATION
+        } else {
+            status
+                .location
+                .as_ref()
+                .map_or(AUTO_DESTINATION, |location| location.id.as_str())
+        }
+    });
+    let destination = if status.hosted {
+        let location = if effective == LocationChoice::Auto.as_str() {
+            AUTO_DESTINATION
+        } else {
+            effective
+        };
+        format!("https://<new-name>.{location}.{zone}")
+    } else {
+        format!(
+            "https://<new-name>.{zone} through {}",
+            own.map_or_else(
+                || status.relay.unwrap_or_default(),
+                |relay| relay.to_string()
+            )
+        )
+    };
+    preview.message = Some(format!(
+        "Move from {current} to {destination}?\n{MOVE_CONSEQUENCES}"
+    ));
+    Ok(preview)
+}
+
 /// What `caudra connect status` prints for the running server.
 pub fn connect_status(running: &Running) -> Result<String, ServeError> {
     Client::new()?
@@ -87,8 +193,7 @@ pub fn connect_disable(running: &Running) -> Result<String, ServeError> {
         .map_err(refused)
 }
 
-/// Revokes the device through the running server, or with none running,
-/// from here over the state in `state` with `config`'s relay.
+/// Retires the device through the server, or locally with one revocation attempt.
 pub fn connect_forget(
     running: Option<&Running>,
     state: &Path,
@@ -100,17 +205,60 @@ pub fn connect_forget(
                 &running.record,
                 Method::DELETE,
                 CONNECT_PATH,
-                FORGET_TIMEOUT,
+                REQUEST_TIMEOUT,
             )
-            .map(|_| FORGOTTEN_LINE.to_owned())
+            .map(|status| {
+                if status.retirement_queued {
+                    RETIRING_LINE
+                } else {
+                    NO_REGISTRATION_LINE
+                }
+                .to_owned()
+            })
             .map_err(refused);
     }
     let connect = Connect::new(Some(config), RelayNetwork::from_env(), state, None);
     Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(connect.forget())
-        .map(|_| FORGOTTEN_LINE.to_owned())
+        .block_on(async {
+            let id = connect.status().device_id;
+            let queued = connect.forget().await?.retirement_queued;
+            if !queued {
+                return Ok((false, false));
+            }
+            let control = Arc::clone(&connect.control).lock_owned().await;
+            let (control, retiring) = connect
+                .store_work(control, move |store| {
+                    Ok(store
+                        .retirements()?
+                        .into_iter()
+                        .find(|device| Some(&device.id) == id.as_ref()))
+                })
+                .await?;
+            drop(control);
+            let pending = match retiring {
+                Some(mut device) => match connect.retry_retirement(&mut device).await {
+                    Ok(()) => false,
+                    Err(error) => {
+                        connect.store.warn_retirement(&device.path, &error);
+                        true
+                    }
+                },
+                None => true,
+            };
+            Ok::<_, ConnectRefusal>((true, pending))
+        })
+        .map(|(registered, pending)| {
+            if pending {
+                RETIRING_LINE
+            } else if registered {
+                FORGOTTEN_LINE
+            } else {
+                NO_REGISTRATION_LINE
+            }
+            .to_owned()
+        })
         .map_err(|refusal| ServeError::ConnectRefused {
             reason: refusal.to_string(),
         })
@@ -130,12 +278,20 @@ fn status_lines(status: &ConnectStatus) -> String {
         })
         .unwrap_or_default();
     let mut lines = match status.state {
-        ConnectState::Unavailable => super::UNAVAILABLE.trim_end().to_owned(),
+        ConnectState::Unavailable => UNAVAILABLE.trim_end().to_owned(),
         ConnectState::Off => "caudra connect is off.".to_owned(),
         ConnectState::Registering => format!("caudra connect is registering with {relay}."),
         ConnectState::Connecting => format!("caudra connect is dialling {relay} for {address}."),
         ConnectState::Online => format!("caudra connect is online at {address}."),
     };
+    if let Some(location) = &status.location {
+        let selected = if status.location_auto {
+            " (chosen automatically)"
+        } else {
+            ""
+        };
+        lines.push_str(&format!("\nLocation: {}{selected}.", location.name));
+    }
     if status.host.is_some() {
         match status
             .certificate_valid_until
@@ -169,31 +325,176 @@ fn refused(error: ServeError) -> ServeError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
     use std::sync::Arc;
+    use std::thread;
 
     use axum::Router;
+    use caudra_config::ConnectConfig;
     use caudra_config::config_file::{CONFIG_FILE, load_global_config};
-    use caudra_config::connect::set_connect_enabled;
+    use caudra_config::connect::{
+        LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice, set_connect_enabled,
+    };
+    use caudra_connect::api::DEFAULT_DEVICE_ZONE;
+    use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS};
     use test_case::test_case;
     use tokio::runtime::Builder;
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE, RelayNetwork, connect_forget,
+        AUTO_DESTINATION, Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE, MOVE_CONSEQUENCES,
+        NO_REGISTRATION_LINE, RETIRING_LINE, RelayNetwork, connect_forget, connect_location_change,
         status_lines,
     };
-    use crate::connect::store::private_state;
+    use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
     const VALID_UNTIL: u64 = 1_806_537_600_000;
     const CERTIFICATE_LINE: &str = "Its certificate is valid until 2027-04-01T00:00:00Z.";
     const WAITING_LINE: &str = "Browsers wait for its certificate.";
+    const DEVICE_NAME: &str = "quiet-otter-7f3k";
+    const LOOPBACK: &str = "127.0.0.1:0";
+    const UNAVAILABLE_RESPONSE: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    const REVOKED_RESPONSE: &[u8] =
+        b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    #[test_case((); "unrelated_retirement")]
+    fn offline_forget_does_not_claim_to_revoke_an_unrelated_retirement(_: ()) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        store
+            .save_registration(Some(&PendingRegistration {
+                relay: RELAY.parse().unwrap(),
+                location: None,
+                sent: false,
+            }))
+            .unwrap();
+        store.retire(0).unwrap();
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Hosted(LocationChoice::Auto),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        assert_eq!(
+            connect_forget(None, state.path(), config).unwrap(),
+            NO_REGISTRATION_LINE
+        );
+        assert_eq!(store.retirements().unwrap().len(), 1);
+    }
+
+    #[test_case(None, LocationChoice::Us, false; "new_device")]
+    #[test_case(Some(EU_LOCATION_ID), LocationChoice::Eu, false; "same_location")]
+    #[test_case(Some(EU_LOCATION_ID), LocationChoice::Auto, false; "auto_keeps_location")]
+    #[test_case(Some(EU_LOCATION_ID), LocationChoice::Us, true; "different_location")]
+    #[test_case(Some("legacy"), LocationChoice::Auto, true; "legacy_moves_to_auto")]
+    fn offline_location_change_previews_only_moves(
+        kept: Option<&str>,
+        choice: LocationChoice,
+        moves: bool,
+    ) {
+        let state = private_state();
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Hosted(LocationChoice::Auto),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        let host = kept.map(|id| {
+            let location = HOSTED_LOCATIONS.iter().find(|location| location.id == id);
+            let device = StoredDevice {
+                id: DEVICE_NAME.into(),
+                name: DEVICE_NAME.into(),
+                host: location.map_or_else(
+                    || HOST.into(),
+                    |location| format!("{DEVICE_NAME}.{}.{DEFAULT_DEVICE_ZONE}", location.id),
+                ),
+                relay: location
+                    .map_or(RELAY, |location| location.relay.as_ref())
+                    .parse()
+                    .unwrap(),
+                location: location.map(|location| location.id.into()),
+            };
+            Store::new(state.path()).save_device(&device).unwrap();
+            device.host
+        });
+        let preview = connect_location_change(None, state.path(), config, Some(&choice)).unwrap();
+        assert_eq!(preview.message.is_some(), moves);
+        if let Some(preview) = preview.message {
+            assert!(preview.contains(&host.unwrap()));
+            assert!(preview.contains(MOVE_CONSEQUENCES));
+            assert!(preview.contains(if choice == LocationChoice::Auto {
+                AUTO_DESTINATION
+            } else {
+                choice.as_str()
+            }));
+        }
+    }
+
+    #[test_case(LocationChoice::Auto, false; "own_auto")]
+    #[test_case(LocationChoice::Eu, true; "own_rejects_europe")]
+    fn own_relay_location_change(choice: LocationChoice, refused: bool) {
+        let state = private_state();
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Own(RELAY.parse().unwrap()),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        let result = connect_location_change(None, state.path(), config, Some(&choice));
+        if refused {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(OWN_LOCATION_CONFLICT)
+            );
+        } else {
+            assert_eq!(result.unwrap().message, None);
+        }
+    }
+
+    #[test_case(LocationChoice::Auto, false; "fitting_pending")]
+    #[test_case(LocationChoice::Us, true; "moving_pending")]
+    fn pending_registration_preview_requires_confirmation_only_for_moves(
+        choice: LocationChoice,
+        moves: bool,
+    ) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let key = store.device_key().unwrap();
+        store
+            .save_registration(Some(&PendingRegistration {
+                sent: true,
+                relay: HOSTED_LOCATIONS[0].relay.parse().unwrap(),
+                location: Some(EU_LOCATION_ID.into()),
+            }))
+            .unwrap();
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Hosted(LocationChoice::Auto),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        let preview = connect_location_change(None, state.path(), config, Some(&choice)).unwrap();
+        assert_eq!(preview.device_id, Some(key.device_id()));
+        assert_eq!(preview.message.is_some(), moves);
+        if let Some(message) = preview.message {
+            assert!(message.contains(HOSTED_LOCATIONS[0].relay.as_ref()));
+            assert!(message.contains(MOVE_CONSEQUENCES));
+        }
+    }
 
     fn status(state: ConnectState, until: Option<u64>) -> ConnectStatus {
         ConnectStatus {
             state,
+            retirement_queued: false,
+            hosted: false,
+            device_id: None,
+            device_location: None,
+            move_required: false,
             relay: Some(RELAY.to_owned()),
+            location: None,
+            location_auto: false,
             host: Some(HOST.to_owned()),
             certificate_valid_until: until,
             tunnel_error: None,
@@ -215,9 +516,63 @@ mod tests {
         assert!(lines.contains(certificate), "{lines}");
     }
 
-    #[test]
-    fn offline_forget_disables_connect_before_the_next_server_starts() {
+    #[test_case(false, false, false; "no_registration")]
+    #[test_case(true, false, false; "relay_unavailable")]
+    #[test_case(true, true, false; "relay_confirmed")]
+    #[test_case(true, true, true; "relay_confirmed_with_unrelated_retirement")]
+    fn offline_forget_disables_connect_before_the_next_server_starts(
+        registered: bool,
+        revoked: bool,
+        unrelated: bool,
+    ) {
         let state = private_state();
+        let store = Store::new(state.path());
+        if unrelated {
+            store
+                .save_registration(Some(&PendingRegistration {
+                    relay: RELAY.parse().unwrap(),
+                    location: None,
+                    sent: false,
+                }))
+                .unwrap();
+            store.retire(0).unwrap();
+        }
+        let request = registered.then(|| {
+            let listener = TcpListener::bind(LOOPBACK).unwrap();
+            let key = store.device_key().unwrap();
+            store
+                .save_device(&StoredDevice {
+                    id: key.device_id(),
+                    name: DEVICE_NAME.into(),
+                    host: HOST.into(),
+                    relay: format!("http://{}", listener.local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                    location: None,
+                })
+                .unwrap();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("DELETE "));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(if revoked {
+                        REVOKED_RESPONSE
+                    } else {
+                        UNAVAILABLE_RESPONSE
+                    })
+                    .unwrap();
+            })
+        });
         let config_path = state.path().join(CONFIG_FILE);
         set_connect_enabled(&config_path, true).unwrap();
         let load = || {
@@ -231,7 +586,20 @@ mod tests {
         assert!(load().enabled);
         assert_eq!(
             connect_forget(None, state.path(), load()).unwrap(),
-            FORGOTTEN_LINE
+            if registered && !revoked {
+                RETIRING_LINE
+            } else if revoked {
+                FORGOTTEN_LINE
+            } else {
+                NO_REGISTRATION_LINE
+            }
+        );
+        if let Some(request) = request {
+            request.join().unwrap();
+        }
+        assert_eq!(
+            store.retirements().unwrap().len(),
+            usize::from(registered && !revoked) + usize::from(unrelated)
         );
         let saved = load();
         assert!(!saved.enabled);

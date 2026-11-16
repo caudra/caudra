@@ -731,7 +731,11 @@ pub fn dispatch(
         Some(Command::Link { action, url, label }) => {
             return link::run(action, url, label.as_deref()).map(Finish::Exit);
         }
-        Some(Command::Connect { action }) => return connect::run(action, &cli).map(Finish::Exit),
+        Some(Command::Connect {
+            action,
+            location,
+            yes,
+        }) => return connect::run(action, location, yes, &cli).map(Finish::Exit),
         Some(Command::Tools {
             enabled_only,
             json,

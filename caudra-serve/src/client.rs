@@ -27,6 +27,7 @@ use tokio::time;
 
 use crate::auth::LOCALHOST;
 use crate::connect::ConnectStatus;
+use crate::connect::api::{CONNECT_PATH, ConnectChange};
 use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
 use crate::node::SELF_PREFIX;
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
@@ -153,6 +154,23 @@ impl Client {
             method,
             path,
             Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub(crate) fn connect_change(
+        &self,
+        record: &ServeRecord,
+        change: &ConnectChange,
+        timeout: Duration,
+    ) -> Result<ConnectStatus, ServeError> {
+        let body = serde_json::to_vec(change).map_err(failed(record))?;
+        let reply = self.post(
+            record,
+            CONNECT_PATH,
+            Body::from(body),
             MAX_REPLY_BYTES,
             timeout,
         )?;

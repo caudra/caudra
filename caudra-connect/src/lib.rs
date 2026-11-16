@@ -1,6 +1,7 @@
 pub mod api;
 pub mod client;
 pub mod key;
+pub mod location;
 mod mux;
 pub mod relay_side;
 pub mod signing;
