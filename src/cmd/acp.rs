@@ -25,7 +25,7 @@ use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_providers::provider::available_model_specs;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
@@ -90,7 +90,7 @@ impl HostLua for SessionLua {
         Box::pin(async move { Ok(lua.click_buffer(buffer_id, row).await) })
     }
 
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId> {
         match self.forks.get() {
             Some(forks) => forks.run(fork),
             None => Box::pin(ready(Err(format!(

@@ -1,7 +1,7 @@
 import type { z } from "zod"
 
 import type { Subagent } from "@/chat/types"
-import { PREFIX_SEPARATOR, prefixedLegacyId } from "@/lib/typeid"
+import { currentTaskId, PREFIX_SEPARATOR, prefixedLegacyId } from "@/lib/typeid"
 import type {
   taskBackgroundResultSchema,
   taskGuideResultSchema,
@@ -33,7 +33,6 @@ export const REPLACE = "Replace…"
 export const REPLACE_CURRENT = "Replace current turn"
 export const ACTIVE_STATES = new Set(["queued", "running"])
 const WORKFLOW_SELECTION = "workflow:"
-const TASK_PREFIX = "tsk"
 const INVOCATION_PREFIX = "inv"
 const RUN_PREFIX = "run"
 const SETTLED_STATES: Partial<Record<Subagent["state"], string>> = {
@@ -96,7 +95,7 @@ export function selectsTask(task: Pick<Task, "task_id" | "invocation_id">, selec
   return (
     task.task_id === selection ||
     task.invocation_id === selection ||
-    task.task_id === `${TASK_PREFIX}${PREFIX_SEPARATOR}${selection}` ||
+    task.task_id === currentTaskId(selection) ||
     task.invocation_id === prefixedLegacyId(INVOCATION_PREFIX, selection)
   )
 }

@@ -21,12 +21,12 @@ use tracing::warn;
 
 use crate::autopilot::StoredAutopilot;
 use crate::goal_log::StoredGoalCursor;
-use crate::id::{CaudraId, ItemId, MessageId};
+use crate::id::OutputId;
+use crate::id::{ItemId, MessageId, SessionId};
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
-use crate::tool_outputs::ToolOutputId;
 use crate::turn_totals::TurnTotals;
 use crate::usage_ledger::LedgerPurpose;
 use crate::workspace_binding::StoredWorkspaceBinding;
@@ -106,7 +106,7 @@ pub fn next_epoch() -> u64 {
 /// Records that the user opened `id`, which counts as activity for retention.
 /// Separate from loading: startup recovery scans and retitling load sessions
 /// nobody opened.
-pub fn mark_opened(id: CaudraId, dir: &StateDir) -> Result<(), SessionError> {
+pub fn mark_opened(id: SessionId, dir: &StateDir) -> Result<(), SessionError> {
     SessionDatabase::open(dir)?.mark_opened(id)
 }
 
@@ -118,8 +118,8 @@ pub enum SessionError {
     VersionMismatch { found: u32, expected: u32 },
     #[error("session ID mismatch: log owns {log_id}, got {given_id}")]
     IdMismatch {
-        log_id: CaudraId,
-        given_id: CaudraId,
+        log_id: SessionId,
+        given_id: SessionId,
     },
     #[error(transparent)]
     Sqlite(#[from] SqliteError),
@@ -166,15 +166,15 @@ pub enum SessionError {
     )]
     RuntimeMigrationRequired { found: i64, supported: i64 },
     #[error("session {id} already exists")]
-    AlreadyExists { id: CaudraId },
+    AlreadyExists { id: SessionId },
     #[error("session {id} is already open in another Caudra instance")]
-    SessionInUse { id: CaudraId },
+    SessionInUse { id: SessionId },
     /// A process that stopped responding may keep the lock every session
     /// lease takes for as long as it lives.
     #[error("another process kept the session lease lock for {within:?}; try again shortly")]
     LeaseLockBusy { within: Duration },
     #[error("session {id} has active or undelivered background tasks")]
-    BackgroundTasksPending { id: CaudraId },
+    BackgroundTasksPending { id: SessionId },
     #[error(
         "child invocation {invocation_id} is already checkpointed for a different task than {task_id}"
     )]
@@ -186,7 +186,7 @@ pub enum SessionError {
         "session {id} was modified concurrently: expected write version {expected}, found {actual}"
     )]
     ConcurrentSessionWriter {
-        id: CaudraId,
+        id: SessionId,
         expected: i64,
         actual: i64,
     },
@@ -218,7 +218,7 @@ pub enum SessionError {
          large tool outputs, snapshots and rewind archives"
     )]
     LoadBudgetExceeded {
-        id: CaudraId,
+        id: SessionId,
         logical_bytes: usize,
         maximum: usize,
     },
@@ -231,7 +231,7 @@ pub enum SessionError {
     #[error("session relocation selection changed; refresh the confirmation")]
     RelocationSelectionChanged,
     #[error("cannot relocate session {id}: {reason}")]
-    RelocationBlocked { id: CaudraId, reason: &'static str },
+    RelocationBlocked { id: SessionId, reason: &'static str },
     #[error("session relocation requires an absolute local destination directory")]
     InvalidRelocationDestination,
     #[error("project usage relocation requires an absolute local source directory")]
@@ -799,7 +799,7 @@ impl<M> Default for HistorySnapshot<M> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session<M, U, T> {
     pub version: u32,
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub model: String,
@@ -892,8 +892,8 @@ struct RewriteStamps {
 
 #[derive(Debug, PartialEq, Eq)]
 struct ForkedOutputs {
-    source: CaudraId,
-    ids: Vec<ToolOutputId>,
+    source: SessionId,
+    ids: Vec<OutputId>,
 }
 
 impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
@@ -943,7 +943,7 @@ fn new_write_version() -> Arc<AtomicI64> {
 
 #[derive(Serialize)]
 pub struct SessionSummary {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub updated_at: u64,
 }
@@ -972,7 +972,7 @@ pub enum Pin {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLocation {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub updated_at: u64,
@@ -983,7 +983,7 @@ pub struct SessionLocation {
 /// their order, then the rest newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionListing {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub model: String,
@@ -1010,7 +1010,7 @@ impl SessionListing {
 pub struct ListingKey {
     pub pin_order: Option<i64>,
     pub updated_at: u64,
-    pub id: CaudraId,
+    pub id: SessionId,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1018,7 +1018,7 @@ pub struct ListingKey {
 pub struct InvalidListingCursor(String);
 
 impl ListingKey {
-    fn order(&self) -> (bool, i64, Reverse<u64>, Reverse<CaudraId>) {
+    fn order(&self) -> (bool, i64, Reverse<u64>, Reverse<SessionId>) {
         (
             self.pin_order.is_none(),
             self.pin_order.unwrap_or_default(),
@@ -1308,7 +1308,7 @@ enum LogRecord<M, U, T> {
     #[serde(rename = "header")]
     Header {
         v: u32,
-        id: CaudraId,
+        id: SessionId,
         model: String,
         cwd: String,
         created_at: u64,
@@ -1505,7 +1505,7 @@ where
         let now = now_epoch();
         Self {
             version: SESSION_VERSION,
-            id: CaudraId::generate(),
+            id: SessionId::generate(),
             title: DEFAULT_TITLE.into(),
             cwd: cwd.into(),
             model: model.into(),
@@ -1802,7 +1802,7 @@ where
     /// Has the save that first stores this session copy `ids` from `source`'s
     /// saved outputs in its own transaction, so a fork never exists without
     /// the outputs its history references.
-    pub fn copy_saved_outputs_from(&mut self, source: CaudraId, ids: Vec<ToolOutputId>) {
+    pub fn copy_saved_outputs_from(&mut self, source: SessionId, ids: Vec<OutputId>) {
         self.forked_outputs = (!ids.is_empty()).then(|| Arc::new(ForkedOutputs { source, ids }));
     }
 
@@ -2132,7 +2132,7 @@ where
         Ok(())
     }
 
-    pub fn load(id: CaudraId, dir: &StateDir) -> Result<Self, SessionError> {
+    pub fn load(id: SessionId, dir: &StateDir) -> Result<Self, SessionError> {
         SessionDatabase::open(dir)?.load(id)
     }
 
@@ -2182,12 +2182,12 @@ where
         }
     }
 
-    pub fn delete(id: CaudraId, dir: &StateDir) -> Result<(), SessionError> {
+    pub fn delete(id: SessionId, dir: &StateDir) -> Result<(), SessionError> {
         Self::delete_with_version(id, dir, None)
     }
 
     pub fn delete_with_version(
-        id: CaudraId,
+        id: SessionId,
         dir: &StateDir,
         expected_write_version: Option<i64>,
     ) -> Result<(), SessionError> {
@@ -2199,7 +2199,7 @@ where
     }
 
     pub fn delete_for_recreation(
-        id: CaudraId,
+        id: SessionId,
         dir: &StateDir,
         expected_write_version: Option<i64>,
     ) -> Result<SessionRecreation, SessionError> {
@@ -2207,7 +2207,7 @@ where
     }
 
     fn delete_impl(
-        id: CaudraId,
+        id: SessionId,
         dir: &StateDir,
         expected_write_version: Option<i64>,
     ) -> Result<SessionRecreation, SessionError> {
@@ -2239,7 +2239,7 @@ mod tests {
         TitleSource, UnrecordedCall,
     };
     use crate::StateDir;
-    use crate::id::{CaudraId, ItemId, MessageId};
+    use crate::id::{ItemId, MessageId, SessionId};
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::fs;
@@ -3426,14 +3426,14 @@ mod tests {
         assert!(loaded.subagent_messages().is_empty());
     }
 
-    fn archive_dir_for(dir: &StateDir, id: CaudraId) -> PathBuf {
+    fn archive_dir_for(dir: &StateDir, id: SessionId) -> PathBuf {
         dir.path()
             .join(SESSIONS_DIR)
             .join(ARCHIVE_DIR)
             .join(id.to_string())
     }
 
-    fn archive_paths(dir: &StateDir, id: CaudraId) -> Vec<PathBuf> {
+    fn archive_paths(dir: &StateDir, id: SessionId) -> Vec<PathBuf> {
         let mut paths = fs::read_dir(archive_dir_for(dir, id))
             .unwrap()
             .flatten()
@@ -3623,7 +3623,7 @@ mod tests {
     #[test]
     fn load_nonexistent_returns_not_found() {
         let (_temp, state_dir) = state_dir();
-        let err = TestSession::load(CaudraId::generate(), &state_dir).unwrap_err();
+        let err = TestSession::load(SessionId::generate(), &state_dir).unwrap_err();
         assert!(matches!(
             err,
             SessionError::Storage(StorageError::NotFound(_))
@@ -3777,7 +3777,7 @@ mod tests {
     #[test]
     fn delete_nonexistent_returns_not_found() {
         let (_temp, state_dir) = state_dir();
-        let err = TestSession::delete(CaudraId::generate(), &state_dir).unwrap_err();
+        let err = TestSession::delete(SessionId::generate(), &state_dir).unwrap_err();
         assert!(matches!(
             err,
             SessionError::Storage(StorageError::NotFound(_))
@@ -3928,7 +3928,7 @@ mod tests {
         *cursor = Some(database.save(session, cursor.as_ref()).unwrap());
     }
 
-    fn load_from(database: &SessionDatabase, id: CaudraId) -> TestSession {
+    fn load_from(database: &SessionDatabase, id: SessionId) -> TestSession {
         database.load(id).unwrap()
     }
 

@@ -11,7 +11,7 @@ import { childReads, delegatedAt, reduceChildren } from "./session"
 import { cardKind } from "./vendor/links"
 
 const PARENT = "parent"
-const CHILD = "find-the-callers"
+const CHILD = "tsk_find-the-callers"
 const OTHER = "map-the-callees"
 const DELEGATING_CALL = "delegate"
 const SNAPSHOT = "snapshot-1"

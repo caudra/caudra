@@ -17,7 +17,7 @@ use caudra_agent::worktree::{
     counterpart, label,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionRelocation};
 use caudra_terminal_host::HostError;
 use caudra_terminal_host::resume::resume_command_line;
@@ -214,7 +214,7 @@ fn create(
 
 /// A session moving into a new worktree that the host opened a pane for.
 struct HandOff<'a> {
-    id: CaudraId,
+    id: SessionId,
     relocation: &'a SessionRelocation,
     opened: &'a Opened,
     /// What the new pane is labelled, the worktree's branch.
@@ -425,7 +425,7 @@ struct Leaving<'a> {
 
 /// A session to resume in a tab of its own.
 struct Resuming {
-    id: CaudraId,
+    id: SessionId,
     title: String,
     cwd: PathBuf,
 }
@@ -440,7 +440,7 @@ impl Leaving<'_> {
         self,
         tabs: Vec<SessionTab>,
         focused: usize,
-        working: &[CaudraId],
+        working: &[SessionId],
         storage: &StateDir,
         mut notes: Vec<String>,
     ) -> Executed {
@@ -514,7 +514,12 @@ impl Leaving<'_> {
 
     /// The sessions of `tabs` in the order their tabs open, the focused one
     /// last, each where it works once the move is done.
-    fn resuming(&self, tabs: &[SessionTab], focused: usize, working: &[CaudraId]) -> Vec<Resuming> {
+    fn resuming(
+        &self,
+        tabs: &[SessionTab],
+        focused: usize,
+        working: &[SessionId],
+    ) -> Vec<Resuming> {
         let mut ordered: Vec<_> = tabs.iter().collect();
         if focused < ordered.len() {
             let tab = ordered.remove(focused);
@@ -590,7 +595,7 @@ fn remove_checkout(
 /// since every checkout of a repository shares its project state.
 fn relocation(
     storage: &StateDir,
-    ids: &[CaudraId],
+    ids: &[SessionId],
     destination: &Path,
 ) -> Result<SessionRelocation> {
     let inventory = SessionDatabase::open_state(storage)?.local_session_locations()?;
@@ -653,7 +658,7 @@ mod tests {
         checkout_path,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
     use caudra_terminal_host::resume::resume_command_line;
     use caudra_terminal_host::workspaces::{HostLocation, HostPane, Opened, Workspaces};
@@ -814,7 +819,7 @@ esac"#;
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         }
 
-        fn stored_cwd(&self, id: CaudraId) -> String {
+        fn stored_cwd(&self, id: SessionId) -> String {
             SessionDatabase::open_state(&self.storage)
                 .unwrap()
                 .local_session_cwd(id)
@@ -862,7 +867,7 @@ esac"#;
             &self,
             tabs: Vec<SessionTab>,
             focused: usize,
-            moved: CaudraId,
+            moved: SessionId,
             outcome: &str,
         ) -> (Executed, PathBuf) {
             let worktree = self.worktree();
@@ -907,7 +912,7 @@ esac"#;
         );
     }
 
-    fn ids(tabs: &[SessionTab]) -> Vec<CaudraId> {
+    fn ids(tabs: &[SessionTab]) -> Vec<SessionId> {
         tabs.iter().map(|tab| tab.session.id).collect()
     }
 

@@ -992,7 +992,7 @@ mod tests {
     use caudra_agent::tools::native;
     use caudra_storage::StateDir;
     use caudra_storage::backups::BACKUPS_DIR;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{RuleId, SessionId};
     use caudra_storage::permission_state::{
         PermissionResourceSelector, PermissionReviewSource, PermissionRuleRecord,
         RawPermissionSession, RawPermissionSnapshot, read_inventory, read_repair_record,
@@ -1029,7 +1029,7 @@ mod tests {
         } else {
             json!({"constraint": "exact", "digest": canonical_json_sha256(input)})
         };
-        json!({"id": CaudraId::generate().to_string(), "created_at": 1,
+        json!({"id": RuleId::generate().to_string(), "created_at": 1,
             "rule": {"subject": {"kind": "native", "owner": "workcell", "contract": "file.read.v1"},
                 "executor": "native", "resources": [{"kind": {"kind": "file"}, "selector": {"match": "digest", "digest": canonical_json_sha256(&json!(PATH))}, "access": "read"}],
                 "arguments": arguments, "lifetime": "global", "effect": "deny"},
@@ -1424,7 +1424,7 @@ mod tests {
         let mut second = raw.clone();
         second["review"]["source"] = json!("unavailable");
         let session = |record: Value| RawPermissionSession {
-            id: CaudraId::generate(),
+            id: SessionId::generate(),
             write_version: 0,
             cwd: CWD.into(),
             metadata: json!({"structured_permission_rules": [record], "unknown": true}).to_string(),

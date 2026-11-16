@@ -183,7 +183,7 @@ mod tests {
     use caudra_agent::native::{
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use crossterm::event::KeyCode;
     use test_case::test_case;
 
@@ -196,7 +196,7 @@ mod tests {
     const LAPTOP_LABEL: &str = "laptop";
     const TITLE: &str = "Fix the parser";
 
-    fn directory(hub: CaudraId, laptop: CaudraId) -> WireDirectory {
+    fn directory(hub: SessionId, laptop: SessionId) -> WireDirectory {
         WireDirectory {
             nodes: vec![
                 WireDirectoryNode {
@@ -234,7 +234,7 @@ mod tests {
     #[test_case(&[], HUB, 0 ; "the_first_row_is_the_first_nodes_session")]
     #[test_case(&[KeyCode::Down], LAPTOP, 1 ; "the_next_row_is_the_next_nodes_session")]
     fn choosing_a_row_answers_its_sessions_address(keys: &[KeyCode], node: &str, row: usize) {
-        let sessions = [CaudraId::generate(), CaudraId::generate()];
+        let sessions = [SessionId::generate(), SessionId::generate()];
         let mut picker = AttachPicker::new();
         picker.open(&directory(sessions[0], sessions[1]));
 
@@ -253,9 +253,9 @@ mod tests {
     #[test_case(LAPTOP_LABEL ; "by_its_nodes_label")]
     #[test_case(UNTITLED ; "by_its_title")]
     fn typing_finds_a_session(typed: &str) {
-        let laptop = CaudraId::generate();
+        let laptop = SessionId::generate();
         let mut picker = AttachPicker::new();
-        picker.open(&directory(CaudraId::generate(), laptop));
+        picker.open(&directory(SessionId::generate(), laptop));
 
         picker.handle_text(typed, false);
 

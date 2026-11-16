@@ -591,7 +591,7 @@ mod tests {
             event.tool = Arc::from(tool);
             smol::block_on(limit_named(&mut event, &ctx, producer));
             let reference = event.output_ref.unwrap();
-            assert_eq!(reference.id.as_str(), format!("{expected}{suffix}"));
+            assert_eq!(reference.id.body(), format!("{expected}{suffix}"));
             assert_eq!(store.load_text(session.id(), reference.id).unwrap(), text);
         }
     }

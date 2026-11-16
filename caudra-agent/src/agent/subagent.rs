@@ -28,7 +28,7 @@ use caudra_providers::{
 use caudra_storage::{
     background::JobOwner,
     decision_log::DecisionEffect,
-    id::CaudraId,
+    id::SessionId,
     sessions::{RuntimeRetry, SessionDatabase},
     thinking::StoredThinking,
     tool_outputs::ToolOutputStore,
@@ -1566,14 +1566,14 @@ impl Identity {
 /// Roots a subagent launched from outside any tool call, such as a plugin
 /// session or a `call_tool` bridge.
 pub fn generated_session_id() -> String {
-    format!("session-{}", CaudraId::generate())
+    format!("session-{}", SessionId::generate())
 }
 
 pub(crate) fn reserve_task_identity(
     history: &SubagentHistoryStore,
     label: &str,
     outputs: Option<&ToolOutputStore>,
-    session: Option<CaudraId>,
+    session: Option<SessionId>,
     jobs: Option<&JobScope>,
 ) -> Result<SubagentHistoryLease, String> {
     let retry = RuntimeRetry::new(None, &|| false);
@@ -1618,7 +1618,7 @@ pub(crate) fn reserve_task_identity_with_retry(
     history: &SubagentHistoryStore,
     label: &str,
     outputs: Option<&ToolOutputStore>,
-    session: Option<CaudraId>,
+    session: Option<SessionId>,
     jobs: Option<&JobScope>,
     retry: &RuntimeRetry<'_>,
 ) -> Result<SubagentHistoryLease, String> {
@@ -2734,7 +2734,8 @@ mod tests {
     const PROFILE_BODY: &str = "Pinned.";
     const PROFILE_MISSING: &str = "a written profile must load";
     const COLLIDING_SUBAGENT_NAME: &str = "collision";
-    const SECOND_SUBAGENT_ID: &str = "collision-2";
+    const COLLIDING_SUBAGENT_ID: &str = "tsk_collision";
+    const SECOND_SUBAGENT_ID: &str = "tsk_collision-2";
     const INHERITED_PROFILE: &str = "parent-default";
     const SUBAGENT_SYSTEM: &str = "system";
     const REMOTE_CWD: &str = "remote/project";
@@ -2908,7 +2909,7 @@ mod tests {
         smol::block_on(async {
             let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             let mut first = open_task(&ctx, task_options(None)).await.unwrap();
-            assert_eq!(first.id(), COLLIDING_SUBAGENT_NAME);
+            assert_eq!(first.id(), COLLIDING_SUBAGENT_ID);
             if completed {
                 first.close();
             }
@@ -2917,10 +2918,10 @@ mod tests {
             first.close();
             second.close();
             let mut options = task_options(None);
-            options.task_id = TaskIdentity::Continue(COLLIDING_SUBAGENT_NAME.into());
+            options.task_id = TaskIdentity::Continue(COLLIDING_SUBAGENT_ID.into());
             options.name = SECOND_SUBAGENT_ID.into();
             let mut continued = open_task(&ctx, options).await.unwrap();
-            assert_eq!(continued.id(), COLLIDING_SUBAGENT_NAME);
+            assert_eq!(continued.id(), COLLIDING_SUBAGENT_ID);
             continued.close();
         });
     }

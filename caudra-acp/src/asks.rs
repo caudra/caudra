@@ -924,7 +924,7 @@ mod tests {
     use caudra_agent::types::AskedQuestion;
     use caudra_agent::{AgentMode, McpCallFacts, McpServerKind};
     use caudra_storage::StateDir;
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1495,7 +1495,10 @@ mod tests {
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.session_id = Some(SessionRef::generate());
         ctx.tool_use_id = Some(MCP_TOOL_CALL.into());
-        ctx.secrets = Some(SecretVaults::for_session(state, CaudraId::generate()));
+        ctx.secrets = Some(SecretVaults::for_session(
+            state,
+            CaudraSessionId::generate(),
+        ));
         let answers = Arc::new(AnswerBroker::default());
         ctx.answers = Some(Arc::clone(&answers));
         (ctx, answers)

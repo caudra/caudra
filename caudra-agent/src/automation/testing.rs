@@ -17,7 +17,7 @@ use caudra_automation::untrusted::Untrusted;
 use caudra_config::{AutomationsConfig, FeatureFlags};
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_workflow::{RunSnapshot, RunStatus, RunUsage, SourceKind, WorkflowError, WorkflowState};
 use futures_lite::stream::{self, StreamExt};
 use serde_json::json;
@@ -68,7 +68,7 @@ static BOOT_GATES: Gates = Gates::new();
 pub struct BootHold(Held);
 
 impl BootHold {
-    pub fn of(session_id: CaudraId) -> Self {
+    pub fn of(session_id: SessionId) -> Self {
         Self(BOOT_GATES.hold(session_id))
     }
 
@@ -79,7 +79,7 @@ impl BootHold {
 }
 
 /// Waits while a [`BootHold`] holds the boot of `session_id`'s runtime.
-pub(super) async fn held_boot(session_id: CaudraId) {
+pub(super) async fn held_boot(session_id: SessionId) {
     BOOT_GATES.pass(session_id).await;
 }
 
@@ -300,13 +300,13 @@ impl Messaging for FakeMessaging {
 /// Another session messaging the fixture's: its messages as the fixture's session offers them
 /// to an observer.
 pub struct FakePeer {
-    session: CaudraId,
+    session: SessionId,
 }
 
 impl Default for FakePeer {
     fn default() -> Self {
         Self {
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
         }
     }
 }
@@ -525,7 +525,7 @@ impl Default for AutomationFixture {
 }
 
 impl AutomationFixture {
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.session.id
     }
 
@@ -572,14 +572,14 @@ impl AutomationFixture {
     }
 
     /// Another saved session in the same state directory.
-    pub fn other_session(&self) -> CaudraId {
+    pub fn other_session(&self) -> SessionId {
         let mut other = StoredSession::new(MODEL, &self.project().to_string_lossy());
         other.save(&self.state_dir).unwrap();
         other.id
     }
 
     /// `launch` arms from the command line.
-    pub fn deps(&self, session_id: CaudraId, launch: &[&str]) -> RuntimeDeps {
+    pub fn deps(&self, session_id: SessionId, launch: &[&str]) -> RuntimeDeps {
         RuntimeDeps {
             state_dir: self.state_dir.clone(),
             session_id,
@@ -625,7 +625,7 @@ impl AutomationFixture {
     }
 
     /// A runtime for `session_id`, booted with `launch` armed.
-    pub async fn spawn_session(&self, session_id: CaudraId, launch: &[&str]) -> AutomationRuntime {
+    pub async fn spawn_session(&self, session_id: SessionId, launch: &[&str]) -> AutomationRuntime {
         let runtime = AutomationRuntime::spawn(self.deps(session_id, launch))
             .await
             .expect(SPAWNS);

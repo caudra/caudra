@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
 use crate::commit_origins::CommitOrigin;
-use crate::id::CaudraId;
+use crate::id::{Card, CardId, Id, IdKind, Lane, LaneId, SessionId};
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, id_from_row, to_i64,
 };
@@ -158,7 +158,7 @@ const COMMIT_CARDS: &str = "SELECT card.id, card.title, NULL \
      JOIN board_cards AS card ON card.id = link.card_id \
      WHERE origin.repository = ?1 AND origin.commit_id = ?2 AND card.repository = ?1";
 
-const LANE_SIBLINGS: Siblings = Siblings {
+const LANE_SIBLINGS: Siblings<Lane> = Siblings {
     position: "SELECT position FROM board_lanes WHERE repository = ?1 AND id = ?2",
     below: "SELECT max(position) FROM board_lanes \
          WHERE repository = ?1 AND position < ?2 AND id <> ?3",
@@ -167,7 +167,7 @@ const LANE_SIBLINGS: Siblings = Siblings {
     last: "SELECT max(position) FROM board_lanes WHERE repository = ?1 AND id <> ?2",
     missing: BoardError::LaneNotFound,
 };
-const CARD_SIBLINGS: Siblings = Siblings {
+const CARD_SIBLINGS: Siblings<Card> = Siblings {
     position: "SELECT position FROM board_cards WHERE lane_id = ?1 AND id = ?2",
     below: "SELECT max(position) FROM board_cards \
          WHERE lane_id = ?1 AND position < ?2 AND id <> ?3",
@@ -248,7 +248,7 @@ pub struct Board {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardLane {
-    pub id: CaudraId,
+    pub id: LaneId,
     pub name: String,
     pub position: String,
     /// Cards in this lane count as finished.
@@ -258,8 +258,8 @@ pub struct BoardLane {
 /// Timestamps are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardCard {
-    pub id: CaudraId,
-    pub lane: CaudraId,
+    pub id: CardId,
+    pub lane: LaneId,
     pub position: String,
     pub title: String,
     pub description: String,
@@ -278,7 +278,7 @@ pub struct BoardCard {
 /// list knows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardSession {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub how: LinkKind,
     pub linked_at: u64,
     pub title: String,
@@ -289,9 +289,9 @@ pub struct CardSession {
 /// one linked to the session that made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitCard {
-    pub card: CaudraId,
+    pub card: CardId,
     pub title: String,
-    pub session: Option<CaudraId>,
+    pub session: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -302,11 +302,11 @@ pub struct CardRef {
 
 /// Where a lane or card goes among its siblings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Placement {
+pub enum Placement<K: IdKind> {
     #[default]
     End,
-    Before(CaudraId),
-    After(CaudraId),
+    Before(Id<K>),
+    After(Id<K>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -315,7 +315,7 @@ pub struct NewCard {
     pub description: String,
     pub labels: Vec<String>,
     /// The board's first lane when `None`.
-    pub lane: Option<CaudraId>,
+    pub lane: Option<LaneId>,
 }
 
 /// The fields an edit replaces; `None` keeps a field as it is.
@@ -326,7 +326,7 @@ pub struct CardEdit {
     pub labels: Option<Vec<String>>,
     pub archived: Option<bool>,
     /// Moves the card to the end of this lane, unless it is already there.
-    pub lane: Option<CaudraId>,
+    pub lane: Option<LaneId>,
 }
 
 /// The fields a lane edit replaces; `None` keeps a field as it is.
@@ -341,11 +341,11 @@ pub enum BoardError {
     #[error(transparent)]
     Storage(#[from] SessionError),
     #[error("card {0} is not on this repository's board")]
-    CardNotFound(CaudraId),
+    CardNotFound(CardId),
     #[error("lane {0} is not on this repository's board")]
-    LaneNotFound(CaudraId),
+    LaneNotFound(LaneId),
     #[error("session {0} is not stored")]
-    SessionNotFound(CaudraId),
+    SessionNotFound(SessionId),
     #[error(
         "card {} changed since revision {expected}: it is at revision {}; reload it and edit again",
         current.id, current.revision
@@ -355,11 +355,11 @@ pub enum BoardError {
         current: Box<BoardCard>,
     },
     #[error("lane {lane} still holds {cards} cards: name a lane to move them to")]
-    LaneNotEmpty { lane: CaudraId, cards: usize },
+    LaneNotEmpty { lane: LaneId, cards: usize },
     #[error("the cards of lane {0} cannot move into the lane being deleted")]
-    DestinationIsDeleted(CaudraId),
+    DestinationIsDeleted(LaneId),
     #[error("lane {0} is the board's last lane and cannot be deleted")]
-    LastLane(CaudraId),
+    LastLane(LaneId),
     #[error("a lane needs a name")]
     EmptyName,
     #[error("a card needs a title")]
@@ -380,12 +380,12 @@ impl From<rusqlite::Error> for BoardError {
 
 /// The queries that place a lane among the repository's lanes, or a card
 /// among its lane's cards. `?1` is the scope: the repository or the lane.
-struct Siblings {
+struct Siblings<K: IdKind> {
     position: &'static str,
     below: &'static str,
     above: &'static str,
     last: &'static str,
-    missing: fn(CaudraId) -> BoardError,
+    missing: fn(Id<K>) -> BoardError,
 }
 
 impl SessionDatabase {
@@ -444,12 +444,12 @@ impl SessionDatabase {
         &self,
         repository: &Path,
         name: &str,
-        placement: Placement,
+        placement: Placement<Lane>,
     ) -> Result<BoardLane, BoardError> {
         let name = required(name, BoardError::EmptyName)?;
         let repository = repository.to_string_lossy();
         write(self.connection(), &repository, |connection| {
-            let id = CaudraId::generate();
+            let id = LaneId::generate();
             let position = place(connection, &LANE_SIBLINGS, &repository, id, placement)?;
             connection.execute(
                 INSERT_LANE,
@@ -467,7 +467,7 @@ impl SessionDatabase {
     pub fn update_lane(
         &self,
         repository: &Path,
-        lane: CaudraId,
+        lane: LaneId,
         edit: LaneEdit,
     ) -> Result<BoardLane, BoardError> {
         if edit == LaneEdit::default() {
@@ -494,8 +494,8 @@ impl SessionDatabase {
     pub fn move_lane(
         &self,
         repository: &Path,
-        lane: CaudraId,
-        placement: Placement,
+        lane: LaneId,
+        placement: Placement<Lane>,
     ) -> Result<BoardLane, BoardError> {
         let repository = repository.to_string_lossy();
         write(self.connection(), &repository, |connection| {
@@ -514,8 +514,8 @@ impl SessionDatabase {
     pub fn delete_lane(
         &self,
         repository: &Path,
-        lane: CaudraId,
-        move_cards_to: Option<CaudraId>,
+        lane: LaneId,
+        move_cards_to: Option<LaneId>,
     ) -> Result<(), BoardError> {
         let repository = repository.to_string_lossy();
         write(self.connection(), &repository, |connection| {
@@ -576,7 +576,7 @@ impl SessionDatabase {
                 None => connection
                     .query_row(FIRST_LANE, [&repository], |row| Ok(id_from_row(row, 0)))??,
             };
-            let id = CaudraId::generate();
+            let id = CardId::generate();
             let position = place(
                 connection,
                 &CARD_SIBLINGS,
@@ -608,7 +608,7 @@ impl SessionDatabase {
     pub fn update_card(
         &self,
         repository: &Path,
-        card: CaudraId,
+        card: CardId,
         expected_revision: u64,
         edit: CardEdit,
     ) -> Result<BoardCard, BoardError> {
@@ -666,9 +666,9 @@ impl SessionDatabase {
     pub fn move_card(
         &self,
         repository: &Path,
-        card: CaudraId,
-        lane: CaudraId,
-        placement: Placement,
+        card: CardId,
+        lane: LaneId,
+        placement: Placement<Card>,
     ) -> Result<BoardCard, BoardError> {
         let repository = repository.to_string_lossy();
         write(self.connection(), &repository, |connection| {
@@ -692,7 +692,7 @@ impl SessionDatabase {
         })
     }
 
-    pub fn delete_card(&self, repository: &Path, card: CaudraId) -> Result<(), BoardError> {
+    pub fn delete_card(&self, repository: &Path, card: CardId) -> Result<(), BoardError> {
         let repository = repository.to_string_lossy();
         write(self.connection(), &repository, |connection| {
             if connection.execute(DELETE_CARD, params![repository, card.as_bytes().as_slice()])?
@@ -709,8 +709,8 @@ impl SessionDatabase {
     pub fn link_card_session(
         &self,
         repository: &Path,
-        card: CaudraId,
-        session: CaudraId,
+        card: CardId,
+        session: SessionId,
         how: LinkKind,
     ) -> Result<(), BoardError> {
         let repository = repository.to_string_lossy();
@@ -736,8 +736,8 @@ impl SessionDatabase {
     pub fn unlink_card_session(
         &self,
         repository: &Path,
-        card: CaudraId,
-        session: CaudraId,
+        card: CardId,
+        session: SessionId,
     ) -> Result<(), BoardError> {
         let repository = repository.to_string_lossy();
         write(self.connection(), &repository, |connection| {
@@ -753,7 +753,7 @@ impl SessionDatabase {
     pub fn add_card_ref(
         &self,
         repository: &Path,
-        card: CaudraId,
+        card: CardId,
         reference: CardRef,
     ) -> Result<(), BoardError> {
         let reference = reference.validated()?;
@@ -775,7 +775,7 @@ impl SessionDatabase {
     pub fn remove_card_ref(
         &self,
         repository: &Path,
-        card: CaudraId,
+        card: CardId,
         reference: &CardRef,
     ) -> Result<(), BoardError> {
         let repository = repository.to_string_lossy();
@@ -798,7 +798,7 @@ impl SessionDatabase {
     pub fn session_cards(
         &self,
         repository: &Path,
-        session: CaudraId,
+        session: SessionId,
     ) -> Result<(Vec<BoardCard>, u64), BoardError> {
         let repository = repository.to_string_lossy();
         let session = session.as_bytes().as_slice();
@@ -822,7 +822,7 @@ impl SessionDatabase {
     pub fn card_commits(
         &self,
         repository: &Path,
-        card: CaudraId,
+        card: CardId,
     ) -> Result<Vec<(String, CommitOrigin)>, BoardError> {
         let repository = repository.to_string_lossy();
         let connection = self.connection();
@@ -934,7 +934,7 @@ fn ensure_lanes(connection: &Connection, repository: &str) -> Result<bool, Board
         connection.execute(
             INSERT_LANE,
             params![
-                CaudraId::generate().as_bytes().as_slice(),
+                LaneId::generate().as_bytes().as_slice(),
                 repository,
                 name,
                 next,
@@ -948,18 +948,18 @@ fn ensure_lanes(connection: &Connection, repository: &str) -> Result<bool, Board
 
 /// A position key for `moving` at `placement` within `scope`, ignoring
 /// `moving`'s own position.
-fn place(
+fn place<K: IdKind>(
     connection: &Connection,
-    siblings: &Siblings,
+    siblings: &Siblings<K>,
     scope: &dyn ToSql,
-    moving: CaudraId,
-    placement: Placement,
+    moving: Id<K>,
+    placement: Placement<K>,
 ) -> Result<String, BoardError> {
     let moving = moving.as_bytes().as_slice();
     let neighbour = |sql: &str, position: &str| -> Result<Option<String>, BoardError> {
         Ok(connection.query_row(sql, params![scope, position, moving], |row| row.get(0))?)
     };
-    let sibling_position = |sibling: CaudraId| -> Result<String, BoardError> {
+    let sibling_position = |sibling: Id<K>| -> Result<String, BoardError> {
         connection
             .query_row(
                 siblings.position,
@@ -1020,7 +1020,7 @@ fn clock(connection: &Connection, repository: &str) -> Result<u64, BoardError> {
 fn find_lane(
     connection: &Connection,
     repository: &str,
-    lane: CaudraId,
+    lane: LaneId,
 ) -> Result<BoardLane, BoardError> {
     collect(
         connection,
@@ -1032,11 +1032,7 @@ fn find_lane(
     .ok_or(BoardError::LaneNotFound(lane))
 }
 
-fn require_card(
-    connection: &Connection,
-    repository: &str,
-    card: CaudraId,
-) -> Result<(), BoardError> {
+fn require_card(connection: &Connection, repository: &str, card: CardId) -> Result<(), BoardError> {
     if connection.query_row(
         HAS_CARD,
         params![repository, card.as_bytes().as_slice()],
@@ -1051,7 +1047,7 @@ fn require_card(
 fn find_card(
     connection: &Connection,
     repository: &str,
-    card: CaudraId,
+    card: CardId,
 ) -> Result<BoardCard, BoardError> {
     let card_bytes = card.as_bytes().as_slice();
     read_cards(
@@ -1076,7 +1072,7 @@ fn read_cards(
     key: &dyn ToSql,
 ) -> Result<Vec<(String, BoardCard)>, SessionError> {
     let mut cards = collect(connection, cards_sql, cards_params, card_from_row)?;
-    let index: HashMap<CaudraId, usize> = cards
+    let index: HashMap<CardId, usize> = cards
         .iter()
         .enumerate()
         .map(|(index, (_, card))| (card.id, index))
@@ -1142,7 +1138,7 @@ fn card_from_row(row: &Row<'_>) -> Result<(String, BoardCard), SessionError> {
     ))
 }
 
-fn link_from_row(row: &Row<'_>) -> Result<(CaudraId, CardSession), SessionError> {
+fn link_from_row(row: &Row<'_>) -> Result<(CardId, CardSession), SessionError> {
     Ok((
         id_from_row(row, 0)?,
         CardSession {
@@ -1155,7 +1151,7 @@ fn link_from_row(row: &Row<'_>) -> Result<(CaudraId, CardSession), SessionError>
     ))
 }
 
-fn ref_from_row(row: &Row<'_>) -> Result<(CaudraId, CardRef), SessionError> {
+fn ref_from_row(row: &Row<'_>) -> Result<(CardId, CardRef), SessionError> {
     Ok((
         id_from_row(row, 0)?,
         CardRef {
@@ -1316,7 +1312,7 @@ mod tests {
         "a refused write from another repository must change nothing";
 
     type TestSession = Session<Value, Value, Value>;
-    type Attempt = fn(&SessionDatabase, &Path, CaudraId, CaudraId) -> Result<(), BoardError>;
+    type Attempt = fn(&SessionDatabase, &Path, CardId, LaneId) -> Result<(), BoardError>;
 
     fn open() -> (TempDir, SessionDatabase) {
         let temp = TempDir::new().unwrap();
@@ -1335,7 +1331,7 @@ mod tests {
         Path::new(REPOSITORY)
     }
 
-    fn card_in(database: &SessionDatabase, title: &str, lane: Option<CaudraId>) -> BoardCard {
+    fn card_in(database: &SessionDatabase, title: &str, lane: Option<LaneId>) -> BoardCard {
         database
             .create_card(
                 repository(),
@@ -1359,11 +1355,11 @@ mod tests {
         }
     }
 
-    fn lane(database: &SessionDatabase, index: usize) -> CaudraId {
+    fn lane(database: &SessionDatabase, index: usize) -> LaneId {
         database.board(repository()).unwrap().lanes[index].id
     }
 
-    fn titles(database: &SessionDatabase, lane: CaudraId) -> Vec<String> {
+    fn titles(database: &SessionDatabase, lane: LaneId) -> Vec<String> {
         database
             .board(repository())
             .unwrap()
@@ -1880,7 +1876,7 @@ mod tests {
     fn linking_an_unstored_session_is_refused() {
         let (_temp, database) = open();
         let created = card(&database, FIRST);
-        let missing = CaudraId::generate();
+        let missing = SessionId::generate();
 
         let error = database
             .link_card_session(repository(), created.id, missing, LinkKind::Agent)
@@ -2198,8 +2194,8 @@ mod tests {
     #[test_case(|database, repository, card, _| database.update_card(repository, card, ANY_REVISION, retitled()).map(drop) ; "update_card")]
     #[test_case(|database, repository, card, lane| database.move_card(repository, card, lane, Placement::End).map(drop) ; "move_card")]
     #[test_case(|database, repository, card, _| database.delete_card(repository, card) ; "delete_card")]
-    #[test_case(|database, repository, card, _| database.link_card_session(repository, card, CaudraId::generate(), LinkKind::Manual) ; "link_card_session")]
-    #[test_case(|database, repository, card, _| database.unlink_card_session(repository, card, CaudraId::generate()) ; "unlink_card_session")]
+    #[test_case(|database, repository, card, _| database.link_card_session(repository, card, SessionId::generate(), LinkKind::Manual) ; "link_card_session")]
+    #[test_case(|database, repository, card, _| database.unlink_card_session(repository, card, SessionId::generate()) ; "unlink_card_session")]
     #[test_case(|database, repository, card, _| database.add_card_ref(repository, card, CardRef { kind: RefKind::Branch, value: BRANCH.to_owned() }) ; "add_card_ref")]
     #[test_case(|database, repository, card, _| database.card_commits(repository, card).map(drop) ; "card_commits")]
     #[test_case(|database, repository, _, lane| database.update_lane(repository, lane, LaneEdit { name: Some(RENAMED.to_owned()), done: Some(true) }).map(drop) ; "update_lane")]

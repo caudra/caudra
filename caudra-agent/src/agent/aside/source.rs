@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use caudra_providers::Message;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::CallId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::WeakSender;
@@ -42,7 +42,7 @@ pub async fn answer_aside(
 ) -> AsideReply {
     load_stored_media(&mut messages, store).await;
     let mut history = History::new(messages);
-    let call_id = CaudraId::generate().to_string();
+    let call_id = CallId::generate().to_string();
     let ctx = host.chat_context(cancel, events, &call_id);
     let done = run_aside(&ctx, call_id, prefix, &mut history, question)
         .await

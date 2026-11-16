@@ -38,7 +38,7 @@ use caudra_providers::{
     StopReason, StreamResponse, Timeouts, TokenUsage,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::log::record::{Entry, Level};
 use caudra_storage::sessions::{PermissionMode, SESSIONS_DB_FILE};
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -273,7 +273,7 @@ fn agent_params(
     provider: Arc<dyn Provider>,
     project: &Path,
     state: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     registry: Arc<ToolRegistry>,
 ) -> AgentParams {
     let model = Model::from_spec(MODEL_SPEC).expect("model");
@@ -386,7 +386,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
     let state_root = TempDir::new().expect("state");
     let state = StateDir::from_path(state_root.path().to_path_buf());
     let witness = project.path().join(WITNESS_FILE);
-    let session = CaudraId::generate();
+    let session = SessionId::generate();
     let mut stored = StoredSession::new(MODEL_SPEC, &project.path().display().to_string());
     stored.id = session;
     stored.save(&state).expect("session row");

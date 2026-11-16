@@ -29,7 +29,7 @@ use caudra_storage::autopilot::{
     AutopilotEnd, AutopilotStopper, DecisionOutcome, StoredAutopilot, StoredAutopilotDecision,
     StoredAutopilotEngagement,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use ratatui::Frame;
@@ -158,7 +158,7 @@ fn retrying_row(attempt: u32, limit: u32, delay_ms: u64, error: &str) -> String 
 }
 
 /// The session's whole log, for the panel's Log tab.
-fn load_autopilot_log(storage: &StateDir, session_id: CaudraId) -> Result<AutopilotLog, String> {
+fn load_autopilot_log(storage: &StateDir, session_id: SessionId) -> Result<AutopilotLog, String> {
     let database = SessionDatabase::open(storage).map_err(|error| error.to_string())?;
     let decisions = database
         .load_autopilot_decisions(session_id)
@@ -256,7 +256,7 @@ impl App {
     pub(super) fn read_session_log<T>(
         &self,
         log: &'static str,
-        read: impl FnOnce(&SessionDatabase, CaudraId) -> Result<Vec<T>, SessionError>,
+        read: impl FnOnce(&SessionDatabase, SessionId) -> Result<Vec<T>, SessionError>,
     ) -> Vec<T> {
         let session_id = self.state.session.id;
         SessionDatabase::open(&self.storage)

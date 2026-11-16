@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-pub use caudra_storage::id::{CaudraId, ItemId, MessageId};
+pub use caudra_storage::id::{ItemId, MessageId};
 use caudra_storage::sessions::TitleSource;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
@@ -1166,7 +1166,9 @@ fn project_group(items: &[HistoryItem]) -> Message {
 mod tests {
     use std::{slice::from_ref, sync::Arc};
 
-    use caudra_storage::{StateDir, sessions::Session, tool_outputs::ToolOutputStore};
+    use caudra_storage::{
+        StateDir, id::SessionId, sessions::Session, tool_outputs::ToolOutputStore,
+    };
     use serde_json::json;
 
     use super::*;
@@ -1876,7 +1878,7 @@ mod tests {
 
     fn output_ref() -> ToolOutputRef {
         ToolOutputRef {
-            id: CaudraId::generate().legacy_base58().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: STORED_OUTPUT.len(),
             line_count: STORED_OUTPUT.lines().count(),
         }

@@ -14,7 +14,7 @@ import { LIST_FEATURE, type Task, type TranscriptPage } from "@/orchestration/mo
 import { taskListResultSchema } from "@/sessions/meta"
 import { NO_CONTROLS } from "@/store/controls"
 
-const CHILD = "find-the-callers"
+const CHILD = "tsk_find-the-callers"
 const DELEGATING_CALL = "delegate"
 const LISTING = { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [LIST_FEATURE] } } }
 

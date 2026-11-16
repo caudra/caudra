@@ -15,7 +15,7 @@ mod peer_tests {
         AutopilotMessageKind, CacheKey, HistoryItem, HistoryItemKind, Message, Model, ModelInfo,
         PeerAudience, PeerMessageOrigin, ProviderEvent, RequestOptions, StopReason, StreamResponse,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, TitleSource};
     use futures_lite::future::or;
     use serde_json::{Value, json};
@@ -94,7 +94,7 @@ mod peer_tests {
             let cwd = directory.path().canonicalize().unwrap();
             let host = PeerHost::start_in(cwd.clone(), Arc::new(AtomicUsize::new(0))).unwrap();
             let descriptor = |name: &str| PeerDescriptor {
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 name: name.into(),
                 cwd: cwd.clone(),
                 mode: AgentMode::Build,

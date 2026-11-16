@@ -5,6 +5,7 @@ use crate::ToolOutput;
 use crate::tools::native::batch::child_tool_use_id;
 use caudra_providers::{HistoryItem, HistoryItemKind, Message};
 use caudra_storage::DescriptiveIdCandidates;
+use caudra_storage::id::TaskId;
 pub use caudra_storage::sessions::{
     StoredMode as SubagentTaskMode, StoredSubagentTaskSpec as SubagentTaskSpec,
 };
@@ -12,6 +13,8 @@ use caudra_storage::thinking::StoredThinking;
 use thiserror::Error;
 
 const TASK_ID_EXHAUSTED: &str = "task identity allocation exhausted after 4096 candidates; use a different description or start a new session";
+/// The primary chat's name, which a bare `main` from a model must keep meaning.
+const MAIN_TASK_BODY: &str = "main";
 const INHERITED_MODEL: &str = "the session's Subagent model";
 const INHERITED_THINKING: &str = "the inherited level";
 
@@ -237,10 +240,13 @@ impl SubagentHistoryStore {
         label: &str,
         mut occupied: impl FnMut(&str) -> Result<bool, String>,
     ) -> Result<SubagentHistoryLease, String> {
-        for task_id in DescriptiveIdCandidates::new(label, "task") {
+        let candidates = DescriptiveIdCandidates::new(label, "task")
+            .filter(|candidate| candidate != MAIN_TASK_BODY)
+            .map_while(|candidate| TaskId::from_body(&candidate).ok())
+            .map(TaskId::into_string);
+        for task_id in candidates {
             let mut state = self.lock();
-            if task_id == "main"
-                || state.active.contains(&task_id)
+            if state.active.contains(&task_id)
                 || state.records.contains_key(&task_id)
                 || state.selected_versions.contains_key(&task_id)
             {
@@ -830,9 +836,9 @@ mod tests {
     const CONTINUATION: &str = "continuation-call";
     const RUNTIME: &str = "runtime-invocation-not-history";
     const LABEL: &str = "Implement active footer chips";
-    const LABEL_ID: &str = "implement-active-footer-chips";
-    const SECOND_ID: &str = "implement-active-footer-chips-2";
-    const THIRD_ID: &str = "implement-active-footer-chips-3";
+    const LABEL_ID: &str = "tsk_implement-active-footer-chips";
+    const SECOND_ID: &str = "tsk_implement-active-footer-chips-2";
+    const THIRD_ID: &str = "tsk_implement-active-footer-chips-3";
     const LOOKUP_ERROR: &str = "persisted identity lookup failed";
 
     #[test_case(false; "active")]
@@ -862,7 +868,11 @@ mod tests {
             Vec::new()
         } else {
             DescriptiveIdCandidates::new(LABEL, "task")
-                .map(|id| store.reserve(id).unwrap())
+                .map(|id| {
+                    store
+                        .reserve(TaskId::from_body(&id).unwrap().into_string())
+                        .unwrap()
+                })
                 .collect()
         };
         let mut attempts = 0;
@@ -889,8 +899,8 @@ mod tests {
         assert_eq!(lease.task_id(), SECOND_ID);
     }
 
-    #[test_case("MAIN", "main-2"; "reserved_main")]
-    #[test_case("!!!", "task"; "fallback")]
+    #[test_case("MAIN", "tsk_main-2"; "reserved_main")]
+    #[test_case("!!!", "tsk_task"; "fallback")]
     #[test_case(LABEL, LABEL_ID; "description")]
     fn generated_reservation_normalizes_labels(label: &str, expected: &str) {
         let store = SubagentHistoryStore::default();

@@ -4,12 +4,12 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 
 /// The step a hold closes, one per session: it says when it got there, then waits for the
 /// release.
 struct Gate {
-    session_id: CaudraId,
+    session_id: SessionId,
     entered: flume::Sender<()>,
     released: flume::Receiver<()>,
 }
@@ -21,7 +21,7 @@ impl Gates {
         Self(Mutex::new(Vec::new()))
     }
 
-    pub(crate) fn hold(&self, session_id: CaudraId) -> Held {
+    pub(crate) fn hold(&self, session_id: SessionId) -> Held {
         let (entered_tx, entered) = flume::bounded(1);
         let (release, released) = flume::bounded(0);
         let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -38,7 +38,7 @@ impl Gates {
     }
 
     /// Waits while a hold closes this step for `session_id`.
-    pub(crate) async fn pass(&self, session_id: CaudraId) {
+    pub(crate) async fn pass(&self, session_id: SessionId) {
         let gate = {
             let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let held = gates.iter().position(|gate| gate.session_id == session_id);

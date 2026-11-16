@@ -1,6 +1,6 @@
 use caudra_providers::{HistoryItem, HistoryItemKind, TokenUsage, UserOrigin};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, MessageId};
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
     Session, SessionActivity, SessionCursor, SessionDatabase, SessionError, SessionOpenEvent,
     SessionOpenRetry,
@@ -296,7 +296,7 @@ pub async fn resume_workspace_session(
 }
 
 pub fn load_stored_session(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<StoredSession, SessionError> {
     StoredSession::load(id, storage)
@@ -305,7 +305,7 @@ pub fn load_stored_session(
 /// [`load_stored_session`] keeping the cursor the load produced, as
 /// [`open_stored_session_with_cursor`] does for an open.
 pub fn load_stored_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionCursor), SessionError> {
     read_stored_session_with_cursor(id, storage, &|_| {}, false)
@@ -315,14 +315,14 @@ pub fn load_stored_session_with_cursor(
 /// write the session back should hand this to its writer: without it the first
 /// save has no cursor to diff against and rewrites every payload.
 pub fn open_stored_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionCursor), SessionError> {
     open_stored_session_with_cursor_observed(id, storage, &|_| {})
 }
 
 pub fn open_stored_session_with_cursor_observed(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: &dyn Fn(SessionOpenEvent),
 ) -> Result<(StoredSession, SessionCursor), SessionError> {
@@ -330,7 +330,7 @@ pub fn open_stored_session_with_cursor_observed(
 }
 
 pub fn load_stored_session_observed(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: &dyn Fn(SessionOpenEvent),
 ) -> Result<StoredSession, SessionError> {
@@ -338,7 +338,7 @@ pub fn load_stored_session_observed(
 }
 
 fn read_stored_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: &dyn Fn(SessionOpenEvent),
     record_open: bool,
@@ -359,7 +359,7 @@ fn read_stored_session_with_cursor(
 /// A load that is the user opening the session: resume, `--continue`, the
 /// picker, an ACP `session/load`. Records the activity retention keys on.
 pub fn open_stored_session(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<StoredSession, SessionError> {
     open_stored_session_with_cursor(id, storage).map(|(session, _)| session)

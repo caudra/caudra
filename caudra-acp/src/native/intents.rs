@@ -22,7 +22,7 @@ use caudra_agent::{AgentConfig, AgentInput, AgentMode, ImageSource, Message, Set
 use caudra_config::{fail_closed_permissions, try_load_permissions};
 use caudra_providers::{DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::sessions::{PermissionMode, private_sessions};
 use caudra_storage::thinking::StoredThinking;
@@ -60,7 +60,7 @@ pub trait HostLua: Send + Sync {
     fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool>;
     /// Opens `fork` as the host's own front end opens a fork it asked for, answering the
     /// session it became.
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId>;
     /// Starts `handoff` in a fresh session as the host's own front end starts a Clear and
     /// implement beside a busy session, answering the session it started.
     fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented>;
@@ -365,7 +365,7 @@ impl HostIntents for NodeIntents {
         self.session.mode.set(mode);
     }
 
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId> {
         match &self.session.lua {
             Some(lua) => lua.adopt_fork(fork),
             None => without_lua(FORK_ADOPTION_INTENT),
@@ -423,7 +423,7 @@ impl HostIntents for NodeIntents {
         Box::pin(self.session.privacy.clone().set(private))
     }
 
-    fn private_sessions(&self) -> Resolving<HashSet<CaudraId>> {
+    fn private_sessions(&self) -> Resolving<HashSet<SessionId>> {
         let storage = self.session.storage.clone();
         unblocked(move || private_sessions(&storage).map_err(|error| error.to_string()))
     }

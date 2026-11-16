@@ -4,7 +4,7 @@ use agent_client_protocol_schema::v1::{
     Error as AcpError, ListSessionsRequest, ListSessionsResponse, Meta, SessionId, SessionInfo,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{
     ListingKey, SessionDatabase, SessionListing, SessionPreview, private_sessions,
 };
@@ -110,7 +110,7 @@ pub(crate) fn listed_title(title: &str) -> String {
     }
 }
 
-fn previewed(database: &SessionDatabase, id: CaudraId) -> SessionPreview {
+fn previewed(database: &SessionDatabase, id: CaudraSessionId) -> SessionPreview {
     database.session_preview(id).unwrap_or_else(|error| {
         warn!(session = %id, %error, "session/list could not preview a session");
         SessionPreview::default()
@@ -178,7 +178,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId as CaudraSessionId;
     use caudra_storage::sessions::{Pin, SessionArrangement, SessionLease, hold_lease_catalog};
 
     use super::*;
@@ -230,7 +230,7 @@ mod tests {
         ListingKey {
             pin_order: None,
             updated_at,
-            id: CaudraId::generate(),
+            id: CaudraSessionId::generate(),
         }
         .to_string()
     }
@@ -517,8 +517,8 @@ mod tests {
     #[test_case(ListSessionsRequest::new().cwd(PathBuf::from("relative/project")), RELATIVE_CWD ; "relative_cwd")]
     #[test_case(ListSessionsRequest::new().cursor("not-a-cursor".to_owned()), INVALID_CURSOR ; "foreign_cursor")]
     #[test_case(ListSessionsRequest::new().cursor(cursor_at(i64::MAX.unsigned_abs() + 1)), INVALID_CURSOR ; "cursor_past_the_stored_times")]
-    #[test_case(ListSessionsRequest::new().cursor(format!("{CURSOR_SEPARATOR}-1{CURSOR_SEPARATOR}{}", CaudraId::generate())), INVALID_CURSOR ; "cursor_before_the_epoch")]
-    #[test_case(ListSessionsRequest::new().cursor(format!("{UPDATED_AT}{CURSOR_SEPARATOR}{}", CaudraId::generate())), INVALID_CURSOR ; "cursor_without_a_pin_place")]
+    #[test_case(ListSessionsRequest::new().cursor(format!("{CURSOR_SEPARATOR}-1{CURSOR_SEPARATOR}{}", CaudraSessionId::generate())), INVALID_CURSOR ; "cursor_before_the_epoch")]
+    #[test_case(ListSessionsRequest::new().cursor(format!("{UPDATED_AT}{CURSOR_SEPARATOR}{}", CaudraSessionId::generate())), INVALID_CURSOR ; "cursor_without_a_pin_place")]
     #[test_case(ListSessionsRequest::new().cursor(format!("first{}", cursor_at(UPDATED_AT))), INVALID_CURSOR ; "cursor_with_a_malformed_pin_place")]
     #[test_case(asking_archived(json!("yes")), ARCHIVED_NOT_BOOLEAN ; "archived_not_a_boolean")]
     #[test_case(asking_archived(Value::Null), ARCHIVED_NOT_BOOLEAN ; "archived_null")]

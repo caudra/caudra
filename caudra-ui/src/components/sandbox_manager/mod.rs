@@ -18,7 +18,7 @@ use caudra_config::sandbox::{
     MAX_SANDBOX_RECORDS, RecordKind, ResourceRange, SandboxDraft, SandboxName, TlsMode,
 };
 use caudra_sandbox::Ownership;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_workbench::text_field::{self, FieldKind, TextCommand};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -233,7 +233,7 @@ impl ReadPane {
 
 struct Manager {
     open: bool,
-    conversation: CaudraId,
+    conversation: SessionId,
     session: u64,
     configuration_epoch: u64,
     baseline: Option<Arc<LoadedSandboxes>>,
@@ -289,7 +289,7 @@ struct Manager {
 }
 
 impl SandboxManager {
-    pub(crate) fn open(&mut self, conversation: CaudraId, view: SandboxView) -> SandboxAction {
+    pub(crate) fn open(&mut self, conversation: SessionId, view: SandboxView) -> SandboxAction {
         if let Some(state) = self.state.as_mut() {
             state.cancel_selections();
             state.reset_mouse();
@@ -475,7 +475,7 @@ impl SandboxManager {
 
     pub(crate) fn snapshot_request(
         &self,
-        conversation: CaudraId,
+        conversation: SessionId,
     ) -> Option<SandboxSnapshotRequest> {
         let state = self.state.as_ref()?;
         if state.conversation != conversation {
@@ -2589,7 +2589,7 @@ pub(crate) mod tests {
         TlsMode,
     };
     use caudra_sandbox::{InstanceRecord, LifecycleAction, Ownership};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{SandboxId, SessionId};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workspace::WorkspacePath;
     use crossterm::event::{
@@ -2858,7 +2858,7 @@ on_exit = "detach"
             "template":{"id":"rust","revision":digest,"imageIdentity":digest},"resources":{"cpuCount":2,"memoryMB":2048,"diskSizeMB":20480},"networkTopology":"slirp-enforced","persistent":true,"pauseUnclean":false,"leaseDeadline":null,
             "retention":{"pausedDiskMaxAgeSeconds":0,"deadline":null},"egress":{"enforced":true,"revision":"policy","effectiveRevision":"policy","policy":{"mode":"sni-only","domains":[],"cidrs":[]}}})).unwrap();
         let record = InstanceRecord {
-            id: CaudraId::generate(),
+            id: SandboxId::generate(),
             name: SandboxName::parse(LIVE_NAME).unwrap(),
             ownership: if borrowed {
                 Ownership::Borrowed
@@ -3054,7 +3054,7 @@ on_exit = "detach"
         let mut ticket = request.ticket.clone();
         match change {
             0 => ticket.session += 1,
-            1 => scope.conversation = CaudraId::generate(),
+            1 => scope.conversation = SessionId::generate(),
             2 => ticket.operation += 1,
             _ => scope.configuration_epoch += 1,
         }
@@ -3475,7 +3475,7 @@ on_exit = "detach"
             .save(&baseline, &SandboxDraft::import(CONFIG).unwrap())
             .unwrap();
         let mut manager = SandboxManager::default();
-        let (ticket, effect) = effect(manager.open(CaudraId::generate(), SandboxView::Profiles));
+        let (ticket, effect) = effect(manager.open(SessionId::generate(), SandboxView::Profiles));
         manager.receive(StoreReply {
             ticket,
             result: execute_store_effect(
@@ -4072,7 +4072,7 @@ on_exit = "detach"
         assert!(manager.install_snapshot(&request, snapshot()));
         assert!(!manager.install_snapshot(&request, snapshot()));
         match change {
-            0 => request.conversation = CaudraId::generate(),
+            0 => request.conversation = SessionId::generate(),
             1 => request.manager_session += 1,
             _ => request.configuration_epoch += 1,
         }

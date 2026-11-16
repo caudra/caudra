@@ -34,7 +34,7 @@ use caudra_providers::{
     Timeouts, expand_message,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, ControllerId, MessageId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
@@ -225,7 +225,7 @@ pub(crate) struct Held {
 impl HeldStarts {
     pub(crate) fn hold(
         params: &mut AcpParams,
-        held: impl Fn(CaudraId, StartStep) -> bool + Send + Sync + 'static,
+        held: impl Fn(CaudraSessionId, StartStep) -> bool + Send + Sync + 'static,
     ) -> Self {
         let (entered_tx, entered) = flume::unbounded();
         let sized = Arc::new(AtomicUsize::new(0));
@@ -432,7 +432,7 @@ pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
 
 /// [`owe_named`], as a client without a prompt id would send it.
 pub(crate) fn owe(pending: &PendingState, id: i64) {
-    owe_named(pending, id, &CaudraId::generate().to_string());
+    owe_named(pending, id, &MessageId::generate().to_string());
 }
 
 /// Request `id` on the one connection a test speaks for.
@@ -821,7 +821,7 @@ impl TestServer {
         if self.server.sessions.is_empty() {
             self.answers = pending_answer(&answers);
         }
-        let session = SessionRef::from(CaudraId::generate());
+        let session = SessionRef::from(CaudraSessionId::generate());
         let lease = Arc::new(SessionLease::acquire(&state_dir(), session.id()).unwrap());
         let handle = prepare(InteractiveHandle::for_test(
             state_dir(),

@@ -29,7 +29,7 @@ use caudra_files::scm::repo::{
 };
 use caudra_storage::commit_origins::CommitOrigin;
 use caudra_storage::commit_spool::CommitSpool;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
@@ -172,7 +172,7 @@ pub(super) struct OriginsReply {
 
 #[derive(Serialize)]
 pub(super) struct CommitOriginReply {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub title: String,
     pub cwd: String,
 }

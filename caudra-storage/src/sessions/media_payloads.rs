@@ -31,7 +31,7 @@ use super::{
     decompress_payload, from_i64, id_from_row, immutable_database_uri, to_i64,
 };
 use crate::backups::BACKUPS_DIR;
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::media::{
     MEDIA_GRACE, MediaCheckReport, MediaError, MediaHash, MediaHealth, MediaPruneReport,
     MediaStore, StoredImage, referenced_media,
@@ -646,7 +646,7 @@ impl SessionDatabase {
     pub fn references_html_render_where(
         &self,
         hash: &MediaHash,
-        visible: impl Fn(CaudraId) -> bool,
+        visible: impl Fn(SessionId) -> bool,
     ) -> Result<bool, SessionError> {
         let mut select = self.connection().prepare(
             "SELECT payload, session_id FROM tool_outputs WHERE session_id IN (SELECT id FROM sessions)",
@@ -680,7 +680,7 @@ impl SessionDatabase {
     pub fn references_media_where(
         &self,
         hash: &MediaHash,
-        visible: impl Fn(CaudraId) -> bool,
+        visible: impl Fn(SessionId) -> bool,
     ) -> Result<bool, SessionError> {
         let transaction = self.connection().unchecked_transaction()?;
         let mut found = HashSet::new();
@@ -1003,7 +1003,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::id::CaudraId;
+    use crate::id::SessionId;
 
     const PREVIOUS_SCHEMA: i64 = 43;
     const RED: &str = "<red>";
@@ -1075,7 +1075,7 @@ mod tests {
             .unwrap();
     }
 
-    fn insert_session(connection: &Connection, id: CaudraId, metadata: &str) {
+    fn insert_session(connection: &Connection, id: SessionId, metadata: &str) {
         connection
             .execute(
                 "INSERT INTO sessions (id, format_version, title, cwd, model, created_at, \
@@ -1139,7 +1139,7 @@ mod tests {
         }
     }
 
-    fn write_fixture(connection: &Connection, session: CaudraId, payloads: &Payloads) {
+    fn write_fixture(connection: &Connection, session: SessionId, payloads: &Payloads) {
         let id = session.as_bytes().as_slice();
         insert_session(connection, session, &payloads.metadata.0);
         for (ordinal, (payload, _)) in payloads.history.iter().enumerate() {
@@ -1299,7 +1299,7 @@ mod tests {
         let state = StateDir::from_path(temp.path().to_path_buf());
         let payloads = Payloads::new();
         let database = SessionDatabase::open_state(&state).unwrap();
-        write_fixture(&database.connection, CaudraId::generate(), &payloads);
+        write_fixture(&database.connection, SessionId::generate(), &payloads);
         drop(database);
 
         let migrated = reopen_from(&state, PREVIOUS_SCHEMA);
@@ -1342,7 +1342,7 @@ mod tests {
         let state = StateDir::from_path(temp.path().to_path_buf());
         let payloads = Payloads::new();
         let database = SessionDatabase::open_state(&state).unwrap();
-        write_fixture(&database.connection, CaudraId::generate(), &payloads);
+        write_fixture(&database.connection, SessionId::generate(), &payloads);
         drop(database);
         let first = stored(&reopen_from(&state, PREVIOUS_SCHEMA).connection);
 
@@ -1358,7 +1358,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
         let database = SessionDatabase::open_state(&state).unwrap();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         insert_session(&database.connection, session, EMPTY_METADATA);
         let rows: u32 = 3;
         for width in 1..=rows {
@@ -1467,7 +1467,7 @@ mod tests {
         let connection = &fixture.database.connection;
         insert_session(
             connection,
-            CaudraId::generate(),
+            SessionId::generate(),
             &format!(r#"{{"input_draft_images":[{metadata_ref}]}}"#),
         );
         connection
@@ -1485,7 +1485,7 @@ mod tests {
             .path()
             .join(SESSIONS_DIR)
             .join(ARCHIVE_DIR)
-            .join(CaudraId::generate().to_string());
+            .join(SessionId::generate().to_string());
         fs::create_dir_all(&archive).unwrap();
         fs::write(
             archive.join("1.jsonl"),
@@ -1513,7 +1513,7 @@ mod tests {
         let source = SessionDatabase::open_state(&source).unwrap();
         insert_session(
             &source.connection,
-            CaudraId::generate(),
+            SessionId::generate(),
             &format!(r#"{{"queued_messages":[{{"images":[{backup_ref}]}}]}}"#),
         );
         let review = backups.join(format!("{SESSIONS_DB_FILE}.permission-review-x.bak"));
@@ -1681,7 +1681,7 @@ mod tests {
         fs::write(corrupt_path, b"tampered").unwrap();
         insert_session(
             &fixture.database.connection,
-            CaudraId::generate(),
+            SessionId::generate(),
             &format!(r#"{{"input_draft_images":[{intact},{missing},{corrupt}]}}"#),
         );
 

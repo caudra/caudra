@@ -11,7 +11,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ProfileToolPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, Message, RequestOptions};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_workflow::WorkflowState;
 use futures_lite::future::Boxed;
 use serde::de::DeserializeOwned;
@@ -171,7 +171,7 @@ impl SessionCopy {
     }
 
     /// Stand-ins for the handles only the host's loop drives, for the session `id` names.
-    pub fn stand_ins(&self, id: CaudraId) -> StandIns {
+    pub fn stand_ins(&self, id: SessionId) -> StandIns {
         let shown = self.shares.model_slot.load();
         StandIns {
             queue: self.copied.queue.shown().clone(),
@@ -268,7 +268,7 @@ impl SessionCopy {
     }
 
     /// Reads the host's tasks through `host` from now on, when the host runs any.
-    pub fn serve_tasks(&mut self, session: CaudraId, host: Arc<dyn RemoteTaskHost>) {
+    pub fn serve_tasks(&mut self, session: SessionId, host: Arc<dyn RemoteTaskHost>) {
         self.copied.tasks = self
             .host
             .tasks

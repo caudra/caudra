@@ -13,7 +13,7 @@ use caudra_agent::session::changes::{
 };
 use caudra_providers::{ContentBlock, Message, Role, resolve_history_head};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, ItemId, SessionRef};
+use caudra_storage::id::{ItemId, SessionId, SessionRef};
 use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::{RecordCoverage, SessionLease};
 use caudra_workcell::WorkcellHost;
@@ -88,7 +88,7 @@ fn recording(stores: Stores, models: &Models) -> AcpParams {
 struct Changed {
     cwd: PathBuf,
     sid: Value,
-    id: CaudraId,
+    id: SessionId,
     prompt: ItemId,
     reply: ItemId,
     service: Arc<dyn WorkspaceChangeService>,

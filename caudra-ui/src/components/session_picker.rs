@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use caudra_grab::grab_scope;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionArrangement;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -60,7 +60,7 @@ pub enum SessionActivity {
 /// ones have none, which is what tells the two apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub updated_at: u64,
     pub activity: Option<SessionActivity>,
@@ -82,18 +82,18 @@ pub struct OtherCheckout {
 
 pub enum SessionPickerAction {
     Consumed,
-    Focus(CaudraId),
+    Focus(SessionId),
     /// Open a session that works in another checkout.
     FocusElsewhere {
-        id: CaudraId,
+        id: SessionId,
         cwd: PathBuf,
     },
-    Delete(CaudraId),
+    Delete(SessionId),
     Rename {
-        id: CaudraId,
+        id: SessionId,
         title: String,
     },
-    Generate(CaudraId),
+    Generate(SessionId),
     New,
     MoveCurrent,
     MigrateDirectory,
@@ -102,7 +102,7 @@ pub enum SessionPickerAction {
 }
 
 struct SessionItem {
-    id: CaudraId,
+    id: SessionId,
     title: String,
     detail: String,
     focused: bool,
@@ -139,13 +139,13 @@ pub struct SessionPicker {
     /// Row order, frozen when a session is first seen. A session that shows up
     /// while the picker is open enters above the ones already on screen, so
     /// nothing the user is looking at moves.
-    rank: HashMap<CaudraId, i64>,
+    rank: HashMap<SessionId, i64>,
     next_rank: i64,
     /// `Some` while the rename box is up. Renaming borrows the whole picker
     /// rather than opening a second overlay, so `Esc` cannot leave a form
     /// stranded over a list that has moved on.
-    rename: Option<(CaudraId, TextField)>,
-    pending_delete: Option<CaudraId>,
+    rename: Option<(SessionId, TextField)>,
+    pending_delete: Option<SessionId>,
     now: u64,
 }
 
@@ -240,7 +240,7 @@ impl SessionPicker {
     }
 
     #[cfg(test)]
-    pub(crate) fn ids(&self) -> Vec<CaudraId> {
+    pub(crate) fn ids(&self) -> Vec<SessionId> {
         (0..)
             .map_while(|index| self.picker.item(index))
             .map(|item| item.id)
@@ -339,7 +339,7 @@ impl SessionPicker {
         self.picker.view(frame, area)
     }
 
-    fn selected_id(&self) -> Option<CaudraId> {
+    fn selected_id(&self) -> Option<SessionId> {
         self.picker.selected_item().map(|item| item.id)
     }
 
@@ -570,7 +570,7 @@ mod tests {
         key_event(KeyCode::Char(c))
     }
 
-    fn id(raw: &str) -> CaudraId {
+    fn id(raw: &str) -> SessionId {
         raw.parse().expect("a valid session id")
     }
 

@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use caudra_storage::{
     StateDir,
     auth::now_millis,
-    id::CaudraId,
+    id::{ExecutionId, SessionId},
     sessions::{RuntimeRetry, SessionDatabase},
     shell_history::{
         MAX_SHELL_COMMAND_BYTES, MAX_SHELL_EXECUTIONS, MAX_SHELL_OUTPUT_BYTES,
@@ -99,7 +99,7 @@ pub struct ShellExecutions(Arc<Inner>);
 
 struct Inner {
     dir: StateDir,
-    session: CaudraId,
+    session: SessionId,
     state: Mutex<State>,
     published: ArcSwap<ShellSnapshot>,
     changed: Event,
@@ -133,7 +133,7 @@ impl Drop for PendingWrite {
 impl ShellExecutions {
     pub(super) fn restore(
         dir: StateDir,
-        session: CaudraId,
+        session: SessionId,
         records: Vec<ShellExecutionRecord>,
     ) -> Self {
         let executions = Self(Arc::new(Inner {
@@ -466,7 +466,7 @@ impl JobScope {
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_WORKDIR);
         let record = ShellExecutionRecord {
-            execution_id: CaudraId::generate().to_string(),
+            execution_id: ExecutionId::generate().to_string(),
             owner: ShellExecutionOwner {
                 job: self.owner().clone(),
                 task_id: self.task_id().map(str::to_owned),

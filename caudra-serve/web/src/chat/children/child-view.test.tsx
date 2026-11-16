@@ -19,7 +19,7 @@ const GUIDANCE = "Look in src/chat first."
 const REFUSED = "The subagent already finished."
 const HALF_WRITTEN = "Then ask about"
 const UNREAD = '[data-testid="unread-guidance"]'
-const CHILD: Subagent = { id: "find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${PARENT}/find-the-callers` }
+const CHILD: Subagent = { id: "tsk_find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${PARENT}/tsk_find-the-callers` }
 
 type Guided = [sessionId: string, taskId: string, text: string, interrupt: boolean]
 

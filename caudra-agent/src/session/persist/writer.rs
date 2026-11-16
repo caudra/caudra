@@ -25,7 +25,7 @@ use caudra_storage::cache_warming::{CacheWarmEpisode, CacheWarmLedger, HitSample
 use caudra_storage::deferred::{self, DeferredRow};
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionMutationError, PermissionOwner, PreparedPermissionMutation,
     permission_databases_shared,
@@ -81,10 +81,10 @@ const EXIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SLOW_PASS_THRESHOLD: Duration = SLOW_WRITE_THRESHOLD;
 const SLOW_PASS: &str = "session writer pass was slow";
 
-type Pending = Arc<Mutex<HashMap<CaudraId, Entry>>>;
+type Pending = Arc<Mutex<HashMap<SessionId, Entry>>>;
 /// Cursors handed to the writer outside the coalescing queue, which keeps one
 /// entry per session and would drop a cursor the next save superseded.
-type SeededCursors = Arc<Mutex<HashMap<CaudraId, SessionCursor>>>;
+type SeededCursors = Arc<Mutex<HashMap<SessionId, SessionCursor>>>;
 type PendingWorkspaceTabs = Arc<Mutex<Option<WorkspaceTabsRequest>>>;
 /// Turns accumulate rather than coalescing: the ledger sums spend, so a
 /// dropped turn is money the lifetime total never learns about.
@@ -98,9 +98,9 @@ type PendingPasses = Arc<Mutex<Vec<Pass>>>;
 /// Whoever shows the writer's notices: every front end sharing it.
 type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
 /// The sessions whose last save or delete failed, until one succeeds.
-type Failing = Arc<Mutex<HashSet<CaudraId>>>;
+type Failing = Arc<Mutex<HashSet<SessionId>>>;
 /// The sessions a state directory's writers may recreate, by the version their delete left.
-type Recreations = Arc<Mutex<HashMap<CaudraId, SessionRecreation>>>;
+type Recreations = Arc<Mutex<HashMap<SessionId, SessionRecreation>>>;
 /// The pass the writer holds before, and what releases it.
 #[cfg(debug_assertions)]
 type Gate = Arc<Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>>;
@@ -227,7 +227,7 @@ struct QueuedUsage {
 
 #[derive(Clone)]
 struct QueuedRow<R> {
-    session_id: CaudraId,
+    session_id: SessionId,
     row: R,
 }
 
@@ -479,7 +479,7 @@ impl SessionWriter {
     /// erased, because those rows are not the ones the event loop publishes.
     /// A session whose last save or delete failed, while one does. Stopping the writer then
     /// fails, so whatever stops it refuses to start meanwhile.
-    pub fn failing_session(&self) -> Option<CaudraId> {
+    pub fn failing_session(&self) -> Option<SessionId> {
         lock(&self.failing).iter().next().copied()
     }
 
@@ -521,26 +521,26 @@ impl SessionWriter {
     /// Changes the autopilot log of `session_id`, whose row must already exist
     /// or be queued. Never coalesced: the log keeps every decision and what
     /// became of it.
-    pub fn record_autopilot(&self, session_id: CaudraId, write: AutopilotWrite) {
+    pub fn record_autopilot(&self, session_id: SessionId, write: AutopilotWrite) {
         self.queue_log_write(&self.autopilot_writes, session_id, write, AUTOPILOT_LOG);
     }
 
     /// The changes to `session_id`'s autopilot log not yet written, oldest
     /// first. A change leaves the queue only once written, so a read of the
     /// log that starts after this call holds every change it does not list.
-    pub fn unwritten_autopilot(&self, session_id: CaudraId) -> Vec<AutopilotWrite> {
+    pub fn unwritten_autopilot(&self, session_id: SessionId) -> Vec<AutopilotWrite> {
         unwritten(&self.autopilot_writes, session_id)
     }
 
     /// Changes the goal log of `session_id`, as [`Self::record_autopilot`]
     /// changes the autopilot log.
-    pub fn record_goal_log(&self, session_id: CaudraId, write: GoalLogWrite) {
+    pub fn record_goal_log(&self, session_id: SessionId, write: GoalLogWrite) {
         self.queue_log_write(&self.goal_writes, session_id, write, GOAL_LOG);
     }
 
     /// The changes to `session_id`'s goal log not yet written, as
     /// [`Self::unwritten_autopilot`] lists the autopilot log's.
-    pub fn unwritten_goal_log(&self, session_id: CaudraId) -> Vec<GoalLogWrite> {
+    pub fn unwritten_goal_log(&self, session_id: SessionId) -> Vec<GoalLogWrite> {
         unwritten(&self.goal_writes, session_id)
     }
 
@@ -548,7 +548,7 @@ impl SessionWriter {
     fn queue_log_write<R>(
         &self,
         pending: &PendingRows<R>,
-        session_id: CaudraId,
+        session_id: SessionId,
         row: R,
         log: &'static str,
     ) {
@@ -567,13 +567,13 @@ impl SessionWriter {
     /// Keeps a decision-engine transcript row for `session_id`, whose row must
     /// already exist or be queued. Never coalesced: the transcript shows every
     /// one.
-    pub fn record_engine_decision(&self, session_id: CaudraId, decision: StoredEngineDecision) {
+    pub fn record_engine_decision(&self, session_id: SessionId, decision: StoredEngineDecision) {
         self.queue_row(&self.engine_decisions, session_id, decision, DECISION_ROW);
     }
 
     /// Keeps an account-switch transcript row for `session_id`, on the same
     /// terms as [`Self::record_engine_decision`].
-    pub fn record_account_switch(&self, session_id: CaudraId, switch: StoredAccountSwitch) {
+    pub fn record_account_switch(&self, session_id: SessionId, switch: StoredAccountSwitch) {
         self.queue_row(
             &self.account_switches,
             session_id,
@@ -596,7 +596,7 @@ impl SessionWriter {
         deferred::hold(&self.dir, DeferredRow::Calibration(calibration));
     }
 
-    fn queue_row<T>(&self, rows: &PendingRows<T>, session_id: CaudraId, row: T, kind: &str) {
+    fn queue_row<T>(&self, rows: &PendingRows<T>, session_id: SessionId, row: T, kind: &str) {
         rows.lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(QueuedRow { session_id, row });
@@ -735,13 +735,13 @@ impl SessionWriter {
     /// that was never written reports success, and a later save supersedes it.
     pub fn delete(
         &self,
-        id: CaudraId,
+        id: SessionId,
         done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
     ) {
         self.enqueue(id, Entry::Delete(Box::new(done)));
     }
 
-    pub fn delete_sync(&self, id: CaudraId) -> Result<(), SessionError> {
+    pub fn delete_sync(&self, id: SessionId) -> Result<(), SessionError> {
         let (done_tx, done_rx) = flume::bounded(1);
         self.delete(id, move |result| {
             let _ = done_tx.send(result);
@@ -762,7 +762,7 @@ impl SessionWriter {
         }
     }
 
-    fn enqueue(&self, id: CaudraId, entry: Entry) {
+    fn enqueue(&self, id: SessionId, entry: Entry) {
         let superseded = supersede(&mut lock(&self.pending), id, entry);
         if let Some(superseded) = superseded {
             resolve_entry(superseded, Err(superseded_error(id)));
@@ -985,7 +985,7 @@ fn claim<R>(pending: &PendingRows<R>) -> Vec<QueuedRow<R>> {
     mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn unwritten<R: Clone>(pending: &PendingRows<R>, session_id: CaudraId) -> Vec<R> {
+fn unwritten<R: Clone>(pending: &PendingRows<R>, session_id: SessionId) -> Vec<R> {
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1021,7 +1021,7 @@ fn writer_wait_error(error: flume::RecvTimeoutError) -> SessionError {
     }
 }
 
-fn superseded_error(id: CaudraId) -> SessionError {
+fn superseded_error(id: SessionId) -> SessionError {
     StorageError::Io(io::Error::other(format!(
         "storage operation for session {id} was superseded by a newer operation"
     )))
@@ -1031,7 +1031,11 @@ fn superseded_error(id: CaudraId) -> SessionError {
 /// Puts `entry` in the session's slot and returns what it displaced and did
 /// not take over: a newer save inherits an older save's waiters, while
 /// anything a delete replaces, or a delete a save replaces, is superseded.
-fn supersede(pending: &mut HashMap<CaudraId, Entry>, id: CaudraId, entry: Entry) -> Option<Entry> {
+fn supersede(
+    pending: &mut HashMap<SessionId, Entry>,
+    id: SessionId,
+    entry: Entry,
+) -> Option<Entry> {
     match (pending.remove(&id), entry) {
         (Some(Entry::Save(older)), Entry::Save(mut newer)) => {
             newer.take_over(older);
@@ -1066,7 +1070,7 @@ struct Writer {
     listeners: Listeners,
     database: Option<SessionDatabase>,
     ledger: Option<UsageLedger>,
-    cursors: HashMap<CaudraId, SessionCursor>,
+    cursors: HashMap<SessionId, SessionCursor>,
     seeded_cursors: SeededCursors,
     autopilot_writes: PendingRows<AutopilotWrite>,
     goal_writes: PendingRows<GoalLogWrite>,
@@ -1086,7 +1090,7 @@ struct Writer {
     size_warning_level: u32,
     /// Sessions already warned about approaching the load ceiling, so one that
     /// keeps growing says so once rather than once per save.
-    session_size_warned: HashSet<CaudraId>,
+    session_size_warned: HashSet<SessionId>,
     wal_warning_active: bool,
     commits_since_checkpoint: u32,
     checkpoint_stalls: u32,
@@ -1144,7 +1148,7 @@ impl Writer {
             .commit_permission_mutation(prepared)
     }
 
-    fn forget(&mut self, id: CaudraId) {
+    fn forget(&mut self, id: SessionId) {
         self.cursors.remove(&id);
         lock(&self.failing).remove(&id);
     }
@@ -1667,7 +1671,7 @@ impl Writer {
 
     /// Keeps `id`'s recreation beside those of the deleted sessions this process still leases.
     /// A session whose lease was let go is never saved again from here: its tab is gone.
-    fn keep_recreation(&self, id: CaudraId, recreation: SessionRecreation) {
+    fn keep_recreation(&self, id: SessionId, recreation: SessionRecreation) {
         let leased = leased_here(&self.dir);
         let mut deleted = self
             .deleted_sessions
@@ -1677,7 +1681,7 @@ impl Writer {
         deleted.insert(id, recreation);
     }
 
-    fn delete(&mut self, id: CaudraId) -> (Result<(), SessionError>, Option<SessionRecreation>) {
+    fn delete(&mut self, id: SessionId) -> (Result<(), SessionError>, Option<SessionRecreation>) {
         if self.database.is_none() {
             match SessionDatabase::open(&self.dir) {
                 Ok(database) => self.database = Some(database),
@@ -1704,7 +1708,7 @@ impl Writer {
         }
     }
 
-    fn report(&mut self, id: CaudraId, result: &Result<(), impl std::fmt::Display>) {
+    fn report(&mut self, id: SessionId, result: &Result<(), impl std::fmt::Display>) {
         match result {
             Ok(()) => {
                 if lock(&self.failing).remove(&id) {
@@ -1795,7 +1799,7 @@ impl Writer {
 
     /// Latches per session, and rearms only when a trim or a rewrite brings it
     /// back under the threshold, so a session that keeps growing warns once.
-    fn report_session_growth(&mut self, id: CaudraId, logical_bytes: usize) {
+    fn report_session_growth(&mut self, id: SessionId, logical_bytes: usize) {
         let limit = eager_load_limit();
         let threshold = limit / 100 * SESSION_LOAD_WARNING_PERCENT;
         if logical_bytes < threshold {
@@ -2361,7 +2365,7 @@ mod tests {
     fn pause_writer(writer: &SessionWriter) -> flume::Sender<()> {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
-        writer.delete(CaudraId::generate(), move |result| {
+        writer.delete(SessionId::generate(), move |result| {
             result.unwrap();
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(DRAIN_TIMEOUT).unwrap();
@@ -2500,7 +2504,7 @@ mod tests {
         let (writer, _warn_rx) = writer(&dir);
         let (done_tx, done_rx) = flume::bounded(1);
         lock(&writer.pending).insert(
-            CaudraId::generate(),
+            SessionId::generate(),
             Entry::Delete(Box::new(move |result| done_tx.send(result).unwrap())),
         );
 
@@ -2671,7 +2675,7 @@ mod tests {
         let (delete_tx, delete_rx) = flume::bounded(1);
         lock(&pending).insert(id, Entry::save(session, Some(save_tx)));
         lock(&pending).insert(
-            CaudraId::generate(),
+            SessionId::generate(),
             Entry::Delete(Box::new(move |result| delete_tx.send(result).unwrap())),
         );
         let expected_tabs = WorkspaceTabs {
@@ -3036,7 +3040,7 @@ mod tests {
             open.push(session.id);
             writer.save_sync(session).unwrap();
         }
-        open.extend([kept_id, CaudraId::generate()]);
+        open.extend([kept_id, SessionId::generate()]);
         if renamed {
             fs::rename(&cwd, &destination).unwrap();
         }
@@ -3680,7 +3684,7 @@ mod tests {
         // delete has already drained it; a repeat failure must stay silent.
         writer.send(Arc::clone(&session));
         let (done_tx, done_rx) = flume::bounded(1);
-        writer.delete(CaudraId::generate(), move |res| {
+        writer.delete(SessionId::generate(), move |res| {
             let _ = done_tx.send(res);
         });
         assert!(done_rx.recv_timeout(DRAIN_TIMEOUT).unwrap().is_err());
@@ -3822,7 +3826,7 @@ mod tests {
 
     /// Writes a session, then advances its stored version from outside this
     /// writer, as another Caudra does once this one has released the session.
-    fn released_and_advanced_elsewhere(writer: &mut Writer, dir: &StateDir) -> CaudraId {
+    fn released_and_advanced_elsewhere(writer: &mut Writer, dir: &StateDir) -> SessionId {
         let released = StoredSession::new(MODEL, CWD);
         writer.write(&released).unwrap();
         let mut elsewhere = StoredSession::load(released.id, dir).unwrap();
@@ -3910,7 +3914,7 @@ mod tests {
         let mut writer = bare_writer(&dir, warn_tx);
         let limit = eager_load_limit();
         let over = limit / 100 * SESSION_LOAD_WARNING_PERCENT;
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
 
         writer.report_session_growth(id, over - 1);
         assert!(warn_rx.try_recv().is_err(), "{SIZE_WARNED_TOO_EARLY}");
@@ -4006,16 +4010,16 @@ mod tests {
             writer.save_sync(Arc::new(session)).unwrap();
             writer.delete_sync(lease.id()).unwrap();
         };
-        let open = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
-        let closed = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
-        let last = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        let open = SessionLease::acquire(&dir, SessionId::generate()).unwrap();
+        let closed = SessionLease::acquire(&dir, SessionId::generate()).unwrap();
+        let last = SessionLease::acquire(&dir, SessionId::generate()).unwrap();
         saved_and_deleted(&open);
         saved_and_deleted(&closed);
         drop(closed);
 
         saved_and_deleted(&last);
 
-        let kept: HashSet<CaudraId> = recreations(&dir).lock().unwrap().keys().copied().collect();
+        let kept: HashSet<SessionId> = recreations(&dir).lock().unwrap().keys().copied().collect();
         assert_eq!(kept, HashSet::from([open.id(), last.id()]));
     }
 }

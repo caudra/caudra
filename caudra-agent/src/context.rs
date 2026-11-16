@@ -1207,7 +1207,7 @@ mod tests {
         DOCUMENT_TOKENS_PER_PAGE, DocumentSource, ImageMediaType, ImageSource, MessageKind,
         ReasoningSource, ReasoningTransport, ResponsesReasoning, Role,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::media::{MediaHash, StoredMedia};
     use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::json;
@@ -2091,7 +2091,7 @@ mod tests {
         let baseline = estimate_message_tokens(&[message.clone()]);
         let host_metadata = "host-only metadata ".repeat(LONG_METADATA_REPETITIONS);
         let output_ref = ToolOutputRef {
-            id: CaudraId::generate().legacy_base58().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: host_metadata.len(),
             line_count: LONG_METADATA_REPETITIONS,
         };

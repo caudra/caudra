@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::work::{COMPLETION_REQUIRED, PAUSED_BY_CANCEL, SESSION_CLOSED, TURN_FAILED, TURN_LIMIT};
-use super::{Delivery, MESSAGE_WORDS, Route, valid_name, valid_token};
+use super::{Delivery, Route, valid_token};
 
 const KEY_SEPARATOR: char = ':';
 const INVALID_KEY: &str =
@@ -84,7 +84,7 @@ impl FromStr for MessageKey {
             .rsplit_once(KEY_SEPARATOR)
             .filter(|(route, message_id)| {
                 Route::parse(route).is_ok()
-                    && (valid_name(message_id, MESSAGE_WORDS) || valid_token(message_id))
+                    && (super::message_id(message_id).is_some() || valid_token(message_id))
             })
             .map(|(route, message_id)| Self {
                 sender_route: route.to_owned(),
@@ -264,7 +264,7 @@ pub struct WorkCursor(pub(super) u64);
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use test_case::test_case;
 
     use super::{INVALID_KEY, KEY_SEPARATOR, MessageKey, SendFailureKind};
@@ -277,7 +277,7 @@ mod tests {
     fn route() -> String {
         Route {
             host: token().unwrap(),
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
             generation: token().unwrap(),
         }
         .target()

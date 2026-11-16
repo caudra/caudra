@@ -376,7 +376,7 @@ mod tests {
     };
     use caudra_config::FeatureFlags;
     use caudra_storage::StateDir;
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::media::{MediaHash, MediaStore};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use serde_json::Value;
@@ -459,7 +459,7 @@ mod tests {
             FeatureFlags::default()
         };
         super::super::register(&ctx.registry, ctx.config.features).unwrap();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         ctx.session_id = Some(SessionRef::from(session));
         ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
             temp.path().to_owned(),

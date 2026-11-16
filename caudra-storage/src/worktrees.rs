@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
 use crate::checkout::{self, CheckoutMember, RepositoryKey};
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionRelocation,
 };
@@ -34,7 +34,7 @@ struct RecordedWorktree {
     /// so none is missed when its directory, written through a symlink, no
     /// longer leads into the worktree once it is gone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    leaving: BTreeMap<CaudraId, Leaving>,
+    leaving: BTreeMap<SessionId, Leaving>,
 }
 
 /// A session a removal moves out of a worktree.
@@ -48,7 +48,7 @@ struct Leaving {
 
 /// The sessions [`remember`] recorded as leaving a worktree.
 #[derive(Debug)]
-pub struct Remembered(BTreeMap<CaudraId, Leaving>);
+pub struct Remembered(BTreeMap<SessionId, Leaving>);
 
 /// Sessions moved back out of one removed worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub fn forget_leaving(
 /// is skipped.
 pub fn move_leased(state_dir: &StateDir, moves: &[LeasedMove]) -> Result<(), SessionError> {
     let mut database = SessionDatabase::open_state(state_dir)?;
-    let mut locations: HashMap<CaudraId, SessionLocation> = database
+    let mut locations: HashMap<SessionId, SessionLocation> = database
         .local_session_locations()?
         .into_iter()
         .map(|location| (location.id, location))
@@ -230,7 +230,7 @@ pub fn reconcile_removed(state_dir: &StateDir) -> Result<Vec<MovedBack>, Session
 /// recorded as leaving, which that removal was free to move.
 pub fn reconcile_removed_where(
     state_dir: &StateDir,
-    admitted: impl Fn(CaudraId) -> bool,
+    admitted: impl Fn(SessionId) -> bool,
 ) -> Result<Vec<MovedBack>, SessionError> {
     let recorded: Recorded = SessionDatabase::open_state(state_dir)?
         .state_get(SCOPE_GLOBAL, RECORDED_WORKTREES_KEY)?
@@ -241,7 +241,7 @@ pub fn reconcile_removed_where(
             repositories.push(worktree.repository.clone());
         }
     }
-    let leaving = |id: CaudraId| {
+    let leaving = |id: SessionId| {
         recorded
             .values()
             .any(|worktree| worktree.leaving.contains_key(&id))
@@ -260,7 +260,7 @@ pub fn reconcile_removed_where(
 /// directory exists.
 pub fn reconcile_session(
     state_dir: &StateDir,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<Vec<MovedBack>, SessionError> {
     let database = SessionDatabase::open_state(state_dir)?;
     let Some(cwd) = database.local_session_cwd(id)?.map(PathBuf::from) else {
@@ -358,7 +358,7 @@ pub fn reconcile_repository(
 pub fn reconcile_repository_where(
     state_dir: &StateDir,
     repository: &RepositoryKey,
-    admitted: impl Fn(CaudraId) -> bool,
+    admitted: impl Fn(SessionId) -> bool,
 ) -> Result<Vec<MovedBack>, SessionError> {
     let members = checkout::members(repository);
     let mut database = SessionDatabase::open_state(state_dir)?;
@@ -478,7 +478,7 @@ fn move_back(
     root: &Path,
     worktree: &RecordedWorktree,
     members: &[CheckoutMember],
-    admitted: &impl Fn(CaudraId) -> bool,
+    admitted: &impl Fn(SessionId) -> bool,
 ) -> Result<MovedBack, SessionError> {
     let targets = targets(root, worktree, members);
     let found_there = |session: &SessionLocation| {
@@ -738,13 +738,13 @@ mod tests {
 
     type TestSession = Session<Message, Value, Value>;
 
-    fn session_in(state_dir: &StateDir, cwd: &Path) -> CaudraId {
+    fn session_in(state_dir: &StateDir, cwd: &Path) -> SessionId {
         let mut session = TestSession::new(MODEL, &cwd.to_string_lossy());
         session.save(state_dir).unwrap();
         session.id
     }
 
-    fn cwd_of(state_dir: &StateDir, id: CaudraId) -> PathBuf {
+    fn cwd_of(state_dir: &StateDir, id: SessionId) -> PathBuf {
         SessionDatabase::open_state(state_dir)
             .unwrap()
             .local_session_cwd(id)
@@ -893,7 +893,7 @@ mod tests {
         state_dir: &StateDir,
         main: &Path,
         worktree: &Path,
-        id: CaudraId,
+        id: SessionId,
         destination: &Path,
     ) -> Remembered {
         let repository = checkout::discover(main).unwrap().repository;

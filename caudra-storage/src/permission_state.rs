@@ -10,7 +10,7 @@ use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, SessionWorkspaceBinding,
 };
 
-use crate::id::CaudraId;
+use crate::id::{OperationId, RuleId, SessionId};
 use crate::permission_patterns::PatternDefinition;
 use crate::sessions::SessionDatabase;
 use crate::state::{SCOPE_GLOBAL, StateKey};
@@ -362,7 +362,7 @@ pub struct PermissionRuleRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RawPermissionSession {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub write_version: i64,
     pub cwd: String,
     pub metadata: String,
@@ -447,7 +447,7 @@ impl PermissionRuleRecord {
         review: Option<PermissionReview>,
     ) -> Result<Self, PermissionStateError> {
         let record = Self {
-            id: CaudraId::generate().to_string(),
+            id: RuleId::generate().to_string(),
             project: None,
             rule,
             review,
@@ -549,7 +549,7 @@ impl PermissionState {
 
     pub fn mutation_receipt(
         &self,
-        operation_id: CaudraId,
+        operation_id: OperationId,
     ) -> Result<Option<PermissionCommitReceipt>, PermissionMutationError> {
         self.database.permission_receipt(operation_id)
     }
@@ -735,7 +735,7 @@ fn new_record(
     review: Option<PermissionReview>,
 ) -> Result<PermissionRuleRecord, PermissionStateError> {
     let record = PermissionRuleRecord {
-        id: CaudraId::generate().to_string(),
+        id: RuleId::generate().to_string(),
         project,
         rule,
         review,
@@ -772,9 +772,9 @@ fn validate_record(
     record: &PermissionRuleRecord,
     persistent: bool,
 ) -> Result<(), PermissionStateError> {
-    record
+    let id = record
         .id
-        .parse::<CaudraId>()
+        .parse::<RuleId>()
         .map_err(|error| PermissionStateError::Invalid(format!("invalid record ID: {error}")))?;
     if record.label.as_ref().is_some_and(|label| {
         label.trim().is_empty()
@@ -787,10 +787,10 @@ fn validate_record(
         return Err(PermissionStateError::Invalid(INVALID_LABEL.into()));
     }
     if let Some(source) = &record.replaces {
-        source.record_id.parse::<CaudraId>().map_err(|error| {
+        let source_id = source.record_id.parse::<RuleId>().map_err(|error| {
             PermissionStateError::Invalid(format!("invalid replacement source ID: {error}"))
         })?;
-        if source.record_id == record.id {
+        if source_id == id {
             return Err(PermissionStateError::Invalid(
                 "a rule cannot replace itself".into(),
             ));
@@ -1284,7 +1284,7 @@ mod tests {
         StructuredPermissionRule, inventory_fingerprint, read_inventory, replace_reviewed,
         validate_command_pattern, validate_conversation_record,
     };
-    use crate::id::CaudraId;
+    use crate::id::{RuleId, SessionId};
     use crate::sessions::{SESSIONS_DB_FILE, SessionLease};
     use crate::state::{self, SCOPE_GLOBAL};
     use crate::{StateDir, now_epoch};
@@ -1527,7 +1527,7 @@ mod tests {
             vec![
                 (source.id, None, rule(PermissionLifetime::Global), None),
                 (
-                    CaudraId::generate().to_string(),
+                    RuleId::generate().to_string(),
                     None,
                     rule(PermissionLifetime::Global),
                     None,
@@ -1578,7 +1578,7 @@ mod tests {
         let original = state.records().to_vec();
         let fingerprint = inventory_fingerprint(&original).unwrap();
         drop(state);
-        let _lease = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        let _lease = SessionLease::acquire(&dir, SessionId::generate()).unwrap();
         assert!(
             replace_reviewed(
                 &dir,
@@ -1893,7 +1893,7 @@ mod tests {
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let mut state = PermissionState::open(&state_dir).unwrap();
         let invalid = PermissionRuleRecord {
-            id: crate::id::CaudraId::generate().to_string(),
+            id: RuleId::generate().to_string(),
             project: None,
             rule: rule(PermissionLifetime::Project),
             review: None,

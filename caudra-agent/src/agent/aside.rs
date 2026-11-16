@@ -283,7 +283,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::background::ShellJobMetadata;
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::media::MediaStore;
     use caudra_storage::plans::PlanFile;
     use serde_json::{Map, Value, json};
@@ -1044,7 +1044,7 @@ mod tests {
     struct RunningJob {
         _root: TempDir,
         tasks: BackgroundTasks,
-        session: CaudraId,
+        session: SessionId,
         task_id: String,
     }
 

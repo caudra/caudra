@@ -31,7 +31,7 @@ const CHILDREN = readFileSync(new URL("./fixtures/children/transcript.jsonl", im
 const CHILDREN_PARENT = "ses_01m772kew8ehktxf3z3x4w7gy7"
 /** Recorded lines, 1-based: the delegating calls and both children's first frames. */
 const CHILDREN_STARTED = 28
-const CHILD = "find-the-callers"
+const CHILD = "tsk_find-the-callers"
 /** The width a call's target keeps however long its verb is. */
 const TARGET_FLOOR_PX = 48
 /** Rows land on whole pixels, sizes need not. */

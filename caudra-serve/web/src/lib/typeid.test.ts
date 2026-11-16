@@ -7,6 +7,8 @@ const DRAWS = 1000
 const LEGACY_SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
 const SESSION = "ses_0vkjvr2phecyyz4a0pmkzqbyq8"
 const SUBAGENT = "tsk_review"
+const LEGACY_SUBAGENT = "review"
+const FOREIGN_CHILD = "toolu_01Review"
 /** Past any clock this test runs at, so no id made before it holds the millisecond back. */
 const EPOCH_MS = 4_000_000_000_000
 
@@ -77,6 +79,9 @@ describe("currentSessionId", () => {
     [`${LEGACY_SESSION}/${SUBAGENT}`, `${SESSION}/${SUBAGENT}`],
     [SESSION, SESSION],
     [`${SESSION}/${SUBAGENT}`, `${SESSION}/${SUBAGENT}`],
+    [`${SESSION}/${LEGACY_SUBAGENT}`, `${SESSION}/${SUBAGENT}`],
+    [`${LEGACY_SESSION}/${LEGACY_SUBAGENT}`, `${SESSION}/${SUBAGENT}`],
+    [`${SESSION}/${FOREIGN_CHILD}`, `${SESSION}/${FOREIGN_CHILD}`],
     ["home", "home"],
   ])("spells %s as %s", (id, current) => {
     expect(currentSessionId(id)).toBe(current)

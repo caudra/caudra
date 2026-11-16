@@ -49,7 +49,7 @@ use caudra_config::ResumeInterrupted;
 #[cfg(test)]
 use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::{CaudraId, ControllerId, ItemId};
+use caudra_storage::id::{ControllerId, ItemId, SessionId};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowState};
 use futures_lite::future;
@@ -259,7 +259,7 @@ pub(crate) struct AgentHandles {
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
-    session_id: CaudraId,
+    session_id: SessionId,
     /// What the tab's copy keeps current of the host's runtimes, `None` when the session's
     /// runtime runs in the tab's process, where the tab reads what the runtime shares in place
     /// of asking it.
@@ -1168,12 +1168,12 @@ impl AgentHandles {
         }
     }
 
-    pub(crate) fn runs_session(&self, id: CaudraId) -> bool {
+    pub(crate) fn runs_session(&self, id: SessionId) -> bool {
         self.session_id == id
     }
 
     #[cfg(test)]
-    pub(crate) fn session_id(&self) -> CaudraId {
+    pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
     }
 
@@ -2443,7 +2443,7 @@ mod tests {
     }
 
     /// A tab over `state_dir`, a session it opened there, and the test's share of its lease.
-    fn leased_session(state_dir: &StateDir) -> (Tab, AgentHandles, CaudraId, Arc<SessionLease>) {
+    fn leased_session(state_dir: &StateDir) -> (Tab, AgentHandles, SessionId, Arc<SessionLease>) {
         let app = test_app();
         let tab = Tab::new(state_dir, &app, Arc::new(StubProvider(None)));
         let session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
@@ -2460,7 +2460,7 @@ mod tests {
 
     /// Whether `id`'s lease comes free within [`LONG_TIMEOUT`], since the
     /// last share is let go of on a thread of its own.
-    fn lease_freed(state_dir: &StateDir, id: CaudraId) -> bool {
+    fn lease_freed(state_dir: &StateDir, id: SessionId) -> bool {
         let until = Instant::now() + LONG_TIMEOUT;
         while Instant::now() < until {
             if SessionLease::acquire(state_dir, id).is_ok() {

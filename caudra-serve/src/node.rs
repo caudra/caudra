@@ -17,7 +17,7 @@ use caudra_link::CloseCode;
 #[cfg(test)]
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -75,7 +75,7 @@ pub(crate) trait Node: Send + Sync {
 
     /// Joins `session` for a native client, as [`AcpConnector::join_native`]
     /// does. `None` from a node that serves no native client.
-    fn join_native(&self, _session: CaudraId, _controller: String) -> Option<NativeJoin> {
+    fn join_native(&self, _session: SessionId, _controller: String) -> Option<NativeJoin> {
         None
     }
 }
@@ -294,7 +294,7 @@ impl Node for LocalNode {
             .boxed()
     }
 
-    fn join_native(&self, session: CaudraId, controller: String) -> Option<NativeJoin> {
+    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
         self.host.join_native(session, controller)
     }
 }

@@ -32,7 +32,7 @@ use caudra_lua::PluginHost;
 use caudra_providers::model::Model;
 use caudra_sandbox::InstanceRecord;
 use caudra_storage::history_search::HistoryScope;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionOpenRetry,
@@ -797,7 +797,7 @@ fn resolve_session(
     storage: &StateDir,
 ) -> Result<SessionTab> {
     if let Some(raw) = session_id {
-        let id: CaudraId = raw
+        let id: SessionId = raw
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("invalid session id {raw:?}: {e}"))?;
         let lease = Arc::new(SessionLease::acquire(storage, id)?);
@@ -887,7 +887,7 @@ fn resumed_session_cwd(cli: &Cli, storage: &StateDir) -> Result<(Option<PathBuf>
     let Some(id) = cli
         .session
         .as_deref()
-        .and_then(|raw| raw.parse::<CaudraId>().ok())
+        .and_then(|raw| raw.parse::<SessionId>().ok())
     else {
         return Ok((None, Vec::new()));
     };
@@ -1444,7 +1444,7 @@ fn resolve_remote_sessions(
 ) -> Result<ResolvedSessions> {
     let resume_id = if let Some(raw) = session_id {
         Some(
-            raw.parse::<CaudraId>()
+            raw.parse::<SessionId>()
                 .map_err(|error| color_eyre::eyre::eyre!("invalid session id {raw:?}: {error}"))?,
         )
     } else if continue_session {
@@ -2463,7 +2463,7 @@ mod tests {
         Server, create_bound, name as sandbox_name, restartable, setup_in,
     };
     use caudra_serve::SessionVisibility;
-    use caudra_storage::id::{ItemId, MessageId};
+    use caudra_storage::id::{ItemId, MessageId, SandboxId};
     use caudra_storage::permission_patterns::{
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
@@ -3850,7 +3850,7 @@ mod tests {
         assert_eq!(merged.as_deref(), expected);
     }
 
-    fn save_test_session(storage: &StateDir, cwd: &Path) -> CaudraId {
+    fn save_test_session(storage: &StateDir, cwd: &Path) -> SessionId {
         let mut session = AppSession::new(TEST_MODEL, &cwd.to_string_lossy());
         let id = session.id;
         session.save(storage).unwrap();
@@ -4033,7 +4033,7 @@ mod tests {
                 .replace("caudra:local:v1", "https://sandbox.test"),
         )
         .unwrap();
-        let remote = remote.with_sandbox_record(CaudraId::generate()).unwrap();
+        let remote = remote.with_sandbox_record(SandboxId::generate()).unwrap();
         let resolved =
             resolve_remote_sessions(false, None, TEST_MODEL, ".", &storage, &remote).unwrap();
         let session = &resolved.tabs[0].session;
@@ -4064,7 +4064,7 @@ mod tests {
                 .replace("caudra:local:v1", "https://sandbox.test"),
         )
         .unwrap();
-        let binding = binding.with_sandbox_record(CaudraId::generate()).unwrap();
+        let binding = binding.with_sandbox_record(SandboxId::generate()).unwrap();
         let mut session = AppSession::new_with_workspace(TEST_MODEL, ".", binding.clone());
         session.save(&storage).unwrap();
         let id = session.id;
@@ -4107,7 +4107,7 @@ mod tests {
         }
     }
 
-    fn assert_private(storage: &StateDir, id: CaudraId) {
+    fn assert_private(storage: &StateDir, id: SessionId) {
         assert!(private_sessions(storage).unwrap().contains(&id));
         assert!(
             !SessionVisibility::All
@@ -4123,7 +4123,7 @@ mod tests {
     /// reconnects, and once the tab is reopened.
     #[test]
     fn a_private_tab_is_never_listed_while_its_sandbox_restarts() {
-        let watched = Arc::new(Mutex::new(None::<(StateDir, CaudraId)>));
+        let watched = Arc::new(Mutex::new(None::<(StateDir, SessionId)>));
         let during_control = Arc::clone(&watched);
         let controls = Arc::new(AtomicUsize::new(0));
         let sent = Arc::clone(&controls);
@@ -4293,11 +4293,11 @@ mod tests {
         .unwrap();
         let launched = SessionAddress {
             node: RESTART_NODE.into(),
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
         };
         let current = SessionAddress {
             node: RESTART_NODE.into(),
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
         };
         let attached = if detached { Vec::new() } else { vec![current] };
         let command = restart::restart_command(

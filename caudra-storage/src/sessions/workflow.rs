@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
-use crate::id::CaudraId;
+use crate::id::{SessionId, WorkflowRunId};
 use crate::sessions::{SessionDatabase, SessionError};
 use crate::words::DescriptiveIdCandidates;
 
@@ -197,7 +197,7 @@ pub struct WorkflowHistoryRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowRunRow {
     pub run_id: String,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub display_name: String,
     pub workflow_name: String,
     pub source_kind: WorkflowSourceKind,
@@ -313,7 +313,10 @@ impl SessionDatabase {
     ) -> Result<String, SessionError> {
         let transaction =
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
-        for candidate in DescriptiveIdCandidates::new(&row.run_id, WORKFLOW_ID_FALLBACK) {
+        let candidates = DescriptiveIdCandidates::new(&row.run_id, WORKFLOW_ID_FALLBACK)
+            .map_while(|candidate| WorkflowRunId::from_body(&candidate).ok())
+            .map(WorkflowRunId::into_string);
+        for candidate in candidates {
             let exists: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id = ?1)",
                 params![candidate],
@@ -447,7 +450,7 @@ impl SessionDatabase {
     /// The newest runs of one session, at most [`MAX_RUNS_PER_LOAD`].
     pub fn load_workflow_runs(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<WorkflowRunRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM workflow_runs WHERE session_id = ?1 \
@@ -554,7 +557,7 @@ impl SessionDatabase {
     /// flight fails. Returns how many runs changed.
     pub fn interrupt_active_workflow_runs(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<u64, SessionError> {
         let transaction = self.connection().unchecked_transaction()?;
         transaction.execute(
@@ -758,7 +761,7 @@ impl SessionDatabase {
     /// revision)` pairs oldest change first.
     pub fn pending_workflow_outbox(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<(String, u64)>, SessionError> {
         let mut statement = self.connection().prepare(
             "SELECT run_id, revision FROM workflow_runs \
@@ -791,7 +794,7 @@ impl SessionDatabase {
 
     pub fn workflow_receipt_exists(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         run_id: &str,
         revision: u64,
     ) -> Result<bool, SessionError> {
@@ -803,7 +806,7 @@ impl SessionDatabase {
     }
 
     /// Bytes every workflow row of a session accounts for.
-    pub fn workflow_bytes(&self, session_id: CaudraId) -> Result<u64, SessionError> {
+    pub fn workflow_bytes(&self, session_id: SessionId) -> Result<u64, SessionError> {
         let bytes: i64 = self.connection().query_row(
             &format!("SELECT {SESSION_WORKFLOW_BYTES} FROM (SELECT ?1 AS id) AS sessions"),
             params![session_id.as_bytes().as_slice()],
@@ -846,7 +849,7 @@ pub(crate) fn workflow_totals(connection: &Connection) -> Result<WorkflowTotals,
 /// `interrupted`.
 pub(crate) fn trim_workflow_runs(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<WorkflowTrim, SessionError> {
     let (call_rows, call_bytes) = trim_run_children(connection, session_id, "workflow_calls")?;
     let (event_rows, event_bytes) =
@@ -864,7 +867,7 @@ pub(crate) fn trim_workflow_runs(
 /// what went. `table` is one of this module's own names, never input.
 fn trim_run_children(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
     table: &'static str,
 ) -> Result<(i64, i64), SessionError> {
     let counted = connection.query_row(
@@ -887,7 +890,7 @@ fn trim_run_children(
 
 pub(super) fn interrupt_runs(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
     statuses: &[WorkflowRunStatus],
 ) -> Result<u64, SessionError> {
     let statuses = serde_json::to_string(
@@ -1080,7 +1083,7 @@ where
         })
 }
 
-fn session_id_from_row(row: &Row<'_>, index: usize) -> Result<CaudraId, SessionError> {
+fn session_id_from_row(row: &Row<'_>, index: usize) -> Result<SessionId, SessionError> {
     let bytes: Vec<u8> = row.get(index)?;
     let bytes: [u8; 16] =
         bytes
@@ -1090,7 +1093,7 @@ fn session_id_from_row(row: &Row<'_>, index: usize) -> Result<CaudraId, SessionE
                 field: "workflow_runs.session_id",
                 reason: format!("expected 16 bytes, found {}", bytes.len()),
             })?;
-    Ok(CaudraId::from_bytes(bytes))
+    Ok(SessionId::from_bytes(bytes))
 }
 
 fn signed(value: u64) -> Result<i64, SessionError> {
@@ -1171,7 +1174,7 @@ mod tests {
         }
     }
 
-    fn open() -> (TempDir, StateDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, StateDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let mut database = SessionDatabase::open(&state_dir).unwrap();
@@ -1180,7 +1183,7 @@ mod tests {
         (temp, state_dir, database, session.id)
     }
 
-    fn run(session_id: CaudraId, run_id: &str) -> WorkflowRunRow {
+    fn run(session_id: SessionId, run_id: &str) -> WorkflowRunRow {
         WorkflowRunRow {
             run_id: run_id.into(),
             session_id,
@@ -1652,7 +1655,7 @@ mod tests {
             stats.logical_bytes + bytes,
             "{BYTES_ARE_ACCOUNTED}"
         );
-        assert_eq!(database.workflow_bytes(CaudraId::generate()).unwrap(), 0);
+        assert_eq!(database.workflow_bytes(SessionId::generate()).unwrap(), 0);
     }
 
     #[test]

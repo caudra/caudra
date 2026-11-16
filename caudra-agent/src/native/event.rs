@@ -1506,7 +1506,7 @@ pub(crate) mod tests {
         ToolAccounting, ToolDoneEvent, ToolOutput, ToolOutputLimits, ToolStartEvent,
         TurnCompleteEvent,
     };
-    use caudra_storage::id::{CaudraId, ControllerId, ItemId};
+    use caudra_storage::id::{ControllerId, ItemId, SessionId};
 
     pub(crate) const FRAME_SEQUENCE: u64 = 42;
     pub(crate) const FRAME_EPOCH: u64 = 3;
@@ -2252,7 +2252,7 @@ pub(crate) mod tests {
                 phase: None,
             }),
             task: Some(Arc::new(TaskProvenance {
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 task_id: TASK_ID.to_owned(),
                 invocation_id: TEXT.to_owned(),
             })),

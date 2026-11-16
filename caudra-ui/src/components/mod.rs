@@ -127,10 +127,11 @@ use caudra_providers::accounts::Reroute;
 use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
-    AutomationEventOrigin, COUNT_SUFFIXES, CaudraId, HistoryItem, ItemId, ModelPurpose,
-    PeerMessageOrigin, TaskEventOrigin, compact_count,
+    AutomationEventOrigin, COUNT_SUFFIXES, HistoryItem, ItemId, ModelPurpose, PeerMessageOrigin,
+    TaskEventOrigin, compact_count,
 };
 use caudra_storage::accounts::AccountName;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
 use caudra_workbench::PointerShape;
@@ -1201,7 +1202,7 @@ pub enum Action {
     },
     RelocateSessions {
         request: SessionRelocation,
-        donor: Option<(CaudraId, String)>,
+        donor: Option<(SessionId, String)>,
     },
     OpenWorktrees(WorktreeView),
     /// Opens the checkout at the path, where this repository's other
@@ -1254,11 +1255,11 @@ pub enum Action {
     TrustMcpOnce(String),
     TrustMcpProject(String),
     RejectMcp(String),
-    FocusSession(caudra_storage::id::CaudraId),
+    FocusSession(SessionId),
     /// Opens a session that works in `cwd`, in another checkout of this
     /// repository.
     OpenSessionElsewhere {
-        id: caudra_storage::id::CaudraId,
+        id: SessionId,
         cwd: PathBuf,
     },
     /// Goes to a search hit in another session: opens it where it works, `cwd` for a local
@@ -1267,12 +1268,12 @@ pub enum Action {
         reference: caudra_storage::history_search::HistoryRef,
         cwd: Option<PathBuf>,
     },
-    DeleteSession(caudra_storage::id::CaudraId),
+    DeleteSession(SessionId),
     SetSessionTitle {
-        id: caudra_storage::id::CaudraId,
+        id: SessionId,
         title: String,
     },
-    GenerateSessionTitle(caudra_storage::id::CaudraId),
+    GenerateSessionTitle(SessionId),
     OpenUrl(String),
     /// A local file for the system's own viewer.
     OpenFile(std::path::PathBuf),

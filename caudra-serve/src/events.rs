@@ -27,7 +27,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
 use caudra_link::control::ProcessKind;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::{StateDir, StorageError};
 use caudra_terminal_host::status::{PaneState, PaneSubagent};
@@ -135,7 +135,7 @@ impl Activity {
 /// terminal says.
 #[derive(Clone, Debug)]
 pub struct ListedSession {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub activity: Option<Activity>,
 }
 
@@ -151,7 +151,7 @@ pub trait TerminalSessions: Send + Sync {
     /// takes such a request, none lists the session for one.
     fn release(
         &self,
-        session: CaudraId,
+        session: SessionId,
         holder: u32,
         when: ReleaseWhen,
         within: Duration,
@@ -167,7 +167,7 @@ pub trait TerminalSessions: Send + Sync {
 pub struct StatusFeed(Arc<Feed>);
 
 struct Feed {
-    hosted: Mutex<HashMap<CaudraId, Hosted>>,
+    hosted: Mutex<HashMap<SessionId, Hosted>>,
     changed: Notify,
     terminals: Arc<dyn TerminalSessions>,
 }
@@ -188,7 +188,7 @@ impl StatusFeed {
 
     /// What `session`, which the server hosts, does now. It only hands the
     /// change on, so a host may call it under its own locks.
-    pub fn hosted(&self, session: CaudraId, activity: Activity) {
+    pub fn hosted(&self, session: SessionId, activity: Activity) {
         self.hosted_sessions().insert(
             session,
             Hosted {
@@ -201,14 +201,14 @@ impl StatusFeed {
 
     /// `session`, which the server hosted, has closed, so nothing it told is
     /// kept, whether a stream is open or not.
-    pub fn ended(&self, session: CaudraId) {
+    pub fn ended(&self, session: SessionId) {
         if self.hosted_sessions().remove(&session).is_some() {
             self.0.changed.notify_one();
         }
     }
 
     /// What `session`, which the server hosts, last told it does.
-    pub(crate) fn activity(&self, session: CaudraId) -> Option<Activity> {
+    pub(crate) fn activity(&self, session: SessionId) -> Option<Activity> {
         self.hosted_sessions()
             .get(&session)
             .map(|hosted| hosted.activity.clone())
@@ -218,7 +218,7 @@ impl StatusFeed {
         Arc::clone(&self.0.terminals)
     }
 
-    fn hosted_sessions(&self) -> MutexGuard<'_, HashMap<CaudraId, Hosted>> {
+    fn hosted_sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Hosted>> {
         self.0.hosted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -246,7 +246,7 @@ pub(crate) struct HeldBy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct SessionStatus {
-    pub session: CaudraId,
+    pub session: SessionId,
     /// The node that holds the session, [`SELF_NODE`] for the server's own.
     pub node: String,
     /// `None` where the holder does not say, as a terminal on Windows, and
@@ -294,7 +294,7 @@ pub(crate) struct NodePresence {
 /// the clock of each board of the server's own node.
 #[derive(Default)]
 struct Told {
-    sessions: BTreeMap<CaudraId, SessionStatus>,
+    sessions: BTreeMap<SessionId, SessionStatus>,
     nodes: BTreeMap<String, NodePresence>,
     lists: Lists,
     linked: BTreeMap<String, Lists>,
@@ -368,7 +368,7 @@ struct Listed {
 }
 
 impl SessionStatus {
-    fn new(session: CaudraId, holder: Holder, activity: Option<Activity>) -> Self {
+    fn new(session: SessionId, holder: Holder, activity: Option<Activity>) -> Self {
         let (state, subagents, more, shells) =
             activity.map_or((None, Vec::new(), 0, None), |activity| {
                 (
@@ -396,7 +396,7 @@ impl SessionStatus {
     /// A session of a linked node, which a terminal holds when a TUI does
     /// and the server otherwise.
     pub(crate) fn held(
-        session: CaudraId,
+        session: SessionId,
         held_by: HeldBy,
         state: Option<PaneState>,
         offline: bool,
@@ -528,12 +528,12 @@ struct Sources {
 #[derive(Default)]
 struct Seen {
     visible: SessionVisibility,
-    own: HashSet<CaudraId>,
-    stopping: HashSet<CaudraId>,
-    elsewhere: Vec<CaudraId>,
+    own: HashSet<SessionId>,
+    stopping: HashSet<SessionId>,
+    elsewhere: Vec<SessionId>,
     listed: Vec<ListedSession>,
     /// The sessions open anywhere that the server's own store saved.
-    saved: HashSet<CaudraId>,
+    saved: HashSet<SessionId>,
     /// The session list clock.
     clock: u64,
     boards: Arc<BTreeMap<String, u64>>,
@@ -745,7 +745,7 @@ impl Sources {
     /// and moves the session list clock when the list changed. The sessions
     /// in `saved` were saved when asked before. A remote node's
     /// sessions are never read: they are saved in its own store.
-    fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>, saved: HashSet<CaudraId>) {
+    fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>, saved: HashSet<SessionId>) {
         let host = Arc::clone(&self.host);
         let state_dir = self.state_dir.clone();
         let terminals = Arc::clone(&self.feed.0.terminals);
@@ -865,8 +865,8 @@ pub(crate) fn told_terminals<T: Serialize + ?Sized>(node: &str, terminals: &T) -
 /// What the session lists show of each session open: where, who holds it,
 /// and whether the server's own store saved it.
 fn listed_statuses(
-    sessions: &BTreeMap<CaudraId, SessionStatus>,
-) -> impl Iterator<Item = (&CaudraId, &str, Option<&Holder>, bool)> {
+    sessions: &BTreeMap<SessionId, SessionStatus>,
+) -> impl Iterator<Item = (&SessionId, &str, Option<&Holder>, bool)> {
     sessions.values().map(|status| {
         (
             &status.session,
@@ -882,9 +882,9 @@ fn listed_statuses(
 /// store is read only for the rest. Blocks.
 pub(crate) fn saved_open(
     state_dir: &StateDir,
-    open: impl Iterator<Item = CaudraId>,
-    known: &HashSet<CaudraId>,
-) -> HashSet<CaudraId> {
+    open: impl Iterator<Item = SessionId>,
+    known: &HashSet<SessionId>,
+) -> HashSet<SessionId> {
     let mut saved = HashSet::new();
     let mut unknown = HashSet::new();
     for session in open {
@@ -933,9 +933,9 @@ impl Seen {
         &self,
         feed: &StatusFeed,
         linked: Vec<SessionStatus>,
-    ) -> BTreeMap<CaudraId, SessionStatus> {
+    ) -> BTreeMap<SessionId, SessionStatus> {
         let hosted = feed.hosted_sessions();
-        let mut statuses: BTreeMap<CaudraId, SessionStatus> = self
+        let mut statuses: BTreeMap<SessionId, SessionStatus> = self
             .own
             .iter()
             .map(|&session| {
@@ -1273,7 +1273,7 @@ mod tests {
     #[test_case(false; "local_holder_arrives_first")]
     #[test_case(true; "linked_owner_arrives_first")]
     fn a_linked_tui_owns_a_shared_state_session_until_it_unlinks(linked_first: bool) {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let feed = StatusFeed::new(Arc::new(Terminals::default()));
         let owner = SessionStatus::held(
             id,
@@ -1385,7 +1385,7 @@ mod tests {
         String::from_utf8(to_bytes(body, usize::MAX).await.unwrap().to_vec()).unwrap()
     }
 
-    fn listed(id: CaudraId, activity: Activity) -> ListedSession {
+    fn listed(id: SessionId, activity: Activity) -> ListedSession {
         ListedSession {
             id,
             activity: Some(activity),
@@ -1411,7 +1411,7 @@ mod tests {
     }
 
     /// A server hosting `own`, whose terminals list what the test says.
-    fn serve(own: Vec<CaudraId>, limits: Limits) -> (TestServer, StatusFeed, Arc<Terminals>) {
+    fn serve(own: Vec<SessionId>, limits: Limits) -> (TestServer, StatusFeed, Arc<Terminals>) {
         let terminals = Arc::new(Terminals::default());
         let (server, feed) = serve_with(
             own,
@@ -1422,7 +1422,7 @@ mod tests {
     }
 
     fn serve_with(
-        own: Vec<CaudraId>,
+        own: Vec<SessionId>,
         limits: Limits,
         terminals: Arc<dyn TerminalSessions>,
     ) -> (TestServer, StatusFeed) {
@@ -1539,8 +1539,8 @@ mod tests {
 
     #[test]
     fn a_stream_opens_with_every_session_open_anywhere() {
-        let own = CaudraId::generate();
-        let theirs = CaudraId::generate();
+        let own = SessionId::generate();
+        let theirs = SessionId::generate();
         let (server, feed, terminals) = serve(vec![own], SERVE_LIMITS);
         feed.hosted(own, blocked());
         terminals.list(vec![listed(theirs, working())]);
@@ -1557,9 +1557,9 @@ mod tests {
 
     #[test]
     fn restricted_status_excludes_hidden_open_and_terminal_sessions() {
-        let visible = CaudraId::generate();
-        let hidden = CaudraId::generate();
-        let terminal = CaudraId::generate();
+        let visible = SessionId::generate();
+        let hidden = SessionId::generate();
+        let terminal = SessionId::generate();
         let (host, _detaches) = Echo::hosting(
             [visible, hidden]
                 .map(|id| OpenSession { id, cwd: None })
@@ -1583,7 +1583,7 @@ mod tests {
 
     #[test]
     fn privacy_removes_live_status_as_an_ordinary_close_and_public_restores_it() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let (server, feed, terminals) = serve(vec![id], SERVE_LIMITS);
         let lease = SessionLease::acquire(&server.state_dir, id).unwrap();
         feed.hosted(id, working());
@@ -1601,7 +1601,7 @@ mod tests {
 
     #[test]
     fn a_session_going_private_moves_the_session_clock() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let (server, feed, terminals) = serve(vec![id], SERVE_LIMITS);
         let lease = SessionLease::acquire(&server.state_dir, id).unwrap();
         feed.hosted(id, working());
@@ -1617,8 +1617,8 @@ mod tests {
 
     #[test]
     fn only_changes_are_sent() {
-        let own = CaudraId::generate();
-        let theirs = CaudraId::generate();
+        let own = SessionId::generate();
+        let theirs = SessionId::generate();
         let (server, feed, terminals) = serve(vec![own], SERVE_LIMITS);
         terminals.list(vec![listed(theirs, working())]);
         let mut events = Events::open(&server);
@@ -1664,7 +1664,7 @@ mod tests {
 
     #[test]
     fn subagents_past_the_listed_ones_are_counted() {
-        let own = CaudraId::generate();
+        let own = SessionId::generate();
         let (server, feed, _terminals) = serve(vec![own], SERVE_LIMITS);
         let running = (0..=MAX_LISTED_SUBAGENTS)
             .map(|index| PaneSubagent {
@@ -1683,7 +1683,7 @@ mod tests {
 
     #[test]
     fn a_session_the_server_still_stops_says_so() {
-        let own = CaudraId::generate();
+        let own = SessionId::generate();
         let (host, _detaches) =
             Echo::hosting_stopping(vec![OpenSession { id: own, cwd: None }], vec![own]);
         let server = TestServer::start_with_status(SERVE_LIMITS, host, no_status());
@@ -1697,7 +1697,7 @@ mod tests {
     #[test]
     fn a_holder_that_exits_is_no_longer_in_a_terminal() {
         let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
-        let theirs = CaudraId::generate();
+        let theirs = SessionId::generate();
         let holder = LeaseHolder::spawn(&server.state_dir, theirs);
         let mut events = Events::open(&server);
         assert_eq!(
@@ -1716,7 +1716,7 @@ mod tests {
     #[test]
     fn what_the_host_told_of_a_session_it_no_longer_runs_is_forgotten() {
         let (server, feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
-        feed.hosted(CaudraId::generate(), working());
+        feed.hosted(SessionId::generate(), working());
 
         assert!(Events::open(&server).snapshot(&server).is_empty());
         assert!(feed.hosted_sessions().is_empty());
@@ -1727,7 +1727,7 @@ mod tests {
         let (_server, feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
 
         for _ in 0..CLOSE_CYCLES {
-            let session = CaudraId::generate();
+            let session = SessionId::generate();
             feed.hosted(session, working());
             feed.ended(session);
         }
@@ -1750,7 +1750,7 @@ mod tests {
 
     #[test]
     fn a_session_tells_its_running_shells_only_where_its_holder_says() {
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let held_by = HeldBy {
             node: SELF_NODE.to_owned(),
             instance: String::new(),
@@ -1768,7 +1768,7 @@ mod tests {
 
     #[test]
     fn hosted_changes_reach_a_stream_while_a_poll_hangs() {
-        let own = CaudraId::generate();
+        let own = SessionId::generate();
         let (entered, started) = std_mpsc::channel();
         let (release, released) = std_mpsc::channel();
         let terminals = Arc::new(Hanging {
@@ -1976,9 +1976,9 @@ mod tests {
     /// A server hosting [`STALLED_SESSIONS`] sessions, each with its
     /// subagents listed under long names, so a snapshot outgrows what a
     /// socket and hyper buffer between them.
-    fn serve_large() -> (TestServer, StatusFeed, Vec<CaudraId>) {
-        let own: Vec<CaudraId> = (0..STALLED_SESSIONS)
-            .map(|_| CaudraId::generate())
+    fn serve_large() -> (TestServer, StatusFeed, Vec<SessionId>) {
+        let own: Vec<SessionId> = (0..STALLED_SESSIONS)
+            .map(|_| SessionId::generate())
             .collect();
         let (server, feed, _terminals) = serve(own.clone(), SERVE_LIMITS);
         let named = |index: usize| PaneSubagent {
@@ -2075,7 +2075,7 @@ mod tests {
 
     #[test]
     fn a_stream_opened_again_starts_from_what_is_open_now() {
-        let own = CaudraId::generate();
+        let own = SessionId::generate();
         let (server, feed, _terminals) = serve(vec![own], SERVE_LIMITS);
         let mut first = Events::open(&server);
         first.snapshot(&server);
@@ -2091,7 +2091,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_falls_behind_is_dropped() {
-        let own = CaudraId::generate();
+        let own = SessionId::generate();
         let (events, mut received) = mpsc::channel(1);
         let mut streams = vec![joined(events)];
         let sent = Told::default();
@@ -2528,7 +2528,7 @@ mod tests {
 
     #[test]
     fn a_stream_outlives_the_connection_lifetime() {
-        let own = CaudraId::generate();
+        let own = SessionId::generate();
         let (server, feed, _terminals) = serve(
             vec![own],
             Limits {

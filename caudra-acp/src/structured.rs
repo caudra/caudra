@@ -17,7 +17,7 @@ use caudra_config::config_file::{
     project_config_path, resolve_config_dir,
 };
 use caudra_providers::ContentBlock;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CallId, SessionRef};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::{StateDir, StorageError};
@@ -707,7 +707,7 @@ impl Stream {
             );
         }
         if let Some(notice) = self::event(event) {
-            let id = CaudraId::generate().to_string();
+            let id = CallId::generate().to_string();
             let notice = self.payload(&id, &notice, outbound);
             send(
                 json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }),

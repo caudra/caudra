@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use caudra_providers::TokenUsage;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionActivity;
 
 use crate::AppSession;
@@ -52,7 +52,7 @@ const UNIT_SECOND: &str = "s";
 /// The focused session as the exiting run left it: what it was, what it spent,
 /// and how to get back into it.
 pub struct ExitSummary {
-    id: CaudraId,
+    id: SessionId,
     title: String,
     model: String,
     usage: TokenUsage,
@@ -235,7 +235,7 @@ mod tests {
         activity.main_model_turns = 120;
         activity.subagent_model_turns = 700;
         ExitSummary {
-            id: CaudraId::generate(),
+            id: SessionId::generate(),
             title: TITLE.into(),
             model: MODEL.into(),
             usage,

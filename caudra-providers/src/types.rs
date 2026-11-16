@@ -2255,7 +2255,7 @@ mod tests {
     #[test]
     fn tool_output_ref_is_not_part_of_public_message_json() {
         let output_ref = ToolOutputRef {
-            id: caudra_storage::id::CaudraId::generate()
+            id: caudra_storage::id::SessionId::generate()
                 .legacy_base58()
                 .parse()
                 .unwrap(),

@@ -125,7 +125,7 @@ pub(crate) async fn preflight_mcp(
 #[cfg(test)]
 mod tests {
     use agent_client_protocol_schema::v1::LoadSessionRequest;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
 
     use super::*;
     use crate::errors::parse_params;
@@ -134,7 +134,7 @@ mod tests {
     fn converts_injected_mcp_servers() {
         let raw = serde_json::json!({
             "params": {
-                "sessionId": CaudraId::generate().to_string(),
+                "sessionId": SessionId::generate().to_string(),
                 "cwd": "/project",
                 "mcpServers": [
                     {

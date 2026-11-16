@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::{StateDir, StorageError, atomic_write_permissions, sync_parent_dir_io};
 
 pub const WORKFLOW_SCRATCH_DIR: &str = "workflow_scratch";
@@ -72,7 +72,7 @@ impl ScratchDir {
     /// anything but a real directory is refused.
     pub fn open(
         state_dir: &StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         run_id: &str,
         create: bool,
     ) -> io::Result<Self> {
@@ -138,7 +138,7 @@ impl ScratchDir {
     }
 }
 
-pub fn remove_run(state_dir: &StateDir, session_id: CaudraId, run_id: &str) -> io::Result<()> {
+pub fn remove_run(state_dir: &StateDir, session_id: SessionId, run_id: &str) -> io::Result<()> {
     validate_name(run_id).map_err(invalid_input)?;
     remove_below(
         state_dir.path(),
@@ -146,7 +146,7 @@ pub fn remove_run(state_dir: &StateDir, session_id: CaudraId, run_id: &str) -> i
     )
 }
 
-pub fn remove_session(state_dir: &StateDir, session_id: CaudraId) -> io::Result<()> {
+pub fn remove_session(state_dir: &StateDir, session_id: SessionId) -> io::Result<()> {
     remove_below(
         state_dir.path(),
         &[WORKFLOW_SCRATCH_DIR, &session_id.to_string()],
@@ -155,7 +155,7 @@ pub fn remove_session(state_dir: &StateDir, session_id: CaudraId) -> io::Result<
 
 /// Bytes of every regular file below a session's scratch tree, following no
 /// symlinks. Unreadable entries count as zero: this feeds accounting only.
-pub fn session_scratch_bytes(state_dir: &StateDir, session_id: CaudraId) -> u64 {
+pub fn session_scratch_bytes(state_dir: &StateDir, session_id: SessionId) -> u64 {
     tree_bytes(
         &state_dir
             .path()
@@ -303,11 +303,11 @@ mod tests {
     #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
 
-    fn state() -> (TempDir, StateDir, CaudraId) {
+    fn state() -> (TempDir, StateDir, SessionId) {
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("state");
         fs::create_dir(&root).unwrap();
-        (temp, StateDir::from_path(root), CaudraId::generate())
+        (temp, StateDir::from_path(root), SessionId::generate())
     }
 
     #[test_case("", NAME_EMPTY; "empty")]

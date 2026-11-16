@@ -1011,7 +1011,7 @@ pub fn agent_lines(
 
 #[cfg(test)]
 mod tests {
-    use caudra_providers::CaudraId;
+    use caudra_storage::id::{ExecutionId, InvocationId};
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionState};
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1039,7 +1039,7 @@ mod tests {
     fn job(kind: JobKind, owner: JobOwner, background: bool, cause: StopCause) -> InterruptedJob {
         InterruptedJob {
             task_id: TASK_ID.into(),
-            invocation_id: CaudraId::generate().to_string(),
+            invocation_id: InvocationId::generate().to_string(),
             call_id: TASK_CALL.into(),
             kind,
             owner,
@@ -1053,7 +1053,7 @@ mod tests {
 
     fn shell() -> ShellExecutionRecord {
         ShellExecutionRecord {
-            execution_id: CaudraId::generate().to_string(),
+            execution_id: ExecutionId::generate().to_string(),
             owner: ShellExecutionOwner::default(),
             call_id: SHELL_CALL.into(),
             command: COMMAND.into(),

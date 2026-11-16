@@ -651,7 +651,7 @@ mod tests {
         DecisionRecord, DecisionStats, EndpointKind, MAX_RECORD_BYTES, SECONDS_PER_DAY,
         StatsThresholds,
     };
-    use crate::id::CaudraId;
+    use crate::id::SessionId;
     use crate::messages::{
         HistoryChannel, MessageAudience, MessageLog, MessageRecipient, MessageSender, NewMessage,
         Retention,
@@ -1017,7 +1017,7 @@ mod tests {
         let mut messages = early_messages
             .unwrap_or_else(|| MessageLog::open(&state, &retention, TIMESTAMP).unwrap());
         assert_eq!(log.path(), MessageLog::file_path(&state));
-        let session = CaudraId::from_bytes(SESSION_ID).to_string();
+        let session = SessionId::from_bytes(SESSION_ID).to_string();
         let mut stored_record = record();
         stored_record.session = Some(session.clone());
 

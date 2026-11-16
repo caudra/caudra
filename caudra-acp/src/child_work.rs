@@ -21,7 +21,7 @@ use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{Abandonment, AgentEvent};
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
-use caudra_storage::id::MessageId;
+use caudra_storage::id::{MessageId, Task, canonical_slug};
 use caudra_storage::now_epoch;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -370,12 +370,18 @@ pub(crate) fn child_session_id(parent: &SessionId, subagent_id: &str) -> Session
     SessionId::from(format!("{parent}{CHILD_SESSION_SEPARATOR}{subagent_id}"))
 }
 
-/// The parent session and subagent a child session id names.
-pub(crate) fn split_child_session(child: &SessionId) -> Option<(SessionId, &str)> {
+/// The parent session and subagent a child session id names, a bare legacy
+/// subagent id spelled as it is now.
+pub(crate) fn split_child_session(child: &SessionId) -> Option<(SessionId, String)> {
     child
         .0
         .split_once(CHILD_SESSION_SEPARATOR)
-        .map(|(parent, subagent)| (SessionId::from(parent.to_owned()), subagent))
+        .map(|(parent, subagent)| {
+            (
+                SessionId::from(parent.to_owned()),
+                canonical_slug::<Task>(subagent),
+            )
+        })
 }
 
 /// What the pump lends child work for one event.
@@ -1399,7 +1405,7 @@ mod tests {
     };
 
     const PARENT: &str = "parent-session";
-    const SUBAGENT: &str = "explore-1";
+    const SUBAGENT: &str = "tsk_explore-1";
     const DELEGATING_CALL: &str = "toolu_task";
     const LABEL: &str = "Find the bug";
     const PROMPT: &str = "Look through src for the panic";
@@ -1435,7 +1441,7 @@ mod tests {
     const PREFILL_TOTAL: u32 = 4_096;
     const QUESTION_TITLE: &str = "Which implementation should run?";
     const QUESTION_UNICODE: &str = "é";
-    const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
+    const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"tsk_explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"tsk_explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
 
     #[test_case(true, false; "question_header")]
     #[test_case(false, false; "question_text")]

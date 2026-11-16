@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::OperationId as StoredOperationId;
 use caudra_storage::paths::ensure_private_dir;
 use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::WORKSPACE_CHANGES_DIR;
@@ -390,7 +390,7 @@ impl LocalChanges {
         preview: ChangeOperationPreview,
     ) -> Result<PreparedChangeOperation, WorkspaceError> {
         let operation = OperationHandle {
-            preparation_id: OperationId::new(CaudraId::generate().to_string())
+            preparation_id: OperationId::new(StoredOperationId::generate().to_string())
                 .map_err(|_| WorkspaceError::Unavailable)?,
             invocation_id: None,
             execution_id: None,

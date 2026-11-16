@@ -38,7 +38,7 @@ use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::background::BackgroundCursor;
-use caudra_storage::id::{CaudraId, ItemId, MessageId};
+use caudra_storage::id::{ItemId, MessageId, SessionId};
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::PermissionLifetime;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
@@ -778,12 +778,12 @@ pub enum WireOutcome {
     },
     Restored(Box<WireRestored>),
     Forked {
-        session: CaudraId,
+        session: SessionId,
         draft: Option<WireDraft>,
         warning: Option<String>,
     },
     Implemented {
-        session: CaudraId,
+        session: SessionId,
         warning: Option<String>,
     },
     Transitioned {
@@ -1391,7 +1391,7 @@ pub enum WireControlError {
     #[error("A session request is already being handled")]
     Reentrant,
     #[error("session {session_id} has active or queued work")]
-    Busy { session_id: CaudraId },
+    Busy { session_id: SessionId },
     #[error("The worktree this session works in is being removed")]
     BeingRemoved,
     #[error("The session changed before task control began")]

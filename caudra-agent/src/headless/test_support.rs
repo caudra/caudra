@@ -30,7 +30,7 @@ use caudra_providers::{
 use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::GoalEnd;
-use caudra_storage::id::{CaudraId, ControllerId, MessageId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, StoredPeerControls,
@@ -282,7 +282,7 @@ pub(super) fn queue_request<T>(
     response.try_recv().expect(QUEUE_UNANSWERED)
 }
 
-pub(super) fn session_id() -> CaudraId {
+pub(super) fn session_id() -> SessionId {
     SESSION_ID.parse().unwrap()
 }
 
@@ -898,7 +898,7 @@ pub(super) async fn admit_background_child(
     assert_eq!(card.task_id, receipt.task_id);
     assert_eq!(card.invocation_id, receipt.invocation_id);
     assert_eq!(card.call_id, id);
-    assert_eq!(card.task_id, id);
+    assert_eq!(card.task_id, format!("tsk_{id}"));
     tasks
         .settle_launches(&[Message {
             role: Role::User,
@@ -935,7 +935,7 @@ pub(super) const PEER_DIRECTORY_MODE: u32 = 0o700;
 #[cfg(unix)]
 pub(super) fn sender(host: &PeerHost, cwd: PathBuf) -> PeerSession {
     host.register(PeerDescriptor {
-        session_id: CaudraId::generate(),
+        session_id: SessionId::generate(),
         name: PEER_REQUEST.into(),
         cwd,
         mode: AgentMode::Build,

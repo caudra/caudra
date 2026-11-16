@@ -12,7 +12,7 @@ use caudra_config::SnapshotsConfig;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, ImageSource, active_history_items, resolve_history_head,
 };
-use caudra_storage::id::{CaudraId, ItemId};
+use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::change_stores::change_record_holder;
 use caudra_storage::sessions::{
@@ -497,7 +497,7 @@ fn made_at(client: Value) -> Result<ItemId, String> {
         .map_err(|error| format!("{FILE_REVERT_UNAVAILABLE}: {UNREADABLE_RECORD}: {error}"))
 }
 
-pub fn holder_of(session_id: CaudraId) -> Option<RecordHolder> {
+pub fn holder_of(session_id: SessionId) -> Option<RecordHolder> {
     change_record_holder(session_id)
         .inspect_err(|error| warn!(%session_id, %error, "session id is not a record holder"))
         .ok()
@@ -1179,7 +1179,7 @@ impl SessionChanges {
     /// forget what the reverts undid.
     pub async fn acknowledge(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         workspace: Option<&WorkspaceSession>,
     ) -> Result<(), String> {
         let (Some(service), Some(holder)) = (self.service(workspace), holder_of(session_id)) else {
@@ -1221,8 +1221,8 @@ impl SessionChanges {
     /// file history.
     pub async fn hold_records_for(
         &self,
-        parent: CaudraId,
-        child: CaudraId,
+        parent: SessionId,
+        child: SessionId,
         workspace: Option<&WorkspaceSession>,
         config: &SnapshotsConfig,
     ) {

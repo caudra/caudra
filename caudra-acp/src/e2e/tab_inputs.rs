@@ -23,7 +23,7 @@ use caudra_automation::snapshot::{ArmOrigin, AutomationSnapshot, Availability};
 use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, SnapshotsConfig};
 use caudra_providers::model::Model;
 use caudra_providers::provider::Provider;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -401,7 +401,7 @@ fn a_tab_opens_on_the_resolver_it_hands_over(handed: bool) {
 }
 
 /// A session stored on `workspace`, as a tab working in it leaves one.
-fn stored_on(workspace: &TabWorkspace) -> CaudraId {
+fn stored_on(workspace: &TabWorkspace) -> SessionId {
     let mut stored =
         StoredSession::new_with_workspace(SELECTED_SPEC, SANDBOX_CWD, workspace.binding.clone());
     stored.save(&StateDir::resolve().unwrap()).unwrap();
@@ -456,7 +456,7 @@ fn a_tab_fork_is_stored_on_the_tabs_workspace(stored: bool) {
             let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
             client.response(close);
         }
-        let source: CaudraId = sid.as_str().unwrap().parse().unwrap();
+        let source: SessionId = sid.as_str().unwrap().parse().unwrap();
         let workspace = TAB_SANDBOX.workspace(&cwd);
         let binding = workspace.binding.clone();
         let tab = TabParams {

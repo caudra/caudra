@@ -3,7 +3,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use caudra_agent::session::persist::SaveAcknowledgment;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use flume::TryRecvError;
 
 use super::SessionRuntime;
@@ -21,7 +21,7 @@ pub(super) struct TabSaves {
 }
 
 struct TabSave {
-    id: CaudraId,
+    id: SessionId,
     saved: Arc<AppSession>,
     done: Option<SaveAcknowledgment>,
 }
@@ -31,7 +31,7 @@ pub(super) enum Landing {
     /// Every tab is stored as it stands now.
     Stored,
     Failed {
-        id: CaudraId,
+        id: SessionId,
         error: String,
     },
 }
@@ -102,13 +102,13 @@ impl TabSaves {
 
 /// The saves of the tabs a `/cd` moved, of which only a failure is told.
 pub(super) struct CdSaves {
-    pub(super) asker: CaudraId,
+    pub(super) asker: SessionId,
     saves: Vec<SaveAcknowledgment>,
     failed: Option<String>,
 }
 
 impl CdSaves {
-    pub(super) fn new(asker: CaudraId, saves: Vec<SaveAcknowledgment>) -> Self {
+    pub(super) fn new(asker: SessionId, saves: Vec<SaveAcknowledgment>) -> Self {
         Self {
             asker,
             saves,

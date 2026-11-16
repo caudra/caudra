@@ -7,14 +7,14 @@ use caudra_providers::{
     DocumentSource, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
     active_history_items, resolve_history_head,
 };
-use caudra_storage::id::{CaudraId, ItemId, MessageId, SessionRef};
+use caudra_storage::id::OutputId;
+use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
     PermissionMode, SessionError, SessionMeta, StoredImage, StoredMode, StoredPlanTarget,
     StoredSubagent, StoredSubagentTaskSpec,
 };
-use caudra_storage::tool_outputs::ToolOutputId;
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
@@ -104,7 +104,7 @@ pub struct ForkedPlan {
 pub fn copy_plan(
     storage: &StateDir,
     source: &StoredSession,
-    owner: CaudraId,
+    owner: SessionId,
     plan: ForkedPlan,
     documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
 ) -> Result<ForkedPlan, String> {
@@ -451,7 +451,7 @@ fn rebase_history(items: Vec<HistoryItem>) -> Result<Vec<HistoryItem>, HistoryPr
 /// Every output `histories` reference, each once.
 pub fn history_output_ids<'a>(
     histories: impl IntoIterator<Item = &'a [HistoryItem]>,
-) -> Vec<ToolOutputId> {
+) -> Vec<OutputId> {
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for item in histories.into_iter().flatten() {
@@ -850,6 +850,7 @@ fn collect_task_metadata(content: &str, ids: &mut HashSet<String>) {
 mod tests {
     use caudra_providers::{ContentBlock, Message, Role, TaskEventOrigin};
     use caudra_storage::background::TaskRecord;
+    use caudra_storage::id::SandboxId;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
         StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
@@ -1590,7 +1591,7 @@ mod tests {
             "/source",
             remote
                 .clone()
-                .with_sandbox_record(SessionRef::generate().id())
+                .with_sandbox_record(SandboxId::generate())
                 .unwrap(),
         );
         source.meta.structured_permission_rules = vec![stored_structured_rule()];
@@ -1606,11 +1607,8 @@ mod tests {
         });
         source
             .replace_messages(History::new(vec![Message::user(FORK_HISTORY.into())]).into_items());
-        let binding = remote_target.then(|| {
-            remote
-                .with_sandbox_record(SessionRef::generate().id())
-                .unwrap()
-        });
+        let binding =
+            remote_target.then(|| remote.with_sandbox_record(SandboxId::generate()).unwrap());
         let target_id = SessionRef::generate();
         let cwd = if remote_target {
             "."

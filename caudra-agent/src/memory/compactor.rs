@@ -18,6 +18,7 @@ use caudra_providers::{
     ModelPurpose, RequestOptions, Role, Timeouts, TokenUsage,
 };
 use caudra_storage::StateDir;
+use caudra_storage::id::OwnerId;
 use caudra_storage::memory_journal::{Entry, MemoryJournal, MemoryJournalError, StoredNode};
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use flume::Sender;
@@ -412,7 +413,7 @@ impl Shared {
     ) -> Self {
         Self {
             key: CacheKey::memory(store.scope()),
-            owner: format!("{}-{:016x}", std::process::id(), fastrand::u64(..)),
+            owner: OwnerId::generate().to_string(),
             store,
             chat,
             resolve,

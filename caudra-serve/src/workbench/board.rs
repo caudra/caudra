@@ -17,7 +17,7 @@ use caudra_storage::board::{
     NewCard, Placement, RefKind,
 };
 use caudra_storage::commit_spool::CommitSpool;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{Card, CardId, Id, IdKind, Lane, LaneId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -137,7 +137,7 @@ pub(super) struct BoardReply {
 
 #[derive(Debug, Serialize)]
 struct LaneReply {
-    id: CaudraId,
+    id: LaneId,
     name: String,
     done: bool,
 }
@@ -156,8 +156,8 @@ impl From<BoardLane> for LaneReply {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CardReply {
-    id: CaudraId,
-    lane: CaudraId,
+    id: CardId,
+    lane: LaneId,
     title: String,
     description: String,
     labels: Vec<String>,
@@ -196,7 +196,7 @@ impl CardReply {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionReply {
-    session: CaudraId,
+    session: SessionId,
     how: LinkKind,
     linked_at: u64,
     title: String,
@@ -233,15 +233,16 @@ impl From<CardRef> for RefReply {
 /// Where a lane or card goes among its siblings: at the end when neither is
 /// named.
 #[derive(Deserialize)]
-pub(super) struct Place {
+#[serde(bound = "")]
+pub(super) struct Place<K: IdKind> {
     #[serde(default)]
-    before: Option<CaudraId>,
+    before: Option<Id<K>>,
     #[serde(default)]
-    after: Option<CaudraId>,
+    after: Option<Id<K>>,
 }
 
-impl Place {
-    fn placement(&self) -> Result<Placement, BoardRefusal> {
+impl<K: IdKind> Place<K> {
+    fn placement(&self) -> Result<Placement<K>, BoardRefusal> {
         match (self.before, self.after) {
             (None, None) => Ok(Placement::End),
             (Some(sibling), None) => Ok(Placement::Before(sibling)),
@@ -255,12 +256,12 @@ impl Place {
 pub(super) struct LaneCreate {
     name: String,
     #[serde(flatten)]
-    place: Place,
+    place: Place<Lane>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct LaneUpdate {
-    lane: CaudraId,
+    lane: LaneId,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -269,18 +270,18 @@ pub(super) struct LaneUpdate {
 
 #[derive(Deserialize)]
 pub(super) struct LaneMove {
-    lane: CaudraId,
+    lane: LaneId,
     #[serde(flatten)]
-    place: Place,
+    place: Place<Lane>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LaneDelete {
-    lane: CaudraId,
+    lane: LaneId,
     /// Where the lane's cards go; required when it holds any.
     #[serde(default)]
-    move_to: Option<CaudraId>,
+    move_to: Option<LaneId>,
 }
 
 #[derive(Deserialize)]
@@ -292,12 +293,12 @@ pub(super) struct CardCreate {
     labels: Vec<String>,
     /// The board's first lane when absent.
     #[serde(default)]
-    lane: Option<CaudraId>,
+    lane: Option<LaneId>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CardUpdate {
-    card: CaudraId,
+    card: CardId,
     /// The revision the edit was made against.
     revision: u64,
     #[serde(default)]
@@ -310,26 +311,26 @@ pub(super) struct CardUpdate {
     archived: Option<bool>,
     /// Moves the card to the end of this lane in the same change.
     #[serde(default)]
-    lane: Option<CaudraId>,
+    lane: Option<LaneId>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CardMove {
-    card: CaudraId,
-    lane: CaudraId,
+    card: CardId,
+    lane: LaneId,
     #[serde(flatten)]
-    place: Place,
+    place: Place<Card>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CardDelete {
-    card: CaudraId,
+    card: CardId,
 }
 
 #[derive(Deserialize)]
 pub(super) struct SessionLink {
-    card: CaudraId,
-    session: CaudraId,
+    card: CardId,
+    session: SessionId,
     /// Whether the session was started from the card, rather than linked to
     /// it afterwards.
     #[serde(default)]
@@ -338,25 +339,25 @@ pub(super) struct SessionLink {
 
 #[derive(Deserialize)]
 pub(super) struct SessionUnlink {
-    card: CaudraId,
-    session: CaudraId,
+    card: CardId,
+    session: SessionId,
 }
 
 #[derive(Deserialize)]
 pub(super) struct RefChange {
-    card: CaudraId,
+    card: CardId,
     kind: RefKind,
     value: String,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CardQuery {
-    card: CaudraId,
+    card: CardId,
 }
 
 #[derive(Deserialize)]
 pub(super) struct SessionQuery {
-    session: CaudraId,
+    session: SessionId,
 }
 
 #[derive(Deserialize)]
@@ -388,7 +389,7 @@ pub(super) struct CardsReply {
 
 #[derive(Debug, Serialize)]
 struct CardSummary {
-    id: CaudraId,
+    id: CardId,
     title: String,
     /// Whether the card pins the commit asked about.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -431,7 +432,7 @@ impl Scope {
     }
 
     /// Refuses `session` as unknown unless the node shows it.
-    fn shown(&self, session: CaudraId) -> Result<(), BoardError> {
+    fn shown(&self, session: SessionId) -> Result<(), BoardError> {
         if self.visible.contains(session) {
             Ok(())
         } else {

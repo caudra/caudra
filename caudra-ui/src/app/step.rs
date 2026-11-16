@@ -8,7 +8,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session_fork::BeforePrompt;
-use caudra_storage::id::{CaudraId, ItemId, MessageId};
+use caudra_storage::id::{ItemId, MessageId, SessionId};
 use caudra_storage::sessions::{PendingConversationRevert, SessionError, SessionLease};
 use flume::{Receiver, RecvError, Selector};
 use tracing::warn;
@@ -61,7 +61,7 @@ pub(crate) enum Step {
         answered: Receiver<Result<RuntimeRestored, ControlError>>,
         /// The tab sharing the workspace that worked when the runtime asked to hold it, which
         /// the busy refusal names as a restore the tab runs names it.
-        refused_by: Option<CaudraId>,
+        refused_by: Option<SessionId>,
     },
     /// The tab opens the session it switched to once the one it retires has stopped, then
     /// goes on with what it was asked meanwhile.
@@ -79,7 +79,7 @@ pub(crate) enum Step {
     Reserving {
         cwd: PathBuf,
         /// The sessions the move takes along, in the order `reserved` holds them.
-        moving: Vec<CaudraId>,
+        moving: Vec<SessionId>,
         reserved: Receiver<Result<Vec<SessionTransition>, String>>,
     },
     /// The tabs sharing the session's workspace are held still off the loop for a revert,

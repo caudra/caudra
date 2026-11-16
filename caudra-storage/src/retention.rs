@@ -14,7 +14,7 @@ use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
-use crate::id::CaudraId;
+use crate::id::SessionId;
 
 const UNIT_YEARS: char = 'y';
 const UNIT_MONTHS: char = 'm';
@@ -292,7 +292,7 @@ impl FromStr for GroupBy {
 /// The scalar facts a policy needs about one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionFacts {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub created_at: u64,
@@ -576,7 +576,7 @@ mod tests {
 
     fn facts(index: u8, cwd: &str, active_at: u64) -> SessionFacts {
         SessionFacts {
-            id: CaudraId::from_bytes([index; 16]),
+            id: SessionId::from_bytes([index; 16]),
             title: format!("session {index}"),
             cwd: cwd.to_owned(),
             created_at: active_at,

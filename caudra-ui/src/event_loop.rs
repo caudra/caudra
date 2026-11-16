@@ -140,7 +140,7 @@ use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{CaudraId, IdParseError, ItemId};
+use caudra_storage::id::{IdParseError, ItemId, SessionId};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
@@ -737,7 +737,7 @@ fn terminal_input_proves_focus(_event: &Event) -> bool {
     false
 }
 
-fn parse_session_id(id: &str) -> Result<CaudraId, String> {
+fn parse_session_id(id: &str) -> Result<SessionId, String> {
     id.parse().map_err(|e: IdParseError| e.to_string())
 }
 
@@ -861,7 +861,7 @@ impl SessionRuntime {
         Some(self.app.update(Msg::Agent(envelope)))
     }
 
-    fn id(&self) -> CaudraId {
+    fn id(&self) -> SessionId {
         self.app.state.session.id
     }
 
@@ -1230,7 +1230,7 @@ fn relocation_inventory<'a>(
 fn validate_relocation_selection(
     request: &SessionRelocation,
     current: &[SessionLocation],
-    donor: Option<&(CaudraId, String)>,
+    donor: Option<&(SessionId, String)>,
 ) -> Result<(), String> {
     let ids: HashSet<_> = request.sessions.iter().map(|entry| entry.id).collect();
     if ids.is_empty() || ids.len() != request.sessions.len() {
@@ -1284,7 +1284,7 @@ fn reconcile_relocation_live_version(
     Ok(())
 }
 
-fn refuse_resumable_workflows(database: &SessionDatabase, id: CaudraId) -> Result<(), String> {
+fn refuse_resumable_workflows(database: &SessionDatabase, id: SessionId) -> Result<(), String> {
     let resumable = database
         .load_workflow_runs(id)
         .map_err(|error| error.to_string())?
@@ -1309,7 +1309,7 @@ fn refuse_resumable_workflows(database: &SessionDatabase, id: CaudraId) -> Resul
 fn refuse_pending_source_revert(
     database: &SessionDatabase,
     cwd: &str,
-    moving: &[CaudraId],
+    moving: &[SessionId],
 ) -> Result<(), String> {
     let Some(blocker) = database
         .relocation_revert_blocker(cwd, moving)
@@ -1350,7 +1350,7 @@ fn open_in_host(host: &dyn Workspaces, root: &Path) -> Result<String, String> {
 fn resume_in_host(
     host: &dyn Workspaces,
     storage: &StateDir,
-    id: CaudraId,
+    id: SessionId,
     cwd: &Path,
 ) -> Result<String, String> {
     let checkout = checkout::discover(cwd).ok_or(WORKTREE_REPOSITORY_ERR)?;
@@ -1625,7 +1625,7 @@ impl LoopAsks {
     /// The guard and the hook the runtime of the tab showing `session` asks the loop through.
     pub(crate) fn tab_hooks(
         &self,
-        session: CaudraId,
+        session: SessionId,
     ) -> (Arc<dyn RestoreGuard>, Arc<dyn VacateHook>) {
         (
             Arc::new(TabRestoreGuard {
@@ -2251,7 +2251,7 @@ async fn resume_remote(
 /// A remote session opening in a tab of its own, which waits off the loop
 /// for the network behind every open asked before it.
 struct PendingOpen {
-    id: CaudraId,
+    id: SessionId,
     lease: Arc<SessionLease>,
     started: Instant,
     model: Arc<ModelSlot>,
@@ -2271,16 +2271,19 @@ enum OpenThen {
     /// A fork from tab `source`, with what it tells the new tab and, for a controller across
     /// a link, who hears once it can reach it.
     Fork {
-        source: CaudraId,
+        source: SessionId,
         notice: Option<String>,
         adopted: Option<AdoptedFork>,
     },
     /// A busy tab's `/new`, then the actions that followed it.
-    Fresh { source: CaudraId, rest: Vec<Action> },
+    Fresh {
+        source: SessionId,
+        rest: Vec<Action>,
+    },
     /// A busy tab's plan, implemented in a session of its own, and, for a controller across a
     /// link, who hears once it can reach that session.
     Plan {
-        source: CaudraId,
+        source: SessionId,
         handoff: Box<PlanHandoff>,
         started: Option<StartedPlan>,
     },
@@ -2342,7 +2345,7 @@ fn admit_plan_runtime(
 /// The picker's counterpart of `session runtime spawned`: what opening a stored
 /// session cost before the user got control back.
 fn log_session_opened(
-    id: CaudraId,
+    id: SessionId,
     reused_tab: bool,
     lease_ms: u64,
     read_ms: u64,
@@ -2425,7 +2428,7 @@ pub(crate) struct EventLoop<'t> {
     sessions: Vec<SessionRuntime>,
     focused: usize,
     started: Instant,
-    last_focused: Option<CaudraId>,
+    last_focused: Option<SessionId>,
     last_workspace_tabs: Option<WorkspaceTabsSnapshot>,
     terminal_focused: bool,
     /// Up from a load until the next frame is composed, which on a large
@@ -2575,9 +2578,9 @@ pub(crate) enum Handoff {
 }
 
 struct AskedRelocation {
-    asker: CaudraId,
+    asker: SessionId,
     request: SessionRelocation,
-    donor: Option<(CaudraId, String)>,
+    donor: Option<(SessionId, String)>,
 }
 
 struct PendingRelocation {
@@ -2588,7 +2591,7 @@ struct PendingRelocation {
 /// A relocation or worktree change whose tabs are held still off the loop. It goes ahead once
 /// they are, if it still may.
 struct RelocationReserving {
-    asker: CaudraId,
+    asker: SessionId,
     handoff: Handoff,
     reserved: flume::Receiver<Result<Vec<SessionTransition>, String>>,
 }
@@ -2649,7 +2652,7 @@ enum Wake {
 
 /// What an engagement of session `id` runs without, as its autopilot events.
 struct AutopilotCaveats {
-    id: CaudraId,
+    id: SessionId,
     events: Vec<AutopilotEvent>,
 }
 
@@ -2657,7 +2660,7 @@ struct AutopilotCaveats {
 /// error is carried rather than logged because this title is one the user
 /// asked for by hand and is waiting on.
 struct GeneratedTitle {
-    id: CaudraId,
+    id: SessionId,
     result: Result<String, String>,
 }
 
@@ -2665,14 +2668,14 @@ struct GeneratedTitle {
 /// asked, the focused one when none did, and only when it failed.
 enum Asker {
     Reply(flume::Sender<UiReply>),
-    Tab(Option<CaudraId>),
+    Tab(Option<SessionId>),
 }
 
 /// The prompt that opened session `id`, read off the loop for the title
 /// tab `tab` asked for.
 struct OpeningPrompt {
-    id: CaudraId,
-    tab: CaudraId,
+    id: SessionId,
+    tab: SessionId,
     prompt: Result<String, String>,
 }
 
@@ -4730,7 +4733,7 @@ impl<'t> EventLoop<'t> {
     /// Clears the way for a delete: a live session is torn down first, a
     /// stored one is claimed by lease. The lease must outlive the erase, or
     /// another process could reopen the session halfway through it.
-    fn release_for_delete(&mut self, id: CaudraId) -> Result<Arc<SessionLease>, String> {
+    fn release_for_delete(&mut self, id: SessionId) -> Result<Arc<SessionLease>, String> {
         let Some(i) = self.position(id) else {
             self.ctx.releases.settle(id);
             return SessionLease::acquire(&self.ctx.storage, id)
@@ -4763,7 +4766,7 @@ impl<'t> EventLoop<'t> {
 
     /// Erases on the storage writer thread after any queued flushes, so the
     /// loop never blocks on disk and a queued save cannot resurrect the rows.
-    fn erase_session(&self, id: CaudraId, lease: Arc<SessionLease>) {
+    fn erase_session(&self, id: SessionId, lease: Arc<SessionLease>) {
         self.ctx.storage_writer.delete(id, move |res| {
             let _lease = lease;
             if let Err(error) = res {
@@ -4775,7 +4778,7 @@ impl<'t> EventLoop<'t> {
     /// A live session is retitled in memory and saved on its own schedule; a
     /// stored one is loaded, retitled, and written back under a lease, off the
     /// loop, and `asker` hears how it went once it lands.
-    fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
+    fn set_session_title(&mut self, id: SessionId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
             let retitled = self.retitled_tx.clone();
             self.apply_own_then(
@@ -4812,7 +4815,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Flashes on tab `tab`, or on the focused one once it closed or when none is named.
-    fn flash_tab(&mut self, tab: Option<CaudraId>, message: String) {
+    fn flash_tab(&mut self, tab: Option<SessionId>, message: String) {
         let index = tab.and_then(|id| self.position(id)).unwrap_or(self.focused);
         self.sessions[index].app.flash(message);
     }
@@ -4821,7 +4824,7 @@ impl<'t> EventLoop<'t> {
     /// live session answers from memory; a stored one is read under a lease
     /// off the loop, the way [`retitle_stored`] writes one back, and comes
     /// back as [`Wake::OpeningPrompt`].
-    fn read_opening_prompt(&mut self, id: CaudraId, tab: CaudraId) {
+    fn read_opening_prompt(&mut self, id: SessionId, tab: SessionId) {
         if let Some(i) = self.position(id) {
             let prompt = opening_prompt(self.sessions[i].app.state.session.messages());
             self.name_session(OpeningPrompt { id, tab, prompt });
@@ -4848,7 +4851,7 @@ impl<'t> EventLoop<'t> {
 
     /// Detached, because a title takes a network round trip and the picker
     /// stays usable while it runs. The result comes back as [`Wake::Title`].
-    fn spawn_title(&self, id: CaudraId, prompt: String) {
+    fn spawn_title(&self, id: SessionId, prompt: String) {
         let slot = self.ctx.model_slot.load_full();
         let timeouts = self.ctx.timeouts;
         let model_policy = Arc::clone(&self.ctx.model_policy);
@@ -4903,7 +4906,7 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn apply_generated_title(&mut self, id: CaudraId, result: Result<String, String>) {
+    fn apply_generated_title(&mut self, id: SessionId, result: Result<String, String>) {
         match result {
             Ok(title) => self.set_session_title(id, &title, Asker::Tab(None)),
             Err(error) => self.focused_app().flash(error),
@@ -4982,7 +4985,7 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn position(&self, id: CaudraId) -> Option<usize> {
+    fn position(&self, id: SessionId) -> Option<usize> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
 
@@ -5129,7 +5132,7 @@ impl<'t> EventLoop<'t> {
     /// focused session is a blank idle one (nothing worth keeping), otherwise
     /// as a new runtime so the session you came from stays live. `asker`
     /// hears how it went, and `jump` is the hit to land on once it is focused.
-    fn focus_session(&mut self, id: CaudraId, asker: Asker, jump: Option<HistoryRef>) {
+    fn focus_session(&mut self, id: SessionId, asker: Asker, jump: Option<HistoryRef>) {
         let focus = Joined { asker, jump };
         if let Some(open) = self.pending_opens.iter_mut().find(|open| open.id == id) {
             return open.joined.push(focus);
@@ -5147,7 +5150,7 @@ impl<'t> EventLoop<'t> {
 
     /// Focuses session `id`, unless it needs a runtime of its own, which
     /// comes back to open.
-    fn bring_up(&mut self, id: CaudraId) -> Result<Option<FocusOpen>, String> {
+    fn bring_up(&mut self, id: SessionId) -> Result<Option<FocusOpen>, String> {
         if crate::sandbox::transfer::active() && self.sessions[self.focused].id() != id {
             self.cancel_transfers();
             return Err(
@@ -5234,7 +5237,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Tells `focus`'s asker session `id` is focused, then lands on its jump.
-    fn focus_landed(&mut self, id: CaudraId, Joined { asker, jump }: Joined) {
+    fn focus_landed(&mut self, id: SessionId, Joined { asker, jump }: Joined) {
         self.answer(asker, Ok(()));
         let focused = &mut self.sessions[self.focused].app;
         if let Some(reference) = jump
@@ -5399,7 +5402,7 @@ impl<'t> EventLoop<'t> {
         runtime: SessionRuntime,
         then: OpenThen,
         loading: LoadingScreen,
-    ) -> Result<CaudraId, String> {
+    ) -> Result<SessionId, String> {
         let id = runtime.id();
         match then {
             OpenThen::Focus(timing) => {
@@ -5877,7 +5880,7 @@ impl<'t> EventLoop<'t> {
 
     /// Holds every tab still off the loop for `handoff`, which [`Self::land_relocation_reserved`]
     /// goes ahead with; a refusal is flashed on the tab of `asker`.
-    fn reserve_for_relocation(&mut self, asker: CaudraId, handoff: Result<Handoff, String>) {
+    fn reserve_for_relocation(&mut self, asker: SessionId, handoff: Result<Handoff, String>) {
         match handoff {
             Ok(handoff) => {
                 self.relocation_reserving = Some(RelocationReserving {
@@ -5991,7 +5994,7 @@ impl<'t> EventLoop<'t> {
     fn prepare_relocation(
         &mut self,
         mut request: SessionRelocation,
-        donor: Option<(CaudraId, String)>,
+        donor: Option<(SessionId, String)>,
     ) -> Result<SessionRelocationHandoff, String> {
         self.relocation_available()?;
         self.workspace_change_free()?;
@@ -6148,7 +6151,7 @@ impl<'t> EventLoop<'t> {
     /// Opens a session that works in another checkout of this repository.
     /// Inside a host that manages worktrees it resumes in that checkout's
     /// workspace; otherwise it opens in a tab of its own, working there.
-    fn open_session_elsewhere(&mut self, idx: usize, id: CaudraId, cwd: &Path) {
+    fn open_session_elsewhere(&mut self, idx: usize, id: SessionId, cwd: &Path) {
         let Some(host) = self.worktrees.host() else {
             let tab = self.sessions[idx].id();
             return self.focus_session(id, Asker::Tab(Some(tab)), None);
@@ -7298,7 +7301,7 @@ fn scroll_step(modifiers: KeyModifiers, lines: u32) -> u32 {
 fn retitle_stored(
     storage: &StateDir,
     writer: &SessionWriter,
-    id: CaudraId,
+    id: SessionId,
     title: String,
 ) -> Result<(), String> {
     let _lease = SessionLease::acquire(storage, id).map_err(|error| error.to_string())?;
@@ -7309,7 +7312,7 @@ fn retitle_stored(
         .map_err(|error| error.to_string())
 }
 
-fn stored_opening_prompt(storage: &StateDir, id: CaudraId) -> Result<String, String> {
+fn stored_opening_prompt(storage: &StateDir, id: SessionId) -> Result<String, String> {
     let _lease = SessionLease::acquire(storage, id).map_err(|error| error.to_string())?;
     let session = load_app_session(id, storage).map_err(|error| error.to_string())?;
     opening_prompt(session.messages())
@@ -8105,7 +8108,7 @@ mod tests {
 
     fn relocation_location(cwd: &str) -> SessionLocation {
         SessionLocation {
-            id: CaudraId::generate(),
+            id: SessionId::generate(),
             title: String::new(),
             cwd: cwd.into(),
             updated_at: 0,
@@ -8319,10 +8322,10 @@ mod tests {
         match change {
             "empty" => request.sessions.clear(),
             "duplicate" => request.sessions.push(request.sessions[0].clone()),
-            "id" => current[0].id = CaudraId::generate(),
+            "id" => current[0].id = SessionId::generate(),
             "cwd" => current[0].cwd = RELOCATION_DESTINATION.into(),
             "version" => current[0].write_version += 1,
-            "donor_id" => current[1].id = CaudraId::generate(),
+            "donor_id" => current[1].id = SessionId::generate(),
             "donor_cwd" => current[1].cwd = RELOCATION_SOURCE.into(),
             "donor_version" => current[1].write_version += 1,
             "member_added" => current.push(relocation_location(RELOCATION_SOURCE)),
@@ -8362,7 +8365,7 @@ mod tests {
         expected.id = session.id;
         let mut current = vec![expected.clone()];
         match change {
-            "id" => session.id = CaudraId::generate(),
+            "id" => session.id = SessionId::generate(),
             "cwd" => session.set_cwd(RELOCATION_DESTINATION.into()),
             "missing" => current.clear(),
             "older" => expected.write_version += 1,
@@ -10015,7 +10018,7 @@ mod tests {
     const TITLE_READ_DEADLINE: Duration = Duration::from_secs(5);
     const OPENING_PROMPT: &str = "name the session this opened";
 
-    fn stored_to_name(ctx: &SpawnCtx, cwd: &str) -> CaudraId {
+    fn stored_to_name(ctx: &SpawnCtx, cwd: &str) -> SessionId {
         let mut stored = AppSession::new(RELOCATION_MODEL, cwd);
         stored.replace_messages(crate::history_items(&[Message::user(
             OPENING_PROMPT.into(),
@@ -10036,7 +10039,7 @@ mod tests {
         let id = if stored {
             stored_to_name(&ctx, &cwd)
         } else {
-            CaudraId::generate()
+            SessionId::generate()
         };
         let storage = ctx.storage.clone();
         let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
@@ -10124,7 +10127,7 @@ mod tests {
     }
 
     /// A stored session bound to a remote workspace, working in its `REMOTE_CWD`.
-    fn stored_remote_session(ctx: &SpawnCtx) -> CaudraId {
+    fn stored_remote_session(ctx: &SpawnCtx) -> SessionId {
         let stored =
             AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
         let id = stored.id;
@@ -10136,7 +10139,7 @@ mod tests {
     /// returned sender, and a stored session there to open.
     fn remote_event_loop(
         terminal: &mut DefaultTerminal,
-    ) -> (EventLoop<'_>, CaudraId, flume::Sender<WorkspaceError>) {
+    ) -> (EventLoop<'_>, SessionId, flume::Sender<WorkspaceError>) {
         let (runtime, mut ctx) = idle_runtime_with_context();
         let cwd = runtime.app.state.session.cwd.clone();
         let id = stored_remote_session(&ctx);
@@ -10184,24 +10187,24 @@ mod tests {
         }
     }
 
-    fn focus_from_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+    fn focus_from_tab(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
         event_loop.handle_action(0, Action::FocusSession(id));
         None
     }
 
-    fn focus_from_lua(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+    fn focus_from_lua(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(SessionRequest::Focus { id: id.to_string() }, reply_tx);
         Some(reply_rx)
     }
 
-    fn open_elsewhere(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+    fn open_elsewhere(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
         let cwd = PathBuf::from(REMOTE_CWD);
         event_loop.handle_action(0, Action::OpenSessionElsewhere { id, cwd });
         None
     }
 
-    fn open_history_hit(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+    fn open_history_hit(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
         let reference = HistoryRef {
             session: id,
             stream: HistoryStream::Main,
@@ -10221,7 +10224,7 @@ mod tests {
     pub(super) type Landed = Box<dyn FnOnce(&mut EventLoop<'_>)>;
 
     /// The focus `asked` for session `id` landed, on its hit when it `jumps`.
-    fn focus_lands(asked: Asked, id: CaudraId, jumps: bool) -> Landed {
+    fn focus_lands(asked: Asked, id: SessionId, jumps: bool) -> Landed {
         Box::new(move |event_loop| {
             let focused = &event_loop.sessions[event_loop.focused].app;
             assert_eq!(focused.state.session.id, id);
@@ -10233,24 +10236,24 @@ mod tests {
         })
     }
 
-    fn focus_action(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+    fn focus_action(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
         focus_lands(focus_from_tab(event_loop, id), id, false)
     }
 
-    fn lua_focus_request(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+    fn lua_focus_request(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
         focus_lands(focus_from_lua(event_loop, id), id, false)
     }
 
-    fn open_elsewhere_lands(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+    fn open_elsewhere_lands(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
         focus_lands(open_elsewhere(event_loop, id), id, false)
     }
 
-    fn history_hit(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+    fn history_hit(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
         focus_lands(open_history_hit(event_loop, id), id, true)
     }
 
     /// The stored session `id` as a fork of it would hand it over, under its lease.
-    pub(super) fn forked(event_loop: &EventLoop<'_>, id: CaudraId) -> ForkedSession {
+    pub(super) fn forked(event_loop: &EventLoop<'_>, id: SessionId) -> ForkedSession {
         ForkedSession {
             session: load_app_session(id, &event_loop.ctx.storage).unwrap(),
             lease: Arc::new(SessionLease::acquire(&event_loop.ctx.storage, id).unwrap()),
@@ -10259,7 +10262,7 @@ mod tests {
         }
     }
 
-    fn fork_into_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+    fn fork_into_tab(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
         let fork = forked(event_loop, id);
         event_loop.handle_action(0, Action::ForkSession(Box::new(fork)));
         fork_lands(id)
@@ -10267,7 +10270,7 @@ mod tests {
 
     /// R-4RLUA: a fork a controller across a link asks of tab 0 reaches the loop through the
     /// tab's Lua and opens as the tab's own fork does.
-    fn fork_across_a_link(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+    fn fork_across_a_link(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
         let lua = TabLua {
             session: event_loop.sessions[0].id(),
             lua: EventHandle::inert(),
@@ -10284,7 +10287,7 @@ mod tests {
         })
     }
 
-    fn fork_lands(id: CaudraId) -> Landed {
+    fn fork_lands(id: SessionId) -> Landed {
         Box::new(move |event_loop| {
             assert_eq!(event_loop.sessions.len(), 2);
             let child = &event_loop.sessions[event_loop.focused].app;
@@ -10307,9 +10310,9 @@ mod tests {
 
     /// `/new` in a busy tab, then a focus on a session nobody stored, which
     /// fails on the tab focused once the new session is.
-    fn busy_new_session(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+    fn busy_new_session(event_loop: &mut EventLoop<'_>, _: SessionId) -> Landed {
         busy_remote_tab(event_loop);
-        let missing = CaudraId::generate();
+        let missing = SessionId::generate();
         let actions = vec![Action::RequestNewSession, Action::FocusSession(missing)];
         event_loop.dispatch(0, actions);
         Box::new(|event_loop| {
@@ -10327,7 +10330,7 @@ mod tests {
     /// through the tab's Lua and starts in a session of its own, as the tab's own Clear and
     /// implement does beside a busy session, in no higher a mode than the link's cap. The loop
     /// answers that session once it opened.
-    fn plan_across_a_link(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+    fn plan_across_a_link(event_loop: &mut EventLoop<'_>, _: SessionId) -> Landed {
         let mut planner = plan_app();
         plan_spawn_context(&mut planner);
         let PlanHandoff {
@@ -10377,7 +10380,7 @@ mod tests {
     }
 
     /// A busy tab's plan, handed to a session of its own.
-    fn busy_plan_handoff(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+    fn busy_plan_handoff(event_loop: &mut EventLoop<'_>, _: SessionId) -> Landed {
         let mut planner = plan_app();
         plan_spawn_context(&mut planner);
         let handoff = captured_plan_action(&mut planner);
@@ -10405,7 +10408,7 @@ mod tests {
     #[test_case(plan_across_a_link; "plan_across_a_link")]
     #[test_case(linked::tests::fork_for_hub; "linked_fork")]
     fn opening_a_remote_tab_never_waits_on_the_network(
-        open: fn(&mut EventLoop<'_>, CaudraId) -> Landed,
+        open: fn(&mut EventLoop<'_>, SessionId) -> Landed,
     ) {
         let mut terminal = undrawn_terminal();
         let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
@@ -10508,7 +10511,7 @@ mod tests {
 
     #[test_case(focus_from_tab; "asked_from_a_tab")]
     #[test_case(focus_from_lua; "asked_from_lua")]
-    fn a_failed_remote_open_tells_its_asker(open: fn(&mut EventLoop<'_>, CaudraId) -> Asked) {
+    fn a_failed_remote_open_tells_its_asker(open: fn(&mut EventLoop<'_>, SessionId) -> Asked) {
         let mut terminal = undrawn_terminal();
         let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
         let storage = event_loop.ctx.storage.clone();

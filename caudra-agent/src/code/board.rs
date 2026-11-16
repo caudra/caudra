@@ -9,7 +9,7 @@ use caudra_storage::{
     StateDir,
     board::{Board, BoardCard, BoardError, BoardLane, CardEdit, LinkKind, NewCard, Placement},
     commit_spool::CommitSpool,
-    id::CaudraId,
+    id::{Card, CardId, LaneId, SessionId},
     sessions::{SessionDatabase, private_sessions},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -76,7 +76,7 @@ const ARCHIVED_PARAM: Param = Param::optional(
 pub static DOC: ModuleDoc = ModuleDoc {
     namespace: BOARD_MODULE,
     summary: "`board`: read and update the current repository's kanban board with `board.list`, `.read`, `.create`, `.update`, `.move`, `.link` and `.unlink`.",
-    page: "The personal board shared by this repository's worktrees. Cards and lanes belong to this repository only. Reads need no approval. Writes ask permission and are unavailable in plan or read-only mode. Remote and unsaved sessions cannot use the board. Card ids are CaudraId strings. Returned keys are camelCase; timestamps are Unix milliseconds.",
+    page: "The personal board shared by this repository's worktrees. Cards and lanes belong to this repository only. Reads need no approval. Writes ask permission and are unavailable in plan or read-only mode. Remote and unsaved sessions cannot use the board. Card ids look like `card_01jcz6vq8hf3t9xw2y5kbn4m7a` and lane ids like `lane_…`. Returned keys are camelCase; timestamps are Unix milliseconds.",
     members: &[
         MemberDoc {
             name: LIST,
@@ -304,7 +304,10 @@ pub fn repository_key(root: &Path) -> io::Result<PathBuf> {
 }
 
 /// The sessions a held private lease hides, but the calling one.
-fn hidden_sessions(state: &StateDir, session: CaudraId) -> Result<HashSet<CaudraId>, ScriptError> {
+fn hidden_sessions(
+    state: &StateDir,
+    session: SessionId,
+) -> Result<HashSet<SessionId>, ScriptError> {
     let mut hidden = private_sessions(state).map_err(runtime)?;
     hidden.remove(&session);
     Ok(hidden)
@@ -383,18 +386,18 @@ struct UpdateOptions {
 #[serde(deny_unknown_fields)]
 struct MoveOptions {
     lane: String,
-    before: Option<CaudraId>,
-    after: Option<CaudraId>,
+    before: Option<CardId>,
+    after: Option<CardId>,
 }
 
 enum Operation {
     List(ListOptions),
-    Read(CaudraId),
+    Read(CardId),
     Create(CreateOptions),
-    Update(CaudraId, UpdateOptions),
-    Move(CaudraId, String, Placement),
-    Link(CaudraId),
-    Unlink(CaudraId),
+    Update(CardId, UpdateOptions),
+    Move(CardId, String, Placement<Card>),
+    Link(CardId),
+    Unlink(CardId),
 }
 
 impl Operation {
@@ -460,7 +463,7 @@ impl Operation {
         database: &SessionDatabase,
         state: &StateDir,
         repository: &Path,
-        session: CaudraId,
+        session: SessionId,
     ) -> Result<Value, ScriptError> {
         let hidden = hidden_sessions(state, session)?;
         let lanes = || {
@@ -540,8 +543,8 @@ fn parse_options<T: DeserializeOwned>(value: Value, helper: &str) -> Result<T, S
         .map_err(|error| ScriptError::new(ScriptErrorKind::Type, format!("{helper}(): {error}")))
 }
 
-fn resolve_lane(lanes: &[BoardLane], requested: &str) -> Result<CaudraId, ScriptError> {
-    if let Ok(id) = requested.parse::<CaudraId>()
+fn resolve_lane(lanes: &[BoardLane], requested: &str) -> Result<LaneId, ScriptError> {
+    if let Ok(id) = requested.parse::<LaneId>()
         && lanes.iter().any(|lane| lane.id == id)
     {
         return Ok(id);
@@ -559,7 +562,7 @@ fn resolve_lane(lanes: &[BoardLane], requested: &str) -> Result<CaudraId, Script
     Ok(lane.id)
 }
 
-fn find_card(board: &Board, id: CaudraId) -> Result<&BoardCard, ScriptError> {
+fn find_card(board: &Board, id: CardId) -> Result<&BoardCard, ScriptError> {
     board
         .cards
         .iter()
@@ -570,8 +573,8 @@ fn find_card(board: &Board, id: CaudraId) -> Result<&BoardCard, ScriptError> {
 fn read_card(
     database: &SessionDatabase,
     repository: &Path,
-    id: CaudraId,
-    hidden: &HashSet<CaudraId>,
+    id: CardId,
+    hidden: &HashSet<SessionId>,
 ) -> Result<Value, ScriptError> {
     let board = database.read_board(repository).map_err(runtime)?;
     Ok(card_value(find_card(&board, id)?, &board.lanes, hidden))
@@ -580,7 +583,7 @@ fn read_card(
 fn list_value(
     board: &Board,
     options: ListOptions,
-    hidden: &HashSet<CaudraId>,
+    hidden: &HashSet<SessionId>,
 ) -> Result<Value, ScriptError> {
     let lane = options
         .lane
@@ -613,7 +616,7 @@ fn list_value(
     Ok(json!({"lanes": lanes, "cards": cards}))
 }
 
-fn card_value(card: &BoardCard, lanes: &[BoardLane], hidden: &HashSet<CaudraId>) -> Value {
+fn card_value(card: &BoardCard, lanes: &[BoardLane], hidden: &HashSet<SessionId>) -> Value {
     let sessions: Vec<_> = card
         .sessions
         .iter()
@@ -650,7 +653,7 @@ mod tests {
         StateDir,
         board::{CardRef, LinkKind, NewCard, RefKind},
         commit_spool::{CommitSpool, SpoolEvent},
-        id::{CaudraId, SessionRef},
+        id::{CardId, SessionId, SessionRef},
         sessions::{SessionDatabase, SessionLease},
     };
     use serde_json::{Map, Value, json};
@@ -733,7 +736,7 @@ mod tests {
             )
         }
 
-        fn card(&self) -> CaudraId {
+        fn card(&self) -> CardId {
             self.database()
                 .create_card(
                     self.project.path(),
@@ -1002,7 +1005,7 @@ mod tests {
     #[test_case((); "session_must_be_persisted")]
     fn missing_stored_session_is_unavailable(_: ()) {
         let mut fixture = Fixture::new(AgentMode::Build, PermissionMode::Yolo);
-        fixture.ctx.session_id = Some(SessionRef::from_id(CaudraId::generate()));
+        fixture.ctx.session_id = Some(SessionRef::from_id(SessionId::generate()));
         let error = invoke(&fixture.gateway(), LIST, vec![]).unwrap_err();
         assert_eq!(error.message, UNSAVED);
     }

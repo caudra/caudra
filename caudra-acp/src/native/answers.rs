@@ -449,7 +449,7 @@ mod tests {
     use caudra_agent::session::query::BoundPrefix;
     use caudra_agent::tools::ToolAudience;
     use caudra_providers::Message;
-    use caudra_storage::id::{CaudraId, ItemId, MessageId};
+    use caudra_storage::id::{ItemId, MessageId, SessionId};
     use caudra_storage::sessions::PendingConversationRevert;
     use serde::Serialize;
     use serde_json::{Value, json};
@@ -718,7 +718,7 @@ mod tests {
     /// reads back by its message.
     #[test]
     fn each_control_error_reads_back_as_the_session_gave_it() {
-        let session_id = CaudraId::generate();
+        let session_id = SessionId::generate();
         let given = vec![
             WireControlError::Closed,
             WireControlError::Unsupported {

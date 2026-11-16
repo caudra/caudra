@@ -4,7 +4,7 @@
 
 use caudra_agent::{PromptAdmission, SessionMailbox};
 use caudra_lua_macro::{lua_fn, lua_table};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
@@ -181,7 +181,7 @@ fn notify(_lua: &Lua, text: String, opts: Option<Table>) -> LuaResult<Pair<bool>
     let Some(raw_id) = opts.get::<Option<String>>("session")? else {
         return Ok(err_pair(SESSION_REQUIRED_ERR));
     };
-    let session_id: CaudraId = match raw_id.parse() {
+    let session_id: SessionId = match raw_id.parse() {
         Ok(id) => id,
         Err(error) => return Ok(err_pair(error)),
     };
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn notify_is_synchronous_and_queues_an_observation() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         let (tx, rx) = flume::unbounded::<UiAction>();
         let lua = lua_with_session(Some(tx));
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn waking_notify_sets_the_mailbox_wake_flag() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         let lua = lua_with_session(None);
         lua.globals().set("session_id", id.to_string()).unwrap();
@@ -365,7 +365,7 @@ mod tests {
             lua.load("return session.notify('built')").eval().unwrap();
         assert_eq!(missing.as_deref(), Some(SESSION_REQUIRED_ERR));
 
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         lua.globals().set("session_id", id.to_string()).unwrap();
         let (_, not_live): (Value, Option<String>) = lua
             .load("return session.notify('built', { session = session_id })")

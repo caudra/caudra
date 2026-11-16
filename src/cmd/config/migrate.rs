@@ -264,7 +264,7 @@ mod tests {
     use caudra_config::migration::{ConfigFormat, MigrationError, Step, Upgrade};
     use caudra_storage::StateDir;
     use caudra_storage::backups::BackupScope;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::projects::project_id;
     use caudra_storage::sessions::SessionLease;
     use tempfile::TempDir;
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn a_dry_run_works_while_a_session_is_open() {
         let fixture = Fixture::new();
-        let _lease = SessionLease::acquire(&fixture.state_dir, CaudraId::generate()).unwrap();
+        let _lease = SessionLease::acquire(&fixture.state_dir, SessionId::generate()).unwrap();
 
         assert!(preview(&fixture.targets(), &stamp()).complete);
     }
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn an_open_session_blocks_every_write_until_it_closes() {
         let fixture = Fixture::new();
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let lease = SessionLease::acquire(&fixture.state_dir, id).unwrap();
 
         let error = upgrade(&fixture.targets(), &fixture.state_dir, &stamp())

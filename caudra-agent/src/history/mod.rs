@@ -80,7 +80,7 @@ pub(crate) mod tests {
     use std::path::Path;
 
     use caudra_providers::HistoryItem;
-    use caudra_storage::id::{CaudraId, Id, IdKind, Item, Message};
+    use caudra_storage::id::{Id, IdKind, Item, Message, SessionId};
     use serde_json::json;
     use test_case::test_case;
 
@@ -108,7 +108,7 @@ pub(crate) mod tests {
 
     /// Saves one session in `cwd` under the state directory `root`, holding a user message per
     /// `(at_ms, text)`, and returns its id.
-    pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> CaudraId {
+    pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> SessionId {
         let mut session = StoredSession::new(MODEL, cwd);
         session.set_title(TITLE.to_owned());
         session.replace_messages(

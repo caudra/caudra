@@ -13,7 +13,7 @@ use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_link::CloseCode as LinkCloseCode;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -150,7 +150,7 @@ pub trait AcpConnector: HostSessions {
     /// `controller`, answering what serves the client's channel once the
     /// host admitted it, or why it refused. `None` from a host that serves
     /// no native client.
-    fn join_native(&self, _session: CaudraId, _controller: String) -> Option<NativeJoin> {
+    fn join_native(&self, _session: SessionId, _controller: String) -> Option<NativeJoin> {
         None
     }
 }

@@ -9,7 +9,7 @@ import { UNSEEN_KEY } from "@/store/status"
 
 /** Which spelling of ids this browser's storage holds. */
 export const STORED_IDS_KEY = "caudra-stored-ids"
-/** Session ids spelled `ses_<TypeID>`. */
+/** Session ids spelled `ses_<TypeID>`, a child's subagent `tsk_<slug>`. */
 const STORED_IDS_VERSION = "1"
 /** What this browser keeps by session id, with the session's id as each key. */
 const BY_SESSION_KEYS = [DENSITY_KEY, VISITS_KEY, CARD_LINKS_KEY, COMPOSER_STORAGE]

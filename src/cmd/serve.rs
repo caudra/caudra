@@ -23,7 +23,7 @@ use caudra_serve::{
     no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node,
     sessions_may_run,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
 use color_eyre::Result;
@@ -162,14 +162,14 @@ impl HostSessions for SharedHost {
         (!self.stopping()).then_some(open)
     }
 
-    fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
+    fn stopping(&self, sessions: &[SessionId]) -> Vec<SessionId> {
         let Some(asked) = self.host().as_ref().map(|host| host.activity(sessions)) else {
             return Vec::new();
         };
         still_stopping(smol::block_on(asked).unwrap_or_default())
     }
 
-    fn close_unclaimed(&self, session: CaudraId, opener: u64) -> bool {
+    fn close_unclaimed(&self, session: SessionId, opener: u64) -> bool {
         let asked = self
             .host()
             .as_ref()
@@ -202,7 +202,7 @@ impl HostSessions for SharedHost {
 }
 
 /// The sessions the host said are closed but not stopped yet.
-fn still_stopping(said: Vec<(CaudraId, Activity)>) -> Vec<CaudraId> {
+fn still_stopping(said: Vec<(SessionId, Activity)>) -> Vec<SessionId> {
     said.into_iter()
         .filter_map(|(session, doing)| (doing == Activity::Stopping).then_some(session))
         .collect()
@@ -215,12 +215,12 @@ fn still_stopping(said: Vec<(CaudraId, Activity)>) -> Vec<CaudraId> {
 fn closed_within<Asking>(
     closing: impl Future<Output = HostClose>,
     activity: impl FnOnce() -> Asking,
-    asked: &[CaudraId],
+    asked: &[SessionId],
     within: Duration,
     asking: Duration,
 ) -> IdleClose
 where
-    Asking: Future<Output = Option<Vec<(CaudraId, Activity)>>>,
+    Asking: Future<Output = Option<Vec<(SessionId, Activity)>>>,
 {
     let began = Instant::now();
     let deadline = began + within;
@@ -257,7 +257,7 @@ async fn answered_by<T>(answering: impl Future<Output = T>, deadline: Instant) -
     future::or(answered, ran_out).await
 }
 
-fn holders(activity: Vec<(CaudraId, Activity)>) -> Holders {
+fn holders(activity: Vec<(SessionId, Activity)>) -> Holders {
     let mut holders = Holders::default();
     for (session, doing) in activity {
         match doing {
@@ -286,7 +286,7 @@ impl AcpConnector for SharedHost {
 
     /// Joins the running `session` for a hub's native client, refused once the stop began,
     /// while the host does not serve the session, or while it runs above the link's cap.
-    fn join_native(&self, session: CaudraId, controller: String) -> Option<NativeJoin> {
+    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
         if self.stopping() {
             return None;
         }
@@ -327,7 +327,7 @@ impl TerminalSessions for PeerTerminals {
 
     fn release(
         &self,
-        session: CaudraId,
+        session: SessionId,
         holder: u32,
         when: ReleaseWhen,
         within: Duration,
@@ -832,7 +832,7 @@ mod tests {
                 };
 
                 let adopted = smol::block_on(lua.adopt_fork(fork));
-                let open: Vec<CaudraId> = host
+                let open: Vec<SessionId> = host
                     .open_sessions()
                     .unwrap()
                     .iter()
@@ -939,11 +939,11 @@ mod tests {
     #[test_case(Late::Says(Vec::new()) ; "none_left")]
     #[test_case(Late::Silent ; "silent")]
     fn closes_that_outlast_the_wait_name_what_the_host_says(late: Late) {
-        let asked: Vec<CaudraId> = match &late {
-            Late::Says(doing) => doing.iter().map(|_| CaudraId::generate()).collect(),
-            Late::Silent => vec![CaudraId::generate()],
+        let asked: Vec<SessionId> = match &late {
+            Late::Says(doing) => doing.iter().map(|_| SessionId::generate()).collect(),
+            Late::Silent => vec![SessionId::generate()],
         };
-        let doing_so = |doing: &[Activity], so: Activity| -> Vec<CaudraId> {
+        let doing_so = |doing: &[Activity], so: Activity| -> Vec<SessionId> {
             asked
                 .iter()
                 .zip(doing)
@@ -994,7 +994,7 @@ mod tests {
     /// host said it was still stopping.
     #[test]
     fn only_sessions_the_host_says_still_stop_are_stopping() {
-        let [working, stopping, idle] = [(); 3].map(|()| CaudraId::generate());
+        let [working, stopping, idle] = [(); 3].map(|()| SessionId::generate());
 
         let said = vec![
             (working, Activity::Working),
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn a_close_that_ends_in_the_last_of_the_wait_counts_as_closed() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let (release, released) = smol::channel::bounded::<()>(1);
         let closing = async move {
             let _ = released.recv().await;
@@ -1031,8 +1031,8 @@ mod tests {
 
     #[test]
     fn a_move_answered_in_time_names_the_sessions_that_moved() {
-        let moved = CaudraId::generate();
-        let closed = CaudraId::generate();
+        let moved = SessionId::generate();
+        let closed = SessionId::generate();
 
         let heard = closed_within(
             future::ready(HostClose::Moved(vec![moved])),
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn a_busy_answer_in_time_names_who_holds_the_worktree() {
-        let (working, stopping) = (CaudraId::generate(), CaudraId::generate());
+        let (working, stopping) = (SessionId::generate(), SessionId::generate());
         let busy = HostClose::Busy {
             working: vec![working],
             stopping: vec![stopping],

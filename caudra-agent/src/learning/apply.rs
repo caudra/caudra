@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use caudra_config::LearningTarget;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_journal::EntryOrigin;
 use serde::{Deserialize, Serialize};
@@ -149,7 +149,7 @@ impl Report {
 /// The cited references that resolve in this project's history, each to its
 /// session.
 #[derive(Debug, Clone, Default)]
-pub struct Evidence(HashMap<String, CaudraId>);
+pub struct Evidence(HashMap<String, SessionId>);
 
 impl Evidence {
     pub fn new(resolved: impl IntoIterator<Item = HistoryRef>) -> Self {
@@ -164,7 +164,8 @@ impl Evidence {
     /// The distinct sessions `cited` reaches, and the references that did.
     fn sessions(&self, cited: &[String]) -> (usize, Vec<String>) {
         let resolved: Vec<&String> = cited.iter().filter(|r| self.0.contains_key(*r)).collect();
-        let sessions: HashSet<&CaudraId> = resolved.iter().filter_map(|r| self.0.get(*r)).collect();
+        let sessions: HashSet<&SessionId> =
+            resolved.iter().filter_map(|r| self.0.get(*r)).collect();
         (sessions.len(), resolved.into_iter().cloned().collect())
     }
 }
@@ -471,7 +472,7 @@ mod tests {
     const GITIGNORE: &str = ".gitignore";
     const IGNORE_LINE: &str = "AGENTS.local.md\n";
 
-    fn reference(session: CaudraId) -> HistoryRef {
+    fn reference(session: SessionId) -> HistoryRef {
         HistoryRef {
             session,
             stream: HistoryStream::Main,
@@ -481,11 +482,11 @@ mod tests {
 
     /// Two references from one session and one from another.
     fn evidence() -> (Evidence, Vec<String>) {
-        let first = CaudraId::generate();
+        let first = SessionId::generate();
         let refs = [
             reference(first),
             reference(first),
-            reference(CaudraId::generate()),
+            reference(SessionId::generate()),
         ];
         let texts = refs.iter().map(ToString::to_string).collect();
         (Evidence::new(refs), texts)

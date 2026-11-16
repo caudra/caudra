@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_config::shell_env::{ShellEnvConfig, ShellEnvFileError};
 use caudra_storage::auth::now_millis;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::secrets::{
     StoredSecret, delete_session_secret, is_remembered_secret, load_remembered_secret,
     load_session_secrets, save_session_secret,
@@ -39,7 +39,7 @@ pub const SESSION_SECRET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const SESSION_SECRET_TTL_MS: u64 = SESSION_SECRET_TTL.as_millis() as u64;
 const NUL: char = '\0';
 
-type VaultKey = (PathBuf, CaudraId);
+type VaultKey = (PathBuf, SessionId);
 
 static VAULTS: LazyLock<Mutex<HashMap<VaultKey, Weak<Vault>>>> = LazyLock::new(Mutex::default);
 
@@ -158,7 +158,7 @@ pub struct SecretVaults;
 
 impl SecretVaults {
     /// The vault of `root_session_id`, loaded from disk unless another holder has it open.
-    pub fn for_session(state_dir: &StateDir, root_session_id: CaudraId) -> SessionSecrets {
+    pub fn for_session(state_dir: &StateDir, root_session_id: SessionId) -> SessionSecrets {
         let key = (state_dir.path().to_path_buf(), root_session_id);
         let mut vaults = VAULTS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(vault) = vaults.get(&key).and_then(Weak::upgrade) {
@@ -177,7 +177,7 @@ pub struct SessionSecrets(Arc<Vault>);
 
 struct Vault {
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     entries: RwLock<BTreeMap<String, Entry>>,
     /// Names this session moved to every session or replaced there. The running config holds
     /// their values only from its next reload, which waits for the turn to end, so until then
@@ -203,7 +203,7 @@ impl Entry {
 }
 
 impl Vault {
-    fn load(state_dir: StateDir, session_id: CaudraId) -> Self {
+    fn load(state_dir: StateDir, session_id: SessionId) -> Self {
         let entries = load_session_secrets(&state_dir, session_id, SESSION_SECRET_TTL)
             .unwrap_or_else(|error| {
                 warn!(session = %session_id, %error, "session secrets did not load");
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn the_agent_and_the_ui_share_one_vault_which_outlives_neither() {
         let (_temp, state) = state();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let agent = SecretVaults::for_session(&state, session);
         let ui = SecretVaults::for_session(&state, session);
 
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn set_replaces_and_remove_deletes_the_file() {
         let (_temp, state) = state();
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
         secrets.set(NAME, secret(REPLACED)).unwrap();
         secrets.set(OTHER_NAME, secret(VALUE)).unwrap();
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn an_expired_secret_is_listed_but_never_injected() {
         let (_temp, state) = state();
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
         secrets.write().get_mut(NAME).unwrap().saved_at -= SESSION_SECRET_TTL_MS;
 
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn extending_adds_a_lifetime_to_what_is_left_and_survives_a_resume() {
         let (_temp, state) = state();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let secrets = SecretVaults::for_session(&state, session);
         secrets.set(NAME, secret(VALUE)).unwrap();
         let [before] = secrets.listing().try_into().unwrap();
@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn an_expired_secret_is_not_extended() {
         let (_temp, state) = state();
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
         secrets.write().get_mut(NAME).unwrap().saved_at -= SESSION_SECRET_TTL_MS;
         let [before] = secrets.listing().try_into().unwrap();
@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn extending_an_unknown_name_says_so() {
         let (_temp, state) = state();
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
 
         let refused = secrets.extend(NAME).unwrap_err();
 
@@ -544,7 +544,7 @@ mod tests {
     #[test_case("WORKCELL_TOKEN", SecretError::ReservedName("WORKCELL_TOKEN".into()); "server")]
     fn a_name_a_shell_cannot_receive_is_refused(name: &str, expected: SecretError) {
         let (_temp, state) = state();
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
 
         let refused = secrets.set(name, secret(VALUE)).unwrap_err();
 
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn the_redactor_hides_session_and_remembered_secrets_only() {
         let (_temp, state) = state();
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
         save_remembered_secret(&state, REMEMBERED_NAME, REMEMBERED_VALUE).unwrap();
         let shell_env = ShellEnvConfig {

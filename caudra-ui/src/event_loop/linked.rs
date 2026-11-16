@@ -6,7 +6,7 @@ use caudra_acp::{NewSession, NewSessionError, Publication, Publisher, TabChannel
 use caudra_agent::StoredSession;
 use caudra_agent::session::control::{ControlError, ControlReply, ForkedSession, SessionCommand};
 use caudra_providers::Model;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, TryRecvError};
 use futures_lite::future::Boxed;
@@ -163,30 +163,30 @@ impl LinkedTabs {
 }
 
 /// Where the host hears which session the tab a client asked for runs, once published.
-type TabAnswer = Sender<Result<CaudraId, NewSessionError>>;
+type TabAnswer = Sender<Result<SessionId, NewSessionError>>;
 
 pub(super) enum TabRequest {
     LinkChanged,
-    LinkResult(CaudraId, Result<String, String>),
-    PrivacyResult(CaudraId, bool, Result<(), String>),
+    LinkResult(SessionId, Result<String, String>),
+    PrivacyResult(SessionId, bool, Result<(), String>),
     Model(Sender<Model>),
     Open(TabOpen, TabAnswer),
 }
 
 #[derive(Default)]
 pub(super) struct TabLink {
-    privacy_pending: Option<CaudraId>,
+    privacy_pending: Option<SessionId>,
     registration: Option<Registration>,
 }
 
 struct Registration {
-    id: CaudraId,
+    id: SessionId,
     pending: Option<Receiver<Publication>>,
     guard: Option<Publication>,
 }
 
 impl Registration {
-    fn pending(id: CaudraId, receiver: Receiver<Publication>) -> Self {
+    fn pending(id: SessionId, receiver: Receiver<Publication>) -> Self {
         Self {
             id,
             pending: Some(receiver),
@@ -255,7 +255,7 @@ impl SessionRuntime {
 
     fn finish_link_private(
         &mut self,
-        id: CaudraId,
+        id: SessionId,
         private: bool,
         result: Result<(), String>,
         linked: &LinkedTabs,
@@ -469,7 +469,7 @@ impl EventLoop<'_> {
         &mut self,
         mut runtime: SessionRuntime,
         fork: LinkedFork,
-    ) -> Result<CaudraId, String> {
+    ) -> Result<SessionId, String> {
         if let Some(warning) = fork.warning {
             runtime.app.flash(warning);
         }
@@ -509,7 +509,7 @@ impl EventLoop<'_> {
         &mut self,
         mut runtime: SessionRuntime,
         answer: TabAnswer,
-    ) -> Result<CaudraId, String> {
+    ) -> Result<SessionId, String> {
         let Some(linked) = &self.linked else {
             let _ = answer.send(Err(NewSessionError::Failed(STOPPED.to_owned())));
             return Err(STOPPED.to_owned());
@@ -616,7 +616,7 @@ pub(super) mod tests {
     use caudra_agent::session::control::{SessionCommand, Transition};
     use caudra_config::PermissionsConfig;
     use caudra_providers::{Message, Model};
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
     };
@@ -727,7 +727,7 @@ pub(super) mod tests {
     }
 
     /// The sessions `host` shows its clients, in a fixed order.
-    pub(in crate::event_loop) async fn served_ids(host: &AcpHost) -> Vec<CaudraId> {
+    pub(in crate::event_loop) async fn served_ids(host: &AcpHost) -> Vec<SessionId> {
         let mut ids: Vec<_> = host
             .sessions()
             .await
@@ -751,7 +751,7 @@ pub(super) mod tests {
     /// shares the tab and leaves the focus where it was.
     pub(in crate::event_loop) fn fork_for_hub(
         event_loop: &mut EventLoop<'_>,
-        id: CaudraId,
+        id: SessionId,
     ) -> Landed {
         let served = Served::on(&mut event_loop.ctx);
         event_loop.linked = Some(served.linked);
@@ -875,7 +875,7 @@ pub(super) mod tests {
         served: &Served,
         open: TabOpen,
         spawn: impl FnOnce(TabOpen) -> SessionRuntime,
-    ) -> (SessionRuntime, CaudraId) {
+    ) -> (SessionRuntime, SessionId) {
         let opening = smol::spawn((served.channel.open)(open));
         let child = hub_tab_opened(served, spawn).await;
         (child, within(opening).await.unwrap())

@@ -10,7 +10,7 @@ use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_defaults};
 use caudra_providers::{HistoryItem, active_history_items, resolve_history_head};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, ItemId};
+use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::log::{LogSinkGuard, RotatingFileWriter};
 use caudra_storage::model::read_model;
 use caudra_storage::sessions::change_stores;
@@ -49,14 +49,14 @@ pub fn active_session_history(session: &StoredSession) -> Result<Vec<HistoryItem
         .context("resolve active session history")
 }
 
-pub fn load_session(id: CaudraId, storage: &StateDir) -> Result<StoredSession> {
+pub fn load_session(id: SessionId, storage: &StateDir) -> Result<StoredSession> {
     caudra_agent::open_stored_session(id, storage).context("load persisted session")
 }
 
 /// The resume paths, which hand the cursor to the storage writer so the first
 /// save of the session is a delta rather than a rewrite of every payload.
 pub fn load_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<(StoredSession, caudra_storage::sessions::SessionCursor)> {
     let progress = SessionLoadProgress::new();

@@ -21,6 +21,9 @@ export const PREFIX_SEPARATOR = "_"
 const SESSION_PREFIX = "ses"
 export const MESSAGE_PREFIX = "msg"
 const CHILD_SEPARATOR = "/"
+const TASK_PREFIX = "tsk"
+/** Lowercase letters and digits in words joined by single hyphens. */
+const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 let lastMs = -1
 let lastCounter = 0n
@@ -98,11 +101,19 @@ export function prefixedLegacyId(prefix: string, id: string): string | null {
   return bytes === null ? null : `${prefix}${PREFIX_SEPARATOR}${typeIdBody(bytes)}`
 }
 
+/** A task id from before ids had prefixes, a slug or a bare base58 id,
+ * spelled as the server spells it now. Anything else comes back as is. */
+export function currentTaskId(id: string): string {
+  const bare = !id.includes(PREFIX_SEPARATOR) && (SLUG.test(id) || legacyIdBytes(id) !== null)
+  return bare ? `${TASK_PREFIX}${PREFIX_SEPARATOR}${id}` : id
+}
+
 /** A session id, or a child's `<parent>/<subagent>`, with a bare base58
- * parent spelled as the server spells it now. Anything else comes back as is. */
+ * parent and a bare subagent id spelled as the server spells them now.
+ * Anything else comes back as is. */
 export function currentSessionId(id: string): string {
   const slash = id.indexOf(CHILD_SEPARATOR)
-  const parent = slash < 0 ? id : id.slice(0, slash)
-  const current = prefixedLegacyId(SESSION_PREFIX, parent)
-  return current === null ? id : current + (slash < 0 ? "" : id.slice(slash))
+  if (slash < 0) return prefixedLegacyId(SESSION_PREFIX, id) ?? id
+  const parent = id.slice(0, slash)
+  return `${prefixedLegacyId(SESSION_PREFIX, parent) ?? parent}${CHILD_SEPARATOR}${currentTaskId(id.slice(slash + 1))}`
 }

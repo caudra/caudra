@@ -29,7 +29,7 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::{CaudraId, MessageId};
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
@@ -208,7 +208,7 @@ impl SessionControls<'_> {
     /// restore the tab runs holds them, until the runtime lets go of the hold. `reply` hears
     /// the hold once they are held off the loop, `None` while one of them works, the tab's wait
     /// on this very restore aside.
-    fn hold_for_runtime_restore(&mut self, session: CaudraId, reply: Sender<Option<SiblingHold>>) {
+    fn hold_for_runtime_restore(&mut self, session: SessionId, reply: Sender<Option<SiblingHold>>) {
         let Some(index) = self
             .sessions
             .iter()
@@ -330,7 +330,7 @@ impl EventLoop<'_> {
     /// See [`SessionControls::hold_for_runtime_restore`].
     pub(super) fn hold_for_runtime_restore(
         &mut self,
-        session: CaudraId,
+        session: SessionId,
         reply: Sender<Option<SiblingHold>>,
     ) {
         self.controls().hold_for_runtime_restore(session, reply);
@@ -1880,7 +1880,7 @@ mod tests {
         ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     };
     use caudra_storage::background::TaskRecord;
-    use caudra_storage::id::{CaudraId, ControllerId, ItemId, MessageId, SessionRef};
+    use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
     #[cfg(unix)]
@@ -4467,7 +4467,7 @@ mod tests {
 
     /// The record's write version and the saves of the runtime's writer, which the record has
     /// moved with only while no other writer touched it.
-    fn record_writes(storage: &StateDir, id: CaudraId, runtime: &SessionWriter) -> (i64, u64) {
+    fn record_writes(storage: &StateDir, id: SessionId, runtime: &SessionWriter) -> (i64, u64) {
         runtime.flushed().recv().unwrap().unwrap();
         let version = SessionDatabase::open_read_only(storage)
             .unwrap()

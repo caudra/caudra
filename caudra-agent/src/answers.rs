@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::RequestId;
 
 use crate::types::{Answerer, QuestionEvent};
 use crate::{AgentEvent, EventSender};
@@ -68,7 +68,7 @@ impl AnswerBroker {
         events: &EventSender,
         event: impl FnOnce(String) -> AgentEvent,
     ) -> PendingAnswer {
-        let request_id = CaudraId::generate().to_string();
+        let request_id = RequestId::generate().to_string();
         let (sender, receiver) = flume::bounded(1);
         let mut pending = self.lock();
         if !pending.closed {

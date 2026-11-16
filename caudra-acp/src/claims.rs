@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::session::control::{ControlError, Departed, LeaveOrder};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId as CaudraSessionId;
 use caudra_storage::paths::incremental_canonicalize;
 use flume::{Sender, WeakSender};
 
@@ -46,14 +46,14 @@ pub enum IdleClose {
     /// worktree: `working` run a turn, wait on their client, or are starting,
     /// and `stopping` closed before but have not stopped yet.
     Busy {
-        working: Vec<CaudraId>,
-        stopping: Vec<CaudraId>,
+        working: Vec<CaudraSessionId>,
+        stopping: Vec<CaudraSessionId>,
     },
     /// The host is stopping, and keeps every session until it has stopped.
     Stopping,
     /// Each session asked about left the worktree, these by their owner
     /// moving their tab out of it in place, and the rest by closing.
-    Moved(Vec<CaudraId>),
+    Moved(Vec<CaudraSessionId>),
 }
 
 /// What a session the host has open is doing.
@@ -121,7 +121,7 @@ impl ClaimedRoots {
 struct Waiter {
     claim: u64,
     closing: HashSet<SessionId>,
-    moved: Vec<CaudraId>,
+    moved: Vec<CaudraSessionId>,
     reply: Sender<IdleClose>,
 }
 
@@ -158,7 +158,7 @@ impl WorktreeClaim {
     /// them closed or moved.
     pub fn close_idle(
         &self,
-        sessions: &[CaudraId],
+        sessions: &[CaudraSessionId],
         destination: Option<&Path>,
         agree_by: Instant,
     ) -> impl Future<Output = IdleClose> + Send + use<> {
@@ -182,8 +182,8 @@ impl WorktreeClaim {
     /// is stopping.
     pub fn activity(
         &self,
-        sessions: &[CaudraId],
-    ) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
+        sessions: &[CaudraSessionId],
+    ) -> impl Future<Output = Option<Vec<(CaudraSessionId, Activity)>>> + Send + use<> {
         asked_activity(self.events.upgrade(), sessions)
     }
 }
@@ -191,8 +191,8 @@ impl WorktreeClaim {
 /// Asks the host's loop on `events` what each of `sessions` is doing.
 pub(crate) fn asked_activity(
     events: Option<Sender<Incoming>>,
-    sessions: &[CaudraId],
-) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
+    sessions: &[CaudraSessionId],
+) -> impl Future<Output = Option<Vec<(CaudraSessionId, Activity)>>> + Send + use<> {
     let (reply, answer) = flume::bounded(1);
     if let Some(events) = events {
         let sessions = session_ids(sessions);
@@ -201,7 +201,7 @@ pub(crate) fn asked_activity(
     async move { answer.recv_async().await.ok() }
 }
 
-fn session_ids(sessions: &[CaudraId]) -> Vec<SessionId> {
+fn session_ids(sessions: &[CaudraSessionId]) -> Vec<SessionId> {
     sessions
         .iter()
         .map(|id| SessionId::from(id.to_string()))
@@ -281,7 +281,7 @@ impl Claims {
         &mut self,
         claim: u64,
         closing: HashSet<SessionId>,
-        moved: Vec<CaudraId>,
+        moved: Vec<CaudraSessionId>,
         reply: Sender<IdleClose>,
     ) {
         if closing.is_empty() {
@@ -326,7 +326,7 @@ impl Claims {
 
 /// What a removal hears once every session it asked about left, `moved`
 /// naming those that moved out in place.
-fn left(moved: Vec<CaudraId>) -> IdleClose {
+fn left(moved: Vec<CaudraSessionId>) -> IdleClose {
     if moved.is_empty() {
         IdleClose::Closed
     } else {

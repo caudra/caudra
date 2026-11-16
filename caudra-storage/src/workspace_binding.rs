@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{id::CaudraId, sessions::SessionError};
+use crate::{id::SandboxId, sessions::SessionError};
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
     SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor, WorkspaceCursor,
@@ -32,7 +32,7 @@ pub struct StoredWorkspaceBinding {
     cwd_handle: CwdHandle,
     cursor_label: Option<String>,
     cursor: Option<WorkspaceCursor>,
-    sandbox_record: Option<CaudraId>,
+    sandbox_record: Option<SandboxId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,7 +45,7 @@ struct StoredWorkspaceBindingWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<WorkspaceCursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sandbox_record: Option<CaudraId>,
+    sandbox_record: Option<SandboxId>,
 }
 
 impl StoredWorkspaceBinding {
@@ -170,11 +170,11 @@ impl StoredWorkspaceBinding {
         Ok(binding)
     }
 
-    pub fn sandbox_record(&self) -> Option<CaudraId> {
+    pub fn sandbox_record(&self) -> Option<SandboxId> {
         self.sandbox_record
     }
 
-    pub fn with_sandbox_record(mut self, record: CaudraId) -> Result<Self, WorkspaceBindingError> {
+    pub fn with_sandbox_record(mut self, record: SandboxId) -> Result<Self, WorkspaceBindingError> {
         if self.is_local() || self.sandbox_record.is_some_and(|current| current != record) {
             return Err(WorkspaceBindingError::IdentityMismatch);
         }
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn sandbox_provenance_survives_cursor_and_wire_roundtrip_without_changing_authority() {
         let original = resume_binding("remote").unwrap();
-        let id = CaudraId::generate();
+        let id = SandboxId::generate();
         let tagged = original.clone().with_sandbox_record(id).unwrap();
         let cursor = WorkspaceCursor::new(
             tagged.binding(),
@@ -563,7 +563,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&tagged).unwrap()).unwrap();
         assert_eq!(restored.sandbox_record(), Some(id));
         assert!(restored.same_workspace_identity(&original));
-        assert!(restored.with_sandbox_record(CaudraId::generate()).is_err());
+        assert!(restored.with_sandbox_record(SandboxId::generate()).is_err());
         assert!(
             StoredWorkspaceBinding::local_from_cwd(MISSING_CWD)
                 .with_sandbox_record(id)

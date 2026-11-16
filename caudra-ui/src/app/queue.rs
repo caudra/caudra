@@ -24,7 +24,7 @@ use caudra_agent::{
 };
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
-use caudra_storage::id::{CaudraId, ControllerId};
+use caudra_storage::id::{ControllerId, SessionId};
 
 use super::session_tasks::SessionTasks;
 use super::{Action, App, Status};
@@ -214,7 +214,7 @@ pub(crate) struct PromptSubmission {
 
 pub(super) struct PendingPlanSubmission {
     submission: PlanSubmissionSource,
-    session: CaudraId,
+    session: SessionId,
     generation: Option<u64>,
 }
 

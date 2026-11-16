@@ -15,7 +15,7 @@ use caudra_automation::event::{
 use caudra_automation::host::{Failure, FailureKind, WorkflowRequest, WorkflowStarted};
 use caudra_automation::untrusted::Untrusted;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::workflow_scratch::WORKFLOW_SCRATCH_DIR;
 use caudra_workflow::{
     LaunchRequest, RunSnapshot, RunStatus, WorkflowError, WorkflowRequest as RunRequest,
@@ -117,7 +117,7 @@ pub(super) fn start_failure(error: &WorkflowError) -> Failure {
 
 /// `<state>/workflow_scratch/<session>`, which holds a directory for each run of the session
 /// that wrote a scratch file.
-pub(super) fn scratch_root(state_dir: &StateDir, session_id: CaudraId) -> PathBuf {
+pub(super) fn scratch_root(state_dir: &StateDir, session_id: SessionId) -> PathBuf {
     state_dir
         .path()
         .join(WORKFLOW_SCRATCH_DIR)

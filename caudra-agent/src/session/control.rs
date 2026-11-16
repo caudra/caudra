@@ -13,7 +13,7 @@ use caudra_automation::request::{
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::{Billing, HistoryItem, Message, Model, ThinkingConfig, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
-use caudra_storage::id::{CaudraId, ControllerId, ItemId, MessageId, SessionRef};
+use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
     SessionLease, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission,
     StoredQueuedDraft, StoredQueuedPrompt, StoredSubagentTaskSpec,
@@ -228,7 +228,7 @@ pub enum ControlError {
     #[error("A session request is already being handled")]
     Reentrant,
     #[error("session {session_id} has active or queued work")]
-    Busy { session_id: CaudraId },
+    Busy { session_id: SessionId },
     #[error("{BEING_REMOVED}")]
     BeingRemoved,
     #[error("The session changed before task control began")]
@@ -840,7 +840,7 @@ pub struct ForkedSession {
 /// A fork the host of a session that runs in another process made of it and runs itself:
 /// the session it became there, and what its tab starts from.
 pub struct HostFork {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub draft: Option<ForkDraft>,
     pub warning: Option<String>,
 }
@@ -860,7 +860,7 @@ pub struct PlanImplementation {
 /// implementation in, and why the plan did not come over whole, when it did not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostImplemented {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub warning: Option<String>,
 }
 

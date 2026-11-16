@@ -33,7 +33,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{CaudraId, ItemId, MessageId, SessionRef};
+use caudra_storage::id::{CallId, ItemId, MessageId, OperationId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
@@ -279,7 +279,7 @@ impl PermissionPublication for SessionPermissionPublication {
 
     fn receipt(
         &self,
-        operation_id: CaudraId,
+        operation_id: OperationId,
     ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
         Ok(self
             .database
@@ -395,7 +395,7 @@ impl SessionStore {
     }
 
     fn open(
-        session_id: CaudraId,
+        session_id: SessionId,
         cwd: &str,
         model_spec: &str,
         lease: Arc<SessionLease>,
@@ -408,7 +408,7 @@ impl SessionStore {
     #[cfg(test)]
     fn open_in(
         dir: StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         cwd: &str,
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
@@ -418,7 +418,7 @@ impl SessionStore {
 
     fn open_in_with_lease(
         dir: StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         cwd: &str,
         model_spec: &str,
         lease: Arc<SessionLease>,
@@ -1948,7 +1948,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
 
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
 
-    let session_id = CaudraId::generate();
+    let session_id = SessionId::generate();
     let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
     let session_ref = SessionRef::from(session_id);
@@ -2275,7 +2275,7 @@ fn forward_print_failure(store: &mut SessionStore, message: String, events: &Eve
 fn open_print_store(
     params: &HeadlessParams,
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     working_dir: &str,
 ) -> Result<SessionStore, InteractiveStartError> {
     let unavailable =
@@ -4082,7 +4082,7 @@ impl Resumer for TaskRestarter {
         let held = background.hold_restart();
         smol::spawn(async move {
             let _held = held;
-            let call_id = CaudraId::generate().to_string();
+            let call_id = CallId::generate().to_string();
             let resumed = async {
                 let mut ctx = restart_context(
                     &host,
@@ -4266,7 +4266,7 @@ fn restored_cost(session: &StoredSession, model: &Model) -> Option<f64> {
 /// no question tool, so they never wait on input, nor on an item autopilot left to them.
 #[allow(clippy::too_many_arguments)]
 fn session_view(
-    session_id: CaudraId,
+    session_id: SessionId,
     title: &str,
     mode: &AgentMode,
     goal: &GoalHandle,
@@ -5514,7 +5514,7 @@ fn refused(runtime: Refusable) -> bool {
 /// cannot start: the session then runs without them until a boundary starts them.
 async fn start_background(
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     guidance: &TaskGuidance,
 ) -> Option<BackgroundTasks> {
     #[cfg(debug_assertions)]
@@ -5535,7 +5535,7 @@ async fn start_background(
 struct OwedRuntimes<StartAt> {
     background_enabled: bool,
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     work: SessionRuntimes,
     resources: SessionResourceSlot,
     workflow_start_at: StartAt,
@@ -6315,7 +6315,7 @@ mod tests {
 
         fn receipt(
             &self,
-            operation_id: CaudraId,
+            operation_id: OperationId,
         ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
             self.0.receipt(operation_id)
         }
@@ -6410,7 +6410,7 @@ mod tests {
             if other_database {
                 session_id()
             } else {
-                CaudraId::generate()
+                SessionId::generate()
             },
             CWD,
             MODEL_SPEC,

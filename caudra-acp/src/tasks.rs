@@ -15,7 +15,7 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::WorkflowRunCard;
 use caudra_agent::{History, TaskCard};
 use caudra_providers::{ContentBlock, Message};
-use caudra_storage::id::{CaudraId, GenerationId};
+use caudra_storage::id::{GenerationId, SessionId as CaudraSessionId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateDir, paths};
@@ -527,7 +527,7 @@ fn child_transcript_page(
     options: &ReconcileRequest,
     cwd: &Path,
     storage: &StateDir,
-    session: CaudraId,
+    session: CaudraSessionId,
 ) -> Result<Reconciled, AcpError> {
     let snapshot_id = transcript::snapshot(&messages);
     let stable_ids = messages
@@ -899,7 +899,7 @@ mod tests {
             &options,
             Path::new(STORED_CWD),
             &storage,
-            CaudraId::generate(),
+            CaudraSessionId::generate(),
         )
         .unwrap();
         assert_eq!(page.snapshot_changed, stale);

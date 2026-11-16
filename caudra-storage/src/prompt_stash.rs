@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::CaudraId;
+use crate::id::StashId;
 use crate::sessions::{StoredImage, StoredPasteRange};
 use crate::state::{SCOPE_GLOBAL, StateKey, StateStore};
 use crate::{StateClass, StateDir, StorageError, now_epoch};
@@ -83,7 +83,7 @@ impl PromptStash {
     pub fn push(&mut self, draft: StashDraft) -> Result<(), PromptStashError> {
         self.mutate(|entries| {
             entries.push(StashEntry {
-                id: CaudraId::generate().to_string(),
+                id: StashId::generate().to_string(),
                 text: draft.text,
                 paste_ranges: draft.paste_ranges,
                 images: draft.images,

@@ -21,7 +21,7 @@ use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
     Responder,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, BufReader, copy, split};
@@ -65,7 +65,7 @@ const NATIVE_ADDRESS_SEPARATOR: char = '/';
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeSession {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub project: String,
     /// `None` where its holder does not say what it does.
@@ -354,7 +354,7 @@ pub(super) async fn serve_native(
 
 /// The address of `session` on the node whose key is `node_key`:
 /// `<node_key>/<caudra_id>` (S10).
-pub(super) fn native_address(node_key: &str, session: CaudraId) -> String {
+pub(super) fn native_address(node_key: &str, session: SessionId) -> String {
     format!("{node_key}{NATIVE_ADDRESS_SEPARATOR}{session}")
 }
 
@@ -363,7 +363,7 @@ pub(super) fn native_address(node_key: &str, session: CaudraId) -> String {
 pub(super) async fn open_native(
     link: &Link,
     node_key: &str,
-    session: CaudraId,
+    session: SessionId,
     controller: &str,
 ) -> Result<Channel, LinkError> {
     let header = OpenHeader {
@@ -379,13 +379,13 @@ pub(super) async fn open_native(
 }
 
 /// The node's key and the session's id `address` names.
-pub(super) fn native_target(address: &str) -> Option<(&str, CaudraId)> {
+pub(super) fn native_target(address: &str) -> Option<(&str, SessionId)> {
     let (node, session) = address.split_once(NATIVE_ADDRESS_SEPARATOR)?;
     Some((node, session.parse().ok()?))
 }
 
 /// The session `address` names on the node whose key is `node_key`.
-fn native_session(address: &str, node_key: &str) -> Option<CaudraId> {
+fn native_session(address: &str, node_key: &str) -> Option<SessionId> {
     native_target(address)
         .filter(|(node, _)| *node == node_key)
         .map(|(_, session)| session)
@@ -401,7 +401,7 @@ fn admit_native(
     node_key: &str,
     policy: Option<&PolicySnapshot>,
     sessions: &[NodeSession],
-) -> Result<CaudraId, CloseCode> {
+) -> Result<SessionId, CloseCode> {
     check_version(header.native_version).map_err(|_| CloseCode::VersionMismatch)?;
     let session = header
         .session
@@ -427,7 +427,7 @@ async fn admitted_now(
     header: &OpenHeader,
     host: &NativeHost,
     policy: Option<&LiveNodePolicy>,
-) -> Result<CaudraId, CloseCode> {
+) -> Result<SessionId, CloseCode> {
     let (header, host) = (header.clone(), host.clone());
     let policy = policy.map(LiveNodePolicy::in_effect);
     task::spawn_blocking(move || {
@@ -504,8 +504,8 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             .contains(ChannelKind::Native.as_str()),
         Err(error) => return error,
     };
-    let mut told: BTreeMap<CaudraId, NodeSession> = BTreeMap::new();
-    let mut told_saved: HashSet<CaudraId> = HashSet::new();
+    let mut told: BTreeMap<SessionId, NodeSession> = BTreeMap::new();
+    let mut told_saved: HashSet<SessionId> = HashSet::new();
     let mut revision = 0;
     let mut ticks = time::interval(ANNOUNCE_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -515,7 +515,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
         let state_dir = served.projects.storage().clone();
         let known = told_saved.clone();
         let read = task::spawn_blocking(move || {
-            let sessions: BTreeMap<CaudraId, NodeSession> = source
+            let sessions: BTreeMap<SessionId, NodeSession> = source
                 .sessions()
                 .into_iter()
                 .map(|session| (session.id, session))
@@ -534,7 +534,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 continue;
             }
         };
-        let listed = |sessions: &BTreeMap<CaudraId, NodeSession>| {
+        let listed = |sessions: &BTreeMap<SessionId, NodeSession>| {
             sessions
                 .values()
                 .map(|session| (session.id, session.title.clone(), session.project.clone()))
@@ -633,7 +633,7 @@ async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
 /// `sessions` as the parts of one inventory, each within a control
 /// message's limit. A session too large for a part of its own is left out.
 fn inventory(
-    sessions: &BTreeMap<CaudraId, NodeSession>,
+    sessions: &BTreeMap<SessionId, NodeSession>,
     holder: &Holder,
     revision: Counter,
 ) -> Vec<Message> {
@@ -686,7 +686,7 @@ async fn hear(link: &Link) -> LinkError {
 }
 
 /// The status message that tells what `session` does.
-fn status(session: CaudraId, revision: Counter, activity: &Activity) -> Message {
+fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message {
     Message::Status {
         session: session.to_string(),
         revision,
@@ -733,7 +733,7 @@ mod tests {
 
     use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
     use caudra_link::{ChannelKind, CloseCode, OpenHeader};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::PermissionMode;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -752,7 +752,7 @@ mod tests {
     /// A node holding one shown session in its only root, and the policy that root is in.
     struct Held {
         root: TempDir,
-        shown: CaudraId,
+        shown: SessionId,
         policy: LiveNodePolicy,
     }
 
@@ -767,7 +767,7 @@ mod tests {
             });
             Self {
                 root,
-                shown: CaudraId::generate(),
+                shown: SessionId::generate(),
                 policy,
             }
         }
@@ -781,7 +781,7 @@ mod tests {
             }]
         }
 
-        fn admit(&self, header: &OpenHeader) -> Result<CaudraId, CloseCode> {
+        fn admit(&self, header: &OpenHeader) -> Result<SessionId, CloseCode> {
             admit_native(
                 header,
                 NODE_KEY,
@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn a_guessed_private_id_is_refused() {
         let held = Held::new();
-        let private = CaudraId::generate();
+        let private = SessionId::generate();
 
         let refused = held.admit(&header(
             address(NODE_KEY, private),
@@ -843,7 +843,7 @@ mod tests {
     #[test_case(|_| address(NODE_KEY, NOT_AN_ID) ; "not_an_id")]
     #[test_case(|shown| Some(shown.to_string()) ; "no_node_key")]
     fn an_address_naming_no_session_of_this_node_is_refused(
-        address: fn(CaudraId) -> Option<String>,
+        address: fn(SessionId) -> Option<String>,
     ) {
         let held = Held::new();
 

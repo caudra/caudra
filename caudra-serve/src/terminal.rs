@@ -39,7 +39,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 use caudra_terminal_host::host_pane_variables;
 use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
@@ -1066,7 +1066,7 @@ fn usable_executable(executable: PathBuf) -> Option<PathBuf> {
 
 /// `caudra` opening `session` in its TUI, started directly, so no shell
 /// reads the arguments and no `PATH` picks another Caudra.
-fn caudra_resuming(caudra: &FsPath, session: CaudraId) -> CommandBuilder {
+fn caudra_resuming(caudra: &FsPath, session: SessionId) -> CommandBuilder {
     let mut program = CommandBuilder::new(caudra);
     program.arg(SESSION_FLAG);
     program.arg(session.to_string());
@@ -2201,7 +2201,7 @@ impl Terminals {
         if command.is_some() {
             return Err(TerminalRefusal::CommandAndResume);
         }
-        let session: CaudraId = resume
+        let session: SessionId = resume
             .parse()
             .map_err(|_| TerminalRefusal::BadSession(resume))?;
         let caudra = self
@@ -3264,7 +3264,7 @@ mod admission_tests {
             caudra,
             ..Terminals::default()
         };
-        let session = CaudraId::generate().to_string();
+        let session = SessionId::generate().to_string();
 
         let started = terminals.start(OpenRequest::resuming(dir.path().to_path_buf(), &session));
         let held = terminals.open().places.len();
@@ -3309,7 +3309,7 @@ mod admission_tests {
         let terminals = Terminals::default();
         let request = OpenRequest {
             command: Some(EXITS.to_owned()),
-            ..OpenRequest::resuming(dir.path().to_path_buf(), &CaudraId::generate().to_string())
+            ..OpenRequest::resuming(dir.path().to_path_buf(), &SessionId::generate().to_string())
         };
 
         let refused = terminals.start(request).unwrap_err();
@@ -5701,7 +5701,7 @@ mod tests {
             .unwrap();
     }
 
-    fn resumed_arguments(session: CaudraId) -> String {
+    fn resumed_arguments(session: SessionId) -> String {
         format!("{SESSION_FLAG}\n{session}\n")
     }
 
@@ -5709,7 +5709,7 @@ mod tests {
     fn resume_runs_the_servers_caudra_not_one_on_the_path() {
         let dir = TempDir::new().unwrap();
         let probe = Probe::in_dir(dir.path());
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let mut program = caudra_resuming(&probe.caudra, session);
         program.env(PATH_VARIABLE, probe.decoy_first());
         let terminal = start_in(dir.path(), program);
@@ -5728,7 +5728,7 @@ mod tests {
             caudra: Some(probe.caudra.clone()),
             ..Terminals::default()
         };
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
 
         let info = terminals
             .start(OpenRequest::resuming(

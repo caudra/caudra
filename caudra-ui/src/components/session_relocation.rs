@@ -4,7 +4,7 @@ use std::mem;
 use std::path::Path;
 
 use caudra_grab::grab_scope;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::paths;
 use caudra_storage::sessions::{SessionLocation, SessionRelocation};
 use caudra_workbench::keys::list_end;
@@ -60,13 +60,13 @@ const SESSION_USAGE_UNCHANGED: &str =
 pub enum SessionRelocationAction {
     Consumed,
     Closed,
-    Confirm(SessionRelocation, Option<(CaudraId, String)>),
+    Confirm(SessionRelocation, Option<(SessionId, String)>),
     Copy(String),
 }
 
 enum EntryKind {
     Source(String),
-    Destination(CaudraId, String),
+    Destination(SessionId, String),
     Custom,
     ProjectUsage,
     Confirm,
@@ -85,18 +85,18 @@ impl PickerItem for Entry {
 
 struct Target {
     directory: String,
-    donor: Option<(CaudraId, String)>,
+    donor: Option<(SessionId, String)>,
 }
 
 enum Stage {
     Source(Option<Target>),
     Destination,
     Custom(TextField),
-    Confirm(SessionRelocation, Option<(CaudraId, String)>),
+    Confirm(SessionRelocation, Option<(SessionId, String)>),
 }
 
 struct Flow {
-    current_id: CaudraId,
+    current_id: SessionId,
     current_cwd: String,
     locations: Vec<SessionLocation>,
     source_cwd: Option<String>,
@@ -122,7 +122,7 @@ impl SessionRelocationPicker {
 
     pub fn open(
         &mut self,
-        current_id: CaudraId,
+        current_id: SessionId,
         current_cwd: String,
         locations: Vec<SessionLocation>,
         bulk: bool,
@@ -426,7 +426,7 @@ impl SessionRelocationPicker {
             .is_some_and(|flow| !matches!(flow.stage, Stage::Confirm(..)))
     }
 
-    fn preview(&mut self, input: String, donor: Option<(CaudraId, String)>) {
+    fn preview(&mut self, input: String, donor: Option<(SessionId, String)>) {
         let Some(flow) = &self.flow else {
             return;
         };
@@ -701,7 +701,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::SessionLocation;
     use caudra_workbench::keys::LIST_LAST;
     use crossterm::event::{
@@ -754,7 +754,7 @@ mod tests {
 
     fn location(tag: u8, cwd: &Path) -> SessionLocation {
         SessionLocation {
-            id: CaudraId::from_bytes([tag; 16]),
+            id: SessionId::from_bytes([tag; 16]),
             title: TITLE.into(),
             cwd: path_string(cwd),
             updated_at: UPDATED_AT,

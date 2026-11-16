@@ -585,7 +585,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionEffect, DecisionLog};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use futures_lite::future;
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
@@ -1197,9 +1197,9 @@ mod tests {
         manager.set_decisions(Some(service.decisions));
         let inherited = manager.fork();
         manager.decisions().unwrap().mark_flagged();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let other_root = manager.fork_session(session);
-        let next_root = other_root.fork_session(CaudraId::generate());
+        let next_root = other_root.fork_session(SessionId::generate());
         assert_eq!(other_root.decisions().unwrap().session(), Some(session));
         assert_eq!(
             inherited.decisions().unwrap().session(),

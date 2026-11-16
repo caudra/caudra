@@ -19,7 +19,7 @@ use caudra_storage::autopilot::AutopilotEnd;
 use caudra_storage::background::{JobKind, JobOwner, ShellJobMetadata};
 use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
-use caudra_storage::id::{CaudraId, MessageId};
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
@@ -4613,7 +4613,7 @@ pub struct EventSender {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProvenance {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub task_id: String,
     pub invocation_id: String,
 }
@@ -7482,7 +7482,7 @@ mod tests {
     fn task_identity_survives_rebinding_relay_and_serialization() {
         let (tx, _) = flume::unbounded();
         let origin = TaskProvenance {
-            session_id: CaudraId::generate(),
+            session_id: SessionId::generate(),
             task_id: "task".into(),
             invocation_id: "invocation".into(),
         };

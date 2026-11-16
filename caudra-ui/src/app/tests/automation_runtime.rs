@@ -17,7 +17,7 @@ use caudra_automation::snapshot::{
 };
 use caudra_config::ToolKey;
 use caudra_providers::AutomationEventOrigin;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{StoredAutomationControls, StoredPauseSource};
 use ratatui::layout::Rect;
 use serde_json::json;
@@ -421,7 +421,7 @@ fn without_its_runtime_a_save_keeps_the_stored_controls(stale_runtime: bool) {
         ..StoredAutomationControls::default()
     };
     let session = app.state.session_mut();
-    session.id = CaudraId::generate();
+    session.id = SessionId::generate();
     session.meta.automations = Some(stored.clone());
 
     app.checkpoint();
@@ -470,7 +470,7 @@ fn an_answer_for_a_session_the_tab_has_left_is_dropped() {
     let mut app = test_app();
     let linked = LinkedAutomations::courier(&mut app);
     automations_command(&mut app, &format!("{DISARM_ARG} {COURIER}"));
-    app.state.session_mut().id = CaudraId::generate();
+    app.state.session_mut().id = SessionId::generate();
 
     app.await_automation_reply();
 

@@ -18,7 +18,7 @@ use tracing::warn;
 #[cfg(unix)]
 use crate::auth::AUTH_FILE_MODE;
 use crate::auth::{now_millis, read_private_credential};
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::paths::ensure_private_dir;
 use crate::sessions::SESSIONS_DIR;
 use crate::{StateDir, StorageError, durable_rename, sync_parent_dir};
@@ -39,7 +39,7 @@ pub struct StoredSecret {
     pub saved_at: u64,
 }
 
-pub fn session_secrets_dir(state_dir: &StateDir, session_id: CaudraId) -> PathBuf {
+pub fn session_secrets_dir(state_dir: &StateDir, session_id: SessionId) -> PathBuf {
     state_dir
         .path()
         .join(SESSIONS_DIR)
@@ -60,7 +60,7 @@ pub fn remembered_path(state_dir: &StateDir, name: &str) -> Result<PathBuf, Stor
 /// behind are deleted. A file that cannot be read is skipped with a warning, never fatal.
 pub fn load_session_secrets(
     state_dir: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     ttl: Duration,
 ) -> Result<BTreeMap<String, StoredSecret>, StorageError> {
     let directory = session_secrets_dir(state_dir, session_id);
@@ -100,7 +100,7 @@ pub fn load_session_secrets(
 
 pub fn save_session_secret(
     state_dir: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     name: &str,
     secret: &StoredSecret,
 ) -> Result<(), StorageError> {
@@ -113,7 +113,7 @@ pub fn save_session_secret(
 
 pub fn delete_session_secret(
     state_dir: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     name: &str,
 ) -> Result<bool, StorageError> {
     remove_if_present(&session_secrets_dir(state_dir, session_id).join(checked(name)?))
@@ -239,10 +239,10 @@ mod tests {
     #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
 
-    fn state() -> (TempDir, StateDir, CaudraId) {
+    fn state() -> (TempDir, StateDir, SessionId) {
         let temp = TempDir::new().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
-        (temp, state, CaudraId::generate())
+        (temp, state, SessionId::generate())
     }
 
     fn stored(value: &str, saved_at: u64) -> StoredSecret {

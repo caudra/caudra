@@ -115,17 +115,17 @@ Closing a session cancels its running commands and waits for them to settle. Aft
 
 ### Task and output IDs
 
-New task IDs come from the description or workflow label. `Implement active footer chips` becomes `implement-active-footer-chips`. Display descriptions stay unchanged. Names use lowercase ASCII letters, digits, and hyphens. Labels with no usable characters fall back to `task`.
+New task IDs start with `tsk_`, followed by a name from the description or workflow label. `Implement active footer chips` becomes `tsk_implement-active-footer-chips`. Display descriptions stay unchanged. Names use lowercase ASCII letters, digits, and hyphens. Labels with no usable characters fall back to `task`.
 
-Shell jobs use a safe command label such as `shell-cargo-test`. Only recognized executable names and fixed subcommands contribute to the label. Arguments, paths, and command output do not. Unknown or complex commands fall back to `shell`.
+Shell jobs use a safe command label such as `tsk_shell-cargo-test`. Only recognized executable names and fixed subcommands contribute to the label. Arguments, paths, and command output do not. Unknown or complex commands fall back to `shell`.
 
-Stored output handles identify the producer, such as `output-file-grep` or `output-cargo-test`. Generic shell output uses `output-shell`, and output without a known producer uses `output`.
+Stored output handles start with `out_` and identify the producer, such as `out_output-file-grep` or `out_output-cargo-test`. Generic shell output uses `out_output-shell`, and output without a known producer uses `out_output`.
 
-Collisions add `-2`, `-3`, and later numeric suffixes. New IDs are at most 64 characters, including prefixes and suffixes. Shell jobs and their outputs allocate suffixes independently. Always use the returned `task_id` or output reference unchanged rather than reconstructing it from a label.
+Collisions add `-2`, `-3`, and later numeric suffixes. The name after the `tsk_` or `out_` prefix is at most 64 characters, suffixes included. Shell jobs and their outputs allocate suffixes independently. Always use the returned `task_id` or output reference unchanged rather than reconstructing it from a label.
 
-Existing IDs and output handles remain valid. Continuations and workflow replay keep the original task ID even when its description changes. Reloading or copying a session preserves its saved output references.
+Existing IDs and output handles remain valid, and so does an ID given without its prefix. Continuations and workflow replay keep the original task ID even when its description changes. Reloading or copying a session preserves its saved output references.
 
-Workflow run IDs use random word-list names like plan files, such as `neat-wanted-cowbird`. Collisions add numeric suffixes within the same 64-character limit. Existing workflow IDs remain valid, and pause, resume, and history keep the original ID.
+Workflow run IDs use random word-list names like plan files, after a `run_` prefix, such as `run_neat-wanted-cowbird`. Collisions add numeric suffixes within the same 64-character limit. Existing workflow IDs remain valid, and pause, resume, and history keep the original ID.
 
 ### Child reports
 

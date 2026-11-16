@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use arc_swap::ArcSwap;
 use caudra_providers::Message;
 use caudra_storage::background::{BackgroundCursor, JobKind, MAX_HISTORY_PAGE};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::shell_history::ShellExecutionRecord;
 use event_listener::{Event, EventListener};
 use futures_lite::future::{self, Boxed};
@@ -373,7 +373,7 @@ pub trait RemoteTaskHost: TaskControl {
 pub struct RemoteTasks(Arc<Remote>);
 
 struct Remote {
-    session: CaudraId,
+    session: SessionId,
     host: Arc<dyn RemoteTaskHost>,
     sections: ArcSwap<Copied>,
     shells: Mutex<ShellCopy>,
@@ -466,7 +466,7 @@ impl RemoteTasks {
     /// A copy of the session `session` names, whose host answers through `host`, current with
     /// `sections` until the next frame.
     pub fn new(
-        session: CaudraId,
+        session: SessionId,
         host: Arc<dyn RemoteTaskHost>,
         sections: WireTaskSections,
     ) -> Self {
@@ -509,7 +509,7 @@ impl RemoteTasks {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.0.session
     }
 
@@ -878,7 +878,7 @@ mod tests {
             asked: asking,
         };
         Copy {
-            tasks: RemoteTasks::new(CaudraId::generate(), Arc::new(host), sections(shells)),
+            tasks: RemoteTasks::new(SessionId::generate(), Arc::new(host), sections(shells)),
             gate,
             asked,
         }
@@ -996,7 +996,7 @@ mod tests {
                 workflow: None,
                 task: Some(Arc::new(TaskProvenance {
                     session_id: match foreign {
-                        true => CaudraId::generate(),
+                        true => SessionId::generate(),
                         false => host.session_id(),
                     },
                     task_id: TASK.into(),

@@ -22,7 +22,7 @@ use caudra_agent::{
 };
 use caudra_config::load_permissions;
 use caudra_config::sandbox::{Revision, SandboxName};
-use caudra_storage::{StateDir, id::CaudraId, workspace_binding::StoredWorkspaceBinding};
+use caudra_storage::{StateDir, id::SessionId, workspace_binding::StoredWorkspaceBinding};
 use caudra_workbench::transfer::{TransferPhase, TransferProgress, TransferRecovery};
 use caudra_workcell::{TransferReport, TransferSession, TransferSessionHost};
 use caudra_workspace::{OperationId, TransferDigest, WorkspacePath};
@@ -87,7 +87,7 @@ pub type TransferConnector = Arc<
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TransferScope {
-    pub conversation: CaudraId,
+    pub conversation: SessionId,
     pub binding: StoredWorkspaceBinding,
     pub name: SandboxName,
     pub instance_revision: Revision,
@@ -404,7 +404,7 @@ mod tests {
         PermissionsConfig,
         sandbox::{Revision, SandboxName},
     };
-    use caudra_storage::{id::CaudraId, workspace_binding::StoredWorkspaceBinding};
+    use caudra_storage::{id::SessionId, workspace_binding::StoredWorkspaceBinding};
     use caudra_workbench::transfer::TransferSide;
     use std::{
         sync::{
@@ -445,7 +445,7 @@ mod tests {
             progress: IDLE,
             operations: BTreeMap::new(),
             scope: TransferScope {
-                conversation: CaudraId::generate(),
+                conversation: SessionId::generate(),
                 binding: StoredWorkspaceBinding::local_from_cwd("/tmp"),
                 name: SandboxName::parse("test").unwrap(),
                 instance_revision: Revision::parse(REVISION).unwrap(),

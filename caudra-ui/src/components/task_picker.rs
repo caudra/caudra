@@ -536,6 +536,7 @@ mod tests {
     const OTHER_LABEL: &str = "Other investigation";
     const CLICK_ROW_MISSING: &str = "the completed task has a visible list row";
     const OUTPUT_ID: &str = "calm-blue-wren";
+    const OUTPUT_REF: &str = "out_calm-blue-wren";
     const RUN_ID: &str = "run-build";
 
     fn click_tasks(hydrated: bool, background: bool, state: &str) -> Vec<TaskInfo> {
@@ -620,7 +621,7 @@ mod tests {
         let runtime = task.runtime.as_mut().unwrap();
         runtime.result = Some(serde_json::json!({ "output": result, "error": null }));
         runtime.output_ref = Some(ToolOutputRef {
-            id: OUTPUT_ID.parse().unwrap(),
+            id: OUTPUT_REF.parse().unwrap(),
             byte_count: result.len(),
             line_count: 1,
         });
@@ -635,7 +636,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(!shown.contains(OUTPUT_ID), "{shown}");
+        assert!(!shown.contains(OUTPUT_REF), "{shown}");
         assert!(!shown.contains("tool_output"), "{shown}");
         assert!(!shown.contains("Full outcome"), "{shown}");
         if !result.is_empty() {
@@ -654,7 +655,7 @@ mod tests {
                 .unwrap()
                 .id
                 .to_string(),
-            OUTPUT_ID
+            OUTPUT_REF
         );
     }
 

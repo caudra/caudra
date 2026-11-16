@@ -19,7 +19,7 @@ use async_trait::async_trait;
 #[cfg(unix)]
 use caudra_agent::workspace_transfer::LocalRootIdentity;
 #[cfg(unix)]
-use caudra_storage::{id::CaudraId, private_file::PrivateFile};
+use caudra_storage::{id::OperationId as StoredOperationId, private_file::PrivateFile};
 #[cfg(unix)]
 use caudra_workspace::{
     DirectoryPublicationRequest, DirectoryPublicationStatus, LocalTransferCondition,
@@ -741,7 +741,7 @@ impl LocalTransferService for LocalTransferPublisher {
                 .map_err(|_| WorkspaceError::Unavailable)?
                 .map_err(binary_error)?;
             let prepared = PreparedLocalTransfer {
-                id: OperationId::new(format!("local-transfer-{}", CaudraId::generate()))
+                id: OperationId::new(format!("local-transfer-{}", StoredOperationId::generate()))
                     .map_err(|_| WorkspaceError::Unavailable)?,
                 review,
             };

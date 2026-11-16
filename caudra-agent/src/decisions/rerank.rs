@@ -355,7 +355,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionEffect, DecisionFilter, DecisionLog};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use futures_lite::future;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -453,7 +453,7 @@ mod tests {
     struct Fixture {
         feature: DecisionFeature,
         decisions: Decisions,
-        session: CaudraId,
+        session: SessionId,
         requests: Arc<Mutex<Vec<(DecisionRequest, Duration)>>>,
         started: flume::Receiver<()>,
         root: TempDir,
@@ -486,7 +486,7 @@ mod tests {
             config.features.history_search = mode;
             let requests = Arc::new(Mutex::new(Vec::new()));
             let (started, entered) = flume::unbounded();
-            let session = CaudraId::generate();
+            let session = SessionId::generate();
             let decisions = Decisions::with_engine(
                 config,
                 &StateDir::from_path(root.path().into()),

@@ -15,7 +15,7 @@ use caudra_agent::native::{
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{ChannelKind, Link, LinkError, OpenHeader, Responder};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{persistent_session_titles, private_sessions};
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::AsyncWriteExt;
@@ -27,7 +27,7 @@ use super::{LinkHub, NodeKind, blocking};
 const NO_DIRECTORY: &str = "the hub ended the channel before it sent what it lists";
 
 /// The sessions a node runs that the asking process may attach to, each with what it does.
-type Reachable = BTreeMap<CaudraId, Option<PaneState>>;
+type Reachable = BTreeMap<SessionId, Option<PaneState>>;
 
 /// What a `projects` list tells of each session it embeds.
 #[derive(Deserialize)]
@@ -48,7 +48,7 @@ struct ToldWorktree {
 
 #[derive(Deserialize)]
 struct ToldSession {
-    id: CaudraId,
+    id: SessionId,
     title: String,
 }
 
@@ -163,7 +163,7 @@ impl LinkHub {
 }
 
 /// The title of each session the `projects` event data `projects` embeds.
-fn told_titles(projects: &str) -> Vec<(CaudraId, String)> {
+fn told_titles(projects: &str) -> Vec<(SessionId, String)> {
     let Ok(told) = serde_json::from_str::<ToldProjects>(projects) else {
         tracing::debug!("a node's projects list named no session titles");
         return Vec::new();
@@ -230,7 +230,7 @@ mod tests {
     use caudra_agent::native::{
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_terminal_host::status::PaneState;
     use serde_json::json;
 
@@ -245,7 +245,7 @@ mod tests {
     const ROOT: &str = "/work";
     const WORKTREE_ROOT: &str = "/work-tree";
 
-    fn session(session: CaudraId, state: Option<PaneState>) -> WireDirectorySession {
+    fn session(session: SessionId, state: Option<PaneState>) -> WireDirectorySession {
         WireDirectorySession {
             session,
             title: String::new(),
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_projects_list_titles_the_sessions_of_each_project_and_worktree() {
-        let (in_project, in_worktree) = (CaudraId::generate(), CaudraId::generate());
+        let (in_project, in_worktree) = (SessionId::generate(), SessionId::generate());
         let projects = json!({
             "node": HUB,
             "tree": [{
@@ -294,9 +294,9 @@ mod tests {
     #[test]
     fn a_second_hub_adds_only_what_the_first_did_not_list_and_names_itself_as_paired() {
         let (shared, only_second, own) = (
-            CaudraId::generate(),
-            CaudraId::generate(),
-            CaudraId::generate(),
+            SessionId::generate(),
+            SessionId::generate(),
+            SessionId::generate(),
         );
         let mut known = WireDirectory {
             nodes: vec![node(OTHER, Some(OTHER_LABEL), vec![session(shared, None)])],

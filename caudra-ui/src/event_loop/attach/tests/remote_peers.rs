@@ -17,7 +17,7 @@ use caudra_providers::{
     RequestOptions, Role, StopReason, StreamResponse,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::messages::{GroupPolicy, MessageLog};
 use caudra_storage::sessions::PermissionMode;
 use crossterm::event::KeyCode;
@@ -154,7 +154,7 @@ impl Messaging {
         );
         let sender = peers
             .register(PeerDescriptor {
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 name: SENDER.into(),
                 cwd: cwd.clone(),
                 mode: AgentMode::Build,

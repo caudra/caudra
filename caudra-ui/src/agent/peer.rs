@@ -13,7 +13,7 @@ use caudra_agent::peers::{
 };
 use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand, SessionControl};
 use caudra_config::InboundPolicy;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::StoredPeerControls;
 use futures_lite::future::Boxed;
 
@@ -91,7 +91,7 @@ impl FollowedPeer {
         }
     }
 
-    pub(crate) fn session_id(&self) -> CaudraId {
+    pub(crate) fn session_id(&self) -> SessionId {
         match self {
             Self::Live(live) => live.session_id(),
             Self::Copied(copy) => copy.state.descriptor.session_id,

@@ -25,7 +25,7 @@ use caudra_files::scm::repo::{
     HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash, Upstream,
 };
 use caudra_storage::commit_spool::{CommitSpool, SpoolEvent};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -2673,7 +2673,7 @@ fn file_svg_frame_opens_once_with_its_styles(_: ()) {
 
 fn origin() -> CommitOriginReply {
     CommitOriginReply {
-        session: CaudraId::from_bytes(ORIGIN_SESSION),
+        session: SessionId::from_bytes(ORIGIN_SESSION),
         title: ORIGIN_TITLE.to_owned(),
         cwd: ORIGIN_CWD.to_owned(),
     }

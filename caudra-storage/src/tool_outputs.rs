@@ -3,27 +3,22 @@
 //! foreign key, so deleting the session deletes its outputs.
 
 use std::collections::HashSet;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::Path;
-use std::str::FromStr;
 use std::time::Duration;
 
 use regex::Regex;
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::id::CaudraId;
+use crate::id::{OutputId, SessionId};
 use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, compress_payload, from_i64, from_i64_usize,
     id_from_row, to_i64,
 };
-use crate::{
-    DESCRIPTIVE_ID_ATTEMPTS, DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, StateDir,
-    StorageError,
-};
+use crate::{DESCRIPTIVE_ID_ATTEMPTS, DescriptiveIdCandidates, StateDir, StorageError};
 
 mod legacy;
 mod text;
@@ -56,62 +51,9 @@ const LOAD_OPERATION: &str = "load tool output";
 const DELETE_OPERATION: &str = "delete tool output";
 const PRUNE_OPERATION: &str = "prune unreferenced tool outputs";
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct ToolOutputId(String);
-
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-#[error(
-    "invalid tool output ID: expected a lowercase ASCII alphanumeric slug with single hyphens (at most {DESCRIPTIVE_ID_MAX_LEN} bytes), or a canonical legacy ID"
-)]
-pub struct ToolOutputIdParseError;
-
-impl ToolOutputId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for ToolOutputId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl FromStr for ToolOutputId {
-    type Err = ToolOutputIdParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.is_empty() || value.len() > DESCRIPTIVE_ID_MAX_LEN {
-            return Err(ToolOutputIdParseError);
-        }
-        let slug = value.split('-').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        });
-        let legacy = value
-            .parse::<CaudraId>()
-            .is_ok_and(|id| id.legacy_base58() == value);
-        if slug || legacy {
-            Ok(Self(value.to_owned()))
-        } else {
-            Err(ToolOutputIdParseError)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ToolOutputId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        value.parse().map_err(serde::de::Error::custom)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutputRef {
-    pub id: ToolOutputId,
+    pub id: OutputId,
     pub byte_count: usize,
     pub line_count: usize,
 }
@@ -165,13 +107,13 @@ pub enum ToolOutputError {
     TooLarge { byte_count: usize, max_bytes: usize },
     #[error("tool output {output_id} does not exist for session {session_id}")]
     NotFound {
-        session_id: CaudraId,
-        output_id: ToolOutputId,
+        session_id: SessionId,
+        output_id: OutputId,
     },
     #[error("tool output {output_id} for session {session_id} is not valid UTF-8")]
     InvalidUtf8 {
-        session_id: CaudraId,
-        output_id: ToolOutputId,
+        session_id: SessionId,
+        output_id: OutputId,
         #[source]
         source: std::str::Utf8Error,
     },
@@ -226,7 +168,7 @@ pub struct ToolOutputStore {
 #[derive(Debug)]
 pub struct ToolOutputSink {
     store: ToolOutputStore,
-    session_id: CaudraId,
+    session_id: SessionId,
     label: String,
     text: String,
 }
@@ -283,13 +225,13 @@ impl ToolOutputStore {
         }
     }
 
-    pub fn put(&self, session_id: CaudraId, text: &str) -> Result<ToolOutputRef, ToolOutputError> {
+    pub fn put(&self, session_id: SessionId, text: &str) -> Result<ToolOutputRef, ToolOutputError> {
         self.put_named(session_id, text, DEFAULT_OUTPUT_LABEL)
     }
 
     pub fn put_named(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         text: &str,
         label: &str,
     ) -> Result<ToolOutputRef, ToolOutputError> {
@@ -300,7 +242,7 @@ impl ToolOutputStore {
     /// another writer honours the caller's deadline and cancellation.
     pub fn put_named_within(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         text: &str,
         label: &str,
         retry: &RuntimeRetry<'_>,
@@ -309,11 +251,11 @@ impl ToolOutputStore {
         self.insert(session_id, text, label, retry)
     }
 
-    pub fn begin(&self, session_id: CaudraId) -> ToolOutputSink {
+    pub fn begin(&self, session_id: SessionId) -> ToolOutputSink {
         self.begin_named(session_id, DEFAULT_OUTPUT_LABEL)
     }
 
-    pub fn begin_named(&self, session_id: CaudraId, label: &str) -> ToolOutputSink {
+    pub fn begin_named(&self, session_id: SessionId, label: &str) -> ToolOutputSink {
         ToolOutputSink {
             store: self.clone(),
             session_id,
@@ -324,8 +266,8 @@ impl ToolOutputStore {
 
     pub fn read(
         &self,
-        session_id: CaudraId,
-        id: ToolOutputId,
+        session_id: SessionId,
+        id: OutputId,
         offset: usize,
         limit: usize,
     ) -> Result<ToolOutputReadResult, ToolOutputError> {
@@ -334,8 +276,8 @@ impl ToolOutputStore {
 
     pub fn read_at(
         &self,
-        session_id: CaudraId,
-        id: ToolOutputId,
+        session_id: SessionId,
+        id: OutputId,
         offset: usize,
         limit: usize,
         byte_offset: usize,
@@ -348,8 +290,8 @@ impl ToolOutputStore {
     #[allow(clippy::too_many_arguments)]
     pub fn grep(
         &self,
-        session_id: CaudraId,
-        id: ToolOutputId,
+        session_id: SessionId,
+        id: OutputId,
         pattern: &str,
         offset: usize,
         limit: usize,
@@ -380,8 +322,8 @@ impl ToolOutputStore {
 
     pub fn preview(
         &self,
-        session_id: CaudraId,
-        id: ToolOutputId,
+        session_id: SessionId,
+        id: OutputId,
         max_lines: usize,
         max_bytes: usize,
     ) -> Result<ToolOutputPreview, ToolOutputError> {
@@ -397,8 +339,8 @@ impl ToolOutputStore {
 
     pub fn load_text(
         &self,
-        session_id: CaudraId,
-        id: ToolOutputId,
+        session_id: SessionId,
+        id: OutputId,
     ) -> Result<String, ToolOutputError> {
         let retry = runtime_retry();
         let database = SessionDatabase::open_runtime(&self.state_dir, &retry)?;
@@ -427,7 +369,7 @@ impl ToolOutputStore {
 
     /// Removes one saved output, so nothing can read it back. An output that is
     /// already gone is not an error.
-    pub fn delete(&self, session_id: CaudraId, id: &ToolOutputId) -> Result<(), ToolOutputError> {
+    pub fn delete(&self, session_id: SessionId, id: &OutputId) -> Result<(), ToolOutputError> {
         let retry = runtime_retry();
         let database = SessionDatabase::open_runtime(&self.state_dir, &retry)?;
         database.runtime_transaction(
@@ -458,7 +400,7 @@ impl ToolOutputStore {
 
     fn insert(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         text: &str,
         label: &str,
         retry: &RuntimeRetry<'_>,
@@ -477,15 +419,17 @@ impl ToolOutputStore {
                  VALUES (?1, ?2, unixepoch(), ?3, ?4) \
                  ON CONFLICT(session_id, output_id) DO NOTHING",
                 )?;
-                for candidate in DescriptiveIdCandidates::new(label, DEFAULT_OUTPUT_LABEL) {
+                for id in DescriptiveIdCandidates::new(label, DEFAULT_OUTPUT_LABEL)
+                    .map_while(|candidate| OutputId::from_body(&candidate).ok())
+                {
                     let inserted = insert.execute(params![
                         session_id.as_bytes().as_slice(),
-                        &candidate,
+                        id.as_str(),
                         byte_count,
                         &payload
                     ])?;
                     if inserted == 1 {
-                        return Ok(Some(ToolOutputId(candidate)));
+                        return Ok(Some(id));
                     }
                 }
                 Ok(None)
@@ -513,8 +457,8 @@ impl ToolOutputStore {
 impl SessionDatabase {
     fn saved_output(
         &self,
-        session_id: CaudraId,
-        id: &ToolOutputId,
+        session_id: SessionId,
+        id: &OutputId,
     ) -> Result<Option<(usize, Vec<u8>)>, SessionError> {
         let row = self
             .connection()
@@ -586,7 +530,7 @@ impl SessionDatabase {
     /// Every output `session_id`'s records and recovery archives reference.
     /// `None` is fail-closed: the caller keeps every output whenever a record
     /// cannot be read or parsed.
-    fn referenced_outputs(&self, session_id: CaudraId) -> Option<HashSet<ToolOutputId>> {
+    fn referenced_outputs(&self, session_id: SessionId) -> Option<HashSet<OutputId>> {
         let mut referenced = HashSet::new();
         let mut valid = true;
         self.visit_payload_json(session_id, |payload| match serde_json::from_str(payload) {
@@ -626,9 +570,9 @@ impl SessionDatabase {
 /// fails whole when any of them is gone.
 pub(crate) fn copy_saved_outputs(
     transaction: &Transaction<'_>,
-    source: CaudraId,
-    target: CaudraId,
-    ids: &[ToolOutputId],
+    source: SessionId,
+    target: SessionId,
+    ids: &[OutputId],
 ) -> Result<(), SessionError> {
     let wanted = id_list(ids.iter())?;
     let copied = transaction.execute(
@@ -665,7 +609,7 @@ pub(crate) fn copy_saved_outputs(
 /// uncompressed bytes.
 pub(crate) fn delete_session_outputs(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<(u64, u64), SessionError> {
     let (rows, bytes) = transaction.query_row(
         "SELECT count(*), coalesce(sum(byte_count), 0) FROM saved_tool_outputs \
@@ -684,8 +628,8 @@ pub(crate) fn delete_session_outputs(
 }
 
 /// `ids` as the JSON array SQL reads with `json_each`.
-fn id_list<'a>(ids: impl Iterator<Item = &'a ToolOutputId>) -> Result<String, SessionError> {
-    let ids = ids.map(ToolOutputId::as_str).collect::<Vec<_>>();
+fn id_list<'a>(ids: impl Iterator<Item = &'a OutputId>) -> Result<String, SessionError> {
+    let ids = ids.map(OutputId::as_str).collect::<Vec<_>>();
     Ok(serde_json::to_string(&ids).map_err(StorageError::from)?)
 }
 
@@ -704,10 +648,7 @@ pub fn line_count(text: &str) -> usize {
         + usize::from(!text.is_empty() && !text.ends_with('\n'))
 }
 
-fn collect_references_from_archive(
-    path: &Path,
-    output_ids: &mut HashSet<ToolOutputId>,
-) -> Option<()> {
+fn collect_references_from_archive(path: &Path, output_ids: &mut HashSet<OutputId>) -> Option<()> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return None;
@@ -721,7 +662,7 @@ fn collect_references_from_archive(
     Some(())
 }
 
-fn collect_output_ids(value: &serde_json::Value, output_ids: &mut HashSet<ToolOutputId>) {
+fn collect_output_ids(value: &serde_json::Value, output_ids: &mut HashSet<OutputId>) {
     match value {
         serde_json::Value::Object(object) => {
             if let Some(id) = object
@@ -740,7 +681,7 @@ fn collect_output_ids(value: &serde_json::Value, output_ids: &mut HashSet<ToolOu
                     reference
                         .get("id")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(|id| id.parse::<ToolOutputId>().ok())
+                        .and_then(|id| id.parse::<OutputId>().ok())
                 }));
             }
             for value in object.values() {
@@ -772,6 +713,7 @@ mod tests {
 
     use super::legacy::LEGACY_OUTPUT_DIR;
     use super::*;
+    use crate::DESCRIPTIVE_ID_MAX_LEN;
     use crate::background::{StoredTranscript, TaskRecord, TranscriptWrite};
     use crate::sessions::{MAX_SQLITE_VALUE_BYTES, Session, SessionLease};
 
@@ -798,7 +740,7 @@ mod tests {
 
     type TestSession = Session<Value, Value, Value>;
 
-    fn test_store() -> (TempDir, ToolOutputStore, CaudraId) {
+    fn test_store() -> (TempDir, ToolOutputStore, SessionId) {
         let temp = tempfile::tempdir().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let session_id = saved_session(&state_dir);
@@ -809,7 +751,7 @@ mod tests {
         )
     }
 
-    fn saved_session(state_dir: &StateDir) -> CaudraId {
+    fn saved_session(state_dir: &StateDir) -> SessionId {
         let mut session = TestSession::new(MODEL, CWD);
         session.save(state_dir).unwrap();
         session.id
@@ -825,7 +767,7 @@ mod tests {
 
     fn raw_insert(
         store: &ToolOutputStore,
-        session_id: CaudraId,
+        session_id: SessionId,
         id: &str,
         byte_count: usize,
         payload: &[u8],
@@ -835,7 +777,12 @@ mod tests {
             .execute(
                 "INSERT INTO saved_tool_outputs (session_id, output_id, created_at, byte_count, payload) \
                  VALUES (?1, ?2, 0, ?3, ?4)",
-                params![session_id.as_bytes().as_slice(), id, byte_count as i64, payload],
+                params![
+                    session_id.as_bytes().as_slice(),
+                    id.parse::<OutputId>().unwrap().as_str(),
+                    byte_count as i64,
+                    payload
+                ],
             )
             .unwrap();
     }
@@ -879,7 +826,7 @@ mod tests {
     fn put_for_a_session_without_a_row_fails_as_a_database_error() {
         let (_temp, store, _) = test_store();
 
-        let error = store.put(CaudraId::generate(), EXACT_TEXT).unwrap_err();
+        let error = store.put(SessionId::generate(), EXACT_TEXT).unwrap_err();
 
         assert!(
             matches!(error, ToolOutputError::Database(_)),
@@ -1032,7 +979,7 @@ mod tests {
             bytes.len(),
             &zstd::bulk::compress(bytes, 3).unwrap(),
         );
-        let id: ToolOutputId = READABLE_ID.parse().unwrap();
+        let id: OutputId = READABLE_ID.parse().unwrap();
 
         assert!(matches!(
             store.read(session_id, id.clone(), 1, 1),
@@ -1106,13 +1053,17 @@ mod tests {
     #[test_case("output"; "generic")]
     #[test_case("output-cargo-test-4096"; "prefixed_suffixed")]
     #[test_case("42"; "numeric")]
-    fn output_ids_round_trip_exact_canonical_text(raw: &str) {
-        let id: ToolOutputId = raw.parse().unwrap();
-        assert_eq!(id.as_str(), raw);
-        assert_eq!(id.to_string(), raw);
-        let json = serde_json::to_string(raw).unwrap();
-        assert_eq!(serde_json::to_string(&id).unwrap(), json);
-        assert_eq!(serde_json::from_str::<ToolOutputId>(&json).unwrap(), id);
+    fn output_ids_keep_their_body_under_the_prefix(raw: &str) {
+        let id: OutputId = raw.parse().unwrap();
+        let prefixed = format!("out_{raw}");
+        assert_eq!(id.body(), raw);
+        assert_eq!(id.to_string(), prefixed);
+        assert_eq!(prefixed.parse::<OutputId>().unwrap(), id);
+        assert_eq!(serde_json::to_value(&id).unwrap(), Value::String(prefixed));
+        assert_eq!(
+            serde_json::from_value::<OutputId>(Value::String(raw.into())).unwrap(),
+            id
+        );
     }
 
     #[test_case(""; "empty")]
@@ -1136,17 +1087,17 @@ mod tests {
     #[test_case("1CNK1hV6GWoysH3KQMm5wv"; "legacy_extra_zero")]
     #[test_case("ses_01k8zpx2scfn79y451pb1x9sfp"; "prefixed_id")]
     fn output_ids_reject_invalid_parse_and_deserialization(raw: &str) {
-        assert_eq!(raw.parse::<ToolOutputId>(), Err(ToolOutputIdParseError));
-        assert!(serde_json::from_value::<ToolOutputId>(Value::String(raw.into())).is_err());
+        assert!(raw.parse::<OutputId>().is_err());
+        assert!(serde_json::from_value::<OutputId>(Value::String(raw.into())).is_err());
     }
 
     #[test_case(0, true; "at_bound")]
     #[test_case(1, false; "above_bound")]
     fn output_ids_enforce_length_bound(extra: usize, valid: bool) {
         let raw = format!("{}-b-c", "a".repeat(DESCRIPTIVE_ID_MAX_LEN - 4 + extra));
-        assert_eq!(raw.parse::<ToolOutputId>().is_ok(), valid);
+        assert_eq!(raw.parse::<OutputId>().is_ok(), valid);
         assert_eq!(
-            serde_json::from_value::<ToolOutputId>(Value::String(raw)).is_ok(),
+            serde_json::from_value::<OutputId>(Value::String(raw)).is_ok(),
             valid
         );
     }
@@ -1158,8 +1109,8 @@ mod tests {
         let (_temp, store, session_id) = test_store();
         let reference = store.put_named(session_id, EXACT_TEXT, label).unwrap();
         let second = store.put_named(session_id, PAGED_TEXT, expected).unwrap();
-        assert_eq!(reference.id.as_str(), expected);
-        assert_eq!(second.id.as_str(), format!("{expected}-2"));
+        assert_eq!(reference.id.body(), expected);
+        assert_eq!(second.id.body(), format!("{expected}-2"));
         assert_eq!(store.load_text(session_id, second.id).unwrap(), PAGED_TEXT);
         assert_eq!(
             store.load_text(session_id, reference.id).unwrap(),
@@ -1172,8 +1123,8 @@ mod tests {
         let (_temp, store, session_id) = test_store();
         let first = store.put(session_id, EXACT_TEXT).unwrap();
         let second = store.begin(session_id).finish().unwrap();
-        assert_eq!(first.id.as_str(), DEFAULT_OUTPUT_LABEL);
-        assert_eq!(second.id.as_str(), format!("{DEFAULT_OUTPUT_LABEL}-2"));
+        assert_eq!(first.id.body(), DEFAULT_OUTPUT_LABEL);
+        assert_eq!(second.id.body(), format!("{DEFAULT_OUTPUT_LABEL}-2"));
     }
 
     #[test_case(false; "creation_order")]
@@ -1191,8 +1142,8 @@ mod tests {
         };
         let first = first.finish().unwrap();
         let second = second.finish().unwrap();
-        assert_eq!(first.id.as_str(), NAMED_ID);
-        assert_eq!(second.id.as_str(), format!("{NAMED_ID}-2"));
+        assert_eq!(first.id.body(), NAMED_ID);
+        assert_eq!(second.id.body(), format!("{NAMED_ID}-2"));
         assert_eq!(store.load_text(session_id, first.id).unwrap(), first_text);
         assert_eq!(store.load_text(session_id, second.id).unwrap(), second_text);
     }
@@ -1235,7 +1186,10 @@ mod tests {
                     "INSERT INTO saved_tool_outputs \
                          (session_id, output_id, created_at, byte_count, payload) \
                      VALUES (?1, ?2, 0, 0, x'')",
-                    params![session_id.as_bytes().as_slice(), candidate],
+                    params![
+                        session_id.as_bytes().as_slice(),
+                        OutputId::from_body(&candidate).unwrap().as_str()
+                    ],
                 )
                 .unwrap();
         }
@@ -1279,10 +1233,7 @@ mod tests {
         });
 
         assert_eq!(
-            outputs
-                .iter()
-                .map(ToolOutputId::as_str)
-                .collect::<HashSet<_>>(),
+            outputs.iter().map(OutputId::body).collect::<HashSet<_>>(),
             HashSet::from([READABLE_ID, RETRY_ID])
         );
         assert_eq!(row_count(&store), 2);
@@ -1522,7 +1473,7 @@ mod tests {
         );
         legacy_file(
             &state_dir,
-            &CaudraId::generate().legacy_base58(),
+            &SessionId::generate().legacy_base58(),
             &format!("{READABLE_ID}.txt"),
             EXACT_TEXT.as_bytes(),
         );
@@ -1552,7 +1503,7 @@ mod tests {
             .connection()
             .query_row(
                 "SELECT created_at FROM saved_tool_outputs WHERE output_id = ?1",
-                [READABLE_ID],
+                [OutputId::from_body(READABLE_ID).unwrap().as_str()],
                 |row| row.get(0),
             )
             .unwrap();

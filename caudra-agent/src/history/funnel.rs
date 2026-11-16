@@ -365,7 +365,7 @@ mod tests {
     use caudra_storage::history_search::{
         HistoryKind, HistoryRef, HistoryScope, HistoryStream, Snippet,
     };
-    use caudra_storage::id::{CaudraId, ItemId};
+    use caudra_storage::id::{ItemId, SessionId};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -385,7 +385,7 @@ mod tests {
     struct Fixture {
         state: TempDir,
         store: HistoryStore,
-        session: CaudraId,
+        session: SessionId,
     }
 
     /// One session holding `count` matching user messages, a minute apart, oldest first.
@@ -589,7 +589,7 @@ mod tests {
     fn a_candidate_is_redacted_and_bounded() {
         let hit = HistoryHit {
             reference: HistoryRef {
-                session: CaudraId::generate(),
+                session: SessionId::generate(),
                 stream: HistoryStream::Main,
                 item: ItemId::generate(),
             },

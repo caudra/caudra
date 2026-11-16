@@ -36,7 +36,7 @@ use caudra_serve::{
     NodeLabel, Projects, Server, StatusFeed, TerminalSessions, pair_hub,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::log;
 use caudra_storage::sessions::OpenSession;
 use caudra_terminal_host::status::PaneState;
@@ -906,8 +906,8 @@ fn the_hub_lists_only_the_terminals_under_its_own_state() {
         )
         .unwrap()
         .unwrap();
-        let inside = CaudraId::generate();
-        let outside = CaudraId::generate();
+        let inside = SessionId::generate();
+        let outside = SessionId::generate();
         let _shown: Vec<_> = [(&inside_host, inside), (&outside_host, outside)]
             .into_iter()
             .map(|(host, session)| {

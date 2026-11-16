@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::{WorktreeBackend, WorktreesConfig};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::{paths, random_task_id};
 use caudra_terminal_host::HostError;
 use caudra_terminal_host::bounded_process::ProcessGroups;
@@ -133,7 +133,7 @@ impl Backend {
 /// Creates a worktree and moves the focused session into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateRequest {
-    pub session: CaudraId,
+    pub session: SessionId,
     /// Where the session works, inside `source`.
     pub cwd: PathBuf,
     /// The root of the checkout the worktree branches off.
@@ -548,7 +548,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use caudra_storage::checkout;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -573,7 +573,7 @@ mod tests {
 
     fn create_request(repository: &Repository, base: &str, carry: bool) -> CreateRequest {
         CreateRequest {
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
             cwd: repository.root.clone(),
             source: repository.root.clone(),
             main_root: repository.root.clone(),

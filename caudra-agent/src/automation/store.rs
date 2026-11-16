@@ -28,7 +28,7 @@ use caudra_storage::automation::{
     AutomationTrigger, FiringError, FiringFinished, NewAutomationAction, NewAutomationFiring,
     StateWrite,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, StoredAutomationControls, StoredDeliveryBackoff,
     StoredPauseLatch, StoredPauseSource, StoredTurnWindow, StoredUnattendedTurns,
@@ -57,7 +57,7 @@ enum Command {
 
 struct Worker {
     database: SessionDatabase,
-    session_id: CaudraId,
+    session_id: SessionId,
 }
 
 /// Cloneable handle to the storage thread. Dropping every handle without
@@ -180,7 +180,7 @@ mirrored! {
 }
 
 impl AutomationStore {
-    pub fn spawn(state_dir: StateDir, session_id: CaudraId) -> Result<Self, AutomationError> {
+    pub fn spawn(state_dir: StateDir, session_id: SessionId) -> Result<Self, AutomationError> {
         let database = SessionDatabase::open(&state_dir).map_err(storage)?;
         let worker = Worker {
             database,
@@ -741,7 +741,7 @@ impl AutomationStore {
     /// `session_id` names.
     pub async fn load_detail(
         &self,
-        session_id: Option<CaudraId>,
+        session_id: Option<SessionId>,
         name: String,
         limit: usize,
     ) -> Result<AutomationDetail, AutomationError> {
@@ -845,7 +845,7 @@ impl AutomationStore {
 impl Worker {
     /// A row that cascades from the session's record failed to insert, perhaps for want of that
     /// record.
-    fn owned_write_failed(&self, session_id: CaudraId, error: SessionError) -> AutomationError {
+    fn owned_write_failed(&self, session_id: SessionId, error: SessionError) -> AutomationError {
         match self.database.write_version(session_id) {
             Ok(None) => AutomationError::SessionNotSaved {
                 session_id: session_id.to_string(),
@@ -1149,7 +1149,7 @@ mod tests {
         "a session must be listed by its stored messaging name, or else by its default one";
     const STORED_HANDLE: &str = "night-shift";
 
-    fn open() -> (TempDir, StateDir, CaudraId) {
+    fn open() -> (TempDir, StateDir, SessionId) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let mut session = StoredSession::new(MODEL, CWD);
@@ -1176,7 +1176,7 @@ mod tests {
         json!({"kind": "message", "text": MESSAGE_TEXT})
     }
 
-    fn firing(session_id: CaudraId, fire_id: &str, trigger: TriggerKind) -> NewAutomationFiring {
+    fn firing(session_id: SessionId, fire_id: &str, trigger: TriggerKind) -> NewAutomationFiring {
         NewAutomationFiring {
             fire_id: fire_id.into(),
             session_id,
@@ -1334,7 +1334,7 @@ mod tests {
         smol::block_on(async {
             let temp = TempDir::new().unwrap();
             let state_dir = StateDir::from_path(temp.path().to_path_buf());
-            let session_id = CaudraId::generate();
+            let session_id = SessionId::generate();
             let store = AutomationStore::spawn(state_dir, session_id).unwrap();
             let not_saved = AutomationError::SessionNotSaved {
                 session_id: session_id.to_string(),

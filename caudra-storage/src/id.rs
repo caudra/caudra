@@ -8,6 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::words::DESCRIPTIVE_ID_MAX_LEN;
+
 const ID_BYTES: usize = 16;
 pub(crate) const UUID_VERSION_BYTE: usize = 6;
 pub(crate) const UUID_VARIANT_BYTE: usize = 8;
@@ -44,6 +46,10 @@ pub enum IdParseError {
     InvalidBase58Length,
     #[error("id decoded to {0} bytes, expected {ID_BYTES}")]
     InvalidByteLen(usize),
+    #[error(
+        "`{body}` is not a `{kind}_` id: expected a lowercase ASCII alphanumeric slug with single hyphens (at most {DESCRIPTIVE_ID_MAX_LEN} bytes)"
+    )]
+    InvalidSlug { kind: &'static str, body: String },
 }
 
 /// What a kind of id is about, spelled as the prefix its ids print with.
@@ -55,7 +61,7 @@ macro_rules! id_kinds {
     ($($(#[$doc:meta])* $kind:ident / $alias:ident => $prefix:literal,)+) => {
         $(
             $(#[$doc])*
-            #[derive(Debug)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             pub enum $kind {}
 
             impl IdKind for $kind {
@@ -98,12 +104,15 @@ id_kinds! {
     Compaction / CompactionId => "cmp",
     /// A stashed prompt draft.
     Stash / StashId => "stash",
-    /// A permission state mutation.
+    /// An operation Caudra tracks by id: a permission state mutation, a
+    /// workspace transfer or change, a stop.
     Operation / OperationId => "op",
     /// A permission rule.
     Rule / RuleId => "rule",
     /// A sandbox record.
     Sandbox / SandboxId => "sbx",
+    /// A client's binding to a remote workspace.
+    Binding / BindingId => "bind",
     /// An integration connection.
     Connection / ConnectionId => "conn",
     /// The holder of a lease.
@@ -112,14 +121,9 @@ id_kinds! {
     Card / CardId => "card",
     /// A kanban board lane.
     Lane / LaneId => "lane",
-    /// A workspace snapshot.
-    Snapshot / SnapshotId => "snap",
     /// A tool call Caudra minted itself.
     Call / CallId => "call",
 }
-
-/// Transitional: ids not yet given their kind. Removed once every use has one.
-pub type CaudraId = SessionId;
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,
 /// for example `ses_01jcz6vq8hf3t9xw2y5kbn4m7a`.
@@ -281,6 +285,190 @@ pub fn canonical(prefix: &'static str, s: &str) -> Result<String, IdParseError> 
         "{prefix}{PREFIX_SEPARATOR}{}",
         encode_typeid(&bytes)
     ))
+}
+
+/// What a kind of readable id is about, and the bodies its ids may have.
+pub trait SlugKind: 'static {
+    const PREFIX: &'static str;
+
+    /// The canonical spelling of `body`, when an id of this kind may have
+    /// it: a slug, or kept verbatim the bare legacy id such ids once were.
+    fn canonical_body(body: &str) -> Option<String> {
+        (is_slug(body) || parse_bytes(Self::PREFIX, body).is_ok()).then(|| body.to_owned())
+    }
+}
+
+macro_rules! slug_kinds {
+    ($($(#[$doc:meta])* $kind:ident / $alias:ident,)+) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            pub enum $kind {}
+
+            pub type $alias = SlugId<$kind>;
+        )+
+    };
+}
+
+slug_kinds! {
+    /// A subagent, workflow agent or background job: `tsk_find-the-callers`.
+    Task / TaskId,
+    /// A saved tool output: `out_cargo-test`.
+    Output / OutputId,
+    /// A message between peer sessions: `pmsg_quiet-amber-otter`.
+    PeerMessage / PeerMessageId,
+    /// A workflow run: `run_quiet-amber-otter`.
+    WorkflowRun / WorkflowRunId,
+}
+
+impl SlugKind for Task {
+    const PREFIX: &'static str = "tsk";
+}
+
+impl SlugKind for PeerMessage {
+    const PREFIX: &'static str = "pmsg";
+}
+
+impl SlugKind for Output {
+    const PREFIX: &'static str = "out";
+
+    /// A slug, or a legacy base58 id spelled exactly as it was minted.
+    fn canonical_body(body: &str) -> Option<String> {
+        let legacy =
+            || decode_base58(body).is_ok_and(|bytes| bs58::encode(bytes).into_string() == body);
+        (is_slug(body) || legacy()).then(|| body.to_owned())
+    }
+}
+
+impl SlugKind for WorkflowRun {
+    const PREFIX: &'static str = ScriptRun::PREFIX;
+
+    /// A slug, or the TypeID of a run that is a 16-byte id.
+    fn canonical_body(body: &str) -> Option<String> {
+        match parse_bytes(Self::PREFIX, body) {
+            Ok(bytes) => Some(encode_typeid(&bytes)),
+            Err(_) => is_slug(body).then(|| body.to_owned()),
+        }
+    }
+}
+
+/// A readable id: its kind's prefix before a slug body, such as
+/// `tsk_find-the-callers`.
+///
+/// Parsing also takes the bare body ids had before they were prefixed, since
+/// old transcripts, models and command lines still use it. A prefix of
+/// another kind is refused.
+pub struct SlugId<K: SlugKind>(String, PhantomData<fn() -> K>);
+
+impl<K: SlugKind> SlugId<K> {
+    pub fn from_body(body: &str) -> Result<Self, IdParseError> {
+        let body = K::canonical_body(body).ok_or_else(|| IdParseError::InvalidSlug {
+            kind: K::PREFIX,
+            body: body.to_owned(),
+        })?;
+        Ok(Self(
+            format!("{}{PREFIX_SEPARATOR}{body}", K::PREFIX),
+            PhantomData,
+        ))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn body(&self) -> &str {
+        &self.0[K::PREFIX.len() + PREFIX_SEPARATOR.len_utf8()..]
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// `s` spelled as the readable id of kind `K` it names, for one a model, a
+/// client or an old record may give bare. Anything else comes back verbatim,
+/// so a lookup by it finds nothing.
+pub fn canonical_slug<K: SlugKind>(s: &str) -> String {
+    s.parse::<SlugId<K>>()
+        .map_or_else(|_| s.to_owned(), SlugId::into_string)
+}
+
+impl<K: SlugKind> Clone for SlugId<K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), PhantomData)
+    }
+}
+
+impl<K: SlugKind> PartialEq for SlugId<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<K: SlugKind> Eq for SlugId<K> {}
+
+impl<K: SlugKind> PartialOrd for SlugId<K> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: SlugKind> Ord for SlugId<K> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl<K: SlugKind> Hash for SlugId<K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<K: SlugKind> fmt::Debug for SlugId<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SlugId({})", self.0)
+    }
+}
+
+impl<K: SlugKind> fmt::Display for SlugId<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<K: SlugKind> FromStr for SlugId<K> {
+    type Err = IdParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_body(strip_kind_prefix(K::PREFIX, s)?)
+    }
+}
+
+impl<K: SlugKind> Serialize for SlugId<K> {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(&self.0)
+    }
+}
+
+impl<'de, K: SlugKind> Deserialize<'de> for SlugId<K> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Lowercase ASCII alphanumeric words joined by single hyphens, short enough
+/// for a descriptive id.
+fn is_slug(body: &str) -> bool {
+    !body.is_empty()
+        && body.len() <= DESCRIPTIVE_ID_MAX_LEN
+        && body.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
 }
 
 fn encode_typeid(bytes: &[u8; ID_BYTES]) -> String {
@@ -564,5 +752,61 @@ mod tests {
     fn cast_keeps_the_bytes() {
         let message = MessageId::generate();
         assert_eq!(message.cast::<Item>().as_bytes(), message.as_bytes());
+    }
+
+    const TASK_SLUG: &str = "find-the-callers";
+    const LEGACY_OUTPUT: &str = "CNK1hV6GWoysH3KQMm5wv";
+
+    #[test_case("tsk_find-the-callers" ; "prefixed")]
+    #[test_case(TASK_SLUG ; "bare")]
+    fn a_task_id_reads_with_or_without_its_prefix(raw: &str) {
+        let id: TaskId = raw.parse().unwrap();
+        assert_eq!(id.as_str(), format!("tsk_{TASK_SLUG}"));
+        assert_eq!(id.body(), TASK_SLUG);
+        assert_eq!(serde_json::from_value::<TaskId>(raw.into()).unwrap(), id);
+        assert_eq!(serde_json::to_value(&id).unwrap(), id.as_str());
+    }
+
+    #[test_case("out_find-the-callers" ; "foreign_prefix")]
+    #[test_case("toolu_01abc" ; "unknown_prefix")]
+    #[test_case("tsk_Find-the-callers" ; "uppercase")]
+    #[test_case("tsk_find--callers" ; "double_hyphen")]
+    #[test_case("tsk_" ; "empty_body")]
+    #[test_case("" ; "empty")]
+    fn a_task_id_refuses(raw: &str) {
+        assert!(raw.parse::<TaskId>().is_err());
+    }
+
+    #[test_case(0, true ; "at_bound")]
+    #[test_case(1, false ; "above_bound")]
+    fn a_slug_body_holds_at_most_the_descriptive_length(extra: usize, valid: bool) {
+        let body = "a".repeat(DESCRIPTIVE_ID_MAX_LEN + extra);
+        assert_eq!(TaskId::from_body(&body).is_ok(), valid);
+    }
+
+    #[test_case(LEGACY_OUTPUT, true ; "legacy_base58")]
+    #[test_case("1CNK1hV6GWoysH3KQMm5wv", false ; "legacy_extra_zero")]
+    fn an_output_id_keeps_a_legacy_body_spelled_as_minted(body: &str, valid: bool) {
+        let parsed = body.parse::<OutputId>();
+        assert_eq!(parsed.is_ok(), valid);
+        if let Ok(id) = parsed {
+            assert_eq!(id.as_str(), format!("out_{LEGACY_OUTPUT}"));
+        }
+    }
+
+    #[test]
+    fn a_workflow_run_of_sixteen_bytes_reads_as_its_typeid() {
+        let bytes = *SessionId::generate().as_bytes();
+        let legacy = bs58::encode(bytes).into_string();
+        let id: WorkflowRunId = legacy.parse().unwrap();
+        assert_eq!(id.as_str(), format!("run_{}", encode_typeid(&bytes)));
+        assert_eq!(id.as_str().parse::<WorkflowRunId>().unwrap(), id);
+    }
+
+    #[test_case("tsk_find-the-callers", "tsk_find-the-callers" ; "prefixed")]
+    #[test_case(TASK_SLUG, "tsk_find-the-callers" ; "bare")]
+    #[test_case("toolu_01abc", "toolu_01abc" ; "unparseable")]
+    fn canonical_slug_spells_what_it_can(raw: &str, expected: &str) {
+        assert_eq!(canonical_slug::<Task>(raw), expected);
     }
 }

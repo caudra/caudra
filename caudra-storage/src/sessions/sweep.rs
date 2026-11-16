@@ -21,7 +21,7 @@ use super::progress::{CHECKPOINT_PHASE, PRUNE, PruneEvent};
 use super::{
     ARCHIVE_DIR, CheckpointResult, SESSIONS_DIR, SessionDatabase, SessionError, TrimReport,
 };
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::retention::{self, Decision, GroupBy, KeepPolicy, SessionFacts};
 use crate::tool_outputs::UNREFERENCED_OUTPUT_GRACE;
 use crate::{StateDir, StorageError, lock_session_artifacts, try_exclusive_state_lock};
@@ -349,7 +349,7 @@ pub fn apply_ids(
     database: &mut SessionDatabase,
     state_dir: &StateDir,
     action: Action,
-    ids: &[CaudraId],
+    ids: &[SessionId],
 ) -> Result<ExecuteReport, SessionError> {
     let facts = database.session_facts(None)?;
     let mut report = ExecuteReport::default();
@@ -526,7 +526,7 @@ pub fn sweep_if_due(
 fn remove_orphan_directories(
     state_dir: &StateDir,
     root: &Path,
-    known: &[CaudraId],
+    known: &[SessionId],
     now: SystemTime,
     dry_run: bool,
 ) -> Result<(u64, u64), SessionError> {
@@ -580,7 +580,7 @@ fn remove_legacy_snapshot_dirs(
 struct StorePrune<'a> {
     stores: &'a dyn ChangeStores,
     state_dir: &'a StateDir,
-    known: HashSet<CaudraId>,
+    known: HashSet<SessionId>,
     /// An empty store still tells these sessions which of their records
     /// retention evicted.
     covered: HashSet<String>,
@@ -652,7 +652,7 @@ impl StorePrune<'_> {
     }
 
     fn is_orphan(&self, holder: &RecordHolder) -> bool {
-        let Ok(id) = holder.as_str().parse::<CaudraId>() else {
+        let Ok(id) = holder.as_str().parse::<SessionId>() else {
             return false;
         };
         !self.known.contains(&id)
@@ -688,13 +688,13 @@ fn child_directories(dir: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, Session
 fn is_orphan(
     path: &Path,
     metadata: &fs::Metadata,
-    known: &[CaudraId],
+    known: &[SessionId],
     now: SystemTime,
 ) -> Result<bool, SessionError> {
     let Some(id) = path
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.parse::<CaudraId>().ok())
+        .and_then(|name| name.parse::<SessionId>().ok())
     else {
         return Ok(false);
     };
@@ -791,14 +791,14 @@ mod tests {
     }
 
     /// A session id generated before the grace period.
-    fn stale_id() -> CaudraId {
+    fn stale_id() -> SessionId {
         let generated = SystemTime::now() - ORPHAN_GRACE - MARGIN;
         let millis = generated.duration_since(UNIX_EPOCH).unwrap().as_millis();
         let millis = u64::try_from(millis).unwrap().to_be_bytes();
-        let mut bytes = *CaudraId::generate().as_bytes();
+        let mut bytes = *SessionId::generate().as_bytes();
         bytes[..UUID_TIMESTAMP_BYTES]
             .copy_from_slice(&millis[millis.len() - UUID_TIMESTAMP_BYTES..]);
-        CaudraId::from_bytes(bytes)
+        SessionId::from_bytes(bytes)
     }
 
     fn with_stores(database: &mut SessionDatabase, stores: &Arc<FakeStores>) {
@@ -957,7 +957,7 @@ mod tests {
                 &mut database,
                 &state_dir,
                 Action::Forget,
-                &[CaudraId::generate()]
+                &[SessionId::generate()]
             ),
             Err(SessionError::Storage(StorageError::NotFound(_)))
         ));
@@ -997,8 +997,8 @@ mod tests {
         let known = saved_session(&mut database, CWD, epoch(&now, 1));
         let archives = state_dir.path().join(SESSIONS_DIR).join(ARCHIVE_DIR);
         let known_dir = archives.join(known.id.to_string());
-        let stale_dir = archives.join(CaudraId::generate().to_string());
-        let fresh_dir = archives.join(CaudraId::generate().to_string());
+        let stale_dir = archives.join(SessionId::generate().to_string());
+        let fresh_dir = archives.join(SessionId::generate().to_string());
         for dir in [&known_dir, &stale_dir, &fresh_dir] {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("object"), b"bytes").unwrap();
@@ -1088,7 +1088,7 @@ mod tests {
         database.save(&live, None).unwrap();
         let kept = [
             live.id.to_string(),
-            CaudraId::generate().to_string(),
+            SessionId::generate().to_string(),
             NOT_A_SESSION.to_owned(),
         ];
         let held = FakeStore {

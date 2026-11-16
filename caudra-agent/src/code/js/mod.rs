@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_lock::OnceCell;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ScriptRunId;
 use caudra_storage::script_runs::ScriptSurface;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use serde_json::Value;
@@ -550,7 +550,7 @@ async fn begin(
     smol::unblock(move || {
         StoredJournal::begin(
             SessionDatabase::open(&record.state_dir)?,
-            CaudraId::generate().to_string(),
+            ScriptRunId::generate().to_string(),
             record.session_id,
             None,
             Some(record.tool_use_id),

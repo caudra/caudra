@@ -42,7 +42,7 @@ use caudra_providers::{
     PeerAudience, PeerMessageOrigin, TokenScale, estimate_tokens_cached, token_label,
 };
 use caudra_storage::background::ShellJobMetadata;
-use caudra_storage::id::{CaudraId, ItemId};
+use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_workbench::scroll::SCROLLBAR_THUMB;
 use ratatui::Terminal;
@@ -152,7 +152,7 @@ fn task_card_buffer_has_aligned_facts_and_one_identity(width: u16, state: &str, 
         "output": result, "error": null, "duration_ms": 2000, "tokens_used": 1200
     }));
     task.output_ref = Some(ToolOutputRef {
-        id: CaudraId::generate().legacy_base58().parse().unwrap(),
+        id: SessionId::generate().legacy_base58().parse().unwrap(),
         byte_count: result.len(),
         line_count: 1,
     });
@@ -207,7 +207,7 @@ fn task_card_buffer_has_aligned_facts_and_one_identity(width: u16, state: &str, 
 fn task_details_decode_output_and_only_show_missing_outcome_reference(truncated: bool) {
     let mut task = live_task_card(TOOL_ID, FAILED_STATE);
     let reference = ToolOutputRef {
-        id: CaudraId::generate().legacy_base58().parse().unwrap(),
+        id: SessionId::generate().legacy_base58().parse().unwrap(),
         byte_count: OUTCOME_PREVIEW.len(),
         line_count: 1,
     };

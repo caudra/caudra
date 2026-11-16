@@ -1283,7 +1283,7 @@ impl Server {
         };
         match self
             .attached(&parent, from)
-            .map(|state| state.cancel_subagent(subagent))
+            .map(|state| state.cancel_subagent(&subagent))
         {
             Ok(Ok(StopOutcome::Stopped)) => {}
             Ok(Ok(StopOutcome::NotRunning { status })) => {
@@ -1635,7 +1635,7 @@ mod tests {
     use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId as CaudraSessionId;
     use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
         OpenSession, PermissionMode, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session,
@@ -4025,15 +4025,15 @@ mod tests {
         request(id, method, json!({"sessionId": sid}))
     }
 
-    fn store_history(sid: CaudraId) {
+    fn store_history(sid: CaudraSessionId) {
         store_prompt(sid, PROMPT_TEXT);
     }
 
-    fn store_prompt(sid: CaudraId, text: &str) {
+    fn store_prompt(sid: CaudraSessionId, text: &str) {
         store_messages(sid, &[Message::user(text.into())]);
     }
 
-    fn store_messages(sid: CaudraId, messages: &[Message]) {
+    fn store_messages(sid: CaudraSessionId, messages: &[Message]) {
         let mut stored: Session<HistoryItem, TokenUsage, ToolOutput> =
             Session::new(crate::test_support::SELECTED_SPEC, project_dir());
         stored.id = sid;
@@ -4347,7 +4347,7 @@ mod tests {
             .collect()
     }
 
-    fn stored_sid(id: CaudraId) -> SessionId {
+    fn stored_sid(id: CaudraSessionId) -> SessionId {
         SessionId::from(SessionRef::from(id).to_string())
     }
 
@@ -4361,7 +4361,7 @@ mod tests {
         let mut test = TestServer::signed_out();
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
         let held = HeldStarts::hold(params, |_, step| step == StartStep::ReadingHistory);
-        let [past, next] = [CaudraId::generate(), CaudraId::generate()];
+        let [past, next] = [CaudraSessionId::generate(), CaudraSessionId::generate()];
         store_prompt(past, &"x".repeat(LOAD_ADMITTED_BYTES));
         store_prompt(next, PROMPT_TEXT);
         let (stalled, frames) = test.connect_within(LOAD_ADMITTED_BYTES);
@@ -4400,7 +4400,7 @@ mod tests {
     #[test]
     fn a_load_its_connection_has_no_room_for_once_sized_is_refused_unread() {
         let mut test = TestServer::signed_out();
-        let [past, next] = [CaudraId::generate(), CaudraId::generate()];
+        let [past, next] = [CaudraSessionId::generate(), CaudraSessionId::generate()];
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
         let held = HeldStarts::hold(params, move |id, step| {
             step == StartStep::SizingStored || (id == past && step == StartStep::ReadingHistory)
@@ -4448,7 +4448,7 @@ mod tests {
         let mut test = TestServer::signed_out();
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
         let counted = HeldStarts::count(params);
-        let stored = CaudraId::generate();
+        let stored = CaudraSessionId::generate();
         store_prompt(stored, PROMPT_TEXT);
 
         test.server
@@ -4467,7 +4467,7 @@ mod tests {
         let mut test = TestServer::signed_out();
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
         let counted = HeldStarts::count(params);
-        let stored = CaudraId::generate();
+        let stored = CaudraSessionId::generate();
         store_prompt(stored, PROMPT_TEXT);
         let (loading, loading_frames) = test.connect_within(LOAD_ADMITTED_BYTES);
         let (other, other_frames) = test.connect();

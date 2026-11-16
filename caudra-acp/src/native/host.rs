@@ -39,7 +39,7 @@ use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::background::BackgroundCursor;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
@@ -128,7 +128,7 @@ pub trait HostIntents: Send + Sync {
     /// runtime selected for one of them.
     fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId>;
     /// Starts `plan`'s implementation on `input` in a fresh session the host runs, answering
     /// the session it started.
     fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented>;
@@ -140,7 +140,7 @@ pub trait HostIntents: Send + Sync {
     /// once its lease records it.
     fn set_private(&self, private: bool) -> Resolving<()>;
     /// The sessions the host holds private, which a link never reads of the host's sessions.
-    fn private_sessions(&self) -> Resolving<HashSet<CaudraId>>;
+    fn private_sessions(&self) -> Resolving<HashSet<SessionId>>;
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -2204,7 +2204,7 @@ mod tests {
             *self.mode.lock().expect("the mode lock holds") = mode;
         }
 
-        fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
+        fn adopt_fork(&self, _: ForkedSession) -> Resolving<SessionId> {
             ready(Err(NO_FORK.into()))
         }
 
@@ -2220,7 +2220,7 @@ mod tests {
             ready(Ok(()))
         }
 
-        fn private_sessions(&self) -> Resolving<HashSet<CaudraId>> {
+        fn private_sessions(&self) -> Resolving<HashSet<SessionId>> {
             ready(Ok(HashSet::new()))
         }
     }

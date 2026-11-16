@@ -15,7 +15,7 @@ use caudra_agent::permissions::pattern_recognition::{
 use caudra_agent::permissions::review::slot_label;
 use caudra_agent::tools::native::batch::MAX_BATCH_SIZE;
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, ItemId};
+use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::permission_patterns::{ArgumentDomain, PatternToken, SlotCombinations};
 use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, HistoryRecord, SESSIONS_DB_FILE, SessionDatabase,
@@ -65,7 +65,7 @@ const ASSUMPTIONS: &[&str] = &[
 const LIMITATIONS: &[&str] = &[
     "Read-only discovery never executes history, installs rules, grants authority or changes runtime authorization.",
     "Only structurally stored tool_call records named shell/functions.shell or native batch are eligible; names do not authenticate historical tool identity. MCP, unknown tools, text and outputs are excluded.",
-    "Dates are validated base58 UUIDv7 history creation times, not execution times. Missing/invalid/future dates are skipped, never replaced with session activity times.",
+    "Dates are the creation times of valid UUIDv7 history item ids, not execution times. Missing/invalid/future dates are skipped, never replaced with session activity times.",
     "Recent sessions are sampled first, with a shared per-parent row cap across main history and subagents in reverse indexed order. Limits include duplicate, invalid and skipped rows; archives and deleted history are not scanned.",
     "A per-session cutoff skips the remaining rows and advances to the next parent. Per-session counts cover visited local parents only; this is a bounded prefix sample, not representative coverage or a count of all omitted rows.",
     "Global byte, call and time budgets can still stop sampling before a parent reaches its row cap.",
@@ -145,7 +145,7 @@ pub enum DiscoveryExclusion {
 
 /// A call as its stored result names it: the session, the subagent stream,
 /// and the call ID.
-type CallKey = (CaudraId, Option<String>, String);
+type CallKey = (SessionId, Option<String>, String);
 
 #[derive(Debug, Default, Serialize)]
 pub struct DiscoveryStats {
@@ -210,7 +210,7 @@ impl DiscoveryStats {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEvidence {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub history_id: ItemId,
     pub timestamp_ms: u64,
     pub ordinal: u64,

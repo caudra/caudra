@@ -26,7 +26,7 @@ use rusqlite::types::Value as SqlValue;
 use thiserror::Error;
 
 use crate::checkout;
-use crate::id::{CaudraId, ItemId};
+use crate::id::{ItemId, SessionId};
 use crate::paths::canonicalize_clean;
 use crate::sessions::{AFTER_SEPARATOR, SessionDatabase, SessionError};
 use crate::workspace_binding::StoredWorkspaceBinding;
@@ -183,7 +183,7 @@ impl HistoryStream {
 /// conversation and `<session>/<agent>/<item>` for a subagent's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HistoryRef {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub stream: HistoryStream,
     pub item: ItemId,
 }
@@ -274,7 +274,7 @@ impl ProjectScope {
 pub enum HistoryScope {
     /// One session with its subagents and everything compaction or revert
     /// left behind.
-    Session(CaudraId),
+    Session(SessionId),
     Project(ProjectScope),
     All,
 }
@@ -470,7 +470,7 @@ pub struct HistoryEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHit {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub project: String,
     /// Unix seconds.
@@ -519,7 +519,7 @@ fn source(stream: &str) -> &'static str {
     }
 }
 
-fn id_value(id: CaudraId) -> SqlValue {
+fn id_value(id: SessionId) -> SqlValue {
     SqlValue::Blob(id.as_bytes().to_vec())
 }
 
@@ -651,7 +651,7 @@ mod tests {
     #[test_case(HistoryStream::Subagent(AGENT.to_owned()); "subagent")]
     fn reference_round_trips_as_a_string(stream: HistoryStream) {
         let reference = HistoryRef {
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
             stream,
             item: ItemId::generate(),
         };
@@ -670,7 +670,7 @@ mod tests {
 
     #[test]
     fn reference_with_an_empty_agent_is_refused() {
-        let text = format!("{}//{}", CaudraId::generate(), ItemId::generate());
+        let text = format!("{}//{}", SessionId::generate(), ItemId::generate());
         assert_eq!(
             text.parse::<HistoryRef>(),
             Err(HistoryParseError::InvalidRef(text))

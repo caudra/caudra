@@ -1,7 +1,7 @@
 use crate::tools::native::plan::PlanTool as QnPlanTool;
 use crate::tools::native::question::QuestionTool as QnQuestionTool;
 use crate::tools::native::tests::tempdir as qn_plan_dir;
-use caudra_storage::id::CaudraId as QnSessionId;
+use caudra_storage::id::SessionId as QnSessionId;
 use tempfile::TempDir as QnTempDir;
 
 const QN_REQUEST: &str = "Help me select an interface for this tool.";

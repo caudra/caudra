@@ -2,13 +2,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use caudra_providers::Message;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use event_listener::Event;
 use thiserror::Error;
 
 const MAILBOX_CAPACITY: usize = 100;
 
-static MAILBOXES: LazyLock<Mutex<HashMap<CaudraId, Weak<Mutex<State>>>>> =
+static MAILBOXES: LazyLock<Mutex<HashMap<SessionId, Weak<Mutex<State>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Default)]
@@ -20,11 +20,11 @@ struct State {
 
 #[derive(Debug, Error)]
 #[error("session not live: {0}")]
-pub struct MailboxError(CaudraId);
+pub struct MailboxError(SessionId);
 
 #[derive(Clone)]
 pub struct SessionMailbox {
-    session_id: CaudraId,
+    session_id: SessionId,
     state: Arc<Mutex<State>>,
 }
 
@@ -33,7 +33,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SessionMailbox {
-    pub fn register(session_id: CaudraId) -> Self {
+    pub fn register(session_id: SessionId) -> Self {
         let mut mailboxes = lock(&MAILBOXES);
         if let Some(state) = mailboxes.get(&session_id).and_then(Weak::upgrade) {
             return Self { session_id, state };
@@ -44,7 +44,7 @@ impl SessionMailbox {
         Self { session_id, state }
     }
 
-    pub fn notify(session_id: CaudraId, text: String, wake: bool) -> Result<(), MailboxError> {
+    pub fn notify(session_id: SessionId, text: String, wake: bool) -> Result<(), MailboxError> {
         let mailbox = {
             let mut mailboxes = lock(&MAILBOXES);
             let Some(state) = mailboxes.get(&session_id).and_then(Weak::upgrade) else {
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn notifications_drain_in_order_and_clear_wake() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "first".into(), true).unwrap();
         SessionMailbox::notify(id, "second".into(), true).unwrap();
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn quiet_notifications_do_not_claim_a_wake() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "built".into(), false).unwrap();
 
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn waking_notification_claims_all_pending_messages() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "quiet".into(), false).unwrap();
         SessionMailbox::notify(id, "wake".into(), true).unwrap();
@@ -171,7 +171,7 @@ mod tests {
     #[test_case(false; "quiet")]
     #[test_case(true; "waking")]
     fn a_pending_wake_is_seen_without_being_claimed(wake: bool) {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "built".into(), wake).unwrap();
 
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn only_a_waking_notification_ends_the_wait_for_a_wake() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         let mut woken = Box::pin(mailbox.woken());
         assert!(smol::block_on(futures_lite::future::poll_once(&mut woken)).is_none());
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn notifications_drop_the_oldest_message_at_capacity() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let mailbox = SessionMailbox::register(id);
         for index in 0..=MAILBOX_CAPACITY {
             SessionMailbox::notify(id, index.to_string(), false).unwrap();
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn registrations_for_the_same_id_share_state() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let first = SessionMailbox::register(id);
         let second = SessionMailbox::register(id);
         SessionMailbox::notify(id, "built".into(), false).unwrap();
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn dropping_the_last_registration_closes_the_mailbox() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         drop(SessionMailbox::register(id));
 
         assert!(!lock(&MAILBOXES).contains_key(&id));
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn dropping_one_registration_keeps_the_shared_mailbox() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let first = SessionMailbox::register(id);
         let second = SessionMailbox::register(id);
 
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn stale_drop_does_not_remove_a_replacement() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let stale = SessionMailbox::register(id);
         let replacement = SessionMailbox {
             session_id: id,
@@ -259,8 +259,8 @@ mod tests {
 
     #[test]
     fn a_reparsed_id_addresses_the_same_mailbox() {
-        let id = CaudraId::generate();
-        let reparsed: CaudraId = id.to_string().parse().unwrap();
+        let id = SessionId::generate();
+        let reparsed: SessionId = id.to_string().parse().unwrap();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(reparsed, "built".into(), false).unwrap();
 

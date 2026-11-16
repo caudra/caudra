@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{
     SessionDatabase, SessionError, StoredTokenUsage, deserialize_json, from_i64, from_i64_usize,
     to_i64,
@@ -216,7 +216,7 @@ impl SessionDatabase {
     /// saved can leave behind.
     pub fn begin_goal(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         goal: &StoredGoalRecord,
     ) -> Result<(), SessionError> {
         let end = to_json(goal.end.as_ref())?;
@@ -262,7 +262,7 @@ impl SessionDatabase {
     /// has no goal under its number, such as one the trim already dropped.
     pub fn end_goal(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         goal: &StoredGoalRecord,
     ) -> Result<bool, SessionError> {
         let end = to_json(goal.end.as_ref())?;
@@ -291,7 +291,7 @@ impl SessionDatabase {
     /// [`MAX_GOAL_EVALUATIONS_PER_SESSION`] in the same transaction.
     pub fn insert_goal_evaluation(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         evaluation: &StoredGoalEvaluation,
     ) -> Result<(), SessionError> {
         let outcome = serde_json::to_string(&evaluation.outcome).map_err(StorageError::from)?;
@@ -334,7 +334,7 @@ impl SessionDatabase {
     }
 
     /// A session's goals, oldest first.
-    pub fn load_goals(&self, session_id: CaudraId) -> Result<Vec<StoredGoalRecord>, SessionError> {
+    pub fn load_goals(&self, session_id: SessionId) -> Result<Vec<StoredGoalRecord>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {GOAL_COLUMNS} FROM goals WHERE session_id = ?1 ORDER BY goal"
         ))?;
@@ -346,7 +346,7 @@ impl SessionDatabase {
     /// A session's evaluations, oldest first.
     pub fn load_goal_evaluations(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<StoredGoalEvaluation>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {EVALUATION_COLUMNS} FROM goal_evaluations WHERE session_id = ?1 ORDER BY seq"
@@ -360,7 +360,7 @@ impl SessionDatabase {
     /// `goal`, and only those before `before_seq`, when given.
     pub fn page_goal_evaluations(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         goal: Option<u32>,
         before_seq: Option<u64>,
         limit: usize,
@@ -504,7 +504,7 @@ mod tests {
 
     type TestSession = Session<Value, Value, Value>;
 
-    fn open() -> (TempDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let mut database =
             SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf())).unwrap();
@@ -584,7 +584,7 @@ mod tests {
 
     /// Fills a session with evaluations 1 to `count` in one statement, so a
     /// trim test does not pay a commit per row.
-    fn seed_evaluations(database: &SessionDatabase, session_id: CaudraId, count: usize) {
+    fn seed_evaluations(database: &SessionDatabase, session_id: SessionId, count: usize) {
         database
             .connection()
             .execute(
@@ -606,7 +606,7 @@ mod tests {
     }
 
     /// Fills a session with goals 1 to `count` in one statement.
-    fn seed_goals(database: &SessionDatabase, session_id: CaudraId, count: usize) {
+    fn seed_goals(database: &SessionDatabase, session_id: SessionId, count: usize) {
         database
             .connection()
             .execute(
@@ -626,7 +626,7 @@ mod tests {
             .unwrap();
     }
 
-    fn seqs(database: &SessionDatabase, session_id: CaudraId) -> Vec<u64> {
+    fn seqs(database: &SessionDatabase, session_id: SessionId) -> Vec<u64> {
         database
             .load_goal_evaluations(session_id)
             .unwrap()
@@ -635,7 +635,7 @@ mod tests {
             .collect()
     }
 
-    fn goal_numbers(database: &SessionDatabase, session_id: CaudraId) -> Vec<u32> {
+    fn goal_numbers(database: &SessionDatabase, session_id: SessionId) -> Vec<u32> {
         database
             .load_goals(session_id)
             .unwrap()

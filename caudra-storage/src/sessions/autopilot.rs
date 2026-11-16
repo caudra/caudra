@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{
     SessionDatabase, SessionError, StoredTokenUsage, deserialize_json, from_i64, from_i64_usize,
     to_i64,
@@ -288,7 +288,7 @@ impl SessionDatabase {
     /// [`MAX_DECISIONS_PER_SESSION`] in the same transaction.
     pub fn insert_autopilot_decision(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         decision: &StoredAutopilotDecision,
     ) -> Result<(), SessionError> {
         let usage = to_json(decision.usage.as_ref())?;
@@ -340,7 +340,7 @@ impl SessionDatabase {
     /// decision under it, such as one the trim already dropped.
     pub fn settle_autopilot_decision(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         seq: u64,
         outcome: &DecisionOutcome,
     ) -> Result<bool, SessionError> {
@@ -359,7 +359,7 @@ impl SessionDatabase {
     /// A session's decisions, oldest first.
     pub fn load_autopilot_decisions(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<StoredAutopilotDecision>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {DECISION_COLUMNS} FROM autopilot_decisions WHERE session_id = ?1 \
@@ -374,7 +374,7 @@ impl SessionDatabase {
     /// in `engagement`, and only those before `before_seq`, when given.
     pub fn page_autopilot_decisions(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         engagement: Option<u32>,
         before_seq: Option<u64>,
         limit: usize,
@@ -404,7 +404,7 @@ impl SessionDatabase {
     /// was saved can leave behind.
     pub fn begin_autopilot_engagement(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         engagement: &StoredAutopilotEngagement,
     ) -> Result<(), SessionError> {
         let end = to_json(engagement.end.as_ref())?;
@@ -450,7 +450,7 @@ impl SessionDatabase {
     /// session has no engagement under its number.
     pub fn end_autopilot_engagement(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         engagement: &StoredAutopilotEngagement,
     ) -> Result<bool, SessionError> {
         let end = to_json(engagement.end.as_ref())?;
@@ -477,7 +477,7 @@ impl SessionDatabase {
     /// A session's engagements, oldest first.
     pub fn load_autopilot_engagements(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<StoredAutopilotEngagement>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {ENGAGEMENT_COLUMNS} FROM autopilot_engagements WHERE session_id = ?1 \
@@ -628,7 +628,7 @@ mod tests {
 
     type TestSession = Session<Value, Value, Value>;
 
-    fn open() -> (TempDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let mut database =
             SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf())).unwrap();
@@ -686,7 +686,7 @@ mod tests {
 
     /// Fills a session with `count` decisions in one statement, so a trim test
     /// does not pay a commit per row.
-    fn seed(database: &SessionDatabase, session_id: CaudraId, count: usize) {
+    fn seed(database: &SessionDatabase, session_id: SessionId, count: usize) {
         database
             .connection()
             .execute(
@@ -710,7 +710,7 @@ mod tests {
     }
 
     /// Fills a session with engagements 1 to `count` in one statement.
-    fn seed_engagements(database: &SessionDatabase, session_id: CaudraId, count: usize) {
+    fn seed_engagements(database: &SessionDatabase, session_id: SessionId, count: usize) {
         database
             .connection()
             .execute(
@@ -730,7 +730,7 @@ mod tests {
             .unwrap();
     }
 
-    fn seqs(database: &SessionDatabase, session_id: CaudraId) -> Vec<u64> {
+    fn seqs(database: &SessionDatabase, session_id: SessionId) -> Vec<u64> {
         database
             .load_autopilot_decisions(session_id)
             .unwrap()
@@ -739,7 +739,7 @@ mod tests {
             .collect()
     }
 
-    fn engagement_numbers(database: &SessionDatabase, session_id: CaudraId) -> Vec<u32> {
+    fn engagement_numbers(database: &SessionDatabase, session_id: SessionId) -> Vec<u32> {
         database
             .load_autopilot_engagements(session_id)
             .unwrap()

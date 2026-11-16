@@ -11,7 +11,7 @@ use caudra_serve::{
     AcpConnector, HostSessions, LinkPhase, LinkStore, LinkedControl, LinkedProcess, LiveNodePolicy,
     NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed, move_to_server,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use caudra_storage::{StateDir, paths};
 use caudra_ui::{
     AttachLister, ClientsSeen, HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub,
@@ -59,7 +59,7 @@ struct RemoteController {
 impl Default for RemoteController {
     fn default() -> Self {
         Self {
-            label: format!("{CONTROLLER_LABEL} {}", CaudraId::generate()),
+            label: format!("{CONTROLLER_LABEL} {}", ControllerId::generate()),
             ids: Arc::default(),
         }
     }

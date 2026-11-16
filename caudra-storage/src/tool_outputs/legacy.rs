@@ -12,10 +12,8 @@ use std::time::UNIX_EPOCH;
 use rusqlite::{Transaction, params};
 use tracing::{info, warn};
 
-use super::{
-    DEFAULT_MAX_STORED_BYTES, SAVED_OUTPUTS_TABLE, ToolOutputId, compress_payload, to_i64,
-};
-use crate::id::CaudraId;
+use super::{DEFAULT_MAX_STORED_BYTES, SAVED_OUTPUTS_TABLE, compress_payload, to_i64};
+use crate::id::{OutputId, SessionId};
 use crate::sessions::SessionError;
 use crate::sessions::progress::{MIGRATION, MigrationEvent};
 use crate::{StateDir, StorageError};
@@ -32,8 +30,8 @@ const SKIP_NOT_UTF8: &str = "not_utf8";
 const SKIP_UNREADABLE: &str = "unreadable";
 
 struct LegacyOutput {
-    session_id: CaudraId,
-    output_id: ToolOutputId,
+    session_id: SessionId,
+    output_id: OutputId,
     path: PathBuf,
 }
 
@@ -123,7 +121,7 @@ fn legacy_outputs(
     for entry in list(&root)? {
         let name = entry.file_name();
         let Some(session_id) = name.to_str().and_then(|name| {
-            name.parse::<CaudraId>()
+            name.parse::<SessionId>()
                 .ok()
                 .filter(|id| id.legacy_base58() == name)
         }) else {
@@ -151,9 +149,7 @@ fn legacy_outputs(
         for file in files {
             let output_id = file.file_name().to_str().and_then(|name| {
                 let stem = name.strip_suffix(LEGACY_EXTENSION)?;
-                stem.parse::<ToolOutputId>()
-                    .ok()
-                    .filter(|id| id.as_str() == stem)
+                stem.parse::<OutputId>().ok().filter(|id| id.body() == stem)
             });
             match (output_id, file.file_type()) {
                 (Some(output_id), Ok(file_type)) if file_type.is_file() => {

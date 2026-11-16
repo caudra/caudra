@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use caudra_agent::native::WireDirectory;
 use caudra_link::{Channel, CloseCode, Link, LinkError};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -226,7 +226,7 @@ impl LinkedControl {
         &self,
         hub: &str,
         node_key: &str,
-        session: CaudraId,
+        session: SessionId,
         controller: &str,
     ) -> Result<Channel, LinkError> {
         let link = self
@@ -245,7 +245,7 @@ impl LinkedControl {
     pub fn open_native_through_any(
         &self,
         node_key: String,
-        session: CaudraId,
+        session: SessionId,
         controller: String,
     ) -> impl Future<Output = Result<Channel, LinkError>> + Send + 'static {
         let links = nearest_first(self.dialer.activity.links().clone(), &node_key);

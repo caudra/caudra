@@ -49,7 +49,7 @@ use caudra_storage::automation::{
     FiringError as StoredFiringError, MAX_HISTORY_SESSIONS, NewAutomationAction,
     NewAutomationFiring, StateCommit, session_dir,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{FiringId, SessionId};
 use caudra_storage::paths::config_dir;
 use caudra_storage::sessions::StoredAutomationControls;
 use caudra_storage::topics::pattern_matches;
@@ -125,7 +125,7 @@ const PROFILE_CHANGE: &str = "a session profile change";
 
 pub struct RuntimeDeps {
     pub state_dir: StateDir,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub cwd: PathBuf,
     /// The user's config directory, whose `automations/` scope the catalog scans. `None` uses
     /// the real one; tests point at a tempdir.
@@ -936,7 +936,7 @@ impl Manager {
             AutomationRequest::Inspect { name, session_id } => {
                 let session_id = session_id
                     .map(|id| {
-                        id.parse::<CaudraId>().map_err(|_| {
+                        id.parse::<SessionId>().map_err(|_| {
                             AutomationError::Internal(format!("{id:?} {NOT_A_SESSION}"))
                         })
                     })
@@ -1987,7 +1987,7 @@ impl Manager {
         let trigger = armed.entry.meta.triggers.get(index).map(Trigger::kind)?;
         let consumed = delivery.is_some();
         let now = self.shared.clock.now_ms();
-        let fire_id = CaudraId::generate().to_string();
+        let fire_id = FiringId::generate().to_string();
         let event = Event {
             fire_id: fire_id.clone(),
             at: now.div_euclid(MILLIS_PER_SECOND),
@@ -8721,7 +8721,7 @@ state.report_bytes = event.report!.length;"#;
                 let host = PeerHost::start_in(cwd.clone(), Arc::new(AtomicUsize::new(0))).unwrap();
                 let register = |name: &str| {
                     host.register(PeerDescriptor {
-                        session_id: CaudraId::generate(),
+                        session_id: SessionId::generate(),
                         name: name.into(),
                         cwd: cwd.clone(),
                         mode: AgentMode::Build,

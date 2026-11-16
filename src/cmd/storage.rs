@@ -9,7 +9,7 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_config::{StorageConfig, load_env_files};
 use caudra_providers::{NOT_BILLED_MARK, format_hit_rate, format_tokens};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::media::{MediaCheckReport, MediaHash};
 use caudra_storage::retention::{
     Decision, Duration as RetentionDuration, GroupBy, KeepPolicy, SessionFacts,
@@ -103,7 +103,7 @@ struct SessionRow<'a> {
 
 /// A history that cannot be read previews nothing rather than failing the
 /// listing.
-fn preview(database: &SessionDatabase, id: CaudraId) -> SessionPreview {
+fn preview(database: &SessionDatabase, id: SessionId) -> SessionPreview {
     database.session_preview(id).unwrap_or_else(|error| {
         warn!(session = %id, %error, "could not preview a session");
         SessionPreview::default()
@@ -422,7 +422,7 @@ fn apply_by_ids(
     database: &mut SessionDatabase,
     state_dir: &StateDir,
     action: Action,
-    ids: &[CaudraId],
+    ids: &[SessionId],
     options: SweepOptions,
 ) -> Result<()> {
     if options.dry_run {
@@ -514,10 +514,10 @@ fn effective_policy(
     Ok(policy)
 }
 
-fn parse_ids(raw: &[String]) -> Result<Vec<CaudraId>> {
+fn parse_ids(raw: &[String]) -> Result<Vec<SessionId>> {
     raw.iter()
         .map(|raw| {
-            raw.parse::<CaudraId>()
+            raw.parse::<SessionId>()
                 .map_err(|error| color_eyre::eyre::eyre!("invalid session id {raw:?}: {error}"))
         })
         .collect()
@@ -1148,7 +1148,7 @@ mod tests {
         expected: serde_json::Value,
     ) {
         let facts = SessionFacts {
-            id: CaudraId::generate(),
+            id: SessionId::generate(),
             title: String::new(),
             cwd: WORKSPACE_ROOT.into(),
             created_at: 0,

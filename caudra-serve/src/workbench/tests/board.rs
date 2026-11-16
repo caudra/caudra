@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use caudra_storage::board::LinkKind;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CardId, LaneId};
 use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -250,13 +250,13 @@ fn an_edit_against_an_older_revision_answers_the_current_card(_: ()) {
     assert!(refusal["error"].is_string());
 }
 
-#[test_case(CREATE_LANE, json!({"name": NEW_LANE, "before": CaudraId::generate(), "after": CaudraId::generate()}), StatusCode::BAD_REQUEST, INVALID, Some(BOTH_PLACES); "both_places")]
-#[test_case(UPDATE_LANE, json!({"lane": CaudraId::generate()}), StatusCode::BAD_REQUEST, INVALID, None; "no_lane_change")]
-#[test_case(UPDATE_CARD, json!({"card": CaudraId::generate(), "revision": 1}), StatusCode::BAD_REQUEST, INVALID, None; "no_card_change")]
+#[test_case(CREATE_LANE, json!({"name": NEW_LANE, "before": LaneId::generate(), "after": LaneId::generate()}), StatusCode::BAD_REQUEST, INVALID, Some(BOTH_PLACES); "both_places")]
+#[test_case(UPDATE_LANE, json!({"lane": LaneId::generate()}), StatusCode::BAD_REQUEST, INVALID, None; "no_lane_change")]
+#[test_case(UPDATE_CARD, json!({"card": CardId::generate(), "revision": 1}), StatusCode::BAD_REQUEST, INVALID, None; "no_card_change")]
 #[test_case(CREATE_LANE, json!({"name": " "}), StatusCode::BAD_REQUEST, INVALID, None; "unnamed_lane")]
 #[test_case(CREATE_CARD, json!({"title": ""}), StatusCode::BAD_REQUEST, INVALID, None; "untitled_card")]
-#[test_case(DELETE_CARD, json!({"card": CaudraId::generate()}), StatusCode::NOT_FOUND, NOT_FOUND, None; "unknown_card")]
-#[test_case(MOVE_LANE, json!({"lane": CaudraId::generate()}), StatusCode::NOT_FOUND, NOT_FOUND, None; "unknown_lane")]
+#[test_case(DELETE_CARD, json!({"card": CardId::generate()}), StatusCode::NOT_FOUND, NOT_FOUND, None; "unknown_card")]
+#[test_case(MOVE_LANE, json!({"lane": LaneId::generate()}), StatusCode::NOT_FOUND, NOT_FOUND, None; "unknown_lane")]
 fn invalid_changes_are_refused_with_a_reason(
     suffix: &str,
     body: Value,
@@ -277,7 +277,7 @@ fn invalid_changes_are_refused_with_a_reason(
 fn cards_list_only_the_linked_sessions_this_node_shows(_: ()) {
     let fixture = Fixture::new();
     let board = fixture.ok(CREATE_CARD, json!({"title": TITLE}));
-    let created: CaudraId = serde_json::from_value(card(&board, TITLE)["id"].clone()).unwrap();
+    let created: CardId = serde_json::from_value(card(&board, TITLE)["id"].clone()).unwrap();
     let repository = Path::new(board["repository"].as_str().unwrap());
     let mut database = SessionDatabase::open_state(&fixture.server.state_dir).unwrap();
     let [shown, hidden] = [(); 2].map(|()| {

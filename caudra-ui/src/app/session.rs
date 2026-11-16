@@ -54,7 +54,7 @@ use caudra_providers::{
     TokenUsage, UserOrigin, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
-use caudra_storage::id::{CaudraId, ItemId, MessageId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
     SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
     StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
@@ -265,7 +265,7 @@ fn restored_subagent_outcome(outcome: StoredSubagentOutcome) -> (TaskOutcome, &'
 /// than the stamp left by the one it replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Sent {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub revision: u64,
     pub content_revision: u64,
     pub at: Instant,
@@ -1428,7 +1428,7 @@ impl App {
             .inspect_err(|_| self.state.plan = plan)
     }
 
-    pub(crate) fn discard_unstarted_session(&self, id: CaudraId) {
+    pub(crate) fn discard_unstarted_session(&self, id: SessionId) {
         if let Err(error) = self.storage_writer.delete_sync(id) {
             tracing::warn!(%error, session_id = %id, "failed to discard unstarted session");
         }
@@ -2421,7 +2421,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn load_session(&mut self, session_id: CaudraId) -> Vec<Action> {
+    pub(crate) fn load_session(&mut self, session_id: SessionId) -> Vec<Action> {
         let session = match crate::load_app_session(session_id, &self.storage) {
             Ok(s) => s,
             Err(e) => {
@@ -2871,7 +2871,7 @@ impl App {
 
     fn session_rows(&self) -> Vec<SessionRow> {
         let live = self.live_sessions.load();
-        let seen: HashSet<CaudraId> = live.iter().map(|row| row.id).collect();
+        let seen: HashSet<SessionId> = live.iter().map(|row| row.id).collect();
         let stored = if self.workspace_session.is_some() {
             let Some(binding) = self.state.session.workspace_binding() else {
                 tracing::warn!("failed to list remote sessions without a workspace identity");
@@ -2921,7 +2921,7 @@ impl App {
             .collect()
     }
 
-    fn other_checkout_rows(&self, seen: &HashSet<CaudraId>) -> Vec<SessionRow> {
+    fn other_checkout_rows(&self, seen: &HashSet<SessionId>) -> Vec<SessionRow> {
         worktrees::sibling_sessions(&self.storage, Path::new(&self.state.session.cwd))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "failed to list sessions of other checkouts");

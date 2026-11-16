@@ -5840,7 +5840,7 @@ mod tests {
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
 
     const AUTH_ERROR_STATUS: u16 = 401;
     const REFRESHED_SYSTEM: &str = "fresh system prefix";
@@ -10046,7 +10046,7 @@ mod tests {
     #[test]
     fn run_ingests_preamble_then_mailbox_then_user_message() {
         smol::block_on(async {
-            let id = caudra_storage::id::CaudraId::generate();
+            let id = caudra_storage::id::SessionId::generate();
             let mailbox = SessionMailbox::register(id);
             SessionMailbox::notify(id, "mailbox".into(), false).unwrap();
             let mut history = History::new(Vec::new());
@@ -10991,7 +10991,7 @@ mod tests {
     #[test]
     fn queued_input_drains_preamble_and_mailbox() {
         smol::block_on(async {
-            let id = caudra_storage::id::CaudraId::generate();
+            let id = caudra_storage::id::SessionId::generate();
             let mailbox = SessionMailbox::register(id);
             SessionMailbox::notify(id, "mailbox".into(), false).unwrap();
             let mut input = default_input();
@@ -11154,7 +11154,7 @@ mod tests {
     #[test]
     fn wake_only_run_does_not_insert_an_empty_user_turn() {
         smol::block_on(async {
-            let id = caudra_storage::id::CaudraId::generate();
+            let id = caudra_storage::id::SessionId::generate();
             let mailbox = SessionMailbox::register(id);
             SessionMailbox::notify(id, "failed".into(), true).unwrap();
             let mut history = History::new(Vec::new());
@@ -12081,7 +12081,9 @@ mod tests {
         const PROMPT: &str = "add refresh token support";
         let mut history = History::default();
         let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
-        agent.session_id = Some(SessionRef::from_id(caudra_storage::id::CaudraId::generate()));
+        agent.session_id = Some(SessionRef::from_id(
+            caudra_storage::id::SessionId::generate(),
+        ));
         adjust(&mut agent);
 
         assert_eq!(agent.should_generate_title(PROMPT), expected);
@@ -12143,7 +12145,9 @@ mod tests {
                 YieldingProvider(Mutex::new(Some(title_response()))),
                 &mut history,
             );
-            agent.session_id = Some(SessionRef::from_id(caudra_storage::id::CaudraId::generate()));
+            agent.session_id = Some(SessionRef::from_id(
+                caudra_storage::id::SessionId::generate(),
+            ));
             let (trigger, cancel) = CancelToken::new();
             agent.cancel = cancel;
             // The turn is over before the detached title ever reaches the wire.
@@ -12225,7 +12229,7 @@ mod tests {
                 &mut history,
                 Some(Arc::new(ToolOutputStore::new(state_dir.clone()))),
             );
-            agent.session_id = Some(SessionRef::from_id(CaudraId::generate()));
+            agent.session_id = Some(SessionRef::from_id(SessionId::generate()));
 
             let title = agent.spawn_title(TITLE_PROMPT.into());
             drop(agent);
@@ -12249,7 +12253,9 @@ mod tests {
     fn a_blank_prompt_never_names_a_session() {
         let mut history = History::default();
         let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
-        agent.session_id = Some(SessionRef::from_id(caudra_storage::id::CaudraId::generate()));
+        agent.session_id = Some(SessionRef::from_id(
+            caudra_storage::id::SessionId::generate(),
+        ));
 
         assert!(!agent.should_generate_title("   \n\t"));
     }

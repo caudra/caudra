@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use tempfile::Builder;
 
 use crate::StateDir;
-use crate::id::CaudraId;
+use crate::id::{OperationId, SessionId};
 
 const DIRECTORY: &str = "commit-origins";
 const RECORDER: &str = "record";
@@ -75,13 +75,13 @@ exit 0
 pub enum SpoolEvent {
     /// `session` made `commit`: a new commit, a revert, or a merge commit.
     Made {
-        session: CaudraId,
+        session: SessionId,
         repository: PathBuf,
         commit: String,
     },
     /// `session` replaced `old` with `new` by amending or rebasing, or copied it by cherry-picking.
     Rewritten {
-        session: CaudraId,
+        session: SessionId,
         repository: PathBuf,
         old: String,
         new: String,
@@ -213,7 +213,7 @@ impl CommitSpool {
             writeln!(partial, "{}", event.line())?;
         }
         partial
-            .persist(pending.join(CaudraId::generate().to_string()))
+            .persist(pending.join(OperationId::generate().to_string()))
             .map_err(|error| error.error)?;
         Ok(())
     }
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn written_events_wait_until_removed() {
         let (_temp, spool) = spool();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let events = vec![
             SpoolEvent::Made {
                 session,
@@ -330,7 +330,7 @@ mod tests {
     #[test_case("rewritten\tSESSION\t/project/.git\t0123456789abcdef0123456789abcdef01234567" ; "rewrite_without_old")]
     #[test_case("moved\tSESSION\t/project/.git\t0123456789abcdef0123456789abcdef01234567" ; "unknown_kind")]
     fn a_malformed_line_is_skipped(line: &str) {
-        let line = line.replace("SESSION", &CaudraId::generate().to_string());
+        let line = line.replace("SESSION", &SessionId::generate().to_string());
 
         assert_eq!(SpoolEvent::parse(&line), None);
     }
@@ -341,7 +341,7 @@ mod tests {
         spool.install().unwrap();
         fs::write(
             spool.pending().join(".partial"),
-            format!("made\t{}\t{REPOSITORY}\t{COMMIT}\n", CaudraId::generate()),
+            format!("made\t{}\t{REPOSITORY}\t{COMMIT}\n", SessionId::generate()),
         )
         .unwrap();
 

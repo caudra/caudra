@@ -31,7 +31,7 @@ use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, MessageId, SessionRef};
+use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
@@ -200,7 +200,7 @@ pub(crate) enum Incoming {
     /// Asks what each of `sessions` the host has open is doing.
     Activity {
         sessions: Vec<SessionId>,
-        reply: Sender<Vec<(CaudraId, Activity)>>,
+        reply: Sender<Vec<(CaudraSessionId, Activity)>>,
     },
     /// Refuses every start inside a worktree from now on.
     Claim(ClaimedRoot, Sender<WorktreeClaim>),
@@ -407,11 +407,14 @@ pub enum Open {
     /// A new session working in `cwd`.
     New { cwd: PathBuf },
     /// The stored `session`, working in `cwd`.
-    Load { session: CaudraId, cwd: PathBuf },
+    Load {
+        session: CaudraSessionId,
+        cwd: PathBuf,
+    },
     /// A new session forked from `source`, which the host may run or have stored, working in
     /// `cwd`. It holds what came before the prompt `item_id`, or the whole conversation.
     Fork {
-        source: CaudraId,
+        source: CaudraSessionId,
         item_id: Option<MessageId>,
         cwd: PathBuf,
     },
@@ -432,7 +435,7 @@ pub enum Open {
     /// the tab publishes it. Its events start after the snapshot the join takes. The host
     /// builds everything the client reads of the session and never reads the client's
     /// `TabParams`, so a join holds no lease and claims no change records.
-    Running { session: CaudraId },
+    Running { session: CaudraSessionId },
 }
 
 /// What a native tab asks of the session the host opens for it, beyond what an ACP client gets.
@@ -525,7 +528,7 @@ pub struct TabMcp {
 
 /// Runs as the admitted join of the session it names is about to subscribe.
 #[cfg(test)]
-pub(crate) type JoinHook = Arc<dyn Fn(CaudraId) + Send + Sync>;
+pub(crate) type JoinHook = Arc<dyn Fn(CaudraSessionId) + Send + Sync>;
 
 pub(crate) struct NativeOpen {
     open: Open,
@@ -640,7 +643,7 @@ pub struct ForkRunner(WeakSender<Incoming>);
 impl ForkRunner {
     /// Runs `fork` as a client's load of it would, once it lets go of the fork's lease, and
     /// answers the session it became.
-    pub fn run(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+    pub fn run(&self, fork: ForkedSession) -> Resolving<CaudraSessionId> {
         let ForkedSession { session, lease, .. } = fork;
         drop(lease);
         let open = Open::Load {
@@ -941,7 +944,7 @@ impl AcpHost {
     /// stopped.
     pub fn close_unclaimed(
         &self,
-        session: CaudraId,
+        session: CaudraSessionId,
         opener: ConnectionId,
     ) -> impl Future<Output = bool> + Send + use<> {
         let (reply, answer) = flume::bounded(1);
@@ -958,8 +961,8 @@ impl AcpHost {
     /// [`WorktreeClaim::activity`] tells it.
     pub fn activity(
         &self,
-        sessions: &[CaudraId],
-    ) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
+        sessions: &[CaudraSessionId],
+    ) -> impl Future<Output = Option<Vec<(CaudraSessionId, Activity)>>> + Send + use<> {
         asked_activity(Some(self.events.clone()), sessions)
     }
 
@@ -1469,7 +1472,11 @@ impl Server {
     /// subscribes and builds the client's reads off the loop, so the loop never waits on the
     /// session's publication lock, and is refused if the session was withdrawn or released
     /// since it was admitted.
-    fn join_native(&self, session: CaudraId, reply: Sender<Result<NativeAttachment, AcpError>>) {
+    fn join_native(
+        &self,
+        session: CaudraSessionId,
+        reply: Sender<Result<NativeAttachment, AcpError>>,
+    ) {
         let sid = SessionId::from(session.to_string());
         let admitted = if self.stopping {
             Err(internal(SHUTTING_DOWN))
@@ -1535,7 +1542,7 @@ impl Server {
     /// fork does. A source still starting or closing is refused for now.
     fn native_fork(
         &self,
-        source: CaudraId,
+        source: CaudraSessionId,
         before: Option<MessageId>,
         cwd: PathBuf,
     ) -> Result<StartRequest, AcpError> {
@@ -1960,7 +1967,7 @@ impl Server {
     /// What a removal hears when any of `sessions` still runs: busy, or
     /// closed but still stopping.
     fn busy_among(&self, sessions: &[SessionId]) -> Option<IdleClose> {
-        let held = |holding: fn(&SessionSlot) -> bool| -> Option<Vec<CaudraId>> {
+        let held = |holding: fn(&SessionSlot) -> bool| -> Option<Vec<CaudraSessionId>> {
             let mut held = sessions
                 .iter()
                 .filter(|session| self.sessions.get(session).is_some_and(holding))
@@ -2055,7 +2062,7 @@ impl Server {
                 }
                 Err(_) => {
                     refused = true;
-                    working.extend(session.0.parse::<CaudraId>().ok());
+                    working.extend(session.0.parse::<CaudraSessionId>().ok());
                 }
             }
         }
@@ -2119,7 +2126,7 @@ impl Server {
                     if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
                         state.cwd = cwd;
                     }
-                    moved.extend(session.0.parse::<CaudraId>().ok());
+                    moved.extend(session.0.parse::<CaudraSessionId>().ok());
                 }
                 Ok(Departed::Closed) => {
                     self.close_left(&session, &root, &events);
@@ -2220,7 +2227,11 @@ impl Server {
 
     /// What each of `sessions` the host has open is doing, leaving out
     /// those it has not.
-    fn answer_activity(&self, sessions: &[SessionId], reply: &Sender<Vec<(CaudraId, Activity)>>) {
+    fn answer_activity(
+        &self,
+        sessions: &[SessionId],
+        reply: &Sender<Vec<(CaudraSessionId, Activity)>>,
+    ) {
         let activity = sessions
             .iter()
             .filter_map(|session| {
@@ -2335,7 +2346,7 @@ mod tests {
     use caudra_agent::{AgentMode, Envelope, StoredSession};
     use caudra_providers::accounts::{Reroute, RerouteReason};
     use caudra_providers::{Message, Model};
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SessionLease};
     use flume::Receiver;
     use serde_json::{Value, json};
@@ -2507,7 +2518,7 @@ mod tests {
     fn open_sessions_are_those_holding_a_lease_here() {
         let mut test = TestServer::with_session();
         test.session_mut().cwd = PathBuf::from(ACTIVE_DIR);
-        let [starting, closing, deleting] = [(); 3].map(|()| CaudraId::generate());
+        let [starting, closing, deleting] = [(); 3].map(|()| CaudraSessionId::generate());
         let slots = [
             (
                 starting,
@@ -2564,7 +2575,7 @@ mod tests {
     #[test_case(false; "closing")]
     fn a_native_fork_of_a_settling_source_is_refused_for_now(starting: bool) {
         let mut test = TestServer::initialized();
-        let source = CaudraId::generate();
+        let source = CaudraSessionId::generate();
         let slot = if starting {
             SessionSlot::Starting {
                 cwd: PathBuf::from(STARTING_DIR),
@@ -2615,7 +2626,7 @@ mod tests {
             .server
             .claims
             .insert(ClaimedRoot::new(Path::new(WORKTREE_DIR)), events);
-        let ids: Vec<CaudraId> = sessions.iter().map(|sid| sid.0.parse().unwrap()).collect();
+        let ids: Vec<CaudraSessionId> = sessions.iter().map(|sid| sid.0.parse().unwrap()).collect();
         let answer = claim.close_idle(&ids, destination, Instant::now() + CLOSING_WITHIN);
         test.settle_next();
         (claim, answer)
@@ -2707,7 +2718,7 @@ mod tests {
     }
 
     /// A tab session the host runs and the tests' front end decides for.
-    fn tab_session(test: &mut TestServer) -> (SessionId, CaudraId, Receiver<VacateRequest>) {
+    fn tab_session(test: &mut TestServer) -> (SessionId, CaudraSessionId, Receiver<VacateRequest>) {
         let (sid, asks) = test.add_tab_session();
         test.sid = sid.clone();
         let id = sid.0.parse().unwrap();
@@ -3116,7 +3127,7 @@ mod tests {
     fn a_preload_expiring_while_it_starts_closes_once_started(own: bool) -> bool {
         let mut test = TestServer::initialized();
         let sid = test.add_session();
-        let id: CaudraId = sid.0.parse().unwrap();
+        let id: CaudraSessionId = sid.0.parse().unwrap();
         let Some(SessionSlot::Active(state)) = test
             .server
             .sessions
@@ -3203,7 +3214,7 @@ mod tests {
             }
             Busy::Ask => test.sid.clone(),
             Busy::Starting => {
-                let starting = SessionId::from(CaudraId::generate().to_string());
+                let starting = SessionId::from(CaudraSessionId::generate().to_string());
                 test.server
                     .sessions
                     .insert(starting.clone(), SessionSlot::starting());
@@ -3237,19 +3248,19 @@ mod tests {
         let mut test = TestServer::with_session();
         let idle = test.add_session();
         owe(&test.session().pending, PROMPT_ID);
-        let stopping = SessionId::from(CaudraId::generate().to_string());
+        let stopping = SessionId::from(CaudraSessionId::generate().to_string());
         let slot = SessionSlot::Stopping {
             cwd: None,
             incarnation: Incarnation::default(),
         };
         test.server.sessions.insert(stopping.clone(), slot);
-        let unknown = SessionId::from(CaudraId::generate().to_string());
+        let unknown = SessionId::from(CaudraSessionId::generate().to_string());
         let (reply, answer) = flume::bounded(1);
 
         let asked = [&test.sid, &idle, &stopping, &unknown].map(|sid| sid.clone());
         test.server.answer_activity(&asked, &reply);
 
-        let id = |sid: &SessionId| -> CaudraId { sid.0.parse().unwrap() };
+        let id = |sid: &SessionId| -> CaudraSessionId { sid.0.parse().unwrap() };
         assert_eq!(
             answer.try_recv(),
             Ok(vec![
@@ -3378,7 +3389,7 @@ mod tests {
         test.server.stop_within = SHORT_STOP;
         test.session_mut().cwd = PathBuf::from(WORKTREE_DIR);
         let sid = test.sid.clone();
-        let id: CaudraId = sid.0.parse().unwrap();
+        let id: CaudraSessionId = sid.0.parse().unwrap();
         let still_stopping = IdleClose::Busy {
             working: Vec::new(),
             stopping: vec![id],
@@ -3578,7 +3589,7 @@ mod tests {
         let (dropping, dropped) = flume::bounded(1);
         let (release, released) = flume::bounded::<()>(1);
         let failure = FailedRuntime::failed(
-            SessionId::from(CaudraId::generate().to_string()),
+            SessionId::from(CaudraSessionId::generate().to_string()),
             Box::new(DropsOnRelease { dropping, released }),
         );
         let late = events.clone();
@@ -3619,7 +3630,7 @@ mod tests {
         let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
         test.server
             .retain_failed(failure.expect("the refusing runtime fails to stop"));
-        let id: CaudraId = test.sid.0.parse().unwrap();
+        let id: CaudraSessionId = test.sid.0.parse().unwrap();
 
         let listed = test.server.open_sessions();
         let leased = SessionLease::acquire(&state_dir(), id);

@@ -11,7 +11,7 @@ use arc_swap::ArcSwapOption;
 use caudra_automation::event::WorkOutcome;
 use caudra_config::InboundPolicy;
 use caudra_providers::PeerAudience;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::messages::{GroupPolicy, WorkCounts};
 use caudra_storage::sessions::StoredPeerControls;
 use futures_lite::future::{self, Boxed};
@@ -422,7 +422,7 @@ impl WirePeerAnswer {
 impl WirePeerRead {
     /// What `peer` answers, a review's token kept by `keep` under the id it answers. A
     /// directory leaves out the sessions `hidden` answers, which only a directory reads.
-    pub async fn answer<Hidden: Future<Output = Result<HashSet<CaudraId>, String>>>(
+    pub async fn answer<Hidden: Future<Output = Result<HashSet<SessionId>, String>>>(
         self,
         peer: &PeerSession,
         keep: impl FnOnce(PeerReviewToken) -> u64,

@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::{
     StorageError,
-    id::CaudraId,
+    id::SessionId,
     sessions::{
         MAX_SQLITE_VALUE_BYTES, RuntimeRetry, SessionDatabase, SessionError, compress_payload,
         decompress_payload,
@@ -295,7 +295,7 @@ impl TaskRecord {
 
 pub fn accept_owned_job_event(
     transaction: &Transaction<'_>,
-    session: CaudraId,
+    session: SessionId,
     owner: &JobOwner,
     message: &Value,
 ) -> Result<(), SessionError> {
@@ -357,7 +357,7 @@ pub fn accept_owned_job_event(
 impl SessionDatabase {
     pub fn task_identity_exists_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         task_id: &str,
         retry: &RuntimeRetry<'_>,
     ) -> Result<bool, SessionError> {
@@ -369,7 +369,7 @@ impl SessionDatabase {
 
     pub fn background_event_accepted_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         event_id: &str,
         retry: &RuntimeRetry<'_>,
     ) -> Result<bool, SessionError> {
@@ -381,7 +381,7 @@ impl SessionDatabase {
 
     pub fn background_accepted_events_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         event_ids: &[String],
         retry: &RuntimeRetry<'_>,
     ) -> Result<HashSet<String>, SessionError> {
@@ -393,7 +393,7 @@ impl SessionDatabase {
 
     pub fn save_background_task_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         record: &TaskRecord,
         transcript: &TranscriptWrite,
         retry: &RuntimeRetry<'_>,
@@ -405,7 +405,7 @@ impl SessionDatabase {
     /// newest first, so a restore can recheck why each one ended.
     pub fn interrupted_background_tasks_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         limit: usize,
         retry: &RuntimeRetry<'_>,
     ) -> Result<Vec<TaskRecord>, SessionError> {
@@ -428,7 +428,7 @@ impl SessionDatabase {
     /// save can settle it again. Returns whether it was archived.
     pub fn unarchive_background_task_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         invocation_id: &str,
         retry: &RuntimeRetry<'_>,
     ) -> Result<bool, SessionError> {
@@ -443,7 +443,7 @@ impl SessionDatabase {
 
     pub fn background_transcript_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         invocation_id: &str,
         retry: &RuntimeRetry<'_>,
     ) -> Result<Option<String>, SessionError> {
@@ -456,7 +456,7 @@ impl SessionDatabase {
     /// The JSON array of messages an agent task last saved, archived or not.
     pub fn background_transcript(
         &self,
-        session: CaudraId,
+        session: SessionId,
         invocation_id: &str,
     ) -> Result<Option<String>, SessionError> {
         let stored: Option<Vec<u8>> = self
@@ -477,7 +477,7 @@ impl SessionDatabase {
 
     pub fn task_identity_exists(
         &self,
-        session: CaudraId,
+        session: SessionId,
         task_id: &str,
     ) -> Result<bool, SessionError> {
         Ok(self.connection().query_row(
@@ -493,7 +493,7 @@ impl SessionDatabase {
     }
 
     /// Compatibility detail window. Use resident records for restore and history pages for browsing.
-    pub fn background_tasks(&self, session: CaudraId) -> Result<Vec<TaskRecord>, SessionError> {
+    pub fn background_tasks(&self, session: SessionId) -> Result<Vec<TaskRecord>, SessionError> {
         let mut statement = self.connection().prepare(
             "SELECT payload FROM background_tasks WHERE session_id = ?1 ORDER BY json_extract(payload, '$.sequence') DESC, invocation_id DESC LIMIT ?2",
         )?;
@@ -516,7 +516,7 @@ impl SessionDatabase {
 
     pub fn background_resident_tasks(
         &self,
-        session: CaudraId,
+        session: SessionId,
     ) -> Result<Vec<TaskRecord>, SessionError> {
         let (count, bytes): (u32, u32) = self.connection().query_row(
             "SELECT count(*), coalesce(sum(bytes), 0) FROM background_tasks WHERE session_id = ?1 AND archived = 0",
@@ -551,7 +551,7 @@ impl SessionDatabase {
 
     pub fn background_restore_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         retry: &RuntimeRetry<'_>,
     ) -> Result<(Vec<TaskRecord>, (u64, u64)), SessionError> {
         self.connection().busy_timeout(Duration::ZERO)?;
@@ -563,7 +563,7 @@ impl SessionDatabase {
         })
     }
 
-    pub fn background_watermarks(&self, session: CaudraId) -> Result<(u64, u64), SessionError> {
+    pub fn background_watermarks(&self, session: SessionId) -> Result<(u64, u64), SessionError> {
         let (generation, sequence): (i64, i64) = self.connection().query_row(
             "SELECT coalesce((SELECT max(json_extract(payload, '$.generation')) FROM background_tasks WHERE session_id = ?1), 0), coalesce((SELECT max(last_sequence) FROM background_tasks WHERE session_id = ?1), 0)",
             params![session.as_bytes().as_slice()], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -573,7 +573,7 @@ impl SessionDatabase {
 
     pub fn background_lookup_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         lookup: BackgroundLookup<'_>,
         retry: &RuntimeRetry<'_>,
     ) -> Result<Option<TaskRecord>, SessionError> {
@@ -585,7 +585,7 @@ impl SessionDatabase {
 
     pub fn background_lookup(
         &self,
-        session: CaudraId,
+        session: SessionId,
         lookup: &BackgroundLookup<'_>,
     ) -> Result<Option<TaskRecord>, SessionError> {
         let payload: Option<String> = match lookup {
@@ -617,7 +617,7 @@ impl SessionDatabase {
 
     pub fn background_history_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         before: Option<&BackgroundCursor>,
         limit: usize,
         scope: Option<(&JobOwner, Option<u64>)>,
@@ -638,7 +638,7 @@ impl SessionDatabase {
     /// Bounded cold summaries; payloads, report bodies and transcripts stay on disk.
     pub fn background_history(
         &self,
-        session: CaudraId,
+        session: SessionId,
         before: Option<&BackgroundCursor>,
         limit: usize,
         owner: Option<&JobOwner>,
@@ -694,7 +694,7 @@ impl SessionDatabase {
 
     pub fn archive_background_task_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         record: &TaskRecord,
         retry: &RuntimeRetry<'_>,
     ) -> Result<bool, SessionError> {
@@ -714,7 +714,7 @@ impl SessionDatabase {
     /// Saves `record`, keeping whatever transcript it already has.
     pub fn save_background_task(
         &self,
-        session: CaudraId,
+        session: SessionId,
         record: &TaskRecord,
     ) -> Result<(), SessionError> {
         self.save_background_task_inner(session, record, &TranscriptWrite::Keep, None)
@@ -724,7 +724,7 @@ impl SessionDatabase {
     /// does.
     pub fn save_background_tasks_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         saves: &[(&TaskRecord, &TranscriptWrite)],
         retry: &RuntimeRetry<'_>,
     ) -> Result<(), SessionError> {
@@ -746,7 +746,7 @@ impl SessionDatabase {
 
     fn save_background_task_inner(
         &self,
-        session: CaudraId,
+        session: SessionId,
         record: &TaskRecord,
         transcript: &TranscriptWrite,
         retry: Option<&RuntimeRetry<'_>>,
@@ -764,7 +764,7 @@ impl SessionDatabase {
 
     pub fn background_event_accepted(
         &self,
-        session: CaudraId,
+        session: SessionId,
         event_id: &str,
     ) -> Result<bool, SessionError> {
         Ok(self
@@ -780,7 +780,7 @@ impl SessionDatabase {
 
     pub fn background_accepted_events(
         &self,
-        session: CaudraId,
+        session: SessionId,
         event_ids: &[String],
     ) -> Result<HashSet<String>, SessionError> {
         Self::validate_len(
@@ -844,7 +844,7 @@ impl<'a> TaskSave<'a> {
         })
     }
 
-    fn write(&self, transaction: &Transaction<'_>, session: CaudraId) -> Result<(), SessionError> {
+    fn write(&self, transaction: &Transaction<'_>, session: SessionId) -> Result<(), SessionError> {
         let Self {
             record,
             payload,
@@ -964,7 +964,7 @@ pub(crate) fn move_transcripts(transaction: &Transaction<'_>) -> Result<(), Sess
 
 pub(crate) fn protects_session(
     connection: &Connection,
-    session: CaudraId,
+    session: SessionId,
 ) -> Result<bool, SessionError> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id = ?1 AND archived = 0 AND (json_extract(payload, '$.state') IN ('queued', 'running', 'cancelling') OR EXISTS(SELECT 1 FROM json_each(payload, '$.events') WHERE json_extract(value, '$.accepted') = 0 AND json_extract(value, '$.suppressed') = 0)))",
@@ -989,7 +989,7 @@ mod tests {
     };
     use crate::{
         StateDir,
-        id::CaudraId,
+        id::SessionId,
         sessions::{
             MAX_SQLITE_VALUE_BYTES, RuntimeRetry, Session, SessionDatabase, SessionError,
             SessionLease, TitleSource,
@@ -1475,7 +1475,7 @@ mod tests {
             false
         };
         let retry = RuntimeRetry::new(None, &cancelled);
-        let missing_session = CaudraId::generate();
+        let missing_session = SessionId::generate();
         let result = runtime.save_background_task_runtime(
             missing_session,
             &record(),
@@ -1640,7 +1640,7 @@ mod tests {
         assert!(database.task_identity_exists(session.id, TASK).unwrap());
         assert!(
             !database
-                .task_identity_exists(CaudraId::generate(), TASK)
+                .task_identity_exists(SessionId::generate(), TASK)
                 .unwrap()
         );
     }
@@ -1686,7 +1686,7 @@ mod tests {
         assert!(store.load_text(session.id, orphan.id).is_err());
         assert!(
             store
-                .load_text(CaudraId::generate(), reference.id.clone())
+                .load_text(SessionId::generate(), reference.id.clone())
                 .is_err()
         );
         assert_eq!(
@@ -1735,7 +1735,10 @@ mod tests {
         }
         let db = SessionDatabase::open(&dir).unwrap();
         assert!(db.task_identity_exists(session.id, TASK).unwrap());
-        assert!(!db.task_identity_exists(CaudraId::generate(), TASK).unwrap());
+        assert!(
+            !db.task_identity_exists(SessionId::generate(), TASK)
+                .unwrap()
+        );
         assert!(!db.task_identity_exists(session.id, INVOCATION).unwrap());
     }
 
@@ -1749,7 +1752,7 @@ mod tests {
         db.save_background_task(session.id, &record()).unwrap();
         assert_eq!(db.background_tasks(session.id).unwrap().len(), 1);
         assert!(
-            db.background_tasks(CaudraId::generate())
+            db.background_tasks(SessionId::generate())
                 .unwrap()
                 .is_empty()
         );
@@ -1771,7 +1774,7 @@ mod tests {
         assert_eq!(accepted.len(), 1);
         assert!(accepted.contains(EVENT));
         assert!(
-            db.background_accepted_events(CaudraId::generate(), &event_ids)
+            db.background_accepted_events(SessionId::generate(), &event_ids)
                 .unwrap()
                 .is_empty()
         );

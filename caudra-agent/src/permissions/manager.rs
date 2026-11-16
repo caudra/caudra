@@ -17,7 +17,7 @@ use super::{
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::{DecisionContext, Decisions};
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::mutation::{
     PermissionGeneration, PermissionMutation, PermissionOwner, PermissionRecordIdentity,
@@ -536,7 +536,7 @@ impl PermissionManager {
 
     /// A fork whose decision service is the session's own, so its rows carry
     /// `session` and its health and taint start fresh.
-    pub fn fork_session(&self, session: CaudraId) -> Self {
+    pub fn fork_session(&self, session: SessionId) -> Self {
         let mut manager = self.fork();
         manager.decisions = Arc::new(RwLock::new(
             manager
@@ -1312,7 +1312,7 @@ mod tests {
     };
     use caudra_config::{DefaultEffect, Effect, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1376,7 +1376,7 @@ mod tests {
         assert!(agent.autopilot().is_some_and(|handle| handle.is_engaged()));
         assert!(root.fork().autopilot().is_none(), "{FORK_INHERITED}");
         assert!(
-            root.fork_session(CaudraId::generate())
+            root.fork_session(SessionId::generate())
                 .autopilot()
                 .is_none(),
             "{FORK_INHERITED}"

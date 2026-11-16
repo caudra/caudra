@@ -16,7 +16,7 @@ use caudra_agent::{AgentInput, AgentMode, CommitRef, Mention, commits};
 use caudra_providers::ModelPurpose;
 use caudra_providers::model_registry;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{self, PlanFile};
 use caudra_workspace::{LocalDocumentRef, PlanRef, WorkspaceSession};
@@ -270,7 +270,7 @@ impl App {
     /// over another's plan gets a document of its own holding `content`.
     pub(super) fn create_remote_plan(
         &self,
-        owner: CaudraId,
+        owner: SessionId,
         content: &str,
     ) -> Result<PlanRef, String> {
         let (workspace, store) = self.plan_store()?;
@@ -285,7 +285,7 @@ impl App {
 
     /// The session's plan copied into a new document for `owner`, drafting or
     /// ready as this one is, so a fork revises a plan of its own.
-    pub(super) fn copy_plan(&self, owner: CaudraId) -> Result<PlanState, String> {
+    pub(super) fn copy_plan(&self, owner: SessionId) -> Result<PlanState, String> {
         let Some(target) = self.plan_location() else {
             return Ok(PlanState::None);
         };
@@ -726,7 +726,7 @@ mod tests {
     use caudra_automation::event::StartedBy;
     use caudra_providers::model_registry::Binding;
     use caudra_providers::{ImageMediaType, ImageSource, Message};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::StoredMode;
     use caudra_workspace::{
         AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
@@ -1515,7 +1515,7 @@ mod tests {
         app.toggle_mode();
         app.submit_or_queue(queued_message(PROMPT));
         assert!(app.mode_submission.is_open());
-        app.state.session_mut().id = CaudraId::generate();
+        app.state.session_mut().id = SessionId::generate();
 
         assert!(
             app.handle_mode_submission(ModeSubmissionAction::Select(choice))

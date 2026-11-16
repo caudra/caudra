@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
 use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use hyper::client::conn::http1;
@@ -178,7 +178,7 @@ impl Client {
     pub(crate) fn take_over(
         &self,
         record: &ServeRecord,
-        session: CaudraId,
+        session: SessionId,
         request: &TakeOverRequest,
         timeout: Duration,
     ) -> Result<(), ServeError> {

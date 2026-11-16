@@ -164,7 +164,7 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::secrets::is_remembered_secret;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -195,7 +195,7 @@ mod tests {
             }
             fs::write(&config, text).unwrap();
             let state = StateDir::from_path(temp.path().join("state"));
-            let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+            let secrets = SecretVaults::for_session(&state, SessionId::generate());
             Self {
                 _temp: temp,
                 config,
@@ -296,7 +296,7 @@ mod tests {
             ForeignEntry::Refuse,
         )
         .unwrap();
-        let other = SecretVaults::for_session(fixture.state_dir(), CaudraId::generate());
+        let other = SecretVaults::for_session(fixture.state_dir(), SessionId::generate());
 
         replace(
             &other,

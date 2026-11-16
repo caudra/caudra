@@ -875,7 +875,10 @@ mod tests {
     use caudra_agent::session::control::QueueControl;
     use caudra_agent::workspace_transfer::{InventoryNode, OrchestrationLimits};
     use caudra_config::sandbox::{Revision, SandboxName};
-    use caudra_storage::{id::CaudraId, workspace_binding::StoredWorkspaceBinding};
+    use caudra_storage::{
+        id::{SandboxId, SessionId},
+        workspace_binding::StoredWorkspaceBinding,
+    };
     use caudra_workbench::{
         DocumentKey, TabLabel, WorkbenchAction,
         transfer::{MAX_TRANSFER_SELECTION, TransferDirection, TransferRoots},
@@ -913,7 +916,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .with_sandbox_record(CaudraId::generate())
+        .with_sandbox_record(SandboxId::generate())
         .unwrap();
         app.state.session = Arc::new(AppSession::new_with_workspace("test", ".", binding));
         app.workspace_session = Some(workspace);
@@ -944,7 +947,7 @@ mod tests {
         let mut scope = scope(&app);
         assert!(app.transfer_scope_current(&scope));
         match change {
-            0 => scope.conversation = CaudraId::generate(),
+            0 => scope.conversation = SessionId::generate(),
             1 => scope.name = SandboxName::parse("other").unwrap(),
             2 => scope.generation += 1,
             3 => scope.binding = StoredWorkspaceBinding::local_from_cwd("/tmp"),

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use flume::{Receiver, RecvError, RecvTimeoutError, Selector, SendError, Sender, TryRecvError};
 use tracing::warn;
 
@@ -535,7 +535,7 @@ impl SessionEvents {
         lock(&self.0).queue = Some(TrackedQueue::Listed(Box::new(queue)));
     }
 
-    pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {
+    pub fn reset(&self, session_id: Option<SessionId>, first_run_id: u64, history_revision: u64) {
         self.reset_with(session_id, first_run_id, history_revision, None, || {});
     }
 
@@ -546,7 +546,7 @@ impl SessionEvents {
     /// this hub.
     pub fn reset_with<T>(
         &self,
-        session_id: Option<CaudraId>,
+        session_id: Option<SessionId>,
         first_run_id: u64,
         history_revision: u64,
         cwd: Option<PathBuf>,
@@ -757,7 +757,7 @@ mod tests {
     use std::thread;
 
     use caudra_providers::TokenUsage;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use serde::Serialize;
     use test_case::test_case;
 
@@ -1387,9 +1387,9 @@ mod tests {
     #[test_case(false; "same_session_respawn")]
     #[test_case(true; "changed_session")]
     fn reset_publishes_one_ordered_boundary_and_matching_attach_snapshot(changed_session: bool) {
-        let previous_session = CaudraId::generate();
+        let previous_session = SessionId::generate();
         let next_session = if changed_session {
-            CaudraId::generate()
+            SessionId::generate()
         } else {
             previous_session
         };
@@ -1451,7 +1451,7 @@ mod tests {
     #[test_case(false, Some(MOVED_TO); "same_session_keeps_the_move")]
     #[test_case(true, None; "another_session_forgets_it")]
     fn a_boundary_keeps_where_the_session_last_moved(other_session: bool, kept: Option<&str>) {
-        let session = Some(CaudraId::generate());
+        let session = Some(SessionId::generate());
         let hub = SessionEvents::new(SessionSnapshot {
             session_id: session,
             ..SessionSnapshot::default()
@@ -1464,7 +1464,7 @@ mod tests {
             || {},
         );
         let next = if other_session {
-            Some(CaudraId::generate())
+            Some(SessionId::generate())
         } else {
             session
         };

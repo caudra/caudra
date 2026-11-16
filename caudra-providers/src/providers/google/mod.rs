@@ -3,7 +3,7 @@ mod json_schema;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::CallId;
 use flume::Sender;
 use futures_lite::io::{AsyncBufReadExt, BufReader};
 use isahc::{AsyncReadResponseExt, HttpClient, Request};
@@ -656,7 +656,7 @@ async fn parse_sse(
 
             for part in parts {
                 if let Some(func_call) = part.function_call {
-                    let id = format!("call_{}_{}", func_call.name, CaudraId::generate());
+                    let id = CallId::generate().to_string();
                     let input = func_call.args.unwrap_or_default();
                     let thought_signature = func_call.thought_signature.or(part.thought_signature);
                     event_tx

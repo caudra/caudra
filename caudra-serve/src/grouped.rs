@@ -179,7 +179,7 @@ fn decode_cursor(cursor: &str) -> Result<ListingKey, ProjectError> {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::SessionArrangement;
     use test_case::test_case;
 
@@ -195,7 +195,7 @@ mod tests {
             .iter()
             .map(|&(updated_at, pin_order)| Arranged {
                 session: ProjectSession {
-                    id: CaudraId::generate(),
+                    id: SessionId::generate(),
                     title: String::new(),
                     cwd: CWD.to_owned(),
                     updated_at,
@@ -242,7 +242,7 @@ mod tests {
         }
 
         assert_eq!(placed(&seen), expected);
-        let mut ids: Vec<CaudraId> = seen.iter().map(|row| row.session.id).collect();
+        let mut ids: Vec<SessionId> = seen.iter().map(|row| row.session.id).collect();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), given.len());

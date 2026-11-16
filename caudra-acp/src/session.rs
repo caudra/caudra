@@ -52,7 +52,7 @@ use caudra_providers::{
     DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
 };
 use caudra_storage::autopilot::AutopilotStopper;
-use caudra_storage::id::{CaudraId, MessageId};
+use caudra_storage::id::{CompactionId as StoredCompactionId, MessageId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
@@ -1487,7 +1487,7 @@ impl EventPump {
                     continue;
                 }
                 AgentEvent::Compacting if updates.compaction => {
-                    let id = CompactionId::new(CaudraId::generate().to_string());
+                    let id = CompactionId::new(StoredCompactionId::generate().to_string());
                     let update =
                         translate::compaction_update(&id, CompactionStatus::InProgress, None);
                     compaction = Some(id);
@@ -2171,7 +2171,7 @@ mod tests {
         Billing, ContentBlock as MsgBlock, HistoryItem, Message, Role, TokenUsage,
         expand_message_in,
     };
-    use caudra_storage::id::{CaudraId, MessageId, SessionRef};
+    use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::sessions::{PermissionMode, StoredMode};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -3845,7 +3845,7 @@ mod tests {
         history: Vec<HistoryItem>,
         events: &[AgentEvent],
         kept: bool,
-    ) -> (TempDir, StateDir, CaudraId) {
+    ) -> (TempDir, StateDir, CaudraSessionId) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = StoredSession::new(FAST_SPEC, &temp.path().to_string_lossy());
@@ -4401,7 +4401,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join(PLAN_FILE);
         std::fs::write(&path, PLAN_CONTENT).unwrap();
-        let session_ref = SessionRef::from(CaudraId::generate());
+        let session_ref = SessionRef::from(CaudraSessionId::generate());
         let plan = restored_plan(
             Some(&stored_local_plan(&path)),
             None,

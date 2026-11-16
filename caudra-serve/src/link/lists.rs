@@ -13,7 +13,7 @@ use axum::extract::Request;
 use caudra_browser::wire::{InstallProgress, TabSummary};
 use caudra_link::control::{Counter, ProcessKind};
 use caudra_link::identity::Locator;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use http::StatusCode;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -139,7 +139,7 @@ impl Watched {
 
 /// What the session lists show of each session a node announced: which,
 /// and the kind of process that holds it.
-pub(super) fn listed(sessions: &BTreeMap<CaudraId, Announced>) -> Vec<(CaudraId, ProcessKind)> {
+pub(super) fn listed(sessions: &BTreeMap<SessionId, Announced>) -> Vec<(SessionId, ProcessKind)> {
     sessions
         .iter()
         .map(|(&session, announced)| (session, announced.holder.kind.clone()))

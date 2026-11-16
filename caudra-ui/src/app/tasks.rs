@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_storage::background::{JobKind, JobOwner};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::PaneSubagent;
 use caudra_workflow::{AgentRosterEntry, RosterState, RunSnapshot, RunStatus};
 use flume::{Receiver, TryRecvError};
@@ -86,7 +86,7 @@ pub(super) fn parse_task_command(args: &str) -> Option<TaskCommand<'_>> {
 }
 
 pub(super) struct TaskContinuation {
-    session: CaudraId,
+    session: SessionId,
     epoch: u64,
     task: TaskCard,
     prompt: String,
@@ -1175,7 +1175,7 @@ impl App {
 /// of it leaves them as they are, so an open picker costs a comparison rather
 /// than a rebuild of every chat's row.
 pub(super) struct PickerInputs {
-    runtime: Option<(CaudraId, u64, u64)>,
+    runtime: Option<(SessionId, u64, u64)>,
     stamps: [u64; 3],
     focused: usize,
     selected: Option<String>,
@@ -1183,7 +1183,7 @@ pub(super) struct PickerInputs {
 }
 
 impl PickerInputs {
-    fn scalars(app: &App) -> (Option<(CaudraId, u64, u64)>, [u64; 3]) {
+    fn scalars(app: &App) -> (Option<(SessionId, u64, u64)>, [u64; 3]) {
         let runtime = app.session_tasks().map(|runtime| {
             (
                 runtime.session_id(),
@@ -1250,7 +1250,7 @@ pub(super) enum ControlModal {
 }
 
 struct TaskControlReply {
-    session: CaudraId,
+    session: SessionId,
     generation: u64,
     epoch: u64,
     focus: String,

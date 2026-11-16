@@ -1342,7 +1342,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
-    use caudra_storage::id::{CaudraId, MessageId, SessionRef};
+    use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::now_epoch;
     use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
@@ -2156,7 +2156,7 @@ mod tests {
     /// `replies`: a prompt is answered before storage holds its run, and
     /// stdio replays what storage holds.
     fn until_stored(sid: &Value, cwd: &Path, replies: &[&str]) {
-        let session: CaudraId = sid.as_str().unwrap().parse().unwrap();
+        let session: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
         let storage = StateDir::resolve().unwrap();
         let registry = ToolRegistry::default();
         let deadline = Instant::now() + FRAME_TIMEOUT;
@@ -5606,7 +5606,7 @@ mod tests {
             let mut client = host.connect();
             let (cwd, script) = client.project(PROJECT);
             let sid = prompted(&mut client, &cwd, &script);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
             let claim = smol::block_on(host.host.claim(&cwd)).unwrap();
 
             if prompt_first {
@@ -5706,12 +5706,12 @@ mod tests {
     }
 
     /// Has the host close `id` for a removal of `cwd`, and returns its answer.
-    fn close_for_removal(host: &Host, cwd: &Path, id: CaudraId) -> IdleClose {
+    fn close_for_removal(host: &Host, cwd: &Path, id: CaudraSessionId) -> IdleClose {
         let claim = smol::block_on(host.host.claim(cwd)).unwrap();
         smol::block_on(claim.close_idle(&[id], None, Instant::now() + CLOSING_WITHIN))
     }
 
-    fn still_stopping(id: CaudraId) -> IdleClose {
+    fn still_stopping(id: CaudraSessionId) -> IdleClose {
         IdleClose::Busy {
             working: Vec::new(),
             stopping: vec![id],
@@ -5728,7 +5728,7 @@ mod tests {
         isolated(|| {
             let (host, SlowStops { release, stopped }, mut client, cwd, sid) =
                 slow_to_stop(Ending::Stops);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
 
             let first = close_for_removal(&host, &cwd, id);
             let listed = smol::block_on(host.host.sessions());
@@ -5771,7 +5771,7 @@ mod tests {
     fn a_shutdown_while_a_session_is_still_stopping_fails(closed_before: bool) {
         isolated(|| {
             let (host, SlowStops { release, .. }, _client, cwd, sid) = slow_to_stop(Ending::Stops);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
             if closed_before {
                 assert_eq!(close_for_removal(&host, &cwd, id), still_stopping(id));
             }
@@ -5793,7 +5793,7 @@ mod tests {
         isolated(|| {
             let (host, SlowStops { release, stopped }, _client, cwd, sid) =
                 slow_to_stop(Ending::Fails);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
             assert_eq!(close_for_removal(&host, &cwd, id), still_stopping(id));
             drop(release);
             let settled = stopped
@@ -6030,7 +6030,7 @@ mod tests {
     }
 
     impl StoredOnAHost {
-        fn new(held: impl Fn(CaudraId, StartStep) -> bool + Send + Sync + 'static) -> Self {
+        fn new(held: impl Fn(CaudraSessionId, StartStep) -> bool + Send + Sync + 'static) -> Self {
             let mut holding = None;
             let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
                 let mut params = params(SELECTED_SPEC, models);

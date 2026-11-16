@@ -36,7 +36,7 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::AutopilotStopper;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
 use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
@@ -146,7 +146,7 @@ fn host_tab(host: &Host, cwd: &Path) -> (NativeAttachment, Publication) {
     (opener, publication)
 }
 
-fn session_of(attachment: &NativeAttachment) -> CaudraId {
+fn session_of(attachment: &NativeAttachment) -> SessionId {
     attachment.events.snapshot.session_id.unwrap()
 }
 

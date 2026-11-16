@@ -33,7 +33,7 @@ use caudra_files::scm::ops;
 use caudra_files::scm::remote::NamedWebRemote;
 use caudra_files::scm::repo::Repo;
 use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::paths::home;
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
@@ -369,7 +369,7 @@ impl ProjectError {
 /// A session a removal is refused for, and what it was doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldSession {
-    pub id: CaudraId,
+    pub id: SessionId,
     /// Its title, empty when it has none or was never saved.
     pub name: String,
     pub state: HeldState,
@@ -418,7 +418,7 @@ impl HeldState {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Blocker<'a> {
     Session {
-        id: CaudraId,
+        id: SessionId,
         name: &'a str,
         state: HeldState,
     },
@@ -590,7 +590,7 @@ impl From<NamedWebRemote> for NamedRemoteRef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ProjectSession {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub updated_at: u64,
@@ -1069,7 +1069,7 @@ impl SessionDirectories {
     /// is moving it, or the removal still moving it once the wait ran out.
     pub(crate) async fn read(
         &self,
-        session: CaudraId,
+        session: SessionId,
     ) -> Result<Option<StoredCwd>, Unsettled<ProjectError>> {
         let read = || {
             let storage = self.storage.clone();
@@ -1973,7 +1973,7 @@ impl Projects {
         project: &Project,
         roots: &[PathBuf],
     ) -> Result<Vec<Leaving>, ProjectError> {
-        let listed: HashSet<CaudraId> = project
+        let listed: HashSet<SessionId> = project
             .sessions
             .iter()
             .chain(
@@ -2157,11 +2157,11 @@ impl Projects {
             .host
             .open_sessions()
             .ok_or(ProjectError::ServerStopping)?;
-        let places: Vec<(&HostClaim, Vec<CaudraId>)> = claims
+        let places: Vec<(&HostClaim, Vec<SessionId>)> = claims
             .iter()
             .map(|(root, claim)| (claim, inside(open_now.clone(), root)))
             .collect();
-        let hosted: Vec<CaudraId> = places
+        let hosted: Vec<SessionId> = places
             .iter()
             .flat_map(|(_, here)| here.iter().copied())
             .collect();
@@ -2188,7 +2188,7 @@ impl Projects {
             stopping,
             open: still_open,
         } = holders.unwrap_or_default();
-        let held_as = |id: CaudraId, state| HeldSession {
+        let held_as = |id: SessionId, state| HeldSession {
             id,
             name: leaving
                 .iter()
@@ -2621,7 +2621,7 @@ mod tests {
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
     use caudra_files::scm::ops::INVALID_URL;
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::sessions::{
         OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
     };
@@ -2946,17 +2946,17 @@ mod tests {
 
         /// Has the host open one session working in `cwd`, holding its lease
         /// when `leased`, as it does once the session has opened.
-        fn hosting(&self, id: CaudraId, cwd: &Path, busy: bool, leased: bool) {
+        fn hosting(&self, id: SessionId, cwd: &Path, busy: bool, leased: bool) {
             self.hosts(id, cwd, busy, false, leased);
         }
 
         /// Has the host still stopping one session it closed in `cwd`, which
         /// holds its lease until it has stopped.
-        fn stopping(&self, id: CaudraId, cwd: &Path) {
+        fn stopping(&self, id: SessionId, cwd: &Path) {
             self.hosts(id, cwd, false, true, true);
         }
 
-        fn hosts(&self, id: CaudraId, cwd: &Path, busy: bool, stopping: bool, leased: bool) {
+        fn hosts(&self, id: SessionId, cwd: &Path, busy: bool, stopping: bool, leased: bool) {
             let lease = leased.then(|| SessionLease::acquire(&self.state_dir, id).unwrap());
             self.host.hosts(Hosted {
                 open: open_in(id, cwd),
@@ -3005,11 +3005,11 @@ mod tests {
             root
         }
 
-        fn session_in(&self, cwd: &Path) -> CaudraId {
+        fn session_in(&self, cwd: &Path) -> SessionId {
             save_session(&self.state_dir, cwd, TITLE)
         }
 
-        fn cwd_of(&self, id: CaudraId) -> PathBuf {
+        fn cwd_of(&self, id: SessionId) -> PathBuf {
             SessionDatabase::open_state(&self.state_dir)
                 .unwrap()
                 .local_session_cwd(id)
@@ -3018,7 +3018,7 @@ mod tests {
                 .unwrap()
         }
 
-        fn archived(&self, id: CaudraId) -> bool {
+        fn archived(&self, id: SessionId) -> bool {
             SessionDatabase::open_state(&self.state_dir)
                 .unwrap()
                 .arrangements()
@@ -3040,7 +3040,7 @@ mod tests {
         }
     }
 
-    fn save_session(state_dir: &StateDir, cwd: &Path, title: &str) -> CaudraId {
+    fn save_session(state_dir: &StateDir, cwd: &Path, title: &str) -> SessionId {
         let mut session = TestSession::new(MODEL, &cwd.to_string_lossy());
         session.title = title.into();
         session.save(state_dir).unwrap();
@@ -3093,14 +3093,14 @@ mod tests {
             .collect()
     }
 
-    fn open_in(id: CaudraId, cwd: &Path) -> OpenSession {
+    fn open_in(id: SessionId, cwd: &Path) -> OpenSession {
         OpenSession {
             id,
             cwd: Some(cwd.to_path_buf()),
         }
     }
 
-    fn held(id: CaudraId, name: &str, state: HeldState) -> HeldSession {
+    fn held(id: SessionId, name: &str, state: HeldState) -> HeldSession {
         HeldSession {
             id,
             name: name.to_owned(),
@@ -3155,7 +3155,7 @@ mod tests {
 
         let worktrees = fixture.only_project().worktrees.unwrap();
 
-        let sessions: Vec<Vec<CaudraId>> = worktrees
+        let sessions: Vec<Vec<SessionId>> = worktrees
             .iter()
             .map(|worktree| worktree.sessions.iter().map(|session| session.id).collect())
             .collect();
@@ -3169,7 +3169,7 @@ mod tests {
         let linked = fixture.path(LINKED);
         add_worktree(&main, &linked);
         assert!(fixture.projects.list().unwrap().is_empty());
-        fixture.hosting(CaudraId::generate(), &linked, false, false);
+        fixture.hosting(SessionId::generate(), &linked, false, false);
 
         let project = fixture.only_project();
 
@@ -3837,7 +3837,7 @@ mod tests {
         let main = fixture.repository(MAIN);
         let created = fixture.create(&main, Some(BRANCH));
         let cwd = created.root.join(below);
-        let id = saved.map_or_else(CaudraId::generate, |title| {
+        let id = saved.map_or_else(SessionId::generate, |title| {
             save_session(&fixture.state_dir, &cwd, title)
         });
         fixture.hosting(id, &cwd, true, leased);
@@ -3871,7 +3871,7 @@ mod tests {
         let id = if saved {
             fixture.session_in(&created.root)
         } else {
-            CaudraId::generate()
+            SessionId::generate()
         };
         fixture.hosting(id, &created.root, false, saved);
 
@@ -3929,13 +3929,13 @@ mod tests {
     #[test_case(Some(TITLE), |_| IdleClose::Busy(Holders::default()), HeldState::Open ; "busy_naming_none")]
     fn a_session_still_there_once_the_wait_runs_out_keeps_the_worktree(
         saved: Option<&str>,
-        answer: fn(CaudraId) -> IdleClose,
+        answer: fn(SessionId) -> IdleClose,
         state: HeldState,
     ) {
         let fixture = Fixture::new();
         let main = fixture.repository(MAIN);
         let created = fixture.create(&main, Some(BRANCH));
-        let id = saved.map_or_else(CaudraId::generate, |title| {
+        let id = saved.map_or_else(SessionId::generate, |title| {
             save_session(&fixture.state_dir, &created.root, title)
         });
         fixture.hosting(id, &created.root, false, true);
@@ -3963,7 +3963,7 @@ mod tests {
         let fixture = Fixture::new();
         let main = fixture.repository(MAIN);
         let created = fixture.create(&main, Some(BRANCH));
-        let id = saved.map_or_else(CaudraId::generate, |title| {
+        let id = saved.map_or_else(SessionId::generate, |title| {
             save_session(&fixture.state_dir, &created.root, title)
         });
         fixture.stopping(id, &created.root);
@@ -4188,7 +4188,7 @@ mod tests {
 
     #[test]
     fn a_held_refusal_says_what_each_session_is_doing() {
-        let [working, stopping, open, elsewhere] = [(); 4].map(|()| CaudraId::generate());
+        let [working, stopping, open, elsewhere] = [(); 4].map(|()| SessionId::generate());
         let error = ProjectError::Held {
             subject: Subject::Worktree,
             name: BRANCH.to_owned(),
@@ -4706,7 +4706,7 @@ mod tests {
         assert_eq!(fixture.only_project().root, main);
     }
 
-    fn saved_again(fixture: &Fixture, id: CaudraId, _: &Path) {
+    fn saved_again(fixture: &Fixture, id: SessionId, _: &Path) {
         let mut session = TestSession::load(id, &fixture.state_dir).unwrap();
         session.updated_at = now_epoch() + 1;
         SessionDatabase::open(&fixture.state_dir)
@@ -4715,15 +4715,15 @@ mod tests {
             .unwrap();
     }
 
-    fn unarchived(fixture: &Fixture, id: CaudraId, _: &Path) {
+    fn unarchived(fixture: &Fixture, id: SessionId, _: &Path) {
         SessionDatabase::open_state(&fixture.state_dir)
             .unwrap()
             .set_archived(id, false)
             .unwrap();
     }
 
-    fn opened(fixture: &Fixture, _: CaudraId, cwd: &Path) {
-        fixture.hosting(CaudraId::generate(), cwd, false, false);
+    fn opened(fixture: &Fixture, _: SessionId, cwd: &Path) {
+        fixture.hosting(SessionId::generate(), cwd, false, false);
     }
 
     /// Removing a project archives the sessions of every checkout and hides
@@ -4732,7 +4732,7 @@ mod tests {
     #[test_case(saved_again ; "saved_after_the_removal")]
     #[test_case(unarchived ; "unarchived")]
     #[test_case(opened ; "open_on_the_server")]
-    fn a_removed_project_comes_back_once_used_again(used_again: fn(&Fixture, CaudraId, &Path)) {
+    fn a_removed_project_comes_back_once_used_again(used_again: fn(&Fixture, SessionId, &Path)) {
         let fixture = Fixture::new();
         let main = fixture.repository(MAIN);
         let linked = fixture.path(LINKED);
@@ -5575,7 +5575,7 @@ mod tests {
 
         assert_eq!(directory(), json!(main.join(NESTED)));
         for unknown in [
-            CaudraId::generate().to_string(),
+            SessionId::generate().to_string(),
             RELATIVE.replace('/', "%2F"),
         ] {
             let (status, body) = signed_in(

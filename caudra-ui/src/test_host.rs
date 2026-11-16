@@ -59,7 +59,7 @@ use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 #[cfg(unix)]
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::sessions::SessionLease;
@@ -728,7 +728,7 @@ pub(crate) struct Tab {
 /// The runtime of each session a host owns for a tab in this process, by the session's id,
 /// which a test reaches as the host does: the tab joined to it reads only what the channel
 /// carries. The last runtime to open a session holds its entry.
-static HOSTED: LazyLock<Mutex<HashMap<CaudraId, HostedReads>>> = LazyLock::new(Mutex::default);
+static HOSTED: LazyLock<Mutex<HashMap<SessionId, HostedReads>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone)]
 struct HostedReads {
@@ -752,7 +752,7 @@ struct HostedReads {
 
 impl HostedReads {
     #[cfg(unix)]
-    fn hold(session: CaudraId, reads: &NativeReads) {
+    fn hold(session: SessionId, reads: &NativeReads) {
         locked(&HOSTED).insert(
             session,
             Self {
@@ -777,7 +777,7 @@ impl HostedReads {
     }
 
     /// What the host owning `session` for a tab runs it with, `None` while a tab runs it.
-    fn of(session: CaudraId) -> Option<Self> {
+    fn of(session: SessionId) -> Option<Self> {
         locked(&HOSTED).get(&session).cloned()
     }
 }

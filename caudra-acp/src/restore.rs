@@ -13,7 +13,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{
     HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
 };
-use caudra_storage::id::{CaudraId, MessageId, SessionRef};
+use caudra_storage::id::{MessageId, SessionId, SessionRef};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
@@ -98,14 +98,14 @@ impl Write for ByteCount {
 /// What the stored conversation of `session_id` holds, unless storage
 /// cannot say at once without loading the conversation: it waits on no
 /// lock and no writer.
-pub(crate) fn stored_bytes(storage: &StateDir, session_id: CaudraId) -> Option<usize> {
+pub(crate) fn stored_bytes(storage: &StateDir, session_id: SessionId) -> Option<usize> {
     SessionDatabase::open_read_only_nonblocking(storage)
         .and_then(|database| database.logical_bytes(session_id))
         .inspect_err(|error| debug!(%session_id, %error, "stored conversation size not read"))
         .ok()
 }
 
-fn stored_not_found(session_id: CaudraId, error: &SessionError) -> AcpError {
+fn stored_not_found(session_id: SessionId, error: &SessionError) -> AcpError {
     AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(error))
 }
 
@@ -113,7 +113,7 @@ fn stored_not_found(session_id: CaudraId, error: &SessionError) -> AcpError {
 /// activity retention keys on.
 pub(crate) fn load_history_from(
     storage: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<Restored, AcpError> {
     let session = open_stored_session(session_id, storage)
         .map_err(|error| stored_not_found(session_id, &error))?;
@@ -126,7 +126,7 @@ pub(crate) fn load_history_from(
 /// an internal error.
 pub(crate) fn read_history_from(
     storage: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<Restored, AcpError> {
     let session: StoredSession = SessionDatabase::open_read_only(storage)
         .and_then(|database| database.load(session_id))
@@ -281,7 +281,7 @@ fn turn_totals(message_id: &str, totals: &TurnTotals) -> Value {
 pub(crate) fn replay_stored(
     registry: &ToolRegistry,
     storage: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     request_cwd: &Path,
     tab: bool,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
@@ -723,7 +723,7 @@ mod tests {
                 reference: PlanRef::new(REMOTE_PLAN_REF).unwrap(),
             }
         };
-        let session_ref = SessionRef::from(CaudraId::generate());
+        let session_ref = SessionRef::from(SessionId::generate());
         let plan = restored_plan(Some(&target), None, &SessionView::default(), &session_ref);
         assert_eq!(plan, None);
         assert_eq!(
@@ -805,7 +805,7 @@ mod tests {
         session.meta.system_prompt_profile = Some("review".into());
         session.save(&dir).unwrap();
 
-        let id: CaudraId = session.id;
+        let id: SessionId = session.id;
         let restored = load_history_from(&dir, id).unwrap();
         assert_eq!(restored.model, "anthropic/test-model");
         assert_eq!(restored.history, items);
@@ -941,7 +941,7 @@ mod tests {
     fn load_missing_session_is_resource_not_found() {
         let tmp = TempDir::new().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let err = load_history_from(&dir, CaudraId::generate()).unwrap_err();
+        let err = load_history_from(&dir, SessionId::generate()).unwrap_err();
         assert_eq!(err.code, AcpError::resource_not_found(None).code);
     }
 

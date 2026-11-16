@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::time::{Duration, UNIX_EPOCH};
 
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::script_runs::{ScriptRunEnd, ScriptRunRow, ScriptRunStatus, ScriptSurface};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::{info, warn};
@@ -42,7 +42,7 @@ pub struct CodeResume {
 /// read, or whose deadline passed, is finished as interrupted and listed refused.
 pub fn interrupted_runs(
     database: &SessionDatabase,
-    session: CaudraId,
+    session: SessionId,
     skipped: &HashSet<&str>,
 ) -> Result<Vec<InterruptedCodeRun>, SessionError> {
     let mut found = Vec::new();
@@ -118,7 +118,7 @@ pub fn plan(work: &RestoredWork, dangling: &[DanglingCall]) -> (Vec<CodeResume>,
 /// built from how it ended.
 pub fn owed_reports(
     database: &SessionDatabase,
-    session: CaudraId,
+    session: SessionId,
 ) -> Result<Vec<OwedCodeReport>, SessionError> {
     Ok(database
         .owed_script_reports(session)?
@@ -131,7 +131,7 @@ pub fn owed_reports(
 }
 
 /// Mails each of `reports` to `session`, once, as a resume would have.
-pub async fn redeliver(state_dir: StateDir, session: CaudraId, reports: Vec<OwedCodeReport>) {
+pub async fn redeliver(state_dir: StateDir, session: SessionId, reports: Vec<OwedCodeReport>) {
     for OwedCodeReport { run_id, report } in reports {
         deliver(state_dir.clone(), session, run_id, report).await;
     }
@@ -141,7 +141,12 @@ pub async fn redeliver(state_dir: StateDir, session: CaudraId, reports: Vec<Owed
 /// the report from before it starts until the session has it, so a crash or a closed session in
 /// between leaves it to the next load. A run the runner refused before it opened its journal is
 /// finished here, so no later load finds it.
-pub async fn resume(ctx: &ToolContext, state_dir: StateDir, session: CaudraId, resume: CodeResume) {
+pub async fn resume(
+    ctx: &ToolContext,
+    state_dir: StateDir,
+    session: SessionId,
+    resume: CodeResume,
+) {
     let CodeResume {
         call_id,
         run_id,
@@ -200,7 +205,7 @@ pub async fn abandon(state_dir: StateDir, run_ids: Vec<String>) {
 
 /// Mails `report` to `session` and settles what run `run_id` owed. A session that is not live
 /// leaves it owed for its next load.
-async fn deliver(state_dir: StateDir, session: CaudraId, run_id: String, report: String) {
+async fn deliver(state_dir: StateDir, session: SessionId, run_id: String, report: String) {
     if let Err(error) = SessionMailbox::notify(session, report, true) {
         warn!(%run_id, %error, "a resumed code run's report found no live session; its next load delivers it");
         return;
@@ -280,7 +285,7 @@ fn start_store(row: &ScriptRunRow) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn begin_test_run(
     state_dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     run_id: &str,
     call: Option<&str>,
     deadline_unix_ms: Option<u64>,
@@ -334,7 +339,7 @@ mod tests {
         _temp: TempDir,
         state_dir: StateDir,
         database: SessionDatabase,
-        session: CaudraId,
+        session: SessionId,
     }
 
     impl Stored {

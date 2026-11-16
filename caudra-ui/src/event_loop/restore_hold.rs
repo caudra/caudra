@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use caudra_agent::session::restore_guard::{RestoreGuard, SiblingHold};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use flume::{Receiver, Sender};
 
 use super::SessionTransition;
@@ -13,7 +13,7 @@ pub(super) enum RestoreHoldRequest {
     /// Holds the tabs sharing `session`'s workspace still, answering `None` while one of them
     /// works.
     Hold {
-        session: CaudraId,
+        session: SessionId,
         reply: Sender<Option<SiblingHold>>,
     },
     /// A restore let its tabs go, so the loop looks at them again.
@@ -35,7 +35,7 @@ impl Default for RestoreHolds {
 
 /// The guard the runtime of a tab restores under: the loop holds the tabs sharing its workspace.
 pub(super) struct TabRestoreGuard {
-    pub(super) session: CaudraId,
+    pub(super) session: SessionId,
     pub(super) requests: Sender<RestoreHoldRequest>,
 }
 

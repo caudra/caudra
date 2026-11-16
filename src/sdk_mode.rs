@@ -5,7 +5,7 @@
 //!
 //! Per-message wire ids (`uuid`, assistant `message.id`) use `uuid::Uuid::now_v7()` to emit the
 //! hyphenated-hex UUIDv7 shape that Claude Code SDK consumers expect, rather than caudra's base58
-//! `CaudraId` canonical form.
+//! `SessionId` canonical form.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -70,7 +70,7 @@ use caudra_storage::autopilot::{
 use caudra_storage::goal_log::{
     GoalEnd, GoalEvaluationOutcome, StoredGoalEvaluation, StoredGoalRecord,
 };
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
@@ -2773,7 +2773,7 @@ fn answer_autopilot_log(
 /// engagements the request covers.
 fn autopilot_log(
     state_dir: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     request: &AutopilotLogRequest,
 ) -> Result<Value> {
     let limit = request.page_size();
@@ -2875,7 +2875,11 @@ fn answer_goal_log(
 
 /// One page of the session's goal evaluations, newest first, beside the goals
 /// the request covers.
-fn goal_log(state_dir: &StateDir, session_id: CaudraId, request: &GoalLogRequest) -> Result<Value> {
+fn goal_log(
+    state_dir: &StateDir,
+    session_id: SessionId,
+    request: &GoalLogRequest,
+) -> Result<Value> {
     let limit = request.page_size();
     let database = SessionDatabase::open_read_only(state_dir)?;
     let mut evaluations =
@@ -4747,7 +4751,7 @@ mod tests {
     #[test]
     fn public_user_message_json_omits_managed_output_ref() {
         let output_ref = ToolOutputRef {
-            id: caudra_storage::id::CaudraId::generate()
+            id: caudra_storage::id::SessionId::generate()
                 .legacy_base58()
                 .parse()
                 .unwrap(),
@@ -6698,7 +6702,7 @@ mod tests {
     /// A session handle the stdin loop answers controls from, with `automations` as its runtime.
     fn control_session(
         state_dir: &StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         automations: Option<AutomationHandle>,
     ) -> InteractiveHandle {
         let lease = Arc::new(SessionLease::acquire(state_dir, session_id).unwrap());

@@ -596,7 +596,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::slice::from_ref;
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::RuleId;
     use caudra_storage::permission_state::{
         PermissionExecutorKind, PermissionLifetime, PermissionResourceAccess,
         PermissionResourceConstraint,
@@ -640,7 +640,7 @@ mod tests {
         };
         allow.rule.resources[0].attributes.clear();
         let mut deny = allow.clone();
-        deny.id = CaudraId::generate().to_string();
+        deny.id = RuleId::generate().to_string();
         deny.project = project.then(|| SOURCE.into());
         deny.rule.lifetime = if project {
             PermissionLifetime::Project
@@ -801,7 +801,7 @@ mod tests {
 
     fn record(project: bool) -> PermissionRuleRecord {
         PermissionRuleRecord {
-            id: CaudraId::generate().to_string(),
+            id: RuleId::generate().to_string(),
             project: project.then(|| OLD.into()),
             rule: StructuredPermissionRule {
                 subject: PermissionSubject::Native {

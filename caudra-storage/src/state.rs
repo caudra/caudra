@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir, StorageError};
 
@@ -190,9 +190,9 @@ pub(crate) fn remote_asset_scope(key: &caudra_workspace::ProjectAssetTrustKey) -
 /// The sessions a workspace had open, so `--continue` restores the layout.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceTabs {
-    pub open: Vec<CaudraId>,
+    pub open: Vec<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focused: Option<CaudraId>,
+    pub focused: Option<SessionId>,
 }
 
 pub fn read_workspace_tabs(
@@ -238,7 +238,7 @@ pub(crate) fn write_relocated_workspace_tabs(
 pub(crate) fn remove_relocated_workspace_tabs(
     transaction: &Transaction<'_>,
     cwd: &str,
-    moved: &HashSet<CaudraId>,
+    moved: &HashSet<SessionId>,
 ) -> Result<(), SessionError> {
     let scopes = HashSet::from([
         format!("{PROJECT_SCOPE_PREFIX}{cwd}"),
@@ -490,7 +490,7 @@ mod tests {
         let project = temp.path().join("project");
         fs::create_dir(&project).unwrap();
         let tabs = WorkspaceTabs {
-            open: vec![CaudraId::generate(), CaudraId::generate()],
+            open: vec![SessionId::generate(), SessionId::generate()],
             focused: None,
         };
         assert_eq!(read_workspace_tabs(&dir, &project).unwrap(), None);

@@ -12,7 +12,7 @@ use crate::transport::{Method, Request, Response, Transport, TransportError};
 
 pub(crate) const TOKEN: &str = "ghp_canary4711";
 pub(crate) const TOKEN_FIELD: &str = "token";
-pub(crate) const CONNECTION_ID: &str = "connection";
+pub(crate) const CONNECTION_ID: &str = "conn_01j2jxsb4pex5vsjsg42ctg1bz";
 const ETAG: &str = "etag";
 const OPERATION_FIELD: &str = "operationName";
 const OPERATION_MARK: char = '#';

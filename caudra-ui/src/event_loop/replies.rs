@@ -1,5 +1,5 @@
 use caudra_agent::session::control::ControlError;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use flume::{Receiver, Sender, TryRecvError};
 
 use super::SessionRuntime;
@@ -10,7 +10,7 @@ type Land = Box<dyn FnOnce(&mut SessionRuntime) + Send>;
 /// A reply that came for a tab, which lands on it while the tab still has the session it asked
 /// on attached as it was.
 pub(super) struct TabReply {
-    tab: CaudraId,
+    tab: SessionId,
     attachment: u64,
     land: Land,
 }

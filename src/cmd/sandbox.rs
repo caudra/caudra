@@ -9,7 +9,7 @@ use caudra_sandbox::{dto::Policy, local_admin::AdminRequest};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::{
     StateClass, StateDir,
-    id::CaudraId,
+    id::SandboxId,
     sandbox_auth::{
         MAX_SANDBOX_API_KEY_BYTES, SandboxApiKey, SandboxCredentialRef, delete_sandbox_api_key,
         list_sandbox_credentials, save_sandbox_api_key,
@@ -457,7 +457,7 @@ pub fn recover_session_source(
         if cli.continue_session
             && !cli.workcell.is_set()
             && let Some(record_id) =
-                state::get::<CaudraId>(state, &state::project_scope(cwd), LAST_SANDBOX)?
+                state::get::<SandboxId>(state, &state::project_scope(cwd), LAST_SANDBOX)?
         {
             features
                 .require(Feature::Sandboxes)
@@ -554,7 +554,10 @@ mod tests {
     use caudra_config::sandbox::SandboxName;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::{
-        StateDir, id::CaudraId, sandbox_auth::MAX_SANDBOX_API_KEY_BYTES, state,
+        StateDir,
+        id::{SandboxId, SessionId},
+        sandbox_auth::MAX_SANDBOX_API_KEY_BYTES,
+        state,
         workspace_binding::StoredWorkspaceBinding,
     };
     #[cfg(unix)]
@@ -581,7 +584,7 @@ mod tests {
     fn sdk_history_fork_skips_all_source_provenance_recovery(explicit: bool) {
         let temp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(temp.path().join("state"));
-        let source = CaudraId::generate().to_string();
+        let source = SessionId::generate().to_string();
         let mut cli = Cli::try_parse_from([
             "caudra",
             "--print",
@@ -684,7 +687,7 @@ mod tests {
         #[cfg(unix)]
         fs::set_permissions(temp.path(), Permissions::from_mode(PRIVATE_DIRECTORY_MODE)).unwrap();
         let storage = StateDir::from_path(temp.path().join("state"));
-        let record = CaudraId::generate();
+        let record = SandboxId::generate();
         let local = StoredWorkspaceBinding::local_from_cwd(".");
         let value = serde_json::to_string(&local)
             .unwrap()

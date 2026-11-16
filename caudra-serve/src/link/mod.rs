@@ -44,7 +44,7 @@ use caudra_link::{
     LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -231,7 +231,7 @@ struct Announced {
 struct Linked {
     kind: NodeKind,
     instances: Vec<Attached>,
-    sessions: BTreeMap<CaudraId, Announced>,
+    sessions: BTreeMap<SessionId, Announced>,
     watched: Watched,
 }
 
@@ -598,7 +598,7 @@ impl LinkHub {
 
     /// The sessions announced by processes that share the server's state,
     /// so that they save them in the server's own store.
-    pub(crate) fn sharing_state(&self) -> Vec<CaudraId> {
+    pub(crate) fn sharing_state(&self) -> Vec<SessionId> {
         self.linked()
             .values()
             .filter(|node| node.kind == NodeKind::Local)
@@ -809,7 +809,7 @@ impl LinkHub {
         };
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
-        let mut kept: BTreeMap<CaudraId, (Option<PaneState>, Option<StatusActivity>, bool)> =
+        let mut kept: BTreeMap<SessionId, (Option<PaneState>, Option<StatusActivity>, bool)> =
             BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
@@ -829,7 +829,7 @@ impl LinkHub {
             if announced.holder.instance != *instance {
                 continue;
             }
-            let Ok(session) = announced.session.parse::<CaudraId>() else {
+            let Ok(session) = announced.session.parse::<SessionId>() else {
                 continue;
             };
             let (state, activity, saved) = kept.remove(&session).unwrap_or_default();
@@ -858,7 +858,7 @@ impl LinkHub {
 
     /// Notes what `instance` of node `id` told of a session it announced.
     fn tell(&self, id: &str, instance: &Locator, session: &str, told: impl FnOnce(&mut Announced)) {
-        let Ok(session) = session.parse::<CaudraId>() else {
+        let Ok(session) = session.parse::<SessionId>() else {
             return;
         };
         if let Some(announced) = self

@@ -13,7 +13,7 @@ use std::time::Duration;
 use caudra_config::LearningTarget;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::OwnerId;
 use caudra_storage::learning::{FinishedRun, LearningProject, LearningRun, LearningStore};
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -230,7 +230,7 @@ impl Shared {
         Self {
             project: HistoryProject::local(&deps.cwd),
             root: targets::project_root(&deps.cwd),
-            owner: CaudraId::generate().to_string(),
+            owner: OwnerId::generate().to_string(),
             host,
             deps,
         }

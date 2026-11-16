@@ -1,12 +1,12 @@
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 
 type Capability = dyn Fn() -> bool + Send + Sync;
 static HOSTS: LazyLock<Mutex<Vec<Host>>> = LazyLock::new(Mutex::default);
 
 struct Host {
-    session: CaudraId,
+    session: SessionId,
     capability: Weak<Capability>,
 }
 
@@ -16,7 +16,7 @@ pub struct RenderHost {
 }
 
 impl RenderHost {
-    pub fn new(session: CaudraId, available: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+    pub fn new(session: SessionId, available: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         let capability: Arc<Capability> = Arc::new(available);
         let mut hosts = HOSTS.lock().unwrap_or_else(|error| error.into_inner());
         hosts.retain(|host| host.capability.strong_count() > 0);
@@ -30,7 +30,7 @@ impl RenderHost {
     }
 }
 
-pub fn available(session: CaudraId) -> bool {
+pub fn available(session: SessionId) -> bool {
     let hosts: Vec<_> = HOSTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())

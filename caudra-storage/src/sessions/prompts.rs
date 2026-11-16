@@ -10,7 +10,7 @@ use serde_json::Value;
 use zstd::stream::read::Decoder;
 
 use crate::history_search::strip_reminders;
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, decompress_payload, deserialize_json};
 
 /// The longest prompt preview, in characters.
@@ -42,7 +42,7 @@ impl SessionDatabase {
     /// A session's model and its first and last typed prompt, trimmed, cut
     /// to [`PROMPT_PREVIEW_CHARS`], and without images, mentions, or the
     /// reminders Caudra adds.
-    pub fn session_preview(&self, id: CaudraId) -> Result<SessionPreview, SessionError> {
+    pub fn session_preview(&self, id: SessionId) -> Result<SessionPreview, SessionError> {
         let session = id.as_bytes().as_slice();
         let model = self
             .connection()
@@ -130,6 +130,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::id::ItemId;
     use crate::sessions::Session;
     use crate::sessions::database::compress_payload;
 
@@ -150,7 +151,7 @@ mod tests {
     }
 
     fn with_id(mut item: Value) -> Value {
-        item["id"] = json!(CaudraId::generate().to_string());
+        item["id"] = json!(ItemId::generate().to_string());
         item
     }
 

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::extract::{call_id, classify, index_body, item_id};
 use super::{CatchUp, HistoryKind, HistoryScope, INDEX_VERSION, source};
-use crate::id::{CaudraId, ItemId};
+use crate::id::{ItemId, SessionId};
 use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, WriteTiming, decompress_payload, from_i64_usize,
     id_from_row, to_i64,
@@ -35,7 +35,7 @@ const BUSY_TIMEOUT_PRAGMA: &str = "busy_timeout";
 /// One stream of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StreamKey {
-    session: CaudraId,
+    session: SessionId,
     stream: String,
 }
 
@@ -118,7 +118,7 @@ fn catch_up(
         | Err(SessionError::RuntimeDeadline { .. } | SessionError::RuntimeContention { .. }) => {}
         Err(error) => return Err(error),
     }
-    let pending: HashSet<CaudraId> = queue.iter().map(|key| key.session).collect();
+    let pending: HashSet<SessionId> = queue.iter().map(|key| key.session).collect();
     Ok(CatchUp {
         indexed_items,
         pending_sessions: pending.len(),

@@ -8,7 +8,7 @@ use caudra_agent::session::changes::{
     NO_CHANGE_RECORDS, RECORDING_OFF, ReconcileReport, RecordIndex, SessionChanges, boundary_item,
     fetch_index, holder_of, resolve_revert_target, select,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_workspace::WorkspaceChangeService;
 use futures_lite::future;
 use jiff::Timestamp;
@@ -199,7 +199,7 @@ impl App {
     }
 
     /// Lets the fork revert the files its history changed.
-    pub(super) fn hold_records_for(&self, child: CaudraId) {
+    pub(super) fn hold_records_for(&self, child: SessionId) {
         smol::block_on(self.changes.hold_records_for(
             self.state.session.id,
             child,

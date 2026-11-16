@@ -14,7 +14,7 @@ use caudra_config::{
     validate_project_permissions,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::persistent_session_titles;
 
 pub const MIGRATE_COMMAND: &str = "caudra config migrate";
@@ -164,7 +164,7 @@ fn project_notices_for(
         .collect()
 }
 
-fn upgrade_notices(report: &UpgradeReport, titles: &HashMap<CaudraId, String>) -> Vec<String> {
+fn upgrade_notices(report: &UpgradeReport, titles: &HashMap<SessionId, String>) -> Vec<String> {
     report
         .outcomes
         .iter()
@@ -196,7 +196,7 @@ fn upgrade_notices(report: &UpgradeReport, titles: &HashMap<CaudraId, String>) -
         .collect()
 }
 
-fn open_elsewhere(holders: &[CaudraId], titles: &HashMap<CaudraId, String>) -> String {
+fn open_elsewhere(holders: &[SessionId], titles: &HashMap<SessionId, String>) -> String {
     let (count, sessions) = match holders.len() {
         0 => return OTHER_PROCESSES.to_owned(),
         1 => (1, "session is"),
@@ -229,7 +229,7 @@ mod tests {
     use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport};
     use caudra_config::migration::{ConfigFormat, MigrationError, Step, Upgrade};
     use caudra_config::{Feature, FeatureFlags, PROJECT_DIR};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -280,7 +280,7 @@ mod tests {
         }
     }
 
-    fn blocked(holders: Vec<CaudraId>) -> Outcome {
+    fn blocked(holders: Vec<SessionId>) -> Outcome {
         Outcome::Blocked {
             file: BEHIND_FILE,
             from: 1,
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_blocked_file_names_the_open_sessions_by_title_or_id() {
-        let (titled, untitled) = (CaudraId::generate(), CaudraId::generate());
+        let (titled, untitled) = (SessionId::generate(), SessionId::generate());
         let titles = HashMap::from([(titled, TITLE.to_owned())]);
 
         let notices = upgrade_notices(&report(blocked(vec![titled, untitled])), &titles);
@@ -349,7 +349,7 @@ mod tests {
     #[test_case(1, "1 other Caudra session is open" ; "one_session")]
     #[test_case(0, "other Caudra processes are running" ; "no_named_session")]
     fn a_blocked_file_counts_what_holds_it(count: usize, held: &str) {
-        let holders = (0..count).map(|_| CaudraId::generate()).collect();
+        let holders = (0..count).map(|_| SessionId::generate()).collect();
         let titles = HashMap::new();
 
         let [notice] = upgrade_notices(&report(blocked(holders)), &titles)

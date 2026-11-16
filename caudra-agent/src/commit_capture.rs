@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use caudra_storage::StateDir;
 use caudra_storage::commit_spool::{CommitSpool, SpoolEvent};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 
 const SESSION_VARIABLE: &str = "CAUDRA_SESSION_ID";
 const SPOOL_VARIABLE: &str = "CAUDRA_COMMIT_SPOOL";
@@ -85,17 +85,17 @@ fn git_version(output: &str) -> Option<(u32, u32)> {
 /// One session's commit capture for its local shell commands.
 pub struct CommitCapture {
     spool: CommitSpool,
-    session: CaudraId,
+    session: SessionId,
     capture: Capture,
 }
 
 impl CommitCapture {
     /// `None` without git, or when the spool cannot be set up, which only costs attribution.
-    pub fn new(state: &StateDir, session: CaudraId) -> Option<Self> {
+    pub fn new(state: &StateDir, session: SessionId) -> Option<Self> {
         Self::with_capture(state, session, capture()?)
     }
 
-    fn with_capture(state: &StateDir, session: CaudraId, capture: Capture) -> Option<Self> {
+    fn with_capture(state: &StateDir, session: SessionId, capture: Capture) -> Option<Self> {
         let spool = CommitSpool::new(state);
         if let Err(error) = spool.install() {
             tracing::warn!(%error, "commit capture unavailable: cannot set up the spool");
@@ -200,7 +200,7 @@ fn git(workdir: &Path, args: &[&str]) -> io::Result<Output> {
 pub struct ReflogWatch {
     started: u64,
     spool: CommitSpool,
-    session: CaudraId,
+    session: SessionId,
     workdir: PathBuf,
     repository: PathBuf,
     log: PathBuf,
@@ -397,7 +397,7 @@ mod tests {
 
     fn capture_in(state: &TempDir, capture: Capture) -> CommitCapture {
         let state = StateDir::from_path(state.path().to_path_buf());
-        CommitCapture::with_capture(&state, CaudraId::generate(), capture).unwrap()
+        CommitCapture::with_capture(&state, SessionId::generate(), capture).unwrap()
     }
 
     fn value<'a>(overlay: &'a [(String, OsString)], name: &str) -> Option<&'a str> {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
 
 /// Lets go of `lease` on a thread of its own, since letting go of the last
@@ -15,7 +15,7 @@ pub(crate) fn let_go_off_loop<Lease: Send + 'static>(lease: Lease) {
 /// The sessions whose leases a tab let go of off the loop, until each comes
 /// free, so reopening one waits for its release instead of racing it.
 #[derive(Default)]
-pub(crate) struct Releases(Arc<Mutex<HashMap<CaudraId, flume::Receiver<Infallible>>>>);
+pub(crate) struct Releases(Arc<Mutex<HashMap<SessionId, flume::Receiver<Infallible>>>>);
 
 impl Releases {
     /// Lets go of a tab's share of `lease` off the loop, as [`let_go_off_loop`] does.
@@ -32,7 +32,7 @@ impl Releases {
     /// Runs `job`, which leases `id`, on a thread of its own once an earlier
     /// release of `id` has ended. A lease of `id` taken meanwhile waits for
     /// `job` as it would for a release.
-    pub(crate) fn lease_off_loop(&self, id: CaudraId, job: impl FnOnce() + Send + 'static) {
+    pub(crate) fn lease_off_loop(&self, id: SessionId, job: impl FnOnce() + Send + 'static) {
         let (holding, held) = flume::bounded::<Infallible>(0);
         let earlier = self
             .0
@@ -51,7 +51,7 @@ impl Releases {
 
     /// Waits until a release of `id`'s lease this process started has ended,
     /// which waits on the same lock acquiring the lease would.
-    pub(crate) fn settle(&self, id: CaudraId) {
+    pub(crate) fn settle(&self, id: SessionId) {
         let released = self
             .0
             .lock()

@@ -31,7 +31,7 @@ use caudra_config::{ModelPolicy, PermissionsConfig};
 use caudra_link::Channel;
 use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
 use caudra_storage::tool_calls::AbandonReason;
 use flume::{Receiver, Sender};
@@ -136,7 +136,7 @@ pub(super) enum Serving {
 /// Every join the host admits waits before it subscribes until the test lets it go, telling the
 /// test it got there.
 struct HeldJoins {
-    reached: Receiver<CaudraId>,
+    reached: Receiver<SessionId>,
     go: Sender<()>,
 }
 
@@ -151,7 +151,7 @@ impl HeldJoins {
         Self { reached, go }
     }
 
-    fn wait(&self) -> CaudraId {
+    fn wait(&self) -> SessionId {
         self.reached
             .recv_timeout(FRAME_TIMEOUT)
             .expect(NEVER_REACHED)
@@ -208,15 +208,15 @@ fn open(host: &Host, open: Open) -> NativeAttachment {
     smol::block_on(host.host.open_native(open, TabParams::default())).unwrap()
 }
 
-pub(super) fn publish(host: &Host, id: CaudraId) -> Publication {
+pub(super) fn publish(host: &Host, id: SessionId) -> Publication {
     smol::block_on(host.host.publisher().publish(id, AgentMode::Build)).unwrap()
 }
 
-pub(super) fn session_of(attachment: &NativeAttachment) -> CaudraId {
+pub(super) fn session_of(attachment: &NativeAttachment) -> SessionId {
     attachment.events.snapshot.session_id.unwrap()
 }
 
-pub(super) fn join(host: &Host, session: CaudraId) -> Result<NativeAttachment, String> {
+pub(super) fn join(host: &Host, session: SessionId) -> Result<NativeAttachment, String> {
     smol::block_on(
         host.host
             .open_native(Open::Running { session }, TabParams::default()),
@@ -361,7 +361,7 @@ fn a_session_the_host_does_not_serve_is_absent_to_a_join(running: bool) {
         let id = if running {
             session_of(&opener)
         } else {
-            CaudraId::generate()
+            SessionId::generate()
         };
 
         let refused = join(&host, id).err();
@@ -1046,7 +1046,7 @@ fn remote_picks_and_settings_run_as_the_front_end_s_do() {
 #[derive(Default)]
 struct TabLua {
     clicks: Mutex<Vec<(u64, usize)>>,
-    forks: Mutex<Vec<CaudraId>>,
+    forks: Mutex<Vec<SessionId>>,
 }
 
 impl HostLua for TabLua {
@@ -1055,7 +1055,7 @@ impl HostLua for TabLua {
         Box::pin(future::ready(Ok(true)))
     }
 
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId> {
         let session = fork.session.id;
         locked(&self.forks).push(session);
         Box::pin(future::ready(Ok(session)))
@@ -1342,7 +1342,7 @@ impl HostLua for RunsForks {
         Box::pin(future::ready(Ok(false)))
     }
 
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId> {
         self.0.run(fork)
     }
 
@@ -1439,14 +1439,14 @@ fn clear_and_implement(cwd: &Path) -> WireOperation {
     }
 }
 
-fn implemented_session(implemented: &WireResult) -> Option<CaudraId> {
+fn implemented_session(implemented: &WireResult) -> Option<SessionId> {
     match implemented {
         Ok(WireOutcome::Implemented { session, .. }) => Some(*session),
         _ => None,
     }
 }
 
-fn open_sessions(host: &Host) -> HashSet<CaudraId> {
+fn open_sessions(host: &Host) -> HashSet<SessionId> {
     smol::block_on(host.host.sessions())
         .into_iter()
         .map(|open| open.id)

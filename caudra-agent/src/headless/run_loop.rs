@@ -4159,7 +4159,7 @@ mod tests {
     use caudra_storage::autopilot::StoredAutopilot;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
     use caudra_storage::goal_log::GoalEnd;
-    use caudra_storage::id::{CaudraId, ControllerId, ItemId, MessageId};
+    use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId};
     #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, MessageLog};
     use caudra_storage::permission_state::PermissionRuleRecord;
@@ -8206,7 +8206,7 @@ mod tests {
             let handle = session.spawn_session(false, None, true).await;
             let sender = host
                 .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     name: PEER_REQUEST.into(),
                     cwd,
                     mode: AgentMode::Build,
@@ -14091,7 +14091,7 @@ mod tests {
             let (held, release) = handle.pick_hold.arm();
             let sender = host
                 .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     name: PEER_REQUEST.into(),
                     cwd,
                     mode: AgentMode::Build,
@@ -14927,7 +14927,7 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let observer = host
-                .register(descriptor(CaudraId::generate(), PEER_REQUEST, cwd))
+                .register(descriptor(SessionId::generate(), PEER_REQUEST, cwd))
                 .unwrap();
             let listed = observer
                 .list_named()

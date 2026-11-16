@@ -604,7 +604,7 @@ mod tests {
     use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
     use caudra_agent::tools::native::html_render;
     use caudra_agent::{StoredSession, ToolOutput};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::media::{MediaHash, MediaStore};
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
     use http::header::{
@@ -703,7 +703,7 @@ mod tests {
         path
     }
 
-    fn save(server: &TestServer, output: ToolOutput) -> CaudraId {
+    fn save(server: &TestServer, output: ToolOutput) -> SessionId {
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
         session.insert_tool_output(CALL.into(), output);
         SessionDatabase::open_state(&server.state_dir)

@@ -366,7 +366,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use caudra_providers::{IMAGE_OMITTED_NOTE, ImageMediaType, ImageSource, ReasoningSource};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
     use test_case::test_case;
 
@@ -400,7 +400,7 @@ pub(crate) mod tests {
 
     fn output_ref(byte_count: usize) -> ToolOutputRef {
         ToolOutputRef {
-            id: CaudraId::generate().legacy_base58().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count,
             line_count: 1,
         }

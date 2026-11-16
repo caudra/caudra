@@ -17,7 +17,7 @@ import { delegationKey } from "./session"
 import { BRIEF, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "./words"
 
 const PARENT = "parent"
-const CHILD = "find-the-callers"
+const CHILD = "tsk_find-the-callers"
 const GRANDCHILD = "read-the-tests"
 const DELEGATING_CALL = "delegate"
 const NESTED_CALL = "delegate-deeper"

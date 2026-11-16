@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_agent::peers::{RELEASE_LIMIT, RELEASE_SUPPORTED, ReleaseFailure, ReleaseWhen};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::sessions::{
     OpenSession, SessionDatabase, SessionError, private_sessions_within, session_holder,
 };
@@ -220,7 +220,7 @@ pub(crate) struct TakeOverRequest {
 /// Blocks until the server answered; the error is why the session stayed where it was.
 pub fn move_to_server(
     state_dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     when: ReleaseWhen,
 ) -> Result<(), String> {
     let record = match read_record(&record_path(state_dir)) {
@@ -256,13 +256,13 @@ pub(crate) struct TakenOver {
 /// one at a time each.
 pub(crate) struct TakeOvers {
     terminals: Arc<dyn TerminalSessions>,
-    under_way: Arc<Mutex<HashSet<CaudraId>>>,
+    under_way: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 /// Marks a session's take-over under way until dropped.
 struct UnderWay {
-    sessions: Arc<Mutex<HashSet<CaudraId>>>,
-    session: CaudraId,
+    sessions: Arc<Mutex<HashSet<SessionId>>>,
+    session: SessionId,
 }
 
 impl Drop for UnderWay {
@@ -271,7 +271,7 @@ impl Drop for UnderWay {
     }
 }
 
-fn under_way(sessions: &Mutex<HashSet<CaudraId>>) -> MutexGuard<'_, HashSet<CaudraId>> {
+fn under_way(sessions: &Mutex<HashSet<SessionId>>) -> MutexGuard<'_, HashSet<SessionId>> {
     sessions.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -296,7 +296,7 @@ impl TakeOvers {
 
     /// Marks `session`'s take-over under way, refused while one is, or
     /// [`MAX_TAKE_OVERS`] of any are.
-    fn start(&self, session: CaudraId) -> Result<UnderWay, TakeOverRefusal> {
+    fn start(&self, session: SessionId) -> Result<UnderWay, TakeOverRefusal> {
         let mut under_way = under_way(&self.under_way);
         if under_way.contains(&session) {
             return Err(TakeOverRefusal::UnderWay);
@@ -318,7 +318,7 @@ impl TakeOvers {
     /// page waits for it, for at most [`HAND_OVER_WITHIN`].
     async fn take_over(
         &self,
-        session: CaudraId,
+        session: SessionId,
         when: ReleaseWhen,
         state_dir: StateDir,
         directories: SessionDirectories,
@@ -350,7 +350,7 @@ impl TakeOvers {
 /// it, and is closed again should no page attach to it in time.
 async fn hand_over(
     terminals: Arc<dyn TerminalSessions>,
-    session: CaudraId,
+    session: SessionId,
     when: ReleaseWhen,
     state_dir: &StateDir,
     directories: &SessionDirectories,
@@ -418,7 +418,7 @@ impl TakenOver {
 /// takes the lease, else whoever probing only that lease finds.
 async fn holding(
     state_dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     host: Arc<dyn AcpConnector>,
 ) -> Result<Holding, TakeOverRefusal> {
     let state_dir = state_dir.clone();
@@ -456,7 +456,7 @@ fn probed<T>(probe: Result<T, SessionError>) -> Result<T, TakeOverRefusal> {
 /// then, so a session opened for a page that never came frees its lease.
 /// One still starting by then closes once started; a later opening of the
 /// session, by a page, is left alone.
-fn close_if_unclaimed(host: Arc<dyn AcpConnector>, session: CaudraId, opener: u64) {
+fn close_if_unclaimed(host: Arc<dyn AcpConnector>, session: SessionId, opener: u64) {
     task::spawn(async move {
         time::sleep(UNCLAIMED_PRELOAD_TTL).await;
         let closing = task::spawn_blocking(move || host.close_unclaimed(session, opener));
@@ -470,7 +470,7 @@ fn close_if_unclaimed(host: Arc<dyn AcpConnector>, session: CaudraId, opener: u6
 /// store to hold at least the save at `saved`. Whether it came to pass.
 async fn free_by(
     state_dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     saved: Option<i64>,
     deadline: Instant,
 ) -> Result<bool, TakeOverRefusal> {
@@ -489,7 +489,7 @@ async fn free_by(
 /// the save at `saved`.
 async fn free_with(
     state_dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     saved: Option<i64>,
 ) -> Result<bool, TakeOverRefusal> {
     let probed = state_dir.clone();
@@ -508,7 +508,7 @@ async fn free_with(
 
 async fn stored_version(
     state_dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
 ) -> Result<Option<i64>, TakeOverRefusal> {
     read_store(state_dir, move |database| database.write_version(session)).await
 }
@@ -534,7 +534,7 @@ async fn read_store<T: Send + 'static>(
 /// is closed again should no page attach to it in time.
 async fn open_here(
     host: &Arc<dyn AcpConnector>,
-    session: CaudraId,
+    session: SessionId,
     cwd: &str,
 ) -> Result<(), TakeOverRefusal> {
     let (host_input, mut input) = piper::pipe(OPEN_PIPE_BYTES);
@@ -661,7 +661,7 @@ mod windows_tests {
         let server = TestServer::start();
         let token = server.device_token();
         let path = self_path(
-            &TAKE_OVER_PATH.replace("{id}", &SessionRef::from(CaudraId::generate()).to_string()),
+            &TAKE_OVER_PATH.replace("{id}", &SessionRef::from(SessionId::generate()).to_string()),
         );
 
         let reply = server.send(Method::POST, &path, |request| {
@@ -745,7 +745,7 @@ mod tests {
     struct Terminal {
         lets: Lets,
         holder: Mutex<Option<LeaseHolder>>,
-        asked: Mutex<Vec<(CaudraId, u32, ReleaseWhen)>>,
+        asked: Mutex<Vec<(SessionId, u32, ReleaseWhen)>>,
         /// How long the last ask gave the terminal.
         given: Mutex<Option<Duration>>,
         gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
@@ -772,7 +772,7 @@ mod tests {
 
         fn release(
             &self,
-            session: CaudraId,
+            session: SessionId,
             holder: u32,
             when: ReleaseWhen,
             within: Duration,
@@ -815,7 +815,7 @@ mod tests {
     /// being deleted, where it works, nowhere for that one, and the client
     /// that opened it.
     struct OpenHere {
-        id: CaudraId,
+        id: SessionId,
         _lease: Option<SessionLease>,
         cwd: Option<PathBuf>,
         opener: Option<u64>,
@@ -830,7 +830,7 @@ mod tests {
         /// Hears each session it is asked to close for no page having
         /// attached to it, and whether it did. Without it, a page attached
         /// to every session.
-        unclaimed: OnceLock<mpsc::Sender<(CaudraId, bool)>>,
+        unclaimed: OnceLock<mpsc::Sender<(SessionId, bool)>>,
         /// The client each session it opens counts as opened by, as one a
         /// page opened again since would: the one asking, if not set.
         reopened_by: OnceLock<u64>,
@@ -843,7 +843,7 @@ mod tests {
     }
 
     impl Opener {
-        fn holds(&self, session: CaudraId) -> bool {
+        fn holds(&self, session: SessionId) -> bool {
             self.0
                 .open
                 .lock()
@@ -854,7 +854,7 @@ mod tests {
 
         /// Lists `session` as being deleted, without its lease, as the host
         /// does before its delete takes it.
-        fn deleting(&self, session: CaudraId, lease: Option<SessionLease>) {
+        fn deleting(&self, session: SessionId, lease: Option<SessionLease>) {
             self.0.open.lock().unwrap().push(OpenHere {
                 id: session,
                 _lease: lease,
@@ -912,7 +912,7 @@ mod tests {
             Some(HostClaim::new(|_, _| IdleClose::Closed))
         }
 
-        fn close_unclaimed(&self, session: CaudraId, opener: u64) -> bool {
+        fn close_unclaimed(&self, session: SessionId, opener: u64) -> bool {
             let Some(asked) = self.0.unclaimed.get() else {
                 return false;
             };
@@ -971,13 +971,13 @@ mod tests {
     }
 
     /// A server whose one terminal is `terminal`, and a session saved once.
-    fn serve(terminal: &Arc<Terminal>) -> (TestServer, CaudraId) {
+    fn serve(terminal: &Arc<Terminal>) -> (TestServer, SessionId) {
         let (server, session, _) = serve_opening(terminal);
         (server, session)
     }
 
     /// [`serve`], and the server's own host.
-    fn serve_opening(terminal: &Arc<Terminal>) -> (TestServer, CaudraId, Opener) {
+    fn serve_opening(terminal: &Arc<Terminal>) -> (TestServer, SessionId, Opener) {
         serve_with(terminal, projects_of)
     }
 
@@ -985,7 +985,7 @@ mod tests {
     fn serve_with(
         terminal: &Arc<Terminal>,
         projects: impl FnOnce(&StateDir) -> Projects,
-    ) -> (TestServer, CaudraId, Opener) {
+    ) -> (TestServer, SessionId, Opener) {
         let feed = StatusFeed::new(Arc::clone(terminal) as Arc<dyn TerminalSessions>);
         let opener = Opener::default();
         let server =
@@ -997,21 +997,21 @@ mod tests {
 
     /// The terminal holds `session` in a process of its own, whose pid it
     /// answers to.
-    fn hold(server: &TestServer, terminal: &Terminal, session: CaudraId) -> u32 {
+    fn hold(server: &TestServer, terminal: &Terminal, session: SessionId) -> u32 {
         let holder = LeaseHolder::spawn(&server.state_dir, session);
         let pid = holder.named_pid().unwrap();
         *terminal.holder.lock().unwrap() = Some(holder);
         pid
     }
 
-    fn stored(server: &TestServer, session: CaudraId) -> Option<i64> {
+    fn stored(server: &TestServer, session: SessionId) -> Option<i64> {
         SessionDatabase::open_read_only(&server.state_dir)
             .unwrap()
             .write_version(session)
             .unwrap()
     }
 
-    fn take_over(server: &TestServer, token: &str, session: CaudraId, when: &str) -> Reply {
+    fn take_over(server: &TestServer, token: &str, session: SessionId, when: &str) -> Reply {
         let path =
             self_path(&TAKE_OVER_PATH.replace("{id}", &SessionRef::from(session).to_string()));
         server.send(Method::POST, &path, |request| {
@@ -1300,7 +1300,7 @@ mod tests {
         let (server, session, opener) = serve_opening(&terminal);
         let take_overs = TakeOvers::new(Arc::clone(&terminal) as Arc<dyn TerminalSessions>);
         let _under_way: Vec<UnderWay> = (0..MAX_TAKE_OVERS)
-            .map(|_| take_overs.start(CaudraId::generate()).unwrap())
+            .map(|_| take_overs.start(SessionId::generate()).unwrap())
             .collect();
 
         let refused = server.block_on(take_overs.take_over(
@@ -1530,7 +1530,7 @@ mod tests {
         let (server, _) = serve(&terminal);
         let token = server.device_token();
 
-        let reply = take_over(&server, &token, CaudraId::generate(), "idle");
+        let reply = take_over(&server, &token, SessionId::generate(), "idle");
 
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
         assert_eq!(reply.body, UNKNOWN_SESSION);
