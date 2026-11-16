@@ -377,7 +377,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await editor.press("Control+a")
   await page.keyboard.type(DRAFT_AFTER_RESIZE)
   await page.setViewportSize(info.project.name === "desktop" ? { width: 390, height: 844 } : { width: 1440, height: 900 })
-  if (!phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+  if (!phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
   await expect(editor).toContainText(DRAFT_AFTER_RESIZE)
   await page.setViewportSize(info.project.name === "desktop" ? { width: 1440, height: 900 } : { width: 390, height: 844 })
   await expect(editor).toContainText(DRAFT_AFTER_RESIZE)

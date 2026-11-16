@@ -226,7 +226,7 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   }
   await choose("b.ts", "Reveal in Files")
   await expect(tree.getByRole("treeitem", { name: "b.ts", exact: true })).toHaveAttribute("tabindex", "0")
-  if (phone) await page.getByRole("button", { name: "Chat", exact: true }).click()
+  if (phone) await page.getByRole("button", { name: "Tabs", exact: true }).click()
 
   if (!phone) {
     const box = (await fileTab("c.ts").boundingBox())!

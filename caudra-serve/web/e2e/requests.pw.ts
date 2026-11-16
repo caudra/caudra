@@ -74,7 +74,7 @@ test("an idle page asks the server nothing it is told", async ({ page }, info) =
 
   await page.goto(`${session}?panel=files`)
   await expect(page.getByRole("tree", { name: "Worktree files" })).toBeVisible()
-  if (phone) await workspace.getByRole("button", { name: "Chat", exact: true }).click()
+  if (phone) await workspace.getByRole("button", { name: "Tabs", exact: true }).click()
   else await page.getByRole("button", { name: "Close right panel", exact: true }).click()
   await expect(page.getByRole("tree", { name: "Worktree files" })).toHaveCount(0)
   await page.getByRole("button", { name: "New tab", exact: true }).click()

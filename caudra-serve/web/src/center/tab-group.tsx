@@ -533,7 +533,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   return (
     <section
       ref={section}
-      aria-label={group !== null && panes.length > 1 ? `Pane ${index + 1}` : "Tabs"}
+      aria-label={group !== null && panes.length > 1 ? `Pane ${index + 1}` : "Open tabs"}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       data-testid="center-pane"
     >

@@ -71,7 +71,7 @@ test("a wide screen has no top bar: the sidebar holds the page's buttons and col
   await expect.poll(async () => Math.abs((await width()) - open)).toBeLessThan(WIDTH_SLACK_PX)
   await expect(search).toBeVisible()
 
-  const tabs = page.getByRole("region", { name: "Tabs", exact: true })
+  const tabs = page.getByRole("region", { name: "Open tabs", exact: true })
   await tabs.getByRole("button", { name: "Open right panel", exact: true }).click()
   await expect(page.getByRole("region", { name: "Workspace panel", exact: true })).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-layout.png`), animations: "disabled" })

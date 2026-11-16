@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ComponentProps, type RefObject } from "react"
-import { BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, ViewIcon, XIcon } from "lucide-react"
+import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, ViewIcon, XIcon } from "lucide-react"
 import { usePanelRef } from "react-resizable-panels"
 
 import { CenterArea } from "@/center/center-area"
@@ -27,7 +27,7 @@ const PreviewPanel = lazy(() => import("@/media/preview-panel"))
 const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
 const DocsPanel = lazy(() => import("@/docs/panel"))
 export const PANELS = {
-  chat: { label: "Chat", icon: MessageSquareIcon },
+  chat: { label: "Tabs", icon: AppWindowIcon },
   files: { label: "Files", icon: FileIcon },
   changes: { label: "Changes", icon: GitBranchIcon },
   preview: { label: "Preview", icon: ViewIcon },

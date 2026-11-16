@@ -143,7 +143,7 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await expect(kept).toContainText(EDITED)
     await kept.getByRole("button", { name: MOVE_TO_COMPOSER, exact: true }).click()
     await expect(kept).toHaveCount(0)
-    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
     await expect(page.getByTestId("prompt")).toHaveValue([SECOND, EDITED].join(RETURNED_SEPARATOR))
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     expect(errors).toEqual([])

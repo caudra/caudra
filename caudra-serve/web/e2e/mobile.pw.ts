@@ -224,7 +224,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await expect.soft(page.getByTestId("center-pane").getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot("changes")
-  if (phoneLayout) await tabs.getByRole("button", { name: "Chat", exact: true }).click()
+  if (phoneLayout) await tabs.getByRole("button", { name: "Tabs", exact: true }).click()
   const newTab = page.getByRole("button", { name: "New tab", exact: true })
   await newTab.click()
   await page.getByTestId("new-browser-tab").click()
@@ -291,7 +291,7 @@ test("the phone layout ends at 1024 px", async ({ page }, info) => {
   await expect(panel.getByText("Loading workbench…")).toHaveCount(0)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot(`${PHONE_LAYOUT_PX - 1}-files`)
-  await bottomBar.getByRole("button", { name: "Chat", exact: true }).click()
+  await bottomBar.getByRole("button", { name: "Tabs", exact: true }).click()
 
   await page.setViewportSize({ width: PHONE_LAYOUT_PX, height: LANDSCAPE_TABLET_HEIGHT })
   await expect(bottomBar).toHaveCount(0)
