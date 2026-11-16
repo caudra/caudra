@@ -187,6 +187,16 @@ function previewTarget(call: ToolCallState): string | null {
   return preview && !("deferred" in preview) ? preview.preview : null
 }
 
+/** The command a call runs, else what the model has written of it so far. */
+export function shownCommand(call: Pick<ToolCallState, "rawInput" | "structured" | "toolName">): string | null {
+  const command = commandOf(call.rawInput)
+  if (command !== null) return command
+  const { structured } = call
+  const preview = structured?.preview
+  if (!preview || "deferred" in preview || toolEntry(structured.card?.family, call.toolName).drafts !== "command") return null
+  return preview.body
+}
+
 /** Whether `text` only names the tool, whole or by some of its words, as a
  * replay titles `guarded_mock` "mock". */
 function namesTool(text: string, toolName: string | null): boolean {

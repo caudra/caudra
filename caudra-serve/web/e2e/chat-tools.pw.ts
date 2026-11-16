@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS } from "./model"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
@@ -22,17 +22,21 @@ const SHOW_RAW = "Show raw"
 const LOAD_FULL = "Load full output"
 const NOT_APPLIED = "Not applied"
 
+/** The command block of the call the scripted model streams. */
+const DRAFTED_CODE = '[data-row-key*="tool:fixture-"] [data-testid="code-block"] code'
+
 interface ToolsWindow extends Window {
   toolSocket: WebSocket
   deferredText: string
+  draftedTexts: string[]
 }
 
 const fixture = (family: string) => JSON.parse(readFileSync(new URL(`body-${family}.json`, FIXTURES), "utf8"))
 const lines = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => `test case ${from + index} ... ok`).join("\n") + "\n"
 
-/** Opens a session whose turn holds, so what the page is sent next lands in a running turn. Requests
- * for the output of a deferred call are answered here, from `deferredText`, a page at a time. */
-async function start(page: Page) {
+/** Opens a new session in the test project. Requests for the output of a deferred call are answered
+ * here, from `deferredText`, a page at a time. */
+async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   await page.addInitScript((prefix) => {
     const NativeSocket = WebSocket
     window.WebSocket = class extends NativeSocket {
@@ -58,6 +62,12 @@ async function start(page: Page) {
   if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
+  return runtime
+}
+
+/** Opens a session whose turn holds, so what the page is sent next lands in a running turn. */
+async function start(page: Page) {
+  await openSession(page)
   await page.getByTestId("prompt").fill(HOLD_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
@@ -140,6 +150,31 @@ test("a running shell keeps its place while it prints and when it settles", asyn
   expect(Math.abs((await top(below)) - settled)).toBeLessThan(SLOP_PX)
   await expect(shell.locator('[data-testid="tool-window"][data-live]')).toHaveCount(0)
   await page.getByTestId("stop").click()
+})
+
+test("a shell command grows as the model writes it and never loses what it showed", async ({ page }) => {
+  const runtime = await openSession(page)
+  await page.evaluate((selector) => {
+    const seen: string[] = []
+    ;(window as unknown as ToolsWindow).draftedTexts = seen
+    new MutationObserver(() => {
+      const text = document.querySelector(selector)?.textContent
+      if (text && text !== seen.at(-1)) seen.push(text)
+    }).observe(document.body, { subtree: true, childList: true, characterData: true })
+  }, DRAFTED_CODE)
+  await page.getByTestId("prompt").fill(DRAFT_PROMPT)
+  await page.getByTestId("send").click()
+  const command = page.locator(DRAFTED_CODE)
+
+  for (const [at, shown] of DRAFT_SHOWN.entries()) {
+    if (at > 0) await page.request.post(`${runtime.modelOrigin}/release`)
+    await expect(command).toHaveText(shown, { timeout: 15000 })
+  }
+  await expect(page.getByText(DRAFT_REPLY, { exact: true })).toBeVisible({ timeout: 15000 })
+
+  const seen = await page.evaluate(() => (window as unknown as ToolsWindow).draftedTexts)
+  expect(seen.at(-1)).toBe(DRAFT_COMMAND)
+  for (const [at, text] of seen.slice(1).entries()) expect(text.startsWith(seen[at]!)).toBe(true)
 })
 
 test("a shell that ends a followed timeline keeps its place when it settles shorter", async ({ page }) => {

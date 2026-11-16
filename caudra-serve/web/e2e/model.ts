@@ -1,10 +1,14 @@
+/** A call whose arguments stream in two halves, or as `parts` of their JSON,
+ * each sent only once the spec releases it. */
+type ScriptedCall = { name: string } & ({ arguments: Record<string, unknown> } | { parts: string[] })
+
 export interface ScriptedTurn {
   hold?: boolean
   text?: string
   thinking?: string
-  tool?: { name: string; arguments: Record<string, unknown> }
+  tool?: ScriptedCall
   /** Calls made together in one response, in place of `tool`. */
-  tools?: { name: string; arguments: Record<string, unknown> }[]
+  tools?: ScriptedCall[]
 }
 
 export interface Scenario {
@@ -116,6 +120,16 @@ export const W8D_REPLY = "Both changed files are written."
 export const W8D_FILES = { "w8d/notes/first.md": "# First\n\nWritten by the scripted turn.\n", "w8d/second.ts": "export const second = 2\n" }
 export const W8D_SHELL_PROMPT = "Run the shell command for the may-miss check."
 export const W8D_SHELL_REPLY = "The shell command ran."
+export const DRAFT_PROMPT = "Write the shell command a part at a time."
+export const DRAFT_REPLY = "The command written a part at a time ran."
+export const DRAFT_COMMAND = 'echo "alpha" && echo "beta gamma"'
+/** Where the model splits `DRAFT_COMMAND`'s arguments as it streams them: the
+ * first two parts end on the `\` of an escaped quote, the fourth starts with one. */
+const DRAFT_CUTS = [18, 25, 35, 45]
+const DRAFT_ARGUMENTS = JSON.stringify({ command: DRAFT_COMMAND })
+const DRAFT_PARTS = [0, ...DRAFT_CUTS].map((from, at) => DRAFT_ARGUMENTS.slice(from, DRAFT_CUTS[at]))
+/** What the card shows of the command once each of its parts arrived. */
+export const DRAFT_SHOWN = ["echo ", 'echo "alpha', 'echo "alpha" && echo ', 'echo "alpha" && echo "beta gam', DRAFT_COMMAND]
 export const BTW_QUESTION = "Which files did the scripted turn write?"
 export const BTW_THINKING = "The conversation names the two files."
 export const BTW_ANSWER = "It wrote the notes file and the second module."
@@ -252,6 +266,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: W8D_REPLY },
   ] },
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
+  { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
   { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
@@ -353,15 +368,23 @@ export function scriptedModel(record: (entry: unknown) => void) {
           send({ role: "assistant" })
           if (turn.thinking) send({ reasoning_content: turn.thinking })
           for (const word of turn.text?.match(/\S+\s*/g) ?? []) send({ content: word })
-          if (turn.hold) await new Promise<void>((resolve) => {
+          const released = () => new Promise<void>((resolve) => {
             const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }
             held.add(release)
             request.signal.addEventListener("abort", release, { once: true })
           })
+          if (turn.hold) await released()
           const calls = turn.tools ?? (turn.tool ? [turn.tool] : [])
           const order = ++requests
           for (const [index, call] of calls.entries()) {
             send({ tool_calls: [{ index, id: `fixture-${order}-${index}`, type: "function", function: { name: call.name, arguments: "" } }] })
+            if ("parts" in call) {
+              for (const [at, part] of call.parts.entries()) {
+                if (at > 0) await released()
+                send({ tool_calls: [{ index, function: { arguments: part } }] })
+              }
+              continue
+            }
             const args = [...slots].reduce((filled, [slot, value]) => filled.replaceAll(slot, value), JSON.stringify(call.arguments))
             const middle = Math.floor(args.length / 2)
             for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index, function: { arguments: part } }] })

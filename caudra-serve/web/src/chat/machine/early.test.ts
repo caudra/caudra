@@ -216,9 +216,10 @@ describe("an early call, told update by update as the server sends it", () => {
   const OLD_COMMAND = "cargo clippy"
   const NEW_COMMAND = "cargo clippy --fix"
   const startedWith = wire("in_progress", { stage: null, provenance: "early" }, "tool_call_update", { title: "", rawInput: { command: OLD_COMMAND } })
+  const startedAgain = wire("in_progress", { stage: null, provenance: "early" }, "tool_call_update", { title: "" })
 
   test.each<[string, ToolUpdate[], string]>([
-    ["announced first, before the retry previews anything", [drafted, previewed(OLD_COMMAND), startedWith, resetMidFlight, earlyAgain], OLD_COMMAND],
+    ["the retry drafts and previews it before it starts", [drafted, previewed(OLD_COMMAND), startedWith, resetMidFlight, clearedDraft, previewed(NEW_COMMAND), startedAgain], NEW_COMMAND],
     ["announced first, once the retry previews its command", [drafted, previewed(OLD_COMMAND), startedWith, resetMidFlight, earlyAgain, previewed(NEW_COMMAND)], NEW_COMMAND],
     ["announced only after the retry", [previewed(OLD_COMMAND), startedWith, resetMidFlight, earlyAgain, previewed(NEW_COMMAND), announced], NEW_COMMAND],
   ])("a call started early again with an empty title keeps a target when %s", (_name, updates, target) => {
