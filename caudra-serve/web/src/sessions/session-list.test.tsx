@@ -29,7 +29,7 @@ import {
 } from "@/sessions/session-list"
 import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
-import { ARCHIVE, ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE, RENAME_KEY } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
@@ -112,6 +112,7 @@ const mounted: Root[] = []
 
 afterEach(() => {
   jest.useRealTimers()
+  localStorage.clear()
   for (const root of mounted.splice(0)) {
     act(() => root.unmount())
   }
@@ -251,7 +252,7 @@ const statusOf = (session: string, state: SessionStatus["state"], more = 0, shel
   shells,
 })
 const sectionsOf = (container: HTMLElement) =>
-  [...container.querySelectorAll("[data-section]")].map((section) => [
+  [...container.querySelectorAll('[data-testid="sessions"] [data-section]')].map((section) => [
     section.getAttribute("data-section"),
     [...section.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id")),
   ])
@@ -277,6 +278,110 @@ test("what needs the user lists first, pins keep their place while they work, an
     ["working", ["busy"]],
     ["recent", ["idle"]],
   ])
+  expect(container.querySelector('[data-section="needs"] summary')).toBeNull()
+  expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
+})
+
+const shelfOf = (container: HTMLElement, name: string) =>
+  container.querySelector<HTMLDetailsElement>(`details[data-section="${name}"]`)!
+
+/** Folds or opens `shelf` as a click on its heading does. */
+function setOpen(shelf: HTMLDetailsElement, open: boolean) {
+  act(() => {
+    shelf.open = open
+    shelf.dispatchEvent(new Event("toggle"))
+  })
+}
+
+/** An idle pinned session, an idle unpinned one, and one that waits on the user. */
+async function threeSections() {
+  const rows = [listedIn("asks", APP), { ...listedIn("pin", APP), pinned: true }, listedIn("idle", APP)]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { asks: statusOf("asks", { blocked: "permission" }) } })
+  return store
+}
+
+test.each([
+  ["pinned", "recent"],
+  ["recent", "pinned"],
+])("the %s section folds and stays folded as the user left it, apart from the %s section", async (name, other) => {
+  const store = await threeSections()
+  const first = mount(store, <SessionList />)
+  expect(shelfOf(first, name).open).toBe(true)
+
+  setOpen(shelfOf(first, name), false)
+
+  const again = mount(store, <SessionList />)
+  expect(shelfOf(again, name).open).toBe(false)
+  expect(shelfOf(again, other).open).toBe(true)
+})
+
+test("the archived section starts folded, lists its sessions only once opened, and stays open as the user left it", async () => {
+  const archived = { ...listedIn("old", APP), archivedAt: 1 }
+  const listSessions = mock(async (_cursor?: string, only?: boolean) => onePage(only ? [archived] : NEWEST_FIRST))
+  const { store } = sessionsStore(heldAnswer, listSessions)
+  await store.getState().refreshSessions()
+  const first = mount(store, <SessionList />)
+  expect(shelfOf(first, "archived").open).toBe(false)
+  expect(listSessions.mock.calls.some(([, only]) => only)).toBe(false)
+
+  setOpen(shelfOf(first, "archived"), true)
+
+  expect(await loaded(first, `details[data-section="archived"] ${SESSION_ROW}[data-session-id="old"]`)).not.toBeNull()
+  expect(shelfOf(mount(store, <SessionList />), "archived").open).toBe(true)
+})
+
+test.each(["pinned", "recent"])("switching to a session in the folded %s section opens it", async (name) => {
+  const store = await threeSections()
+  const container = mount(store, <SessionList />)
+  setOpen(shelfOf(container, name), false)
+
+  act(() => store.setState({ activeSessionId: name === "pinned" ? "pin" : "idle" }))
+
+  expect(shelfOf(container, name).open).toBe(true)
+})
+
+test("arrow keys and Shift skip the rows of a folded section", async () => {
+  const store = await threeSections()
+  const container = mount(store, <SessionList />)
+  const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  setOpen(shelfOf(container, "pinned"), false)
+  row("asks").focus()
+
+  press(row("asks"), "ArrowDown")
+  expect(document.activeElement).toBe(row("idle"))
+
+  clickWith(row("asks"), { ctrlKey: true })
+  clickWith(row("idle"), { shiftKey: true })
+  expect(container.querySelector('[data-testid="selection"]')?.textContent).toContain(selectedLabel(2))
+})
+
+test("a session dropped on the folded pinned section's heading moves to the end of the pins, and the section opens", async () => {
+  const store = await threeSections()
+  const reorderPin = mock(async (_id: string, _before: string | null) => undefined)
+  store.setState({ reorderPin })
+  const container = mount(store, <SessionList />)
+  const shelf = shelfOf(container, "pinned")
+  setOpen(shelf, false)
+  const drop = new Event("drop", { bubbles: true, cancelable: true })
+  Object.defineProperty(drop, "dataTransfer", { value: { types: [PIN_DRAG_TYPE], getData: () => "pin" } })
+
+  act(() => void shelf.querySelector("summary")!.dispatchEvent(drop))
+
+  expect(reorderPin.mock.calls).toEqual([["pin", null]])
+  expect(shelf.open).toBe(true)
+})
+
+test("Show more folds away with the recent section", async () => {
+  const { answer } = groupedUnderApp(PAST_A_PAGE)
+  const { store } = sessionsStore(answer, async () => onePage([]))
+  store.setState({ group: APP_GROUP })
+  await store.getState().refreshSessions()
+
+  const container = mount(store, <SessionList />)
+
+  expect(container.querySelector(SHOW_MORE_BUTTON)?.closest("details")).toBe(shelfOf(container, "recent"))
 })
 
 test("the working shelf stays folded as the user left it", async () => {

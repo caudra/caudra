@@ -204,7 +204,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await action(first, "Unarchive")
   await expect(pins.filter({ hasText: title })).toBeVisible()
   const list = page.locator('[data-sidebar="content"]').filter({ visible: true })
-  const heading = page.locator('[data-section="pinned"] h3')
+  const heading = page.locator('[data-section="pinned"] summary')
   const box = async (locator: Locator) => (await locator.boundingBox())!
   await list.evaluate((element) => {
     element.style.flex = "none"
