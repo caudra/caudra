@@ -5,6 +5,7 @@ import { promisify } from "node:util"
 
 import { releaseNotesPlace } from "../src/docs/address"
 import { openSettings } from "./settings"
+import { appAction } from "./menus"
 
 const exec = promisify(execFile)
 const SECTION = "Web server › Devices"
@@ -29,7 +30,7 @@ async function startSession(page: Page) {
 test("the palette finds a docs section, the reader follows a docs link, Back returns, and the panel reopens where reading left off", async ({ page }) => {
   await startSession(page)
 
-  await page.getByRole("button", { name: "Search everything", exact: true }).click()
+  await appAction(page, "Search everything")
   await page.getByRole("combobox", { name: "Search everything" }).fill("devices")
   await page.getByRole("group", { name: "Docs", exact: true }).getByRole("option", { name: SECTION }).click()
   const reader = page.getByTestId("docs-reader")

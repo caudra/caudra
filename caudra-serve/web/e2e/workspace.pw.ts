@@ -152,7 +152,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeFocused()
   await hideSidebarSheet(page)
   await page.getByTestId("prompt").fill("")
-  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await page.keyboard.press("?")
   await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
   await page.keyboard.press("Escape")
@@ -169,7 +170,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     expect(composer.y + composer.height).toBeLessThan(500)
   }
   const firstSession = new URL(page.url()).pathname
-  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await page.keyboard.press("Control+n")
   await expect(page.getByRole("dialog", { name: "New", exact: true }).getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Escape")

@@ -559,7 +559,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
         }}
       >
         {edges && <edges.Start />}
-        <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-0 flex-1" data-testid="main-tabs">
+        <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-1/3 flex-1" data-testid="main-tabs">
           {pinnedCount > 0 && (
             <div
               ref={pinnedList}
@@ -573,7 +573,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
             {tabs.slice(pinnedCount).map((id, position) => tabButton(id, pinnedCount + position))}
           </div>
         </div>
-        {shown !== undefined && <FileTabTools id={shown} />}
+        {shown !== undefined && <div className="no-scrollbar flex min-w-0 overflow-x-auto"><FileTabTools id={shown} /></div>}
         <NewTabMenu group={ownGroup} />
         {shown !== undefined && (
           <DropdownMenu>

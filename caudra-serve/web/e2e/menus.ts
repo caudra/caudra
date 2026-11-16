@@ -1,11 +1,13 @@
-import type { Page } from "@playwright/test"
+import { expect, type Page } from "@playwright/test"
 
 import { APP_MENU, SESSION_MENU } from "../src/lib/menu-labels"
 
 /** Clicks the page's button `name`, which a phone keeps in its menu at the end of the tab bar. */
 export async function appAction(page: Page, name: string) {
   const menu = page.getByRole("button", { name: APP_MENU, exact: true }).filter({ visible: true })
-  if (await menu.count() === 0) return page.getByRole("button", { name, exact: true }).filter({ visible: true }).click()
+  const button = page.getByRole("button", { name, exact: true }).filter({ visible: true })
+  await expect(menu.or(button).first()).toBeVisible()
+  if (await menu.count() === 0) return button.click()
   await menu.click()
   await page.getByRole("menuitem", { name, exact: true }).click()
 }

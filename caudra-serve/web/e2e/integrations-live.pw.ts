@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
+import { appAction } from "./menus"
 
 /** The private repository the live run writes to, `owner/name`. Unset, the spec skips. */
 const LIVE_REPO = process.env.CAUDRA_E2E_GITHUB_LIVE_REPO
@@ -399,7 +400,7 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
     })
 
     await liveStep("Find and open the run PR in Pull requests", async () => {
-      await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+      await appAction(page, "Search everything")
       const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
       await palette.getByRole("combobox").fill(">Pull requests")
       await palette.getByRole("option", { name: "Pull requests", exact: true }).click()

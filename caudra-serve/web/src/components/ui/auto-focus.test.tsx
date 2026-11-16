@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { ListPicker } from "@/components/list-picker"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -11,6 +12,7 @@ import { COARSE_POINTER } from "@/lib/soft-keyboard"
 
 const SOURCES = new URL("../..", import.meta.url).pathname
 const FIELD_LABEL = "Name"
+const PICKED = "Second"
 /** A raw field that takes the focus as it mounts, outside the shared components that keep the keyboard down. */
 const RAW_AUTO_FOCUS = /<(input|textarea)\b[^<]*?\bautoFocus\b/
 /** Raw fields allowed to raise the keyboard as they mount, and why. */
@@ -84,4 +86,14 @@ test("no raw field raises the keyboard as it mounts, except where a tap asked fo
     .filter((file) => !file.endsWith(".test.tsx") && !file.startsWith("components/ui/"))
     .filter((file) => RAW_AUTO_FOCUS.test(readFileSync(`${SOURCES}${file}`, "utf8")))
   expect(raising.sort()).toEqual(Object.keys(RAISES_KEYBOARD).sort())
+})
+
+test("a picker opened with a finger still takes the arrow keys and Enter from a keyboard", () => {
+  const picked: string[] = []
+  const pick = (label: string) => ({ key: label, label, pick: () => picked.push(label) })
+  mount(<ListPicker title="New" description="Open a tab." label={FIELD_LABEL} items={[pick("First"), pick(PICKED)]} close={() => undefined} />)
+  const dialog = document.activeElement!
+  expect(dialog.getAttribute("role")).toBe("dialog")
+  for (const key of ["ArrowDown", "Enter"]) act(() => { dialog.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })) })
+  expect(picked).toEqual([PICKED])
 })

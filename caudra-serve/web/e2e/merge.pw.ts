@@ -76,6 +76,7 @@ test("the merge editor accepts incoming, current and a hand edit, completes the 
   await expect(conflict("Result", 2)).toContainText("Accepted Current")
 
   await page.getByRole("button", { name: "Next conflict", exact: true }).click()
+  if (info.project.use.hasTouch) await page.getByRole("region", { name: "Result", exact: true }).getByRole("textbox").focus()
   await page.keyboard.press("End")
   await page.keyboard.type(TYPED)
   await expect(remaining).toHaveText("No conflicts remaining")

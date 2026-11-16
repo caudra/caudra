@@ -133,7 +133,8 @@ test("the server names the language of long text whose start gives none away", a
 
 test("Alt+N opens the New picker, and closing an untitled file with text asks to save it", async ({ page }, info) => {
   await startIn(page, `new-file-close-${info.project.name}`)
-  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await page.keyboard.press("Alt+n")
   const picker = page.getByRole("dialog", { name: "New", exact: true })
   await expect(picker.getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")

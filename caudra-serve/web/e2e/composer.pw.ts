@@ -513,7 +513,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   )
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click()
   await expect(input).toHaveValue(imagePrompt)
-  await expect(input).toBeFocused()
+  await (info.project.use.hasTouch ? expect(input).not : expect(input)).toBeFocused()
   await expect(page.getByTestId("attachment-chip")).toContainText("Image")
   await expect(second.getByText(QUEUE_SECOND_REPLY, { exact: true })).not.toBeVisible()
   await expect(second.getByText(IMAGE_REPLY, { exact: true })).not.toBeVisible()
