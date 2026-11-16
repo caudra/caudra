@@ -12,7 +12,7 @@ use caudra_storage::sessions::PermissionMode;
 use crate::claims::resolved_holder;
 use crate::errors::{being_removed, internal, invalid_params, invalid_request, not_served};
 use crate::lifecycle::{StartContext, requested_model, require_credentials};
-use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only};
+use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only, listed_title};
 use crate::methods;
 use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Server, SessionSlot};
@@ -82,7 +82,7 @@ impl Server {
     }
 
     /// The sessions the host shows, as the connection asking, keeping task guidance queues or
-    /// not by `task_queue`, is offered them.
+    /// not by `task_queue`, is offered them, each named as its clients were last told.
     pub(crate) fn list_served(
         &self,
         request: &ListSessionsRequest,
@@ -108,8 +108,11 @@ impl Server {
                 {
                     return None;
                 }
+                let told = state.outbound.told_info().unwrap_or_default();
                 Some(
                     SessionInfo::new(id.clone(), state.cwd.clone())
+                        .title(listed_title(told.title.value().map_or("", String::as_str)))
+                        .updated_at(told.updated_at.take())
                         .meta(methods::session_meta(state, None, task_queue)),
                 )
             })

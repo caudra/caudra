@@ -7,7 +7,7 @@ import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
 import { RailCard } from "@/sessions/rail-card"
-import { Glyph, middleClickOpens } from "@/sessions/session-row"
+import { Glyph, middleClickOpens, useSessionLabel } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { shellsLabel, subagentsLabel, useShells, useSubagents } from "@/status/session-status"
 import { useApp } from "@/store"
@@ -42,7 +42,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const active = useApp((state) => state.activeSessionId === session.id)
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
-  const label = markerLabel(session.title || session.name, pill, subagents, shells)
+  const label = markerLabel(useSessionLabel(session), pill, subagents, shells)
   const [card, setCard] = useState(false)
   return (
     <SidebarMenuItem>

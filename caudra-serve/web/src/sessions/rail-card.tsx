@@ -8,7 +8,7 @@ import { TaskLink } from "@/orchestration/task-link"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, type Attention } from "@/sessions/organization"
-import { TONES } from "@/sessions/session-row"
+import { TONES, useSessionLabel } from "@/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "@/status/session-status"
 import { Gauge } from "@/status/strip"
 import { projectsOf, useApp } from "@/store"
@@ -36,10 +36,11 @@ export function RailCard({ session, pill }: { session: ListedSession; pill: Atte
   const shells = status?.shells ?? 0
   const done = plan?.filter((entry) => entry.status === "completed").length ?? 0
   const updated = session.updatedAt && age(session.updatedAt, now)
+  const title = useSessionLabel(session)
   return (
     <div className="flex flex-col gap-1.5 text-xs" data-testid="rail-card">
       <p className="flex items-baseline gap-2">
-        <span className="min-w-0 flex-1 font-medium break-words">{session.title || session.name}</span>
+        <span className="min-w-0 flex-1 font-medium break-words">{title}</span>
         {pill && <span className={cn("shrink-0", TONES[pill])}>{ATTENTION_LABELS[pill]}</span>}
       </p>
       {status?.stopping && <p className="text-muted-foreground">{STOPPING}</p>}

@@ -1418,6 +1418,11 @@ impl Outbound {
         }
     }
 
+    /// The latest [`Self::session_info`] update kept for connections that attach later.
+    pub(crate) fn told_info(&self) -> Option<SessionInfoUpdate> {
+        locked(&self.0).info.as_ref().map(|(_, info)| info.clone())
+    }
+
     fn send_of_run(
         &self,
         sid: &SessionId,

@@ -23,7 +23,7 @@ import { useNow } from "@/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
-import type { ListedSession } from "@/sessions/api"
+import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
 import { SelectionContext } from "@/sessions/selection"
 import {
@@ -139,6 +139,7 @@ function focusNeighbour(row: HTMLElement) {
 export function ArchiveButton({ session }: { session: ListedSession }) {
   const archive = useArchive(session)
   const touch = useTouchTargets()
+  const label = useSessionLabel(session)
   if (touch || archive === null) {
     return null
   }
@@ -147,7 +148,7 @@ export function ArchiveButton({ session }: { session: ListedSession }) {
       variant="ghost"
       size="icon"
       title={ARCHIVE}
-      aria-label={`${ARCHIVE} ${session.title || session.name}`}
+      aria-label={`${ARCHIVE} ${label}`}
       className={cn(OVER_ROW, "right-8")}
       onClick={archive}
       data-testid="archive-session"
@@ -178,6 +179,12 @@ function RowCount({
       <span className="sr-only">{words(count)}</span>
     </span>
   )
+}
+
+/** What the sidebar calls `session`, as {@link sessionLabel} names it. */
+export function useSessionLabel(session: ListedSession): string {
+  const openTitle = useApp((state) => state.sessions[session.id]?.title)
+  return sessionLabel(session, openTitle)
 }
 
 /** The subagents and shells of the open session; any other row only counts its own. */
@@ -221,7 +228,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
     setMenu(true)
   }
   const press = useLongPress(showMenu)
-  const title = session.title || session.name
+  const title = useSessionLabel(session)
   const word = stopping
     ? STOPPING
     : pill

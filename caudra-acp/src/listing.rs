@@ -4,7 +4,7 @@ use agent_client_protocol_schema::v1::{
     Error as AcpError, ListSessionsRequest, ListSessionsResponse, Meta, SessionId, SessionInfo,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     ListingKey, SessionDatabase, SessionListing, SessionPreview, private_sessions,
 };
@@ -19,7 +19,9 @@ const PAGE_SIZE: usize = 100;
 pub(crate) const RELATIVE_CWD: &str = "cwd must be an absolute path";
 pub(crate) const INVALID_CURSOR: &str = "cursor was not issued by session/list";
 const ARCHIVED_NOT_BOOLEAN: &str = "_meta.caudra.archived must be true or false";
-const UNTITLED: &str = "Untitled session";
+pub(crate) const UNTITLED: &str = "Untitled session";
+pub(crate) const META_FIRST_PROMPT: &str = "firstPrompt";
+const META_LAST_PROMPT: &str = "lastPrompt";
 /// Asks a listing for the archived sessions alone.
 const META_ARCHIVED: &str = "archived";
 
@@ -77,23 +79,15 @@ pub(crate) fn list_sessions(
 /// A session as listed. A history that cannot be read previews nothing
 /// rather than failing the page.
 fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo {
-    let preview = database.session_preview(row.id).unwrap_or_else(|error| {
-        warn!(session = %row.id, %error, "session/list could not preview a session");
-        SessionPreview::default()
-    });
-    let title = if row.title.trim().is_empty() {
-        UNTITLED.to_owned()
-    } else {
-        row.title
-    };
+    let preview = previewed(database, row.id);
     let updated_at = rfc3339(row.updated_at);
     let pin_order = row.arrangement.pin_order;
     let meta = Meta::from_iter([(
         META_NAMESPACE.to_owned(),
         json!({
             "model": row.model,
-            "firstPrompt": preview.first_prompt,
-            "lastPrompt": preview.last_prompt,
+            META_FIRST_PROMPT: preview.first_prompt,
+            META_LAST_PROMPT: preview.last_prompt,
             "pinned": pin_order.is_some(),
             "pinOrder": pin_order,
             "archivedAt": row.arrangement.archived_at.and_then(rfc3339),
@@ -103,9 +97,54 @@ fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo 
         SessionId::from(SessionRef::from(row.id).to_string()),
         row.cwd,
     )
-    .title(title)
+    .title(listed_title(&row.title))
     .updated_at(updated_at)
     .meta(meta)
+}
+
+/// The title a listing shows for a session named `title`.
+pub(crate) fn listed_title(title: &str) -> String {
+    match title.trim() {
+        "" => UNTITLED.to_owned(),
+        _ => title.to_owned(),
+    }
+}
+
+fn previewed(database: &SessionDatabase, id: CaudraId) -> SessionPreview {
+    database.session_preview(id).unwrap_or_else(|error| {
+        warn!(session = %id, %error, "session/list could not preview a session");
+        SessionPreview::default()
+    })
+}
+
+/// `listed` with each session's first and last prompt as storage holds them. Storage that
+/// cannot be read at once, without waiting on a lock or a writer, previews nothing rather than
+/// failing the listing.
+pub(crate) fn with_prompts(
+    storage: &StateDir,
+    mut listed: ListSessionsResponse,
+) -> ListSessionsResponse {
+    let database = match SessionDatabase::open_read_only_nonblocking(storage) {
+        Ok(database) => database,
+        Err(error) => {
+            warn!(%error, "session/list could not preview the served sessions");
+            return listed;
+        }
+    };
+    for session in &mut listed.sessions {
+        let Ok(id) = session.session_id.0.parse::<SessionRef>() else {
+            continue;
+        };
+        let preview = previewed(&database, id.id());
+        let caudra = session
+            .meta
+            .get_or_insert_default()
+            .entry(META_NAMESPACE)
+            .or_insert_with(|| json!({}));
+        caudra[META_FIRST_PROMPT] = json!(preview.first_prompt);
+        caudra[META_LAST_PROMPT] = json!(preview.last_prompt);
+    }
+    listed
 }
 
 /// A stored Unix-seconds timestamp as ACP spells one.

@@ -15,6 +15,7 @@ import {
   OpenSubagents,
   PIN_DRAG_TYPE,
   SESSION_ARCHIVED,
+  useSessionLabel,
 } from "@/sessions/session-row"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
@@ -65,7 +66,7 @@ export default function SessionActions({
       actionFailed
     )
   }
-  const title = session.title || session.name
+  const title = useSessionLabel(session)
   const href = `/sessions/${encodeURIComponent(session.id)}`
   return (
     <DropdownMenu.Root open={menu} onOpenChange={setMenu}>

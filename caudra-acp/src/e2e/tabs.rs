@@ -11,6 +11,7 @@ use caudra_agent::StoredSession;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::session::control::{ControlReply, ModeModel, SessionCommand};
 use caudra_providers::model::Model;
+use caudra_providers::{Message, expand_message};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
@@ -29,6 +30,7 @@ use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
 use crate::fork::NO_HANDOFF;
 use crate::lifecycle::{STOP_WITHIN, StartStep};
+use crate::listing::{META_FIRST_PROMPT, UNTITLED};
 use crate::methods::{MODE_BUILD, MODE_PLAN};
 use crate::outbound::{TURN_ENDED_METHOD, TURN_STARTED_METHOD};
 use crate::owner::NativeAttachment;
@@ -72,6 +74,7 @@ const TAB_TURN_TOLD: &str =
 const TAB_TURN_REPLAYED: &str =
     "a client loading mid-turn is told of the turn the tab leads as one attached all along is";
 const STEER_JOINED: &str = "a client's steer joins the turn the tab leads";
+const TAB_TITLE: &str = "Renaming foo in a tab";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
 const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
@@ -242,6 +245,44 @@ fn closing_a_tab_stops_its_slot_so_it_opens_again() {
 
         assert!(reopened.is_ok(), "{REOPENED}: {:?}", reopened.err());
         assert!(!leased_again, "{NOT_RELEASED}");
+    });
+}
+
+/// A host serving tabs lists a published session by the name it was restored with, beside the
+/// prompt it opened with, as a host listing stored sessions does.
+#[test_case(TAB_TITLE, TAB_TITLE, true ; "titled")]
+#[test_case(" ", UNTITLED, false ; "untitled")]
+fn a_published_tab_session_lists_its_title_and_first_prompt(
+    title: &str,
+    listed: &str,
+    dated: bool,
+) {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (mut session, lease) = held(&cwd);
+        session.set_title(title.to_owned());
+        for item in expand_message(&Message::user(PROMPT.to_owned()), None) {
+            session.push_message(item);
+        }
+        SessionDatabase::open(&StateDir::resolve().unwrap())
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let publication = publish(&host, session.id);
+        let list = client.request(methods::SESSION_LIST, json!({}));
+        let response = client.response(list);
+        drop(publication);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        let row = &response["result"]["sessions"][0];
+        assert_eq!(row["title"], listed);
+        assert_eq!(row["_meta"][META_NAMESPACE][META_FIRST_PROMPT], PROMPT);
+        assert_eq!(row["updatedAt"].is_string(), dated);
     });
 }
 
