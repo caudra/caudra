@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { lastLogged, loggedSince } from "./actions"
+import { finger } from "./finger"
 import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
 import { LIST_TOP_PX } from "../src/chat/follow"
 import { backToLatest, revealEarlier, shoot } from "./timeline"
@@ -28,6 +29,12 @@ const ASK_SHOTS = "p7-seat"
 const ASK_CARD = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Run", family: "shell" }
 const ASK_COMMAND = "./deploy.sh --dry-run"
 const SEAT_READING = "Seat paragraph 6."
+const WHEEL_STEP_PX = 180
+const WHEEL_END_PX = 10_000
+const KEY_RELEASE_PX = 20
+const BOTTOM_SLOP_PX = 2
+const WINDOW_CALL = "follow-window"
+const WINDOW_CARD = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", family: "shell", window: true }
 
 interface StreamWindow extends Window {
   streamSocket: WebSocket
@@ -117,6 +124,138 @@ async function paint(page: Page) {
 async function atEnd(page: Page) {
   await expect.poll(() => page.getByTestId("message-list").evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThan(END_SLOP)
 }
+
+async function releaseByWheel(page: Page, distance = WHEEL_STEP_PX) {
+  const list = page.getByTestId("message-list")
+  await list.hover({ position: { x: 12, y: 80 } })
+  const before = await list.evaluate((node) => node.scrollTop)
+  await page.mouse.wheel(0, -distance)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await expect.poll(() => list.evaluate((node) => node.scrollTop)).toBeLessThan(before)
+}
+
+async function followsGrowth(page: Page) {
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "following")
+  await say(page, paragraphs("Arriving"), "arriving-at-end")
+  await say(page, paragraphs("Growing"), "arriving-at-end")
+  await expect(page.getByText("Growing paragraph 29.", { exact: true })).toBeVisible()
+  await expect.poll(() => page.getByTestId("message-list").evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(BOTTOM_SLOP_PX)
+}
+
+test("wheeling back to the bottom resumes following new rows and stream growth", async ({ page }) => {
+  await start(page)
+  await say(page, paragraphs("Wheel"))
+  await atEnd(page)
+  await releaseByWheel(page)
+  await page.mouse.wheel(0, WHEEL_END_PX)
+  await followsGrowth(page)
+  await page.getByTestId("stop").click()
+})
+
+test("PageDown, ArrowDown, Space and End take a released reader back to following", async ({ page }) => {
+  await start(page)
+  await say(page, paragraphs("Keys"))
+  const list = page.getByTestId("message-list")
+  for (const key of ["PageDown", "ArrowDown", "Space", "End"]) {
+    await list.evaluate((node) => { node.tabIndex = 0; node.focus() })
+    await releaseByWheel(page, KEY_RELEASE_PX)
+    await list.press(key)
+    await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "following")
+  }
+  await followsGrowth(page)
+  await page.getByTestId("stop").click()
+})
+
+test("programmatic end scrolls, viewport resizing and late row growth do not resume following", async ({ page }) => {
+  await start(page)
+  await say(page, paragraphs("Ambient"))
+  await atEnd(page)
+  await releaseByWheel(page)
+  const list = page.getByTestId("message-list")
+  const before = await list.evaluate((node) => node.scrollTop)
+  await page.mouse.wheel(0, WHEEL_STEP_PX / 4)
+  await expect.poll(() => list.evaluate((node) => node.scrollTop)).toBeGreaterThan(before)
+  await say(page, "\n\nGrowth below the reader.")
+  await paint(page)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await page.setViewportSize({ ...page.viewportSize()!, height: page.viewportSize()!.height + WHEEL_STEP_PX })
+  await paint(page)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await list.evaluate((node) => { node.scrollTop = node.scrollHeight })
+  await paint(page)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await say(page, "\n\n![Late media](missing-follow.png)", "late-follow-media")
+  await page.getByRole("button", { name: "Open image: Late media" }).evaluate((node) => { node.style.height = "420px" })
+  await paint(page)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await say(page, paragraphs("Still released"), "late-follow-media")
+  await paint(page)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await page.getByTestId("stop").click()
+})
+
+test("one PageDown resumes through streaming revisions", async ({ page }) => {
+  await start(page)
+  await say(page, paragraphs("Live").trimEnd())
+  await atEnd(page)
+  await releaseByWheel(page)
+  const list = page.getByTestId("message-list")
+  await list.evaluate((node) => {
+    node.tabIndex = 0
+    node.focus()
+    node.addEventListener("keydown", () => {
+      const sessionId = decodeURIComponent(location.pathname.split("/").at(-1)!)
+      const update = { sessionUpdate: "agent_message_chunk", messageId: "stream-polish", content: { type: "text", text: " Streaming." } }
+      ;(window as unknown as StreamWindow).streamSocket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } }) }))
+    }, { once: true })
+  })
+  await list.press("PageDown")
+  await expect(page.getByText("Live paragraph 29. Streaming.", { exact: true })).toBeVisible()
+  await followsGrowth(page)
+  await page.getByTestId("stop").click()
+})
+
+test("scrolling a captured output window to its bottom does not resume the timeline", async ({ page }) => {
+  await start(page)
+  await say(page, paragraphs("Before window"))
+  await tell(page, { sessionUpdate: "tool_call", toolCallId: WINDOW_CALL, title: "cargo test", status: "in_progress", _meta: { caudra: { toolName: "shell", card: WINDOW_CARD } } })
+  const tail = Array.from({ length: 100 }, (_, index) => `output line ${index}\n`).join("")
+  await frame(page, { jsonrpc: "2.0", method: "_caudra/event", params: { sessionId: sessionOf(page), runId: null, event: { type: "shellOutput", toolCallId: WINDOW_CALL, tail, bytes: tail.length } } })
+  const output = page.getByRole("group", { name: "Live output", exact: true })
+  await expect(output).toBeVisible()
+  await releaseByWheel(page)
+  await page.getByTestId("message-list").evaluate((node) => { node.scrollTop = node.scrollHeight })
+  await output.click()
+  await expect(output).toHaveAttribute("data-captured", "true")
+  await page.mouse.wheel(0, -WHEEL_STEP_PX)
+  await expect.poll(() => output.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeGreaterThan(BOTTOM_SLOP_PX)
+  await page.mouse.wheel(0, WHEEL_END_PX)
+  await expect.poll(() => output.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(BOTTOM_SLOP_PX)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await page.getByTestId("stop").click()
+})
+
+test("a phone drag back to the bottom resumes following", async ({ page }, info) => {
+  test.skip(info.project.name !== "phone", "touch input belongs to the phone project")
+  await start(page)
+  await say(page, paragraphs("Touch"))
+  await atEnd(page)
+  const box = (await page.getByTestId("message-list").boundingBox())!
+  const x = box.x + box.width / 2
+  const y = box.y + box.height / 2
+  const touch = await finger(page)
+  try {
+    await touch.hold([x, y], [x, y + WHEEL_STEP_PX / 2], [x, y + WHEEL_STEP_PX])
+    await touch.lift()
+    await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+    await touch.hold([x, y + WHEEL_STEP_PX], [x, y], [x, y - WHEEL_STEP_PX])
+    await touch.lift()
+    await followsGrowth(page)
+  } finally {
+    await touch.detach()
+  }
+  await page.getByTestId("stop").click()
+})
 
 test("streaming follows, releases across late media sizes, resumes, and saved text never fades", async ({ page }) => {
   await start(page)

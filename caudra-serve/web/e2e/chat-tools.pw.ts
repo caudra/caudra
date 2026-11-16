@@ -164,7 +164,7 @@ test("a shell command grows as the model writes it and never loses what it showe
   }, DRAFTED_CODE)
   await page.getByTestId("prompt").fill(DRAFT_PROMPT)
   await page.getByTestId("send").click()
-  const command = page.locator(DRAFTED_CODE)
+  const command = page.locator(DRAFTED_CODE).first()
 
   for (const [at, shown] of DRAFT_SHOWN.entries()) {
     if (at > 0) await page.request.post(`${runtime.modelOrigin}/release`)

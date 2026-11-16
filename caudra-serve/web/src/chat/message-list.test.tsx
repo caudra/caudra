@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
@@ -24,6 +24,10 @@ const BURST = 40
 const SPACE_LEFT_PX = 120
 const VIEW_TOP_PX = 100
 const MORE_THAN_A_VIEW = 80
+const SCROLL_HEIGHT_PX = 1_000
+const SCROLL_VIEW_PX = 100
+const SCROLL_READING_PX = 800
+const FRACTIONAL_END_PX = SCROLL_HEIGHT_PX - SCROLL_VIEW_PX - 0.7
 const TIMELINE = '[data-testid="timeline"]'
 const OPEN_CARD = { collapsed: false, compact: false, write: false, row: true, live: null, label: "Running" }
 const READ_CARD = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read" }
@@ -425,6 +429,155 @@ describe("following the transcript's end", () => {
     act(() => void timeline(container).dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true })))
     act(() => void timeline(container).dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
 
+    expect(follows(container)).toBe("following")
+  })
+
+  function releasedScroller() {
+    const live = liveTranscript(working())
+    const container = mount(view(live.source))
+    const scroller = container.querySelector<HTMLElement>('[data-testid="message-list"]')!
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: SCROLL_HEIGHT_PX },
+      clientHeight: { configurable: true, value: SCROLL_VIEW_PX },
+    })
+    scroller.scrollTop = SCROLL_READING_PX
+    key(container, "PageUp")
+    return { container, scroller, live }
+  }
+
+  function scroll(scroller: HTMLElement, top = FRACTIONAL_END_PX) {
+    act(() => {
+      scroller.scrollTop = top
+      scroller.dispatchEvent(new Event("scroll"))
+    })
+  }
+
+  test("the reader reaching a fractional end resumes, but a programmatic end scroll does not", () => {
+    const { container, scroller } = releasedScroller()
+    scroll(scroller)
+    expect(follows(container)).toBe("released")
+    scroll(scroller, SCROLL_READING_PX)
+    act(() => void scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    scroll(scroller)
+    expect(follows(container)).toBe("following")
+  })
+
+  test.each([
+    ["anchoring above the reader", SCROLL_HEIGHT_PX + SCROLL_VIEW_PX, SCROLL_VIEW_PX, SCROLL_READING_PX + SCROLL_VIEW_PX],
+    ["growth below the reader", SCROLL_HEIGHT_PX + SCROLL_VIEW_PX, SCROLL_VIEW_PX, SCROLL_READING_PX],
+    ["a taller viewport", SCROLL_HEIGHT_PX, SCROLL_VIEW_PX * 2, SCROLL_READING_PX],
+    ["clamping after content shrinks", SCROLL_HEIGHT_PX - SCROLL_VIEW_PX * 2, SCROLL_VIEW_PX, SCROLL_READING_PX - SCROLL_VIEW_PX],
+  ] as const)("%s alone does not resume a pending downward intent", (_, height, viewport, top) => {
+    const { container, scroller } = releasedScroller()
+    act(() => void scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    Object.defineProperties(scroller, { scrollHeight: { value: height }, clientHeight: { value: viewport } })
+    scroll(scroller, top)
+    expect(follows(container)).toBe("released")
+  })
+
+  test.each(["wheel", "scrollbar"])("an old %s input cannot lend intent to a later programmatic scroll", (kind) => {
+    const { container, scroller } = releasedScroller()
+    const now = spyOn(performance, "now").mockReturnValue(0)
+    try {
+      if (kind === "wheel") act(() => void scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+      else pressScrollbar(scroller)
+      now.mockReturnValue(1_000)
+      scroll(scroller)
+      expect(follows(container)).toBe("released")
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  test("a captured window's wheel and scroll do not lend intent to the timeline", () => {
+    const { container, scroller } = releasedScroller()
+    const nested = document.createElement("div")
+    nested.dataset.captured = "true"
+    scroller.append(nested)
+    act(() => void nested.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    scroll(nested)
+    scroll(scroller)
+    expect(follows(container)).toBe("released")
+  })
+
+  test.each(["wheel", "PageDown", "scrollbar"])("growth during %s still resumes when the reader reaches the end", (kind) => {
+    const { container, scroller, live } = releasedScroller()
+    if (kind === "wheel") act(() => void scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    else if (kind === "PageDown") key(container, kind)
+    else pressScrollbar(scroller)
+    act(() => live.set(reduce(live.source.get() as ChatSession, [reply("a2", " and more")])))
+    Object.defineProperty(scroller, "scrollHeight", { value: SCROLL_HEIGHT_PX + SCROLL_VIEW_PX })
+    scroll(scroller, FRACTIONAL_END_PX + SCROLL_VIEW_PX)
+    expect(follows(container)).toBe("following")
+  })
+
+  function pressScrollbar(scroller: HTMLElement) {
+    Object.defineProperty(scroller, "clientWidth", { value: SCROLL_VIEW_PX })
+    const press = new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" })
+    Object.defineProperty(press, "offsetX", { value: SCROLL_VIEW_PX })
+    act(() => void scroller.dispatchEvent(press))
+  }
+
+  test.each([null, "pointerup", "mouseup", "lostpointercapture"])("a scrollbar drag resumes only while the pointer is held (release: %s)", (release) => {
+    const { container, scroller } = releasedScroller()
+    pressScrollbar(scroller)
+    if (release) act(() => void window.dispatchEvent(new Event(release)))
+    scroll(scroller)
+    expect(follows(container)).toBe(release ? "released" : "following")
+  })
+
+  test.each(["wheel", "PageDown", "ArrowDown", " "])("%s resumes a released reader already at the bottom without a scroll event", (kind) => {
+    const { container, scroller } = releasedScroller()
+    scroll(scroller)
+    if (kind === "wheel") act(() => void scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    else key(container, kind)
+    expect(follows(container)).toBe("following")
+  })
+
+  test("an uncaptured nested box lets go on wheel up and lends downward intent only at its bottom", () => {
+    const { container, scroller } = releasedScroller()
+    const nested = document.createElement("div")
+    nested.style.overflowY = "auto"
+    Object.defineProperties(nested, { scrollHeight: { value: SCROLL_HEIGHT_PX }, clientHeight: { value: SCROLL_VIEW_PX } })
+    scroller.append(nested)
+    key(container, "End")
+    act(() => void nested.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true })))
+    expect(follows(container)).toBe("released")
+    act(() => void nested.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    scroll(scroller)
+    expect(follows(container)).toBe("released")
+    nested.scrollTop = FRACTIONAL_END_PX
+    act(() => void nested.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    expect(follows(container)).toBe("following")
+  })
+
+  test("wheel down resumes when a released transcript now fits its viewport", () => {
+    const { container, scroller } = releasedScroller()
+    Object.defineProperty(scroller, "clientHeight", { value: SCROLL_HEIGHT_PX })
+    scroll(scroller, 0)
+    act(() => void scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+    expect(follows(container)).toBe("following")
+  })
+
+  test.each(["button", "a", "input", "label", "checkbox", "switch", "tab", "option", "menuitem"])("Space belongs to a %s control in both directions", (kind) => {
+    const { container, scroller } = releasedScroller()
+    const control = document.createElement(["button", "a", "input", "label"].includes(kind) ? kind : "div")
+    control.setAttribute("role", kind)
+    scroller.append(control)
+    scroll(scroller)
+    act(() => void control.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true })))
+    expect(follows(container)).toBe("released")
+    key(container, "End")
+    act(() => void control.dispatchEvent(new KeyboardEvent("keydown", { key: " ", shiftKey: true, bubbles: true })))
+    expect(follows(container)).toBe("following")
+  })
+
+  test.each(["ArrowDown", "PageDown"])("%s on a button still counts as downward intent", (name) => {
+    const { container, scroller } = releasedScroller()
+    const control = document.createElement("button")
+    scroller.append(control)
+    scroll(scroller)
+    act(() => void control.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })))
     expect(follows(container)).toBe("following")
   })
 

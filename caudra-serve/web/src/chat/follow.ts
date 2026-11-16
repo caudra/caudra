@@ -1,6 +1,7 @@
 /** Room between the view's top and the row the view starts at: the first row, a held prompt, a
  * turn or a find hit. */
 export const LIST_TOP_PX = 16
+export const AT_END_PX = 2
 /** What takes a released view back to the end. */
 export const JUMP_TO_LATEST = "Jump to latest"
 
@@ -26,7 +27,7 @@ export interface FollowState {
 export type FollowEvent =
   /** The reader moved toward earlier rows: a wheel up, a touch drag, a scroll key, the scrollbar. */
   | { type: "released" }
-  /** The reader asked for the end: the jump button, or the End key. */
+  /** The reader asked for the end: the jump button, the End key, or scrolling back to the end. */
   | { type: "resumed" }
   /** This page sent the prompt `row`. */
   | { type: "sent"; row: string }
