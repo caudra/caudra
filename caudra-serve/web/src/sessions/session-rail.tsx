@@ -1,5 +1,5 @@
 import { cn } from "cn"
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
@@ -7,7 +7,7 @@ import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
 import { RailCard } from "@/sessions/rail-card"
-import { Glyph, middleClickOpens, useSessionLabel } from "@/sessions/session-row"
+import { Glyph, middleClickOpens, useRevealedWhileActive, useSessionLabel } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { shellsLabel, subagentsLabel, useShells, useSubagents } from "@/status/session-status"
 import { useApp } from "@/store"
@@ -44,11 +44,14 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const shells = useShells(session.id)
   const label = markerLabel(useSessionLabel(session), pill, subagents, shells)
   const [card, setCard] = useState(false)
+  const marker = useRef<HTMLButtonElement>(null)
+  useRevealedWhileActive(marker, active)
   return (
     <SidebarMenuItem>
       <HoverCard open={card} onOpenChange={setCard} openDelay={CARD_DELAY_MS} closeDelay={0}>
         <HoverCardTrigger asChild>
           <SidebarMenuButton
+            ref={marker}
             isActive={active}
             aria-label={label}
             className="justify-center"

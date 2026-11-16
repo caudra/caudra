@@ -296,6 +296,30 @@ test("the working shelf stays folded as the user left it", async () => {
   }
 })
 
+test("switching to a session in the folded working shelf opens it, and the row scrolls into view as little as it takes", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("idle", DOCS)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { busy: statusOf("busy", "working") } })
+  const container = mount(store, <SessionList />)
+  const scrolled: unknown[] = []
+  for (const row of container.querySelectorAll<HTMLElement>(SESSION_ROW)) {
+    row.scrollIntoView = (options) => scrolled.push([row.getAttribute("data-session-id"), options])
+  }
+  const shelf = container.querySelector<HTMLDetailsElement>('details[data-section="working"]')!
+  act(() => {
+    shelf.open = false
+    shelf.dispatchEvent(new Event("toggle"))
+  })
+
+  try {
+    act(() => store.setState({ activeSessionId: "busy" }))
+    expect(shelf.open).toBe(true)
+    expect(scrolled).toEqual([["busy", { block: "nearest" }]])
+  } finally {
+    localStorage.clear()
+  }
+})
+
 const WORKTREE = `${APP}/linked`
 const PROJECTS: Project[] = [
   {

@@ -12,7 +12,7 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react"
+import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent, type RefObject } from "react"
 import { toast } from "sonner"
 
 import { endDrag, startSessionDrag } from "@/center/dnd"
@@ -181,6 +181,13 @@ function RowCount({
   )
 }
 
+/** Scrolls `element` into view, as little as it takes, once it shows the open session. */
+export function useRevealedWhileActive(element: RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    if (active) element.current?.scrollIntoView({ block: "nearest" })
+  }, [active, element])
+}
+
 /** What the sidebar calls `session`, as {@link sessionLabel} names it. */
 export function useSessionLabel(session: ListedSession): string {
   const openTitle = useApp((state) => state.sessions[session.id]?.title)
@@ -217,6 +224,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const [renaming, setRenaming] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const renamed = useRef(false)
+  useRevealedWhileActive(button, active)
   useEffect(() => {
     if (renamed.current && !renaming) button.current?.focus()
     renamed.current = renaming

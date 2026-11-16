@@ -30,10 +30,12 @@ const stop = (event: SyntheticEvent) => event.stopPropagation()
 /** A file tree drawn as a collapsible part of a panel, its actions in its header. */
 export type TreeSection = { title: string; open: boolean; toggle: () => void }
 
+/** A file to show: `center` for an explicit reveal, `auto` to follow the shown tab with the least scrolling. */
+type Reveal = { path: string; align: "center" | "auto" }
 type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection; lead?: ReactNode }
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
- * A reveal request expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
+ * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
  * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`. */
 export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order = "name", section, lead }: FileTreeProps) {
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
@@ -61,22 +63,24 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const activeShown = virtualItems.some(item => item.index === activeIndex)
   const request = useApp(state => state.revealPath[keyOf(worktree)])
   const [revealed, setRevealed] = useState(0)
-  const [revealing, setRevealing] = useState<string | null>(null)
-  if (request && request.nonce !== revealed) { setRevealed(request.nonce); setRevealing(request.path) }
+  const [followed, setFollowed] = useState<string | null>(null)
+  const [revealing, setRevealing] = useState<Reveal | null>(null)
+  if (current !== followed) { setFollowed(current); if (current !== null) setRevealing({ path: current, align: "auto" }) }
+  if (request && request.nonce !== revealed) { setRevealed(request.nonce); setRevealing({ path: request.path, align: "center" }) }
   useEffect(() => {
     if (revealing === null) return
-    const folders = ancestors(revealing)
+    const folders = ancestors(revealing.path)
     setExpanded(previous => new Set([...previous, ...folders]))
     for (const folder of folders) if (!Object.hasOwn(children, folder)) void loadChildren(folder)
   }, [revealing])
   useEffect(() => {
     if (revealing === null || !shown) return
-    const index = rows.findIndex(row => row.path === revealing)
+    const index = rows.findIndex(row => row.path === revealing.path)
     if (index >= 0) {
-      setActive(revealing)
-      virtualizer.scrollToIndex(index, { align: "center" })
+      setActive(revealing.path)
+      virtualizer.scrollToIndex(index, { align: revealing.align })
       setRevealing(null)
-    } else if (["", ...ancestors(revealing)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) setRevealing(null)
+    } else if (["", ...ancestors(revealing.path)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) setRevealing(null)
   })
   const focusRow = (index: number) => {
     const target = Math.max(0, Math.min(rows.length - 1, index))
