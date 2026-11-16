@@ -11,7 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
-use http::{HeaderMap, Method, StatusCode};
+use http::uri::Authority;
+use http::{HeaderMap, Method, StatusCode, Uri};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -675,25 +676,37 @@ fn ingress(request: &Request) -> Ingress {
         .unwrap_or(Ingress::Direct)
 }
 
-/// A request with two Host fields could name a known host in the one this
-/// check reads and another host in the one a proxy or handler reads. One
-/// through the `caudra connect` tunnel names its host and no other.
+/// The host a request names: its URI's authority, where HTTP/2 puts
+/// `:authority` and sends no `Host` field, else its one `Host` field. A
+/// request with two Host fields, or a Host field and an authority that
+/// differ, could name a known host in the one a check reads and another in
+/// the one a proxy or handler reads, so it names none.
+pub(crate) fn request_host<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
+    let mut fields = headers.get_all(HOST).iter();
+    let field = match (fields.next(), fields.next()) {
+        (None, _) => None,
+        (Some(field), None) => Some(field.to_str().ok()?),
+        (Some(_), Some(_)) => return None,
+    };
+    match (uri.authority().map(Authority::as_str), field) {
+        (Some(authority), Some(field)) => authority.eq_ignore_ascii_case(field).then_some(field),
+        (authority, field) => authority.or(field),
+    }
+}
+
+/// One request through the `caudra connect` tunnel names its host and no
+/// other.
 pub(crate) async fn require_known_host(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let mut hosts = request.headers().get_all(HOST).iter();
-    let host = hosts.next();
+    let host = request_host(request.uri(), request.headers());
     let ingress = ingress(&request);
-    if hosts.next().is_none()
-        && host
-            .and_then(|host| host.to_str().ok())
-            .is_some_and(|host| match ingress {
-                Ingress::Direct => state.hosts.admits(host),
-                Ingress::Connect => state.connect.admits_host(host),
-            })
-    {
+    if host.is_some_and(|host| match ingress {
+        Ingress::Direct => state.hosts.admits(host),
+        Ingress::Connect => state.connect.admits_host(host),
+    }) {
         return next.run(request).await;
     }
     tracing::debug!(
@@ -708,7 +721,7 @@ pub(crate) async fn require_known_host(
 /// the Host check admitted, over HTTPS when it came through the `caudra
 /// connect` tunnel, and a page on another origin may stand in only when
 /// `allowed` lists it.
-fn same_origin(headers: &HeaderMap, ingress: Ingress, allowed: &[String]) -> bool {
+fn same_origin(uri: &Uri, headers: &HeaderMap, ingress: Ingress, allowed: &[String]) -> bool {
     let Some(origin) = single(headers, ORIGIN) else {
         return false;
     };
@@ -717,7 +730,7 @@ fn same_origin(headers: &HeaderMap, ingress: Ingress, allowed: &[String]) -> boo
         Ingress::Connect => HTTPS_SCHEME,
     };
     allowed.iter().any(|allowed| allowed == origin)
-        || single(headers, HOST).is_some_and(|host| {
+        || request_host(uri, headers).is_some_and(|host| {
             origin
                 .strip_prefix(scheme)
                 .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
@@ -757,7 +770,12 @@ fn admits_origin(state: &AppState, request: &Request) -> bool {
     let reads =
         matches!(*request.method(), Method::GET | Method::HEAD) && !headers.contains_key(UPGRADE);
     reads
-        || same_origin(headers, ingress(request), &state.allowed_origins)
+        || same_origin(
+            request.uri(),
+            headers,
+            ingress(request),
+            &state.allowed_origins,
+        )
         || (!headers.contains_key(ORIGIN) && state.auth.holds_secret(headers))
 }
 
@@ -901,6 +919,7 @@ mod tests {
     const WEBSOCKET: &str = "websocket";
     const UPGRADE_TOKEN: &str = "Upgrade";
     const CONNECT_HOST: &str = "quiet-otter.d.caudra.net";
+    const CONNECT_URI: &str = "https://quiet-otter.d.caudra.net/api/info";
     const LAN_INTERFACE: &str = "eth0";
     const LAN_PAIR_ADDRESS: &str = "10.0.58.22:22837";
     /// 256 bits: out of reach of guessing, at any rate, from anywhere.
@@ -1764,7 +1783,32 @@ mod tests {
         headers.insert(HOST, CONNECT_HOST.parse().unwrap());
         headers.insert(ORIGIN, origin.parse().unwrap());
 
-        assert_eq!(same_origin(&headers, ingress, &[]), admitted);
+        assert_eq!(
+            same_origin(&Uri::default(), &headers, ingress, &[]),
+            admitted
+        );
+    }
+
+    /// HTTP/2 names the host in `:authority`, which hyper puts in the URI,
+    /// and sends no Host field.
+    #[test_case(Some(CONNECT_URI), &[], Some(CONNECT_HOST) ; "authority_alone")]
+    #[test_case(None, &[CONNECT_HOST], Some(CONNECT_HOST) ; "host_field_alone")]
+    #[test_case(Some(CONNECT_URI), &[CONNECT_HOST], Some(CONNECT_HOST) ; "both_agree")]
+    #[test_case(Some(CONNECT_URI), &[LOCALHOST], None ; "both_differ")]
+    #[test_case(None, &[CONNECT_HOST, CONNECT_HOST], None ; "two_host_fields")]
+    #[test_case(None, &[], None ; "neither")]
+    fn request_host_reads_the_authority_else_the_host_field(
+        uri: Option<&str>,
+        fields: &[&str],
+        named: Option<&str>,
+    ) {
+        let uri = uri.map_or_else(Uri::default, |uri| uri.parse().unwrap());
+        let mut headers = HeaderMap::new();
+        for field in fields {
+            headers.append(HOST, field.parse().unwrap());
+        }
+
+        assert_eq!(request_host(&uri, &headers), named);
     }
 
     /// A login code is offered to anyone on the internet once connect is

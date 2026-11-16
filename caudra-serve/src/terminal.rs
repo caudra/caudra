@@ -46,7 +46,6 @@ use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
-use hyper_util::rt::TokioIo;
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
@@ -2493,14 +2492,10 @@ pub(crate) async fn connect(
     };
     let closed = accepted.closed;
     tokio::spawn(async move {
-        match accepted.upgrading.await {
-            Ok(upgraded) => {
-                let socket = WebSocketStream::from_raw_socket(
-                    TokioIo::new(upgraded),
-                    Role::Server,
-                    Some(config()),
-                )
-                .await;
+        match accepted.upgrading.opened().await {
+            Ok(socket) => {
+                let socket =
+                    WebSocketStream::from_raw_socket(socket, Role::Server, Some(config())).await;
                 bridge(socket, &terminal, &limits, closed, policy).await;
             }
             Err(error) => tracing::debug!(%error, "a terminal upgrade did not finish"),

@@ -93,6 +93,11 @@ impl Metrics {
         self.tunnels_kicked.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(debug_assertions)]
+    pub fn streams_open(&self) -> u64 {
+        self.streams_open.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn tunnels_kicked(&self) -> u64 {
         self.tunnels_kicked.load(Ordering::Relaxed)

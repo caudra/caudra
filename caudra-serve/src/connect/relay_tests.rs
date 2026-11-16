@@ -2,27 +2,47 @@
 //! loopback, with a fake DNS and a local CA, and browsers that reach the
 //! server through it under the device's own name.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, to_bytes};
 use caudra_config::ConnectConfig;
 use caudra_relay::Limits;
 use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay, Topology};
-use http::header::{HOST, ORIGIN};
-use http::{Method, StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use http::header::{
+    AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION,
+};
+use http::{Method, Request, StatusCode, Version};
+use hyper::body::Incoming;
+use hyper::client::conn::{http1, http2};
+use hyper::ext::Protocol;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use reqwest::{Client, RequestBuilder};
 use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::runtime::{Builder, Runtime};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::limits::PER_NETWORK;
 use super::{CONNECT_PATH, ConnectState, ConnectStatus, HTTPS_SCHEME, RelayNetwork};
 use crate::Access;
+use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::auth::{FOREIGN_ORIGIN, TOO_MANY_SIGN_INS, UNKNOWN_HOST};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
-use crate::test_server::{PAGE_PATH, Reply, TestServer};
+use crate::terminal::TERMINAL_PROTOCOL;
+use crate::test_server::{PAGE_PATH, Reply, TestServer, own_acp_path};
+use crate::websocket::WEBSOCKET;
 
 /// Long enough for the tunnel to come up and a certificate to be issued,
 /// so a connect that never gets there fails the test instead of hanging it.
@@ -41,6 +61,30 @@ const WRONG_CODE: &str = "not-a-login-code";
 const TOKEN_FIELD: &str = "token";
 const NEVER_ONLINE: &str = "connect never came online";
 const NEVER_CERTIFIED: &str = "connect never got its certificate";
+const H2: &[u8] = b"h2";
+const HTTP_1_1: &[u8] = b"http/1.1";
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// Another client network: the relay counts streams per IPv4 address.
+#[cfg(target_os = "linux")]
+const OTHER_NETWORK: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+const REQUESTS: usize = 3;
+const BEARER: &str = "Bearer ";
+const JSON: &str = "application/json";
+const TICKET_FIELD: &str = "ticket";
+const WEBSOCKET_VERSION: &str = "13";
+const OLDER_WEBSOCKET_VERSION: &str = "8";
+const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+const ECHOES: usize = 2;
+const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const LINK_SOCKET: &str = "/api/link";
+const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
+const WORKBENCH_SOCKET: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";
+const WORKBENCH_PROTOCOL: &str = "caudra.workbench";
+const VIEWER_PROTOCOL: &str = "caudra.browser";
+const VIEWER_SOCKET: &str = "/api/n/self/browser/project/viewer/screencast";
+const DEVTOOLS_SOCKET: &str =
+    "/api/n/self/browser/project/devtools/tab/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NO_PROTOCOL: &str = "";
 
 /// A relay on loopback, on a runtime of its own, that servers reach and
 /// browsers trust through [`LocalRelay::access`] and [`LocalRelay::browser`].
@@ -163,6 +207,82 @@ impl LocalRelay {
     }
 }
 
+impl LocalRelay {
+    /// A TLS connection to `host` through the relay from `from`, offering
+    /// `alpn`.
+    async fn tls(&self, host: &str, alpn: &[u8], from: IpAddr) -> io::Result<TlsStream<TcpStream>> {
+        let mut config = ClientConfig::clone(&self.relay.client_config());
+        config.alpn_protocols = vec![alpn.to_vec()];
+        let socket = TcpSocket::new_v4()?;
+        socket.bind(SocketAddr::new(from, 0))?;
+        let tcp = socket.connect(self.addr()).await?;
+        let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+        TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+    }
+
+    /// One HTTP/2 connection to `host`, as a browser that speaks it holds,
+    /// once the server's settings arrived with a first page.
+    fn http2(&self, host: &str) -> http2::SendRequest<Body> {
+        self.runtime.block_on(async {
+            let tls = self.tls(host, H2, LOOPBACK).await.unwrap();
+            let (mut sender, connection) =
+                http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let page = sender.send_request(get(host, PAGE_PATH)).await.unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            sender
+        })
+    }
+
+    fn exchange(
+        &self,
+        sender: &mut http2::SendRequest<Body>,
+        request: Request<Body>,
+    ) -> http::Response<Incoming> {
+        self.runtime.block_on(sender.send_request(request)).unwrap()
+    }
+
+    fn reply(&self, response: http::Response<Incoming>) -> Reply {
+        let (parts, body) = response.into_parts();
+        let body = self
+            .runtime
+            .block_on(to_bytes(Body::new(body), usize::MAX))
+            .unwrap();
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8(body.to_vec()).unwrap(),
+        }
+    }
+}
+
+fn get(host: &str, path: &str) -> Request<Body> {
+    Request::get(https_url(host, path))
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// An HTTP/2 WebSocket opening for `protocol` at `path` from the page of
+/// `host`, offering `ticket`, at WebSocket `version`.
+fn opening(host: &str, path: &str, protocol: &str, ticket: &str, version: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::CONNECT)
+        .uri(https_url(host, path))
+        .extension(Protocol::from_static(WEBSOCKET))
+        .header(ORIGIN, OWN_ORIGIN.replace(HOST_PLACEHOLDER, host))
+        .header(SEC_WEBSOCKET_VERSION, version)
+        .header(
+            SEC_WEBSOCKET_PROTOCOL,
+            format!("{protocol}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
+        )
+        .body(Body::empty())
+        .unwrap()
+}
+
 pub(crate) fn https_url(host: &str, path: &str) -> String {
     format!("{HTTPS_SCHEME}{host}{path}")
 }
@@ -261,4 +381,181 @@ fn sign_ins_through_the_relay_stop_at_the_limit_for_one_network() {
     assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused.body, TOO_MANY_SIGN_INS);
     assert_eq!(hub.redeem(&code).status, StatusCode::OK);
+}
+
+#[test_case(H2, Version::HTTP_2 ; "h2")]
+#[test_case(HTTP_1_1, Version::HTTP_11 ; "http_1_1")]
+fn the_tunnel_speaks_the_http_version_alpn_chose(alpn: &[u8], version: Version) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+
+    let page = relay.runtime.block_on(async {
+        let tls = TokioIo::new(relay.tls(&host, alpn, LOOPBACK).await.unwrap());
+        if version == Version::HTTP_2 {
+            let (mut sender, connection) =
+                http2::handshake(TokioExecutor::new(), tls).await.unwrap();
+            tokio::spawn(connection);
+            sender.send_request(get(&host, PAGE_PATH)).await.unwrap()
+        } else {
+            let (mut sender, connection) = http1::handshake(tls).await.unwrap();
+            tokio::spawn(connection);
+            let request = Request::get(PAGE_PATH)
+                .header(HOST, &host)
+                .body(Body::empty())
+                .unwrap();
+            sender.send_request(request).await.unwrap()
+        }
+    });
+
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.version(), version);
+}
+
+/// A tab's pages, requests and socket share one HTTP/2 connection, which
+/// takes one of the streams the relay allows the server.
+#[test]
+fn one_http2_connection_carries_requests_and_a_socket_as_one_relay_stream() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let token = hub.device_token();
+    let mut browser = relay.http2(&host);
+    for _ in 0..REQUESTS {
+        let page = relay.exchange(&mut browser, get(&host, PAGE_PATH));
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    let ticket = Request::post(https_url(&host, TICKET_PATH))
+        .header(ORIGIN, OWN_ORIGIN.replace(HOST_PLACEHOLDER, &host))
+        .header(AUTHORIZATION, format!("{BEARER}{token}"))
+        .body(Body::empty())
+        .unwrap();
+    let ticket = relay.reply(relay.exchange(&mut browser, ticket));
+    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+    let ticket = ticket[TICKET_FIELD].as_str().unwrap();
+
+    let opened = relay.exchange(
+        &mut browser,
+        opening(
+            &host,
+            &own_acp_path(),
+            ACP_PROTOCOL,
+            ticket,
+            WEBSOCKET_VERSION,
+        ),
+    );
+
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(opened.headers()[SEC_WEBSOCKET_PROTOCOL], ACP_PROTOCOL);
+    relay.runtime.block_on(async {
+        let upgraded = hyper::upgrade::on(opened).await.unwrap();
+        let mut socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None).await;
+        socket.send(Message::text(FRAME)).await.unwrap();
+        for _ in 0..ECHOES {
+            assert_eq!(socket.next().await.unwrap().unwrap(), Message::text(FRAME));
+        }
+    });
+    assert_eq!(relay.relay.streams_open(), 1);
+}
+
+/// HTTP/2 names the host in `:authority` alone. A login with a wrong code
+/// that passed the Host and Origin checks hears that the code is wrong.
+#[test_case(None, None, StatusCode::UNAUTHORIZED ; "authority_alone")]
+#[test_case(None, Some(LOCALHOST), StatusCode::MISDIRECTED_REQUEST ; "host_field_that_differs")]
+#[test_case(Some(LOCALHOST), None, StatusCode::MISDIRECTED_REQUEST ; "unknown_authority")]
+fn http2_requests_name_their_host_in_the_authority(
+    authority: Option<&str>,
+    field: Option<&str>,
+    expected: StatusCode,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let mut browser = relay.http2(&host);
+    let mut login = Request::post(https_url(authority.unwrap_or(&host), LOGIN_PATH))
+        .header(ORIGIN, OWN_ORIGIN.replace(HOST_PLACEHOLDER, &host))
+        .header(CONTENT_TYPE, JSON);
+    if let Some(field) = field {
+        login = login.header(HOST, field);
+    }
+    let login = login
+        .body(Body::from(
+            json!({ LOGIN_CODE_FIELD: WRONG_CODE }).to_string(),
+        ))
+        .unwrap();
+
+    let reply = relay.reply(relay.exchange(&mut browser, login));
+
+    assert_eq!(reply.status, expected, "{}", reply.body);
+    if expected == StatusCode::MISDIRECTED_REQUEST {
+        assert_eq!(reply.body, UNKNOWN_HOST);
+    }
+}
+
+/// Every socket route takes an HTTP/2 opening through the same checks as
+/// an HTTP/1.1 one: a ticket that is not fresh is refused once the opening
+/// passed, and the link, which takes none, opens.
+#[test_case(&own_acp_path(), ACP_PROTOCOL, StatusCode::UNAUTHORIZED ; "acp")]
+#[test_case(LINK_SOCKET, NO_PROTOCOL, StatusCode::OK ; "link")]
+#[test_case(TERMINAL_SOCKET, TERMINAL_PROTOCOL, StatusCode::UNAUTHORIZED ; "terminal")]
+#[test_case(WORKBENCH_SOCKET, WORKBENCH_PROTOCOL, StatusCode::UNAUTHORIZED ; "workbench")]
+#[test_case(VIEWER_SOCKET, VIEWER_PROTOCOL, StatusCode::UNAUTHORIZED ; "browser_viewer")]
+#[test_case(DEVTOOLS_SOCKET, NO_PROTOCOL, StatusCode::UNAUTHORIZED ; "browser_devtools")]
+fn every_socket_route_takes_an_http2_opening(path: &str, protocol: &str, expected: StatusCode) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let mut browser = relay.http2(&host);
+
+    let reply = relay.exchange(
+        &mut browser,
+        opening(&host, path, protocol, WRONG_TICKET, WEBSOCKET_VERSION),
+    );
+
+    assert_eq!(reply.status(), expected);
+}
+
+/// A `CONNECT` without `:protocol` names an authority and no path, so no
+/// route takes it.
+#[test_case(None, WEBSOCKET_VERSION, StatusCode::NOT_FOUND ; "connect_without_a_protocol")]
+#[test_case(Some(WEBSOCKET), OLDER_WEBSOCKET_VERSION, StatusCode::UPGRADE_REQUIRED ; "older_version")]
+fn http2_openings_the_server_does_not_speak_are_refused(
+    protocol: Option<&'static str>,
+    version: &str,
+    expected: StatusCode,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let mut browser = relay.http2(&host);
+    let mut request = opening(&host, &own_acp_path(), ACP_PROTOCOL, WRONG_TICKET, version);
+    if protocol.is_none() {
+        request.extensions_mut().remove::<Protocol>();
+    }
+
+    let reply = relay.exchange(&mut browser, request);
+
+    assert_eq!(reply.status(), expected);
+}
+
+/// The relay lets one client network hold its share of the server's
+/// streams, and no more, so another network still gets through.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_network_at_its_stream_cap_leaves_room_for_another() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+
+    relay.runtime.block_on(async {
+        let mut held = Vec::new();
+        for _ in 0..Limits::default().streams_per_client {
+            held.push(relay.tls(&host, HTTP_1_1, LOOPBACK).await.unwrap());
+        }
+
+        assert!(relay.tls(&host, HTTP_1_1, LOOPBACK).await.is_err());
+        assert!(relay.tls(&host, HTTP_1_1, OTHER_NETWORK).await.is_ok());
+    });
 }

@@ -8,7 +8,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -16,22 +15,18 @@ use axum::{Extension, Json, Router};
 use caudra_link::control::{Policy, ProcessKind};
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
-use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
-use http::{HeaderValue, StatusCode};
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use url::{Url, form_urlencoded};
 
 use super::{LinkHub, NodeKind};
 use crate::Peer;
-use crate::acp_socket::{CONNECTION_UPGRADE, WEBSOCKET, handshake_key};
 use crate::auth::Principal;
 use crate::instance::HTTP_SCHEME;
 use crate::interfaces::PairInterface;
 use crate::qr::{self, QrView};
 use crate::routes::AppState;
+use crate::websocket::{self, Socket};
 
 pub(crate) const LINK_PATH: &str = "/api/link";
 pub(crate) const NODES_PATH: &str = "/api/nodes";
@@ -289,25 +284,22 @@ pub(crate) async fn upgrade(
 }
 
 fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request) -> Response {
-    let Ok(key) = handshake_key(request.headers()) else {
+    let Ok(opening) = websocket::opening(&request) else {
         return (StatusCode::BAD_REQUEST, NO_LINK_UPGRADE).into_response();
     };
-    let Ok(accept) = HeaderValue::from_str(&derive_accept_key(key.as_bytes())) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let upgrading = hyper::upgrade::on(&mut request);
+    let (response, upgrading) = opening.accept(&mut request, None);
     tokio::spawn(async move {
-        let session = match upgrading.await {
-            Ok(upgraded) => accept_websocket(&links, upgraded).await,
+        let session = match upgrading.opened().await {
+            Ok(socket) => accept_websocket(&links, socket).await,
             Err(error) => Err(LinkError::Io(io::Error::other(error))),
         };
         serve_session(links, session).await;
     });
-    switching(WEBSOCKET, Some(accept))
+    response
 }
 
-async fn accept_websocket(links: &LinkHub, upgraded: Upgraded) -> Result<Session, LinkError> {
-    let frames = WebSocketTransport.accept(TokioIo::new(upgraded)).await?;
+async fn accept_websocket(links: &LinkHub, socket: Socket) -> Result<Session, LinkError> {
+    let frames = WebSocketTransport.accept(socket).await?;
     links.accept(frames).await
 }
 
@@ -316,19 +308,6 @@ async fn serve_session(links: Arc<LinkHub>, session: Result<Session, LinkError>)
         Ok(session) => links.serve(session).await,
         Err(error) => tracing::info!(%error, code = ?error.close_code(), "refused a link"),
     }
-}
-
-/// The answer that switches the connection to `protocol`.
-fn switching(protocol: &'static str, accept: Option<HeaderValue>) -> Response {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let headers = response.headers_mut();
-    headers.insert(UPGRADE, HeaderValue::from_static(protocol));
-    headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
-    if let Some(accept) = accept {
-        headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
-    }
-    response
 }
 
 /// Links over the server's socket, which only this user can open: the
@@ -354,8 +333,9 @@ pub(crate) mod local {
     use tokio::net::UnixStream;
     use tokio::task;
 
-    use super::{LINK_PROTOCOL, LinkHub, NO_LINK_UPGRADE, serve_session, switching};
-    use crate::acp_socket::{CONNECTION_UPGRADE, single};
+    use super::{LINK_PROTOCOL, LinkHub, NO_LINK_UPGRADE, serve_session};
+    use crate::acp_socket::single;
+    use crate::websocket::{CONNECTION_UPGRADE, switching};
 
     /// The first record's length, magic and version come before its mode.
     const MODE_OFFSET: usize = 10;
@@ -377,7 +357,7 @@ pub(crate) mod local {
             };
             serve_session(links, session).await;
         });
-        switching(LINK_PROTOCOL, None)
+        switching(LINK_PROTOCOL)
     }
 
     async fn accept(links: &LinkHub, upgraded: Upgraded) -> Result<Session, LinkError> {

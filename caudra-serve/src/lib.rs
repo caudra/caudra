@@ -39,6 +39,7 @@ mod take_over;
 mod terminal;
 #[cfg(test)]
 mod test_server;
+mod websocket;
 mod workbench;
 
 use std::fmt::{self, Display};
@@ -52,7 +53,7 @@ use std::net::{self, IpAddr, SocketAddr};
 use std::os::windows::io::AsRawSocket;
 use std::panic;
 use std::path::PathBuf;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::process;
 #[cfg(unix)]
 use std::ptr;
@@ -61,8 +62,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
-use axum::{Extension, Router};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::ConnectConfig;
 use caudra_docs::DocsLibrary;
@@ -73,7 +74,8 @@ use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::Service;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -176,6 +178,22 @@ const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
 const WORKER_THREADS: usize = 2;
 const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Streams one HTTP/2 connection carries at once: a tab's sockets and the
+/// requests it sends at the same time, many times over.
+const MAX_H2_STREAMS: u32 = 128;
+/// The decoded headers of one HTTP/2 request. Requests carry a bearer token
+/// and no cookie, so this is far above what a browser sends, and far below
+/// hyper's default of 16 MiB.
+const MAX_H2_HEADER_LIST_BYTES: u32 = 64 * 1024;
+/// hyper's own defaults against streams opened and reset in a flood (CVE-2023-44487)
+/// and against a peer that makes the server reset streams, set here so they
+/// stay on.
+const MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+/// An idle HTTP/2 connection pings its peer this often, and drops it once a
+/// ping goes unanswered this long.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(60);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long open connections and sockets may finish once a stop is
 /// requested, or once they reach their lifetime. Whatever is still open after
 /// it is dropped, so a stop always ends.
@@ -1009,12 +1027,14 @@ pub(crate) enum Ingress {
 }
 
 /// Hands each request on a connection the [`Peer`] at its other end,
-/// whether the connection runs over [`Tailnet`], and its [`Ingress`].
+/// whether the connection runs over [`Tailnet`], its [`Ingress`], and its
+/// [`Lifetime`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
     tailnet: Tailnet,
     ingress: Ingress,
+    lifetime: Lifetime,
 }
 
 impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> {
@@ -1027,12 +1047,16 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
         extensions.insert(self.peer.clone());
         extensions.insert(self.tailnet);
         extensions.insert(self.ingress);
+        extensions.insert(self.lifetime.clone());
         self.service.call(request)
     }
 }
 
 /// Serves one connection with `router` until it ends, it reaches
 /// `lifetime`, or a stop, then lets it wind down within [`DRAIN_BUDGET`].
+/// The tunnel's connections speak HTTP/2 as well, so a browser carries a
+/// tab's pages, requests and sockets on one; plaintext listeners speak
+/// HTTP/1.1 only, as browsers never speak HTTP/2 without TLS.
 pub(crate) async fn serve_connection<I>(
     io: I,
     router: Router,
@@ -1045,23 +1069,76 @@ pub(crate) async fn serve_connection<I>(
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let lifetime = Lifetime::starting_now(lifetime);
-    let mut builder = http1::Builder::new();
-    if ingress == Ingress::Connect {
-        builder
-            .timer(TokioTimer::new())
-            .header_read_timeout(CONNECT_HEADER_TIMEOUT);
+    let service = WithPeer {
+        service: TowerToHyperService::new(router),
+        peer,
+        tailnet,
+        ingress,
+        lifetime: lifetime.clone(),
+    };
+    match ingress {
+        Ingress::Direct => {
+            let connection = http1::Builder::new()
+                .serve_connection(io, service)
+                .with_upgrades();
+            drive(
+                connection,
+                |connection| connection.graceful_shutdown(),
+                &lifetime,
+                &stop,
+            )
+            .await;
+        }
+        Ingress::Connect => {
+            let builder = connect_builder();
+            let connection = builder.serve_connection_with_upgrades(io, service);
+            drive(
+                connection,
+                |connection| connection.graceful_shutdown(),
+                &lifetime,
+                &stop,
+            )
+            .await;
+        }
     }
-    let connection = builder
-        .serve_connection(
-            io,
-            WithPeer {
-                service: TowerToHyperService::new(router.layer(Extension(lifetime.clone()))),
-                peer,
-                tailnet,
-                ingress,
-            },
-        )
-        .with_upgrades();
+}
+
+/// HTTP/1.1 with a deadline for the head, and HTTP/2 with WebSockets over
+/// extended `CONNECT`, bounded streams and headers, pings that find a peer
+/// that is gone, and hyper's guards against streams reset in a flood.
+fn connect_builder() -> AutoBuilder<TokioExecutor> {
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(CONNECT_HEADER_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .enable_connect_protocol()
+        .max_concurrent_streams(MAX_H2_STREAMS)
+        .max_header_list_size(MAX_H2_HEADER_LIST_BYTES)
+        .max_pending_accept_reset_streams(MAX_PENDING_ACCEPT_RESET_STREAMS)
+        .max_local_error_reset_streams(MAX_LOCAL_ERROR_RESET_STREAMS)
+        .keep_alive_interval(H2_PING_INTERVAL)
+        .keep_alive_timeout(H2_PING_TIMEOUT);
+    builder
+}
+
+/// Runs `connection` until it ends, or until `lifetime` ends or a stop
+/// comes, when `shut_down` asks it to finish what it carries and take
+/// nothing more: an HTTP/2 one sends GOAWAY. Whatever it still carries once
+/// the drain budget passed is dropped, every socket an HTTP/2 connection
+/// carries with it.
+async fn drive<C, E>(
+    connection: C,
+    shut_down: impl FnOnce(Pin<&mut C>),
+    lifetime: &Lifetime,
+    stop: &CancellationToken,
+) where
+    C: Future<Output = Result<(), E>>,
+    E: Display,
+{
     let mut connection = pin!(connection);
     let result = tokio::select! {
         result = connection.as_mut() => result,
@@ -1071,7 +1148,7 @@ pub(crate) async fn serve_connection<I>(
                 () = stop.cancelled() => {}
             }
         } => {
-            connection.as_mut().graceful_shutdown();
+            shut_down(connection.as_mut());
             let stopped = async {
                 stop.cancelled().await;
                 time::sleep(DRAIN_BUDGET).await;
@@ -1331,16 +1408,30 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
     use std::sync::mpsc;
 
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process;
+    use futures_util::{SinkExt, StreamExt};
     use http::Method;
+    use http::header::SEC_WEBSOCKET_VERSION;
+    use hyper::client::conn::http2::{self, SendRequest};
+    use hyper::ext::Protocol;
+    use hyper::upgrade::Upgraded;
     use test_case::test_case;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
     use crate::auth::LoginCode;
     use crate::test_server::{TestServer, UNFINISHED_BODY};
+    use crate::websocket::{self, WEBSOCKET};
 
     const HELD_CONNECTIONS: u32 = 2;
     const PARTIAL_CONNECT_HEADERS: &[u8] = b"GET / HTTP/1.1\r\nHost: incomplete";
@@ -1348,6 +1439,16 @@ mod tests {
     const CONNECT_TEST_BUFFER: usize = 1024;
     const CONNECT_TEST_PORT: u16 = 1;
     const CONNECT_TEST_MARGIN: Duration = Duration::from_secs(1);
+    const H2_TEST_BUFFER: usize = 1024 * 1024;
+    const H2_PAGE_URL: &str = "http://localhost/";
+    const H2_SOCKET_URL: &str = "http://localhost/socket";
+    const H2_SOCKET_PATH: &str = "/socket";
+    const OVERSIZED_FIELD: &str = "x-oversized";
+    const WEBSOCKET_VERSION: &str = "13";
+    const SOCKETS_PER_CONNECTION: usize = 2;
+    const ECHOED: &str = "echoed";
+    const SOCKET_DROPPED: &str = "a socket ended while it held its connection open";
+    const SOCKET_OUTLIVED_STOP: &str = "a socket outlived the stop and the drain budget";
 
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
@@ -1434,6 +1535,148 @@ mod tests {
         } else {
             assert!(!task.is_finished());
             task.abort();
+        }
+    }
+
+    /// Echoes what a socket on the connection says, until the page ends it.
+    async fn echo_socket(mut request: Request) -> Response {
+        let opening = match websocket::opening(&request) {
+            Ok(opening) => opening,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let (response, upgrading) = opening.accept(&mut request, None);
+        tokio::spawn(async move {
+            let Ok(socket) = upgrading.opened().await else {
+                return;
+            };
+            let mut socket = WebSocketStream::from_raw_socket(socket, Role::Server, None).await;
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_text() && socket.send(message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        response
+    }
+
+    /// One connection served as `ingress` for `lifetime`, and an HTTP/2
+    /// client on its other end.
+    async fn http2_to(
+        ingress: Ingress,
+        lifetime: Duration,
+        stop: &CancellationToken,
+    ) -> (SendRequest<Body>, JoinHandle<()>) {
+        let (client, server): (DuplexStream, DuplexStream) = tokio::io::duplex(H2_TEST_BUFFER);
+        let router = Router::new()
+            .route(H2_SOCKET_PATH, websocket::route(echo_socket))
+            .fallback(get(|| async { StatusCode::OK }));
+        let served = tokio::spawn(serve_connection(
+            TokioIo::new(server),
+            router,
+            Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, CONNECT_TEST_PORT))),
+            Tailnet(false),
+            ingress,
+            lifetime,
+            stop.clone(),
+        ));
+        let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        (sender, served)
+    }
+
+    fn page(oversized: bool) -> http::Request<Body> {
+        let mut page = http::Request::get(H2_PAGE_URL);
+        if oversized {
+            page = page.header(
+                OVERSIZED_FIELD,
+                "a".repeat(MAX_H2_HEADER_LIST_BYTES as usize),
+            );
+        }
+        page.body(Body::empty()).unwrap()
+    }
+
+    /// Plaintext listeners speak HTTP/1.1 only; the tunnel's TLS
+    /// connections speak HTTP/2 too, with bounded headers.
+    #[test_case(Ingress::Connect, false, true ; "connect_ingress")]
+    #[test_case(Ingress::Direct, false, false ; "direct_ingress")]
+    #[test_case(Ingress::Connect, true, false ; "headers_past_the_bound")]
+    #[tokio::test]
+    async fn http2_reaches_only_the_tunnels_connections(
+        ingress: Ingress,
+        oversized: bool,
+        answered: bool,
+    ) {
+        let stop = CancellationToken::new();
+        let (mut sender, _served) = http2_to(ingress, SERVE_LIMITS.lifetime, &stop).await;
+
+        let status = sender
+            .send_request(page(oversized))
+            .await
+            .map(|reply| reply.status());
+
+        assert_eq!(
+            status.is_ok_and(|status| status == StatusCode::OK),
+            answered
+        );
+    }
+
+    /// Opens a socket on the HTTP/2 connection `sender` holds, once the
+    /// server's settings allow it.
+    async fn open_socket(sender: &mut SendRequest<Body>) -> WebSocketStream<TokioIo<Upgraded>> {
+        sender.send_request(page(false)).await.unwrap();
+        let opening = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri(H2_SOCKET_URL)
+            .extension(Protocol::from_static(WEBSOCKET))
+            .header(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION)
+            .body(Body::empty())
+            .unwrap();
+        let opened = sender.send_request(opening).await.unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let upgraded = hyper::upgrade::on(opened).await.unwrap();
+        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None).await
+    }
+
+    /// An HTTP/2 connection carries its sockets, so they hold it open past
+    /// its lifetime, and a stop drops them with it once the drain budget
+    /// passed.
+    #[test_case(false ; "past_the_lifetime")]
+    #[test_case(true ; "at_a_stop")]
+    #[tokio::test(start_paused = true)]
+    async fn http2_sockets_live_and_end_with_their_connection(stopped: bool) {
+        let stop = CancellationToken::new();
+        let (mut sender, served) = http2_to(Ingress::Connect, SHORT_LIFETIME, &stop).await;
+        let mut sockets = Vec::new();
+        for _ in 0..SOCKETS_PER_CONNECTION {
+            sockets.push(open_socket(&mut sender).await);
+        }
+
+        if stopped {
+            stop.cancel();
+            time::timeout(DRAIN_BUDGET + CONNECT_TEST_MARGIN, served)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            time::sleep(SHORT_LIFETIME + DRAIN_BUDGET + CONNECT_TEST_MARGIN).await;
+        }
+
+        for socket in &mut sockets {
+            let echoed = async {
+                socket.send(Message::text(ECHOED)).await.ok()?;
+                socket.next().await?.ok()
+            };
+            if stopped {
+                assert!(echoed.await.is_none(), "{SOCKET_OUTLIVED_STOP}");
+            } else {
+                assert_eq!(
+                    echoed.await,
+                    Some(Message::text(ECHOED)),
+                    "{SOCKET_DROPPED}"
+                );
+            }
         }
     }
 

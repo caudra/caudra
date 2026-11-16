@@ -33,6 +33,9 @@ use super::{
 };
 use crate::{Ingress, Peer, SERVE_LIMITS, Tailnet, serve_connection};
 
+/// What the acceptor offers a browser, HTTP/2 first. A node that dials in
+/// offers no protocol, so its WebSocket speaks HTTP/1.1.
+const H2: &[u8] = b"h2";
 const HTTP_1_1: &[u8] = b"http/1.1";
 const HTTPS: &str = "https";
 const NO_HOST: &str = "has no host";
@@ -164,7 +167,7 @@ fn acceptor(certificates: Arc<Certificates>) -> Result<TlsAcceptor, ConnectFailu
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(certificates);
-    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    config.alpn_protocols = vec![H2.to_vec(), HTTP_1_1.to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 

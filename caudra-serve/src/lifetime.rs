@@ -1,7 +1,8 @@
 //! How long a connection lasts. Most requests take milliseconds and live by
 //! the connection's own lifetime; one that runs git over a whole tree holds
 //! the connection open until it answers, up to as long as git may take, and
-//! an event stream holds it until the stream ends.
+//! an event stream holds it until the stream ends. An HTTP/2 connection
+//! carries many requests and sockets at once, so each holds it apart.
 
 use std::future;
 use std::sync::Arc;
@@ -15,26 +16,28 @@ use tokio::time::{self, Instant};
 #[derive(Clone)]
 pub(crate) struct Lifetime {
     ends: Instant,
-    held: Arc<watch::Sender<Held>>,
+    holds: Arc<watch::Sender<Vec<Held>>>,
 }
 
 /// What keeps a connection open past its own lifetime.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
-    Not,
     Until(Instant),
     Open,
 }
 
 /// Keeps the connection open until dropped, or until its limit passes.
 #[must_use]
-pub(crate) struct Hold(Arc<watch::Sender<Held>>);
+pub(crate) struct Hold {
+    holds: Arc<watch::Sender<Vec<Held>>>,
+    held: Held,
+}
 
 impl Lifetime {
     pub(crate) fn starting_now(lifetime: Duration) -> Self {
         Self {
             ends: Instant::now() + lifetime,
-            held: Arc::new(watch::Sender::new(Held::Not)),
+            holds: Arc::new(watch::Sender::new(Vec::new())),
         }
     }
 
@@ -50,8 +53,11 @@ impl Lifetime {
     }
 
     fn held_as(&self, held: Held) -> Hold {
-        self.held.send_replace(held);
-        Hold(Arc::clone(&self.held))
+        self.holds.send_modify(|holds| holds.push(held));
+        Hold {
+            holds: Arc::clone(&self.holds),
+            held,
+        }
     }
 
     /// Waits until the lifetime has passed and no request holds it.
@@ -66,13 +72,16 @@ impl Lifetime {
     }
 
     async fn passed(&self, ends: Instant) {
-        let mut held = self.held.subscribe();
+        let mut holds = self.holds.subscribe();
         loop {
-            let until = match *held.borrow_and_update() {
-                Held::Not => Some(ends),
-                Held::Until(until) => Some(until.max(ends)),
-                Held::Open => None,
-            };
+            let until =
+                holds
+                    .borrow_and_update()
+                    .iter()
+                    .try_fold(ends, |latest, held| match held {
+                        Held::Until(until) => Some(latest.max(*until)),
+                        Held::Open => None,
+                    });
             let passed = async {
                 match until {
                     Some(until) => time::sleep_until(until).await,
@@ -81,7 +90,7 @@ impl Lifetime {
             };
             tokio::select! {
                 () = passed => return,
-                changed = held.changed() => if changed.is_err() {
+                changed = holds.changed() => if changed.is_err() {
                     return;
                 },
             }
@@ -91,7 +100,11 @@ impl Lifetime {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.0.send_replace(Held::Not);
+        self.holds.send_modify(|holds| {
+            if let Some(index) = holds.iter().position(|held| *held == self.held) {
+                holds.swap_remove(index);
+            }
+        });
     }
 }
 
@@ -153,5 +166,29 @@ mod tests {
             );
             assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
         }
+    }
+
+    /// One HTTP/2 connection carries a socket and requests at once, so a
+    /// request that lets go leaves the socket's hold in place.
+    #[test_case(true ; "open_hold_outlives_a_timed_one")]
+    #[test_case(false ; "timed_hold_outlives_an_open_one")]
+    #[tokio::test(start_paused = true)]
+    async fn each_hold_keeps_the_connection_until_the_last_lets_go(open_last: bool) {
+        let lifetime = Lifetime::starting_now(LIFETIME);
+        time::advance(LIFETIME).await;
+        let (first, last) = if open_last {
+            (lifetime.hold(HOLD), lifetime.hold_open())
+        } else {
+            (lifetime.hold_open(), lifetime.hold(HOLD))
+        };
+        drop(first);
+        let mut drained = pin!(lifetime.drained(BUDGET));
+
+        assert!(
+            timeout(BUDGET * 2, &mut drained).await.is_err(),
+            "{DRAINED_DESPITE_HOLD}"
+        );
+        drop(last);
+        assert!(timeout(TICK, drained).await.is_ok(), "{NOT_DRAINED}");
     }
 }

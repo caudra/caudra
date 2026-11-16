@@ -42,6 +42,7 @@ use crate::terminal::{
     self, TERMINAL_CONNECT_PATH, TERMINAL_OPEN_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH,
     TERMINALS_PATH, Terminals,
 };
+use crate::websocket;
 use crate::workbench::{self, Diffs};
 use crate::{browser, media};
 
@@ -341,7 +342,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Browser, browser::socket_routes()))
         .merge(serving(
             LinkService::Terminal,
-            Router::new().route(TERMINAL_CONNECT_PATH, get(terminal::connect)),
+            Router::new().route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect)),
         ))
         .merge(credentialed)
         .route_layer(middleware::from_fn(require_admitted_origin));

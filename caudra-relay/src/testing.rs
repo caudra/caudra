@@ -635,6 +635,11 @@ impl TestRelay {
             .await;
     }
 
+    /// How many client streams the relay splices to devices now.
+    pub fn streams_open(&self) -> u64 {
+        self.shared.metrics.streams_open()
+    }
+
     /// The device authority, in process or in the split issuer.
     pub fn authority(&self) -> &Arc<Authority> {
         &self.authority

@@ -32,6 +32,7 @@ use crate::node::NodeState;
 use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
 use crate::terminal::TERMINALS_OFF;
+use crate::websocket;
 
 #[cfg(test)]
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
@@ -309,7 +310,10 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
 /// The routes a ticket opens instead of a bearer token.
 pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route("/worktrees/{id}/{stream}/connect", get(streams::connect))
+        .route(
+            "/worktrees/{id}/{stream}/connect",
+            websocket::route(streams::connect),
+        )
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
 }

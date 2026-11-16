@@ -12,10 +12,11 @@ use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use hyper::ext::Protocol;
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, require_cli,
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, request_host, require_cli,
     require_credential, require_known_host, require_same_origin,
 };
 use crate::connect::{self, Connect, ConnectLink};
@@ -42,6 +43,7 @@ use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::remote_media;
+use crate::websocket;
 use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -151,7 +153,7 @@ pub(crate) fn router(state: AppState) -> Router {
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
-        .route(ACP_PATH, get(acp_socket::upgrade))
+        .route(ACP_PATH, websocket::route(acp_socket::upgrade))
         .merge(remote_media::media_routes())
         .merge(api)
         .with_state(Arc::clone(&state))
@@ -161,7 +163,7 @@ pub(crate) fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route(NODE_ROUTE, any(forward))
-        .route(link::LINK_PATH, get(link::upgrade))
+        .route(link::LINK_PATH, websocket::route(link::upgrade))
         .with_state(Arc::clone(&state))
         .merge(same_origin)
         .layer(middleware::from_fn_with_state(state, require_known_host))
@@ -178,10 +180,11 @@ async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Respon
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
-/// its path made relative to the node's prefix, `caller` attached in place
-/// of everything else the hub's stack put on it but the connection's
-/// lifetime and the upgrade, and none of the browser's credentials or of
-/// the headers only the hub may set.
+/// its path made relative to the node's prefix, the host it named kept in
+/// its Host field, as the relative path drops HTTP/2's `:authority`,
+/// `caller` attached in place of everything else the hub's stack put on it
+/// but the connection's lifetime, the upgrade and its protocol, and none of the browser's
+/// credentials or of the headers only the hub may set.
 async fn addressed(
     nodes: &Nodes,
     caller: Caller,
@@ -230,6 +233,11 @@ async fn addressed(
         .parse::<Uri>()
         .map_err(|_| Box::new((StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response()))?;
     let (mut parts, body) = request.into_parts();
+    if let Some(host) =
+        request_host(&parts.uri, &parts.headers).and_then(|host| HeaderValue::from_str(host).ok())
+    {
+        parts.headers.insert(HOST, host);
+    }
     let mut extensions = Extensions::new();
     extensions.insert(caller);
     if let Some(lifetime) = parts.extensions.remove::<Lifetime>() {
@@ -237,6 +245,9 @@ async fn addressed(
     }
     if let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() {
         extensions.insert(upgrade);
+    }
+    if let Some(protocol) = parts.extensions.remove::<Protocol>() {
+        extensions.insert(protocol);
     }
     strip_credentials(&mut parts.headers);
     parts.uri = uri;
@@ -393,7 +404,7 @@ mod tests {
     use caudra_link::CloseCode;
     use tokio::sync::oneshot;
 
-    use crate::acp_socket::{BEARER_SCHEME, WEBSOCKET};
+    use crate::acp_socket::BEARER_SCHEME;
     use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
     use crate::media::PREFIX;
     use crate::node::{AcpClient, SELF_PREFIX};
@@ -505,7 +516,7 @@ mod tests {
 
         for ticket in tickets {
             let query = format!("?{TICKET_FIELD}={ticket}");
-            let devtools_socket = || vec![(ORIGIN, OPAQUE_ORIGIN), (UPGRADE, WEBSOCKET)];
+            let devtools_socket = || vec![(ORIGIN, OPAQUE_ORIGIN), (UPGRADE, websocket::WEBSOCKET)];
             for (method, path, headers) in [
                 (Method::GET, format!("{frame}{query}"), vec![]),
                 (

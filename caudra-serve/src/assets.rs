@@ -2,11 +2,11 @@ use std::path::Path;
 
 use axum::Router;
 use axum::response::{IntoResponse, Response};
-use http::header::{ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST};
+use http::header::{ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use include_dir::{Dir, File, include_dir};
 
-use crate::auth::random_token;
+use crate::auth::{random_token, request_host};
 use crate::routes::ONLY_OWN_RESOURCES;
 use crate::stamp::STAMP_FILE;
 
@@ -70,7 +70,7 @@ async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
             asset(file, relative)
         }
         None if relative.starts_with(HASHED_DIR) => StatusCode::NOT_FOUND.into_response(),
-        _ => index(&headers),
+        _ => index(&uri, &headers),
     }
 }
 
@@ -104,7 +104,7 @@ fn asset(file: &'static File<'static>, relative: &str) -> Response {
 /// element while a sheet is open, and the page hands the nonce from its
 /// `csp-nonce` meta tag to it, so only those styles pass, never inline ones an
 /// attacker could inject without the nonce.
-fn index(headers: &HeaderMap) -> Response {
+fn index(uri: &Uri, headers: &HeaderMap) -> Response {
     let nonce = match random_token() {
         Ok(nonce) => nonce,
         Err(error) => {
@@ -112,7 +112,7 @@ fn index(headers: &HeaderMap) -> Response {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+    let host = request_host(uri, headers);
     let mut response = (
         [(CONTENT_TYPE, HTML), (CACHE_CONTROL, REVALIDATE)],
         INDEX_PAGE.replace(NONCE_PLACEHOLDER, &nonce),
@@ -142,7 +142,7 @@ fn page_policy(host: Option<&str>, nonce: &str) -> String {
 #[cfg(test)]
 mod tests {
     use axum::body::to_bytes;
-    use http::header::{REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+    use http::header::{HOST, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
     use test_case::test_case;
     use tokio::runtime::Builder;
 
