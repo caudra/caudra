@@ -12,6 +12,7 @@ pub mod automation;
 pub mod autopilot;
 pub mod background;
 pub mod backups;
+pub mod board;
 #[path = "sessions/cache_warming.rs"]
 pub mod cache_warming;
 pub mod changelog;

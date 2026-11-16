@@ -1448,7 +1448,9 @@ mod tests {
         database
             .connection()
             .execute_batch(&format!(
-                "DROP TABLE commit_origins; \
+                "DROP TABLE board_card_refs; DROP TABLE board_card_sessions; \
+                 DROP TABLE board_cards; DROP TABLE board_lanes; DROP TABLE board_clocks; \
+                 DROP TABLE commit_origins; \
                  ALTER TABLE tool_outputs DROP COLUMN record; DROP TABLE turn_totals; \
                  ALTER TABLE shell_runs DROP COLUMN host; \
                  ALTER TABLE model_usage DROP COLUMN no_cost_estimate;
