@@ -1386,6 +1386,10 @@ impl EventPump {
                 },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
+                AgentEvent::ThinkingBoundary => {
+                    interrupt(&mut reply);
+                    continue;
+                }
                 AgentEvent::ToolPending { id, name } => {
                     let Some(update) = calls.pending(&registry, &id, &name) else {
                         continue;
@@ -2216,10 +2220,11 @@ mod tests {
     use crate::server::SessionSlot;
     use crate::test_support::{
         ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
-        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
-        caller, history_items, no_server, owe, owe_named, permission_manager, permission_request,
-        settled, state_dir, stored_local_plan,
+        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, THOUGHT_CHUNK, TestServer, ZIP_MIME,
+        blob_block, caller, history_items, no_server, owe, owe_named, permission_manager,
+        permission_request, settled, state_dir, stored_local_plan, thought_timeline,
     };
+    use crate::translate::tests::{FIRST_PART, SECOND_PART};
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
     const PLAN_CONTENT: &str = "# Plan\nShip it.";
@@ -2247,6 +2252,9 @@ mod tests {
     const OPEN_CALL: &str = "open-call";
     const TASK_CALL: &str = "task-call";
     const CHUNK_SUFFIX: &str = "_chunk";
+    /// Where [`FIRST_PART`] splits into two deltas, inside its title.
+    const FIRST_PART_SPLIT: usize = 5;
+    const FIRST_PART_DELTAS: (&str, &str) = FIRST_PART.split_at(FIRST_PART_SPLIT);
     const USAGE_UPDATE: &str = "usage_update";
     const AUTH_FAILURE: &str =
         "authentication failed: invalid x-api-key, run `caudra auth login` or check your API key";
@@ -3405,22 +3413,35 @@ mod tests {
         }
     }
 
-    /// The live stream of `blocks`, as the agent sends it for message `id`.
+    /// The live stream of `blocks`, as the agent sends it for message `id`:
+    /// a reasoning block that follows another opens behind a boundary, and an
+    /// empty one streams nothing.
     fn streamed_blocks(id: CaudraId, blocks: &[MsgBlock]) -> Vec<AgentEvent> {
-        iter::once(AgentEvent::MessageStarted {
+        let mut events = vec![AgentEvent::MessageStarted {
             id,
             model: String::new(),
             thinking: None,
-        })
-        .chain(blocks.iter().map(|block| match block {
-            MsgBlock::Text { text } => AgentEvent::TextDelta { text: text.clone() },
-            MsgBlock::Thinking { thinking, .. } => AgentEvent::ThinkingDelta {
-                text: thinking.clone(),
-            },
-            MsgBlock::ToolUse { id, .. } => shell_start(id),
-            _ => panic!("only streamed blocks"),
-        }))
-        .collect()
+        }];
+        let mut reasoning = false;
+        for block in blocks {
+            if matches!(block, MsgBlock::Thinking { thinking, .. } if thinking.is_empty()) {
+                continue;
+            }
+            let thinking = matches!(block, MsgBlock::Thinking { .. });
+            if thinking && reasoning {
+                events.push(AgentEvent::ThinkingBoundary);
+            }
+            reasoning = thinking;
+            events.push(match block {
+                MsgBlock::Text { text } => AgentEvent::TextDelta { text: text.clone() },
+                MsgBlock::Thinking { thinking, .. } => AgentEvent::ThinkingDelta {
+                    text: thinking.clone(),
+                },
+                MsgBlock::ToolUse { id, .. } => shell_start(id),
+                _ => panic!("only streamed blocks"),
+            });
+        }
+        events
     }
 
     /// Each chunk as its kind, message id, and text.
@@ -3454,10 +3475,16 @@ mod tests {
         MsgBlock::tool_use(id, SHELL_TOOL, serde_json::json!({}))
     }
 
+    /// A stored empty reasoning block replays as an empty chunk that draws
+    /// nothing, so only the chunks that say something are compared.
     #[test_case(vec![said("hi")] ; "text_only")]
     #[test_case(vec![thought("plan"), said("answer")] ; "thought_then_text")]
     #[test_case(vec![thought("a"), said("b"), thought("c"), said("d")] ; "interleaved_thoughts")]
     #[test_case(vec![thought("a"), said("b"), called("call-1"), thought("c")] ; "thought_after_a_call")]
+    #[test_case(vec![thought(FIRST_PART), thought(SECOND_PART), said("c")] ; "reasoning_parts")]
+    #[test_case(vec![thought("a"), thought(""), thought("b"), said("c")] ; "an_empty_part_between_reasoning_parts")]
+    #[test_case(vec![thought("a"), said("b"), thought("c"), thought("d")] ; "reasoning_parts_after_text")]
+    #[test_case(vec![thought("a"), called("call-1"), thought("c"), thought("d")] ; "reasoning_parts_after_a_call")]
     fn live_chunks_carry_the_ids_their_replay_does(blocks: Vec<MsgBlock>) {
         let id = CaudraId::generate();
         let live = pump_frames(|pump| pump, streamed_blocks(id, &blocks));
@@ -3478,9 +3505,96 @@ mod tests {
         .map(|update| serde_json::to_value(update).unwrap())
         .collect();
 
+        let saying = |chunks: Vec<(Value, Value, Value)>| -> Vec<_> {
+            chunks.into_iter().filter(|(.., text)| text != "").collect()
+        };
         let live = chunks(live.iter().map(|frame| &frame["params"]["update"]));
         assert!(!live.is_empty());
-        assert_eq!(live, chunks(&replayed));
+        assert_eq!(saying(live), saying(chunks(&replayed)));
+    }
+
+    /// The ids the thought chunks of `updates` carry, in order.
+    fn thought_ids<'a>(updates: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
+        chunks(updates)
+            .into_iter()
+            .filter(|(kind, ..)| kind == THOUGHT_CHUNK)
+            .map(|(_, id, _)| id)
+            .collect()
+    }
+
+    /// Each summary part a provider marks off is a thought of its own, as the
+    /// TUI draws it, and a part never splits on its own deltas.
+    #[test_case(&[&[FIRST_PART]], &[0] ; "one_part_stays_one_thought")]
+    #[test_case(&[&[FIRST_PART_DELTAS.0, FIRST_PART_DELTAS.1]], &[0, 0] ; "one_part_over_two_deltas_stays_one_thought")]
+    #[test_case(&[&[FIRST_PART], &[SECOND_PART]], &[0, 1] ; "two_parts_are_two_thoughts")]
+    fn a_thinking_boundary_starts_the_next_thought(parts: &[&[&str]], runs: &[usize]) {
+        let id = CaudraId::generate();
+        let mut events = vec![AgentEvent::MessageStarted {
+            id,
+            model: String::new(),
+            thinking: None,
+        }];
+        for (index, deltas) in parts.iter().enumerate() {
+            if index > 0 {
+                events.push(AgentEvent::ThinkingBoundary);
+            }
+            events.extend(deltas.iter().map(|text| AgentEvent::ThinkingDelta {
+                text: (*text).into(),
+            }));
+        }
+        events.push(AgentEvent::TextDelta {
+            text: REPLY_TEXT.into(),
+        });
+
+        let frames = pump_frames(|pump| pump, events);
+
+        let expected: Vec<Value> = runs
+            .iter()
+            .map(|run| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX)))
+            .collect();
+        assert_eq!(
+            thought_ids(frames.iter().map(|frame| &frame["params"]["update"])),
+            expected
+        );
+    }
+
+    /// A structured client hears how long each thought took right after its
+    /// last chunk, before the next thought begins.
+    #[test]
+    fn each_thoughts_duration_follows_its_own_chunks() {
+        let id = CaudraId::generate();
+        let events = vec![
+            AgentEvent::MessageStarted {
+                id,
+                model: String::new(),
+                thinking: None,
+            },
+            AgentEvent::ThinkingDelta {
+                text: FIRST_PART.into(),
+            },
+            AgentEvent::ThinkingBoundary,
+            AgentEvent::ThinkingDelta {
+                text: SECOND_PART.into(),
+            },
+            AgentEvent::TextDelta {
+                text: REPLY_TEXT.into(),
+            },
+        ];
+
+        let frames = pump_frames(
+            |pump| {
+                pump.outbound.structured(true);
+                pump
+            },
+            events,
+        );
+
+        let thought = |run: usize| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX));
+        let took = json!(structured::THINKING_DURATION);
+        assert_eq!(
+            thought_timeline(&frames),
+            [thought(0), took.clone(), thought(1), took]
+        );
     }
 
     #[test_case(vec![done(DoneReason::Cancelled)] ; "stopped_turn")]

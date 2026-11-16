@@ -134,6 +134,8 @@ pub struct MessageCursor {
     id: String,
     thoughts: usize,
     thinking: bool,
+    /// Whether the open run of thinking holds any text yet.
+    thought_said: bool,
     /// The model and thinking level the message's request carried, until its
     /// first chunk has said them.
     stamp: Option<Meta>,
@@ -148,6 +150,7 @@ impl MessageCursor {
             id,
             thoughts: 0,
             thinking: false,
+            thought_said: false,
             stamp: None,
         }
     }
@@ -176,11 +179,25 @@ impl MessageCursor {
     pub fn thought(&mut self, text: &str) -> SessionUpdate {
         if !self.thinking {
             self.thinking = true;
+            self.thought_said = false;
             self.thoughts += 1;
         }
+        self.thought_said |= !text.is_empty();
         let id = format!("{}{THOUGHT_ID_INFIX}{}", self.id, self.thoughts - 1);
         let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &id);
         SessionUpdate::AgentThoughtChunk(self.stamp(chunk))
+    }
+
+    /// A stored reasoning block. Live, a block that says anything after
+    /// another reasoning block that said anything streamed behind a boundary,
+    /// so it opens a thought of its own. An empty block streamed nothing and
+    /// splits nothing, but after text or a tool it still opens a run, as
+    /// [`Self::thought`] does.
+    pub(crate) fn thought_block(&mut self, text: &str) -> SessionUpdate {
+        if self.thought_said && !text.is_empty() {
+            self.interrupt();
+        }
+        self.thought(text)
     }
 
     fn stamp(&mut self, chunk: ContentChunk) -> ContentChunk {
@@ -984,7 +1001,9 @@ impl<'a> Replay<'a> {
         for block in &msg.content {
             match block {
                 MsgBlock::Text { text } => self.updates.push(cursor.text(text)),
-                MsgBlock::Thinking { thinking, .. } => self.updates.push(cursor.thought(thinking)),
+                MsgBlock::Thinking { thinking, .. } => {
+                    self.updates.push(cursor.thought_block(thinking));
+                }
                 MsgBlock::ToolUse {
                     id, name, input, ..
                 } => {
@@ -1052,7 +1071,7 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
@@ -1085,6 +1104,8 @@ mod tests {
     const REPLY_MODEL: &str = "claude-test";
     const REPLY_SPEC: &str = "anthropic/claude-test";
     const REPLY_THINKING: &str = "high";
+    pub(crate) const FIRST_PART: &str = "**First**\n\nOne.";
+    pub(crate) const SECOND_PART: &str = "**Second**\n\nTwo.";
 
     #[test_case("1: mod render\n2: mod segment", "```\n1: mod render\n2: mod segment\n```" ; "plain_text_gets_default_fence")]
     #[test_case("has ```rust\ncode\n``` inside", "````\nhas ```rust\ncode\n``` inside\n````" ; "fence_longer_than_inner_backticks")]
@@ -1927,6 +1948,38 @@ mod tests {
             stamps,
             [Value::Null, stamp, Value::Null, Value::Null, Value::Null]
         );
+    }
+
+    /// Each stored reasoning block that says anything streamed as a thought
+    /// of its own, and an empty one streamed nothing to split on.
+    #[test_case(&[FIRST_PART], &[0] ; "one_block_stays_one_thought")]
+    #[test_case(&[FIRST_PART, SECOND_PART], &[0, 1] ; "two_blocks_are_two_thoughts")]
+    #[test_case(&["", FIRST_PART], &[0, 0] ; "an_empty_block_splits_nothing_before")]
+    #[test_case(&[FIRST_PART, "", SECOND_PART], &[0, 0, 1] ; "an_empty_block_splits_nothing_between")]
+    fn replayed_reasoning_blocks_are_separate_thoughts(blocks: &[&str], runs: &[usize]) {
+        let reply = CaudraId::generate();
+        let content = blocks
+            .iter()
+            .map(|text| MsgBlock::thinking((*text).into(), None))
+            .collect();
+        let history = History::restored(expand_message_in(&assistant(content), None, reply));
+
+        let ids: Vec<Value> = replay_history(
+            &ToolRegistry::default(),
+            &history.unwrap(),
+            Path::new(CWD),
+            None,
+            None,
+        )
+        .into_iter()
+        .map(|update| serde_json::to_value(update).unwrap()["messageId"].clone())
+        .collect();
+
+        let expected: Vec<Value> = runs
+            .iter()
+            .map(|run| json!(format!("{reply}{THOUGHT_ID_INFIX}{run}")))
+            .collect();
+        assert_eq!(ids, expected);
     }
 
     #[test_case(DoneReason::EndTurn, StopReason::EndTurn ; "end_turn")]

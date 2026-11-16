@@ -371,12 +371,6 @@ impl ReasoningItem {
         }
     }
 
-    fn has_part(&self, summary_index: u64) -> bool {
-        self.parts
-            .iter()
-            .any(|part| part.summary_index == summary_index)
-    }
-
     fn part(&mut self, summary_index: u64) -> &mut ReasoningPart {
         let position = self
             .parts
@@ -532,18 +526,12 @@ pub(crate) async fn parse_sse(
                 if item["type"].as_str() == Some("reasoning") {
                     let item_id = item["id"].as_str();
                     let reasoning_index = parsed["output_index"].as_u64();
-                    let position = match reasoning
+                    let position = reasoning
                         .iter()
                         .position(|known| known.is(reasoning_index, item_id))
-                    {
-                        Some(position) => position,
-                        None => {
-                            if has_reasoning_text(&reasoning) {
-                                event_tx.send_async(ProviderEvent::ThinkingBoundary).await?;
-                            }
+                        .unwrap_or_else(|| {
                             open_reasoning_item(&mut reasoning, reasoning_index, item_id)
-                        }
-                    };
+                        });
                     let opened = &mut reasoning[position];
                     opened.name_if_unnamed(item_id);
                     if let Some(encrypted_content) = encrypted_content_of(item) {
@@ -767,6 +755,7 @@ pub(crate) async fn parse_sse(
                 if let Some(delta) = parsed["delta"].as_str()
                     && !delta.is_empty()
                 {
+                    let had_text = has_reasoning_text(&reasoning);
                     let item = reasoning_item(
                         &mut reasoning,
                         parsed["output_index"].as_u64(),
@@ -776,7 +765,13 @@ pub(crate) async fn parse_sse(
                         .as_u64()
                         .or_else(|| item.parts.last().map(|part| part.summary_index))
                         .unwrap_or(0);
-                    item.part(summary_index).text.push_str(delta);
+                    let part = item.part(summary_index);
+                    // The stored message keeps each part that says anything as
+                    // a block of its own, however the part was opened.
+                    if had_text && part.text.is_empty() {
+                        event_tx.send_async(ProviderEvent::ThinkingBoundary).await?;
+                    }
+                    part.text.push_str(delta);
                     event_tx
                         .send_async(ProviderEvent::ThinkingDelta {
                             text: delta.to_string(),
@@ -790,7 +785,6 @@ pub(crate) async fn parse_sse(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                let had_text = has_reasoning_text(&reasoning);
                 let item = reasoning_item(
                     &mut reasoning,
                     parsed["output_index"].as_u64(),
@@ -803,12 +797,7 @@ pub(crate) async fn parse_sse(
                         .max()
                         .map_or(0, |index| index + 1)
                 });
-                if !item.has_part(summary_index) {
-                    item.part(summary_index);
-                    if had_text {
-                        event_tx.send_async(ProviderEvent::ThinkingBoundary).await?;
-                    }
-                }
+                item.part(summary_index);
             }
 
             "response.completed" => {
@@ -984,6 +973,11 @@ mod tests {
     const FIRST_SUMMARY: [&str; 3] = ["**Planning summaries**", "\n\nI", " need to wrap up"];
     const SECOND_SUMMARY: [&str; 2] = ["Al", "right"];
     const ANSWER: [&str; 2] = ["There", " are three"];
+    const ITEM_ADDED: &str = "response.output_item.added";
+    const PART_ADDED: &str = "response.reasoning_summary_part.added";
+    const SUMMARY_DELTA: &str = "response.reasoning_summary_text.delta";
+    const COMPLETED: &str = "response.completed";
+    const PARTS: [&str; 2] = ["First part", "Second part"];
 
     #[test_case("completed", "response.completed", true ; "completed_response")]
     #[test_case("completed", "response.incomplete", false ; "token_truncated_after_done")]
@@ -1874,6 +1868,73 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
                     .count(),
                 1
             );
+        })
+    }
+
+    fn reasoning_added(output_index: u64) -> (&'static str, Value) {
+        (
+            ITEM_ADDED,
+            json!({"output_index":output_index,"item":{"type":"reasoning","summary":[]}}),
+        )
+    }
+
+    fn part_added(output_index: u64, summary_index: u64) -> (&'static str, Value) {
+        (
+            PART_ADDED,
+            json!({"output_index":output_index,"summary_index":summary_index}),
+        )
+    }
+
+    fn summary_delta(output_index: u64, summary_index: u64, delta: &str) -> (&'static str, Value) {
+        (
+            SUMMARY_DELTA,
+            json!({"output_index":output_index,"summary_index":summary_index,"delta":delta}),
+        )
+    }
+
+    /// However a summary part or reasoning item opens, the live stream marks
+    /// off the thoughts the stored message keeps, one boundary each.
+    #[test_case(vec![summary_delta(0, 0, PARTS[0]), summary_delta(0, 1, PARTS[1])] ; "parts_opened_by_their_deltas")]
+    #[test_case(vec![summary_delta(0, 0, PARTS[0]), summary_delta(1, 0, PARTS[1])] ; "an_item_opened_by_its_delta")]
+    #[test_case(vec![reasoning_added(0), summary_delta(0, 0, PARTS[0]), reasoning_added(1), summary_delta(1, 0, PARTS[1])] ; "items_added_before_their_parts")]
+    #[test_case(vec![part_added(0, 0), summary_delta(0, 0, PARTS[0]), part_added(0, 1), summary_delta(0, 1, PARTS[1])] ; "parts_added_before_their_text")]
+    #[test_case(vec![part_added(0, 0), summary_delta(0, 0, PARTS[0]), part_added(0, 1), part_added(0, 2), summary_delta(0, 2, PARTS[1])] ; "an_empty_part_splits_nothing")]
+    fn live_thinking_splits_where_the_stored_message_does(mut events: Vec<(&str, Value)>) {
+        smol::block_on(async {
+            events.push((
+                COMPLETED,
+                json!({"response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}),
+            ));
+            let sse: String = events
+                .iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect();
+
+            let (response, events) = run_sse(&sse).await;
+
+            let mut live: Vec<String> = Vec::new();
+            for event in events {
+                match event {
+                    ProviderEvent::ThinkingBoundary => live.push(String::new()),
+                    ProviderEvent::ThinkingDelta { text } => match live.last_mut() {
+                        Some(thought) => thought.push_str(&text),
+                        None => live.push(text),
+                    },
+                    _ => {}
+                }
+            }
+            let stored: Vec<String> = response
+                .unwrap()
+                .message
+                .content
+                .into_iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Thinking { thinking, .. } => Some(thinking),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(live, PARTS);
+            assert_eq!(stored, PARTS);
         })
     }
 
