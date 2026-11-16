@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THINKING, W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY } from "./model"
 import { chatHeaderAction } from "./menus"
 import { BTW_STOPPED } from "../src/btw/reducer"
-import { MAY_MISS_EDITS } from "../src/changes/tree"
+import { ABOUT_CHANGES, unreportedEditsExplanation } from "../src/changes/tree"
 
 const exec = promisify(execFile)
 
@@ -137,6 +137,24 @@ test("each turn lists the files it changed and opens their diffs", async ({ page
   const changes = page.getByTestId("turn-changes")
   const changed = changes.getByRole("button", { name: /^2 files changed \(\+4 −0\)$/ })
   await expect(changed).toBeVisible()
+  const notice = changes.getByRole("button", { name: ABOUT_CHANGES })
+  const explanation = page.getByRole("dialog", { name: ABOUT_CHANGES })
+  const explanationText = unreportedEditsExplanation([{ tool: "shell", count: 1 }])
+  await expect(notice).toBeVisible()
+  await expect(explanation).toHaveCount(0)
+  await dark(page, false)
+  await shot(page, `${info.project.name}-g5-footer`)
+  if (info.project.name === "desktop") {
+    await notice.focus()
+    await notice.press("Enter")
+  } else {
+    await notice.tap()
+  }
+  await expect(explanation).toHaveText(explanationText)
+  await expect(changed).toHaveAttribute("aria-expanded", "false")
+  await shot(page, `${info.project.name}-g5-popover`)
+  await page.keyboard.press("Escape")
+  await expect(explanation).toHaveCount(0)
   await changed.click()
   const files = changes.getByRole("list", { name: "Changed files" })
   await expect(files.getByRole("button", { name: /^w8d/ })).toBeVisible()
@@ -146,11 +164,13 @@ test("each turn lists the files it changed and opens their diffs", async ({ page
   await shot(page, `${info.project.name}-w8d-changes`)
 
   await prompt(page, W8D_SHELL_PROMPT, W8D_SHELL_REPLY)
-  await expect(changes.last()).toContainText(MAY_MISS_EDITS)
-  await expect(changes).toHaveCount(2)
+  await expect(changes).toHaveCount(1)
   await page.reload()
   await expect(changed).toBeVisible()
-  await expect(changes.last()).toContainText(MAY_MISS_EDITS)
+  await expect(changes).toHaveCount(1)
+  await notice.click()
+  await expect(explanation).toHaveText(explanationText)
+  await page.keyboard.press("Escape")
   await dark(page, true)
   await changed.click()
   await expect(files).toBeVisible()

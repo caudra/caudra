@@ -1,9 +1,11 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { InfoIcon } from "lucide-react"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
 import { useNear } from "@/chat/near"
 import { promptMessageId } from "@/chat/timeline"
-import { changeTotals, MAY_MISS_EDITS } from "@/changes/tree"
+import { ABOUT_CHANGES, changeTotals, unreportedEditsExplanation } from "@/changes/tree"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { sessionFeatures, useApp } from "@/store"
 
 const TurnFiles = lazy(() => import("@/changes/turn-files"))
@@ -39,13 +41,14 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
   }, [supported, near, complete, sessionId, loadChanges])
 
   if (!supported) return null
-  if (!turn || (turn.files.length === 0 && !turn.mayMissEdits)) return <div ref={sentinel} />
+  if (!turn || turn.files.length === 0) return <div ref={sentinel} />
   const { additions, deletions } = changeTotals(turn.files)
   const count = turn.files.length + turn.omittedFiles
   return (
     <div ref={sentinel} className="mt-2 text-xs text-muted-foreground" data-testid="turn-changes">
-      {count > 0 ? (
+      <div className="flex items-center">
         <button
+          type="button"
           className="flex min-h-11 items-center gap-2 rounded-md px-2 hover:bg-accent hover:text-accent-foreground"
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
@@ -53,8 +56,23 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
           <span aria-hidden>{expanded ? "▾" : "▸"}</span>
           {changedFilesLabel(count, additions, deletions)}
         </button>
-      ) : null}
-      {turn.mayMissEdits && <p className="px-2">{MAY_MISS_EDITS}</p>}
+        {turn.mayMissEdits && turn.unreportedBy?.length !== 0 && (
+          <Popover>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label={ABOUT_CHANGES}
+                className="flex size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:size-11"
+              >
+                <InfoIcon aria-hidden className="size-3.5" />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent side="top" align="end" className="text-xs" aria-label={ABOUT_CHANGES}>
+              <p>{unreportedEditsExplanation(turn.unreportedBy)}</p>
+            </PopoverContent>
+          </Popover>
+        )}
+      </div>
       {expanded && (
         <Suspense fallback={<p className="px-2">Loading files…</p>}>
           <TurnFiles sessionId={sessionId} turn={turn} />

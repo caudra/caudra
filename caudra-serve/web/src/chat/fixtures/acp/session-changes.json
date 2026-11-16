@@ -31,7 +31,13 @@
         }
       ],
       "omittedFiles": 0,
-      "mayMissEdits": true
+      "mayMissEdits": true,
+      "unreportedBy": [
+        {
+          "tool": "shell",
+          "count": 1
+        }
+      ]
     }
   ]
 }

@@ -303,6 +303,7 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: W8D_PROMPT, turns: [
     ...Object.entries(W8D_FILES).map(([filePath, content]) => ({ tool: { name: "file_write", arguments: { filePath, content } } })),
+    { tool: { name: "shell", arguments: { command: "printf 'w8d mixed turn\\n'" } } },
     { text: W8D_REPLY },
   ] },
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },

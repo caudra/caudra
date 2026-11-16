@@ -154,6 +154,10 @@ One side question runs at a time per session, and a second fails with `invalid_r
 
 `structure` has the shape the [Workbench API](/docs/serve/#workbench-api-experimental) describes. The two session methods read the session as saved. `source` is `toolOutputs`, because the list comes from the results that file edit tools saved, including those inside `batch`. A shell command, a task, or a `code` snippet can change files without saying which, so a turn that ran one has `mayMissEdits: true` and appears in the list even when it shows no files. A `messageId` that names no prompt of the session fails with `invalid_params`, and so does a diff of a path that turn did not edit.
 
+`unreportedBy`, when present, counts by tool name the calls that ran and could change files without reporting which, such as `[{"tool": "shell", "count": 2}]`. Refused, rejected and cancelled calls are left out, as are failed file edits. A `batch` counts its successful children, including children that finished before the batch was cancelled. A shell command is counted even when it only read files, because the session does not save how its command was classified. The counts do not mean that these calls changed files.
+
+When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty array means no unreported calls were counted, so clients should show no extra notice. If the field is absent, clients can use a generic explanation for older servers. Turns with no listed files need no notice either.
+
 ### MCP resources (experimental)
 
 | Method | What it does |
