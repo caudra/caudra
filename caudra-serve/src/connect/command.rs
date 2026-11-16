@@ -2,7 +2,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use caudra_config::ConnectConfig;
 use caudra_config::connect::{LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice};
@@ -13,15 +12,13 @@ use url::Url;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectChange};
 use super::{
-    Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, RelayNetwork, UNAVAILABLE,
+    Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
+    RelayNetwork, UNAVAILABLE,
 };
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
 use crate::{ServeError, qr};
 
-/// Enabling waits for the tunnel on the server, which answers within its
-/// own wait.
-const ENABLE_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGN_IN_LINE: &str =
     "Open this link on another device to sign it in, once, within 5 minutes:";
 const LINK_LINE: &str =
@@ -53,7 +50,7 @@ pub fn connect_enable(
                 location,
                 expected_device_id,
             },
-            ENABLE_TIMEOUT,
+            ENABLE_ANSWER_WITHIN,
         )
         .map_err(refused)?;
     let mut lines = status_lines(&status);

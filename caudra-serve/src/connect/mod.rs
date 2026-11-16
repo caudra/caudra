@@ -91,8 +91,15 @@ const MISMATCH_RETRY: Duration = Duration::from_secs(60 * 60);
 /// A monotonic clock may stand still while the machine sleeps, so a
 /// renewal weeks away is looked at again within this.
 const RECHECK_AT_MOST: Duration = Duration::from_secs(60 * 60);
-/// How long enabling waits for the tunnel before it answers.
+/// How long enabling waits for the tunnel, from the request, before it
+/// answers.
 const ENABLE_WAIT: Duration = Duration::from_secs(15);
+/// Long enough past [`ENABLE_WAIT`] for the answer to be written.
+const ENABLE_ANSWER_SLACK: Duration = Duration::from_secs(5);
+/// How long an enable request may take: the server holds its connection
+/// open that long, past the connection's own lifetime, and the command
+/// line waits as long for the answer.
+const ENABLE_ANSWER_WITHIN: Duration = ENABLE_WAIT.saturating_add(ENABLE_ANSWER_SLACK);
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 const NOT_FOUND: u16 = 404;
 const GONE: u16 = 410;
@@ -701,6 +708,7 @@ impl Connect {
         location: Option<LocationChoice>,
         expected_device_id: Option<String>,
     ) -> Result<ConnectStatus, ConnectRefusal> {
+        let answer_by = time::Instant::now() + ENABLE_WAIT;
         let control = Arc::clone(&self.control).lock_owned().await;
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
@@ -815,7 +823,7 @@ impl Connect {
                 || status.tunnel_error.is_some()
                 || status.suspended.is_some()
         });
-        if time::timeout(ENABLE_WAIT, settled).await.is_err() {
+        if time::timeout_at(answer_by, settled).await.is_err() {
             tracing::debug!(wait = ?ENABLE_WAIT, "connect is not online yet");
         }
         let status = self.status();
@@ -1193,7 +1201,13 @@ impl Connect {
                     status.device_location = destination.location.clone();
                 });
                 self.certificates.clear();
-                let registered = match client.register().await {
+                // A new key solves proof of work first, for seconds or
+                // minutes, so control is let go meanwhile: whatever changes
+                // the pending registration stops this run before it does.
+                drop(control);
+                let registered = client.register().await;
+                control = Arc::clone(&self.control).lock_owned().await;
+                let registered = match registered {
                     Ok(device) => device,
                     Err(error) => {
                         if matches!(
@@ -1611,6 +1625,7 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::HashSet;
     use std::fs;
+    use std::net::TcpListener as StdTcpListener;
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::PoisonError;
@@ -2840,6 +2855,48 @@ mod tests {
         if !moves || confirmed {
             result.unwrap();
         }
+    }
+
+    /// A registration still waiting for the relay, as it does while the
+    /// device solves its proof of work, holds nothing that enabling again
+    /// waits on, so that answers within its own wait.
+    #[test_case((); "enable_during_registration")]
+    #[tokio::test(start_paused = true)]
+    async fn enabling_while_a_registration_waits_answers_within_its_wait(_: ()) {
+        let relay = StdTcpListener::bind(LOOPBACK).unwrap();
+        let state = private_state();
+        let config = ConnectConfig {
+            enabled: true,
+            relay: RelayChoice::Own(
+                format!("http://{}", relay.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+            ),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        let connect = Arc::new(Connect::new(
+            Some(config),
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        ));
+        let stop = CancellationToken::new();
+        connect.serve(Router::new(), stop.clone(), Handle::current());
+        connect
+            .status
+            .subscribe()
+            .wait_for(|status| status.device_id.is_some())
+            .await
+            .unwrap();
+
+        let status = timeout(ENABLE_WAIT + BEFORE_DEADLINE, connect.enable())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(status.state, ConnectState::Registering);
+        assert_eq!(status.tunnel_error, None);
+        stop.cancel();
     }
 
     #[test_case((); "legacy_adoption")]

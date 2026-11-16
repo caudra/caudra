@@ -6,11 +6,12 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use caudra_config::connect::LocationChoice;
 use serde::{Deserialize, Serialize};
 
-use super::{ConnectRefusal, ConnectStatus};
+use super::{Connect, ConnectRefusal, ConnectStatus, ENABLE_ANSWER_WITHIN};
+use crate::lifetime::Lifetime;
 use crate::routes::AppState;
 
 pub(crate) const CONNECT_PATH: &str = "/api/connect";
@@ -37,12 +38,24 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<ConnectStatus> {
 /// online, failed, or took too long.
 async fn enable(
     State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
     change: Option<Json<ConnectChange>>,
 ) -> Response {
     let change = change.map(|Json(change)| change).unwrap_or_default();
+    enable_holding(&state.connect, &lifetime, change).await
+}
+
+/// Registering a new device solves proof of work first, which can outlast
+/// the connection's lifetime, so the request holds its connection until
+/// enabling answers.
+async fn enable_holding(
+    connect: &Arc<Connect>,
+    lifetime: &Lifetime,
+    change: ConnectChange,
+) -> Response {
+    let _hold = lifetime.hold(ENABLE_ANSWER_WITHIN);
     answer(
-        state
-            .connect
+        connect
             .enable_at(change.location, change.expected_device_id)
             .await,
     )
@@ -75,23 +88,44 @@ fn answer(result: Result<ConnectStatus, ConnectRefusal>) -> Response {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::sync::Arc;
 
+    use axum::body::{Body, to_bytes};
+    use axum::routing::post;
+    use axum::{Extension, Router};
+    use caudra_config::ConnectConfig;
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
     use caudra_config::connect::{OWN_LOCATION_CONFLICT, RelayChoice};
-    use caudra_connect::api::SuspensionReason;
+    use caudra_connect::api::{DEFAULT_DEVICE_ZONE, SuspensionReason};
     use caudra_connect::location::EU_LOCATION_ID;
-    use http::{Method, StatusCode};
+    use http::header::HOST;
+    use http::{Method, Request, StatusCode};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
     use serde_json::json;
     use test_case::test_case;
+    use tokio::io::duplex;
+    use tokio::runtime::Handle;
+    use tokio_util::sync::CancellationToken;
 
-    use super::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectStatus};
+    use super::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectChange, ConnectStatus, enable_holding};
+    use crate::auth::LOCALHOST;
     use crate::connect::relay_tests::LocalRelay;
-    use crate::connect::store::Store;
-    use crate::connect::{ConnectState, STALE_CONNECT, SUSPENDED_DEVICE, Suspension, UNAVAILABLE};
+    use crate::connect::store::{Store, private_state};
+    use crate::connect::{
+        Connect, ConnectState, RelayNetwork, STALE_CONNECT, SUSPENDED_DEVICE, Suspension,
+        UNAVAILABLE,
+    };
+    use crate::lifetime::Lifetime;
     use crate::test_server::TestServer;
+    use crate::{Ingress, Peer, SERVE_LIMITS, Tailnet, serve_connection};
 
     const CONTACT: &str = "abuse@example.test";
     const MESSAGE: &str = "This device was reported for abuse.";
+    const LOOPBACK: &str = "127.0.0.1:0";
+    const BUFFER: usize = 64 * 1024;
+    const PEER_PORT: u16 = 1;
 
     #[test_case((); "suspension_conflict")]
     fn enabling_a_suspended_device_returns_its_reason_and_contact(_: ()) {
@@ -146,6 +180,67 @@ mod tests {
                 .join(CONFIG_FILE)
                 .exists()
         );
+    }
+
+    /// A relay that takes the registration and never answers it, as one
+    /// does while the device solves its proof of work, keeps the enable
+    /// request open past the connection's lifetime, which then answers that
+    /// connect is still registering.
+    #[test_case((); "registration_outlasting_the_connection")]
+    #[tokio::test(start_paused = true)]
+    async fn enabling_answers_while_registration_outlasts_the_connection(_: ()) {
+        let relay = TcpListener::bind(LOOPBACK).unwrap();
+        let state = private_state();
+        let config = ConnectConfig {
+            enabled: false,
+            relay: RelayChoice::Own(
+                format!("http://{}", relay.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+            ),
+            device_zone: DEFAULT_DEVICE_ZONE.into(),
+        };
+        let connect = Arc::new(Connect::new(
+            Some(config),
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        ));
+        let stop = CancellationToken::new();
+        connect.serve(Router::new(), stop.clone(), Handle::current());
+        let router = Router::new().route(
+            CONNECT_PATH,
+            post(move |Extension(lifetime): Extension<Lifetime>| async move {
+                enable_holding(&connect, &lifetime, ConnectChange::default()).await
+            }),
+        );
+        let (client, server) = duplex(BUFFER);
+        tokio::spawn(serve_connection(
+            TokioIo::new(server),
+            router,
+            Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, PEER_PORT))),
+            Tailnet(false),
+            Ingress::Direct,
+            SERVE_LIMITS.lifetime,
+            stop.clone(),
+        ));
+        let (mut sender, connection) = http1::handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(connection);
+        let request = Request::post(CONNECT_PATH)
+            .header(HOST, LOCALHOST)
+            .body(Body::empty())
+            .unwrap();
+
+        let reply = sender.send_request(request).await.unwrap();
+
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = to_bytes(Body::new(reply.into_body()), usize::MAX)
+            .await
+            .unwrap();
+        let status: ConnectStatus = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status.state, ConnectState::Registering);
+        assert_eq!(status.tunnel_error, None);
+        stop.cancel();
     }
 
     #[test]
