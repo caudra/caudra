@@ -26,7 +26,7 @@ use rusqlite::types::Value as SqlValue;
 use thiserror::Error;
 
 use crate::checkout;
-use crate::id::CaudraId;
+use crate::id::{CaudraId, ItemId};
 use crate::paths::canonicalize_clean;
 use crate::sessions::{AFTER_SEPARATOR, SessionDatabase, SessionError};
 use crate::workspace_binding::StoredWorkspaceBinding;
@@ -185,7 +185,7 @@ impl HistoryStream {
 pub struct HistoryRef {
     pub session: CaudraId,
     pub stream: HistoryStream,
-    pub item: CaudraId,
+    pub item: ItemId,
 }
 
 impl fmt::Display for HistoryRef {
@@ -552,7 +552,7 @@ mod fixtures {
 
     use super::{CatchUp, HistoryScope};
     use crate::StateDir;
-    use crate::id::CaudraId;
+    use crate::id::ItemId;
     use crate::sessions::{Session, SessionDatabase};
 
     pub(super) type TestSession = Session<Value, Value, Value>;
@@ -574,11 +574,11 @@ mod fixtures {
     }
 
     /// A fresh UUIDv7 stamped `at_ms`.
-    pub(super) fn id_at(at_ms: u64) -> CaudraId {
-        let mut bytes = *CaudraId::generate().as_bytes();
+    pub(super) fn id_at(at_ms: u64) -> ItemId {
+        let mut bytes = *ItemId::generate().as_bytes();
         bytes[..TIMESTAMP_BYTES]
             .copy_from_slice(&at_ms.to_be_bytes()[MILLIS_BYTES - TIMESTAMP_BYTES..]);
-        CaudraId::from_bytes(bytes)
+        ItemId::from_bytes(bytes)
     }
 
     fn item(at_ms: u64, mut fields: Value) -> Value {
@@ -653,7 +653,7 @@ mod tests {
         let reference = HistoryRef {
             session: CaudraId::generate(),
             stream,
-            item: CaudraId::generate(),
+            item: ItemId::generate(),
         };
         assert_eq!(reference.to_string().parse::<HistoryRef>(), Ok(reference));
     }
@@ -670,7 +670,7 @@ mod tests {
 
     #[test]
     fn reference_with_an_empty_agent_is_refused() {
-        let text = format!("{}//{}", CaudraId::generate(), CaudraId::generate());
+        let text = format!("{}//{}", CaudraId::generate(), ItemId::generate());
         assert_eq!(
             text.parse::<HistoryRef>(),
             Err(HistoryParseError::InvalidRef(text))

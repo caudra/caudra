@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, MessageId};
 use caudra_storage::sessions::{
     StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission, StoredQueuedPrompt,
 };
@@ -247,7 +247,7 @@ pub struct QueueReceiver {
 #[derive(Default)]
 struct DispatchGuards {
     local: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    held_by: HashSet<CaudraId>,
+    held_by: HashSet<ControllerId>,
 }
 
 type SharedDispatchGuard = Arc<Mutex<DispatchGuards>>;
@@ -697,7 +697,7 @@ impl QueueSender {
     }
 
     /// Whether an entry still waiting carries `message` as its message id.
-    pub fn waits_under(&self, message: CaudraId) -> bool {
+    pub fn waits_under(&self, message: MessageId) -> bool {
         self.queue
             .has_matching(|item| item.message_id() == Some(message))
     }
@@ -910,7 +910,7 @@ impl QueueSender {
     }
 
     /// Holds queued work while `controller` says so, waking the dispatch once it lets go.
-    pub fn hold_dispatch(&self, controller: CaudraId, held: bool) {
+    pub fn hold_dispatch(&self, controller: ControllerId, held: bool) {
         let Ok(mut guards) = self.dispatch_guard.lock() else {
             return;
         };

@@ -122,7 +122,7 @@ use crate::automation::{
 };
 use crate::background::{JobOwner, accept_owned_job_event};
 use crate::backups::{database_migration_backup, permission_review_backup};
-use crate::id::CaudraId;
+use crate::id::{CaudraId, Id, IdKind, ItemId, MessageId};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
 use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
@@ -283,7 +283,8 @@ const COLUMN_GAP: &str = "  ";
 const TABLE_INDENT: &str = "  ";
 const MAX_HOLDER_TITLE_BYTES: usize = 60;
 const TITLE_ELLIPSIS: &str = "...";
-const MAX_BASE58_UUID_BYTES: usize = 22;
+/// Bounds the id parser: a prefixed item id is 30 bytes, a legacy one at most 22.
+const MAX_HISTORY_ID_BYTES: usize = 30;
 /// Rich tool output rows at or below this size survive a trim so old
 /// transcripts keep their todo panels and other small structured records.
 const TRIM_KEEP_OUTPUT_BYTES: i64 = 4096;
@@ -1529,7 +1530,7 @@ pub struct HistoryRecord<'a> {
     pub current_cwd: &'a str,
     pub subagent_id: Option<&'a str>,
     pub ordinal: u64,
-    pub history_id: CaudraId,
+    pub history_id: ItemId,
     pub timestamp_ms: u64,
     pub payload: &'a Value,
 }
@@ -1592,7 +1593,7 @@ struct RowDigests {
     auxiliary: Option<RowDigest>,
     /// Kept whole rather than digested: a turn's row is smaller than its
     /// encoding, and only the turn under way changes between saves.
-    turn_totals: HashMap<CaudraId, TurnTotals>,
+    turn_totals: HashMap<MessageId, TurnTotals>,
 }
 
 /// Where a stored session works, and whether that is a remote workspace,
@@ -4916,7 +4917,8 @@ impl SessionDatabase {
             let mut rows = statement.query([])?;
             let mut registered = HashSet::new();
             while let Some(row) = rows.next()? {
-                registered.insert((id_from_row(row, 0)?, row.get::<_, String>(1)?));
+                let session: CaudraId = id_from_row(row, 0)?;
+                registered.insert((session, row.get::<_, String>(1)?));
             }
             registered
         };
@@ -5047,15 +5049,12 @@ impl Drop for PreparedArchive {
     }
 }
 
-fn history_record_identity(payload: &Value) -> Option<(CaudraId, u64)> {
+fn history_record_identity(payload: &Value) -> Option<(ItemId, u64)> {
     let text = payload.get("id")?.as_str()?;
-    if text.len() > MAX_BASE58_UUID_BYTES {
+    if text.len() > MAX_HISTORY_ID_BYTES {
         return None;
     }
-    let id = text.parse::<CaudraId>().ok()?;
-    if id.to_string() != text {
-        return None;
-    }
+    let id = text.parse::<ItemId>().ok()?;
     Some((id, id.created_ms()?))
 }
 
@@ -5681,13 +5680,13 @@ impl RowDigests {
     fn changed_turns<'a>(
         &'a self,
         saved: &'a RowDigests,
-    ) -> impl Iterator<Item = (&'a CaudraId, &'a TurnTotals)> {
+    ) -> impl Iterator<Item = (&'a MessageId, &'a TurnTotals)> {
         self.turn_totals
             .iter()
             .filter(|(prompt, totals)| saved.turn_totals.get(*prompt) != Some(*totals))
     }
 
-    fn dropped_turns<'a>(&'a self, saved: &'a RowDigests) -> impl Iterator<Item = &'a CaudraId> {
+    fn dropped_turns<'a>(&'a self, saved: &'a RowDigests) -> impl Iterator<Item = &'a MessageId> {
         saved
             .turn_totals
             .keys()
@@ -7657,7 +7656,7 @@ fn insert_children<M, U, T>(
 fn upsert_turn_totals<'a>(
     transaction: &Transaction<'_>,
     session_id: CaudraId,
-    turns: impl IntoIterator<Item = (&'a CaudraId, &'a TurnTotals)>,
+    turns: impl IntoIterator<Item = (&'a MessageId, &'a TurnTotals)>,
 ) -> Result<(), SessionError> {
     let mut statement = transaction.prepare_cached(
         "INSERT INTO turn_totals (\
@@ -7700,7 +7699,7 @@ fn upsert_turn_totals<'a>(
 fn delete_turn_totals<'a>(
     transaction: &Transaction<'_>,
     session_id: CaudraId,
-    prompts: impl IntoIterator<Item = &'a CaudraId>,
+    prompts: impl IntoIterator<Item = &'a MessageId>,
 ) -> Result<(), SessionError> {
     let mut statement = transaction
         .prepare_cached("DELETE FROM turn_totals WHERE session_id = ?1 AND prompt_id = ?2")?;
@@ -7716,7 +7715,7 @@ fn delete_turn_totals<'a>(
 fn query_turn_totals(
     connection: &Connection,
     id: CaudraId,
-) -> Result<HashMap<CaudraId, TurnTotals>, SessionError> {
+) -> Result<HashMap<MessageId, TurnTotals>, SessionError> {
     let mut statement = connection.prepare(
         "SELECT prompt_id, input_tokens, output_tokens, cache_creation_input_tokens, \
          cache_read_input_tokens, cost_usd, model, provider, duration_ms \
@@ -8212,19 +8211,22 @@ fn query_tool_usage(
     Ok(values)
 }
 
-pub(crate) fn id_from_row(row: &rusqlite::Row<'_>, index: usize) -> Result<CaudraId, SessionError> {
+pub(crate) fn id_from_row<K: IdKind>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> Result<Id<K>, SessionError> {
     let bytes: Vec<u8> = row.get(index)?;
-    id_from_bytes(&bytes, "session id")
+    id_from_bytes(&bytes, "id")
 }
 
-fn id_from_bytes(bytes: &[u8], field: &'static str) -> Result<CaudraId, SessionError> {
+fn id_from_bytes<K: IdKind>(bytes: &[u8], field: &'static str) -> Result<Id<K>, SessionError> {
     let bytes: [u8; 16] = bytes
         .try_into()
         .map_err(|_| SessionError::CorruptDatabaseValue {
             field,
             reason: format!("expected 16 bytes, found {}", bytes.len()),
         })?;
-    Ok(CaudraId::from_bytes(bytes))
+    Ok(Id::from_bytes(bytes))
 }
 
 pub(crate) fn to_i64(value: impl TryInto<i64>, field: &'static str) -> Result<i64, SessionError> {
@@ -8349,7 +8351,7 @@ mod tests {
     use crate::autopilot::{DECISIONS_TABLE_V24, StoredAutopilotDecision};
     use crate::background::{JobPayload, ShellJobMetadata, TaskEvent, TaskRecord};
     use crate::backups::BACKUPS_DIR;
-    use crate::id::{UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
+    use crate::id::{Item, UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
     use crate::permission_state::StructuredPermissionEffect;
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
@@ -9930,7 +9932,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             Some(&self.0)
         }
 
-        fn turn(&self) -> Option<CaudraId> {
+        fn turn(&self) -> Option<MessageId> {
             self.0.parse().ok()
         }
     }
@@ -10731,7 +10733,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(report.truncated || report.oversized_rows > 0);
     }
 
-    #[test_case("valid", true; "canonical_base58_uuidv7")]
+    #[test_case("valid", true; "prefixed_uuidv7")]
+    #[test_case("legacy", true; "legacy_base58_uuidv7")]
     #[test_case("version", false; "wrong_uuid_version")]
     #[test_case("variant", false; "wrong_uuid_variant")]
     #[test_case("zero_time", false; "zero_creation_timestamp")]
@@ -10744,11 +10747,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "zero_time" => bytes[..UUID_VERSION_BYTE].fill(0),
             _ => {}
         }
-        let id = CaudraId::from_bytes(bytes);
-        let text = if case == "oversized" {
-            "x".repeat(MAX_BASE58_UUID_BYTES + 1)
-        } else {
-            id.to_string()
+        let id = ItemId::from_bytes(bytes);
+        let text = match case {
+            "oversized" => "x".repeat(MAX_HISTORY_ID_BYTES + 1),
+            "legacy" => id.legacy_base58(),
+            _ => id.to_string(),
         };
         let identity = history_record_identity(&json!({"id": text}));
         assert_eq!(identity.is_some(), valid);
@@ -10778,7 +10781,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         session.push_message(TestMessage(ARTIFACT_NAME.into()));
         session.push_message(TestMessage(ARTIFACT_NAME.into()));
         database.save(&session, None).unwrap();
-        let id = CaudraId::from_bytes(HISTORY_UUID.to_be_bytes());
+        let id = ItemId::from_bytes(HISTORY_UUID.to_be_bytes());
         let payload = json!({"id": id, "type": "tool_call"}).to_string();
         database
             .connection
@@ -10843,7 +10846,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
         session.updated_at = serial;
         database.save(&session, None).unwrap();
-        let payload = json!({"id": session.id, "type": "tool_call"}).to_string();
+        let payload = json!({"id": session.id.cast::<Item>(), "type": "tool_call"}).to_string();
         for table in ["main_history_items", "subagent_history_items"] {
             database
                 .connection
@@ -10988,7 +10991,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 limits.max_row_bytes = MAX_IDENTIFIER_BYTES;
                 Some(
                     json!({
-                        "id": newest,
+                        "id": newest.cast::<Item>(),
                         "type": "tool_call",
                         "content": "x".repeat(MAX_IDENTIFIER_BYTES + 1),
                     })
@@ -11108,7 +11111,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             CWD, &limits, Some(cap), &mut report, || false,
             |row| {
                 if row.session_id == newest {
-                    let payload = json!({"id": older, "type": "tool_call"}).to_string();
+                    let payload = json!({"id": older.cast::<Item>(), "type": "tool_call"}).to_string();
                     database.connection.execute(
                         "INSERT INTO main_history_items (session_id, ordinal, payload, byte_count) VALUES (?1, 1, ?2, ?3)",
                         params![
@@ -13460,8 +13463,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
-        let other = CaudraId::generate().to_string();
-        let stores = held_stores(&[session.id.to_string(), other.clone()]);
+        let other = CaudraId::generate().legacy_base58();
+        let stores = held_stores(&[session.id.legacy_base58(), other.clone()]);
 
         database.delete(session.id, Some(0)).unwrap();
         assert_eq!(
@@ -13492,7 +13495,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
-        let stores = held_stores(&[session.id.to_string()]);
+        let stores = held_stores(&[session.id.legacy_base58()]);
         stores.refusing.store(true, Ordering::SeqCst);
         database.change_stores = Some(stores.clone());
         database.delete(session.id, Some(0)).unwrap();
@@ -16381,7 +16384,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let mut session = TestSession::new(MODEL, CWD);
-        let (prompt, later) = (CaudraId::generate(), CaudraId::generate());
+        let (prompt, later) = (MessageId::generate(), MessageId::generate());
         session.push_message(TestMessage(prompt.to_string()));
         session.add_turn_request(prompt, turn_request(Some(TURN_COST_USD)));
         let cursor = database.save(&session, None).unwrap();
@@ -18238,7 +18241,7 @@ CREATE TABLE subagents (
         let session = session_with_outputs();
         let cursor = database.save(&session, None).unwrap();
         let paths = seed_artifacts(&state_dir, session.id);
-        let stores = held_stores(&[session.id.to_string()]);
+        let stores = held_stores(&[session.id.legacy_base58()]);
         database.change_stores = Some(stores.clone());
         let lease = SessionLease::acquire(&state_dir, session.id).unwrap();
 
@@ -18345,7 +18348,7 @@ CREATE TABLE subagents (
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = session_with_outputs();
         database.save(&session, None).unwrap();
-        database.change_stores = Some(held_stores(&[session.id.to_string()]));
+        database.change_stores = Some(held_stores(&[session.id.legacy_base58()]));
         let lease = SessionLease::acquire(&state_dir, session.id).unwrap();
         let transaction = database
             .connection

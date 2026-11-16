@@ -21,7 +21,7 @@ use tracing::warn;
 
 use crate::autopilot::StoredAutopilot;
 use crate::goal_log::StoredGoalCursor;
-use crate::id::CaudraId;
+use crate::id::{CaudraId, ItemId, MessageId};
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
@@ -537,7 +537,7 @@ pub struct SessionActivity {
     pub subagent_model_turns: u64,
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_user_group: Option<CaudraId>,
+    pub last_user_group: Option<MessageId>,
 }
 
 impl SessionActivity {
@@ -548,7 +548,7 @@ impl SessionActivity {
         }
     }
 
-    pub fn record_user_exchange(&mut self, group_id: CaudraId) {
+    pub fn record_user_exchange(&mut self, group_id: MessageId) {
         if self.last_user_group == Some(group_id) {
             return;
         }
@@ -576,7 +576,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history_head: Option<CaudraId>,
+    pub history_head: Option<ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_revert: Option<PendingConversationRevert>,
     /// How many times the conversation was rewritten: each compaction,
@@ -727,7 +727,7 @@ impl SessionMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnrecordedCall {
     /// When the record would have been opened, on the clock history ids use.
-    pub at: CaudraId,
+    pub at: ItemId,
     pub call_id: String,
     pub reason: String,
 }
@@ -742,15 +742,15 @@ pub struct RecordCoverage {
     /// When the store took over, on the clock history ids use. `None` when it
     /// holds every record the session made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<CaudraId>,
+    pub since: Option<ItemId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingConversationRevert {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_head: Option<CaudraId>,
+    pub original_head: Option<ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_head: Option<CaudraId>,
+    pub target_head: Option<ItemId>,
     /// The session's copy of the change store's pending reverts, which stay
     /// the truth for the file half.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,7 +816,7 @@ pub struct Session<M, U, T> {
     /// What each user turn spent and how long it took, by the id of the
     /// message that prompted it.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    turn_totals: HashMap<CaudraId, TurnTotals>,
+    turn_totals: HashMap<MessageId, TurnTotals>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
@@ -1265,7 +1265,7 @@ pub trait TitleSource {
 
     /// The user turn the item belongs to, as turn totals are keyed. An item
     /// that names none keeps no turn's totals.
-    fn turn(&self) -> Option<CaudraId> {
+    fn turn(&self) -> Option<MessageId> {
         None
     }
 }
@@ -1555,12 +1555,12 @@ where
         &self.tool_records
     }
 
-    pub fn turn_totals(&self) -> &HashMap<CaudraId, TurnTotals> {
+    pub fn turn_totals(&self) -> &HashMap<MessageId, TurnTotals> {
         &self.turn_totals
     }
 
     /// Adds one model request to the totals of the turn `prompt` started.
-    pub fn add_turn_request(&mut self, prompt: CaudraId, request: TurnTotals) {
+    pub fn add_turn_request(&mut self, prompt: MessageId, request: TurnTotals) {
         match self.turn_totals.entry(prompt) {
             Entry::Occupied(mut totals) => totals.get_mut().add(request),
             Entry::Vacant(totals) => {
@@ -1572,7 +1572,7 @@ where
 
     /// Ends the turn `prompt` started after `duration_ms`. A turn that made
     /// no request has no totals to end.
-    pub fn end_turn(&mut self, prompt: CaudraId, duration_ms: u64) {
+    pub fn end_turn(&mut self, prompt: MessageId, duration_ms: u64) {
         if let Some(totals) = self.turn_totals.get_mut(&prompt) {
             totals.duration_ms = Some(duration_ms);
             self.touch();
@@ -1581,7 +1581,7 @@ where
 
     /// Keeps `totals` for the turn `prompt` started, as another session
     /// kept them.
-    pub fn set_turn_totals(&mut self, prompt: CaudraId, totals: TurnTotals) {
+    pub fn set_turn_totals(&mut self, prompt: MessageId, totals: TurnTotals) {
         self.turn_totals.insert(prompt, totals);
         self.touch();
     }
@@ -1680,7 +1680,7 @@ where
         if self.turn_totals.is_empty() {
             return;
         }
-        let kept: HashSet<CaudraId> = self.messages.iter().filter_map(M::turn).collect();
+        let kept: HashSet<MessageId> = self.messages.iter().filter_map(M::turn).collect();
         self.turn_totals.retain(|prompt, _| kept.contains(prompt));
     }
 
@@ -1958,7 +1958,7 @@ where
 
     pub fn set_conversation_state(
         &mut self,
-        history_head: Option<CaudraId>,
+        history_head: Option<ItemId>,
         pending_revert: Option<PendingConversationRevert>,
     ) {
         if self.meta.history_head == history_head && self.meta.pending_revert == pending_revert {
@@ -2239,7 +2239,7 @@ mod tests {
         TitleSource, UnrecordedCall,
     };
     use crate::StateDir;
-    use crate::id::CaudraId;
+    use crate::id::{CaudraId, ItemId, MessageId};
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::fs;
@@ -2276,7 +2276,7 @@ mod tests {
             complete,
             ..SessionActivity::default()
         };
-        let group = CaudraId::generate();
+        let group = MessageId::generate();
         activity.record_user_exchange(group);
         activity.record_user_exchange(group);
         activity.record_model_turn(false);
@@ -2717,8 +2717,8 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrips_active_head_and_pending_revert() {
-        let original_head = CaudraId::generate();
-        let target_head = CaudraId::generate();
+        let original_head = ItemId::generate();
+        let target_head = ItemId::generate();
         let meta = SessionMeta {
             history_head: Some(target_head),
             pending_revert: Some(PendingConversationRevert {
@@ -2739,11 +2739,7 @@ mod tests {
     /// and a change to the file half alone count none.
     #[test]
     fn only_a_revert_or_an_unrevert_counts_as_a_rewrite() {
-        let (original, target, next) = (
-            CaudraId::generate(),
-            CaudraId::generate(),
-            CaudraId::generate(),
-        );
+        let (original, target, next) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
         let pending = PendingConversationRevert {
             original_head: Some(original),
             target_head: Some(target),
@@ -2789,7 +2785,7 @@ mod tests {
         save: fn(&mut TestSession, &HistorySnapshot<Value>),
     ) {
         let mut session = TestSession::new("model", "/project");
-        session.set_conversation_state(Some(CaudraId::generate()), None);
+        session.set_conversation_state(Some(ItemId::generate()), None);
         let stale = session.meta.clone();
         let produced = HistorySnapshot {
             rewrite_generation: 3,
@@ -2819,7 +2815,7 @@ mod tests {
     fn unrecorded_calls_keep_the_newest_by_when_they_happened(reversed: bool) {
         const GAP_REASON: &str = "refused";
         let mut ats: Vec<_> = (0..=MAX_UNRECORDED_CALLS)
-            .map(|_| CaudraId::generate())
+            .map(|_| ItemId::generate())
             .collect();
         let newest = ats[1..].to_vec();
         if reversed {

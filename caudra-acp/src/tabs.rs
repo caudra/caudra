@@ -7,7 +7,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::AgentMode;
 use caudra_agent::session::control::ForkedSession;
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, MessageId, SessionRef};
 use caudra_storage::sessions::SessionLease;
 use flume::WeakSender;
 #[cfg(debug_assertions)]
@@ -407,7 +407,7 @@ impl Server {
         &self,
         caller: Caller,
         request: ForkSessionRequest,
-        item_id: Option<CaudraId>,
+        item_id: Option<MessageId>,
     ) {
         let channel = match &self.ownership {
             SessionOwnership::Tabs(Some(channel)) => channel.clone(),

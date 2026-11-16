@@ -400,7 +400,7 @@ pub(crate) mod tests {
 
     fn output_ref(byte_count: usize) -> ToolOutputRef {
         ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: CaudraId::generate().legacy_base58().parse().unwrap(),
             byte_count,
             line_count: 1,
         }

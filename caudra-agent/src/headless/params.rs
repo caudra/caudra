@@ -6,7 +6,7 @@ use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{PermissionMode, StoredMode};
 use caudra_workspace::WorkspaceSession;
@@ -164,7 +164,7 @@ pub struct TabRuntime {
     /// The front end that opens the session as its controller: its goal runs wait until it
     /// first says whether runs nobody prompted may go, as by then it bound the session and put
     /// its mode in force, and it decides what the session implements from the start.
-    pub controller: Option<CaudraId>,
+    pub controller: Option<ControllerId>,
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
     /// What becomes of a user's guidance a task never read: a front end that lists what it

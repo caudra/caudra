@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use super::HistoryKind;
-use crate::id::CaudraId;
+use crate::id::ItemId;
 
 const TOOL_CALL_BODY_BYTES: usize = 4 * 1024;
 const TOOL_RESULT_HEAD_BYTES: usize = 12 * 1024;
@@ -60,7 +60,7 @@ pub(super) fn classify(payload: &Value) -> Option<(HistoryKind, Option<&str>)> {
     Some((kind, None))
 }
 
-pub(super) fn item_id(payload: &Value) -> Option<CaudraId> {
+pub(super) fn item_id(payload: &Value) -> Option<ItemId> {
     field(payload, ID_FIELD)?.parse().ok()
 }
 
@@ -260,7 +260,7 @@ mod tests {
 
     #[test]
     fn full_text_of_a_tool_call_shows_its_whole_input() {
-        let id = CaudraId::generate();
+        let id = ItemId::generate();
         let payload = json!({"id": id.to_string(), "type": TOOL_CALL_TYPE, "call_id": "c1", "name": SHELL, "input": {"command": COMMAND, "timeoutSec": 30}});
         let text = full_text(&payload).unwrap();
         assert!(text.starts_with(SHELL));

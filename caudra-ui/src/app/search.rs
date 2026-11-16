@@ -16,7 +16,7 @@ use caudra_config::decisions::FeatureMode;
 use caudra_storage::history_search::{
     HistoryQuery, HistoryRef, HistoryScope, HistoryStream, highlight_history,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ItemId;
 use serde_json::json;
 
 use super::App;
@@ -62,7 +62,7 @@ pub(super) struct HistorySearchRun {
     /// A hit this session is still loading the transcript of, and when to give up on it.
     jump: Option<(HistoryRef, Instant)>,
     /// A task transcript being read from the archive, and the item to land on in it.
-    archived: Option<(String, CaudraId)>,
+    archived: Option<(String, ItemId)>,
 }
 
 impl HistorySearchRun {
@@ -437,7 +437,7 @@ impl App {
     /// A task's transcript: its chat while it is open, else read back from the archive, else
     /// the task's card in the main conversation.
     /// `stream` names the transcript by the call that ran it, or by the task for its first run.
-    fn jump_into_task(&mut self, stream: String, item: CaudraId) {
+    fn jump_into_task(&mut self, stream: String, item: ItemId) {
         let open = self
             .chats
             .iter()
@@ -518,7 +518,7 @@ impl App {
 
 /// Scrolls `chat` to `item` and marks it. What to tell the reader, when the landing is not
 /// exactly the match.
-fn land(chat: &mut Chat, item: CaudraId) -> Option<&'static str> {
+fn land(chat: &mut Chat, item: ItemId) -> Option<&'static str> {
     match chat.message_for_item(item) {
         Some((index, exact)) => {
             chat.land_on_message(index);
@@ -549,6 +549,7 @@ fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
 mod tests {
     use caudra_providers::Message;
     use caudra_storage::history_search::{HistoryHit, HistoryKind, Snippet};
+    use caudra_storage::id::SessionId;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -573,7 +574,7 @@ mod tests {
     const SCREEN: (u16, u16) = (140, 40);
 
     /// Saves a session working in `cwd` with one user message saying `text`.
-    fn seed(app: &App, cwd: &str, text: &str) -> CaudraId {
+    fn seed(app: &App, cwd: &str, text: &str) -> SessionId {
         let mut session = AppSession::new(MODEL, cwd);
         session.replace_messages(crate::history_items(&[Message::user(text.to_owned())]));
         session.save(&app.storage).unwrap();
@@ -598,8 +599,8 @@ mod tests {
     }
 
     /// Ids in the order items would have been made, however close together they were generated.
-    fn ascending<const N: usize>() -> [CaudraId; N] {
-        let mut ids = [(); N].map(|()| CaudraId::generate());
+    fn ascending<const N: usize>() -> [ItemId; N] {
+        let mut ids = [(); N].map(|()| ItemId::generate());
         ids.sort();
         ids
     }
@@ -610,7 +611,7 @@ mod tests {
         message
     }
 
-    fn main_reference(app: &App, item: CaudraId) -> HistoryRef {
+    fn main_reference(app: &App, item: ItemId) -> HistoryRef {
         HistoryRef {
             session: app.state.session.id,
             stream: HistoryStream::Main,
@@ -711,9 +712,9 @@ mod tests {
         (0..count)
             .map(|index| HistoryHit {
                 reference: HistoryRef {
-                    session: CaudraId::generate(),
+                    session: SessionId::generate(),
                     stream: HistoryStream::Main,
-                    item: CaudraId::generate(),
+                    item: ItemId::generate(),
                 },
                 session_title: format!("{WORD} {index}"),
                 project: ELSEWHERE.to_owned(),
@@ -816,7 +817,7 @@ mod tests {
     #[test]
     fn a_key_press_clears_the_landing_mark() {
         let mut app = test_app();
-        let item = CaudraId::generate();
+        let item = ItemId::generate();
         app.main_chat()
             .push(message(DisplayRole::User, DisplaySource::User(item)));
         app.jump_to_history(main_reference(&app, item));

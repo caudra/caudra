@@ -15,7 +15,7 @@ use caudra_agent::permissions::pattern_recognition::{
 use caudra_agent::permissions::review::slot_label;
 use caudra_agent::tools::native::batch::MAX_BATCH_SIZE;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId};
 use caudra_storage::permission_patterns::{ArgumentDomain, PatternToken, SlotCombinations};
 use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, HistoryRecord, SESSIONS_DB_FILE, SessionDatabase,
@@ -211,7 +211,7 @@ impl DiscoveryStats {
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEvidence {
     pub session_id: CaudraId,
-    pub history_id: CaudraId,
+    pub history_id: ItemId,
     pub timestamp_ms: u64,
     pub ordinal: u64,
     pub subagent_id_hash: Option<String>,
@@ -1008,7 +1008,7 @@ mod tests {
         RecognitionError, RecognitionExclusion, RecognizerLimits,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{Id, IdKind, Item, Message as MessageKind};
     use caudra_storage::permission_patterns::{ArgumentDomain, OptionLikePolicy, SlotCombinations};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, TitleSource};
     use caudra_workcell::{
@@ -1067,15 +1067,15 @@ mod tests {
         }
     }
 
-    fn id(serial: u16, timestamp_ms: u64) -> CaudraId {
-        CaudraId::from_bytes(
+    fn id<K: IdKind>(serial: u16, timestamp_ms: u64) -> Id<K> {
+        Id::from_bytes(
             ((u128::from(timestamp_ms) << UUID_TIME_SHIFT) | UUID_V7_LAYOUT | u128::from(serial))
                 .to_be_bytes(),
         )
     }
 
     fn call(serial: u16, name: &str, input: Value) -> Value {
-        json!({ "id": id(serial, TIME_MS), "group_id": id(serial, TIME_MS), "type": "tool_call", "call_id": format!("call-{serial}"), "name": name, "input": input })
+        json!({ "id": id::<Item>(serial, TIME_MS), "group_id": id::<MessageKind>(serial, TIME_MS), "type": "tool_call", "call_id": format!("call-{serial}"), "name": name, "input": input })
     }
 
     fn shell(serial: u16, command: &str) -> Value {
@@ -1083,8 +1083,8 @@ mod tests {
     }
 
     fn result(serial: u16, refused: &[usize]) -> Value {
-        let id = id(serial + RESULT_SERIAL_OFFSET, TIME_MS);
-        let mut record = json!({ "id": id, "group_id": id, "type": "tool_result", "call_id": format!("call-{serial}"), "content": REFUSAL, "is_error": true });
+        let result_serial = serial + RESULT_SERIAL_OFFSET;
+        let mut record = json!({ "id": id::<Item>(result_serial, TIME_MS), "group_id": id::<MessageKind>(result_serial, TIME_MS), "type": "tool_result", "call_id": format!("call-{serial}"), "content": REFUSAL, "is_error": true });
         if !refused.is_empty() {
             record["refused_calls"] = json!(refused);
         }
@@ -1181,13 +1181,13 @@ mod tests {
                 match kind {
                     "since" => {
                         let mut row = shell(serial, FIRST);
-                        row["id"] = json!(id(serial, TIME_MS - 1));
+                        row["id"] = json!(id::<Item>(serial, TIME_MS - 1));
                         row
                     }
                     "invalid" => json!({"id": "bad", "type": "tool_call"}),
                     "duplicate" => shell(FIRST_TAIL_ID, OTHER_FIRST),
                     "quarantine" => shell(11, FIRST),
-                    _ => json!({"id": id(serial, TIME_MS), "type": "assistant_text"}),
+                    _ => json!({"id": id::<Item>(serial, TIME_MS), "type": "assistant_text"}),
                 }
             })
             .collect();
@@ -1413,7 +1413,7 @@ mod tests {
                 observation.source.timestamp_ms = TIME_MS;
                 AnalyzedObservation {
                     history: HistoryEvidence {
-                        session_id: history_id,
+                        session_id: history_id.cast(),
                         history_id,
                         timestamp_ms: TIME_MS,
                         ordinal: 0,
@@ -1877,7 +1877,7 @@ mod tests {
     fn future_history_is_excluded(timestamp_ms: u64) {
         let (_temp, state, mut database) = fixture();
         let mut record = shell(11, FIRST);
-        record["id"] = json!(id(11, timestamp_ms));
+        record["id"] = json!(id::<Item>(11, timestamp_ms));
         save(&mut database, 1, PROJECT, vec![record], vec![]);
         let report = discover_for_project(&state, Path::new(PROJECT), limits()).unwrap();
         assert_eq!(
@@ -1941,7 +1941,7 @@ mod tests {
     fn sampling_deadline_reserves_recognition_and_evidence(independent_sessions: bool) {
         let (_temp, state, mut database) = fixture();
         let mut older: Vec<_> = (FIRST_TAIL_ID..FIRST_TAIL_ID + TAIL_ROWS)
-            .map(|serial| json!({"id": id(serial, TIME_MS), "type": "assistant_text"}))
+            .map(|serial| json!({"id": id::<Item>(serial, TIME_MS), "type": "assistant_text"}))
             .collect();
         older.extend([
             shell(13, FIRST),
@@ -2007,7 +2007,10 @@ mod tests {
                     .flatten()
                     .map(|row| row.history_id.to_string())
                     .collect::<BTreeSet<_>>(),
-                BTreeSet::from([id(11, TIME_MS).to_string(), id(12, TIME_MS).to_string()])
+                BTreeSet::from([
+                    id::<Item>(11, TIME_MS).to_string(),
+                    id::<Item>(12, TIME_MS).to_string()
+                ])
             );
         }
         assert_eq!(

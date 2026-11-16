@@ -67,7 +67,7 @@ use caudra_providers::{
     resolve_history_head, transcript_history_items,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, ItemId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, SessionCursor, SessionLease, SessionRelocation,
@@ -199,7 +199,7 @@ pub(crate) fn open_app_session_with_cursor_reporting(
     .context("load persisted session")
 }
 
-pub(crate) fn session_history_head(session: &AppSession) -> Option<CaudraId> {
+pub(crate) fn session_history_head(session: &AppSession) -> Option<ItemId> {
     resolve_history_head(
         session.messages(),
         session.meta.history_head,

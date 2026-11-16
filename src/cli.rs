@@ -2860,8 +2860,8 @@ mod tests {
         assert_eq!(cli.prompt.as_deref(), Some("-v is broken"));
     }
 
-    #[test_case("DnQx3vK/CessP4gmzDyKuw7PHSTkd" ; "plain_node")]
-    #[test_case("-DnQx3vK/CessP4gmzDyKuw7PHSTkd" ; "node_with_a_leading_hyphen")]
+    #[test_case("DnQx3vK/ses_01m232df0he19brhpvqh0g0vnj" ; "plain_node")]
+    #[test_case("-DnQx3vK/ses_01m232df0he19brhpvqh0g0vnj" ; "node_with_a_leading_hyphen")]
     fn attach_takes_any_node_id(address: &str) {
         let cli = Cli::try_parse_from(["caudra", "--attach", address]).unwrap();
 

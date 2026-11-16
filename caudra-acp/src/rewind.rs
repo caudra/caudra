@@ -6,7 +6,7 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::{AgentInput, PromptAdmission};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ pub(crate) const RETRY_COMPACT: &str = "a retry runs a turn, so it cannot compac
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BeforeMessage {
-    message_id: CaudraId,
+    message_id: MessageId,
 }
 
 /// What a rewind names, and what every attached connection hears it did.
@@ -50,7 +50,7 @@ struct BeforeMessage {
 #[serde(rename_all = "camelCase")]
 struct RewindTarget {
     session_id: SessionId,
-    message_id: CaudraId,
+    message_id: MessageId,
 }
 
 /// What a rewind answers: the prompt it took back, for the client to edit.
@@ -211,9 +211,9 @@ enum Rerun {
 
 impl Rerun {
     /// The id the rerun prompt is stored under.
-    fn message_id(&mut self) -> CaudraId {
+    fn message_id(&mut self) -> MessageId {
         let (Self::Same(input) | Self::Edited(input)) = self;
-        *input.message_id.get_or_insert_with(CaudraId::generate)
+        *input.message_id.get_or_insert_with(MessageId::generate)
     }
 }
 
@@ -313,6 +313,7 @@ mod tests {
     use crate::dispatch::SESSION_CANCEL_FENCED;
     use crate::errors::SESSION_ENDED;
     use crate::outbound::TURN_STARTED_METHOD;
+    use caudra_storage::id::ItemId;
 
     use crate::test_support::{
         AgentQueue, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI,
@@ -334,8 +335,8 @@ mod tests {
 
     fn before_prompt() -> BeforePrompt {
         BeforePrompt {
-            message: CaudraId::generate(),
-            first: CaudraId::generate(),
+            message: MessageId::generate(),
+            first: ItemId::generate(),
             head: None,
             text: PROMPT_TEXT.into(),
             images: Vec::new(),
@@ -408,7 +409,7 @@ mod tests {
         let mut test = TestServer::with_session();
         test.server.handle_message(request(
             SESSION_REWIND,
-            json!({"sessionId": test.sid, "messageId": CaudraId::generate()}),
+            json!({"sessionId": test.sid, "messageId": MessageId::generate()}),
         ));
 
         let refused = test.awaited_message();
@@ -419,7 +420,7 @@ mod tests {
     #[test]
     fn a_rewind_while_the_session_waits_on_its_client_is_refused() {
         let mut test = TestServer::with_ask(crate::test_support::elicitation_ask());
-        let target = json!({"sessionId": test.sid, "messageId": CaudraId::generate()});
+        let target = json!({"sessionId": test.sid, "messageId": MessageId::generate()});
 
         test.server.handle_message(request(SESSION_REWIND, target));
 
@@ -505,7 +506,7 @@ mod tests {
             "sessionId": SessionRef::from(source.id).to_string(),
             "cwd": project_dir(),
             "mcpServers": [],
-            "messageId": CaudraId::generate(),
+            "messageId": MessageId::generate(),
         });
 
         test.server
@@ -562,7 +563,7 @@ mod tests {
     fn a_prompt_is_stored_under_the_message_id_its_client_names() {
         let mut test = TestServer::with_session();
         let inputs = AgentQueue::attach(test.session_mut().headless_mut());
-        let message = CaudraId::generate();
+        let message = MessageId::generate();
         let prompt = json!({
             "sessionId": test.sid,
             "prompt": [{"type": "text", "text": PROMPT_TEXT}],
@@ -575,7 +576,7 @@ mod tests {
     }
 
     /// Two prompts in the session's conversation, the earlier first.
-    fn hold_two_prompts(test: &TestServer) -> [CaudraId; 2] {
+    fn hold_two_prompts(test: &TestServer) -> [MessageId; 2] {
         let items = History::new(vec![
             Message::user(PROMPT_TEXT.into()),
             Message::user(EDITED_TEXT.into()),

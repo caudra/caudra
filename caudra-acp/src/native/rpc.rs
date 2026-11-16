@@ -38,7 +38,7 @@ use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::background::BackgroundCursor;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId, MessageId};
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::PermissionLifetime;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
@@ -74,7 +74,7 @@ fn is_false(flag: &bool) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WirePrompt {
     pub text: String,
-    pub message_id: Option<CaudraId>,
+    pub message_id: Option<MessageId>,
     pub images: Vec<ImageSource>,
     pub documents: Vec<WireDocument>,
     pub mentions: Vec<Mention>,
@@ -347,16 +347,16 @@ pub enum WireOperation {
         fast: bool,
     },
     Rewind {
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
     },
     Revert {
-        item_id: CaudraId,
+        item_id: ItemId,
         mode: WireRestoreMode,
     },
     Unrevert,
     /// Forks the session into one the host runs.
     Fork {
-        item_id: Option<CaudraId>,
+        item_id: Option<MessageId>,
     },
     /// Starts the plan `target` names in a fresh session the host runs, as a tab's Clear and
     /// implement does in process. The session keeps running.
@@ -461,7 +461,7 @@ pub enum WireOperation {
         displayed: bool,
     },
     QueueCompact {
-        message_id: CaudraId,
+        message_id: MessageId,
     },
     QueueEdit {
         id: QueueItemId,
@@ -1044,9 +1044,9 @@ impl From<RestoreOutcome> for WireRestoreOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireBeforePrompt {
-    pub message: CaudraId,
-    pub head: Option<CaudraId>,
-    pub first: CaudraId,
+    pub message: MessageId,
+    pub head: Option<ItemId>,
+    pub first: ItemId,
     pub text: String,
     pub images: Vec<ImageSource>,
     pub documents: Vec<DocumentSource>,
@@ -1102,7 +1102,7 @@ impl From<RestoreRefusal> for WireRestoreRefusal {
 pub struct WireRestoreReport {
     pub notice: Option<String>,
     pub files_moved: bool,
-    pub history_head: Option<CaudraId>,
+    pub history_head: Option<ItemId>,
     pub pending_revert: Option<PendingConversationRevert>,
     pub conversation: Option<WireConversationMove>,
 }
@@ -1128,7 +1128,7 @@ impl From<RestoreReport> for WireRestoreReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireConversationMove {
-    pub head: Option<CaudraId>,
+    pub head: Option<ItemId>,
     pub pending: Option<PendingConversationRevert>,
     pub draft: Option<WireDraft>,
 }
@@ -1305,7 +1305,7 @@ impl From<QueueOutcome> for WireQueueOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireQueueRemoval {
     pub id: QueueItemId,
-    pub message_id: Option<CaudraId>,
+    pub message_id: Option<MessageId>,
 }
 
 impl From<QueueRemoval> for WireQueueRemoval {
@@ -1426,7 +1426,7 @@ pub enum WireInvalid {
     GuideTooLarge,
     GuideUnknownTask { task: String },
     GuideRefused { message: String },
-    RewindUnknownPrompt { prompt: CaudraId },
+    RewindUnknownPrompt { prompt: MessageId },
     RewindNoPrompt,
     RewindPromptsWaiting,
     RewindBusy,
@@ -1502,8 +1502,8 @@ mod tests {
 
     fn pending() -> PendingConversationRevert {
         PendingConversationRevert {
-            original_head: Some(CaudraId::generate()),
-            target_head: Some(CaudraId::generate()),
+            original_head: Some(ItemId::generate()),
+            target_head: Some(ItemId::generate()),
             file_status: Some(json!({ "pending": 1 })),
         }
     }
@@ -1511,7 +1511,7 @@ mod tests {
     /// Every field of a restore report reaches the wire, and reads back as sent.
     #[test]
     fn a_restore_report_projects_every_field() {
-        let (head, moved_head) = (CaudraId::generate(), CaudraId::generate());
+        let (head, moved_head) = (ItemId::generate(), ItemId::generate());
         let report = RestoreReport {
             notice: Some(NOTICE.into()),
             files_moved: true,

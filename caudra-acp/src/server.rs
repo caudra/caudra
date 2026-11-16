@@ -31,7 +31,7 @@ use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, MessageId, SessionRef};
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
@@ -412,7 +412,7 @@ pub enum Open {
     /// `cwd`. It holds what came before the prompt `item_id`, or the whole conversation.
     Fork {
         source: CaudraId,
-        item_id: Option<CaudraId>,
+        item_id: Option<MessageId>,
         cwd: PathBuf,
     },
     /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
@@ -1536,7 +1536,7 @@ impl Server {
     fn native_fork(
         &self,
         source: CaudraId,
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
         cwd: PathBuf,
     ) -> Result<StartRequest, AcpError> {
         let source = SessionRef::from_id(source);

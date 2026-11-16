@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::read_private_credential;
-use crate::id::CaudraId;
+use crate::id::ConnectionId;
 use crate::paths::ensure_private_dir;
 use crate::secrets::{remove_if_present, write_private};
 use crate::{StateDir, StorageError, atomic_write};
@@ -27,7 +27,7 @@ const MAX_CONNECTIONS_FILE_BYTES: usize = 1024 * 1024;
 const MAX_CREDENTIAL_FILE_BYTES: usize = 64 * 1024;
 /// Room for the 200 change requests of 1,000 paths each the hub keeps.
 const MAX_VIEWED_FILE_BYTES: usize = 64 * 1024 * 1024;
-const INVALID_ID: &str = "a connection id holds only ASCII letters and digits";
+const INVALID_ID: &str = "a connection id is a `conn_` id";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +87,7 @@ struct ViewedFile {
 pub struct StoredCredential(pub BTreeMap<String, String>);
 
 pub fn new_connection_id() -> String {
-    CaudraId::generate().to_string()
+    ConnectionId::generate().to_string()
 }
 
 fn integrations_dir(state_dir: &StateDir) -> PathBuf {
@@ -228,12 +228,12 @@ pub fn delete_viewed(state_dir: &StateDir, id: &str) -> Result<bool, StorageErro
     remove_if_present(&viewed_path(state_dir, id)?)
 }
 
+/// `id` when it names a connection, in the prefixed form or the bare base58 one older
+/// builds stored, so it is safe as a file name.
 fn checked(id: &str) -> Result<&str, StorageError> {
-    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        Ok(id)
-    } else {
-        Err(StorageError::InvalidSecret(INVALID_ID.to_owned()))
-    }
+    id.parse::<ConnectionId>()
+        .map(|_| id)
+        .map_err(|_| StorageError::InvalidSecret(INVALID_ID.to_owned()))
 }
 
 #[cfg(test)]
@@ -285,6 +285,16 @@ mod tests {
 
     fn credential() -> StoredCredential {
         StoredCredential(BTreeMap::from([(TOKEN_FIELD.to_owned(), TOKEN.to_owned())]))
+    }
+
+    #[test]
+    fn a_legacy_connection_keeps_its_credential() {
+        let (_temp, state) = state();
+        let id = ConnectionId::generate().legacy_base58();
+        save_credential(&state, &id, &credential()).unwrap();
+
+        let loaded = load_credential(&state, &id).unwrap().unwrap();
+        assert_eq!(loaded.0[TOKEN_FIELD], TOKEN);
     }
 
     #[test]
@@ -437,6 +447,7 @@ mod tests {
 
     #[test_case("../escape"; "traversal")]
     #[test_case("a_b"; "underscore")]
+    #[test_case("ses_01k8zpx2scfn79y451pb1x9sfp"; "another_kinds_id")]
     #[test_case(""; "empty")]
     fn an_id_that_is_not_plain_never_becomes_a_path(id: &str) {
         let (_temp, state) = state();

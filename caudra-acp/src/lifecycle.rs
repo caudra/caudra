@@ -34,7 +34,7 @@ use caudra_config::{Feature, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, MessageId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
@@ -401,7 +401,7 @@ pub(crate) enum StartRequest {
         source: SessionRef,
         request: ForkSessionRequest,
         /// The prompt the fork stops short of; `None` forks the whole conversation.
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
     },
     LiveFork(Box<LiveFork>),
     /// A tab's own session as the tab holds it, under the lease the tab holds, planning in the
@@ -423,7 +423,7 @@ pub(crate) struct LiveFork {
     /// The directory the source runs in.
     pub(crate) cwd: PathBuf,
     pub(crate) request: ForkSessionRequest,
-    pub(crate) before: Option<CaudraId>,
+    pub(crate) before: Option<MessageId>,
 }
 
 /// What a fork is written from: a session this server runs, which writes it
@@ -782,7 +782,7 @@ fn stored_cwd(runtime: &AcpRuntime, cwd: &Path) -> String {
 async fn write_fork(
     ctx: &StartContext,
     source: SessionId,
-    before: Option<CaudraId>,
+    before: Option<MessageId>,
     into: ForkInto,
 ) -> Result<(), AcpError> {
     let (reply, written) = flume::bounded(1);
@@ -807,7 +807,7 @@ fn create_fork(
     storage: &StateDir,
     stored: &StoredSession,
     target: ForkTarget<'_>,
-    before: Option<CaudraId>,
+    before: Option<MessageId>,
 ) -> Result<(), AcpError> {
     let target = ForkTarget {
         permission_mode: target
@@ -1088,7 +1088,7 @@ impl Starter<'_> {
         session: &SessionRef,
         source: &SessionRef,
         request: ForkSessionRequest,
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         #[cfg(test)]
@@ -1135,7 +1135,7 @@ impl Starter<'_> {
         lease: Arc<SessionLease>,
         source: ForkSource,
         request: ForkSessionRequest,
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let workspace = ctx.tab_workspace();

@@ -2463,6 +2463,7 @@ mod tests {
         Server, create_bound, name as sandbox_name, restartable, setup_in,
     };
     use caudra_serve::SessionVisibility;
+    use caudra_storage::id::{ItemId, MessageId};
     use caudra_storage::permission_patterns::{
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
@@ -3067,13 +3068,13 @@ mod tests {
         fs::create_dir(storage.path()).unwrap();
         for command in [PATTERN_FIRST_COMMAND, PATTERN_SECOND_COMMAND] {
             let mut session = AppSession::new(TEST_MODEL, root.to_str().unwrap());
-            let id = CaudraId::generate();
+            let id = ItemId::generate();
             session.push_message(HistoryItem {
                 id,
                 parent_id: None,
                 supersedes: None,
                 stands_for: None,
-                group_id: id,
+                group_id: MessageId::generate(),
                 kind: HistoryItemKind::ToolCall {
                     call_id: id.to_string(),
                     name: "shell".into(),

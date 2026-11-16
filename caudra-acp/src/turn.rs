@@ -11,7 +11,7 @@ use caudra_agent::session::control::{
     ControlError, Controller, PlanChoice, QueueAdmission, QueueOutcome, QueueRefusal,
 };
 use caudra_agent::types::CompactOutcome;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, MessageId};
 use flume::{Receiver, Sender};
 use serde_json::{Map, Value, json};
 
@@ -41,7 +41,7 @@ pub(crate) const PLAN_CHOICE_STOP: &str = "stop";
 const PLAN_CHOICE_INVALID: &str = "_meta.caudra.planChoice takes \"queue\" or \"stop\"";
 const META_CONTROLLER: &str = "controller";
 pub(crate) const META_RUN_ID: &str = "runId";
-const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
+const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes a `msg_` id";
 const DUPLICATE_MESSAGE: &str = "a prompt with this message id is already pending";
 pub(crate) const STORED_MESSAGE: &str =
     "_meta.caudra.messageId names a message the conversation already holds";
@@ -100,7 +100,7 @@ pub(crate) struct PromptDirective {
     pub(crate) identity: PromptIdentity,
     pub(crate) delivery: Delivery,
     /// `None` leaves the session to pick one.
-    pub(crate) message: Option<CaudraId>,
+    pub(crate) message: Option<MessageId>,
     /// How the prompt goes in when it would run in Plan behind work running outside Plan.
     pub(crate) plan_choice: Option<PlanChoice>,
 }
@@ -119,7 +119,7 @@ impl PromptDirective {
                 given.len()
             )));
         }
-        let id = given.map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
+        let id = given.map_or_else(|| MessageId::generate().to_string(), str::to_owned);
         let caudra = meta.and_then(|meta| meta.get(META_NAMESPACE));
         let delivery = match caudra
             .and_then(|caudra| caudra.get(META_DELIVERY))
@@ -134,7 +134,7 @@ impl PromptDirective {
             .and_then(|caudra| caudra.get(META_MESSAGE_ID))
             .map(|id| {
                 id.as_str()
-                    .and_then(|id| id.parse::<CaudraId>().ok())
+                    .and_then(|id| id.parse::<MessageId>().ok())
                     .ok_or_else(|| invalid_target(&format!("{MESSAGE_ID_INVALID}: {id}")))
             })
             .transpose()?;
@@ -160,8 +160,8 @@ impl PromptDirective {
 /// an id the session already used would add its spend to that turn.
 pub(crate) fn fresh_message(
     handle: &InteractiveHandle,
-    message: Option<CaudraId>,
-    rewound: Option<CaudraId>,
+    message: Option<MessageId>,
+    rewound: Option<MessageId>,
 ) -> Result<(), AcpError> {
     match message {
         Some(message) if rewound != Some(message) && handle.holds_message(message) => {
@@ -183,7 +183,7 @@ impl Delivery {
 /// A prompt a session owes an answer. It waits in the session's queue under
 /// its message id, and the turn that takes it in answers it.
 pub(crate) struct Prompt {
-    pub(crate) group: CaudraId,
+    pub(crate) group: MessageId,
     pub(crate) caller: Caller,
     identity: PromptIdentity,
     controller: Controller,
@@ -202,7 +202,7 @@ pub(crate) struct Prompt {
 
 impl Prompt {
     pub(crate) fn new(
-        group: CaudraId,
+        group: MessageId,
         caller: Caller,
         directive: PromptDirective,
         controller: Controller,
@@ -307,7 +307,7 @@ impl Turns {
 
     /// The controller id `connection` holds while a prompt it sent waits for
     /// a run.
-    pub(crate) fn waiting_controller(&self, connection: ConnectionId) -> Option<CaudraId> {
+    pub(crate) fn waiting_controller(&self, connection: ConnectionId) -> Option<ControllerId> {
         self.prompts
             .iter()
             .any(|prompt| prompt.caller.connection == connection && prompt.run.is_none())
@@ -382,7 +382,7 @@ impl Turns {
     /// waiting on the queue. Its echo reaches its sender too, since the
     /// session wrote it. Its message id and controller, or `None` once it
     /// was answered meanwhile.
-    pub(crate) fn rewound(&mut self, caller: &Caller) -> Option<(CaudraId, Controller)> {
+    pub(crate) fn rewound(&mut self, caller: &Caller) -> Option<(MessageId, Controller)> {
         let mut retry = self.retry.take_if(|retry| retry.caller == *caller)?;
         retry.echo_skips = None;
         let queued = (retry.group, retry.controller.clone());
@@ -434,7 +434,7 @@ impl Turns {
     /// Marks the prompt stored under `group` taken in by `run`, and hands
     /// back what shows it. Its turn starts once, unless a prompt `run` took
     /// in earlier, or the slot's tab's own, leads that turn.
-    pub(crate) fn admitted(&mut self, group: CaudraId, run: u64) -> Option<Admission> {
+    pub(crate) fn admitted(&mut self, group: MessageId, run: u64) -> Option<Admission> {
         let leads = self.tab_run != Some(run)
             && !self
                 .prompts
@@ -508,7 +508,7 @@ impl Turns {
 
     pub(crate) fn compact_finished(
         &mut self,
-        message_id: CaudraId,
+        message_id: MessageId,
         outcome: CompactOutcome,
         outbound: &Outbound,
     ) {
@@ -563,7 +563,7 @@ impl Turns {
     /// start ran nothing, as `failure` says.
     pub(crate) fn withdrawn(
         &mut self,
-        message_id: CaudraId,
+        message_id: MessageId,
         failure: Option<&str>,
         outbound: &Outbound,
     ) {
@@ -583,7 +583,7 @@ impl Turns {
     /// its lane, since the queue also takes it in as queued when no turn runs.
     pub(crate) fn receipt(
         &mut self,
-        group: CaudraId,
+        group: MessageId,
         outcome: Result<QueueAdmission, AcpError>,
         outbound: &Outbound,
     ) -> bool {
@@ -628,14 +628,14 @@ impl Turns {
     }
 
     /// Records that the queue took the prompt stored under `group` as `item`.
-    pub(crate) fn queued(&mut self, group: CaudraId, item: QueueItemId) {
+    pub(crate) fn queued(&mut self, group: MessageId, item: QueueItemId) {
         if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.group == group) {
             prompt.item = Some(item);
         }
     }
 
     /// Answers the prompt stored under `group` with `error`.
-    pub(crate) fn refuse(&mut self, group: CaudraId, error: AcpError, outbound: &Outbound) {
+    pub(crate) fn refuse(&mut self, group: MessageId, error: AcpError, outbound: &Outbound) {
         if let Some(index) = self.prompts.iter().position(|prompt| prompt.group == group) {
             outbound.reply(self.prompts.remove(index).caller, Err(error));
         }
@@ -701,7 +701,9 @@ mod tests {
 
     const CLIENT_PROMPT_ID: &str = "client-prompt-1";
     const LEADING_PROMPT_ID: &str = "client-prompt-2";
-    const MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+    const MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
+    const LEGACY_MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+    const SESSION_PREFIXED_ID: &str = "ses_01k8zpx2scfn79y451pb1x9sfp";
     const CONTROLLER_LABEL: &str = "ACP 1";
     const UNKNOWN_PLAN_CHOICE: &str = "ask";
     const RUN: u64 = 4;
@@ -709,7 +711,7 @@ mod tests {
 
     fn prompt(id: &str, delivery: Delivery) -> Prompt {
         Prompt::new(
-            CaudraId::generate(),
+            MessageId::generate(),
             Caller {
                 connection: ConnectionId::TEST,
                 request: RequestId::Number(1),
@@ -721,7 +723,7 @@ mod tests {
                 plan_choice: None,
             },
             Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: CONTROLLER_LABEL.into(),
             },
             false,
@@ -837,12 +839,14 @@ mod tests {
         assert_eq!(directive.delivery, delivery);
         match id {
             Some(id) => assert_eq!(directive.identity.id, id),
-            None => assert!(directive.identity.id.parse::<CaudraId>().is_ok()),
+            None => assert!(directive.identity.id.parse::<MessageId>().is_ok()),
         }
     }
 
     #[test_case(json!({}), Ok(None) ; "none_given")]
     #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: MESSAGE_ID}}), Ok(Some(MESSAGE_ID)) ; "an_id_given")]
+    #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: LEGACY_MESSAGE_ID}}), Ok(Some(LEGACY_MESSAGE_ID)) ; "a_legacy_base58_id")]
+    #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: SESSION_PREFIXED_ID}}), Err(()) ; "another_kinds_id")]
     #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: "not base58!"}}), Err(()) ; "a_malformed_id")]
     #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: 7}}), Err(()) ; "a_number")]
     fn a_prompt_reads_the_id_its_message_is_stored_under(

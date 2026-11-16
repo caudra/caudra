@@ -42,7 +42,7 @@ use caudra_providers::{
     PeerAudience, PeerMessageOrigin, TokenScale, estimate_tokens_cached, token_label,
 };
 use caudra_storage::background::ShellJobMetadata;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId};
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_workbench::scroll::SCROLLBAR_THUMB;
 use ratatui::Terminal;
@@ -152,7 +152,7 @@ fn task_card_buffer_has_aligned_facts_and_one_identity(width: u16, state: &str, 
         "output": result, "error": null, "duration_ms": 2000, "tokens_used": 1200
     }));
     task.output_ref = Some(ToolOutputRef {
-        id: CaudraId::generate().to_string().parse().unwrap(),
+        id: CaudraId::generate().legacy_base58().parse().unwrap(),
         byte_count: result.len(),
         line_count: 1,
     });
@@ -207,7 +207,7 @@ fn task_card_buffer_has_aligned_facts_and_one_identity(width: u16, state: &str, 
 fn task_details_decode_output_and_only_show_missing_outcome_reference(truncated: bool) {
     let mut task = live_task_card(TOOL_ID, FAILED_STATE);
     let reference = ToolOutputRef {
-        id: CaudraId::generate().to_string().parse().unwrap(),
+        id: CaudraId::generate().legacy_base58().parse().unwrap(),
         byte_count: OUTCOME_PREVIEW.len(),
         line_count: 1,
     };
@@ -1057,7 +1057,7 @@ fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
 #[test]
 fn message_target_maps_every_source_kind_and_tool_segment_to_display_message() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let ids = std::array::from_fn::<_, 5, _>(|_| caudra_storage::id::CaudraId::generate());
+    let ids = std::array::from_fn::<_, 5, _>(|_| ItemId::generate());
     let sources = [
         DisplaySource::User(ids[0]),
         DisplaySource::AssistantText(ids[1]),
@@ -1107,7 +1107,7 @@ fn message_target_maps_every_source_kind_and_tool_segment_to_display_message() {
 #[test]
 fn message_action_handles_map_every_source_kind() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let ids = std::array::from_fn::<_, 5, _>(|_| caudra_storage::id::CaudraId::generate());
+    let ids = std::array::from_fn::<_, 5, _>(|_| ItemId::generate());
     let sources = [
         DisplaySource::User(ids[0]),
         DisplaySource::AssistantText(ids[1]),
@@ -1195,7 +1195,7 @@ fn with_sources(sources: Vec<DisplayMessage>) -> Vec<DisplayMessage> {
     sources
         .into_iter()
         .map(|mut source| {
-            source.source = Some(DisplaySource::User(CaudraId::generate()));
+            source.source = Some(DisplaySource::User(ItemId::generate()));
             source
         })
         .collect()
@@ -1304,7 +1304,7 @@ fn bind_sources_crosses_a_compaction_seam(
         row.source = match bound {
             Bound::Nothing => None,
             Bound::Listed(index) => sources[index].source,
-            Bound::Replaced => Some(DisplaySource::User(CaudraId::generate())),
+            Bound::Replaced => Some(DisplaySource::User(ItemId::generate())),
         };
         panel.push(row);
     }
@@ -1358,9 +1358,7 @@ fn a_message_without_a_source_still_has_its_handle() {
 fn message_action_hover_reverses_only_the_glyph() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     let mut message = DisplayMessage::new(DisplayRole::Assistant, "reply".into());
-    message.source = Some(DisplaySource::AssistantText(
-        caudra_storage::id::CaudraId::generate(),
-    ));
+    message.source = Some(DisplaySource::AssistantText(ItemId::generate()));
     panel.push(message);
     let terminal = render_actions(&mut panel, 80, 24);
     let area = terminal.backend().buffer().area;
@@ -1419,9 +1417,7 @@ fn notices_and_streaming_text_have_no_action_handle() {
 fn clipped_message_keeps_its_action_handle_visible() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     let mut message = DisplayMessage::new(DisplayRole::Assistant, "line\n".repeat(20));
-    message.source = Some(DisplaySource::AssistantText(
-        caudra_storage::id::CaudraId::generate(),
-    ));
+    message.source = Some(DisplaySource::AssistantText(ItemId::generate()));
     panel.push(message);
     render_actions(&mut panel, 40, 5);
     panel.set_scroll_top(5);
@@ -5493,7 +5489,7 @@ fn instruction_segment_has_margin_but_no_own_action_handle() {
     assert!(segment_has_top_margin(&panel, &inst_id));
 
     panel.messages[0].source = Some(DisplaySource::ToolCall {
-        id: caudra_storage::id::CaudraId::generate(),
+        id: ItemId::generate(),
         result_id: None,
     });
     let terminal = render_actions(&mut panel, 80, 24);

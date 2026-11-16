@@ -4748,7 +4748,7 @@ mod tests {
     fn public_user_message_json_omits_managed_output_ref() {
         let output_ref = ToolOutputRef {
             id: caudra_storage::id::CaudraId::generate()
-                .to_string()
+                .legacy_base58()
                 .parse()
                 .unwrap(),
             byte_count: 12,

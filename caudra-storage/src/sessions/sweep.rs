@@ -972,7 +972,7 @@ mod tests {
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = saved_session(&mut database, CWD, epoch(&now(), 1));
         let held = FakeStore {
-            holders: vec![session.id.to_string()],
+            holders: vec![session.id.legacy_base58()],
             ..FakeStore::default()
         };
         let stores = Arc::new(FakeStores::with([(STORE, held)]));
@@ -1092,7 +1092,7 @@ mod tests {
             NOT_A_SESSION.to_owned(),
         ];
         let held = FakeStore {
-            holders: [stale_id().to_string()]
+            holders: [stale_id().legacy_base58()]
                 .into_iter()
                 .chain(kept.clone())
                 .collect(),

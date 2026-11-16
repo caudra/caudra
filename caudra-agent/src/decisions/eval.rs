@@ -23,7 +23,7 @@ use caudra_decision::{Answer, QuestionSet};
 use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryHit, HistoryRef, HistorySort, HistoryStream, Snippet};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId};
 use jiff::civil;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
@@ -1370,7 +1370,7 @@ fn history_hits(candidates: &[Value]) -> Result<Vec<HistoryHit>, &'static str> {
                 reference: HistoryRef {
                     session: CaudraId::generate(),
                     stream: HistoryStream::Main,
-                    item: CaudraId::generate(),
+                    item: ItemId::generate(),
                 },
                 session_title: excerpt.title,
                 project: String::new(),

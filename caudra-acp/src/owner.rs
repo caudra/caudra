@@ -30,7 +30,7 @@ use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentConfig, AnswerBroker, CancelMap, GoalHandle};
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
@@ -471,7 +471,7 @@ impl Owner {
         task_id: String,
         text: String,
         interrupt: bool,
-        author: CaudraId,
+        author: ControllerId,
     ) -> OwnerFuture<TaskGuideReceipt> {
         let message = QueuedMessage {
             text,
@@ -495,7 +495,7 @@ impl Owner {
         Box::pin(async move { naming.await.map_err(|error| crate::rename::refusal(&error)) })
     }
 
-    pub(crate) fn rewind(&self, message: Option<CaudraId>) -> OwnerFuture<BeforePrompt> {
+    pub(crate) fn rewind(&self, message: Option<MessageId>) -> OwnerFuture<BeforePrompt> {
         let rewinding = self.handle.rewind(message);
         Box::pin(async move {
             rewinding

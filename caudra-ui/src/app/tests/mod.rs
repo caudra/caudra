@@ -210,7 +210,7 @@ use caudra_storage::changelog;
 
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ControllerId, ItemId, MessageId};
 
 use caudra_storage::local_documents::LocalDocumentStore;
 
@@ -2808,7 +2808,7 @@ fn published_asides(received: &flume::Receiver<Envelope>) -> Vec<AsideEvent> {
 
 fn remote_controller() -> Controller {
     Controller {
-        id: CaudraId::generate(),
+        id: ControllerId::generate(),
         label: REMOTE_ASKER.into(),
     }
 }

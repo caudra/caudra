@@ -21,7 +21,7 @@ use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{Abandonment, AgentEvent};
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::now_epoch;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -559,7 +559,7 @@ impl Tracked {
 
     fn streamed(&mut self) -> &mut MessageCursor {
         self.reply
-            .get_or_insert_with(|| MessageCursor::new(CaudraId::generate().to_string()))
+            .get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
     }
 }
 
@@ -1497,7 +1497,7 @@ mod tests {
         if guidance {
             h.feed(
                 AgentEvent::ChildUserMessage {
-                    id: CaudraId::generate(),
+                    id: MessageId::generate(),
                     text: PROMPT.into(),
                 },
                 Duration::ZERO,
@@ -1532,8 +1532,8 @@ mod tests {
     fn sessions_reset_the_old_message_before_the_replacement(text: &str) {
         let mut h = Harness::new(ChildTier::Sessions);
         h.outbound.structured(true);
-        let old = CaudraId::generate();
-        let new = CaudraId::generate();
+        let old = MessageId::generate();
+        let new = MessageId::generate();
         for event in [
             AgentEvent::MessageStarted {
                 id: old,
@@ -1813,7 +1813,7 @@ mod tests {
         assert!(received.queue.is_empty());
         h.feed(
             AgentEvent::MessageStarted {
-                id: CaudraId::generate(),
+                id: MessageId::generate(),
                 model: MODEL.into(),
                 thinking: None,
             },

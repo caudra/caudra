@@ -241,7 +241,7 @@ mod tests {
     use crate::session::EventPump;
     use crate::test_support::{PROMPT_ID, TestServer, chat_fixture, no_server, settled};
 
-    const SID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
+    const SID: &str = "ses_0vkjvr2phecyyz4a0pmkzqbyq8";
     const QUESTION: &str = "what does the retry loop back off to?";
     const ANSWER: &str = "Thirty seconds, doubling from one.";
     const TOOL_CALL_ID: &str = "toolu_01";
@@ -252,7 +252,7 @@ mod tests {
     const RUN_ID: u64 = 17;
     const THREAD_ID: u64 = 3;
     const ASKER: &str = "Firefox on macOS";
-    const CONTROLLER_ID: &str = "CDcHjQuzqZTiHXXc2Xiib";
+    const CONTROLLER_ID: &str = "ctl_01j3st3cp3fn78z6gb3gpkwktg";
     const BTW_FRAME: &str = "a side question notification";
 
     fn running(summary: Option<&str>) -> AsideDelta {

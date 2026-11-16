@@ -860,6 +860,7 @@ mod tests {
     use crate::components::keybindings::key;
     use caudra_agent::history::Ranking;
     use caudra_storage::history_search::{HistoryKind, HistoryRef, HistoryStream, Snippet};
+    use caudra_storage::id::ItemId;
     use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
     use std::ops::Range;
     use test_case::test_case;
@@ -1169,7 +1170,7 @@ mod tests {
             reference: HistoryRef {
                 session: CaudraId::generate(),
                 stream: HistoryStream::Main,
-                item: CaudraId::generate(),
+                item: ItemId::generate(),
             },
             session_title: title.to_owned(),
             project: PROJECT.to_owned(),

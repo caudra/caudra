@@ -810,6 +810,7 @@ impl Drop for SubagentHistoryLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caudra_providers::{ItemId, MessageId};
     use std::sync::{Barrier, mpsc};
     use std::thread;
     use test_case::test_case;
@@ -999,13 +1000,12 @@ mod tests {
     }
 
     fn task_call(call_id: &str, name: &str, task_id: Option<&str>) -> HistoryItem {
-        let id = caudra_storage::id::CaudraId::generate();
         HistoryItem {
-            id,
+            id: ItemId::generate(),
             parent_id: None,
             supersedes: None,
             stands_for: None,
-            group_id: id,
+            group_id: MessageId::generate(),
             kind: HistoryItemKind::ToolCall {
                 call_id: call_id.into(),
                 name: name.into(),
@@ -1141,11 +1141,11 @@ mod tests {
     #[test]
     fn active_history_selects_latest_continuation_version() {
         let item = |call_id: &str, task_id: Option<&str>| HistoryItem {
-            id: caudra_storage::id::CaudraId::generate(),
+            id: ItemId::generate(),
             parent_id: None,
             supersedes: None,
             stands_for: None,
-            group_id: caudra_storage::id::CaudraId::generate(),
+            group_id: MessageId::generate(),
             kind: HistoryItemKind::ToolCall {
                 call_id: call_id.into(),
                 name: "task".into(),
@@ -1168,11 +1168,11 @@ mod tests {
     #[test]
     fn active_history_selects_batched_continuation_version() {
         let batch_call = HistoryItem {
-            id: caudra_storage::id::CaudraId::generate(),
+            id: ItemId::generate(),
             parent_id: None,
             supersedes: None,
             stands_for: None,
-            group_id: caudra_storage::id::CaudraId::generate(),
+            group_id: MessageId::generate(),
             kind: HistoryItemKind::ToolCall {
                 call_id: "batch-call".into(),
                 name: "batch".into(),

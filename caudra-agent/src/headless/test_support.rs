@@ -30,7 +30,7 @@ use caudra_providers::{
 use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::GoalEnd;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, ControllerId, MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, StoredPeerControls,
@@ -254,7 +254,7 @@ pub(super) async fn vacate_async(
 
 pub(super) fn controller() -> Controller {
     Controller {
-        id: CaudraId::generate(),
+        id: ControllerId::generate(),
         label: CONTROLLER_LABEL.into(),
     }
 }
@@ -1112,7 +1112,7 @@ pub(super) fn hold_requests(session: &WorkflowSession) -> flume::Sender<StreamRe
 
 pub(super) async fn fork_now(
     handle: &InteractiveHandle,
-    item_id: Option<CaudraId>,
+    item_id: Option<MessageId>,
 ) -> Result<ForkedSession, ControlError> {
     within(
         NO_CONTROL_REPLY,

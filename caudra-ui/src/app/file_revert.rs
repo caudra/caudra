@@ -269,6 +269,7 @@ pub(crate) mod tests {
     use crate::app::tests::{remote_workspace_session, test_app};
     use crate::components::message_actions::MessageActionKind;
     use crate::components::{Action, RestoreMode};
+    use caudra_storage::id::{ItemId, MessageId};
 
     const MODEL: &str = "test-model";
     pub(crate) const PROMPT: &str = "change the files";
@@ -381,7 +382,7 @@ pub(crate) mod tests {
         /// Leaves what a process that stopped mid-revert leaves: a revert the session does not
         /// know of, and the record of the second call of `turns` still open. Answers when that
         /// call ran.
-        pub(crate) fn left_unsettled(&self, turns: &Turns) -> CaudraId {
+        pub(crate) fn left_unsettled(&self, turns: &Turns) -> ItemId {
             let mut script = self.script();
             script.pending = vec![pending_revert(RevertState::Completed)];
             script.open = vec![OpenRecord {
@@ -613,15 +614,15 @@ pub(crate) mod tests {
     /// Appends `message` after `parent` and answers its first item.
     fn push_after(
         items: &mut Vec<HistoryItem>,
-        parent: Option<CaudraId>,
+        parent: Option<ItemId>,
         message: Message,
-    ) -> CaudraId {
+    ) -> ItemId {
         let first = items.len();
         items.extend(expand_message(&message, parent));
         items[first].id
     }
 
-    fn push(items: &mut Vec<HistoryItem>, message: Message) -> CaudraId {
+    fn push(items: &mut Vec<HistoryItem>, message: Message) -> ItemId {
         let parent = items.last().map(|item| item.id);
         push_after(items, parent, message)
     }
@@ -655,7 +656,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn client(at: CaudraId) -> Value {
+    fn client(at: ItemId) -> Value {
         serde_json::to_value(RecordClient {
             call_id: FIRST_CALL.into(),
             root_call_id: FIRST_CALL.into(),
@@ -664,7 +665,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn marks(made: &[CaudraId]) -> RecordIndex {
+    fn marks(made: &[ItemId]) -> RecordIndex {
         RecordIndex {
             marks: made
                 .iter()
@@ -717,10 +718,10 @@ pub(crate) mod tests {
     /// the turn that replaced it. Record `n` is the `n`th change made.
     struct Timeline {
         items: Vec<HistoryItem>,
-        first_prompt: CaudraId,
-        first_call: CaudraId,
-        first_reply: CaudraId,
-        new_prompt: CaudraId,
+        first_prompt: ItemId,
+        first_call: ItemId,
+        first_reply: ItemId,
+        new_prompt: ItemId,
         index: RecordIndex,
     }
 
@@ -738,18 +739,18 @@ pub(crate) mod tests {
             let mut made = Vec::new();
             let first_prompt = push(&mut items, Message::user(PROMPT.into()));
             let first_call = push(&mut items, tool_call(FIRST_CALL));
-            made.push(CaudraId::generate());
+            made.push(ItemId::generate());
             push(&mut items, tool_result(FIRST_CALL));
             push(&mut items, tool_call(SECOND_CALL));
-            made.push(CaudraId::generate());
+            made.push(ItemId::generate());
             push(&mut items, tool_result(SECOND_CALL));
             let first_reply = push(&mut items, reply());
             push(&mut items, Message::user(PROMPT.into()));
-            made.push(CaudraId::generate());
+            made.push(ItemId::generate());
             push(&mut items, reply());
             let new_prompt =
                 push_after(&mut items, Some(first_reply), Message::user(PROMPT.into()));
-            made.push(CaudraId::generate());
+            made.push(ItemId::generate());
             push(&mut items, reply());
             Self {
                 items,
@@ -797,7 +798,7 @@ pub(crate) mod tests {
         let timeline = Timeline::new();
         let original = timeline.item(At::NewPrompt);
         let mut copy = original.clone();
-        copy.id = CaudraId::generate();
+        copy.id = ItemId::generate();
         copy.stands_for = Some(if mapped { original.id } else { copy.id });
 
         let reached =
@@ -877,7 +878,7 @@ pub(crate) mod tests {
                 at: if gap == 0 && oldest_before {
                     timeline.first_prompt
                 } else {
-                    CaudraId::generate()
+                    ItemId::generate()
                 },
                 call_id: FIRST_CALL.into(),
                 reason: INTERRUPTED_RECORD.into(),
@@ -914,19 +915,19 @@ pub(crate) mod tests {
     /// Two turns, each of which recorded one change while it ran.
     pub(crate) struct Turns {
         items: Vec<HistoryItem>,
-        first_prompt: CaudraId,
-        first_reply: CaudraId,
-        pub(crate) second_prompt: CaudraId,
-        made: [CaudraId; 2],
+        first_prompt: ItemId,
+        first_reply: ItemId,
+        pub(crate) second_prompt: ItemId,
+        made: [ItemId; 2],
     }
 
     pub(crate) fn two_turns() -> Turns {
         let mut items = Vec::new();
         let first_prompt = push(&mut items, Message::user(PROMPT.into()));
-        let first_made = CaudraId::generate();
+        let first_made = ItemId::generate();
         let first_reply = push(&mut items, reply());
         let second_prompt = push(&mut items, Message::user(PROMPT.into()));
-        let second_made = CaudraId::generate();
+        let second_made = ItemId::generate();
         push(&mut items, reply());
         Turns {
             items,
@@ -965,7 +966,7 @@ pub(crate) mod tests {
         changes
     }
 
-    fn head(app: &App) -> Option<CaudraId> {
+    fn head(app: &App) -> Option<ItemId> {
         crate::session_history_head(&app.state.session)
     }
 
@@ -1578,7 +1579,7 @@ pub(crate) mod tests {
         let mut items = turns.items;
         let newest = items.last().unwrap().id;
         let mut copy = items[0].clone();
-        copy.id = CaudraId::generate();
+        copy.id = ItemId::generate();
         copy.stands_for = Some(if unknown { copy.id } else { turns.first_prompt });
         let made = copy.id;
         items.push(copy);
@@ -1749,7 +1750,7 @@ pub(crate) mod tests {
             let request = RecordRequest {
                 scope,
                 holder: self.holder.clone(),
-                client: client(CaudraId::generate()),
+                client: client(ItemId::generate()),
                 limits: LIMITS,
             };
             let ticket = smol::block_on(self.service.begin(&request)).unwrap();
@@ -1759,7 +1760,7 @@ pub(crate) mod tests {
                 .expect(CHANGE_RECORDED);
         }
 
-        fn revert_twice(&mut self, target: CaudraId, mode: RestoreMode) {
+        fn revert_twice(&mut self, target: ItemId, mode: RestoreMode) {
             for _ in 0..2 {
                 self.app.revert_to(target, mode);
                 self.app.restored_actions();
@@ -1873,10 +1874,10 @@ pub(crate) mod tests {
         let summary = push_after(&mut items, None, reply());
         let original = items.iter().find(|item| item.id == second).unwrap().clone();
         let copy = HistoryItem {
-            id: CaudraId::generate(),
+            id: ItemId::generate(),
             parent_id: Some(summary),
             stands_for: Some(second),
-            group_id: CaudraId::generate(),
+            group_id: MessageId::generate(),
             ..original
         };
         let copied = copy.id;

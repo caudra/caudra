@@ -55,7 +55,7 @@ use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_grab::grab_leaf;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::{AutomationEventOrigin, TokenScale};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ItemId;
 use caudra_workflow::RunSnapshot;
 
 use std::borrow::Cow;
@@ -3683,7 +3683,7 @@ impl MessagesPanel {
     /// The message drawn from history item `item`, and whether it is that item. A message the
     /// transcript does not draw, being reverted, injected or hidden, falls back to the nearest
     /// one before it: item ids are UUIDv7, so they order by time.
-    pub fn message_for_item(&self, item: CaudraId) -> Option<(usize, bool)> {
+    pub fn message_for_item(&self, item: ItemId) -> Option<(usize, bool)> {
         let ids = |message: &DisplayMessage| match message.source {
             Some(
                 DisplaySource::User(id)

@@ -23,7 +23,7 @@ use caudra_agent::diff::wire::View;
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::{BatchToolStatus, ToolOutput};
 use caudra_providers::{HistoryItem, HistoryItemKind, UserOrigin};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
@@ -53,16 +53,16 @@ struct ChangesRequest {
     session_id: SessionId,
     /// The message id of the last turn the previous page held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    cursor: Option<CaudraId>,
+    cursor: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    message_id: Option<CaudraId>,
+    message_id: Option<MessageId>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DiffRequest {
     session_id: SessionId,
-    message_id: CaudraId,
+    message_id: MessageId,
     path: String,
 }
 
@@ -92,13 +92,13 @@ struct ChangesPage {
     source: Source,
     turns: Vec<TurnChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_cursor: Option<CaudraId>,
+    next_cursor: Option<MessageId>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TurnChanges {
-    message_id: CaudraId,
+    message_id: MessageId,
     files: Vec<FileChange>,
     omitted_files: usize,
     /// A call ran in this turn that may have written files it never named.
@@ -159,7 +159,7 @@ enum Body<'a> {
 
 /// A turn: the prompt that opened it and the calls made under it.
 struct Turn<'a> {
-    message: CaudraId,
+    message: MessageId,
     calls: Vec<Call<'a>>,
 }
 
@@ -358,7 +358,7 @@ impl<'a> Transcript<'a> {
 
     /// The page after `cursor` of the turns that changed or may have
     /// changed files, oldest first.
-    fn page(&self, turns: &[Turn<'_>], cursor: Option<CaudraId>) -> Result<ChangesPage, String> {
+    fn page(&self, turns: &[Turn<'_>], cursor: Option<MessageId>) -> Result<ChangesPage, String> {
         let start = match cursor {
             Some(cursor) => {
                 turns
@@ -628,9 +628,9 @@ mod tests {
     const BOUNDED: &str = "an edit past the reply's bound must be left out, and the rest shown";
     /// What the fixtures name each turn, in place of the ids a test mints.
     const FIXTURE_MESSAGE_IDS: [&str; 3] = [
-        "CUhBfhm2csHNXtpwnyEjF",
-        "CUhBfhm2csHNXtpwnyEjG",
-        "CUhBfhm2csHNXtpwnyEjH",
+        "msg_01k8zpx2scfn79y451pb1x9sfp",
+        "msg_01k8zpx2scfn79y451pb1x9sfq",
+        "msg_01k8zpx2scfn79y451pb1x9sfr",
     ];
 
     fn registry() -> ToolRegistry {
@@ -798,7 +798,7 @@ mod tests {
         let transcript = transcript(&outputs, &registry);
 
         let rest = transcript.page(&turns, Some(turns[0].message)).unwrap();
-        let unknown = transcript.page(&turns, Some(CaudraId::generate()));
+        let unknown = transcript.page(&turns, Some(MessageId::generate()));
 
         assert_eq!(rest.turns.len(), 1);
         assert_eq!(rest.turns[0].message_id, turns[2].message);
@@ -926,7 +926,7 @@ mod tests {
         let page = transcript.page(&turns, None).unwrap();
         let diff = transcript.diff(&turns[0], EDITED).unwrap();
         let request = ChangesRequest {
-            session_id: SessionId::new("4Qm8Mfo2VLLqDxkCzGtGv3"),
+            session_id: SessionId::new("ses_0vkjvr2phecyyz4a0pmkzqbyq8"),
             cursor: None,
             message_id: None,
         };

@@ -9,7 +9,7 @@ use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
 use caudra_storage::cache_warming::{
     Boundary, CacheWarmEpisode, EpisodeKind, EpisodeOutcome, HitSamples,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::{PermissionMode, StoredTokenUsage};
 use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -659,7 +659,7 @@ impl FromWire for SessionStateChange {
 }
 
 wire_struct!(WireController from Controller {
-    id: CaudraId,
+    id: ControllerId,
     label: String,
 });
 

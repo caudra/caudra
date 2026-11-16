@@ -33,7 +33,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, ItemId, MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
@@ -386,7 +386,7 @@ impl SessionStore {
         transcript
     }
 
-    fn history_head(&self) -> Option<CaudraId> {
+    fn history_head(&self) -> Option<ItemId> {
         resolve_history_head(
             self.session.messages(),
             self.session.meta.history_head,
@@ -1120,7 +1120,7 @@ impl SessionStore {
     async fn rewind_before(
         &mut self,
         history: &History,
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         saving: Saving<'_>,
     ) -> Result<(BeforePrompt, History, RestoreReport), RewindError> {
         let message = message
@@ -1150,7 +1150,7 @@ impl SessionStore {
     /// as the revert it stands in.
     async fn restore_at(
         &mut self,
-        head: Option<CaudraId>,
+        head: Option<ItemId>,
         pending: Option<PendingConversationRevert>,
         saving: Saving<'_>,
     ) -> Result<History, RewindError> {
@@ -1240,7 +1240,7 @@ impl SessionStore {
         &mut self,
         changes: &mut SessionChanges,
         files: FileScope<'_>,
-        item_id: CaudraId,
+        item_id: ItemId,
         mode: RestoreMode,
         saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
@@ -4645,7 +4645,7 @@ pub enum GuideError {
 #[derive(Debug, thiserror::Error)]
 pub enum RewindError {
     #[error("{0} is no prompt of the conversation")]
-    UnknownPrompt(CaudraId),
+    UnknownPrompt(MessageId),
     #[error("the conversation has no prompt to go back to")]
     NoPrompt,
     #[error("prompts are waiting to run")]
@@ -4667,7 +4667,7 @@ pub enum RewindError {
 /// [`LiveSession::transition`].
 enum TransitionRequest {
     Rewind {
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         response: flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     },
     Revert {
@@ -4701,7 +4701,7 @@ impl HeldRewinds {
     pub async fn next(
         &self,
     ) -> (
-        Option<CaudraId>,
+        Option<MessageId>,
         flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     ) {
         match self.0.recv_async().await {
@@ -4865,10 +4865,7 @@ impl SessionShares {
 type Reverted = (RestoreOutcome, Option<History>, RestoreReport);
 
 enum RevertAction {
-    Revert {
-        item_id: CaudraId,
-        mode: RestoreMode,
-    },
+    Revert { item_id: ItemId, mode: RestoreMode },
     Unrevert,
 }
 
@@ -4976,7 +4973,7 @@ fn standing_reminder(text: &str) -> bool {
 
 /// What [`InteractiveHandle::fork`] read of the session for [`fork_session`].
 struct ForkRequest {
-    before: Option<CaudraId>,
+    before: Option<MessageId>,
     into: Option<Box<ForkInto>>,
     permission_mode: PermissionMode,
     /// The prompt of the run going when the fork was asked.
@@ -5910,6 +5907,7 @@ fn bounded(text: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use crate::session::control::QueueControl;
+    use caudra_storage::id::ControllerId;
 
     use caudra_automation::event::{ArmedReason, EventDetail, GoalVerdict as FinishedVerdict};
     use caudra_automation::request::GoalClaim;
@@ -6892,7 +6890,7 @@ mod tests {
                 responses.send(response).unwrap();
             }
             let handle = session.spawn(false).await;
-            let prompt_id = CaudraId::generate();
+            let prompt_id = MessageId::generate();
 
             handle
                 .queue
@@ -6970,7 +6968,7 @@ mod tests {
                 prompt(QUEUED_PROMPT),
                 PromptAdmission::Queue,
                 Some(Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: CONTROLLER_LABEL.into(),
                 }),
             )
@@ -7712,7 +7710,7 @@ mod tests {
     fn session_activity_counts_admission_and_chat_events_only(print: bool) {
         let tmp = TempDir::new().unwrap();
         let mut store = store_in(&tmp);
-        let group_id = CaudraId::generate();
+        let group_id = MessageId::generate();
         let mut events = vec![
             main_run(AgentEvent::UserExchangeAdmitted { group_id }),
             main_run(AgentEvent::UserExchangeAdmitted { group_id }),

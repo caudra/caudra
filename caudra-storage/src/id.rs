@@ -277,7 +277,10 @@ pub fn parse_bytes(prefix: &'static str, s: &str) -> Result<[u8; ID_BYTES], IdPa
 /// string that may still be bare.
 pub fn canonical(prefix: &'static str, s: &str) -> Result<String, IdParseError> {
     let bytes = parse_bytes(prefix, s)?;
-    Ok(format!("{prefix}{PREFIX_SEPARATOR}{}", encode_typeid(&bytes)))
+    Ok(format!(
+        "{prefix}{PREFIX_SEPARATOR}{}",
+        encode_typeid(&bytes)
+    ))
 }
 
 fn encode_typeid(bytes: &[u8; ID_BYTES]) -> String {
@@ -486,7 +489,10 @@ mod tests {
     #[test]
     fn canonical_rewrites_a_legacy_id() {
         let id = SessionId::generate();
-        assert_eq!(canonical("ses", &id.legacy_base58()).unwrap(), id.to_string());
+        assert_eq!(
+            canonical("ses", &id.legacy_base58()).unwrap(),
+            id.to_string()
+        );
         assert_eq!(canonical("ses", &id.to_string()).unwrap(), id.to_string());
     }
 

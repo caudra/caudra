@@ -8,7 +8,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session_fork::BeforePrompt;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId, MessageId};
 use caudra_storage::sessions::{PendingConversationRevert, SessionError, SessionLease};
 use flume::{Receiver, RecvError, Selector};
 use tracing::warn;
@@ -45,7 +45,7 @@ pub(crate) enum Step {
     /// The change service reverts or unreverts the session's files, and the tab follows once
     /// it answered.
     Restore {
-        previous_head: Option<CaudraId>,
+        previous_head: Option<ItemId>,
         unrevert: bool,
         /// The prompt a rewind goes back to, which it answers with.
         rewound: Option<Box<BeforePrompt>>,
@@ -55,7 +55,7 @@ pub(crate) enum Step {
     /// The runtime that writes the session's record reverts, unreverts or rewinds it, and the
     /// tab follows once it answered. The session takes no next turn meanwhile.
     RuntimeRestore {
-        previous_head: Option<CaudraId>,
+        previous_head: Option<ItemId>,
         unrevert: bool,
         finish: Finish,
         answered: Receiver<Result<RuntimeRestored, ControlError>>,
@@ -93,13 +93,8 @@ pub(crate) enum Step {
 
 /// Where a revert, unrevert or rewind goes.
 pub(crate) enum Restore {
-    Rewind {
-        message: Option<CaudraId>,
-    },
-    Revert {
-        item_id: CaudraId,
-        mode: RestoreMode,
-    },
+    Rewind { message: Option<MessageId> },
+    Revert { item_id: ItemId, mode: RestoreMode },
     Unrevert,
 }
 
@@ -115,7 +110,7 @@ pub(crate) enum Finish {
 /// and of the session.
 pub(crate) struct Restored {
     pub(super) changes: SessionChanges,
-    pub(super) history_head: Option<CaudraId>,
+    pub(super) history_head: Option<ItemId>,
     pub(super) pending_revert: Option<PendingConversationRevert>,
     pub(super) step: RestoreStep,
 }

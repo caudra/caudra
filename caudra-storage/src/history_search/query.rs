@@ -21,7 +21,7 @@ use super::{
     HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, local_source,
     project_label, source,
 };
-use crate::id::CaudraId;
+use crate::id::{CaudraId, ItemId};
 use crate::sessions::{
     SessionDatabase, SessionError, decompress_payload, from_i64, from_i64_usize, id_from_row,
     to_i64,
@@ -80,7 +80,7 @@ struct Collector {
     wanted: usize,
     count_matches: bool,
     per_session_cap: Option<usize>,
-    seen: HashSet<CaudraId>,
+    seen: HashSet<ItemId>,
     per_session: HashMap<CaudraId, usize>,
     accepted: Vec<Candidate>,
 }
@@ -580,7 +580,7 @@ fn neighbours(
 fn indexed_tool(
     connection: &Connection,
     reference: &HistoryRef,
-    item: CaudraId,
+    item: ItemId,
 ) -> Result<Option<String>, SessionError> {
     Ok(connection
         .query_row(
@@ -1025,7 +1025,7 @@ mod tests {
         assert_eq!(entry.after[0].preview, "after");
 
         let missing = HistoryRef {
-            item: CaudraId::generate(),
+            item: ItemId::generate(),
             ..reference
         };
         assert_eq!(

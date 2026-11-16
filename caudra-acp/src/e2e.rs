@@ -1342,7 +1342,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{CaudraId, MessageId, SessionRef};
     use caudra_storage::now_epoch;
     use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
@@ -2793,7 +2793,7 @@ mod tests {
         let first = opener.prompt(&sid, PROMPT);
         opener.until_response(first);
         script.reply(Reply::Text(OTHER_REPLY));
-        let message = CaudraId::generate().to_string();
+        let message = MessageId::generate().to_string();
         let mut second = prompt_params(&sid, STEER);
         second["_meta"] = json!({"caudra": {"messageId": message}});
         let second = opener.request(methods::SESSION_PROMPT, second);
@@ -3343,7 +3343,7 @@ mod tests {
             let (refused, _) = answered(
                 &mut client,
                 SESSION_CHANGES_DIFF,
-                json!({"sessionId": sid, "messageId": CaudraId::generate(), "path": "a.rs"}),
+                json!({"sessionId": sid, "messageId": MessageId::generate(), "path": "a.rs"}),
             );
             host.shutdown();
 
@@ -4293,7 +4293,7 @@ mod tests {
             let (cwd, script) = opener.project(PROJECT);
             let (sid, _) = opener.open(&cwd);
             observer.load(&sid, &cwd);
-            let message = CaudraId::generate().to_string();
+            let message = MessageId::generate().to_string();
             let refused = opener.request(
                 methods::SESSION_PROMPT,
                 pdf_prompt(&sid, &too_long, &message),
@@ -4316,7 +4316,7 @@ mod tests {
             let mut client = host.connect_as(&structured);
             let loaded = client.load(&sid, &cwd);
             script.reply(Reply::Text(RETRIED_REPLY));
-            let retried = CaudraId::generate().to_string();
+            let retried = MessageId::generate().to_string();
             let retry = client.request(
                 methods::SESSION_RETRY,
                 json!({"sessionId": sid, "_meta": {"caudra": {"messageId": retried}}}),
@@ -4359,14 +4359,14 @@ mod tests {
             let mut client = host.connect();
             let (cwd, script) = client.project(PROJECT);
             let (sid, _) = client.open(&cwd);
-            let mut zipped = pdf_prompt(&sid, PDF_DATA, &CaudraId::generate().to_string());
+            let mut zipped = pdf_prompt(&sid, PDF_DATA, &MessageId::generate().to_string());
             zipped["prompt"][1] = blob_block(PDF_DATA, Some(ZIP_MIME));
             let refused = client.request(methods::SESSION_PROMPT, zipped);
             let refused = client.response(refused);
             script.reply(Reply::Text(REPLY));
             let id = client.request(
                 methods::SESSION_PROMPT,
-                pdf_prompt(&sid, PDF_DATA, &CaudraId::generate().to_string()),
+                pdf_prompt(&sid, PDF_DATA, &MessageId::generate().to_string()),
             );
             client.until_response(id);
             let sent = script.last_sent();
@@ -4404,7 +4404,7 @@ mod tests {
             fs::write(cwd.join(LINKED_PDF), &pdf).unwrap();
             let link = Url::from_file_path(cwd.canonicalize().unwrap().join(LINKED_PDF)).unwrap();
             let (sid, _) = client.open(&cwd);
-            let message = CaudraId::generate().to_string();
+            let message = MessageId::generate().to_string();
             script.reply(Reply::Text(REPLY));
             let id = client.request(
                 methods::SESSION_PROMPT,
@@ -4432,7 +4432,7 @@ mod tests {
                 json!({
                     "sessionId": sid,
                     "prompt": prompt,
-                    "_meta": {"caudra": {"messageId": CaudraId::generate().to_string()}},
+                    "_meta": {"caudra": {"messageId": MessageId::generate().to_string()}},
                 }),
             );
             client.until_response(resend);
@@ -4478,7 +4478,7 @@ mod tests {
             let link = Url::from_file_path(cwd.canonicalize().unwrap().join(LINKED_PDF)).unwrap();
             let (sid, _) = opener.open(&cwd);
             observer.load(&sid, &cwd);
-            let message = CaudraId::generate().to_string();
+            let message = MessageId::generate().to_string();
             script.reply(Reply::Text(REPLY));
             let id = opener.request(
                 methods::SESSION_PROMPT,

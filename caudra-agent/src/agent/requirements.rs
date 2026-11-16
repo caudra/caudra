@@ -515,8 +515,8 @@ pub fn requirements_section(summary: &str) -> Option<&str> {
 mod tests {
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{
-        AssistantTextState, CacheKey, CaudraId, ContentBlock, ModelInfo, Role, StreamResponse,
-        TaskEventOrigin,
+        AssistantTextState, CacheKey, ContentBlock, ItemId, MessageId, ModelInfo, Role,
+        StreamResponse, TaskEventOrigin,
     };
     use serde_json::json;
     use test_case::test_case;
@@ -551,11 +551,11 @@ mod tests {
 
     fn item(kind: HistoryItemKind) -> HistoryItem {
         HistoryItem {
-            id: CaudraId::generate(),
+            id: ItemId::generate(),
             parent_id: None,
             supersedes: None,
             stands_for: None,
-            group_id: CaudraId::generate(),
+            group_id: MessageId::generate(),
             kind,
         }
     }

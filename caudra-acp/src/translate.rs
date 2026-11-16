@@ -19,9 +19,10 @@ use caudra_agent::types::{
 };
 use caudra_agent::{DoneReason, History};
 use caudra_providers::{
-    CaudraId, ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message,
-    PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
+    ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message, PDF_MEDIA_TYPE,
+    Role as MsgRole, TokenUsage, add_cost,
 };
+use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_calls::{Provenance, ToolCallRecord};
 use caudra_storage::tool_ledger::ToolOutcome;
@@ -206,7 +207,7 @@ fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
 /// `store` when they carry no bytes. Its PDFs, mentioned ones included,
 /// follow as [`documents_update`] once the agent stores them.
 pub(crate) fn prompt_echo(
-    message_id: CaudraId,
+    message_id: MessageId,
     text: &str,
     images: &[ImageSource],
     store: &MediaStore,
@@ -750,13 +751,13 @@ pub fn retry_notice(attempt: u32, message: String, delay_ms: u64) -> SessionUpda
 /// The id each message of `history` was committed under: the group its
 /// items share, which is also the id its live chunks carried. A history whose
 /// items do not line up with its messages has none.
-fn message_ids(history: &History) -> Option<Vec<CaudraId>> {
+fn message_ids(history: &History) -> Option<Vec<MessageId>> {
     message_spans(history).map(|spans| spans.into_iter().map(|(id, _)| id).collect())
 }
 
 /// Each message of `history` as the id it was committed under and how many
 /// items it holds, which grows as a message gains items.
-pub fn message_spans(history: &History) -> Option<Vec<(CaudraId, usize)>> {
+pub fn message_spans(history: &History) -> Option<Vec<(MessageId, usize)>> {
     let spans: Vec<_> = history
         .active_items()
         .chunk_by(|a, b| a.group_id == b.group_id)
@@ -808,7 +809,7 @@ pub(crate) fn replay_history_indexed(
     for (index, msg) in history.as_slice().iter().enumerate() {
         let id = ids
             .as_ref()
-            .map_or_else(CaudraId::generate, |ids| ids[index])
+            .map_or_else(MessageId::generate, |ids| ids[index])
             .to_string();
         let shown = replay.updates.len();
         match msg.role {
@@ -1235,7 +1236,7 @@ mod tests {
     fn a_prompts_pdf_echoes_and_replays_as_the_web_reads_it() {
         let temp = TempDir::new().unwrap();
         let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
-        let message_id: CaudraId = FIXTURE_MESSAGE_ID.parse().unwrap();
+        let message_id: MessageId = FIXTURE_MESSAGE_ID.parse().unwrap();
         let mut document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
         document.store_in(&store).unwrap();
         let message = Message {
@@ -1907,7 +1908,7 @@ mod tests {
             unstamped,
         ] {
             let parent = items.last().map(|item: &HistoryItem| item.id);
-            items.extend(expand_message_in(&message, parent, CaudraId::generate()));
+            items.extend(expand_message_in(&message, parent, MessageId::generate()));
         }
         let history = History::restored(items).unwrap();
 
@@ -1939,8 +1940,8 @@ mod tests {
     /// The ids a replay gives, which must be the ones the stored groups carry.
     #[test]
     fn replayed_chunks_carry_their_stored_message_ids() {
-        let user = CaudraId::generate();
-        let reply = CaudraId::generate();
+        let user = MessageId::generate();
+        let reply = MessageId::generate();
         let mut items = expand_message_in(&Message::user("hello".into()), None, user);
         let parent = items.last().map(|item| item.id);
         items.extend(expand_message_in(

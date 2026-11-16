@@ -140,7 +140,7 @@ use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{CaudraId, IdParseError};
+use caudra_storage::id::{CaudraId, IdParseError, ItemId};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
@@ -6416,7 +6416,7 @@ impl<'t> EventLoop<'t> {
                     return self.fork_on_host(idx, source, item_id);
                 }
                 match self.apply_own(idx, |reply| ControlRequest::Fork {
-                    item_id,
+                    item_id: item_id.map(ItemId::cast),
                     into: None,
                     reply,
                 }) {
@@ -7377,6 +7377,7 @@ mod tests {
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::history_search::HistoryStream;
+    use caudra_storage::id::{ControllerId, MessageId};
     use caudra_storage::sessions::{PendingConversationRevert, PermissionMode, hold_lease_catalog};
     use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
@@ -9263,7 +9264,7 @@ mod tests {
         }
         let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
         let event = AgentEvent::MessageStarted {
-            id: CaudraId::generate(),
+            id: MessageId::generate(),
             model: runtime.app.state.model.spec(),
             thinking: None,
         };
@@ -9866,7 +9867,7 @@ mod tests {
                 }),
                 admission: PromptAdmission::Queue,
                 controller: label.map(|label| Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: label.into(),
                 }),
                 plan_choice: None,
@@ -10204,7 +10205,7 @@ mod tests {
         let reference = HistoryRef {
             session: id,
             stream: HistoryStream::Main,
-            item: CaudraId::generate(),
+            item: ItemId::generate(),
         };
         event_loop.handle_action(
             0,

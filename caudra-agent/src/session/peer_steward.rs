@@ -14,7 +14,7 @@ use arc_swap::ArcSwap;
 use caudra_config::MessagingConfig;
 #[cfg(test)]
 use caudra_config::PermissionsConfig;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
 use futures_lite::future;
@@ -37,7 +37,7 @@ struct HoldState {
     blocked: AtomicBool,
     paused: AtomicBool,
     /// What each other controller holds, as `(blocked, paused)`, while it holds anything.
-    controllers: Mutex<HashMap<CaudraId, (bool, bool)>>,
+    controllers: Mutex<HashMap<ControllerId, (bool, bool)>>,
     changed: Event,
 }
 
@@ -54,7 +54,7 @@ impl PeerHold {
     }
 
     /// [`Self::set`] for `controller`, other than the front end, until it sets neither.
-    pub fn hold(&self, controller: CaudraId, blocked: bool, paused: bool) {
+    pub fn hold(&self, controller: ControllerId, blocked: bool, paused: bool) {
         let mut controllers = self.controllers();
         let previous = if blocked || paused {
             controllers.insert(controller, (blocked, paused))
@@ -67,7 +67,7 @@ impl PeerHold {
         }
     }
 
-    fn controllers(&self) -> MutexGuard<'_, HashMap<CaudraId, (bool, bool)>> {
+    fn controllers(&self) -> MutexGuard<'_, HashMap<ControllerId, (bool, bool)>> {
         self.0
             .controllers
             .lock()

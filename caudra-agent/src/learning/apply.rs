@@ -455,6 +455,7 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_storage::history_search::HistoryStream;
+    use caudra_storage::id::ItemId;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -474,7 +475,7 @@ mod tests {
         HistoryRef {
             session,
             stream: HistoryStream::Main,
-            item: CaudraId::generate(),
+            item: ItemId::generate(),
         }
     }
 

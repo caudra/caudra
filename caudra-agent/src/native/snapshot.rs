@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, MessageId};
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize, de};
 #[cfg(test)]
@@ -155,7 +155,7 @@ impl WireQueueAttachments {
 
 wire_struct!(WireQueueEntry from QueueEntrySnapshot {
     id: QueueItemId,
-    message_id: Option<CaudraId>,
+    message_id: Option<MessageId>,
     lane: WireQueueLane,
     controller: Option<WireController>,
     summary: String,
@@ -471,6 +471,7 @@ impl WireSessionState {
 pub(crate) mod tests {
     use std::iter;
 
+    use caudra_storage::id::ControllerId;
     use caudra_storage::tool_calls::AbandonReason;
     use serde_json::Value;
     use test_case::test_case;
@@ -544,7 +545,7 @@ pub(crate) mod tests {
             thread_id: THREAD,
             task_id: None,
             controller: Some(Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: ASKER.to_owned(),
             }),
             clarifying: false,

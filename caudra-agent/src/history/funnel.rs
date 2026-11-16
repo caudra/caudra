@@ -365,7 +365,7 @@ mod tests {
     use caudra_storage::history_search::{
         HistoryKind, HistoryRef, HistoryScope, HistoryStream, Snippet,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{CaudraId, ItemId};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -591,7 +591,7 @@ mod tests {
             reference: HistoryRef {
                 session: CaudraId::generate(),
                 stream: HistoryStream::Main,
-                item: CaudraId::generate(),
+                item: ItemId::generate(),
             },
             session_title: format!("{TOKEN_PREFIX}{SECRET}"),
             project: PROJECT.to_owned(),

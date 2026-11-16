@@ -20,7 +20,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::types::Answerer;
 use caudra_providers::ThinkingConfig;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{MessageId, SessionRef};
 use caudra_storage::sessions::{StoredMode, mark_opened};
 use flume::{Sender, WeakSender};
 use serde::{Deserialize, Serialize};
@@ -796,7 +796,7 @@ impl Server {
     /// its conversation, with its live permission mode; a stored one carries
     /// the mode it saved. One `before` a prompt keeps only what came before
     /// it. Either starts as a new session in the request's directory would.
-    pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, before: Option<CaudraId>) {
+    pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, before: Option<MessageId>) {
         let request: ForkSessionRequest = match parse_params(&raw) {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),

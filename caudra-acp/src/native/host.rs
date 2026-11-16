@@ -1790,6 +1790,7 @@ mod tests {
     use caudra_agent::task_guidance::GuidanceEnd;
 
     use super::*;
+    use caudra_storage::id::{ControllerId, ItemId, MessageId};
     use caudra_storage::permission_state::PermissionLifetime;
 
     use crate::native::backlog::reply_bytes;
@@ -1910,7 +1911,7 @@ mod tests {
             Kind::SetFast => Row::Remote(Op::SetFast { fast: true }),
             Kind::Rewind => Row::Remote(Op::Rewind { message: None }),
             Kind::Revert => Row::Remote(Op::Revert {
-                item_id: CaudraId::generate(),
+                item_id: ItemId::generate(),
                 mode: WireRestoreMode::Both,
             }),
             Kind::Unrevert => Row::Remote(Op::Unrevert),
@@ -2043,7 +2044,7 @@ mod tests {
                 displayed: false,
             }),
             Kind::Compact => Row::Remote(Op::QueueCompact {
-                message_id: CaudraId::generate(),
+                message_id: MessageId::generate(),
             }),
             Kind::Edit => Row::Remote(Op::QueueEdit {
                 id,
@@ -2273,7 +2274,7 @@ mod tests {
 
     fn controller() -> Controller {
         Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: CONTROLLER_LABEL.into(),
         }
     }
@@ -2780,7 +2781,7 @@ mod tests {
         smol::block_on(async {
             let host = Host::new();
             let queue = SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None));
-            let staying = CaudraId::generate();
+            let staying = ControllerId::generate();
             queue.allow_next_turn(staying, false);
             let (requests, incoming) = flume::unbounded();
             let (outgoing, replies) = flume::unbounded();
@@ -2969,7 +2970,7 @@ mod tests {
     /// A remote restore's reply carries what the runtime that ran it left for the tab to follow.
     #[test]
     fn a_restore_reply_carries_the_report_its_runtime_left() {
-        let head = CaudraId::generate();
+        let head = ItemId::generate();
         let report = || RestoreReport {
             notice: Some(RESTORE_NOTICE.into()),
             files_moved: true,

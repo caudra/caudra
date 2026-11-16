@@ -2284,7 +2284,7 @@ data: {\"type\":\"content_block_stop\"}\n";
 
     fn output_ref() -> ToolOutputRef {
         ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: CaudraId::generate().legacy_base58().parse().unwrap(),
             byte_count: STORED_OUTPUT.len(),
             line_count: STORED_OUTPUT.lines().count(),
         }

@@ -34,7 +34,7 @@ use caudra_providers::{
     Timeouts, expand_message,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, ControllerId, MessageId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
@@ -102,8 +102,8 @@ const CHAT_FIXTURES: &str = "../caudra-serve/web/src/chat/fixtures/acp";
 /// Set to `1`, rewrites the web client's fixtures instead of checking them.
 const BLESS: &str = "CAUDRA_ACP_BLESS";
 /// Stand for the ids every test makes up anew, in a fixture.
-pub(crate) const FIXTURE_SESSION_ID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
-pub(crate) const FIXTURE_MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+pub(crate) const FIXTURE_SESSION_ID: &str = "ses_0vkjvr2phecyyz4a0pmkzqbyq8";
+pub(crate) const FIXTURE_MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
 /// A one-page PDF, as a prompt's `resource` block carries it.
 pub(crate) const PDF_DATA: &str = "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvUGFnZSA+PgplbmRvYmoK";
 pub(crate) const PDF_NAME: &str = "Q3 report.pdf";
@@ -409,7 +409,7 @@ pub(crate) const OWED_RUN: u64 = 1;
 /// Makes `pending` owe request `id`, which named its prompt `prompt_id`, the
 /// answer of the turn run [`OWED_RUN`] took its prompt in.
 pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
-    let group = CaudraId::generate();
+    let group = MessageId::generate();
     let prompt = Prompt::new(
         group,
         caller(id),
@@ -420,7 +420,7 @@ pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
             plan_choice: None,
         },
         Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: String::new(),
         },
         false,

@@ -11,7 +11,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use caudra_workspace::{HolderSummary, RecordHolder};
+use caudra_workspace::{HolderSummary, IdentifierError, RecordHolder};
 use serde::Serialize;
 use tracing::warn;
 
@@ -93,7 +93,7 @@ pub fn store_summaries(
     state: &StateDir,
     sessions: &[(CaudraId, String)],
 ) -> io::Result<Vec<StoreSummary>> {
-    let known: HashSet<String> = sessions.iter().map(|(id, _)| id.to_string()).collect();
+    let known: HashSet<CaudraId> = sessions.iter().map(|(id, _)| *id).collect();
     let workspaces = workspaces(sessions);
     let mut summaries = stores
         .keys(state)?
@@ -104,7 +104,8 @@ pub fn store_summaries(
                 usage: stores.usage(state, &key).map_err(in_store(&key))?,
                 orphaned: !holders
                     .iter()
-                    .any(|summary| known.contains(summary.holder.as_str())),
+                    .filter_map(|summary| summary.holder.as_str().parse::<CaudraId>().ok())
+                    .any(|holder| known.contains(&holder)),
                 holders,
                 workspace: workspaces.get(&key).cloned(),
                 key,
@@ -145,6 +146,12 @@ pub fn reclaimable_bytes(
     })
 }
 
+/// The holder a session's change records sit under. It stays the bare base58
+/// id because Workcell's stores keep it inside their records and journals.
+pub fn change_record_holder(session: CaudraId) -> Result<RecordHolder, IdentifierError> {
+    RecordHolder::new(session.legacy_base58())
+}
+
 /// Drops every hold `holder` has in every store beneath `state`. A store that
 /// fails does not stop the others; the first failure is returned.
 pub(super) fn release_everywhere(
@@ -152,7 +159,7 @@ pub(super) fn release_everywhere(
     state: &StateDir,
     holder: CaudraId,
 ) -> io::Result<()> {
-    let holder = RecordHolder::new(holder.to_string()).map_err(io::Error::other)?;
+    let holder = change_record_holder(holder).map_err(io::Error::other)?;
     let mut failure = None;
     for key in stores.keys(state)? {
         if let Err(error) = stores.release(state, &key, &holder) {
@@ -300,10 +307,11 @@ mod tests {
     const NAMED_WORKSPACE: &str =
         "a store names the directory its key hashes, once a session's directory resolves to it";
     const GONE: &str = "/a-workspace-that-is-gone";
+    const RELEASED: &str = "releasing a session drops the holder its records were written under";
 
     fn store(bytes: u64, holders: &[CaudraId], reclaimable: u64) -> FakeStore {
         FakeStore {
-            holders: holders.iter().map(CaudraId::to_string).collect(),
+            holders: holders.iter().map(CaudraId::legacy_base58).collect(),
             usage: StoreUsage {
                 bytes,
                 ..StoreUsage::default()
@@ -340,6 +348,19 @@ mod tests {
             [(HELD, false), (UNHELD, true), (ABANDONED, true)],
             "{ORPHAN_RULE}"
         );
+    }
+
+    #[test]
+    fn a_session_finds_the_holder_its_records_were_written_under() {
+        let (_temp, state) = state_dir();
+        let live = CaudraId::generate();
+        let stores = FakeStores::with([(HELD, store(LARGEST, &[live], 0))]);
+
+        let summaries = store_summaries(&stores, &state, &[(live, GONE.to_owned())]).unwrap();
+        assert!(!summaries[0].orphaned, "{ORPHAN_RULE}");
+
+        release_everywhere(&stores, &state, live).unwrap();
+        assert!(stores.store(HELD).holders.is_empty(), "{RELEASED}");
     }
 
     #[test]

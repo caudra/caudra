@@ -670,7 +670,7 @@ pub(crate) mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
-    use caudra_storage::id::SessionRef;
+    use caudra_storage::id::{ItemId, SessionRef};
     use caudra_storage::sessions::{Session, SessionLease, TitleSource};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use http::Method;
@@ -718,7 +718,7 @@ pub(crate) mod tests {
     const WEB_FIXTURES: &str = "web/src/sessions/fixtures/serve";
     /// Set to `1`, rewrites the web client's fixtures instead of checking them.
     const BLESS: &str = "CAUDRA_SERVE_BLESS";
-    const FIXTURE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+    const FIXTURE_ID: &str = "ses_01k8zpx2scfn79y451pb1x9sfp";
     const FIXTURE_CWD: &str = "/work/project";
     const FIXTURE_TIME: i64 = 1_793_000_000;
     const FIXTURE_ARCHIVED_AT: u64 = 1_793_000_600;
@@ -768,7 +768,7 @@ pub(crate) mod tests {
             (0..count)
                 .map(|_| {
                     Message(json!({
-                        "id": CaudraId::generate().to_string(),
+                        "id": ItemId::generate().to_string(),
                         "type": "user",
                         "text": prompt,
                         "origin": "turn",

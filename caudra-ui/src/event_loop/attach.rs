@@ -17,7 +17,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
     ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId};
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_terminal_host::status::PaneState;
@@ -509,7 +509,7 @@ impl EventLoop<'_> {
         &mut self,
         index: usize,
         source: SessionAddress,
-        item_id: Option<CaudraId>,
+        item_id: Option<ItemId>,
     ) {
         let Some(forking) = self.sessions[index].handles.fork_on_host(item_id) else {
             return self.sessions[index].app.flash(RUNS_ELSEWHERE.into());

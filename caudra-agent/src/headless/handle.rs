@@ -15,7 +15,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, ControllerId, MessageId, SessionRef};
 #[cfg(debug_assertions)]
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
@@ -2202,7 +2202,7 @@ impl InteractiveHandle {
     /// and workspace unless `into` places it elsewhere.
     pub fn fork(
         &self,
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
         into: Option<Box<ForkInto>>,
     ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
         let store = self.store.clone();
@@ -2254,7 +2254,7 @@ impl InteractiveHandle {
         task_id: String,
         message: QueuedMessage,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> impl Future<Output = Result<TaskGuideReceipt, GuideError>> + Send + 'static + use<> {
         let guided = self.start_guide(task_id, message, interrupt, author);
         async move {
@@ -2273,7 +2273,7 @@ impl InteractiveHandle {
         task_id: String,
         message: QueuedMessage,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Guided {
         if let Err(error) = message.check_guidance() {
             return Guided::Answered(Err(error));
@@ -2492,12 +2492,12 @@ impl InteractiveHandle {
 
     /// Whether the conversation, compacted parts included, holds a message
     /// stored under `group`.
-    pub fn holds_message(&self, group: CaudraId) -> bool {
+    pub fn holds_message(&self, group: MessageId) -> bool {
         holds_message(&self.shares.history.load(), group)
     }
 
     /// The prompt a [`Self::rewind`] with no target takes back.
-    pub fn last_prompt(&self) -> Option<CaudraId> {
+    pub fn last_prompt(&self) -> Option<MessageId> {
         last_prompt(&self.shares.history.load().messages)
     }
 
@@ -2508,7 +2508,7 @@ impl InteractiveHandle {
     /// answered once that run ends.
     pub fn rewind(
         &self,
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
         let rewinding = self.rewind_reported(message);
         async move { rewinding.await.map(|(before, _)| before) }
@@ -2517,7 +2517,7 @@ impl InteractiveHandle {
     /// [`Self::rewind`], with what it left for the tab that asked to follow.
     fn rewind_reported(
         &self,
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
     ) -> impl Future<Output = Result<(BeforePrompt, RestoreReport), RewindError>> + Send + 'static + use<>
     {
         let transitions = self.transition_tx.clone();
@@ -2599,6 +2599,7 @@ impl InteractiveHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caudra_storage::id::ItemId;
 
     #[cfg(unix)]
     use std::fs::Permissions;
@@ -3270,7 +3271,7 @@ mod tests {
             SessionCommand::Unrevert { reply }
         } else {
             SessionCommand::Revert {
-                item_id: CaudraId::generate(),
+                item_id: ItemId::generate(),
                 mode: RestoreMode::Both,
                 reply,
             }
@@ -4105,7 +4106,7 @@ mod tests {
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(false).await;
             let [first, second] = [CONTROLLER_LABEL, CONTROL_LABEL].map(|label| Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: label.into(),
             });
             let submit = |text: &str, controller: Controller| {
@@ -4469,7 +4470,7 @@ mod tests {
             let sent = match taken {
                 Taken::Batch => {
                     let sender = handle.queue.sender();
-                    let controller = CaudraId::generate();
+                    let controller = ControllerId::generate();
                     sender.set_delivery(QueueDelivery::TogetherNextTurn);
                     sender.hold_dispatch(controller, true);
                     let sent = [PROMPT, SECOND_PROMPT]
@@ -5122,7 +5123,7 @@ mod tests {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(false, None, true).await;
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             handle.queue.sender().hold_dispatch(controller, true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             handle
@@ -5349,7 +5350,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            let unknown = CaudraId::generate();
+            let unknown = MessageId::generate();
             let refused = within(NO_CONTROL_REPLY, fork(Some(unknown)).recv_async())
                 .await
                 .unwrap();
@@ -6136,7 +6137,7 @@ mod tests {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            let rewound = CaudraId::generate();
+            let rewound = MessageId::generate();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let second = AgentInput {
@@ -6171,7 +6172,7 @@ mod tests {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            let message = CaudraId::generate();
+            let message = MessageId::generate();
             handle
                 .queue
                 .prompt(AgentInput {
@@ -6220,7 +6221,7 @@ mod tests {
             let handle = session.spawn(false).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
-            let unknown = CaudraId::generate();
+            let unknown = MessageId::generate();
 
             let refused = handle.rewind(Some(unknown)).await;
 
@@ -7221,7 +7222,7 @@ mod tests {
         const DECIDED: &str = "the implement run must open as the deciding controller left it";
         smol::block_on(async {
             let mut session = WorkflowSession::new(false);
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             session.tab.controller = Some(controller);
             crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
             session.host_cwd = Some(session.project.clone());
@@ -7383,7 +7384,7 @@ mod tests {
         const CHILD: &str = "holding-child";
         smol::block_on(async {
             let mut session = WorkflowSession::new(false);
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             session.tab.controller = Some(controller);
             crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
             session.host_cwd = Some(session.project.clone());
@@ -7845,7 +7846,7 @@ mod tests {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(false, None, true).await;
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             handle.queue.allow_next_turn(controller, false);
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             // The loop answers a rewind only once nothing it may claim waits.
@@ -7870,7 +7871,7 @@ mod tests {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn_session(false, None, true).await;
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             handle.queue.allow_next_turn(controller, false);
             handle.queue.allow_automatic_runs(controller, false, None);
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();

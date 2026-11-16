@@ -13,7 +13,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{
     HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
 };
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CaudraId, MessageId, SessionRef};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
@@ -40,7 +40,7 @@ pub(crate) struct Restored {
     pub(crate) records: HashMap<String, ToolCallRecord>,
     /// What each user turn spent, by its prompt, for the turns that made a
     /// request since that was kept.
-    pub(crate) turn_totals: HashMap<CaudraId, TurnTotals>,
+    pub(crate) turn_totals: HashMap<MessageId, TurnTotals>,
     pub(crate) history: Vec<HistoryItem>,
     /// Only set when the session recorded an absolute cwd.
     pub(crate) cwd: Option<PathBuf>,
@@ -191,7 +191,7 @@ pub(crate) fn replay(
     storage: &StateDir,
     outputs: &HashMap<String, Arc<ToolOutput>>,
     records: &HashMap<String, ToolCallRecord>,
-    turn_totals: &HashMap<CaudraId, TurnTotals>,
+    turn_totals: &HashMap<MessageId, TurnTotals>,
 ) -> Vec<SessionUpdate> {
     let mut updates = translate::replay_history(
         registry,
@@ -215,7 +215,7 @@ pub(crate) fn replay(
 /// Puts on the last update of each replayed user turn the totals storage
 /// kept of it. A turn stored before totals were kept, or one that made no
 /// request, states none.
-fn carry_turn_totals(updates: &mut [SessionUpdate], kept: &HashMap<CaudraId, TurnTotals>) {
+fn carry_turn_totals(updates: &mut [SessionUpdate], kept: &HashMap<MessageId, TurnTotals>) {
     if kept.is_empty() {
         return;
     }
@@ -682,7 +682,7 @@ mod tests {
             .iter_mut()
             .map(structured::take_turn_totals)
             .collect();
-        let totals = |prompt: CaudraId, cost_usd: Option<f64>, duration_ms: Option<u64>| {
+        let totals = |prompt: MessageId, cost_usd: Option<f64>, duration_ms: Option<u64>| {
             Some(json!({
                 "type": structured::TURN_TOTALS,
                 "messageId": prompt.to_string(),

@@ -110,7 +110,7 @@ fn activity_counts_admission_and_each_chat_response_not_done(deferred: bool) {
     app.status = Status::Streaming;
     app.run_id = 1;
     app.goal_deferred = deferred;
-    let group_id = CaudraId::generate();
+    let group_id = MessageId::generate();
 
     for _ in 0..2 {
         app.update(agent_msg(AgentEvent::UserExchangeAdmitted { group_id }));

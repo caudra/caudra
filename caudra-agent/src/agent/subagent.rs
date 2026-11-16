@@ -2210,6 +2210,7 @@ mod tests {
     use crate::{AgentEvent, CancelToken, EventSender, ToolDoneEvent, TurnCompleteEvent};
     use caudra_config::{ModelPolicy, PermissionsConfig, ToolKey};
     use caudra_providers::{Billing, ContentBlock, Message, Role};
+    use caudra_storage::id::MessageId;
     use caudra_storage::id::SessionRef;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use tempfile::TempDir;
@@ -3619,7 +3620,7 @@ mod tests {
 
     fn message_started() -> AgentEvent {
         AgentEvent::MessageStarted {
-            id: CaudraId::generate(),
+            id: MessageId::generate(),
             model: PLAN_MODEL_SPEC.into(),
             thinking: Some(SWITCHED_LEVEL.into()),
         }

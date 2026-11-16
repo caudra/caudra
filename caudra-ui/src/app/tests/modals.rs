@@ -3103,7 +3103,7 @@ fn workbench_confirmation_never_inherits_text_repeat_ownership(code: KeyCode) {
 fn review_note_preserves_edit_repeats_without_repeating_note_actions(kind: KeyEventKind) {
     let mut app = test_app();
     app.review.open(
-        DisplaySource::AssistantText(CaudraId::generate()),
+        DisplaySource::AssistantText(ItemId::generate()),
         ReviewTarget {
             lines: vec![Line::raw(REPEAT_FIELD_TEXT)],
             provenance: None,

@@ -115,7 +115,7 @@ fn activity_rejects_stale_or_unowned_events(task: bool) {
     app.run_id = 2;
     for event in [
         AgentEvent::UserExchangeAdmitted {
-            group_id: CaudraId::generate(),
+            group_id: MessageId::generate(),
         },
         turn_complete(TokenUsage::default(), MAIN_MODEL, None),
     ] {
@@ -135,7 +135,7 @@ fn activity_rejects_stale_or_unowned_events(task: bool) {
     }
     app.update(subagent_msg_with_run_id(
         AgentEvent::UserExchangeAdmitted {
-            group_id: CaudraId::generate(),
+            group_id: MessageId::generate(),
         },
         ACTIVITY_TASK,
         None,

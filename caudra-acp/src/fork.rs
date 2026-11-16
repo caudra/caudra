@@ -5,7 +5,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::session::control::{ForkInto, ForkedSession, SessionCommand};
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use flume::Sender;
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ pub(crate) type OwnerFork<T> = Result<(T, Value), AcpError>;
 /// session it starts, answered on `reply`.
 pub(crate) struct WriteFork {
     pub(crate) source: SessionId,
-    pub(crate) before: Option<CaudraId>,
+    pub(crate) before: Option<MessageId>,
     pub(crate) into: ForkInto,
     pub(crate) reply: Sender<Result<(), AcpError>>,
 }
@@ -91,7 +91,7 @@ impl Server {
         state: &SessionState,
         caller: Caller,
         request: ForkSessionRequest,
-        item_id: Option<CaudraId>,
+        item_id: Option<MessageId>,
         open: impl FnOnce(
             ForkedSession,
             Option<Arc<ConnectionPolicy>>,

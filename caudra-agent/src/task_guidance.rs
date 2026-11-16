@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use flume::Receiver;
 
 use crate::background::{GuidanceAttachments, guidance_message};
@@ -45,7 +45,7 @@ pub struct WithdrawnGuidance {
     pub attachments: GuidanceAttachments,
     /// The controller that sent it, present as the task ended. `None` gives it to the host's
     /// own front end.
-    pub to: Option<CaudraId>,
+    pub to: Option<ControllerId>,
 }
 
 #[derive(Clone)]
@@ -81,7 +81,7 @@ impl GuidanceRefusal {
 #[must_use]
 pub struct GuidancePresence {
     registry: TaskGuidance,
-    controller: CaudraId,
+    controller: ControllerId,
 }
 
 impl Drop for GuidancePresence {
@@ -120,7 +120,7 @@ struct Registry {
     /// It grows by one id per closed invocation for the session's life, which is accepted.
     closed: HashSet<String>,
     /// The controllers present, each counted once per guard it holds.
-    present: HashMap<CaudraId, usize>,
+    present: HashMap<ControllerId, usize>,
 }
 
 struct Held {
@@ -128,7 +128,7 @@ struct Held {
     opener: Opener,
     /// Who sent a user's guidance, where a controller did, across the task's invocations. It
     /// grows by one entry per authored guide for the task's life, which is accepted.
-    authors: HashMap<QueueItemId, CaudraId>,
+    authors: HashMap<QueueItemId, ControllerId>,
 }
 
 enum Opener {
@@ -153,7 +153,7 @@ impl Registry {
         task_id: &str,
         queue: &SteeringQueue,
         id: QueueItemId,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) {
         if let Some(author) = author
             && let Some(held) = self
@@ -191,7 +191,7 @@ impl TaskGuidance {
     }
 
     /// Counts `controller` present until the guard drops.
-    pub fn present(&self, controller: CaudraId) -> GuidancePresence {
+    pub fn present(&self, controller: ControllerId) -> GuidancePresence {
         *self.lock().present.entry(controller).or_default() += 1;
         GuidancePresence {
             registry: self.clone(),
@@ -282,7 +282,7 @@ impl TaskGuidance {
         origin: GuidanceOrigin,
         input: AgentInput,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Replacement {
         let mut tasks = self.lock();
         let sent = queue.send(origin, input, interrupt);
@@ -300,7 +300,7 @@ impl TaskGuidance {
         task_id: &str,
         input: AgentInput,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Option<Replacement> {
         self.guide_from(task_id, GuidanceOrigin::User, input, interrupt, author)
     }
@@ -330,7 +330,7 @@ impl TaskGuidance {
         origin: GuidanceOrigin,
         input: AgentInput,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Option<Replacement> {
         let mut tasks = self.lock();
         let held = tasks.held.get(task_id)?;
@@ -684,7 +684,7 @@ fn change(
     }
 }
 
-fn withdrawn(id: QueueItemId, input: AgentInput, to: Option<CaudraId>) -> WithdrawnGuidance {
+fn withdrawn(id: QueueItemId, input: AgentInput, to: Option<ControllerId>) -> WithdrawnGuidance {
     WithdrawnGuidance {
         id,
         to,
@@ -1320,14 +1320,14 @@ mod tests {
         inputs.iter().map(|input| input.message.as_str()).collect()
     }
 
-    fn authored(registry: &TaskGuidance, text: &str, author: CaudraId) -> QueueItemId {
+    fn authored(registry: &TaskGuidance, text: &str, author: ControllerId) -> QueueItemId {
         registry
             .guide(TASK, input(text), false, Some(author))
             .expect(NO_QUEUE_HELD)
             .id
     }
 
-    fn withdrawn_to(change: &TaskGuidanceChange) -> Vec<(QueueItemId, Option<CaudraId>)> {
+    fn withdrawn_to(change: &TaskGuidanceChange) -> Vec<(QueueItemId, Option<ControllerId>)> {
         change
             .withdrawn
             .iter()
@@ -1387,7 +1387,7 @@ mod tests {
     #[test_case(GuidanceEnd::Withdraw; "withdraw")]
     fn guidance_returns_to_its_present_author_when_the_task_ends(end: GuidanceEnd) {
         let (registry, queue, _receiver) = opened(end);
-        let author = CaudraId::generate();
+        let author = ControllerId::generate();
         let _present = registry.present(author);
         let sent = authored(&registry, FIRST, author);
         let changes = registry.changes();
@@ -1405,9 +1405,9 @@ mod tests {
     #[test_case(GuidanceEnd::Withdraw; "withdraw")]
     fn an_absent_authors_guidance_follows_the_runtimes_rule(end: GuidanceEnd) {
         let (registry, queue, _receiver) = opened(end);
-        let present = CaudraId::generate();
+        let present = ControllerId::generate();
         let _present = registry.present(present);
-        let sent = authored(&registry, FIRST, CaudraId::generate());
+        let sent = authored(&registry, FIRST, ControllerId::generate());
         let changes = registry.changes();
 
         let unread = registry.end(TASK, &queue, false);
@@ -1429,7 +1429,7 @@ mod tests {
     #[test_case(2, true; "one_of_two_guards")]
     fn a_presence_ends_when_its_guard_drops(guards: usize, still_present: bool) {
         let (registry, queue, _receiver) = opened(GuidanceEnd::HandBack);
-        let author = CaudraId::generate();
+        let author = ControllerId::generate();
         let mut presences: Vec<_> = (0..guards).map(|_| registry.present(author)).collect();
         authored(&registry, FIRST, author);
         presences.pop();
@@ -1448,7 +1448,7 @@ mod tests {
     #[test_case(GuidanceEnd::Withdraw; "withdraw")]
     fn shutting_down_hands_every_users_guidance_back(end: GuidanceEnd) {
         let (registry, queue, _receiver) = opened(end);
-        let author = CaudraId::generate();
+        let author = ControllerId::generate();
         let _present = registry.present(author);
         authored(&registry, FIRST, author);
         guided(&registry, SECOND, false);
@@ -1466,7 +1466,7 @@ mod tests {
     #[test_case(GuidanceEnd::Withdraw; "withdraw")]
     fn a_late_guide_leaves_a_managed_tasks_end_to_the_runtime(end: GuidanceEnd) {
         let (registry, queue, receiver) = opened(end);
-        let author = CaudraId::generate();
+        let author = ControllerId::generate();
         let _present = registry.present(author);
         authored(&registry, FIRST, author);
         drop(receiver);
@@ -1516,7 +1516,7 @@ mod tests {
     #[test]
     fn an_author_survives_a_new_invocation() {
         let (registry, _earlier, _earlier_receiver) = opened(GuidanceEnd::Withdraw);
-        let author = CaudraId::generate();
+        let author = ControllerId::generate();
         let _present = registry.present(author);
         let sent = authored(&registry, FIRST, author);
         let (next, _next_receiver) = steering_queue();

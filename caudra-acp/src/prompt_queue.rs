@@ -8,7 +8,7 @@ use caudra_agent::session::control::{
     QueueRequest, QueuedMode, SessionCommand,
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -442,7 +442,7 @@ impl SessionState {
             pending.turns.admits(directive.delivery)?;
         }
         fresh_message(self.owner.handle(), directive.message, None)?;
-        let group = directive.message.unwrap_or_else(CaudraId::generate);
+        let group = directive.message.unwrap_or_else(MessageId::generate);
         let submission = self.submission(blocks, Some(group))?;
         let delivery = directive.delivery;
         let plan_choice = directive.plan_choice;
@@ -581,6 +581,7 @@ mod tests {
         DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_MESSAGE_ID,
         META_PLAN_CHOICE, META_PROMPT_ID, PLAN_CHOICE_QUEUE,
     };
+    use caudra_storage::id::ControllerId;
 
     const SESSION_PROMPT: &str = "session/prompt";
     const RUNNING: &str = "rename foo to bar";
@@ -598,7 +599,7 @@ mod tests {
     const NEXT_REVISION: u64 = 19;
     const CONTROLLER: &str = "same display label";
     const FIXTURE_ITEM_ID: u64 = 3;
-    const FIXTURE_CONTROLLER_ID: &str = "7YzQx1rB4mLkPq2sVt9wHn";
+    const FIXTURE_CONTROLLER_ID: &str = "ctl_1n1s2n50b3b5sdbchx6j36nsan";
     const FIXTURE_CONTROLLER: &str = "Browser on this computer";
     const COMMIT_ID: &str = "a1b2c3d";
     const COMMIT_PROMPT: &str = "explain #a1b2c3d";
@@ -1305,10 +1306,10 @@ mod tests {
             .into_iter()
             .map(|lane| QueueEntrySnapshot {
                 id: QueueItemId::new(),
-                message_id: Some(CaudraId::generate()),
+                message_id: Some(MessageId::generate()),
                 lane,
                 controller: Some(Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: CONTROLLER.into(),
                 }),
                 summary: FIRST.into(),

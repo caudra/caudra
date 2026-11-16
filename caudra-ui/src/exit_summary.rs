@@ -207,6 +207,7 @@ fn activity_count(count: u64, complete: bool, noun: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caudra_storage::id::MessageId;
     use test_case::test_case;
 
     const TITLE: &str = "Rich session exit summary";
@@ -328,7 +329,7 @@ mod tests {
             None
         } else {
             let mut activity = SessionActivity::new();
-            activity.record_user_exchange(CaudraId::generate());
+            activity.record_user_exchange(MessageId::generate());
             activity.record_model_turn(false);
             activity.record_model_turn(false);
             activity.record_model_turn(true);

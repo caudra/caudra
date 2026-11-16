@@ -198,7 +198,7 @@ fn activity_survives_checkpoint_save_and_resume(complete: bool, startup: bool) {
         .as_mut()
         .unwrap()
         .complete = complete;
-    let group_id = CaudraId::generate();
+    let group_id = MessageId::generate();
     app.update(agent_msg(AgentEvent::UserExchangeAdmitted { group_id }));
     app.update(agent_msg(turn_complete(
         TokenUsage::default(),
@@ -218,7 +218,7 @@ fn activity_survives_checkpoint_save_and_resume(complete: bool, startup: bool) {
     assert_eq!(app.state.session.meta.turns, 97);
     app.update(agent_msg(AgentEvent::UserExchangeAdmitted { group_id }));
     app.update(agent_msg(AgentEvent::UserExchangeAdmitted {
-        group_id: CaudraId::generate(),
+        group_id: MessageId::generate(),
     }));
     app.update(agent_msg(turn_complete(
         TokenUsage::default(),

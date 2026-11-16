@@ -93,7 +93,7 @@ impl FromStr for ToolOutputId {
         });
         let legacy = value
             .parse::<CaudraId>()
-            .is_ok_and(|id| id.to_string() == value);
+            .is_ok_and(|id| id.legacy_base58() == value);
         if slug || legacy {
             Ok(Self(value.to_owned()))
         } else {
@@ -1134,6 +1134,7 @@ mod tests {
     #[test_case("brisk-calm-otter.txt"; "extension")]
     #[test_case(" CNK1hV6GWoysH3KQMm5wv"; "legacy_space")]
     #[test_case("1CNK1hV6GWoysH3KQMm5wv"; "legacy_extra_zero")]
+    #[test_case("ses_01k8zpx2scfn79y451pb1x9sfp"; "prefixed_id")]
     fn output_ids_reject_invalid_parse_and_deserialization(raw: &str) {
         assert_eq!(raw.parse::<ToolOutputId>(), Err(ToolOutputIdParseError));
         assert!(serde_json::from_value::<ToolOutputId>(Value::String(raw.into())).is_err());
@@ -1469,7 +1470,7 @@ mod tests {
             )
             .unwrap();
         drop(database);
-        let live_name = live.to_string();
+        let live_name = live.legacy_base58();
         let readable = legacy_file(
             &state_dir,
             &live_name,
@@ -1515,13 +1516,13 @@ mod tests {
         .unwrap();
         legacy_file(
             &state_dir,
-            &trimmed.to_string(),
+            &trimmed.legacy_base58(),
             &format!("{READABLE_ID}.txt"),
             EXACT_TEXT.as_bytes(),
         );
         legacy_file(
             &state_dir,
-            &CaudraId::generate().to_string(),
+            &CaudraId::generate().legacy_base58(),
             &format!("{READABLE_ID}.txt"),
             EXACT_TEXT.as_bytes(),
         );
@@ -1573,7 +1574,7 @@ mod tests {
         let (_temp, store, session_id) = test_store();
         legacy_file(
             &store.state_dir,
-            &session_id.to_string(),
+            &session_id.legacy_base58(),
             &format!("{READABLE_ID}.txt"),
             EXACT_TEXT.as_bytes(),
         );

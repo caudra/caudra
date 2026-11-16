@@ -1,4 +1,4 @@
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 
 use super::TransitionRequest;
 use crate::restart::is_resume_nudge;
@@ -14,7 +14,7 @@ pub(super) enum NextInput {
     Prompt(QueuedPrompts),
     Compact {
         id: QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         /// The run its client queued it under.
         queued_run: u64,
     },
@@ -161,7 +161,7 @@ pub(super) struct QueuedPrompts {
     inputs: Vec<AgentInput>,
     consumed: Vec<QueueConsumedItem>,
     /// Every item the queue handed over, those its clients already show included.
-    pub(super) taken: Vec<(QueueItemId, Option<CaudraId>)>,
+    pub(super) taken: Vec<(QueueItemId, Option<MessageId>)>,
     /// An interrupt took the place of the run before it.
     pub(super) interrupting: bool,
     queued_run: u64,
@@ -326,6 +326,7 @@ mod tests {
     use super::*;
     use crate::session::control::{QueueControl, Transition};
     use crate::session::queue::queue;
+    use caudra_storage::id::ControllerId;
 
     use std::path::PathBuf;
     use std::pin::pin;
@@ -437,7 +438,7 @@ mod tests {
     fn an_implement_decision_wakes_the_waiting_session(replies: bool) {
         let (sender, receiver) = queue();
         let session_queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         session_queue.decides_implement(controller, true);
         let (_open, closed) = flume::bounded::<()>(1);
         let mut waiting = pin!(next_claim(
@@ -476,12 +477,12 @@ mod tests {
     const LATE_HOLD_UNWOKEN: &str = "a hold a controller set after the pick began and then let \
         go must have the pick look again, since a wake it judged held waits on nothing else";
 
-    fn hold_and_release_automatic_runs(queue: &SessionQueue, controller: CaudraId) {
+    fn hold_and_release_automatic_runs(queue: &SessionQueue, controller: ControllerId) {
         queue.allow_automatic_runs(controller, false, None);
         queue.allow_automatic_runs(controller, true, None);
     }
 
-    fn hold_and_release_the_next_turn(queue: &SessionQueue, controller: CaudraId) {
+    fn hold_and_release_the_next_turn(queue: &SessionQueue, controller: ControllerId) {
         queue.allow_next_turn(controller, false);
         queue.allow_next_turn(controller, true);
     }
@@ -489,11 +490,11 @@ mod tests {
     #[test_case(hold_and_release_automatic_runs; "automatic_runs")]
     #[test_case(hold_and_release_the_next_turn; "the_next_turn")]
     fn a_hold_set_and_lifted_after_the_pick_began_has_it_look_again(
-        hold_and_release: fn(&SessionQueue, CaudraId),
+        hold_and_release: fn(&SessionQueue, ControllerId),
     ) {
         let (sender, receiver) = queue();
         let session_queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         session_queue.allow_automatic_runs(controller, true, None);
         session_queue.allow_next_turn(controller, true);
         let (_open, closed) = flume::bounded::<()>(1);

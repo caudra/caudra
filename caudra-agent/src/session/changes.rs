@@ -12,8 +12,9 @@ use caudra_config::SnapshotsConfig;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, ImageSource, active_history_items, resolve_history_head,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId};
 use caudra_storage::projects::workspace_key;
+use caudra_storage::sessions::change_stores::change_record_holder;
 use caudra_storage::sessions::{
     MAX_UNRECORDED_CALLS, PendingConversationRevert, SessionMeta, UnrecordedCall,
 };
@@ -125,7 +126,7 @@ impl ChangeStores {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordMark {
     pub seq: u64,
-    pub at: CaudraId,
+    pub at: ItemId,
     pub state: RecordState,
 }
 
@@ -134,7 +135,7 @@ pub struct RecordMark {
 pub struct RecordIndex {
     pub marks: Vec<RecordMark>,
     /// When the newest record retention evicted was made.
-    pub evicted_through: Option<CaudraId>,
+    pub evicted_through: Option<ItemId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,17 +156,17 @@ pub struct Gaps {
 /// Where a revert at an item takes the conversation.
 #[derive(Clone)]
 pub struct RevertTarget {
-    pub head: Option<CaudraId>,
+    pub head: Option<ItemId>,
     /// The item a file revert is measured from: the prompt itself for a user
     /// prompt, else the kept head.
-    pub boundary: Option<CaudraId>,
+    pub boundary: Option<ItemId>,
     /// The prompt a revert before it hands back to the composer.
     pub draft: Option<(String, Vec<ImageSource>)>,
 }
 
 impl RevertTarget {
     /// A target that keeps `head` and everything before it.
-    fn kept(head: CaudraId) -> Self {
+    fn kept(head: ItemId) -> Self {
         Self {
             head: Some(head),
             boundary: Some(head),
@@ -217,7 +218,7 @@ pub struct RestoreStep {
 /// Where a revert or unrevert takes the conversation. The runtime saves it
 /// with the session's pending revert and takes it up at a boundary.
 pub struct ConversationMove {
-    pub head: Option<CaudraId>,
+    pub head: Option<ItemId>,
     pub pending: Option<PendingConversationRevert>,
     /// The prompt a revert before it hands back to the composer.
     pub draft: Option<(String, Vec<ImageSource>)>,
@@ -228,7 +229,7 @@ pub struct ConversationMove {
 pub struct RestoreReport {
     pub notice: Option<String>,
     pub files_moved: bool,
-    pub history_head: Option<CaudraId>,
+    pub history_head: Option<ItemId>,
     pub pending_revert: Option<PendingConversationRevert>,
     /// Where the conversation went, `None` when it stayed.
     pub conversation: Option<ConversationMove>,
@@ -276,8 +277,8 @@ enum Settled {
 
 /// A file revert previewed and waiting for the same revert to confirm it.
 struct Preview {
-    conversation_source: Option<CaudraId>,
-    target_head: Option<CaudraId>,
+    conversation_source: Option<ItemId>,
+    target_head: Option<ItemId>,
     mode: RestoreMode,
     /// The session's run count when it was previewed.
     runs: Option<u64>,
@@ -326,7 +327,7 @@ pub fn select(
         return Err(RECORDS_UNREACHABLE);
     }
     let unrecorded = &meta.unrecorded;
-    let is_after = |at: CaudraId| after.is_none_or(|after| at > after);
+    let is_after = |at: ItemId| after.is_none_or(|after| at > after);
     if index.evicted_through.is_some_and(is_after) {
         return Err(RECORDS_EVICTED);
     }
@@ -371,8 +372,8 @@ pub fn boundary_item<'a>(
 /// `current_head`.
 pub fn resolve_revert_target(
     items: &[HistoryItem],
-    current_head: Option<CaudraId>,
-    item_id: CaudraId,
+    current_head: Option<ItemId>,
+    item_id: ItemId,
 ) -> Result<RevertTarget, String> {
     let selected = items
         .iter()
@@ -422,8 +423,8 @@ pub fn resolve_revert_target(
 
 fn complete_tool_result_group_head(
     items: &[HistoryItem],
-    result_id: CaudraId,
-) -> Result<CaudraId, String> {
+    result_id: ItemId,
+) -> Result<ItemId, String> {
     let head_id = complete_group_head(items, result_id)?;
     let path = active_history_items(items, Some(head_id))
         .map_err(|error| format!("Failed to read session history: {error}"))?;
@@ -448,7 +449,7 @@ fn complete_tool_result_group_head(
     Ok(head_id)
 }
 
-fn complete_group_head(items: &[HistoryItem], item_id: CaudraId) -> Result<CaudraId, String> {
+fn complete_group_head(items: &[HistoryItem], item_id: ItemId) -> Result<ItemId, String> {
     let item = items
         .iter()
         .find(|item| item.id == item_id)
@@ -490,19 +491,19 @@ pub async fn fetch_index(
     }
 }
 
-fn made_at(client: Value) -> Result<CaudraId, String> {
+fn made_at(client: Value) -> Result<ItemId, String> {
     serde_json::from_value::<RecordClient>(client)
         .map(|client| client.at)
         .map_err(|error| format!("{FILE_REVERT_UNAVAILABLE}: {UNREADABLE_RECORD}: {error}"))
 }
 
 pub fn holder_of(session_id: CaudraId) -> Option<RecordHolder> {
-    RecordHolder::new(session_id.to_string())
+    change_record_holder(session_id)
         .inspect_err(|error| warn!(%session_id, %error, "session id is not a record holder"))
         .ok()
 }
 
-fn history_head(session: &StoredSession) -> Option<CaudraId> {
+fn history_head(session: &StoredSession) -> Option<ItemId> {
     resolve_history_head(
         session.messages(),
         session.meta.history_head,
@@ -599,7 +600,7 @@ async fn gaps_from_open_records(
 /// files has nothing left to undo.
 fn without_files(
     mut pending: PendingConversationRevert,
-    head: Option<CaudraId>,
+    head: Option<ItemId>,
 ) -> Option<PendingConversationRevert> {
     pending.file_status = None;
     (pending.original_head != head).then_some(pending)
@@ -901,7 +902,7 @@ impl SessionChanges {
         &mut self,
         session: &mut StoredSession,
         workspace: Option<&WorkspaceSession>,
-        conversation_source: Option<CaudraId>,
+        conversation_source: Option<ItemId>,
         target: &RevertTarget,
         mode: RestoreMode,
         config: &SnapshotsConfig,
@@ -1074,7 +1075,7 @@ impl SessionChanges {
         &mut self,
         session: &mut StoredSession,
         workspace: Option<&WorkspaceSession>,
-        item_id: CaudraId,
+        item_id: ItemId,
         mode: RestoreMode,
         config: &SnapshotsConfig,
     ) -> RestoreStep {

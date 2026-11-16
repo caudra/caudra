@@ -10,7 +10,7 @@ use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_defaults};
 use caudra_providers::{HistoryItem, active_history_items, resolve_history_head};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, ItemId};
 use caudra_storage::log::{LogSinkGuard, RotatingFileWriter};
 use caudra_storage::model::read_model;
 use caudra_storage::sessions::change_stores;
@@ -36,7 +36,7 @@ const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type StoredSession = caudra_agent::StoredSession;
 
-pub fn session_history_head(session: &StoredSession) -> Option<CaudraId> {
+pub fn session_history_head(session: &StoredSession) -> Option<ItemId> {
     resolve_history_head(
         session.messages(),
         session.meta.history_head,

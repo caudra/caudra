@@ -52,7 +52,7 @@ use caudra_providers::{
     DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
 };
 use caudra_storage::autopilot::AutopilotStopper;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, MessageId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
@@ -376,7 +376,7 @@ impl SessionState {
     pub(crate) fn submission(
         &self,
         blocks: &[ContentBlock],
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
     ) -> Result<Submission, AcpError> {
         let link_root = (!self.remote)
             .then(|| self.cwd.canonicalize().ok())
@@ -433,12 +433,12 @@ impl SessionState {
         &self,
         message: String,
         images: Vec<ImageSource>,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
     ) -> AgentInput {
         AgentInput {
             mentions: mentions_in(&message, &self.cwd, self.remote),
             message,
-            message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
+            message_id: Some(message_id.unwrap_or_else(MessageId::generate)),
             mode: self.current_mode.get(),
             plan: self.plan.clone(),
             images,
@@ -1890,7 +1890,7 @@ impl TurnOutput<'_> {
     /// `run`, which took `taken` of it, and announces the queue. A prompt sent to start a turn
     /// is announced only to structured connections, which the queue's own change notice showed
     /// it waiting before the run claimed it.
-    fn consumed(&self, message_id: Option<CaudraId>, taken: Option<Taken<'_>>, run: u64) {
+    fn consumed(&self, message_id: Option<MessageId>, taken: Option<Taken<'_>>, run: u64) {
         let waited = message_id.and_then(|message_id| self.admit(message_id, run, taken));
         let reach = if waited == Some(false) {
             QueueReach::Structured
@@ -1905,7 +1905,7 @@ impl TurnOutput<'_> {
     /// `taken`, what the run took, whatever edit reached the queue before it,
     /// after the start of its turn when it leads one. Whether it was sent to
     /// wait in the queue, when the session owes it an answer.
-    fn admit(&self, group: CaudraId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
+    fn admit(&self, group: MessageId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
         let admission = locked(self.pending).turns.admitted(group, run)?;
         if admission.starts {
             self.outbound
@@ -1933,7 +1933,7 @@ impl TurnOutput<'_> {
     /// replays it, after the start of the turn it leads when `run` `answers`.
     fn admitted(
         &self,
-        group: CaudraId,
+        group: MessageId,
         run: u64,
         answers: bool,
         registry: &ToolRegistry,
@@ -1994,7 +1994,7 @@ fn is_run_activity(event: &AgentEvent) -> bool {
 /// The message deltas belong to. One that arrives with no message announced
 /// gets an id of its own.
 fn streamed(message: &mut Option<MessageCursor>) -> &mut MessageCursor {
-    message.get_or_insert_with(|| MessageCursor::new(CaudraId::generate().to_string()))
+    message.get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
 }
 
 fn interrupt(message: &mut Option<MessageCursor>) {
@@ -2171,7 +2171,7 @@ mod tests {
         Billing, ContentBlock as MsgBlock, HistoryItem, Message, Role, TokenUsage,
         expand_message_in,
     };
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{CaudraId, MessageId, SessionRef};
     use caudra_storage::sessions::{PermissionMode, StoredMode};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -3276,7 +3276,7 @@ mod tests {
     }
 
     /// The live stream of `blocks`, as the agent sends it for message `id`.
-    fn streamed_blocks(id: CaudraId, blocks: &[MsgBlock]) -> Vec<AgentEvent> {
+    fn streamed_blocks(id: MessageId, blocks: &[MsgBlock]) -> Vec<AgentEvent> {
         iter::once(AgentEvent::MessageStarted {
             id,
             model: String::new(),
@@ -3329,7 +3329,7 @@ mod tests {
     #[test_case(vec![thought("a"), said("b"), thought("c"), said("d")] ; "interleaved_thoughts")]
     #[test_case(vec![thought("a"), said("b"), called("call-1"), thought("c")] ; "thought_after_a_call")]
     fn live_chunks_carry_the_ids_their_replay_does(blocks: Vec<MsgBlock>) {
-        let id = CaudraId::generate();
+        let id = MessageId::generate();
         let live = pump_frames(|pump| pump, streamed_blocks(id, &blocks));
         let message = Message {
             role: Role::Assistant,
@@ -3358,7 +3358,7 @@ mod tests {
     #[test_case(vec![turn_complete(TURN_COST), done(DoneReason::EndTurn)] ; "completed_turn")]
     fn a_summary_after_a_turn_ended_never_reuses_its_reply_id(end: Vec<AgentEvent>) {
         let pending = prompted();
-        let reply = CaudraId::generate();
+        let reply = MessageId::generate();
         let events = streamed_blocks(reply, &[said(REPLY_TEXT)])
             .into_iter()
             .chain(end)
@@ -3470,7 +3470,7 @@ mod tests {
         AgentEvent::ToolDone(Box::new(done))
     }
 
-    fn reply_started(id: CaudraId) -> AgentEvent {
+    fn reply_started(id: MessageId) -> AgentEvent {
         AgentEvent::MessageStarted {
             id,
             model: REPLY_MODEL.into(),
@@ -3597,7 +3597,7 @@ mod tests {
     #[test_case(vec![drafted(), closed(), asked(), answered(), finished(ToolOutcome::Denied, RAN_MS)] ; "a_call_denied")]
     #[test_case(vec![drafted(), written(Some(DRAFT_TITLE), None, false), retry(), drafted(), started(), done(DoneReason::EndTurn)] ; "a_retried_stream")]
     #[test_case(vec![started(), done(DoneReason::Cancelled)] ; "a_call_the_turn_ended_under")]
-    #[test_case(vec![reply_started(CaudraId::generate()), AgentEvent::ThinkingDelta { text: REPLY_TEXT.into() }, AgentEvent::TextDelta { text: REPLY_TEXT.into() }] ; "a_reply")]
+    #[test_case(vec![reply_started(MessageId::generate()), AgentEvent::ThinkingDelta { text: REPLY_TEXT.into() }, AgentEvent::TextDelta { text: REPLY_TEXT.into() }] ; "a_reply")]
     #[test_case(vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_early_call_adopted_while_it_ran")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true), done(DoneReason::EndTurn)] ; "an_early_call_adopted_with_revised_arguments")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::NotClaimed, true), done(DoneReason::EndTurn)] ; "an_early_call_nothing_claimed")]
@@ -3605,7 +3605,7 @@ mod tests {
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::TurnEnded, true), done(DoneReason::Cancelled)] ; "an_early_call_done_when_its_turn_ended")]
     #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, drafted(), closed(), started(), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_abandoned_early_call_a_retry_wrote_again")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), AgentEvent::StreamReset, drafted(), written(Some(DRAFT_TITLE), None, false), adopted(false), done(DoneReason::EndTurn)] ; "a_finished_early_call_a_retry_adopted")]
-    #[test_case(vec![AgentEvent::UserExchangeAdmitted { group_id: CaudraId::generate() }, request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), request(usage(SECOND_REQUEST_INPUT), None, REPLY_MODEL), done(DoneReason::EndTurn)] ; "a_turn_of_two_requests")]
+    #[test_case(vec![AgentEvent::UserExchangeAdmitted { group_id: MessageId::generate() }, request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), request(usage(SECOND_REQUEST_INPUT), None, REPLY_MODEL), done(DoneReason::EndTurn)] ; "a_turn_of_two_requests")]
     fn a_plain_client_is_sent_the_lines_it_was_before(events: Vec<AgentEvent>) {
         let before = events
             .iter()
@@ -4256,7 +4256,7 @@ mod tests {
     #[test_case(false ; "plain_client")]
     fn the_first_chunk_of_a_reply_names_its_model_to_structured_clients_only(structured: bool) {
         let events = vec![
-            reply_started(CaudraId::generate()),
+            reply_started(MessageId::generate()),
             AgentEvent::ThinkingDelta {
                 text: REPLY_TEXT.into(),
             },
@@ -4881,10 +4881,10 @@ mod tests {
             pump.source.tab = true;
             pump.source.slot = true;
             pump.with_runs(runs).spawn();
-            let led = CaudraId::generate();
+            let led = MessageId::generate();
 
             for (run, group, automatic) in [
-                (AUTOMATIC_RUN, CaudraId::generate(), true),
+                (AUTOMATIC_RUN, MessageId::generate(), true),
                 (PROMPTED_RUN, led, false),
             ] {
                 run_tx.send(started_run(run, automatic)).unwrap();

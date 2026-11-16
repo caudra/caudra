@@ -28,7 +28,7 @@ use caudra_storage::{
         MAX_INVOCATIONS, MAX_REPORTS, MAX_STORED_TRANSCRIPT_BYTES, StoredTranscript, TaskEvent,
         TaskRecord, TranscriptWrite,
     },
-    id::CaudraId,
+    id::{CaudraId, ControllerId, GenerationId, MessageId},
     now_epoch,
     sessions::{RuntimeRetry, SessionDatabase, SessionError},
     shell_history::MAX_SHELL_EXECUTIONS,
@@ -346,7 +346,7 @@ struct State {
     checkpoints: HashMap<String, HeldCheckpoint>,
     /// The latest transcript each resident or recent invocation committed.
     transcript_saves: HashMap<String, TranscriptSave>,
-    transcript_snapshots: HashMap<String, CaudraId>,
+    transcript_snapshots: HashMap<String, GenerationId>,
     steering: Option<SharedSteering>,
     #[cfg(test)]
     permits: Option<Arc<Semaphore>>,
@@ -381,7 +381,7 @@ struct HeldCheckpoint {
 
 struct SavedTranscript {
     messages: Option<usize>,
-    snapshot: Option<CaudraId>,
+    snapshot: Option<GenerationId>,
 }
 
 impl HeldCheckpoint {
@@ -1462,7 +1462,7 @@ impl BackgroundTasks {
                 TaskRecord,
                 Option<Arc<Vec<HistoryItem>>>,
                 Option<usize>,
-                Option<CaudraId>,
+                Option<GenerationId>,
             ),
         >,
     ) {
@@ -1511,7 +1511,12 @@ impl BackgroundTasks {
         self.lock().transcript_saves.clone()
     }
 
-    pub fn transcript_state(&self) -> (HashMap<String, TranscriptSave>, HashMap<String, CaudraId>) {
+    pub fn transcript_state(
+        &self,
+    ) -> (
+        HashMap<String, TranscriptSave>,
+        HashMap<String, GenerationId>,
+    ) {
         let state = self.lock();
         (
             state.transcript_saves.clone(),
@@ -2694,7 +2699,7 @@ impl BackgroundTasks {
         attachments: GuidanceAttachments,
         interrupt: bool,
         origin: GuidanceOrigin,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Result<(TaskStatus, Replacement), String> {
         let generation = self.generation();
         let status = self.status_async(task_id).await?;
@@ -2731,7 +2736,7 @@ impl BackgroundTasks {
         message: &str,
         attachments: GuidanceAttachments,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Option<Result<(TaskStatus, Replacement), String>> {
         let record = {
             let state = self.lock();
@@ -2768,7 +2773,7 @@ impl BackgroundTasks {
         attachments: GuidanceAttachments,
         interrupt: bool,
         origin: GuidanceOrigin,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Result<Replacement, String> {
         let mut state = self.lock();
         if state.transition.is_some() {
@@ -4261,12 +4266,12 @@ fn close_checkpoint_calls(
     let write = if dangling.is_empty() {
         TranscriptWrite::Keep
     } else {
-        let generation = transcript::snapshot(&saved).unwrap_or_else(CaudraId::generate);
+        let generation = transcript::snapshot(&saved).unwrap_or_else(GenerationId::generate);
         for message in messages.iter().skip(saved.len()) {
             saved.push(TranscriptMessage {
                 message: message.clone(),
                 caudra_identity: Some(MessageIdentity {
-                    id: CaudraId::generate(),
+                    id: MessageId::generate(),
                     generation,
                 }),
                 caudra_reasoning_source: None,
@@ -4624,7 +4629,7 @@ mod tests {
             BackgroundLookup, JobKind, JobOwner, JobPayload, MAX_RECORD_BYTES,
             MAX_STORED_TRANSCRIPT_BYTES, StoredTranscript, TaskEvent, TaskRecord, TranscriptWrite,
         },
-        id::CaudraId,
+        id::{CaudraId, ControllerId},
         sessions::{RuntimeRetry, SessionDatabase, SessionError},
         tool_outputs::ToolOutputStore,
     };
@@ -9365,7 +9370,7 @@ mod tests {
             let registry = TaskGuidance::new(GuidanceEnd::HandBack);
             fixture.tasks.attach_guidance(registry.clone());
             let changes = registry.changes();
-            let author = CaudraId::generate();
+            let author = ControllerId::generate();
             let presence = present.then(|| registry.present(author));
             fixture.tasks.lock().permits = Some(Arc::new(Semaphore::new(0)));
             fixture

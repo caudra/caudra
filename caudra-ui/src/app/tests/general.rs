@@ -29,7 +29,7 @@ fn activity_keeps_completed_responses_when_a_run_is_cancelled(
 ) {
     let mut app = streaming_app_with_history();
     app.update(agent_msg(AgentEvent::UserExchangeAdmitted {
-        group_id: CaudraId::generate(),
+        group_id: MessageId::generate(),
     }));
     for _ in 0..2 {
         app.update(agent_msg(turn_complete(
@@ -45,7 +45,7 @@ fn activity_keeps_completed_responses_when_a_run_is_cancelled(
             turn_complete(TokenUsage::default(), MAIN_MODEL, None)
         } else {
             AgentEvent::UserExchangeAdmitted {
-                group_id: CaudraId::generate(),
+                group_id: MessageId::generate(),
             }
         };
         app.update(if child {

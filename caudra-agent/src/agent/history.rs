@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_providers::{
-    CaudraId, ContentBlock, HistoryItem, HistoryItemKind, HistoryProjectionError, Message, Role,
-    UserOrigin, expand_message, expand_message_in, project_messages,
+    ContentBlock, HistoryItem, HistoryItemKind, HistoryProjectionError, ItemId, Message, MessageId,
+    Role, UserOrigin, expand_message, expand_message_in, project_messages,
 };
 use caudra_storage::media::MediaStore;
 use caudra_storage::sessions::next_epoch;
@@ -31,7 +31,7 @@ pub type SharedHistory = Arc<ArcSwap<HistorySnapshot>>;
 
 /// Whether `history`, compacted parts included, holds a message stored under
 /// `group`.
-pub fn holds_message(history: &HistorySnapshot, group: CaudraId) -> bool {
+pub fn holds_message(history: &HistorySnapshot, group: MessageId) -> bool {
     history
         .archived
         .iter()
@@ -225,7 +225,7 @@ impl History {
         &self.snapshot
     }
 
-    pub fn item_head(&self) -> Option<CaudraId> {
+    pub fn item_head(&self) -> Option<ItemId> {
         self.active_items().last().map(|item| item.id)
     }
 
@@ -234,7 +234,7 @@ impl History {
     }
 
     /// Commits `msg` under the group id it was announced with.
-    pub fn push_in(&mut self, msg: Message, group_id: CaudraId) {
+    pub fn push_in(&mut self, msg: Message, group_id: MessageId) {
         let items = Arc::make_mut(&mut self.snapshot.messages);
         let parent_id = items.last().map(|item| item.id);
         items.extend(expand_message_in(&msg, parent_id, group_id));
@@ -288,7 +288,7 @@ impl History {
     /// Compaction is the only caller with something to record: it deliberately
     /// starts a chain the request reads instead of the turns behind it, and
     /// without this the transcript has no way back to them.
-    pub fn replace_superseding(&mut self, messages: Vec<Message>, supersedes: Option<CaudraId>) {
+    pub fn replace_superseding(&mut self, messages: Vec<Message>, supersedes: Option<ItemId>) {
         let mut items = expand_messages(&messages);
         if let Some(end) =
             supersedes.and_then(|id| self.snapshot.messages.iter().position(|item| item.id == id))
@@ -312,7 +312,7 @@ impl History {
 
     /// The last item covered by the first `message_count` messages, which is
     /// what a compaction records as superseded before it swaps the list.
-    pub fn item_at_message_boundary(&self, message_count: usize) -> Option<CaudraId> {
+    pub fn item_at_message_boundary(&self, message_count: usize) -> Option<ItemId> {
         let items = self.active_items();
         item_len_for_message_count(items, message_count)
             .checked_sub(1)
@@ -544,7 +544,7 @@ fn sanitize_restored_tool_items(
             .iter()
             .any(|item| matches!(item.kind, HistoryItemKind::ToolResult { .. }));
         if !pending_calls.is_empty() && !had_results {
-            append_unavailable_results(&mut sanitized, CaudraId::generate(), &pending_calls);
+            append_unavailable_results(&mut sanitized, MessageId::generate(), &pending_calls);
             pending_calls.clear();
             changed = true;
         }
@@ -607,7 +607,7 @@ fn sanitize_restored_tool_items(
     }
 
     if !pending_calls.is_empty() {
-        append_unavailable_results(&mut sanitized, CaudraId::generate(), &pending_calls);
+        append_unavailable_results(&mut sanitized, MessageId::generate(), &pending_calls);
         changed = true;
     }
 
@@ -624,11 +624,11 @@ fn sanitize_restored_tool_items(
 
 fn append_unavailable_results(
     items: &mut Vec<HistoryItem>,
-    group_id: CaudraId,
+    group_id: MessageId,
     call_ids: &[String],
 ) {
     items.extend(call_ids.iter().map(|call_id| HistoryItem {
-        id: CaudraId::generate(),
+        id: ItemId::generate(),
         parent_id: None,
         supersedes: None,
         stands_for: None,
@@ -1061,7 +1061,7 @@ mod tests {
             Message::user(SECOND.into()),
             reply.clone(),
         ]);
-        let before: Vec<CaudraId> = history.active_items().iter().map(|item| item.id).collect();
+        let before: Vec<ItemId> = history.active_items().iter().map(|item| item.id).collect();
         let stripped = Message {
             content: reply.content[1..].to_vec(),
             ..reply.clone()
@@ -1424,7 +1424,7 @@ mod tests {
             text_msg(Role::Assistant, "done"),
         ]);
         let items = original.active_items().to_vec();
-        let ids: Vec<CaudraId> = items.iter().map(|item| item.id).collect();
+        let ids: Vec<ItemId> = items.iter().map(|item| item.id).collect();
 
         let restored = History::restored(items).unwrap();
 
@@ -1449,7 +1449,7 @@ mod tests {
         ])
         .with_mirror(Arc::clone(&mirror));
         let epoch = mirror.load().epoch;
-        let expected_ids: Vec<CaudraId> = history.active_items()[..3]
+        let expected_ids: Vec<ItemId> = history.active_items()[..3]
             .iter()
             .map(|item| item.id)
             .collect();

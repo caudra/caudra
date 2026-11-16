@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use caudra_providers::{HistoryItemKind, Message, ToolNameAliases, UserOrigin};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::memory_nudges::NudgeStanding;
 use serde_json::Value;
 
@@ -195,7 +195,7 @@ pub(super) fn previous_reply(history: &History) -> Option<&str> {
 }
 
 struct Call<'a> {
-    group: CaudraId,
+    group: MessageId,
     name: Cow<'a, str>,
     input: Cow<'a, Value>,
     /// Unknown for a `batch` child, whose result is its parent's.

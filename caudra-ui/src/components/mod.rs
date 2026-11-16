@@ -127,8 +127,8 @@ use caudra_providers::accounts::Reroute;
 use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
-    AutomationEventOrigin, COUNT_SUFFIXES, CaudraId, HistoryItem, ModelPurpose, PeerMessageOrigin,
-    TaskEventOrigin, compact_count,
+    AutomationEventOrigin, COUNT_SUFFIXES, CaudraId, HistoryItem, ItemId, ModelPurpose,
+    PeerMessageOrigin, TaskEventOrigin, compact_count,
 };
 use caudra_storage::accounts::AccountName;
 use caudra_storage::sessions::SessionRelocation;
@@ -1187,7 +1187,7 @@ pub enum Action {
     NewSession(Arc<caudra_storage::sessions::SessionLease>),
     LoadSession(Box<LoadedSession>),
     ForkSession(Box<ForkedSession>),
-    RequestFork(Option<CaudraId>),
+    RequestFork(Option<ItemId>),
     RevertSession {
         source: DisplaySource,
         mode: RestoreMode,
@@ -1622,14 +1622,14 @@ impl DisplayMessage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplaySource {
-    User(CaudraId),
-    AssistantText(CaudraId),
-    Reasoning(CaudraId),
+    User(ItemId),
+    AssistantText(ItemId),
+    Reasoning(ItemId),
     ToolCall {
-        id: CaudraId,
-        result_id: Option<CaudraId>,
+        id: ItemId,
+        result_id: Option<ItemId>,
     },
-    ToolResult(CaudraId),
+    ToolResult(ItemId),
 }
 
 #[derive(Debug, Clone, PartialEq)]

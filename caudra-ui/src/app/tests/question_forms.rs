@@ -368,7 +368,7 @@ fn an_unrecorded_call_is_kept_with_its_session(notice: bool) {
         Message::user(FIRST_TURN_PROMPT.into()),
     );
     let gap = UnrecordedCall {
-        at: CaudraId::generate(),
+        at: ItemId::generate(),
         call_id: GAP_CALL.into(),
         reason: GAP_REASON.into(),
     };

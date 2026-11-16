@@ -111,7 +111,7 @@ Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK
 
 ### Rewind, retry, and fork (experimental)
 
-A session can go back to before one of its prompts, named by the `messageId` its `user_message_chunk` carries when a load replays it. A client can choose that id when it sends the prompt, in `_meta.caudra.messageId`, so it can rewind to the prompt before any reload. The id is a Caudra id, 16 bytes in base58 like a session id, and any other value fails with `invalid_params`. So does an id the conversation already holds or a waiting prompt already has. A retry may reuse the id of the prompt it rewinds.
+A session can go back to before one of its prompts, named by the `messageId` its `user_message_chunk` carries when a load replays it. A client can choose that id when it sends the prompt, in `_meta.caudra.messageId`, so it can rewind to the prompt before any reload. The id is a Caudra message id, such as `msg_01k8zpx2scfn79y451pb1x9sfp`, or the bare base58 form older clients sent. Any other value fails with `invalid_params`, an id of another kind such as a `ses_` session id included. So does an id the conversation already holds or a waiting prompt already has. A retry may reuse the id of the prompt it rewinds.
 
 | Method | What it does |
 | --- | --- |
