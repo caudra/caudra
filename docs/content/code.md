@@ -39,6 +39,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | Module | Calls |
 |---|---|
 | `history` | `search`, `read`, `sessions`: [past conversations](#search-past-conversations) |
+| `board` | `list`, `read`, `create`, `update`, `move`, `link`, `unlink`: the repository's [board](/docs/board/#agents) |
 | `mcp` | `search`, `servers`, `resources`, `read_resource`. Each MCP server is also a namespace of its own, such as `github` |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |

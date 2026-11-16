@@ -1,0 +1,97 @@
+---
+title: "Board"
+description: "Track work on a kanban board per repository, and link cards to sessions, commits, branches, and pull requests."
+---
+
+The board is a small kanban board in the [web server](/docs/serve/). It tracks work in lanes of cards and links each card to the sessions and commits that did the work. For issues that a team shares, use [GitHub, GitLab, Gitea, or Jira](/docs/integrations/) instead.
+
+## One board per repository
+
+Each git repository has one board, which all of its worktrees share. Caudra identifies the repository by its git common directory, as it does for [projects](/docs/worktrees/#one-project-per-repository). A directory outside git has a board of its own.
+
+The board lives in the session database in your [state directory](/docs/configuration/#directory-layout), so it stays on this machine and out of the repository. A [linked node](/docs/serve/#linked-processes-experimental) keeps its own boards, and the browser shows the board of the node that holds the worktree. When you move a repository to another path, its board stays with the old path.
+
+## Open the board
+
+- In **Changes**, open **More Actions…** and choose **Open Board**.
+- In the command palette, run **Open board**.
+
+The board opens as a tab for the worktree you have picked. Every worktree of the repository shows the same cards.
+
+## Lanes
+
+A new board has the lanes Backlog, Todo, In progress, Review, and Done. Each lane's menu can rename it, move it left or right, add a lane to its right, and delete it. **Done lane** marks a lane as the place for finished work. **Add lane** at the end of the board adds one more. Drag a lane by its header to move it.
+
+Caudra never deletes the last lane. Deleting a lane that holds cards asks which lane gets them, and they go to the end of that lane in the same order.
+
+## Cards
+
+**Add card** at the bottom of a lane takes a title. Press Enter to create the card. Click a card to edit it:
+
+- **Title** and **Labels**. Each label gets a color from its text, so a label keeps its color on every card.
+- **Description**, in Markdown, with **Preview**. Task lists work as checklists.
+- **Lane**, **Archive**, and **Delete…**.
+
+Drag a card to another place in its lane or to another lane. On a phone, or from the keyboard, use the card menu: **Move to lane**, **Move up**, and **Move down**.
+
+Each saved edit raises the card's revision. When someone else saved the card while you edited it, the dialog keeps your draft and shows their version. **Use theirs** loads it, and **Keep mine** saves your draft over it.
+
+The filter bar above the lanes finds cards by title or description, by label, and by linked session. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Clear filters** shows every card again.
+
+## Sessions
+
+A card can link any number of sessions, and a session can link any number of cards.
+
+- **Start session** in a card's menu opens a new chat in the board's worktree, with the card's title and description in the prompt box. Edit the draft before you send it. When the server saves the session, it links the session to the card.
+- **Link session…** in the card dialog picks one of the project's sessions. Each linked session opens its chat when you click it, and has a button to unlink it.
+- **Link to card…** in a session's menu picks a card of that session's repository.
+- An agent can link its own session with the `board` module of the [`code` tool](#agents).
+
+A chat's header shows the cards linked to its session. Clicking one opens the board with that card. Deleting a session removes its links and keeps the cards.
+
+## Commits, branches, and pull requests
+
+A card's **Commits** section has two lists:
+
+- **Made in linked sessions** lists the commits that a linked session made. Caudra knows them from the commits it records for each session, as the [graph](/docs/serve/#files-and-changes-experimental) shows them.
+- **Pinned** lists commits linked by hand. To pin one, open the commit and choose **Link to card…**.
+
+A commit's page shows the cards that pin it or whose sessions made it.
+
+Under **Branches and change requests**, a card can also link branch names and pull requests. Pull requests from a connected service open in their own tab.
+
+## Agents
+
+The `board` module of the [`code` tool](/docs/code/#modules) reads and changes the board of the session's repository:
+
+| Call | Does |
+|---|---|
+| `board.list({ lane?, label?, query?, archived? })` | Lists lanes and cards. `lane` takes a lane's ID or name |
+| `board.read(id)` | Returns one card with its sessions, references, and commits |
+| `board.create({ title, description?, labels?, lane? })` | Adds a card to the end of a lane, the first lane when `lane` is left out |
+| `board.update(id, { revision, title?, description?, labels?, archived? })` | Edits a card. A `revision` that is out of date fails and names the current one |
+| `board.move(id, { lane, before?, after? })` | Moves a card, by default to the end of `lane` |
+| `board.link(id)`, `board.unlink(id)` | Links or unlinks the calling session |
+
+Reads run without a prompt. Writes ask for the `board` [permission](/docs/permissions/), which an Always rule grants for one repository. Plan mode refuses them. Sessions in a remote workspace and sessions that are not saved cannot reach the board.
+
+## API
+
+Authenticated clients reach the board of a listed worktree at `/api/n/<node>/worktrees/<id>/board`. `GET board` returns the board as `{repository, clock, lanes, cards}`. Each `POST` returns the whole board after its change:
+
+| Endpoint | Body |
+|---|---|
+| `lane/create` | `name`, and `before` or `after` a lane |
+| `lane/update` | `lane`, and `name` or `done` |
+| `lane/move` | `lane`, and `before` or `after` a lane |
+| `lane/delete` | `lane`, and `moveTo` when it holds cards |
+| `card/create` | `title`, and optional `description`, `labels`, and `lane` |
+| `card/update` | `card`, `revision`, and the fields to change |
+| `card/move` | `card`, `lane`, and `before` or `after` a card |
+| `card/delete` | `card` |
+| `card/link`, `card/unlink` | `card` and `session` |
+| `card/ref/add`, `card/ref/remove` | `card`, `kind` (`commit`, `branch`, or `change_request`), and `value` |
+
+`GET card/commits?card=` lists the commits of a card's linked sessions. `GET session?session=` lists the cards of a session, and `GET commit?commit=` lists the cards of a commit. A missing card, lane, or session returns `404`. An out-of-date `revision` returns `409` with the current card as `current`. Deleting the last lane, or a lane with cards and no `moveTo`, also returns `409`.
+
+The [event stream](/docs/serve/#events) sends `board` as `{"node": "self", "repository": "…", "clock": 7}` when a board changes, also when an agent or another Caudra process changed it.
