@@ -233,7 +233,7 @@ impl Issuer for LocalIssuer {
         serial[0] &= 0x7f;
         let epoch = date_time_ymd(1970, 1, 1);
         let now = Duration::from_secs(unix_now());
-        let mut params = CertificateParams::new(vec![domain.to_owned()])?;
+        let mut params = request.params;
         params.not_before = epoch + (now - BACKDATE);
         params.not_after = epoch + now + VALIDITY;
         params.serial_number = Some(SerialNumber::from_slice(&serial));
@@ -277,6 +277,27 @@ impl Revoker for LocalIssuer {
         });
         Ok(())
     }
+}
+
+/// A relay over `registry` whose device authority runs in process, both ordering through
+/// `issuer`, as a relay with a local issuer starts. Not yet serving.
+#[cfg(test)]
+pub(crate) async fn local_relay(
+    config: RelayConfig,
+    registry: Registry,
+    issuer: Arc<dyn Issuer>,
+) -> Result<Relay, RelayError> {
+    let authority = Authority::start(
+        AuthorityConfig::from(&config),
+        registry.clone(),
+        Arc::clone(&issuer),
+    )
+    .await?;
+    let own = OwnCertificate {
+        issuer,
+        challenges: Arc::default(),
+    };
+    Relay::start(config, registry, DeviceAuthority::Local(authority), own).await
 }
 
 /// Remembers the TXT records that are set right now, with their values.
@@ -444,6 +465,17 @@ pub struct TestRelay {
 }
 
 impl TestRelay {
+    pub async fn start_with_config(config: RelayConfig) -> Result<Self, RelayError> {
+        let dns = Arc::new(FakeDns::default());
+        let issuer = Arc::new(LocalIssuer::new(dns.clone()).map_err(IssueError::from)?);
+        Self::launch_relay(config, issuer, dns, None, false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready(&self, ready: bool) {
+        self.shared.ready.send_replace(ready);
+    }
+
     pub async fn start() -> Result<Self, RelayError> {
         Self::start_with(Limits::default()).await
     }
@@ -486,7 +518,8 @@ impl TestRelay {
         Self::launch_relay(config, issuer, dns, split, unreachable_ca).await
     }
 
-    /// Starts the relay over a fresh registry, as a host that lost its disk does.
+    /// Starts the relay over a fresh registry, as a host that lost its disk does. A configured
+    /// apex host's certificate is in it already, so apex tests need not wait for the order.
     async fn launch_relay(
         config: RelayConfig,
         issuer: Arc<LocalIssuer>,
@@ -510,31 +543,34 @@ impl TestRelay {
             }
             false => None,
         };
+        if let Some((host, _)) = config.apex() {
+            let (key_pkcs8, csr) = key_and_csr(host).map_err(IssueError::from)?;
+            let issued = issue(issuer.as_ref(), host, &csr, None).await?;
+            registry
+                .store_relay_certificate(host.to_owned(), RelayCertificate { key_pkcs8, issued })
+                .await?;
+        }
         let relay_issuer: Arc<dyn Issuer> = match &deferred {
             Some(deferred) => deferred.clone(),
             None => issuer.clone(),
+        };
+        let own = OwnCertificate {
+            issuer: Arc::clone(&relay_issuer),
+            challenges: Arc::default(),
         };
         let (relay, authority) = match &split {
             None => {
                 let authority = Authority::start(
                     AuthorityConfig::from(&config),
                     registry.clone(),
-                    Arc::clone(&relay_issuer),
+                    relay_issuer,
                 )
                 .await?;
-                let own = OwnCertificate {
-                    issuer: relay_issuer,
-                    challenges: None,
-                };
                 let local = DeviceAuthority::Local(Arc::clone(&authority));
                 let relay = Relay::start(config.clone(), registry, local, own).await?;
                 (relay, authority)
             }
             Some(split) => {
-                let own = OwnCertificate {
-                    issuer: relay_issuer,
-                    challenges: Some(Arc::default()),
-                };
                 let remote = DeviceAuthority::Remote(split.remote()?);
                 let relay = Relay::start(config.clone(), registry, remote, own).await?;
                 (relay, Arc::clone(&split.authority))

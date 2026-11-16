@@ -17,7 +17,7 @@ use caudra_connect::{
 use rcgen::{KeyPair, PublicKeyData};
 use reqwest::{
     Method, StatusCode,
-    header::{CONTENT_TYPE, HeaderMap, HeaderValue},
+    header::{CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, STRICT_TRANSPORT_SECURITY},
 };
 use rustls::{
     ServerConfig,
@@ -36,16 +36,18 @@ use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use x509_parser::parse_x509_certificate;
 
 use crate::{
-    CaRevocation, DEFAULT_INACTIVE_AFTER, DeferredIssuer, Limits, Registry, Relay, RelayConfig,
+    CaRevocation, DEFAULT_INACTIVE_AFTER, DeferredIssuer, Limits, Registry, RelayConfig,
     Revocation, RevokeError,
     authority::{Authority, AuthorityConfig, HEADER_CLIENT, PATH_SYNC, SyncRequest},
     certificates::key_and_csr,
     forward::{DeviceAuthority, IssuerLink, issuer_http},
     identity::Identity,
     issuer_server::IssuerServer,
-    relay::MAX_TUNNEL_HANDSHAKES_PER_ADDRESS,
+    relay::{APEX_HSTS, MAX_TUNNEL_HANDSHAKES_PER_ADDRESS},
     revoke,
-    testing::{FakeDns, LocalIssuer, TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology},
+    testing::{
+        FakeDns, LocalIssuer, TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology, local_relay,
+    },
     tls::crypto_provider,
     unix_now,
 };
@@ -64,6 +66,9 @@ const ZERO_PIN: &str = "00000000000000000000000000000000000000000000000000000000
 const NONCE: &str = "EREREREREREREREREREREQ";
 /// Old enough that a run before a restart could have accepted it, young enough for the skew.
 const BEFORE_RESTART: u64 = 2 * MAX_FUTURE_SKEW_SECS;
+const APEX_HOST: &str = "caudra.test";
+const APEX_REDIRECT: &str = "https://caudra.ai/landing?from=relay#intro";
+const APEX_PATH: &str = "/anything/nested?query=value";
 
 struct Registered {
     key: Arc<DeviceKey>,
@@ -232,6 +237,62 @@ async fn unsigned_and_foreign_requests_are_refused(topology: Topology) {
         api_error(impostor.device().await),
         (StatusCode::NOT_FOUND, ErrorCode::UnknownDevice)
     );
+}
+
+async fn apex_relay() -> TestRelay {
+    let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
+    config
+        .set_apex(Some(APEX_HOST), Some(APEX_REDIRECT))
+        .unwrap();
+    TestRelay::start_with_config(config).await.unwrap()
+}
+
+#[test_case(Method::GET ; "get")]
+#[test_case(Method::HEAD ; "head")]
+#[test_case(Method::POST ; "post")]
+#[test_case(Method::OPTIONS ; "options")]
+#[test_case(Method::DELETE ; "delete")]
+#[tokio::test]
+async fn apex_redirects_every_request(method: Method) {
+    assert_apex_redirects(&apex_relay().await, method).await;
+}
+
+#[tokio::test]
+async fn apex_redirects_while_the_relay_is_not_ready() {
+    let relay = apex_relay().await;
+    relay.set_ready(false);
+    assert_apex_redirects(&relay, Method::GET).await;
+}
+
+async fn assert_apex_redirects(relay: &TestRelay, method: Method) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(relay.root_pem().as_bytes()).unwrap())
+        .resolve(APEX_HOST, relay.addr())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url = format!("https://{APEX_HOST}:{}{APEX_PATH}", relay.addr().port());
+    let response = client.request(method, url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(response.headers()[LOCATION], APEX_REDIRECT);
+    assert_eq!(response.headers()[STRICT_TRANSPORT_SECURITY], APEX_HSTS);
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+#[test_case(UNKNOWN_HOST, false ; "unknown_without_apex")]
+#[test_case(UNKNOWN_HOST, true ; "unknown_with_apex")]
+#[test_case(APEX_HOST, false ; "apex_not_configured")]
+#[tokio::test]
+async fn unconfigured_hosts_are_closed(host: &str, apex: bool) {
+    let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
+    if apex {
+        config
+            .set_apex(Some(APEX_HOST), Some(APEX_REDIRECT))
+            .unwrap();
+    }
+    let relay = TestRelay::start_with_config(config).await.unwrap();
+    assert!(connect(&relay, host).await.is_err());
 }
 
 #[tokio::test]
@@ -456,7 +517,7 @@ async fn health_reports_not_ready_until_the_relay_has_a_certificate() {
     let db = TempDir::new().unwrap();
     let registry = Registry::open(&db.path().join(DB_FILE)).unwrap();
     let config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
-    let relay = Relay::start_local(config, registry, Arc::new(DeferredIssuer::default()))
+    let relay = local_relay(config, registry, Arc::new(DeferredIssuer::default()))
         .await
         .unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

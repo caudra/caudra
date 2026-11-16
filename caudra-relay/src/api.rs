@@ -630,8 +630,8 @@ mod tests {
 
     use super::{Handshake, TUNNEL_AUTH_DEADLINE, TunnelEnd, tunnel_session};
     use crate::{
-        DeferredIssuer, Registry, Relay, RelayConfig,
-        testing::{TEST_DEVICE_ZONE, TEST_RELAY_HOST},
+        DeferredIssuer, Registry, RelayConfig,
+        testing::{TEST_DEVICE_ZONE, TEST_RELAY_HOST, local_relay},
     };
 
     const DB_FILE: &str = "relay.db";
@@ -642,7 +642,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
         let config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
-        let relay = Relay::start_local(config, registry, Arc::new(DeferredIssuer::default()))
+        let relay = local_relay(config, registry, Arc::new(DeferredIssuer::default()))
             .await
             .unwrap();
         let shared = relay.shared();

@@ -9,6 +9,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Api,
+    Apex,
     Spliced,
     Offline,
     Overloaded,
@@ -22,8 +23,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Api,
+        Self::Apex,
         Self::Spliced,
         Self::Offline,
         Self::Overloaded,
@@ -38,6 +40,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::Api => "api",
+            Self::Apex => "apex",
             Self::Spliced => "spliced",
             Self::Offline => "offline",
             Self::Overloaded => "overloaded",

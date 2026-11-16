@@ -146,11 +146,19 @@ pub struct AcmeAccount {
     pub contact: Option<String>,
 }
 
+impl AcmeAccount {
+    /// Creates the account key when the file is missing, before issuers that share it open the
+    /// account at once.
+    pub fn ensure_key(&self) -> Result<(), IssueError> {
+        account_key(&self.key_file).map(drop)
+    }
+}
+
 /// How an account proves control of the names it orders.
 pub enum Solver {
-    /// DNS-01 records through a DNS provider: device names, and a local relay's own host.
+    /// DNS-01 records through a DNS provider, for device names.
     Dns(Challenges),
-    /// TLS-ALPN-01 certificates the relay presents on its own listener, for its own host.
+    /// TLS-ALPN-01 certificates the relay presents on its own listener, for its own hosts.
     TlsAlpn(Arc<AlpnChallenges>),
 }
 

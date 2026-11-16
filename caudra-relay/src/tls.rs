@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 
-use rcgen::{CertificateParams, CustomExtension, KeyPair};
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 use ring::digest::SHA256_OUTPUT_LEN;
 use rustls::{
     ServerConfig,
@@ -15,6 +15,7 @@ use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
+use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use crate::issuer::IssueError;
 
@@ -35,6 +36,33 @@ pub fn certified_key(chain_pem: &str, key_pkcs8: &[u8]) -> Result<CertifiedKey, 
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8.to_vec()));
     let signing_key = crypto_provider().key_provider.load_private_key(key)?;
     Ok(CertifiedKey::new(chain, signing_key))
+}
+
+pub(crate) fn key_and_csr(names: Vec<String>) -> Result<(Vec<u8>, Vec<u8>), rcgen::Error> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(names)?;
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(&key)?;
+    Ok((key.serialize_der(), csr.der().to_vec()))
+}
+
+pub(crate) fn certificate_names_match(chain_pem: &str, names: &[String]) -> bool {
+    let Ok(der) = CertificateDer::from_pem_slice(chain_pem.as_bytes()) else {
+        return false;
+    };
+    let Ok((_, certificate)) = parse_x509_certificate(&der) else {
+        return false;
+    };
+    let Ok(Some(san)) = certificate.subject_alternative_name() else {
+        return false;
+    };
+    let actual = &san.value.general_names;
+    actual.len() == names.len()
+        && names.iter().all(|name| {
+            actual
+                .iter()
+                .any(|actual| matches!(actual, GeneralName::DNSName(actual) if *actual == name))
+        })
 }
 
 /// The TLS-ALPN-01 challenge certificates the relay presents while a CA validates them, by host.
@@ -78,11 +106,12 @@ impl AlpnChallenges {
     }
 }
 
-/// Empty until the relay has a certificate; handshakes fail until then, except a CA's
-/// `acme-tls/1` handshake for a host with a challenge pending.
+/// The certificate of each host the relay terminates, by SNI, which renewal swaps without a
+/// restart. A handshake for a host without one fails, except a CA's `acme-tls/1` handshake
+/// for a host with a challenge pending.
 #[derive(Debug, Default)]
 pub struct CertificateSlot {
-    current: RwLock<Option<Arc<CertifiedKey>>>,
+    current: RwLock<HashMap<String, Arc<CertifiedKey>>>,
     challenges: Arc<AlpnChallenges>,
 }
 
@@ -94,23 +123,28 @@ impl CertificateSlot {
         }
     }
 
-    pub fn replace(&self, key: CertifiedKey) {
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(key));
+    pub fn replace(&self, host: &str, key: CertifiedKey) {
+        self.current
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(host.to_ascii_lowercase(), Arc::new(key));
     }
 }
 
 impl ResolvesServerCert for CertificateSlot {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let host = hello.server_name()?.to_ascii_lowercase();
         let validating = hello
             .alpn()
             .is_some_and(|mut protocols| protocols.any(|protocol| protocol == ALPN_ACME_TLS));
         if validating {
-            return self.challenges.get(hello.server_name()?);
+            return self.challenges.get(&host);
         }
         self.current
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .get(&host)
+            .cloned()
     }
 }
 
@@ -126,16 +160,21 @@ pub fn server_config(slot: Arc<CertificateSlot>) -> Result<ServerConfig, rustls:
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{net::Ipv4Addr, sync::Arc};
 
     use rustls::{
         ClientConfig, DigitallySignedStruct, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         pki_types::{CertificateDer, ServerName, UnixTime},
     };
+    use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::io::duplex;
+    use tokio::{
+        io::duplex,
+        net::{TcpListener, TcpStream},
+    };
     use tokio_rustls::{TlsAcceptor, TlsConnector};
+    use tokio_util::sync::CancellationToken;
     use x509_parser::{
         extensions::{GeneralName, ParsedExtension},
         oid_registry::Oid,
@@ -145,9 +184,17 @@ mod tests {
     use super::{
         ALPN_ACME_TLS, ALPN_HTTP1, AlpnChallenges, CertificateSlot, crypto_provider, server_config,
     };
+    use crate::{
+        Authority, AuthorityConfig, DeferredIssuer, DeviceAuthority, OwnCertificate, Registry,
+        Relay, RelayConfig,
+    };
 
     const HOST: &str = "relay.test";
     const OTHER_HOST: &str = "other.test";
+    const APEX_HOST: &str = "caudra.test";
+    const APEX_REDIRECT: &str = "https://caudra.ai/";
+    const DEVICE_ZONE: &str = "d.caudra.test";
+    const DB_FILE: &str = "relay.db";
     const DIGEST: [u8; 32] = [7; 32];
     /// id-pe-acmeIdentifier, RFC 8737.
     const ACME_IDENTIFIER: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 31];
@@ -263,6 +310,64 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(names.as_slice(), [GeneralName::DNSName(name)] if *name == HOST));
+    }
+
+    #[test_case(HOST ; "relay")]
+    #[test_case(APEX_HOST ; "apex")]
+    #[tokio::test]
+    async fn router_answers_tls_alpn_before_it_has_a_certificate(host: &str) {
+        let directory = TempDir::new().unwrap();
+        let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
+        let mut config = RelayConfig::new(HOST, DEVICE_ZONE);
+        config
+            .set_apex(Some(APEX_HOST), Some(APEX_REDIRECT))
+            .unwrap();
+        let issuer = Arc::new(DeferredIssuer::default());
+        let authority = Authority::start(
+            AuthorityConfig::from(&config),
+            registry.clone(),
+            issuer.clone(),
+        )
+        .await
+        .unwrap();
+        let challenges = Arc::new(AlpnChallenges::default());
+        challenges.insert(HOST, &DIGEST).unwrap();
+        challenges.insert(APEX_HOST, &DIGEST).unwrap();
+        let own = OwnCertificate { issuer, challenges };
+        let relay = Relay::start(config, registry, DeviceAuthority::Local(authority), own)
+            .await
+            .unwrap();
+        assert!(!*relay.shared().ready.borrow());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listening = relay.listening();
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(relay.serve(vec![listener], stop.clone().cancelled_owned()));
+        listening.wait_for(|listening| *listening).await.unwrap();
+        let mut client = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Validator))
+            .with_no_client_auth();
+        client.alpn_protocols = vec![ALPN_ACME_TLS.to_vec()];
+        let connector = TlsConnector::from(Arc::new(client));
+        let stream = connector
+            .connect(
+                ServerName::try_from(host.to_owned()).unwrap(),
+                TcpStream::connect(addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(ALPN_ACME_TLS));
+        let der = &stream.get_ref().1.peer_certificates().unwrap()[0];
+        let (_, certificate) = parse_x509_certificate(der).unwrap();
+        let names = certificate.subject_alternative_name().unwrap().unwrap();
+        assert!(
+            matches!(names.value.general_names.as_slice(), [GeneralName::DNSName(name)] if *name == host)
+        );
+        stop.cancel();
+        serving.await.unwrap();
     }
 
     #[tokio::test]

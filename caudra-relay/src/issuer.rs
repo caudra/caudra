@@ -49,6 +49,8 @@ pub enum DnsError {
     Api(String),
     #[error("{0} is not a challenge record this relay may change")]
     OutsideZone(String),
+    #[error("{name} is not in the DNS zone {zone}")]
+    OutsideDomain { name: String, zone: String },
     #[error("public resolvers did not answer {0} with the challenge in time")]
     NotVisible(String),
 }

@@ -1,6 +1,11 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use caudra_connect::relay_side::MAX_RELAY_STREAMS;
+use color_eyre::eyre::{Result, bail};
+use http::HeaderValue;
+use url::Url;
+
+use crate::dns::{at_or_below, overlap};
 
 pub const DEFAULT_DRAIN: Duration = Duration::from_secs(80);
 pub const MAX_DRAIN: Duration = Duration::from_secs(90);
@@ -18,6 +23,13 @@ const DEFAULT_CONNECTIONS_PER_IP: usize = 256;
 const DEFAULT_STREAMS_PER_CLIENT: usize = MAX_RELAY_STREAMS / 2;
 const DEFAULT_BANDWIDTH_PER_DEVICE: u64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_DNS_NAME: usize = 253;
+const MAX_DNS_LABEL: usize = 63;
+const APEX_PAIR_REQUIRED: &str = "--apex-host and --apex-redirect must be set together";
+const APEX_HOST_INVALID: &str = "--apex-host must be a DNS name that is neither the relay host nor the device zone, nor below either";
+const HOSTS_OVERLAP: &str = "the relay host and the device zone must not be equal or lie one below the other, or device names would collide with the relay's own";
+const APEX_REDIRECT_INVALID: &str = "--apex-redirect must be an absolute https URL";
+const HTTPS_PREFIX: &str = "https://";
 
 /// Quotas the relay enforces per client address and per device. Whatever one IPv4 address or
 /// IPv6 /64 may use, its IPv6 /48 may use four times over.
@@ -78,6 +90,7 @@ pub struct RelayConfig {
     pub relay_host: String,
     /// Devices live at `<name>.<device_zone>`.
     pub device_zone: String,
+    apex: Option<(String, HeaderValue)>,
     pub limits: Limits,
     /// How long a shutdown waits for open streams, at most [`MAX_DRAIN`].
     pub drain: Duration,
@@ -90,6 +103,7 @@ impl RelayConfig {
         Self {
             relay_host: relay_host.into(),
             device_zone: device_zone.into(),
+            apex: None,
             limits: Limits::default(),
             drain: DEFAULT_DRAIN,
             inactive_after: DEFAULT_INACTIVE_AFTER,
@@ -98,6 +112,61 @@ impl RelayConfig {
 
     pub fn device_host(&self, name: &str) -> String {
         format!("{name}.{}", self.device_zone)
+    }
+
+    pub fn set_apex(&mut self, host: Option<&str>, redirect: Option<&str>) -> Result<()> {
+        let (host, redirect) = match (host, redirect) {
+            (Some(host), Some(redirect)) => (host.to_ascii_lowercase(), redirect),
+            (None, None) => {
+                self.apex = None;
+                return Ok(());
+            }
+            _ => bail!(APEX_PAIR_REQUIRED),
+        };
+        if host.len() > MAX_DNS_NAME
+            || !host.contains('.')
+            || host.parse::<IpAddr>().is_ok()
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > MAX_DNS_LABEL
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+            || at_or_below(&host, &self.relay_host)
+            || at_or_below(&host, &self.device_zone)
+        {
+            bail!(APEX_HOST_INVALID);
+        }
+        let valid_url = Url::parse(redirect).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && redirect
+                    .get(..HTTPS_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HTTPS_PREFIX))
+        });
+        let header = HeaderValue::from_str(redirect).ok();
+        let Some(header) = header.filter(|_| valid_url) else {
+            bail!(APEX_REDIRECT_INVALID);
+        };
+        self.apex = Some((host, header));
+        Ok(())
+    }
+
+    /// Refuses a relay host and a device zone whose names overlap.
+    pub fn check_hosts(&self) -> Result<()> {
+        if overlap(&self.relay_host, &self.device_zone) {
+            bail!(HOSTS_OVERLAP);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apex(&self) -> Option<(&str, &HeaderValue)> {
+        self.apex
+            .as_ref()
+            .map(|(host, redirect)| (host.as_str(), redirect))
     }
 
     /// The device name an SNI addresses, if it is a single label under the device zone.
@@ -112,7 +181,79 @@ impl RelayConfig {
 mod tests {
     use test_case::test_case;
 
-    use super::RelayConfig;
+    use super::{
+        APEX_HOST_INVALID, APEX_PAIR_REQUIRED, APEX_REDIRECT_INVALID, HOSTS_OVERLAP, RelayConfig,
+    };
+
+    const RELAY_HOST: &str = "relay.caudra.net";
+    const DEVICE_ZONE: &str = "d.caudra.net";
+    const APEX_HOST: &str = "caudra.net";
+    const REDIRECT: &str = "https://caudra.ai/path?query=value#fragment";
+
+    #[test_case(None, None, None ; "disabled")]
+    #[test_case(Some(APEX_HOST), Some(REDIRECT), None ; "configured")]
+    #[test_case(Some(APEX_HOST), Some("HTTPS://caudra.ai/"), None ; "scheme_case")]
+    #[test_case(Some(APEX_HOST), None, Some(APEX_PAIR_REQUIRED) ; "missing_redirect")]
+    #[test_case(None, Some(REDIRECT), Some(APEX_PAIR_REQUIRED) ; "missing_host")]
+    #[test_case(Some(RELAY_HOST), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "relay_host")]
+    #[test_case(Some("RELAY.CAUDRA.NET"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "relay_host_case")]
+    #[test_case(Some(DEVICE_ZONE), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "device_zone")]
+    #[test_case(Some("a.b.d.caudra.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "under_device_zone")]
+    #[test_case(Some("a.D.CAUDRA.NET"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "device_zone_case")]
+    #[test_case(Some("other-d.caudra.net"), Some(REDIRECT), None ; "not_under_device_zone")]
+    #[test_case(Some("www.relay.caudra.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "under_relay_host")]
+    #[test_case(Some("127.0.0.1"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "ip_address")]
+    #[test_case(Some("bad_name.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "underscore")]
+    #[test_case(Some("-bad.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "leading_hyphen")]
+    #[test_case(Some("bad-.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "trailing_hyphen")]
+    #[test_case(Some("bad..net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "empty_label")]
+    #[test_case(Some("*.caudra.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "wildcard")]
+    #[test_case(Some("caudra.net:443"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "port")]
+    #[test_case(Some("https://caudra.net"), Some(REDIRECT), Some(APEX_HOST_INVALID) ; "host_is_url")]
+    #[test_case(Some(APEX_HOST), Some("http://caudra.ai/"), Some(APEX_REDIRECT_INVALID) ; "insecure_redirect")]
+    #[test_case(Some(APEX_HOST), Some("/relative"), Some(APEX_REDIRECT_INVALID) ; "relative_redirect")]
+    #[test_case(Some(APEX_HOST), Some("https:"), Some(APEX_REDIRECT_INVALID) ; "missing_authority")]
+    #[test_case(Some(APEX_HOST), Some("https://caudra.ai/\r\nInjected: yes"), Some(APEX_REDIRECT_INVALID) ; "header_injection")]
+    fn apex_configuration_validates_hosts_and_redirects(
+        host: Option<&str>,
+        redirect: Option<&str>,
+        error: Option<&str>,
+    ) {
+        let mut config = RelayConfig::new(RELAY_HOST, DEVICE_ZONE);
+        assert_eq!(
+            config
+                .set_apex(host, redirect)
+                .err()
+                .map(|error| error.to_string())
+                .as_deref(),
+            error
+        );
+        if error.is_none() {
+            assert_eq!(
+                config
+                    .apex()
+                    .map(|(_, redirect)| redirect.to_str().unwrap()),
+                redirect
+            );
+        }
+    }
+
+    #[test_case(RELAY_HOST, DEVICE_ZONE, None ; "siblings")]
+    #[test_case(DEVICE_ZONE, DEVICE_ZONE, Some(HOSTS_OVERLAP) ; "equal")]
+    #[test_case("relay.d.caudra.net", DEVICE_ZONE, Some(HOSTS_OVERLAP) ; "relay_host_in_device_zone")]
+    #[test_case(RELAY_HOST, "d.relay.caudra.net", Some(HOSTS_OVERLAP) ; "device_zone_below_relay_host")]
+    #[test_case("D.Caudra.Net.", DEVICE_ZONE, Some(HOSTS_OVERLAP) ; "equal_but_for_case")]
+    fn the_relay_host_and_device_zone_never_overlap(
+        relay_host: &str,
+        device_zone: &str,
+        error: Option<&str>,
+    ) {
+        let checked = RelayConfig::new(relay_host, device_zone).check_hosts();
+        assert_eq!(
+            checked.err().map(|error| error.to_string()).as_deref(),
+            error
+        );
+    }
 
     #[test_case("quiet-otter-7f3k.d.caudra.net", Some("quiet-otter-7f3k") ; "device")]
     #[test_case("a.b.d.caudra.net", None ; "nested_label")]

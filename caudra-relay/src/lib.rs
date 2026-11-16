@@ -8,8 +8,8 @@ mod acme;
 mod api;
 mod authority;
 mod certificates;
-mod cloudflare;
 mod config;
+pub mod dns;
 mod forward;
 mod identity;
 mod issuer;
@@ -34,7 +34,6 @@ pub use acme::{AcmeAccount, AcmeIssuer, AcmeRevoker, Challenges, LETS_ENCRYPT_DI
 pub use authority::{
     Authority, AuthorityConfig, CaRevocation, Revocation, RevokeError, Revoked, revoke,
 };
-pub use cloudflare::CloudflareDns;
 pub use config::{DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, Limits, MAX_DRAIN, RelayConfig};
 pub use forward::{DeviceAuthority, RemoteIssuer, RemoteIssuerError};
 pub use identity::{CertPin, Identity, IdentityError, PinError};

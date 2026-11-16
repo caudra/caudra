@@ -1,0 +1,719 @@
+//! The whole zone as the relay needs it, and the changes that bring a live zone there.
+//!
+//! CAA at the zone apex lets only Let's Encrypt issue, over TLS-ALPN-01, which the relay
+//! answers for the apex host, and forbids wildcards. The relay host and the device zone carry
+//! CAA records of their own, so the apex records never apply to them.
+//!
+//! The device zone gets a null MX but no wildcard TXT: `*.<device zone>` TXT would answer for
+//! `_acme-challenge.<name>.<device zone>` until a challenge record propagates, and resolvers
+//! would cache that answer past the issuer's deadline. `_dmarc.<zone>` with `sp=reject` already
+//! covers mail from device names.
+
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
+
+use ring::digest::{SHA256, digest as sha256};
+
+use super::{ALIAS, CNAME, NS, NULL_MX, Record, RecordData, SOA, TXT, ZoneApi, ZoneRecord};
+use crate::issuer::DnsError;
+
+/// The TTL a zone asks for, raised to the host's minimum.
+const TTL: u32 = 300;
+const CHALLENGE_PREFIX: &str = "_acme-challenge.";
+const LETS_ENCRYPT_ACCOUNT_PREFIX: &str = "https://acme-v02.api.letsencrypt.org/acme/acct/";
+const CAA_ISSUE: &str = "issue";
+const CAA_ISSUE_WILD: &str = "issuewild";
+const CAA_NO_CA: &str = ";";
+const RELAY_CAA: &str = "letsencrypt.org; validationmethods=tls-alpn-01";
+const NO_MAIL_SPF: &str = "v=spf1 -all";
+const DMARC: &str = "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s";
+const DMARC_LABEL: &str = "_dmarc";
+const NO_DKIM: &str = "v=DKIM1; p=";
+const DKIM_WILDCARD: &str = "*._domainkey";
+const WILDCARD: &str = "*";
+const NULL_MX_PRIORITY: u16 = 0;
+const CAA_FLAGS: u8 = 0;
+/// Types that hold a name alone, so another record there needs this one gone first.
+const EXCLUSIVE_TYPES: [&str; 2] = [CNAME, ALIAS];
+/// How much of the plan's SHA-256 its digest shows.
+const PLAN_DIGEST_BYTES: usize = 16;
+
+/// What the zone holds once `caudra-relay dns apply` ran.
+#[derive(Debug, Clone)]
+pub struct ZoneSpec {
+    pub zone: String,
+    pub device_zone: String,
+    pub relay_host: String,
+    pub relay_ipv4: Ipv4Addr,
+    pub relay_ipv6: Ipv6Addr,
+    /// The issuer's ACME account, the only one CAA lets issue for device names.
+    pub acme_account_url: String,
+    /// Whether the relay serves the apex redirect, so the apex points at the relay too.
+    pub apex_redirect: bool,
+}
+
+/// One step toward the desired zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Create(Record),
+    Update {
+        id: String,
+        from: Record,
+        to: Record,
+    },
+    Delete(ZoneRecord),
+}
+
+impl ZoneSpec {
+    /// Every record the zone should hold, at the host's `min_ttl` when that is above [`TTL`].
+    pub fn records(&self, min_ttl: u32) -> Vec<Record> {
+        let ttl = TTL.max(min_ttl);
+        let record = |name: &str, data: RecordData| Record::new(name, ttl, data);
+        let addresses = |name: &str| {
+            [
+                record(name, RecordData::A(self.relay_ipv4)),
+                record(name, RecordData::Aaaa(self.relay_ipv6)),
+            ]
+        };
+        let caa = |name: &str, tag: &str, value: &str| {
+            record(
+                name,
+                RecordData::Caa {
+                    flags: CAA_FLAGS,
+                    tag: tag.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+        };
+        let null_mx = |name: &str| {
+            record(
+                name,
+                RecordData::Mx {
+                    priority: NULL_MX_PRIORITY,
+                    exchange: NULL_MX.to_owned(),
+                },
+            )
+        };
+        let txt = |name: &str, text: &str| record(name, RecordData::Txt(text.to_owned()));
+        let zone = self.zone.as_str();
+        let devices = format!("{WILDCARD}.{}", self.device_zone);
+        let device_caa = format!(
+            "letsencrypt.org; accounturi={}; validationmethods=dns-01",
+            self.acme_account_url
+        );
+        let mut records = Vec::new();
+        records.extend(addresses(&self.relay_host));
+        records.extend(addresses(&devices));
+        records.push(caa(&self.device_zone, CAA_ISSUE, &device_caa));
+        records.push(caa(&self.device_zone, CAA_ISSUE_WILD, CAA_NO_CA));
+        records.push(caa(&self.relay_host, CAA_ISSUE, RELAY_CAA));
+        if self.apex_redirect {
+            records.extend(addresses(zone));
+        }
+        records.push(caa(zone, CAA_ISSUE, RELAY_CAA));
+        records.push(caa(zone, CAA_ISSUE_WILD, CAA_NO_CA));
+        records.push(null_mx(zone));
+        records.push(txt(zone, NO_MAIL_SPF));
+        records.push(txt(&format!("{DMARC_LABEL}.{zone}"), DMARC));
+        records.push(txt(&format!("{DKIM_WILDCARD}.{zone}"), NO_DKIM));
+        records.push(null_mx(&devices));
+        records
+    }
+}
+
+/// Whether `url` is an account at Let's Encrypt's production directory.
+pub fn is_lets_encrypt_account(url: &str) -> bool {
+    url.strip_prefix(LETS_ENCRYPT_ACCOUNT_PREFIX)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Records the zone keeps whatever the plan says: the host's NS and SOA, and the challenge
+/// records the issuer creates and removes.
+fn protected(record: &Record) -> bool {
+    match record.data.kind() {
+        NS | SOA => true,
+        TXT => record.name.starts_with(CHALLENGE_PREFIX),
+        _ => false,
+    }
+}
+
+/// The changes that turn `live` into `desired`, leaving protected records alone. A record that
+/// differs is updated in place where the name holds a record of the same type, or a CNAME or
+/// ALIAS that no other record may sit beside, so no name goes dark. Updates come first, then
+/// creates, then deletes.
+pub fn diff(desired: &[Record], live: &[ZoneRecord]) -> Vec<Change> {
+    let mut unmatched: Vec<&ZoneRecord> = live
+        .iter()
+        .filter(|listed| !protected(&listed.record))
+        .collect();
+    let mut missing = Vec::new();
+    for wanted in desired {
+        match unmatched.iter().position(|listed| listed.record == *wanted) {
+            Some(index) => {
+                unmatched.remove(index);
+            }
+            None => missing.push(wanted),
+        }
+    }
+    let mut updates = Vec::new();
+    let mut creates = Vec::new();
+    for wanted in missing {
+        let same_name = |listed: &&ZoneRecord| listed.record.name == wanted.name;
+        let slot = unmatched
+            .iter()
+            .position(|listed| same_name(listed) && listed.record.data.kind() == wanted.data.kind())
+            .or_else(|| {
+                unmatched.iter().position(|listed| {
+                    same_name(listed) && EXCLUSIVE_TYPES.contains(&listed.record.data.kind())
+                })
+            });
+        match slot {
+            Some(index) => {
+                let listed = unmatched.remove(index);
+                updates.push(Change::Update {
+                    id: listed.id.clone(),
+                    from: listed.record.clone(),
+                    to: wanted.clone(),
+                });
+            }
+            None => creates.push(Change::Create(wanted.clone())),
+        }
+    }
+    updates
+        .into_iter()
+        .chain(creates)
+        .chain(unmatched.into_iter().cloned().map(Change::Delete))
+        .collect()
+}
+
+/// A short SHA-256 of the plan's lines, which `apply` takes to act only on the plan reviewed.
+pub fn digest(changes: &[Change]) -> String {
+    let lines = changes
+        .iter()
+        .map(|change| format!("{change}\n"))
+        .collect::<String>();
+    sha256(&SHA256, lines.as_bytes()).as_ref()[..PLAN_DIGEST_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The changes that bring the zone to `desired` now.
+pub async fn plan(zone: &dyn ZoneApi, desired: &[Record]) -> Result<Vec<Change>, DnsError> {
+    Ok(diff(desired, &zone.list().await?))
+}
+
+impl Change {
+    pub async fn apply(&self, zone: &dyn ZoneApi) -> Result<(), DnsError> {
+        match self {
+            Self::Create(record) => zone.create(record).await.map(drop),
+            Self::Update { id, to, .. } => zone.update(id, to).await,
+            Self::Delete(listed) => zone.delete(&listed.id).await,
+        }
+    }
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Create(record) => write!(formatter, "+ {record}"),
+            Self::Update { from, to, .. } if from.data.kind() != to.data.kind() => {
+                write!(formatter, "~ {from} -> {to}")
+            }
+            Self::Update { from, to, .. } => {
+                write!(formatter, "~ {from} -> {} (ttl {})", to.data, to.ttl)
+            }
+            Self::Delete(listed) => write!(formatter, "- {}", listed.record),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        slice,
+    };
+
+    use test_case::test_case;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+
+    use super::{
+        CAA_ISSUE, CAA_ISSUE_WILD, CAA_NO_CA, Change, DMARC, NO_DKIM, NO_MAIL_SPF, RELAY_CAA,
+        ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
+    };
+    use crate::dns::{
+        ALIAS, CNAME, CloudflareDns, MX, NS, PorkbunDns, Record, RecordData, TXT, ZoneApi,
+        ZoneRecord,
+        fake::{FAKE_MIN_TTL, FakeZone},
+    };
+
+    const ZONE: &str = "caudra.net";
+    const DEVICE_ZONE: &str = "d.caudra.net";
+    const DEVICES: &str = "*.d.caudra.net";
+    const RELAY_HOST: &str = "relay.caudra.net";
+    const IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const OLD_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+    const IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    const ACCOUNT: &str = "https://acme-v02.api.letsencrypt.org/acme/acct/1";
+    const DEVICE_CAA: &str = "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01";
+    const PORKBUN_SPF: &str = "v=spf1 include:_spf.porkbun.com ~all";
+    const PORKBUN_MX: [&str; 2] = ["fwd1.porkbun.com", "fwd2.porkbun.com"];
+    const PORKBUN_NS: &str = "curitiba.porkbun.com";
+    const CHALLENGE: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
+    const CHALLENGE_VALUE: &str = "challenge-digest";
+    const UNKNOWN: &str = "www.caudra.net";
+    const TTL: u32 = 300;
+    const PORKBUN_TTL: u32 = 600;
+    const PORKBUN_KEYS: [&str; 2] = ["pk1_key", "sk1_secret"];
+    const CLOUDFLARE_TOKEN: &str = "token";
+    const CLOUDFLARE_ZONE: &str = "zone-id";
+    const OK: u16 = 200;
+    /// The id [`FakeZone`] gives the stray record of [`porkbun_default`].
+    const STRAY_ID: &str = "5";
+    const PARKING: &str = "pixie.porkbun.com";
+
+    fn spec(apex_redirect: bool) -> ZoneSpec {
+        ZoneSpec {
+            zone: ZONE.into(),
+            device_zone: DEVICE_ZONE.into(),
+            relay_host: RELAY_HOST.into(),
+            relay_ipv4: IPV4,
+            relay_ipv6: IPV6,
+            acme_account_url: ACCOUNT.into(),
+            apex_redirect,
+        }
+    }
+
+    fn record(name: &str, data: RecordData) -> Record {
+        Record::new(name, TTL, data)
+    }
+
+    fn txt(name: &str, text: &str) -> Record {
+        record(name, RecordData::Txt(text.into()))
+    }
+
+    fn mx(name: &str, priority: u16, exchange: &str) -> Record {
+        record(
+            name,
+            RecordData::Mx {
+                priority,
+                exchange: exchange.into(),
+            },
+        )
+    }
+
+    fn caa(name: &str, tag: &str, value: &str) -> Record {
+        record(
+            name,
+            RecordData::Caa {
+                flags: 0,
+                tag: tag.into(),
+                value: value.into(),
+            },
+        )
+    }
+
+    fn listed(records: &[Record]) -> Vec<ZoneRecord> {
+        records
+            .iter()
+            .zip(0..)
+            .map(|(record, id)| ZoneRecord {
+                id: id.to_string(),
+                record: record.clone(),
+            })
+            .collect()
+    }
+
+    /// The zone Porkbun starts a domain with, plus an issuer's challenge and a stray record.
+    fn porkbun_default() -> Vec<Record> {
+        vec![
+            mx(ZONE, 10, PORKBUN_MX[0]),
+            mx(ZONE, 20, PORKBUN_MX[1]),
+            record(
+                ZONE,
+                RecordData::Other {
+                    kind: NS.into(),
+                    content: PORKBUN_NS.into(),
+                },
+            ),
+            txt(ZONE, PORKBUN_SPF),
+            txt(CHALLENGE, CHALLENGE_VALUE),
+            record(UNKNOWN, RecordData::A(OLD_IPV4)),
+        ]
+    }
+
+    #[test]
+    fn the_zone_holds_every_record_the_relay_needs() {
+        let a = |name| record(name, RecordData::A(IPV4));
+        let aaaa = |name| record(name, RecordData::Aaaa(IPV6));
+        assert_eq!(
+            spec(false).records(TTL),
+            vec![
+                a(RELAY_HOST),
+                aaaa(RELAY_HOST),
+                a(DEVICES),
+                aaaa(DEVICES),
+                caa(DEVICE_ZONE, CAA_ISSUE, DEVICE_CAA),
+                caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+                caa(RELAY_HOST, CAA_ISSUE, RELAY_CAA),
+                caa(ZONE, CAA_ISSUE, RELAY_CAA),
+                caa(ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+                mx(ZONE, 0, "."),
+                txt(ZONE, NO_MAIL_SPF),
+                txt("_dmarc.caudra.net", DMARC),
+                txt("*._domainkey.caudra.net", NO_DKIM),
+                mx(DEVICES, 0, "."),
+            ]
+        );
+    }
+
+    #[test_case(false, 0 ; "relay_only")]
+    #[test_case(true, 2 ; "apex_redirect")]
+    fn the_apex_points_at_the_relay_only_when_it_redirects(apex_redirect: bool, addresses: usize) {
+        let at_apex = spec(apex_redirect)
+            .records(TTL)
+            .into_iter()
+            .filter(|record| {
+                record.name == ZONE && matches!(record.data, RecordData::A(_) | RecordData::Aaaa(_))
+            })
+            .count();
+        assert_eq!(at_apex, addresses);
+    }
+
+    #[test]
+    fn device_names_get_no_wildcard_txt() {
+        assert!(
+            !spec(true)
+                .records(TTL)
+                .iter()
+                .any(|record| record.name == DEVICES && record.data.kind() == TXT)
+        );
+    }
+
+    #[test_case(TTL, TTL ; "cloudflare")]
+    #[test_case(PORKBUN_TTL, PORKBUN_TTL ; "porkbun_minimum")]
+    #[test_case(FAKE_MIN_TTL, TTL ; "lower_minimum")]
+    fn records_take_the_host_minimum_ttl(min_ttl: u32, ttl: u32) {
+        assert!(
+            spec(true)
+                .records(min_ttl)
+                .iter()
+                .all(|record| record.ttl == ttl)
+        );
+    }
+
+    #[test_case(ACCOUNT, true ; "production")]
+    #[test_case("https://acme-staging-v02.api.letsencrypt.org/acme/acct/1", false ; "staging")]
+    #[test_case("https://acme-v02.api.letsencrypt.org/acme/acct/", false ; "no_id")]
+    #[test_case("https://acme-v02.api.letsencrypt.org/acme/acct/1/x", false ; "trailing_path")]
+    #[test_case("http://acme-v02.api.letsencrypt.org/acme/acct/1", false ; "plain_http")]
+    fn only_production_lets_encrypt_accounts_are_taken(url: &str, taken: bool) {
+        assert_eq!(is_lets_encrypt_account(url), taken);
+    }
+
+    #[test]
+    fn a_matching_zone_needs_no_change() {
+        let desired = spec(true).records(TTL);
+        assert_eq!(diff(&desired, &listed(&desired)), Vec::new());
+    }
+
+    #[test]
+    fn diff_updates_in_place_creates_the_rest_then_deletes_unknown_records() {
+        let desired = vec![
+            mx(ZONE, 0, "."),
+            txt(ZONE, NO_MAIL_SPF),
+            txt("_dmarc.caudra.net", DMARC),
+        ];
+        let live = listed(&porkbun_default());
+        let changes = diff(&desired, &live);
+        assert_eq!(
+            changes,
+            vec![
+                Change::Update {
+                    id: live[0].id.clone(),
+                    from: live[0].record.clone(),
+                    to: desired[0].clone(),
+                },
+                Change::Update {
+                    id: live[3].id.clone(),
+                    from: live[3].record.clone(),
+                    to: desired[1].clone(),
+                },
+                Change::Create(desired[2].clone()),
+                Change::Delete(live[1].clone()),
+                Change::Delete(live[5].clone()),
+            ]
+        );
+    }
+
+    #[test_case(record(ZONE, RecordData::Other { kind: NS.into(), content: PORKBUN_NS.into() }) ; "ns")]
+    #[test_case(record(ZONE, RecordData::Other { kind: "SOA".into(), content: PORKBUN_NS.into() }) ; "soa")]
+    #[test_case(txt(CHALLENGE, CHALLENGE_VALUE) ; "challenge")]
+    fn diff_leaves_protected_records_alone(protected: Record) {
+        assert_eq!(diff(&[], &listed(&[protected])), Vec::new());
+    }
+
+    #[test]
+    fn a_ttl_or_a_proxy_flag_alone_is_a_change() {
+        let wanted = record(RELAY_HOST, RecordData::A(IPV4));
+        let proxied = record(
+            RELAY_HOST,
+            RecordData::Other {
+                kind: "A".into(),
+                content: format!("{IPV4} proxied"),
+            },
+        );
+        let longer = Record::new(RELAY_HOST, PORKBUN_TTL, RecordData::A(IPV4));
+        for live in [proxied, longer] {
+            let changes = diff(slice::from_ref(&wanted), &listed(&[live]));
+            assert!(matches!(changes.as_slice(), [Change::Update { .. }]));
+        }
+    }
+
+    #[test]
+    fn changes_print_as_plan_lines() {
+        let live = listed(&[mx(ZONE, 20, PORKBUN_MX[1]), txt(ZONE, PORKBUN_SPF)]);
+        let lines: Vec<String> = diff(
+            &[
+                txt(ZONE, NO_MAIL_SPF),
+                caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+            ],
+            &live,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"~ TXT caudra.net "v=spf1 include:_spf.porkbun.com ~all" (ttl 300) -> "v=spf1 -all" (ttl 300)"#,
+                r#"+ CAA d.caudra.net 0 issuewild ";" (ttl 300)"#,
+                "- MX caudra.net 20 fwd2.porkbun.com (ttl 300)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_brings_the_zone_to_the_plan_and_keeps_protected_records() {
+        let zone = FakeZone::with(porkbun_default());
+        let desired = spec(true).records(zone.min_ttl());
+        for change in plan(&zone, &desired).await.unwrap() {
+            change.apply(&zone).await.unwrap();
+        }
+        assert_eq!(plan(&zone, &desired).await.unwrap(), Vec::new());
+        let kept = zone.snapshot();
+        assert!(kept.contains(&txt(CHALLENGE, CHALLENGE_VALUE)));
+        assert!(kept.iter().any(|record| record.data.kind() == NS));
+        assert!(!kept.iter().any(|record| record.name == UNKNOWN));
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_leaves_the_zone_different() {
+        let live = porkbun_default();
+        let zone = FakeZone::with(live).refusing(STRAY_ID);
+        let desired = spec(false).records(zone.min_ttl());
+        let mut failed = 0;
+        for change in plan(&zone, &desired).await.unwrap() {
+            failed += usize::from(change.apply(&zone).await.is_err());
+        }
+        assert_eq!(failed, 1);
+        assert_eq!(
+            plan(&zone, &desired).await.unwrap(),
+            vec![Change::Delete(ZoneRecord {
+                id: STRAY_ID.into(),
+                record: record(UNKNOWN, RecordData::A(OLD_IPV4)),
+            })]
+        );
+    }
+
+    #[test_case(RELAY_HOST, CNAME ; "cname_on_the_relay_host")]
+    #[test_case(ZONE, ALIAS ; "porkbun_alias_at_the_apex")]
+    fn a_name_held_by_an_alias_changes_type_in_place(name: &str, kind: &str) {
+        let wanted = [
+            record(name, RecordData::A(IPV4)),
+            record(name, RecordData::Aaaa(IPV6)),
+        ];
+        let alias = record(
+            name,
+            RecordData::Other {
+                kind: kind.into(),
+                content: PARKING.into(),
+            },
+        );
+        let live = listed(slice::from_ref(&alias));
+        assert_eq!(
+            diff(&wanted, &live),
+            vec![
+                Change::Update {
+                    id: live[0].id.clone(),
+                    from: alias,
+                    to: wanted[0].clone(),
+                },
+                Change::Create(wanted[1].clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_type_change_prints_the_new_type() {
+        let alias = record(
+            ZONE,
+            RecordData::Other {
+                kind: ALIAS.into(),
+                content: PARKING.into(),
+            },
+        );
+        let line = diff(&[record(ZONE, RecordData::A(IPV4))], &listed(&[alias])).remove(0);
+        assert_eq!(
+            line.to_string(),
+            "~ ALIAS caudra.net pixie.porkbun.com (ttl 300) -> A caudra.net 192.0.2.1 (ttl 300)"
+        );
+    }
+
+    #[test]
+    fn the_digest_follows_the_planned_changes() {
+        let desired = spec(true).records(TTL);
+        let live = listed(&porkbun_default());
+        let planned = diff(&desired, &live);
+        assert_eq!(digest(&planned), digest(&diff(&desired, &live)));
+        assert_ne!(digest(&planned), digest(&planned[1..]));
+    }
+
+    fn porkbun_listing(records: &[serde_json::Value]) -> ResponseTemplate {
+        ResponseTemplate::new(OK).set_body_json(serde_json::json!({
+            "status": "SUCCESS", "records": records
+        }))
+    }
+
+    #[tokio::test]
+    async fn plans_and_applies_against_porkbun() {
+        let server = MockServer::start().await;
+        let retrieve = format!("/dns/retrieve/{ZONE}");
+        let porkbun_ttl = PORKBUN_TTL.to_string();
+        let ns = serde_json::json!({ "id": "1", "name": ZONE, "type": NS, "content": PORKBUN_NS, "ttl": "86400", "prio": null });
+        let spf = serde_json::json!({ "id": "2", "name": ZONE, "type": TXT, "content": PORKBUN_SPF, "ttl": porkbun_ttl, "prio": null });
+        let forward = serde_json::json!({ "id": "3", "name": ZONE, "type": MX, "content": PORKBUN_MX[0], "ttl": porkbun_ttl, "prio": "10" });
+        Mock::given(method("GET"))
+            .and(path(retrieve.as_str()))
+            .respond_with(porkbun_listing(&[ns.clone(), spf, forward]))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let applied = serde_json::json!({ "id": "2", "name": ZONE, "type": TXT, "content": NO_MAIL_SPF, "ttl": porkbun_ttl, "prio": null });
+        Mock::given(method("GET"))
+            .and(path(retrieve.as_str()))
+            .respond_with(porkbun_listing(&[ns, applied]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/dns/edit/{ZONE}/2").as_str()))
+            .and(body_json(serde_json::json!({
+                "name": "", "type": TXT, "content": NO_MAIL_SPF, "ttl": PORKBUN_TTL
+            })))
+            .respond_with(
+                ResponseTemplate::new(OK).set_body_json(serde_json::json!({ "status": "SUCCESS" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/dns/delete/{ZONE}/3").as_str()))
+            .respond_with(
+                ResponseTemplate::new(OK).set_body_json(serde_json::json!({ "status": "SUCCESS" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let zone = PorkbunDns::with_api_base(
+            reqwest::Client::new(),
+            PORKBUN_KEYS[0].into(),
+            PORKBUN_KEYS[1].into(),
+            ZONE.into(),
+            server.uri(),
+        );
+        let desired = [txt(ZONE, NO_MAIL_SPF)]
+            .map(|record| Record::new(&record.name, zone.min_ttl(), record.data));
+        let changes = plan(&zone, &desired).await.unwrap();
+        assert_eq!(changes.len(), 2);
+        for change in &changes {
+            change.apply(&zone).await.unwrap();
+        }
+        assert_eq!(plan(&zone, &desired).await.unwrap(), Vec::new());
+    }
+
+    fn cloudflare_listing(records: &[serde_json::Value]) -> ResponseTemplate {
+        ResponseTemplate::new(OK).set_body_json(serde_json::json!({
+            "success": true, "errors": [], "result": records,
+            "result_info": { "page": 1, "total_pages": 1 }
+        }))
+    }
+
+    #[tokio::test]
+    async fn plans_and_applies_against_cloudflare() {
+        let server = MockServer::start().await;
+        let records = format!("/zones/{CLOUDFLARE_ZONE}/dns_records");
+        let ns = serde_json::json!({ "id": "a", "name": ZONE, "type": NS, "content": PORKBUN_NS, "ttl": 86400 });
+        let proxied = serde_json::json!({ "id": "b", "name": RELAY_HOST, "type": "A", "content": IPV4.to_string(), "ttl": 1, "proxied": true });
+        Mock::given(method("GET"))
+            .and(path(records.as_str()))
+            .respond_with(cloudflare_listing(&[ns.clone(), proxied]))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fixed = serde_json::json!({ "id": "b", "name": RELAY_HOST, "type": "A", "content": IPV4.to_string(), "ttl": TTL, "proxied": false });
+        let created = serde_json::json!({ "id": "c", "name": "_dmarc.caudra.net", "type": TXT, "content": format!("\"{DMARC}\""), "ttl": TTL });
+        Mock::given(method("GET"))
+            .and(path(records.as_str()))
+            .respond_with(cloudflare_listing(&[ns, fixed, created]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let id = serde_json::json!({ "success": true, "errors": [], "result": { "id": "b" } });
+        Mock::given(method("PUT"))
+            .and(path(format!("{records}/b").as_str()))
+            .and(body_json(serde_json::json!({
+                "type": "A", "name": RELAY_HOST, "content": IPV4.to_string(), "proxied": false, "ttl": TTL
+            })))
+            .respond_with(ResponseTemplate::new(OK).set_body_json(&id))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(records.as_str()))
+            .and(body_json(serde_json::json!({
+                "type": TXT, "name": "_dmarc.caudra.net", "content": format!("\"{DMARC}\""), "ttl": TTL
+            })))
+            .respond_with(ResponseTemplate::new(OK).set_body_json(&id))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let zone = CloudflareDns::with_api_base(
+            reqwest::Client::new(),
+            CLOUDFLARE_TOKEN.into(),
+            CLOUDFLARE_ZONE.into(),
+            server.uri(),
+        );
+        let desired = [
+            record(RELAY_HOST, RecordData::A(IPV4)),
+            txt("_dmarc.caudra.net", DMARC),
+        ];
+        let changes = plan(&zone, &desired).await.unwrap();
+        assert!(matches!(
+            changes.as_slice(),
+            [Change::Update { .. }, Change::Create(_)]
+        ));
+        for change in &changes {
+            change.apply(&zone).await.unwrap();
+        }
+        assert_eq!(plan(&zone, &desired).await.unwrap(), Vec::new());
+    }
+}

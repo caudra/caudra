@@ -9,9 +9,11 @@ use caudra_connect::{
 };
 use caudra_relay::{
     AcmeAccount, AcmeIssuer, AcmeRevoker, AlpnChallenges, Authority, AuthorityConfig, CertPin,
-    Challenges, CloudflareDns, DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, DeviceAuthority, Identity,
-    IssuerServer, LETS_ENCRYPT_DIRECTORY, Limits, MAX_DRAIN, OwnCertificate, Registry, Relay,
-    RelayConfig, RemoteIssuer, Revocation, Solver, revoke,
+    Challenges, DEFAULT_DRAIN, DEFAULT_INACTIVE_AFTER, DeviceAuthority, Identity, IssuerServer,
+    LETS_ENCRYPT_DIRECTORY, Limits, MAX_DRAIN, OwnCertificate, Registry, Relay, RelayConfig,
+    RemoteIssuer, Revocation, Solver,
+    dns::{ChallengeDns, ZoneAccess},
+    revoke,
 };
 use clap::{Args, Parser, Subcommand, builder::RangedU64ValueParser};
 use color_eyre::eyre::{Result, WrapErr, bail};
@@ -22,6 +24,10 @@ use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use url::Url;
+
+use crate::zone_command::{DEFAULT_DNS_ZONE, DnsCommand, DnsFlags, DnsHost, check_device_zone};
+
+mod zone_command;
 
 const LISTEN_BACKLOG: i32 = 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -34,6 +40,9 @@ const RELAY_COMMAND: &str = "relay";
 const ISSUER_COMMAND: &str = "issuer";
 const SERVE_COMMAND: &str = "serve";
 const REVOKE_COMMAND: &str = "revoke";
+const DNS_COMMAND: &str = "dns";
+const RELAY_ENV: &str = "CAUDRA_RELAY";
+const ISSUER_ENV: &str = "CAUDRA_ISSUER";
 const HELP_WORDS: [&str; 5] = ["help", "-h", "--help", "-V", "--version"];
 
 /// The caudra connect relay: an SNI router, device tunnels, a signed API and a certificate
@@ -57,7 +66,7 @@ impl Cli {
         I::Item: Into<OsString>,
     {
         let mut args = args.into_iter().map(Into::into).collect::<Vec<OsString>>();
-        if !names(&args, 1, &[RELAY_COMMAND, ISSUER_COMMAND]) {
+        if !names(&args, 1, &[RELAY_COMMAND, ISSUER_COMMAND, DNS_COMMAND]) {
             args.insert(1, OsString::from(RELAY_COMMAND));
         } else if args[1] == ISSUER_COMMAND && !names(&args, 2, &[SERVE_COMMAND, REVOKE_COMMAND]) {
             args.insert(2, OsString::from(SERVE_COMMAND));
@@ -81,6 +90,12 @@ enum Command {
     Issuer {
         #[command(subcommand)]
         command: IssuerCommand,
+    },
+    /// Keep every record of the DNS zone as the relay needs it, from an operator's machine with
+    /// its own DNS credentials.
+    Dns {
+        #[command(subcommand)]
+        command: DnsCommand,
     },
 }
 
@@ -121,6 +136,12 @@ struct RelayArgs {
     /// The relay's own host, which serves the API and the device tunnels.
     #[arg(long, env = "CAUDRA_RELAY_HOST", default_value_t = default_relay_host())]
     relay_host: String,
+    /// An additional host that redirects every HTTPS request to --apex-redirect.
+    #[arg(long, env = "CAUDRA_RELAY_APEX_HOST", requires = "apex_redirect")]
+    apex_host: Option<String>,
+    /// The absolute https URL served as the apex redirect, without appending the request path.
+    #[arg(long, env = "CAUDRA_RELAY_APEX_REDIRECT", requires = "apex_host")]
+    apex_redirect: Option<String>,
     /// The SQLite registry file.
     #[arg(long, env = "CAUDRA_RELAY_DB")]
     db: PathBuf,
@@ -145,13 +166,33 @@ struct RelayArgs {
     /// PEM file, created on first start.
     #[arg(long, env = "CAUDRA_RELAY_IDENTITY")]
     identity: Option<PathBuf>,
-    /// A Cloudflare API token that may edit DNS in the zone. Only a local issuer takes one.
+    /// The DNS host that holds the relay host and the device zone. Only a local issuer reads
+    /// it.
+    #[arg(long, env = "CAUDRA_RELAY_DNS_PROVIDER", value_enum, default_value_t = DnsHost::Cloudflare)]
+    dns_provider: DnsHost,
+    /// A Cloudflare API token that may edit DNS in the zone. Only a local issuer on Cloudflare
+    /// takes one.
     #[arg(long, env = "CAUDRA_RELAY_CLOUDFLARE_TOKEN", hide_env_values = true)]
     cloudflare_token: Option<String>,
     /// The Cloudflare zone that holds the relay host and the device zone. Only a local issuer
-    /// takes one.
+    /// on Cloudflare takes one.
     #[arg(long, env = "CAUDRA_RELAY_CLOUDFLARE_ZONE_ID")]
     cloudflare_zone_id: Option<String>,
+    /// A Porkbun API key with DNS access to the domain. Only a local issuer on Porkbun takes
+    /// one.
+    #[arg(long, env = "CAUDRA_RELAY_PORKBUN_API_KEY", hide_env_values = true)]
+    porkbun_api_key: Option<String>,
+    /// The secret of the Porkbun API key.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_PORKBUN_SECRET_API_KEY",
+        hide_env_values = true
+    )]
+    porkbun_secret_api_key: Option<String>,
+    /// The registered domain that holds the relay host and the device zone, which Porkbun's
+    /// API addresses records by.
+    #[arg(long, env = "CAUDRA_RELAY_DNS_ZONE", default_value = DEFAULT_DNS_ZONE)]
+    dns_zone: String,
     /// Addresses the TLS router listens on.
     #[arg(long, default_values = ["0.0.0.0:443", "[::]:443"])]
     listen: Vec<SocketAddr>,
@@ -263,12 +304,29 @@ struct IssuerArgs {
     /// Contact address for the ACME account.
     #[arg(long, env = "CAUDRA_ISSUER_ACME_CONTACT")]
     acme_contact: Option<String>,
+    /// The DNS host that holds the device zone.
+    #[arg(long, env = "CAUDRA_ISSUER_DNS_PROVIDER", value_enum, default_value_t = DnsHost::Cloudflare)]
+    dns_provider: DnsHost,
     /// A Cloudflare API token that may edit DNS in the device zone.
     #[arg(long, env = "CAUDRA_ISSUER_CLOUDFLARE_TOKEN", hide_env_values = true)]
-    cloudflare_token: String,
+    cloudflare_token: Option<String>,
     /// The Cloudflare zone that holds the device zone.
     #[arg(long, env = "CAUDRA_ISSUER_CLOUDFLARE_ZONE_ID")]
-    cloudflare_zone_id: String,
+    cloudflare_zone_id: Option<String>,
+    /// A Porkbun API key with DNS access to the domain.
+    #[arg(long, env = "CAUDRA_ISSUER_PORKBUN_API_KEY", hide_env_values = true)]
+    porkbun_api_key: Option<String>,
+    /// The secret of the Porkbun API key.
+    #[arg(
+        long,
+        env = "CAUDRA_ISSUER_PORKBUN_SECRET_API_KEY",
+        hide_env_values = true
+    )]
+    porkbun_secret_api_key: Option<String>,
+    /// The registered domain that holds the device zone, which Porkbun's API addresses records
+    /// by.
+    #[arg(long, env = "CAUDRA_ISSUER_DNS_ZONE", default_value = DEFAULT_DNS_ZONE)]
+    dns_zone: String,
     /// Address of the Prometheus `/metrics` and `/healthz` listener.
     #[arg(long, default_value = "127.0.0.1:9091")]
     metrics: SocketAddr,
@@ -320,10 +378,7 @@ struct RevokeArgs {
 
 /// How the relay reaches its device authority, once its flags agree.
 enum Mode {
-    Local {
-        cloudflare_token: String,
-        cloudflare_zone_id: String,
-    },
+    Local(ZoneAccess),
     Remote {
         url: Url,
         pin: CertPin,
@@ -332,28 +387,27 @@ enum Mode {
 }
 
 impl RelayArgs {
-    /// A local issuer needs the Cloudflare token, and a relay with a remote issuer refuses one,
-    /// so the token never reaches its host.
+    /// A local issuer needs its DNS provider's credentials, and a relay with a remote issuer
+    /// refuses any, so they never reach its host.
     fn mode(&self) -> Result<Mode> {
+        let dns = DnsFlags {
+            provider: self.dns_provider,
+            env_prefix: RELAY_ENV,
+            cloudflare_token: self.cloudflare_token.as_deref(),
+            cloudflare_zone_id: self.cloudflare_zone_id.as_deref(),
+            porkbun_api_key: self.porkbun_api_key.as_deref(),
+            porkbun_secret_api_key: self.porkbun_secret_api_key.as_deref(),
+            domain: &self.dns_zone,
+        };
         match self.issuer.clone() {
             IssuerTarget::Local => {
-                let (Some(cloudflare_token), Some(cloudflare_zone_id)) = (
-                    self.cloudflare_token.clone(),
-                    self.cloudflare_zone_id.clone(),
-                ) else {
-                    bail!(
-                        "a local issuer needs --cloudflare-token (CAUDRA_RELAY_CLOUDFLARE_TOKEN) and --cloudflare-zone-id (CAUDRA_RELAY_CLOUDFLARE_ZONE_ID)"
-                    );
-                };
-                Ok(Mode::Local {
-                    cloudflare_token,
-                    cloudflare_zone_id,
-                })
+                check_device_zone(self.dns_provider, &self.device_zone, &self.dns_zone)?;
+                Ok(Mode::Local(dns.access()?))
             }
             IssuerTarget::Remote(url) => {
-                if self.cloudflare_token.is_some() || self.cloudflare_zone_id.is_some() {
+                if dns.any_set() {
                     bail!(
-                        "a relay with a remote issuer holds no Cloudflare token: remove CAUDRA_RELAY_CLOUDFLARE_TOKEN and CAUDRA_RELAY_CLOUDFLARE_ZONE_ID, which only the issuer needs"
+                        "a relay with a remote issuer holds no DNS credentials: remove CAUDRA_RELAY_CLOUDFLARE_TOKEN, CAUDRA_RELAY_CLOUDFLARE_ZONE_ID, CAUDRA_RELAY_PORKBUN_API_KEY and CAUDRA_RELAY_PORKBUN_SECRET_API_KEY, which only the issuer needs"
                     );
                 }
                 let Some(pin) = self.issuer_cert_sha256 else {
@@ -409,15 +463,16 @@ fn default_relay_host() -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER)),
-        )
-        .init();
     let cli = Cli::parse_with_default(env::args_os()).unwrap_or_else(|error| error.exit());
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER)),
+    );
     match cli.command {
+        Command::Dns { .. } => logs.with_writer(io::stderr).without_time().init(),
+        _ => logs.json().init(),
+    }
+    match cli.command {
+        Command::Dns { command } => zone_command::run(command, HTTP_TIMEOUT).await,
         Command::Relay(args) => run_relay(*args).await,
         Command::Issuer {
             command: IssuerCommand::Serve(args),
@@ -429,33 +484,48 @@ async fn main() -> Result<()> {
 }
 
 async fn run_relay(args: RelayArgs) -> Result<()> {
+    let mut config = RelayConfig::new(args.relay_host.clone(), args.device_zone.clone());
+    config.check_hosts()?;
+    config.set_apex(args.apex_host.as_deref(), args.apex_redirect.as_deref())?;
     let mode = args.mode()?;
+    let account = args.acme_account();
+    account.ensure_key().wrap_err_with(|| {
+        format!(
+            "creating the ACME account key {}",
+            account.key_file.display()
+        )
+    })?;
     let registry = Registry::open(&args.db)
         .wrap_err_with(|| format!("opening the registry {}", args.db.display()))?;
     let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
-    let mut config = RelayConfig::new(args.relay_host.clone(), args.device_zone.clone());
     config.limits = args.limits();
     config.drain = Duration::from_secs(args.drain_secs);
     config.inactive_after = Duration::from_secs(args.inactive_days * SECS_PER_DAY);
     let shutdown = shutdown_signal()?;
+    let challenges = Arc::new(AlpnChallenges::default());
+    let own = OwnCertificate {
+        issuer: AcmeIssuer::spawn(
+            account,
+            Solver::TlsAlpn(Arc::clone(&challenges)),
+            http.clone(),
+        ),
+        challenges,
+    };
     let relay = match mode {
-        Mode::Local {
-            cloudflare_token,
-            cloudflare_zone_id,
-        } => {
-            let dns = Arc::new(CloudflareDns::new(
+        Mode::Local(access) => {
+            let dns = Arc::new(ChallengeDns::new(
+                access.connect(http.clone()),
                 http.clone(),
-                cloudflare_token,
-                cloudflare_zone_id,
-                Some(args.relay_host.clone()),
                 args.device_zone.clone(),
             ));
             let issuer = AcmeIssuer::spawn(
                 args.acme_account(),
                 Solver::Dns(Challenges::new(dns, registry.clone())),
-                http,
+                http.clone(),
             );
-            Relay::start_local(config, registry, issuer).await?
+            let authority =
+                Authority::start(AuthorityConfig::from(&config), registry.clone(), issuer).await?;
+            Relay::start(config, registry, DeviceAuthority::Local(authority), own).await?
         }
         Mode::Remote { url, pin, identity } => {
             let identity = Identity::load_or_create(&identity, RELAY_IDENTITY_NAME)
@@ -466,15 +536,6 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
                 );
             }
             let remote = RemoteIssuer::new(url, &identity, pin)?;
-            let challenges = Arc::new(AlpnChallenges::default());
-            let own = OwnCertificate {
-                issuer: AcmeIssuer::spawn(
-                    args.acme_account(),
-                    Solver::TlsAlpn(Arc::clone(&challenges)),
-                    http,
-                ),
-                challenges: Some(challenges),
-            };
             Relay::start(config, registry, DeviceAuthority::Remote(remote), own).await?
         }
     };
@@ -498,16 +559,25 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
 }
 
 async fn run_issuer(args: IssuerArgs) -> Result<()> {
+    check_device_zone(args.dns_provider, &args.device_zone, &args.dns_zone)?;
+    let access = DnsFlags {
+        provider: args.dns_provider,
+        env_prefix: ISSUER_ENV,
+        cloudflare_token: args.cloudflare_token.as_deref(),
+        cloudflare_zone_id: args.cloudflare_zone_id.as_deref(),
+        porkbun_api_key: args.porkbun_api_key.as_deref(),
+        porkbun_secret_api_key: args.porkbun_secret_api_key.as_deref(),
+        domain: &args.dns_zone,
+    }
+    .access()?;
     let identity = Identity::load_or_create(&args.identity, ISSUER_IDENTITY_NAME)
         .wrap_err_with(|| format!("loading the issuer identity {}", args.identity.display()))?;
     let registry = Registry::open(&args.db)
         .wrap_err_with(|| format!("opening the registry {}", args.db.display()))?;
     let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
-    let dns = Arc::new(CloudflareDns::new(
+    let dns = Arc::new(ChallengeDns::new(
+        access.connect(http.clone()),
         http.clone(),
-        args.cloudflare_token,
-        args.cloudflare_zone_id,
-        None,
         args.device_zone.clone(),
     ));
     let issuer = AcmeIssuer::spawn(
@@ -650,6 +720,7 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>> {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
     use test_case::test_case;
 
     use super::{Cli, Command, IssuerCommand, Mode};
@@ -668,6 +739,31 @@ mod tests {
         "token",
         "--cloudflare-zone-id",
         "zone",
+    ];
+    const PORKBUN: [&str; 4] = [
+        "--porkbun-api-key",
+        "pk1_key",
+        "--porkbun-secret-api-key",
+        "sk1_secret",
+    ];
+    const DNS_PROVIDER: &str = "--dns-provider";
+    const PORKBUN_PROVIDER: &str = "porkbun";
+    const DNS: &str = "dns";
+    const PLAN: &str = "plan";
+    const APPLY: &str = "apply";
+    const PLAN_FLAG: &str = "--plan";
+    const PLAN_DIGEST: &str = "0123456789abcdef0123456789abcdef";
+    const CREDENTIAL_SUFFIXES: [&str; 2] = ["-token", "-api-key"];
+    /// A Cloudflare token and the two Porkbun keys, for the relay, the issuer and `dns plan`
+    /// and `dns apply`.
+    const CREDENTIAL_FLAGS: usize = 3 * 4;
+    const DNS_REQUIRED: [&str; 6] = [
+        "--relay-ipv4",
+        "192.0.2.1",
+        "--relay-ipv6",
+        "2001:db8::1",
+        "--acme-account-url",
+        "https://acme-v02.api.letsencrypt.org/acme/acct/1",
     ];
     const REMOTE: [&str; 6] = [
         "--issuer",
@@ -697,6 +793,17 @@ mod tests {
     const PLACEHOLDER_PIN: &str = "REPLACE_WITH_RELAY_CERT_SHA256";
     const ZERO: &str = "0";
     const ONE: &str = "1";
+    const APEX_HOST: &str = "caudra.net";
+    const APEX_REDIRECT: &str = "https://caudra.ai/";
+
+    #[test_case(&[], true ; "neither")]
+    #[test_case(&["--apex-host", APEX_HOST, "--apex-redirect", APEX_REDIRECT], true ; "both")]
+    #[test_case(&["--apex-host", APEX_HOST], false ; "host_only")]
+    #[test_case(&["--apex-redirect", APEX_REDIRECT], false ; "redirect_only")]
+    fn apex_flags_require_each_other(flags: &[&str], valid: bool) {
+        let result = parse(RELAY_REQUIRED.into_iter().chain(flags.iter().copied()));
+        assert_eq!(result.is_ok(), valid);
+    }
 
     fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> clap::error::Result<Cli> {
         Cli::parse_with_default([PROGRAM].into_iter().chain(args))
@@ -705,7 +812,7 @@ mod tests {
     fn relay_mode(cli: Cli) -> color_eyre::Result<Mode> {
         match cli.command {
             Command::Relay(args) => args.mode(),
-            Command::Issuer { .. } => panic!("expected the relay"),
+            Command::Issuer { .. } | Command::Dns { .. } => panic!("expected the relay"),
         }
     }
 
@@ -738,17 +845,70 @@ mod tests {
         assert!(matches!(relay_mode(cli).unwrap(), Mode::Local { .. }));
     }
 
-    #[test]
-    fn a_local_issuer_needs_the_cloudflare_token() {
-        assert!(relay_mode(parse(RELAY_REQUIRED).unwrap()).is_err());
+    #[test_case(&[], false ; "no_credentials")]
+    #[test_case(&CLOUDFLARE, true ; "cloudflare")]
+    #[test_case(&PORKBUN, false ; "porkbun_keys_for_cloudflare")]
+    #[test_case(&[DNS_PROVIDER, PORKBUN_PROVIDER], false ; "porkbun_without_keys")]
+    #[test_case(&[DNS_PROVIDER, PORKBUN_PROVIDER, PORKBUN[0], PORKBUN[1], PORKBUN[2], PORKBUN[3]], true ; "porkbun")]
+    fn a_local_issuer_needs_its_dns_providers_credentials(dns: &[&str], accepted: bool) {
+        let cli = parse(RELAY_REQUIRED.into_iter().chain(dns.iter().copied())).unwrap();
+        assert_eq!(relay_mode(cli).is_ok(), accepted);
+    }
+
+    #[test_case(&[], true ; "none")]
+    #[test_case(&CLOUDFLARE, false ; "cloudflare")]
+    #[test_case(&PORKBUN, false ; "porkbun")]
+    fn a_remote_issuer_takes_no_dns_credentials(dns: &[&str], accepted: bool) {
+        let cli = parse(
+            RELAY_REQUIRED
+                .into_iter()
+                .chain(REMOTE)
+                .chain(dns.iter().copied()),
+        )
+        .unwrap();
+        let mode = relay_mode(cli);
+        assert_eq!(mode.is_ok(), accepted);
+        assert!(mode.is_err() || matches!(mode, Ok(Mode::Remote { .. })));
+    }
+
+    #[test_case(&[PLAN] ; "plan")]
+    #[test_case(&[APPLY, PLAN_FLAG, PLAN_DIGEST] ; "apply")]
+    fn dns_is_a_command_of_its_own(action: &[&str]) {
+        let cli = parse(
+            [DNS]
+                .into_iter()
+                .chain(action.iter().copied())
+                .chain(DNS_REQUIRED),
+        )
+        .unwrap();
+        assert!(matches!(cli.command, Command::Dns { .. }));
     }
 
     #[test]
-    fn a_remote_issuer_takes_no_cloudflare_token() {
-        let remote = parse(RELAY_REQUIRED.into_iter().chain(REMOTE)).unwrap();
-        assert!(matches!(relay_mode(remote).unwrap(), Mode::Remote { .. }));
-        let with_token = parse(RELAY_REQUIRED.into_iter().chain(REMOTE).chain(CLOUDFLARE)).unwrap();
-        assert!(relay_mode(with_token).is_err());
+    fn apply_needs_the_reviewed_plan() {
+        assert!(parse([DNS, APPLY].into_iter().chain(DNS_REQUIRED)).is_err());
+    }
+
+    /// Every flag that takes a credential hides the value its environment variable holds, so
+    /// `--help` never shows it.
+    #[test]
+    fn help_never_shows_a_credential_from_the_environment() {
+        let mut pending = vec![Cli::command()];
+        let mut credentials = 0;
+        while let Some(command) = pending.pop() {
+            for arg in command.get_arguments() {
+                let long = arg.get_long().unwrap_or_default();
+                if CREDENTIAL_SUFFIXES
+                    .iter()
+                    .any(|suffix| long.ends_with(suffix))
+                {
+                    credentials += 1;
+                    assert!(arg.is_hide_env_values_set(), "--{long} shows its value");
+                }
+            }
+            pending.extend(command.get_subcommands().cloned());
+        }
+        assert_eq!(credentials, CREDENTIAL_FLAGS);
     }
 
     #[test_case(2 ; "pin")]

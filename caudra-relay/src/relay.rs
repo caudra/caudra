@@ -10,8 +10,19 @@ use std::{
     time::Duration,
 };
 
-use axum::{Extension, Router, http::StatusCode, routing::get};
-use caudra_connect::{ConnectError, api::PATH_HEALTH, wire::StreamOpen};
+use axum::{
+    Extension, Router,
+    http::{
+        HeaderValue, StatusCode,
+        header::{LOCATION, STRICT_TRANSPORT_SECURITY},
+    },
+    routing::get,
+};
+use caudra_connect::{
+    ConnectError,
+    api::{PATH_HEALTH, RenewalWindow},
+    wire::StreamOpen,
+};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -31,8 +42,7 @@ use tracing::{info, warn};
 
 use crate::{
     api::{self, ClientAddr},
-    authority::{Authority, AuthorityConfig},
-    certificates::{Issued, issue, key_and_csr},
+    certificates::{Issued, issue},
     config::RelayConfig,
     forward::{DeviceAuthority, IssuerLink, Unreachable},
     issuer::{IssueError, Issuer},
@@ -41,7 +51,10 @@ use crate::{
     sni::{ClientHello, read_client_hello},
     splice::{Traffic, splice},
     throttle::{ClientKey, RateLimit, Slot, Slots},
-    tls::{ALPN_ACME_TLS, AlpnChallenges, CertificateSlot, certified_key, server_config},
+    tls::{
+        ALPN_ACME_TLS, AlpnChallenges, CertificateSlot, certificate_names_match, certified_key,
+        key_and_csr, server_config,
+    },
     tunnels::{Route, Tunnels},
     unix_now,
 };
@@ -71,6 +84,8 @@ const CERTIFICATE_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
 const PATH_METRICS: &str = "/metrics";
 const HEALTHY: &str = "ok";
 const NO_CERTIFICATE: &str = "waiting for the relay certificate";
+pub(crate) const APEX_HSTS: &str = "max-age=63072000; includeSubDomains; preload";
+const CERTIFICATE_NAMES_MISMATCH: &str = "the issued certificate does not name exactly its host";
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -120,12 +135,12 @@ pub(crate) struct Shared {
     pub closing: CancellationToken,
 }
 
-/// Who issues the relay host's own certificate. With `challenges`, the issuer validates the
-/// relay host over TLS-ALPN-01, so the listener accepts the CA's `acme-tls/1` handshakes
-/// before the relay holds a certificate, and nothing else.
+/// Who issues the certificates of the relay host and the apex host, each of its own, which a
+/// CA validates over TLS-ALPN-01: the listener presents `challenges` to its `acme-tls/1`
+/// handshakes.
 pub struct OwnCertificate {
     pub issuer: Arc<dyn Issuer>,
-    pub challenges: Option<Arc<AlpnChallenges>>,
+    pub challenges: Arc<AlpnChallenges>,
 }
 
 pub struct Relay {
@@ -134,58 +149,30 @@ pub struct Relay {
     api: Router,
     listening: watch::Sender<bool>,
     background: JoinSet<()>,
-    /// Accepts before the relay holds its certificate, for TLS-ALPN-01 validation.
-    bootstrap: bool,
 }
 
 impl Relay {
-    /// A single-host relay: `issuer` orders device certificates and the relay's own, and the
-    /// authority runs in process over the same registry.
-    pub async fn start_local(
-        config: RelayConfig,
-        registry: Registry,
-        issuer: Arc<dyn Issuer>,
-    ) -> Result<Self, RelayError> {
-        let authority = Authority::start(
-            AuthorityConfig::from(&config),
-            registry.clone(),
-            Arc::clone(&issuer),
-        )
-        .await?;
-        let own = OwnCertificate {
-            issuer,
-            challenges: None,
-        };
-        Self::start(config, registry, DeviceAuthority::Local(authority), own).await
-    }
-
-    /// Loads the relay host's certificate from the registry and starts obtaining or renewing
-    /// it in the background, retrying while the CA is unreachable, and mirroring the devices
-    /// `authority` binds. Needs nothing but the registry to return.
+    /// Loads the relay host's certificate, and the apex host's when one is configured, from the
+    /// registry and starts obtaining or renewing each in the background, retrying while the CA
+    /// is unreachable, and mirroring the devices `authority` binds. Needs nothing but the
+    /// registry to return.
     pub async fn start(
         config: RelayConfig,
         registry: Registry,
         authority: DeviceAuthority,
         own: OwnCertificate,
     ) -> Result<Self, RelayError> {
-        let bootstrap = own.challenges.is_some();
-        let slot = Arc::new(CertificateSlot::new(own.challenges.unwrap_or_default()));
-        let stored = registry
-            .relay_certificate(config.relay_host.clone())
-            .await?
-            .filter(|stored| stored.issued.not_after > unix_now());
-        let current = stored.and_then(|stored| {
-            match certified_key(&stored.issued.chain_pem, &stored.key_pkcs8) {
-                Ok(key) => {
-                    slot.replace(key);
-                    Some(stored.issued)
-                }
-                Err(error) => {
-                    warn!(%error, "the stored relay certificate does not load, obtaining another");
-                    None
-                }
+        let slot = Arc::new(CertificateSlot::new(own.challenges));
+        let relay_host = config.relay_host.clone();
+        let current = load_certificate(&registry, &slot, &relay_host).await?;
+        let apex = match config.apex() {
+            Some((host, _)) => {
+                let host = host.to_owned();
+                let current = load_certificate(&registry, &slot, &host).await?;
+                Some((host, current))
             }
-        });
+            None => None,
+        };
         let acceptor = TlsAcceptor::from(Arc::new(server_config(Arc::clone(&slot))?));
         let limits = &config.limits;
         let shared = Arc::new(Shared {
@@ -210,12 +197,22 @@ impl Relay {
             closing: CancellationToken::new(),
         });
         let mut background = JoinSet::new();
-        background.spawn(maintain_relay_certificate(
+        background.spawn(maintain_certificate(
             Arc::clone(&shared),
-            own.issuer,
-            slot,
+            Arc::clone(&own.issuer),
+            Arc::clone(&slot),
+            relay_host,
             current,
         ));
+        if let Some((host, current)) = apex {
+            background.spawn(maintain_certificate(
+                Arc::clone(&shared),
+                own.issuer,
+                slot,
+                host,
+                current,
+            ));
+        }
         background.spawn(keep_mirror(Arc::clone(&shared)));
         background.spawn(sweep_buckets(Arc::clone(&shared)));
         if let Some(authority) = shared.link.local() {
@@ -227,7 +224,6 @@ impl Relay {
             acceptor,
             listening: watch::channel(false).0,
             background,
-            bootstrap,
         })
     }
 
@@ -269,30 +265,21 @@ impl Relay {
         self.listening.subscribe()
     }
 
-    /// Starts accepting once the relay holds its certificate, or at once to answer
-    /// TLS-ALPN-01 validation, serves until `shutdown` resolves, then stops accepting and waits
-    /// up to the configured drain for open streams and orders before closing what is left.
+    /// Accepts at once, so a CA can validate the relay's hosts over TLS-ALPN-01 before it holds
+    /// their certificates, serves until `shutdown` resolves, then stops accepting and waits up
+    /// to the configured drain for open streams and orders before closing what is left.
     pub async fn serve(mut self, listeners: Vec<TcpListener>, shutdown: impl Future<Output = ()>) {
-        let mut shutdown = pin!(shutdown);
-        let mut ready = self.shared.ready.subscribe();
         let mut accepting = JoinSet::new();
-        let ready_first = self.bootstrap
-            || tokio::select! {
-                ready = ready.wait_for(|ready| *ready) => ready.is_ok(),
-                () = shutdown.as_mut() => false,
-            };
-        if ready_first {
-            for listener in listeners {
-                accepting.spawn(accept(
-                    Arc::clone(&self.shared),
-                    listener,
-                    self.acceptor.clone(),
-                    self.api.clone(),
-                ));
-            }
-            self.listening.send_replace(true);
-            shutdown.await;
+        for listener in listeners {
+            accepting.spawn(accept(
+                Arc::clone(&self.shared),
+                listener,
+                self.acceptor.clone(),
+                self.api.clone(),
+            ));
         }
+        self.listening.send_replace(true);
+        shutdown.await;
         let shared = &self.shared;
         info!(
             open = shared.tasks.len(),
@@ -321,25 +308,68 @@ impl Relay {
     }
 }
 
-async fn obtain_relay_certificate(
+/// The stored certificate for `host` while it is valid, put in `slot`. One that names other
+/// hosts too, as a relay that once ordered one certificate for several hosts stored, is served
+/// until its replacement is issued, which is due at once.
+async fn load_certificate(
+    registry: &Registry,
+    slot: &CertificateSlot,
+    host: &str,
+) -> Result<Option<Issued>, RelayError> {
+    let Some(stored) = registry.relay_certificate(host.to_owned()).await? else {
+        return Ok(None);
+    };
+    if stored.issued.not_after <= unix_now() {
+        return Ok(None);
+    }
+    match certified_key(&stored.issued.chain_pem, &stored.key_pkcs8) {
+        Ok(key) => slot.replace(host, key),
+        Err(error) => {
+            warn!(host, %error, "the stored certificate does not load, obtaining another");
+            return Ok(None);
+        }
+    }
+    let mut issued = stored.issued;
+    if !certificate_names_match(&issued.chain_pem, &[host.to_owned()]) {
+        info!(
+            host,
+            "the stored certificate names other hosts too, replacing it"
+        );
+        let now = unix_now();
+        issued.renewal = RenewalWindow {
+            start: now,
+            end: now,
+        };
+    }
+    Ok(Some(issued))
+}
+
+async fn obtain_certificate(
     issuer: &dyn Issuer,
     host: &str,
     replaces: Option<&str>,
 ) -> Result<RelayCertificate, IssueError> {
-    let (key_pkcs8, csr) = key_and_csr(host)?;
+    let names = vec![host.to_owned()];
+    let (key_pkcs8, csr) = key_and_csr(names.clone())?;
     let issued = issue(issuer, host, &csr, replaces).await?;
+    if !certificate_names_match(&issued.chain_pem, &names) {
+        return Err(IssueError::Refused(CERTIFICATE_NAMES_MISMATCH.into()));
+    }
     Ok(RelayCertificate { key_pkcs8, issued })
 }
 
-/// Obtains the relay certificate when there is none and renews it in its window, retrying
-/// with backoff while the CA fails.
-async fn maintain_relay_certificate(
+/// Obtains `host`'s certificate when there is none and renews it in its window, retrying with
+/// backoff while the CA fails. The certificate in `slot` stays until its replacement is
+/// issued. Only the relay host's certificate makes the relay ready.
+async fn maintain_certificate(
     shared: Arc<Shared>,
     issuer: Arc<dyn Issuer>,
     slot: Arc<CertificateSlot>,
+    host: String,
     mut current: Option<Issued>,
 ) {
-    let host = shared.config.relay_host.as_str();
+    let host = host.as_str();
+    let relay = host == shared.config.relay_host;
     let mut retry = CERTIFICATE_RETRY_FIRST;
     loop {
         if let Some(issued) = &current {
@@ -352,7 +382,7 @@ async fn maintain_relay_certificate(
             .filter(|issued| issued.not_after > unix_now())
             .map(|issued| issued.cert_id.as_str());
         let obtained = async {
-            let certificate = obtain_relay_certificate(issuer.as_ref(), host, replaces).await?;
+            let certificate = obtain_certificate(issuer.as_ref(), host, replaces).await?;
             let key = certified_key(&certificate.issued.chain_pem, &certificate.key_pkcs8)?;
             shared
                 .registry
@@ -362,19 +392,21 @@ async fn maintain_relay_certificate(
         };
         match obtained.await {
             Ok((issued, key)) => {
-                slot.replace(key);
-                shared.ready.send_replace(true);
+                slot.replace(host, key);
+                if relay {
+                    shared.ready.send_replace(true);
+                }
                 info!(
                     host,
                     cert_id = issued.cert_id,
                     replaced = replaces,
-                    "obtained the relay certificate"
+                    "obtained the certificate"
                 );
                 current = Some(issued);
                 retry = CERTIFICATE_RETRY_FIRST;
             }
             Err(error) => {
-                warn!(host, %error, retry_secs = retry.as_secs(), "obtaining the relay certificate failed");
+                warn!(host, %error, retry_secs = retry.as_secs(), "obtaining the certificate failed");
                 sleep(retry).await;
                 retry = (retry * 2).min(CERTIFICATE_RETRY_LAST);
             }
@@ -583,6 +615,30 @@ async fn route(
     if sni == shared.config.relay_host {
         return serve_api(shared, Replay::new(hello, stream), acceptor, api).await;
     }
+    if let Some((host, redirect)) = shared.config.apex()
+        && sni == host
+    {
+        let redirect = redirect.clone();
+        let apex = Router::new().fallback(move || {
+            let redirect = redirect.clone();
+            async move {
+                (
+                    StatusCode::MOVED_PERMANENTLY,
+                    [
+                        (LOCATION, redirect),
+                        (
+                            STRICT_TRANSPORT_SECURITY,
+                            HeaderValue::from_static(APEX_HSTS),
+                        ),
+                    ],
+                )
+            }
+        });
+        return match serve_api(shared, Replay::new(hello, stream), acceptor, apex).await {
+            Outcome::Api => Outcome::Apex,
+            outcome => outcome,
+        };
+    }
     if !*shared.ready.borrow() {
         return Outcome::Offline;
     }
@@ -729,5 +785,219 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Replay<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::Ipv4Addr, sync::Arc};
+
+    use async_trait::async_trait;
+    use caudra_connect::api::RenewalWindow;
+    use rustls::{
+        ClientConfig, RootCertStore,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    };
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::watch,
+    };
+    use tokio_rustls::TlsConnector;
+    use tokio_util::sync::CancellationToken;
+
+    use super::obtain_certificate;
+    use crate::{
+        Registry, RelayConfig,
+        certificates::issue,
+        issuer::{IssueError, Issuer, Revoker},
+        registry::RelayCertificate,
+        testing::{FakeDns, LocalIssuer, TEST_DEVICE_ZONE, TEST_RELAY_HOST, local_relay},
+        tls::{certificate_names_match, crypto_provider, key_and_csr},
+        unix_now,
+    };
+
+    const APEX_HOST: &str = "caudra.test";
+    const APEX_REDIRECT: &str = "https://caudra.ai/";
+    const DB_FILE: &str = "relay.db";
+    const APEX_REFUSED: &str = "the CA cannot validate the apex host";
+
+    fn config(apex: bool) -> RelayConfig {
+        let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
+        if apex {
+            config
+                .set_apex(Some(APEX_HOST), Some(APEX_REDIRECT))
+                .unwrap();
+        }
+        config
+    }
+
+    /// Signs through a [`LocalIssuer`], except that it refuses every order for the apex host,
+    /// as a CA whose TLS-ALPN-01 validation of the apex fails does. Counts the orders.
+    struct ApexFails {
+        inner: Arc<LocalIssuer>,
+        orders: watch::Sender<u64>,
+    }
+
+    #[async_trait]
+    impl Issuer for ApexFails {
+        async fn order(
+            &self,
+            domain: &str,
+            csr_der: &[u8],
+            replaces: Option<&str>,
+        ) -> Result<String, IssueError> {
+            self.orders.send_modify(|orders| *orders += 1);
+            match domain {
+                APEX_HOST => Err(IssueError::Refused(APEX_REFUSED.into())),
+                _ => self.inner.order(domain, csr_der, replaces).await,
+            }
+        }
+
+        async fn renewal_window(&self, cert_id: &str) -> Result<Option<RenewalWindow>, IssueError> {
+            self.inner.renewal_window(cert_id).await
+        }
+    }
+
+    #[async_trait]
+    impl Revoker for ApexFails {
+        async fn revoke(&self, leaf_der: &[u8]) -> Result<(), IssueError> {
+            self.inner.revoke(leaf_der).await
+        }
+    }
+
+    /// Stores a certificate for `names` under the first, due for renewal with `renew`.
+    async fn store(
+        registry: &Registry,
+        issuer: &dyn Issuer,
+        names: &[&str],
+        renew: bool,
+    ) -> String {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let (key_pkcs8, csr) = key_and_csr(names.clone()).unwrap();
+        let mut issued = issue(issuer, &names[0], &csr, None).await.unwrap();
+        if renew {
+            let now = unix_now();
+            issued.renewal = RenewalWindow {
+                start: now,
+                end: now,
+            };
+        }
+        let cert_id = issued.cert_id.clone();
+        registry
+            .store_relay_certificate(names[0].clone(), RelayCertificate { key_pkcs8, issued })
+            .await
+            .unwrap();
+        cert_id
+    }
+
+    /// Whether a client that trusts `root_pem` completes a handshake with `host` at `port`.
+    async fn handshake(port: u16, root_pem: &str, host: &str) -> bool {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(root_pem.as_bytes()).unwrap())
+            .unwrap();
+        let client = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from(host.to_owned()).unwrap(), tcp)
+            .await
+            .is_ok()
+    }
+
+    #[test_case(true ; "apex_added_while_its_validation_fails")]
+    #[test_case(false ; "apex_removed")]
+    #[tokio::test]
+    async fn the_apex_never_touches_the_relay_certificate(apex: bool) {
+        let directory = TempDir::new().unwrap();
+        let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
+        let local = Arc::new(LocalIssuer::new(Arc::new(FakeDns::default())).unwrap());
+        let relay_cert = store(&registry, local.as_ref(), &[TEST_RELAY_HOST], false).await;
+        if !apex {
+            store(&registry, local.as_ref(), &[APEX_HOST], false).await;
+        }
+        let issuer = Arc::new(ApexFails {
+            inner: Arc::clone(&local),
+            orders: watch::channel(0).0,
+        });
+        let mut orders = issuer.orders.subscribe();
+        let relay = local_relay(config(apex), registry.clone(), issuer.clone())
+            .await
+            .unwrap();
+        let ready = relay.shared().ready.subscribe();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut listening = relay.listening();
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(relay.serve(vec![listener], stop.clone().cancelled_owned()));
+        listening.wait_for(|listening| *listening).await.unwrap();
+        if apex {
+            orders.wait_for(|orders| *orders > 0).await.unwrap();
+        }
+
+        assert!(*ready.borrow());
+        assert!(handshake(port, local.root_pem(), TEST_RELAY_HOST).await);
+        assert!(!handshake(port, local.root_pem(), APEX_HOST).await);
+        let stored = registry
+            .relay_certificate(TEST_RELAY_HOST.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.issued.cert_id, relay_cert);
+        assert_eq!(*orders.borrow(), u64::from(apex));
+        stop.cancel();
+        serving.await.unwrap();
+    }
+
+    #[test_case(&[TEST_RELAY_HOST], true ; "renewal_due")]
+    #[test_case(&[TEST_RELAY_HOST, APEX_HOST], false ; "names_another_host")]
+    #[tokio::test]
+    async fn a_stored_certificate_is_served_until_its_replacement_is_issued(
+        names: &[&str],
+        renew: bool,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let registry = Registry::open(&directory.path().join(DB_FILE)).unwrap();
+        let issuer = Arc::new(LocalIssuer::new(Arc::new(FakeDns::default())).unwrap());
+        let old_id = store(&registry, issuer.as_ref(), names, renew).await;
+        issuer.orders().hold();
+        let relay = local_relay(config(false), registry.clone(), issuer.clone())
+            .await
+            .unwrap();
+        let mut ready = relay.shared().ready.subscribe();
+
+        issuer.orders().arrived().await;
+        assert!(*ready.borrow_and_update());
+        issuer.orders().release();
+        ready.changed().await.unwrap();
+
+        let replaced = registry
+            .relay_certificate(TEST_RELAY_HOST.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(replaced.issued.cert_id, old_id);
+        assert!(certificate_names_match(
+            &replaced.issued.chain_pem,
+            &[TEST_RELAY_HOST.to_owned()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_issued_certificate_names_exactly_its_host() {
+        let issuer = LocalIssuer::new(Arc::new(FakeDns::default())).unwrap();
+        let certificate = obtain_certificate(&issuer, APEX_HOST, None).await.unwrap();
+        assert!(certificate.issued.not_after > unix_now());
+        assert!(certificate_names_match(
+            &certificate.issued.chain_pem,
+            &[APEX_HOST.to_owned()]
+        ));
     }
 }
