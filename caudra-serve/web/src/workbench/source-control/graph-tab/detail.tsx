@@ -16,12 +16,15 @@ import { changesetFiles, type Changeset, type FileCommands } from "../graph/acti
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
 import { OriginChip, type OriginTarget } from "../graph/origin"
+import { SessionLines } from "../graph/session-marks"
+import type { BranchSession } from "../graph/sessions"
 import { Badge, ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"
 import type { GraphItem } from "../graph/use-graph"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
 /** What a parent past a shallow clone's edge reads, in place of a link. */
 export const NOT_CLONED = "(not in this shallow clone)"
+export const ACTIVE_SESSIONS = "Active sessions"
 /** A changed-file row's `gap-1`, in pixels. */
 const FILE_GAP = 4
 /** Where a changed-file row's indent starts, which with `FILE_GAP` puts the first chevron 12px in. */
@@ -69,10 +72,12 @@ type DetailPaneProps = {
   view: (id: string) => void
   /** The selected commit's page on the code host, when it has one. */
   webUrl: string | null
+  /** The sessions at work on the selected commit's branches. */
+  sessions: readonly BranchSession[]
 }
 
 /** The selected commit: its message, author, date, hash, parents, refs and files. */
-export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl }: DetailPaneProps) {
+export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl, sessions }: DetailPaneProps) {
   if (!item) return <p className="wb-empty">Select a commit to see its details.</p>
   const { commit, row } = item
   const header = (title: string) => <div className="flex h-8 shrink-0 items-center gap-1 border-b pr-1 pl-3">
@@ -118,6 +123,7 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
           <dd className="flex flex-wrap items-center gap-1"><Parents parents={commit.parents} boundary={commit.boundary} verb="Select" go={select} /></dd>
         </>}
         <OriginRow origin={item.origin} />
+        <SessionsRow sessions={sessions} />
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
       {webUrl && <OpenOnHostButton url={webUrl} />}
@@ -131,6 +137,14 @@ export function OriginRow({ origin }: { origin?: OriginTarget }) {
   return origin && <>
     <dt className="text-muted-foreground">Session</dt>
     <dd className="flex min-w-0"><OriginChip origin={origin} labelled /></dd>
+  </>
+}
+
+/** The sessions at work on a commit's branches, as a row of its details. */
+export function SessionsRow({ sessions }: { sessions: readonly BranchSession[] }) {
+  return sessions.length > 0 && <>
+    <dt className="text-muted-foreground">{ACTIVE_SESSIONS}</dt>
+    <dd className="min-w-0"><SessionLines sessions={sessions} /></dd>
   </>
 }
 

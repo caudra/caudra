@@ -16,6 +16,7 @@ import { BranchPicker, type BranchChoice } from "./branch-picker"
 import { ChangeList } from "./change-list"
 import { CommitBox } from "./commit-box"
 import { CHANGES_VIEW, useFileView } from "./file-view"
+import { WorktreeActivity } from "./graph/session-marks"
 import { commitBlocker, commitLabel, primaryCommit, syncState, type CommitMode } from "./model"
 import { Action, GitOutputPanel, Section } from "./parts"
 import { MoreMenu, SyncButton } from "./toolbar"
@@ -84,6 +85,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
           <Button variant="ghost" size="xs" className="min-w-0 justify-start rounded-sm font-normal" aria-label={`Branch ${branch ?? "detached HEAD"}, switch branch`} disabled={!!git.running} onClick={() => setPicking(true)}>
             <GitBranchIcon /><span className="truncate">{branch ?? "Detached HEAD"}</span>
           </Button>
+          <WorktreeActivity worktree={worktree} />
           <span className="flex-1" />
           {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
           <SyncButton sync={sync} git={git} actions={actions} remotes={refs?.remote_names ?? []} confirm={setDialog} />

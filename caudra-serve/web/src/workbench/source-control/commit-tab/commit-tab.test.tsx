@@ -11,12 +11,13 @@ import { rubberBand } from "@/lib/edge-swipe"
 import { SELF_NODE } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
+import { ATTENTION_LABELS } from "@/sessions/organization"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, tap, type At, type Finger } from "@/test/touch"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "../../schema"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
-import { NOT_CLONED } from "../graph-tab/detail"
+import { ACTIVE_SESSIONS, NOT_CLONED } from "../graph-tab/detail"
 import CommitTab from "."
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -139,6 +140,25 @@ test("the header shows the message, author, date, hash, parents, refs and totals
 
   const text = header().textContent
   for (const part of [SUBJECT, BODY, "Ada", "<ada@example.invalid>", ID, PARENT.slice(0, 7), "main", "v1", "2 files changed", "+3", "−1", "Open on example.com"]) expect(text).toContain(part)
+})
+
+test("the header lists the sessions at work on the commit's branches, and a click opens one in a tab of its own", async () => {
+  const { store } = await mount()
+  expect(header().textContent).not.toContain(ACTIVE_SESSIONS)
+  const session = { id: "s1", cwd: "/repo/src", title: "Fix the login flow", name: "s1" }
+  const open = mock((_session: object, _placement?: unknown) => {})
+  await act(async () => store.setState({
+    projectTree: [{ id: "p", root: "/repo", name: "repo", worktrees: [{ id: "w1", root: "/repo", branch: "main", main: true, sessions: [] }], sessions: [] }],
+    known: { [session.id]: session },
+    statuses: { [session.id]: { session: session.id, state: "working", holder: "server", subagents: [], more: 0 } },
+    open,
+  }))
+
+  expect(header().textContent).toContain(ACTIVE_SESSIONS)
+  const line = [...header().querySelectorAll<HTMLButtonElement>("button")].find(element => element.textContent?.startsWith(session.title))!
+  expect(line.textContent).toContain(ATTENTION_LABELS.working)
+  await act(async () => line.click())
+  expect(open.mock.calls).toEqual([[session, "tab"]])
 })
 
 test("each file's diff is read once it nears the view, and a folded file shows none", async () => {

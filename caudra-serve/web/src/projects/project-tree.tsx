@@ -30,13 +30,13 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
 import { baseName } from "@/lib/paths"
-import { NO_PROJECTS, PLACE_SEPARATOR, placeOf, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "@/projects/jump"
 import { FolderPicker } from "@/projects/folder-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "@/projects/remove-project"
+import { usePlaceActivity } from "@/projects/use-place-activity"
 import { useLeaveSession } from "@/router"
 import { ActivityMark } from "@/sessions/activity-mark"
-import { activity } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
 import { worktreeRefOf } from "@/workbench/use-worktree"
 import {
@@ -91,23 +91,8 @@ export function usePick(): (group: SessionGroup | null) => void {
   }
 }
 
-/** What the sessions placed at `row` itself do, among the sessions a list
- * showed. A project's row leaves out its worktrees, which list under it. */
 function RowActivity({ row }: { row: { root: string; node?: NodeId } }) {
-  const shown = useApp(
-    useShallow((state) => {
-      const projects = projectsOf(state, nodeOf(row)) ?? []
-      const ids = new Set([...Object.keys(state.statuses), ...Object.keys(state.unseenSessions)])
-      return activity(
-        state,
-        [...ids].filter((id) => {
-          const session = Object.hasOwn(state.known, id) ? state.known[id]! : null
-          return session !== null && nodeOf(session) === nodeOf(row) && placeOf(session.cwd, projects)?.root === row.root
-        })
-      )
-    })
-  )
-  return <ActivityMark activity={shown} />
+  return <ActivityMark activity={usePlaceActivity(row)} />
 }
 
 function RowAction({

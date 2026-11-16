@@ -136,7 +136,7 @@ test("an open change request shows after its head commit's labels and opens its 
   expect(openCenterTab.mock.calls).toEqual([[{ kind: "change-request", host: HOST, repo: REPO, number: REQUEST.number }, { focus: true }]])
 })
 
-test("the sessions at work in a branch's checkout mark its commit in their sidebar state, and a click opens one in a tab of its own", async () => {
+test("the sessions at work in a branch's checkout mark its commit in their sidebar state, the branch row sums up its own checkout's, and a click opens one in a tab of its own", async () => {
   const tree = (id: string, root: string, branch: string) => ({ id, root, branch, main: id === "w1", sessions: [] })
   const session = (id: string, cwd: string) => ({ id, cwd, title: `Session ${id}`, name: id })
   const known = { working: session("working", "/repo/src"), done: session("done", "/wt/feature"), idle: session("idle", "/repo") }
@@ -154,6 +154,8 @@ test("the sessions at work in a branch's checkout mark its commit in their sideb
   const marks = (name: string) => [...row(name).querySelectorAll<HTMLButtonElement>('[data-testid="graph-session"]')]
   expect(marks(MERGE).map(mark => mark.dataset.attention)).toEqual(["working"])
   expect(marks(FEATURE_WORK).map(mark => mark.title)).toEqual(["Session done\nDone"])
+  const branchRow = document.querySelector('[aria-label="Branch main, switch branch"]')!.parentElement!
+  expect(branchRow.querySelector<HTMLElement>('[data-testid="activity"]')?.dataset.attention).toBe("working")
   await act(async () => marks(MERGE)[0]!.click())
   expect(open.mock.calls).toEqual([[known.working, "tab"]])
 })
