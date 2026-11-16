@@ -9,6 +9,7 @@ import { QUEUE_LANES_FEATURE, TASK_QUEUE_FEATURE, type PlanChoice, type QueuedDe
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
+import type { AskDraft } from "@/chat/question"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
@@ -119,6 +120,13 @@ export interface ChatState {
   stop: (sessionId: string) => void
   setOption: (sessionId: string, configId: string, value: string) => Promise<void>
   answer: (requestId: RequestId, answer: AskAnswer) => void
+  /** What the person holds on each session's open asks, by `askDraftKey`. */
+  askDrafts: Record<string, Record<string, AskDraft>>
+  /** Changes what the person holds on an ask the session shows. */
+  editAsk: (sessionId: string, key: string, change: Partial<AskDraft>) => void
+  /** Stops what asked: the child `asker`, or else the session's run, and
+   * moves the ask's note to the composer. */
+  stopFromAsk: (sessionId: string, requestId: RequestId, asker: string | null) => void
   /** Reopens the session the route names, once the server is reachable. */
   resume: () => void
   /** Opens the session the server closed for a worktree removal again,
@@ -328,6 +336,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (ready(sessionId) !== null) await runtime.request((request) => ({ type: "ChangedOption", request, sessionId, configId, value }))
       },
       answer: (requestId, answer) => dispatch({ type: "AnsweredAsk", requestId, answer }),
+      editAsk: (sessionId, key, change) => dispatch({ type: "EditedAsk", sessionId, key, change }),
+      stopFromAsk: (sessionId, requestId, asker) => {
+        dispatch({ type: "StoppedFromAsk", sessionId, requestId, asker })
+        if (asker !== null) get().stopChild(sessionId, asker, "subagent").catch((error: unknown) => set({ chatError: runtime.shown(error) }))
+      },
       resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read() }),
       reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
       openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),

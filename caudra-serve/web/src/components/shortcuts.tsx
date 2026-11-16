@@ -6,6 +6,7 @@ import { activeTab, shownSessions } from "@/center/model"
 import { NEW_FILE } from "@/center/new-tab-items"
 import { NEW_PICKER_TITLE, NewTabPicker } from "@/center/new-tab-picker"
 import { useChatActions, useTabBindings } from "@/center/tab-menu"
+import { ASK_KEYS } from "@/chat/attention"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
 import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
@@ -70,7 +71,7 @@ const NewSession = lazy(() => import("@/sessions/new-session"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
-/** What the keyboard does in a text field or on a focused sidebar row, beside the shell's keys. */
+/** What the keyboard does in a text field, on a focused sidebar row, or on a question, beside the shell's keys. */
 const FIELD_KEYS = [
   ["Delete the word before the cursor", DELETE_WORD_KEY],
   ["Move between sessions", "↑ / ↓ / home / end"],
@@ -78,6 +79,10 @@ const FIELD_KEYS = [
   ["Archive focused session", ARCHIVE_KEY],
   ["Select sessions to archive together", "shift or mod click"],
   ["Reorder focused pin", "alt+shift+↑ / ↓"],
+  ["Answer a question later, or show the next deferred one", ASK_KEYS.later.label.toLowerCase()],
+  ["Write a note on the focused question", ASK_KEYS.note.label.toLowerCase()],
+  ["Stop the agent that asked the focused question", ASK_KEYS.stop.label.toLowerCase()],
+  ["Dismiss the focused question, or put deferred ones aside", ASK_KEYS.dismiss.label.toLowerCase()],
 ]
 
 /** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */

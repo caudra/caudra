@@ -13,7 +13,7 @@ import type {
 } from "@agentclientprotocol/sdk"
 
 import type { RequestRefusalKind } from "@/acp/connection"
-import type { AskedQuestion, QuestionSource } from "@/acp/controls"
+import type { AskedQuestion, QuestionDelivery, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
@@ -163,6 +163,9 @@ type AskBody =
       source: QuestionSource | null
       subagentId: string | null
       replaced?: boolean
+      /** The `question` call that asked, the same when the form comes back deferred. */
+      callId?: string
+      delivery?: QuestionDelivery
     }
 
 export interface QueuedGuidance {

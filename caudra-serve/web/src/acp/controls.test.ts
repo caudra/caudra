@@ -4,8 +4,10 @@ import {
   CANCEL_IDLE_TEXT,
   CANCEL_NOT_ISSUED_TEXT,
   CANCEL_STALE_TEXT,
+  DEFERRED_ANSWER,
   NO_RUNTIME,
   QUESTION_DECLINED_REPLY,
+  QUESTION_DEFERRED_REPLY,
   QUESTION_DISMISSED_REPLY,
   QUEUE_EDITING_TEXT,
   QUEUE_REFUSAL_TEXTS,
@@ -82,6 +84,8 @@ const SESSION_NATIVE_QUESTION = {
   subagentId: null,
 }
 const TASK = "task-1"
+const CALL = "call-question-1"
+const REPLY_NOTE = "use the staging cluster"
 const TASK_GUIDANCE_CHANGED = {
   sessionId: SESSION,
   taskId: TASK,
@@ -209,11 +213,36 @@ test("a native question parses as the owner sends it", () => {
   expect(parsed.question.source?.server).toBe("shell")
 })
 
-test.each([
-  [null, QUESTION_DISMISSED_REPLY],
-  [[["Yes"], []], '[["Yes"],[]]'],
-])("answers %p reply %p", (answers, reply) => {
-  expect(questionReply(answers)).toEqual({ reply })
+test("a native question carries its call and how the agent waits for it", () => {
+  const deferred = { kind: "deferred" as const, task_id: TASK, docked: false }
+  const parsed = nativeQuestionSchema.parse({ ...SESSION_NATIVE_QUESTION, question: { ...SESSION_NATIVE_QUESTION.question, call_id: CALL, delivery: deferred } })
+
+  expect(parsed.question.call_id).toBe(CALL)
+  expect(parsed.question.delivery).toEqual(deferred)
+})
+
+test("a delivery this page does not know reads as none, and the question still parses", () => {
+  const parsed = nativeQuestionSchema.parse({ ...SESSION_NATIVE_QUESTION, question: { ...SESSION_NATIVE_QUESTION.question, delivery: { kind: "someday" } } })
+
+  expect(parsed.question.delivery).toBeUndefined()
+  expect(parsed.question.questions).toHaveLength(2)
+})
+
+/** The shapes `QuestionReply::encode` in caudra-agent/src/types.rs writes,
+ * as its `answers_with_a_note` and `a_dismissal_with_a_note` cases pin them. */
+test.each<[string[][] | null, string, string]>([
+  [null, "", QUESTION_DISMISSED_REPLY],
+  [[["Yes"], []], "", '[["Yes"],[]]'],
+  [[["Yes"], []], "   ", '[["Yes"],[]]'],
+  [[["Yes"]], REPLY_NOTE, `{"answers":[["Yes"]],"note":"${REPLY_NOTE}"}`],
+  [null, REPLY_NOTE, `{"answers":null,"note":"${REPLY_NOTE}"}`],
+  [null, ` ${REPLY_NOTE}\n`, `{"answers":null,"note":"${REPLY_NOTE}"}`],
+])("answers %p with note %p reply %p", (answers, note, reply) => {
+  expect(questionReply(answers, note)).toEqual({ reply })
+})
+
+test("putting a form off replies the deferral", () => {
+  expect(DEFERRED_ANSWER).toEqual({ reply: QUESTION_DEFERRED_REPLY })
 })
 
 test.each([

@@ -1,17 +1,25 @@
 import { ChevronLeftIcon, ChevronRightIcon, HandIcon, MessageCircleQuestionIcon } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import { caudraMeta } from "@/acp/meta"
+import type { AskSeat } from "@/chat/ask-actions"
 import { AskCard, type Answer } from "@/chat/ask-card"
-import { ASKED_BY, askedBy, chosen, firstControl, onAttend } from "@/chat/attention"
-import { splitChildSession } from "@/chat/children/session"
+import { asideText, DEFERRED_QUESTION, SHOW_ASIDE } from "@/chat/ask-words"
+import { actionButton, askAction, ASKED_BY, askedBy, chosen, firstControl, onAttend, type AskAction } from "@/chat/attention"
+import { askingChild } from "@/chat/children/session"
 import { askerName } from "@/chat/children/standing"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
+import { askDraftKey, isDeferred } from "@/chat/question"
 import type { Ask, RequestId, Subagent, Transcript } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import "@/chat/attention-seat.css"
+import { keyContext } from "@/lib/keybindings"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { useApp } from "@/store"
+import { onMac } from "@/terminal/clipboard"
+
+const MAC = onMac()
 
 export const SEAT_LABEL = "Waiting for you"
 export const APPROVAL_NEEDED = "Approval needed"
@@ -27,10 +35,8 @@ export function askPosition(index: number, total: number): string {
  * asked it, the one a question names, or the one the call a permission is
  * about names, on the page or in the ask's own copy of the call. A nested
  * child's ask at the call that started it shows in its delegator's. */
-function askingChild(ask: Ask, items: Transcript["entities"]): string | null {
-  if (ask.childSessionId !== undefined) return splitChildSession(ask.childSessionId)?.subagentId ?? null
-  if (ask.kind === "question") return ask.subagentId
-  if (ask.kind !== "permission") return null
+function conversationOf(ask: Ask, items: Transcript["entities"]): string | null {
+  if (ask.kind !== "permission" || ask.childSessionId !== undefined) return askingChild(ask)
   const asked = items[toolKey(ask.toolCall.toolCallId)]
   return asked?.type === "tool" ? asked.call.subagentId : caudraMeta(ask.toolCall._meta).subagentId
 }
@@ -45,13 +51,15 @@ function askAt(asks: readonly Ask[], requestId: RequestId | undefined, callId: s
  * was typed into one survives stepping away; the composer is never touched.
  * A digit picks a choice only while focus is inside the seat. */
 export function AttentionSeat({
-  asks,
+  sessionId,
+  asks: open,
   subagents,
   items,
   answer,
   openChild,
   shownChild = null,
 }: {
+  sessionId: string
   asks: readonly Ask[]
   subagents: readonly Subagent[]
   items: Transcript["entities"]
@@ -63,12 +71,40 @@ export function AttentionSeat({
 }) {
   const seat = useRef<HTMLElement>(null)
   const [picked, setPicked] = useState<RequestId | null>(null)
+  const drafts = useApp((state) => state.askDrafts[sessionId])
+  const editAsk = useApp((state) => state.editAsk)
+  const active = useApp((state) => state.activeSessionId === sessionId)
+  const aside = (ask: Ask) => drafts?.[askDraftKey(ask)]?.aside === true
+  const asks = useMemo(() => open.filter((ask) => drafts?.[askDraftKey(ask)]?.aside !== true), [open, drafts])
+  const waiting = open.length - asks.length
+  const setAside = (ask: Ask, on: boolean) => editAsk(sessionId, askDraftKey(ask), { aside: on })
+  const showAside = () => open.filter(aside).forEach((each) => setAside(each, false))
+  const deferred = open.filter(isDeferred)
   const index = Math.max(0, asks.findIndex((ask) => ask.requestId === picked))
+  const ask = asks[index] as Ask | undefined
+  const following = ask === undefined ? -1 : deferred.indexOf(ask)
+  const next = following < 0 || deferred.length < 2 ? null : () => {
+    const target = deferred[(following + 1) % deferred.length]
+    if (aside(target)) setAside(target, false)
+    setPicked(target.requestId)
+  }
+  const askSeat: AskSeat = { sessionId, next, putAside: () => deferred.forEach((each) => setAside(each, true)) }
+  const press = (action: AskAction | null): boolean => {
+    const shown = seat.current?.querySelector<HTMLElement>("[data-shown=true]")
+    const button = shown && action !== null ? actionButton(shown, action) : null
+    button?.click()
+    return button != null
+  }
+  const pressed = useRef(press)
+  pressed.current = press
   useEffect(
     () =>
       onAttend((requestId, callId) => {
-        const at = askAt(asks, requestId, callId)
-        if (at >= 0) setPicked(asks[at].requestId)
+        const at = askAt(open, requestId, callId)
+        if (at >= 0) {
+          if (aside(open[at])) setAside(open[at], false)
+          setPicked(open[at].requestId)
+        }
         requestAnimationFrame(() => {
           const shown = seat.current?.querySelector<HTMLElement>("[data-shown=true]")
           if (!shown) return
@@ -76,11 +112,21 @@ export function AttentionSeat({
           moveKeyboardTo(firstControl(shown))
         })
       }),
-    [asks]
+    [open, drafts]
   )
-  if (asks.length === 0) return null
-  const ask = asks[index]
-  const child = askingChild(ask, items)
+  useEffect(() => {
+    if (!active || ask === undefined) return
+    const handle = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || seat.current?.contains(event.target as Node)) return
+      const context = keyContext(event.target, true)
+      if (context.terminal || context.dialog) return
+      if (pressed.current(askAction(event, false, MAC))) event.preventDefault()
+    }
+    window.addEventListener("keydown", handle)
+    return () => window.removeEventListener("keydown", handle)
+  }, [active, ask?.requestId])
+  if (ask === undefined) return waiting === 0 ? null : <Waiting count={waiting} show={showAside} />
+  const child = conversationOf(ask, items)
   const asker = askerName(subagents, ask) ?? (child === null ? null : (subagents.find((subagent) => subagent.id === child)?.label ?? null))
   const conversation = child !== null && child !== shownChild && subagents.some((subagent) => subagent.id === child && subagent.childSessionId !== undefined)
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
@@ -93,6 +139,10 @@ export function AttentionSeat({
       data-testid="attention-seat"
       onKeyDown={(event) => {
         const shown = seat.current?.querySelector<HTMLElement>("[data-shown=true]")
+        if (press(askAction(event.nativeEvent, shown?.contains(event.target as Node) ?? false, MAC))) {
+          event.preventDefault()
+          return
+        }
         const choice = shown ? chosen(shown, event) : null
         if (choice === null) return
         event.preventDefault()
@@ -101,7 +151,7 @@ export function AttentionSeat({
     >
       <header className="attention-head">
         <Icon aria-hidden />
-        <span className="attention-state font-medium">{ask.kind === "permission" ? APPROVAL_NEEDED : QUESTION}</span>
+        <span className="attention-state font-medium">{ask.kind === "permission" ? APPROVAL_NEEDED : isDeferred(ask) ? DEFERRED_QUESTION : QUESTION}</span>
         {asker !== null && (
           <span className="attention-asker" title={askedBy(asker)}>
             <span className="attention-asker-by">{ASKED_BY} </span>
@@ -127,9 +177,22 @@ export function AttentionSeat({
       </header>
       {asks.map((each, at) => (
         <div key={String(each.requestId)} hidden={at !== index} data-shown={at === index}>
-          <AskCard ask={each} answer={answer} />
+          <AskCard ask={each} answer={answer} seat={askSeat} />
         </div>
       ))}
+      {waiting > 0 && <Waiting count={waiting} show={showAside} />}
     </section>
+  )
+}
+
+/** The questions put aside, which wait off the seat until shown. */
+function Waiting({ count, show }: { count: number; show: () => void }) {
+  return (
+    <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status" data-testid="asks-aside">
+      {asideText(count)}
+      <Button type="button" variant="link" size="xs" className="pointer-coarse:min-h-11" onClick={show}>
+        {SHOW_ASIDE}
+      </Button>
+    </p>
   )
 }

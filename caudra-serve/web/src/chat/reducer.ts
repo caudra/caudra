@@ -6,6 +6,7 @@ import { executionOf, isOpen } from "@/chat/calls"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
+import { isDeferred } from "@/chat/question"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
@@ -394,9 +395,9 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.turn = null
       for (const ask of session.asks) {
         const item = draft.entities[`ask:${ask.requestId}`]
-        if (item?.type === "ask") put(draft, { ...item, settled: true })
+        if (item?.type === "ask" && !isDeferred(ask)) put(draft, { ...item, settled: true })
       }
-      session.asks = []
+      session.asks = session.asks.filter(isDeferred)
       const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
       unsettle(draft, (subagentId) => subagentId === null || !working.has(subagentId))
       if (event.error !== null) notice(draft, event.error, "error")

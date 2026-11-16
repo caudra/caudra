@@ -1,7 +1,7 @@
 import type { SubagentReport, SubagentState } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter, stopped, type Prefill } from "@/chat/prefill"
-import type { ChatEvent, ChatSession, ChildBackground, ChildTier, Subagent } from "@/chat/types"
+import type { Ask, ChatEvent, ChatSession, ChildBackground, ChildTier, Subagent } from "@/chat/types"
 import { parentInvocation, type Task, type TranscriptPage } from "@/orchestration/model"
 
 import {
@@ -45,6 +45,13 @@ export function taskEndWord(status: string): string | null {
 export function splitChildSession(sessionId: string): { parent: string; subagentId: string } | null {
   const slash = sessionId.indexOf("/")
   return slash <= 0 || slash === sessionId.length - 1 ? null : { parent: sessionId.slice(0, slash), subagentId: sessionId.slice(slash + 1) }
+}
+
+/** The child a question or form came from: the one whose session asked it,
+ * or the one a question names; null for the session's own. */
+export function askingChild(ask: Ask): string | null {
+  if (ask.childSessionId !== undefined) return splitChildSession(ask.childSessionId)?.subagentId ?? null
+  return ask.kind === "question" ? ask.subagentId : null
 }
 
 /** The session of the child `subagentId` of `session`: the one its row names, else `<parent>/<subagentId>`. */

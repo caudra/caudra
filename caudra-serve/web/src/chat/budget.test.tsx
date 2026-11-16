@@ -13,11 +13,12 @@ import { BoundedText } from "@/chat/show-more"
 import { Diff, ToolContent } from "@/chat/tool-content"
 import { ToolView } from "@/chat/tools/row"
 import type { ToolCallState } from "@/chat/types"
+import { LONE_SEAT, seated } from "@/test/seat"
 import { runAt } from "@/test/transcript"
 
 const SHOW_MORE = 'data-testid="show-more"'
 /** A page of markup around the shown text: headers, classes, the button. */
-const MARKUP_SLACK = 4 * 1024
+const MARKUP_SLACK = 6 * 1024
 const HUGE_BYTES = 8 * 1024 * 1024
 /** A write as big as an agent may send, of two-character lines. */
 const HUGE_WRITE_LINES = 25 * 1024 * 1024
@@ -317,7 +318,7 @@ describe("an ask's budget", () => {
     const fields = fieldsOf(schema)
 
     const markup = renderToStaticMarkup(
-      <FormCard ask={{ kind: "form", requestId: 1, message: huge, schema }} answer={() => undefined} />
+      seated(<FormCard ask={{ kind: "form", requestId: 1, message: huge, schema }} answer={() => undefined} seat={LONE_SEAT} />)
     )
 
     expect(markup.length).toBeLessThan(2 * SHOWN_CHARS + 3 * SUMMARY_CHARS + 2 * MARKUP_SLACK)
@@ -337,7 +338,7 @@ describe("an ask's budget", () => {
     const fields = fieldsOf(schema)
 
     const markup = renderToStaticMarkup(
-      <FormCard ask={{ kind: "form", requestId: 1, message: "Pick", schema }} answer={() => undefined} />
+      seated(<FormCard ask={{ kind: "form", requestId: 1, message: "Pick", schema }} answer={() => undefined} seat={LONE_SEAT} />)
     )
 
     expect(markup.length).toBeLessThan(SUMMARY_CHARS + MARKUP_SLACK)

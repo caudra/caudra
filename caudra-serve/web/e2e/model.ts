@@ -198,6 +198,21 @@ export const TASK_QUEUE_AGENT_REPLY = "The slow reader has the agent's guidance.
 /** Where a spec posts `{ [slot]: value }`, which tool arguments then carry in place of `slot`; null clears it. */
 export const SLOTS_PATH = "/slots"
 export const TASK_ID_SLOT = "{{taskId}}"
+export const ASK_REGION = {
+  question: "Which region should the deploy use?",
+  header: "Region",
+  options: [{ label: "eu", description: "Europe" }, { label: "us", description: "United States" }],
+}
+export const ASK_RELEASE = {
+  question: "What should the release be called?",
+  header: "Release",
+  options: [{ label: "Aurora", description: "" }, { label: "Borealis", description: "" }],
+}
+export const ASK_ANSWER_PROMPT = "Ask which region to deploy to, then wait for the answer."
+export const ASK_ANSWER_REPLY = "The deploy region is settled."
+export const ASK_LATER_PROMPT = "Ask which region to deploy to, and carry on if it waits."
+export const ASK_LATER_REPLY = "The deploy goes on while the region question waits."
+export const ASK_KEYS_PROMPT = "Ask which region and which release name, one after the other."
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -325,6 +340,17 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "task_control", arguments: { action: "guide", task_id: TASK_ID_SLOT, message: TASK_QUEUE_AGENT_GUIDANCE } } },
     { text: TASK_QUEUE_AGENT_REPLY },
   ] },
+  { prompt: ASK_ANSWER_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: ASK_ANSWER_REPLY }] },
+  { prompt: ASK_LATER_PROMPT, turns: [
+    { tool: { name: "question", arguments: { questions: [ASK_REGION] } } },
+    { tool: { name: "question", arguments: { questions: [ASK_RELEASE], background: true } } },
+    { text: ASK_LATER_REPLY },
+  ] },
+  { prompt: ASK_KEYS_PROMPT, turns: [
+    { tool: { name: "question", arguments: { questions: [ASK_REGION] } } },
+    { tool: { name: "question", arguments: { questions: [ASK_RELEASE] } } },
+    { text: ASK_LATER_REPLY },
+  ] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [
@@ -381,7 +407,15 @@ export function scriptedModel(record: (entry: unknown) => void) {
         turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }
         retried.add(prompt)
       }
-      record({ path: url.pathname, promptIndex, completedTools, turn, streamed: body.stream, userMessages: body.messages.filter((message) => message.role === "user") })
+      record({
+        path: url.pathname,
+        promptIndex,
+        completedTools,
+        turn,
+        streamed: body.stream,
+        userMessages: body.messages.filter((message) => message.role === "user"),
+        toolResults: body.messages.filter((message) => message.role === "tool").map(text),
+      })
       if (!body.stream) return Response.json({ id: "scripted", object: "chat.completion", model: "scripted", choices: [{ index: 0, message: { role: "assistant", content: turn.text ?? "" }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
       const encoder = new TextEncoder()
       const stream = new ReadableStream<Uint8Array>({

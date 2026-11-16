@@ -328,6 +328,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
           source: question.source ?? null,
           subagentId: subagentId ?? null,
           replaced: isReplaced(_meta),
+          ...(question.call_id === undefined ? {} : { callId: question.call_id }),
+          ...(question.delivery === undefined ? {} : { delivery: question.delivery }),
         },
         signal
       )

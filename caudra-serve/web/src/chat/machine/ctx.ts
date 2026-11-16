@@ -1,7 +1,8 @@
 import { childReads, reduceChildren } from "@/chat/children/session"
 import { cardKind, placeVendorCards } from "@/chat/children/vendor/links"
 import { reduce } from "@/chat/reducer"
-import type { ChatEvent, ChatSession } from "@/chat/types"
+import { askDraftKey, isDeferred, type AskDraft } from "@/chat/question"
+import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
 import type { Effect } from "@/chat/machine/effects"
 import type { Failure } from "@/chat/machine/messages"
 import { NO_NODE_CHAT, type ChatConnection, type ChatModel, type EventList, type NodeChat, type World } from "@/chat/machine/model"
@@ -101,8 +102,36 @@ export function supports(ctx: Ctx, sessionId: string, feature: string): boolean 
   return sessionFeatures({ serverFeatures, sessionControls, nodeChats: ctx.m.nodeChats, sessions: ctx.m.sessions }, sessionId).includes(feature)
 }
 
+export function putDraft(ctx: Ctx, sessionId: string, key: string, draft: AskDraft | null) {
+  const drafts = ctx.m.askDrafts[sessionId] ?? {}
+  ctx.m.askDrafts = { ...ctx.m.askDrafts, [sessionId]: draft === null ? without(drafts, key) : { ...drafts, [key]: draft } }
+}
+
+/** The asks still open in `sessionId`, oldest first. */
+export function openAsks(m: Pick<ChatModel, "pendingAsks">, sessionId: string): Ask[] {
+  return Object.values(m.pendingAsks).flatMap((open) => (open.sessionId === sessionId ? [open.ask] : []))
+}
+
+/** Drops the drafts no open ask holds. At a turn's end, as in the terminal,
+ * the oldest question put off comes back from aside where none shows, since
+ * the agent may now wait on its answer. */
+function tidyDrafts(ctx: Ctx, sessionId: string, turnEnded: boolean) {
+  const drafts = ctx.m.askDrafts[sessionId]
+  if (drafts === undefined) return
+  const open = openAsks(ctx.m, sessionId)
+  const held = new Set(open.map(askDraftKey))
+  const kept = Object.fromEntries(Object.entries(drafts).filter(([key]) => held.has(key)))
+  if (Object.keys(kept).length !== Object.keys(drafts).length) ctx.m.askDrafts = { ...ctx.m.askDrafts, [sessionId]: kept }
+  const deferred = open.filter(isDeferred)
+  const aside = (ask: Ask) => kept[askDraftKey(ask)]?.aside === true
+  if (!turnEnded || deferred.length === 0 || !deferred.every(aside)) return
+  const oldest = askDraftKey(deferred[0]!)
+  putDraft(ctx, sessionId, oldest, { ...kept[oldest]!, aside: false })
+}
+
 export function enqueue(ctx: Ctx, sessionId: string, event: ChatEvent) {
   if (event.type === "turn-ended") ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
+  if (event.type === "turn-ended" || event.type === "reset") tidyDrafts(ctx, sessionId, event.type === "turn-ended")
   ctx.m.queued = { sessionId, event, next: ctx.m.queued }
   ctx.urgent ||= URGENT.has(event.type)
 }

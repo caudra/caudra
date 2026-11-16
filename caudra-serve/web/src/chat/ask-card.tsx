@@ -2,6 +2,8 @@ import type { EnumOption, PermissionOptionKind } from "@agentclientprotocol/sdk"
 import { useMemo, useState, type FormEvent, type ReactNode } from "react"
 
 import type { AskAnswer } from "@/acp/connection"
+import { AskFooter, type AskSeat } from "@/chat/ask-actions"
+import { DISMISS, DISMISS_HINT, SKIP, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
 import { choiceKey } from "@/chat/attention"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
@@ -20,8 +22,6 @@ export type Answer = (requestId: RequestId, answer: AskAnswer) => void
 
 const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
 const SUBMIT = "Answer"
-const DECLINE = "Skip"
-const DISMISS = "Dismiss"
 const INPUT_LABEL = "Input"
 const UNTITLED_ASK = "Allow this tool call?"
 
@@ -206,10 +206,11 @@ function FieldRow({ field, error, children }: { field: Field; error: string | un
 /** A form the agent or an MCP server asks the user to fill, sent back with
  * each value typed as its schema says once every field checks out. One that
  * stands in for a form too long to show can only be declined. */
-export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
+export function FormCard({ ask, answer, seat }: { ask: FormAsk; answer: Answer; seat: AskSeat }) {
   const [fields] = useState(() => fieldsOf(ask.schema))
   const [drafts, setDrafts] = useState<Drafts>(() => draftsOf(fields))
   const [errors, setErrors] = useState(byField<string>)
+  const dismiss = { label: DISMISS, tip: TIP_DISMISS, hint: DISMISS_HINT, run: () => answer(ask.requestId, { action: "cancel" }) }
   const submit = (event: FormEvent) => {
     event.preventDefault()
     const checked = submission(fields, drafts)
@@ -241,29 +242,29 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
             </FieldRow>
           ))}
         </CardContent>
-        <CardFooter className="flex gap-2">
+        <AskFooter ask={ask} seat={seat} later={null} dismiss={dismiss} note={null}>
           {!ask.replaced && (
             <Button type="submit" size="sm">
               {SUBMIT}
             </Button>
           )}
-          <Button type="button" size="sm" variant="outline" onClick={() => answer(ask.requestId, { action: "decline" })}>
-            {DECLINE}
+          <Button type="button" size="sm" variant="outline" title={TIP_SKIP} onClick={() => answer(ask.requestId, { action: "decline" })}>
+            {SKIP}
           </Button>
-        </CardFooter>
+        </AskFooter>
       </form>
     </Card>
   )
 }
 
 /** A question the agent waits on: a tool to allow, or a form to fill. */
-export function AskCard({ ask, answer }: { ask: Ask; answer: Answer }) {
+export function AskCard({ ask, answer, seat }: { ask: Ask; answer: Answer; seat: AskSeat }) {
   switch (ask.kind) {
     case "permission":
       return <PermissionCard ask={ask} answer={answer} />
     case "form":
-      return <FormCard ask={ask} answer={answer} />
+      return <FormCard ask={ask} answer={answer} seat={seat} />
     case "question":
-      return <QuestionCard ask={ask} answer={answer} />
+      return <QuestionCard ask={ask} answer={answer} seat={seat} />
   }
 }

@@ -281,7 +281,7 @@ function Session({ session }: { session: ChatSession }) {
   const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
     <fieldset disabled={!writable} className="contents">
-      <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
+      <AttentionSeat sessionId={session.id} asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
     </fieldset>
   )
   const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} />

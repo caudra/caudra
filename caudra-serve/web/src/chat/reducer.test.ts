@@ -29,6 +29,31 @@ test("a refused answer reopens the pending card and shows why until its native a
   expect(settled.entities[`ask:${REQUEST}`]).toMatchObject({ settled: true })
 })
 
+test("a turn's end closes the asks it waited on, and a question put off waits on past it", () => {
+  const blocking: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [] }
+  const deferred: Ask = {
+    kind: "question",
+    requestId: REQUEST + 1,
+    nativeId: "q",
+    message: "",
+    questions: [],
+    source: null,
+    subagentId: null,
+    delivery: { kind: "deferred", task_id: "question", docked: false },
+  }
+
+  const ended = reduce(emptySession(SESSION, DIR), [
+    { type: "turn-started", promptId: PROMPT },
+    { type: "ask", ask: blocking },
+    { type: "ask", ask: deferred },
+    { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null },
+  ])
+
+  expect(ended.asks).toEqual([deferred])
+  expect(ended.entities[`ask:${REQUEST}`]).toMatchObject({ settled: true })
+  expect(ended.entities[`ask:${REQUEST + 1}`]).toMatchObject({ settled: false })
+})
+
 test("prompt image and document metadata survives replay without changing row identity", () => {
   const events = mediaPrompt.map(update => ({ type: "update" as const, update: update as SessionUpdate }))
   const first = reduce(emptySession(SESSION, DIR), events)
