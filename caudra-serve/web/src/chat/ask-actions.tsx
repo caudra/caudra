@@ -153,6 +153,7 @@ export function AskFooter({
               action="note"
               tip={TIP_NOTE}
               variant="ghost"
+              aria-label={noteLabel(note.draft)}
               aria-expanded={note.draft.noting}
               aria-controls={note.id}
               onClick={(event) => {
@@ -162,19 +163,19 @@ export function AskFooter({
               data-testid="ask-note-toggle"
             >
               <NotebookPenIcon aria-hidden />
-              {noteLabel(note.draft)}
+              <span className="ask-action-label">{noteLabel(note.draft)}</span>
             </KeyedButton>
           )}
           {about !== null && (
-            <KeyedButton action="about" tip={TIP_ASK_ABOUT} onClick={about} variant="ghost" data-testid="ask-about">
+            <KeyedButton action="about" tip={TIP_ASK_ABOUT} onClick={about} variant="ghost" aria-label={ASK_ABOUT} data-testid="ask-about">
               <MessageSquareIcon aria-hidden />
-              {ASK_ABOUT}
+              <span className="ask-action-label">{ASK_ABOUT}</span>
             </KeyedButton>
           )}
           {stop !== null && (
-            <KeyedButton action="stop" tip={TIP_STOP} onClick={stop} variant="ghost" data-testid="ask-stop">
+            <KeyedButton action="stop" tip={TIP_STOP} onClick={stop} variant="ghost" aria-label={STOP_AGENT} data-testid="ask-stop">
               <SquareIcon aria-hidden className="size-3 fill-current" />
-              {STOP_AGENT}
+              <span className="ask-action-label">{STOP_AGENT}</span>
             </KeyedButton>
           )}
         </span>

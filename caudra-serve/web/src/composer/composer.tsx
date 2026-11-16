@@ -534,7 +534,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         />
       )}
       <form
-        className="p-3"
+        className="p-2"
         onSubmit={(event) => {
           event.preventDefault()
           submit()
@@ -588,7 +588,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             aria-activedescendant={trigger && suggestions.length ? `${listId}-${activeIndex}` : undefined}
           />
         </div>
-        <div className="mt-2 flex min-w-0 items-center gap-1">
+        <div className="mt-1 flex min-w-0 items-center gap-1">
           <input
             ref={upload}
             type="file"
@@ -604,7 +604,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           <Button
             type="button"
             variant="ghost"
-            className="size-11 shrink-0"
+            className="size-8 shrink-0 pointer-coarse:size-11"
             disabled={locked !== null}
             aria-label="Attach images"
             onClick={() => upload.current?.click()}
@@ -627,7 +627,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             <Button
               type="button"
               variant="ghost"
-              className="size-11 shrink-0"
+              className="size-8 shrink-0 pointer-coarse:size-11"
               aria-label={pdf ? "Attach PDF" : `Attach PDF · ${NEWER_SERVER}`}
               disabled={locked !== null || !pdf}
               onClick={() => uploadPdf.current?.click()}
@@ -639,7 +639,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             <Button
               type="button"
               variant="ghost"
-              className="size-11 shrink-0"
+              className="size-8 shrink-0 pointer-coarse:size-11"
               disabled={locked !== null}
               aria-label="Attach MCP resource"
               title="Attach MCP resource"
@@ -650,11 +650,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           )}
           <McpPicker open={mcpOpen} onOpenChange={setMcpOpen} listing={resources} pick={(target) => void attachResource(target)} />
           <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
+          {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
           {running && locked === null && (
             <Button
               type="button"
               variant="outline"
-              className="size-11 shrink-0"
+              className="size-8 shrink-0 pointer-coarse:size-11"
               onClick={() => stop(session.id)}
               disabled={!ready}
               data-testid="stop"
@@ -666,12 +667,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           )}
           {queueEdit ? (
             <>
-              <Button type="button" variant="ghost" className="h-11 shrink-0" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
+              <Button type="button" variant="ghost" className="h-8 shrink-0 pointer-coarse:h-11" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
                 {EDIT_CANCEL}
               </Button>
               <Button
                 type="submit"
-                className="h-11 shrink-0"
+                className="h-8 shrink-0 pointer-coarse:h-11"
                 disabled={!ready || !hasPrompt(draft) || reading > 0}
                 data-testid="queue-edit-save"
                 data-keeps-keyboard
@@ -688,7 +689,6 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             />
           )}
         </div>
-        {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
         {pending && (
           <p className="pt-1 text-xs text-muted-foreground" role="status" data-testid="mode-pending">
             {pendingModeText(pending)}

@@ -5,9 +5,11 @@ import { promisify } from "node:util"
 import { expect, test, type Page } from "@playwright/test"
 
 import {
+  ASK_LONG,
   ASK_REGION,
   WEB_ASK_ABOUT_PROMPT,
   WEB_ASK_LATER_PROMPT,
+  WEB_ASK_LONG_PROMPT,
   WEB_ASK_NOTE_PROMPT,
   WEB_ASK_REPLY,
   WEB_ASK_SIDE_ANSWER,
@@ -18,6 +20,7 @@ import { DEFERRED_QUESTION } from "../src/chat/ask-words"
 const exec = promisify(execFile)
 const NOTE = "Deploy to the canary hosts first."
 const [EU, US] = ASK_REGION.options.map((option) => option.label)
+const [ASK_LONG_FIRST_LINE] = ASK_LONG.question.split("\n")
 
 interface ModelRequest {
   turn: { text?: string }
@@ -35,7 +38,7 @@ async function requestsAbout(prompt: string): Promise<ModelRequest[]> {
 }
 
 /** Signs in, starts a session from the browser, and sends `prompt`. */
-async function ask(page: Page, prompt: string) {
+async function ask(page: Page, prompt: string, header = ASK_REGION.question) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -46,7 +49,7 @@ async function ask(page: Page, prompt: string) {
   await page.getByTestId("prompt").fill(prompt)
   await page.getByTestId("send").click()
   const seat = page.getByTestId("attention-seat")
-  await expect(seat.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
+  await expect(seat.getByText(header)).toBeVisible()
   return seat.locator("[data-shown=true]")
 }
 
@@ -61,6 +64,24 @@ test("a note written on a browser session's question reaches the agent with the 
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
   const told = (await requestsAbout(WEB_ASK_NOTE_PROMPT)).flatMap((request) => request.toolResults ?? [])
   expect(told.some((result) => result.includes(NOTE) && result.includes(`${ASK_REGION.header}: ${EU}`))).toBe(true)
+})
+
+test("a long question scrolls inside its card and keeps the answer buttons in view", async ({ page }) => {
+  const shown = await ask(page, WEB_ASK_LONG_PROMPT, ASK_LONG_FIRST_LINE)
+  const card = shown.getByTestId("question-card")
+  const answer = shown.getByRole("button", { name: "Answer", exact: true })
+
+  await expect(answer).toBeInViewport({ ratio: 1 })
+  const content = card.locator("[data-slot=card-content]")
+  expect(await content.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
+  const header = card.locator("[data-slot=card-header]")
+  expect(await header.evaluate((element) => element.scrollHeight <= element.clientHeight)).toBe(true)
+  const [cardBox, answerBox] = [await card.boundingBox(), await answer.boundingBox()]
+  expect(answerBox!.y + answerBox!.height).toBeLessThanOrEqual(cardBox!.y + cardBox!.height)
+
+  await shown.getByRole("radio").first().check()
+  await answer.click()
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
 })
 
 test("Later lets a browser session's agent carry on, and the question put off is answered after", async ({ page }) => {

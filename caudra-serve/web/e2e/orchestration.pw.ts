@@ -294,7 +294,7 @@ test("two children stream into their cards and conversations, take guidance and 
     await page.setViewportSize(SHORT_IN_PLACE_VIEWPORT)
     const list = page.getByTestId("message-list")
     await list.dispatchEvent("wheel", { deltaY: -1 })
-    await first.evaluate((element) => element.scrollIntoView({ block: "start" }))
+    await first.evaluate((element) => element.scrollIntoView({ block: "end" }))
     const reading = await list.evaluate((element) => ({ top: element.scrollTop, belowEnd: element.scrollHeight - element.clientHeight - element.scrollTop }))
     expect(reading.top).toBeGreaterThan(0)
     expect(reading.belowEnd).toBeGreaterThan(0)

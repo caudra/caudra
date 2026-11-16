@@ -217,7 +217,7 @@ function FormCard({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer; sea
             <BoundedText text={title(ask)} className="font-sans whitespace-pre-wrap" />
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex max-h-[60vh] flex-col gap-3 overflow-auto">
+        <CardContent className="flex flex-col gap-3">
           {ask.questions.map((question, index) => (
             <QuestionField
               key={index}

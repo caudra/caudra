@@ -52,7 +52,6 @@ function Picker({ sessionId, option, ready }: PickerProps) {
       onValueChange={(value) => void setOption(sessionId, option.id, value)}
     >
       <SelectTrigger
-        size="sm"
         className="composer-picker"
         aria-label={option.name}
         data-testid={`picker-${option.id}`}
@@ -211,7 +210,7 @@ export function Pickers({
           <Button
             type="button"
             variant="ghost"
-            className="composer-compact-settings h-11"
+            className="composer-compact-settings h-8 pointer-coarse:h-11"
             aria-label="Session settings"
           >
             <SlidersHorizontalIcon />

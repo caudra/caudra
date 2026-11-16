@@ -70,7 +70,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
       <CardHeader>
         <CardTitle>{brief(toolCall.title || UNTITLED_ASK)}</CardTitle>
       </CardHeader>
-      <CardContent className="flex max-h-[60vh] flex-col gap-2 overflow-auto">
+      <CardContent className="flex flex-col gap-2">
         {command !== null && (
           <BoundedText text={command} className="max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap" />
         )}
@@ -231,7 +231,7 @@ export function FormCard({ ask, answer, seat }: { ask: FormAsk; answer: Answer; 
             <BoundedText text={ask.message} className="font-sans whitespace-pre-wrap" />
           </CardTitle>
         </CardHeader>
-        <CardContent className="flex max-h-[60vh] flex-col gap-3 overflow-auto">
+        <CardContent className="flex flex-col gap-3">
           {fields.map((field) => (
             <FieldRow key={field.name} field={field} error={errors[field.name]}>
               <Control

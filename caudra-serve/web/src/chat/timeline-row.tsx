@@ -1,4 +1,4 @@
-import { CheckIcon, CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
+import { CircleAlertIcon, CopyIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -30,7 +30,7 @@ import { MediaRow } from "@/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "@/composer/prompt-actions"
 import { TaskLink } from "@/orchestration/task-link"
-import { useCopied } from "@/hooks/use-copied"
+import { copy } from "@/lib/clipboard"
 import "@/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
@@ -59,35 +59,36 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
 
-/** A prompt on a quiet ground with a rail at its left, or an answer as flat
- * prose; each copies itself from a control that shows on hover or focus. */
+/** A prompt on a quiet ground, or an answer as flat prose; each copies
+ * itself from an icon that shows on hover or focus, and always to a finger.
+ * The icon comes first, so a finger's text can wrap around it. */
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const media = useTranscript((shown) => messageOf(shown, id)?.media)
-  const copied = useCopied()
   const what = prompt ? "Prompt" : "Response"
+  const label = `Copy ${what.toLowerCase()}`
   return (
     <article
       className={prompt ? "chat-prompt" : "chat-reply"}
       data-testid={prompt ? "user-message" : "agent-message"}
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
     >
+      <div className="chat-actions">
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          title={label}
+          aria-label={label}
+          onClick={() => copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
+        >
+          <CopyIcon />
+        </Button>
+      </div>
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
-      <div className="chat-actions">
-        <Button
-          size="xs"
-          variant="ghost"
-          className="text-muted-foreground pointer-coarse:min-h-11"
-          title={copied.said ?? undefined}
-          aria-label={copied.said ?? `Copy ${what.toLowerCase()}`}
-          onClick={() => void copied.copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
-        >
-          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
-        </Button>
-      </div>
     </article>
   )
 })

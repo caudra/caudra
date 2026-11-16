@@ -16,8 +16,23 @@ export interface CountFact {
 
 /** A short count whose exact figures show above it while a mouse rests on it,
  * and stay after a click or tap. A second click or tap, Escape, or a press
- * elsewhere takes them back. `title` says what the figures count. */
-export function CountDetails({ title, facts, className, testId, children }: { title: string; facts: readonly CountFact[]; className?: string; testId?: string; children: ReactNode }) {
+ * elsewhere takes them back. `title` says what the figures count, and
+ * `label` names the button where its short count alone would not. */
+export function CountDetails({
+  title,
+  facts,
+  className,
+  testId,
+  label,
+  children,
+}: {
+  title: string
+  facts: readonly CountFact[]
+  className?: string
+  testId?: string
+  label?: string
+  children: ReactNode
+}) {
   const [hovered, setHovered] = useState(false)
   const [pressed, setPressed] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -35,6 +50,8 @@ export function CountDetails({ title, facts, className, testId, children }: { ti
           type="button"
           className={cn("count-details", className)}
           data-testid={testId}
+          aria-label={label}
+          aria-haspopup="dialog"
           aria-expanded={open}
           aria-controls={open ? details : undefined}
           onPointerEnter={(event) => event.pointerType === MOUSE && setHovered(true)}

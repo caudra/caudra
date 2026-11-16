@@ -1,4 +1,5 @@
 import { cut } from "@/chat/budget"
+import { formatElapsed } from "@/chat/clock"
 import type { CountFact } from "@/chat/count-details"
 import { turnUsage, type Turn, type UsageTotals } from "@/chat/turns"
 import type { Transcript } from "@/chat/types"
@@ -27,6 +28,7 @@ export const TURN_ACTIONS = "Turn actions"
 export const MENU_PROMPT_CHARS = 60
 const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })
 const CENT = 0.01
+const REPLY_SEPARATOR = "\n\n"
 /** The model and thinking level of each turn, read once per turn object: an
  * item is added to a turn by replacing it, and a message names its writer
  * from its first chunk, so a turn that is the same object has the same writer. */
@@ -90,18 +92,54 @@ export function sameFacts(one: TurnFacts | null, other: TurnFacts | null): boole
   return keys.length === Object.keys(other).length && keys.every((key) => (key === "tokens" ? sameTokens(one.tokens, other.tokens) : one[key] === other[key]))
 }
 
-export const BILLED_TOKENS = "Billed tokens for this turn"
-export const BILLED_LABELS = { input: "Input", cacheRead: "Cache read", cacheWrite: "Cache write", output: "Output", cost: "Cost" }
+export const TURN_DETAILS = "This turn"
+export const TURN_LABELS = {
+  model: "Model",
+  thinking: "Thinking",
+  input: "Input",
+  cacheRead: "Cache read",
+  cacheWrite: "Cache write",
+  output: "Output",
+  cost: "Cost",
+}
 
-/** The exact counts behind a turn's tokens, as the provider reported them. */
-export function billedFacts(tokens: BilledTokens, costUsd: number | undefined): CountFact[] {
+/** What a finished turn's footer says inline: how long it ran, or else who answered. */
+export function turnSummary(facts: TurnFacts): string | null {
+  if (facts.durationMs !== undefined) return formatElapsed(facts.durationMs)
+  return facts.model ?? null
+}
+
+/** The rest of a turn's facts, behind its summary: who answered, unless the
+ * summary says it, at what thinking level, and the exact tokens and price
+ * the provider billed. */
+export function turnDetails(facts: TurnFacts): CountFact[] {
+  const { model, thinking, tokens, costUsd, durationMs } = facts
   return [
-    { label: BILLED_LABELS.input, value: tokens.inputTokens.toLocaleString() },
-    { label: BILLED_LABELS.cacheRead, value: tokens.cacheReadTokens.toLocaleString() },
-    { label: BILLED_LABELS.cacheWrite, value: tokens.cacheWriteTokens.toLocaleString() },
-    { label: BILLED_LABELS.output, value: tokens.outputTokens.toLocaleString() },
-    ...(costUsd === undefined ? [] : [{ label: BILLED_LABELS.cost, value: formatCost(costUsd) }]),
+    ...(model === undefined || durationMs === undefined ? [] : [{ label: TURN_LABELS.model, value: model }]),
+    ...(thinking === undefined ? [] : [{ label: TURN_LABELS.thinking, value: thinking }]),
+    ...(tokens === undefined
+      ? []
+      : [
+          { label: TURN_LABELS.input, value: tokens.inputTokens.toLocaleString() },
+          { label: TURN_LABELS.cacheRead, value: tokens.cacheReadTokens.toLocaleString() },
+          { label: TURN_LABELS.cacheWrite, value: tokens.cacheWriteTokens.toLocaleString() },
+          { label: TURN_LABELS.output, value: tokens.outputTokens.toLocaleString() },
+        ]),
+    ...(costUsd === undefined ? [] : [{ label: TURN_LABELS.cost, value: formatCost(costUsd) }]),
   ]
+}
+
+/** What the agent answered in the turn the prompt `promptKey` started, its replies joined. */
+export function turnReply(transcript: Pick<Transcript, "turns" | "entities">, promptKey: string): string {
+  const id = transcript.turns.owner[promptKey]
+  const turn = id === undefined ? undefined : transcript.turns.byId[id]
+  if (turn === undefined) return ""
+  return turn.items
+    .flatMap((key) => {
+      const item = transcript.entities[key]
+      return item?.type === "message" && item.role === "agent" && item.text.trim() !== "" ? [item.text] : []
+    })
+    .join(REPLY_SEPARATOR)
 }
 
 /** A token count at a glance, with the TUI's unit letters: `820`, `12.4k`, `1.2m`. */

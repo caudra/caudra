@@ -4,7 +4,6 @@ import { ChildControls } from "@/chat/subagent-card"
 import { TodoRow } from "@/chat/todos/row"
 import { JsonTree } from "@/chat/tools/bodies/json-tree"
 import { Details, Entries, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
-import { Badge } from "@/components/ui/badge"
 import { TaskLink } from "@/orchestration/task-link"
 
 const ACTIVE_TASKS = new Set(["queued", "running", "cancelling"])
@@ -24,9 +23,9 @@ export function TasksBody({ value }: BodyProps<OutputOf<"Tasks">>) {
       {(task) => (
         <section key={task.invocation_id} className="flex flex-col gap-2 rounded border p-2">
           <TaskLink taskId={task.task_id} />
-          <div className="flex justify-between">
+          <div className="flex justify-between gap-2">
             <span>{task.label}</span>
-            <Badge variant="secondary">{task.state}</Badge>
+            <span className="text-muted-foreground">{task.state}</span>
           </div>
           <p className="font-mono text-muted-foreground">
             {task.task_id} · {task.root_call_id}
@@ -38,7 +37,7 @@ export function TasksBody({ value }: BodyProps<OutputOf<"Tasks">>) {
           ))}
           {task.output_ref && (
             <p>
-              Output · {task.output_ref.line_count} lines · {task.output_ref.id}
+              Output · {task.output_ref.line_count} lines · <span className="font-mono text-muted-foreground">{task.output_ref.id}</span>
             </p>
           )}
           <ChildControls id={task.task_id} kind={task.kind === "shell" ? "task" : "subagent"} active={ACTIVE_TASKS.has(task.state)} background={task.background} />
@@ -54,14 +53,14 @@ export function WorkflowBody({ value }: BodyProps<OutputOf<"WorkflowRun">>) {
       <TaskLink taskId={`workflow:${value.run_id}`} />
       <div className="flex justify-between gap-2">
         <h4 className="font-medium">{value.display_name}</h4>
-        <Badge variant={value.status === "failed" ? "destructive" : "secondary"}>{value.status}</Badge>
+        <span className={value.status === "failed" ? "text-destructive" : "text-muted-foreground"}>{value.status}</span>
       </div>
       <p>
         {value.usage.agents_admitted} / {value.agent_budget} agents · {value.usage.tokens_used.toLocaleString()} tokens
       </p>
       <ol className="flex flex-wrap gap-2">
         {value.phases.map((phase) => (
-          <li key={phase} className={phase === value.phase ? "font-medium text-primary" : "text-muted-foreground"}>
+          <li key={phase} className={phase === value.phase ? "font-medium" : "text-muted-foreground"}>
             {value.phase_history.some((entry) => entry.title === phase) ? "✓ " : "○ "}
             {phase}
           </li>

@@ -127,7 +127,7 @@
   padding: 0 0.375rem;
   border-radius: 9999px;
   background: var(--muted);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   line-height: 1.125rem;
   color: var(--muted-foreground);
 }
@@ -261,7 +261,7 @@
   overflow-wrap: anywhere;
 }
 .tool-caption {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 500;
   color: var(--muted-foreground);
 }
@@ -299,7 +299,7 @@
   gap: 0.5rem;
 }
 .tool-change-state {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 500;
   font-style: italic;
   color: var(--muted-foreground);
@@ -439,7 +439,7 @@
   overflow: visible;
 }
 .tool-window-control {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--muted-foreground);
 }
 

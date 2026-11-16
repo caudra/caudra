@@ -45,11 +45,11 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
   const { additions, deletions } = changeTotals(turn.files)
   const count = turn.files.length + turn.omittedFiles
   return (
-    <div ref={sentinel} className="mt-2 text-xs text-muted-foreground" data-testid="turn-changes">
+    <div ref={sentinel} className="turn-changes" data-testid="turn-changes">
       <div className="flex items-center">
         <button
           type="button"
-          className="flex min-h-11 items-center gap-2 rounded-md px-2 hover:bg-accent hover:text-accent-foreground"
+          className="-mx-1 flex min-h-6 items-center gap-2 rounded-md px-1 hover:bg-accent hover:text-accent-foreground pointer-coarse:min-h-11"
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
         >

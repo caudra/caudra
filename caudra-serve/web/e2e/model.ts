@@ -55,6 +55,8 @@ export const ORCHESTRATION_PAGE_MESSAGES = 50
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
+/** Tall enough that a short window scrolls the parent's timeline above the first child. */
+const CHILDREN_PLAN = ["Starting both children.", ...Array.from({ length: 16 }, (_, step) => `${step + 1}. Check the fixture's part ${step + 1}.`)].join("\n")
 export const CHILD_A_PROMPT = "Find the callers for the browser child-session check."
 export const CHILD_A_LABEL = "Find the callers"
 export const CHILD_A_STARTED = "The first child read the fixture."
@@ -208,6 +210,11 @@ export const ASK_RELEASE = {
   header: "Release",
   options: [{ label: "Aurora", description: "" }, { label: "Borealis", description: "" }],
 }
+export const ASK_LONG = {
+  ...ASK_REGION,
+  question: Array.from({ length: 60 }, (_, line) => `Deploy note ${line + 1}: the region decides where the canary runs.`).join("\n"),
+  options: Array.from({ length: 12 }, (_, index) => ({ label: `region-${index + 1}`, description: "A region of its own" })),
+}
 export const ASK_ANSWER_PROMPT = "Ask which region to deploy to, then wait for the answer."
 export const ASK_ANSWER_REPLY = "The deploy region is settled."
 export const ASK_LATER_PROMPT = "Ask which region to deploy to, and carry on if it waits."
@@ -216,6 +223,7 @@ export const ASK_KEYS_PROMPT = "Ask which region and which release name, one aft
 export const WEB_ASK_NOTE_PROMPT = "From the browser, ask the region and take a note with it."
 export const WEB_ASK_LATER_PROMPT = "From the browser, ask the region and go on while it waits."
 export const WEB_ASK_ABOUT_PROMPT = "From the browser, ask the region and explain it on the side."
+export const WEB_ASK_LONG_PROMPT = "From the browser, ask a long region question."
 export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
@@ -246,7 +254,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: ORCHESTRATION_REPLACE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
   ] },
   { prompt: CHILDREN_PROMPT, turns: [
-    { text: "Starting both children.", tools: [childTask(CHILD_A_LABEL, CHILD_A_PROMPT), childTask(CHILD_B_LABEL, CHILD_B_PROMPT)] },
+    { text: CHILDREN_PLAN, tools: [childTask(CHILD_A_LABEL, CHILD_A_PROMPT), childTask(CHILD_B_LABEL, CHILD_B_PROMPT)] },
     { text: CHILDREN_REPLY },
   ] },
   { prompt: CHILD_A_PROMPT, turns: [
@@ -362,6 +370,7 @@ export const SCENARIOS: Scenario[] = [{
     prompt,
     turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: WEB_ASK_REPLY }],
   })),
+  { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },

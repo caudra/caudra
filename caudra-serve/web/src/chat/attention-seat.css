@@ -42,6 +42,15 @@
     display: none;
   }
 }
+/* A mouse's narrow card keeps the side actions as icons beside the answers;
+ * a finger's card has a row of its own for their words. */
+@media (pointer: fine) {
+  @container (max-width: 28rem) {
+    .ask-action-label {
+      display: none;
+    }
+  }
+}
 .attention-steps {
   display: flex;
   align-items: center;
@@ -51,9 +60,24 @@
   font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
 }
+/* The card keeps its head and actions in view and scrolls what is between,
+ * so the conversation above stays in sight. */
 .attention-card {
   --tw-ring-color: color-mix(in oklab, var(--tool-attention) 45%, transparent);
+  max-height: max(40dvh, 12rem);
   background: color-mix(in oklab, var(--tool-attention) 4%, var(--card));
+}
+.attention-card [data-slot="card-header"] {
+  flex-shrink: 0;
+  max-height: max(12dvh, 4.5rem);
+  overflow: auto;
+}
+.attention-card [data-slot="card-content"] {
+  min-height: 0;
+  overflow: auto;
+}
+.attention-card [data-slot="card-footer"] {
+  flex-shrink: 0;
 }
 .attention-seat [data-choice] {
   position: relative;
