@@ -79,6 +79,8 @@ const BACKGROUND: &[Rule] = &[
     ("request/workflow/run_id", RUN),
     ("request/workflow_run_id", RUN),
     ("request/owner_task_id", TASK),
+    ("request/restart_continuation/invocation_id", INVOCATION),
+    ("request/human_continuation/invocation_id", INVOCATION),
     ("outcome/task_id", TASK),
 ];
 const RULES: &[Rule] = &[
@@ -702,6 +704,7 @@ fn rewrite_json(value: &mut Value, schema: &Json, key: &[SqlValue]) -> bool {
                 "permission.rules" => paths(value, RULES),
                 "workspace.tabs" => paths(value, &[("open/*", SESSION), ("focused", SESSION)]),
                 "input.stash" => paths(value, &[("*/id", Kind::Uuid(id::Stash::PREFIX))]),
+                "sandbox.last_source" => paths(value, &[("", Kind::Uuid(id::Sandbox::PREFIX))]),
                 _ => false,
             },
             _ => false,
@@ -1223,6 +1226,7 @@ mod tests {
     #[test_case("workspace.tabs", "open/*", Kind::Uuid(id::Session::PREFIX); "open_tabs")]
     #[test_case("workspace.tabs", "focused", Kind::Uuid(id::Session::PREFIX); "focused_tab")]
     #[test_case("input.stash", "*/id", Kind::Uuid(id::Stash::PREFIX); "stash")]
+    #[test_case("sandbox.last_source", "", Kind::Uuid(id::Sandbox::PREFIX); "last_sandbox")]
     fn state_is_dispatched_by_its_key(name: &str, selector: &str, kind: Kind) {
         let mut value = fixture(selector, LEGACY);
         let key = [SqlValue::Text("global".into()), SqlValue::Text(name.into())];
