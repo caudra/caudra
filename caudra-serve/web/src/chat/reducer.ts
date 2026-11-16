@@ -229,9 +229,11 @@ function structured(draft: Draft, notification: StructuredNotification) {
       draft.session.totals = addUsage(draft.session.totals, delta)
       return
     }
-    case "thinkingDuration":
-      for (const item of thoughtsOf(draft, event.messageId)) put(draft, { ...item, durationMs: event.durationMs })
+    case "thinkingDuration": {
+      const ended = thoughtsOf(draft, event.messageId).at(-1)
+      if (ended !== undefined) put(draft, { ...ended, durationMs: event.durationMs })
       return
+    }
     case "compacting":
     case "compaction_done":
       put(draft, { type: "compaction", key: `compaction:${turnKey}`, complete: event.type === "compaction_done" })

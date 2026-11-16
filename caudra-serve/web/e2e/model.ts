@@ -152,7 +152,9 @@ export const TODOS_CHILD_ITEMS = [
 /** What the card shows of the command once each of its parts arrived. */
 export const DRAFT_SHOWN = ["echo ", 'echo "alpha', 'echo "alpha" && echo ', 'echo "alpha" && echo "beta gam', DRAFT_COMMAND]
 export const BTW_QUESTION = "Which files did the scripted turn write?"
-export const BTW_THINKING = "The conversation names the two files."
+export const BTW_THOUGHT_TITLE = "Reading the conversation"
+export const BTW_THOUGHT_BODY = "The conversation names the two files."
+export const BTW_THINKING = `**${BTW_THOUGHT_TITLE}**\n\n${BTW_THOUGHT_BODY}`
 export const BTW_ANSWER = "It wrote the notes file and the second module."
 export const BTW_FOLLOWUP = "And which one is TypeScript?"
 export const BTW_FOLLOWUP_ANSWER = "The second module is the TypeScript one."

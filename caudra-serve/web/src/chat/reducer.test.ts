@@ -435,3 +435,27 @@ test("a reply inherits its writer from the thinking that came first under the sa
   expect(session.entities["agent:m1"]).toMatchObject({ model: MODEL, thinking: null })
   expect(session.entities["agent:m2"]).not.toHaveProperty("model")
 })
+
+const REPLY = "m1"
+const THOUGHT_RUN = ":thought:"
+const PART_DURATIONS = [1200, 3400]
+
+function thoughtPart(index: number): ChatEvent {
+  return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId: `${REPLY}${THOUGHT_RUN}${index}`, content: { type: "text", text: `**Part ${index}**\n\nBody.` } } }
+}
+
+function thinkingDuration(durationMs: number): ChatEvent {
+  return { type: "structured", notification: { sessionId: SESSION, runId: null, event: { type: "thinkingDuration", messageId: REPLY, durationMs } } }
+}
+
+/** The server closes each part with its own notice, sent after the part's
+ * last chunk and before the next part's first, so a notice is the latest part's. */
+test.each([
+  ["a single part keeps its duration", PART_DURATIONS.slice(0, 1)],
+  ["each of two parts keeps its own duration", PART_DURATIONS],
+])("%s", (_name, durations) => {
+  const events = durations.flatMap((durationMs, index) => [thoughtPart(index), thinkingDuration(durationMs)])
+  const session = reduce(emptySession(SESSION, DIR), [{ type: "turn-started", promptId: PROMPT }, ...events])
+
+  expect(durations.map((_, index) => session.entities[`thought:${REPLY}${THOUGHT_RUN}${index}`])).toMatchObject(durations.map((durationMs) => ({ durationMs })))
+})

@@ -7345,6 +7345,44 @@ mod tests {
         assert_eq!(summary.body, visible);
     }
 
+    /// Shared with the web client's port in `caudra-serve/web`, so the two
+    /// cannot drift on which thoughts name themselves.
+    const REASONING_SUMMARY_CASES: &str = include_str!("../testdata/reasoning_summary.json");
+
+    #[derive(Deserialize)]
+    struct ExpectedSummary {
+        title: Option<String>,
+        body: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ReasoningSummaryCase {
+        name: String,
+        text: String,
+        #[serde(flatten)]
+        settled: ExpectedSummary,
+        streaming: ExpectedSummary,
+    }
+
+    fn assert_summary(name: &str, actual: ReasoningSummary<'_>, expected: &ExpectedSummary) {
+        assert_eq!(actual.title, expected.title.as_deref(), "{name}");
+        assert_eq!(actual.body, expected.body, "{name}");
+    }
+
+    #[test]
+    fn reasoning_summary_matches_the_shared_cases() {
+        let cases: Vec<ReasoningSummaryCase> =
+            serde_json::from_str(REASONING_SUMMARY_CASES).unwrap();
+        for case in &cases {
+            assert_summary(&case.name, reasoning_summary(&case.text), &case.settled);
+            assert_summary(
+                &case.name,
+                streaming_reasoning_summary(&case.text, &case.text),
+                &case.streaming,
+            );
+        }
+    }
+
     const WORKFLOW_RUN_ID: &str = "wf-run-1";
     const WORKFLOW_EPOCH: u64 = 3;
     const WORKFLOW_CALL_KEY: u64 = 42;
