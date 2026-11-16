@@ -471,6 +471,7 @@ async fn a_revoked_key_is_named_only_to_a_request_it_signed(topology: Topology) 
         .post(relay.relay_url().join(PATH_DEVICES).unwrap())
         .json(&RegisterRequest {
             public_key: registered.key.public_key(),
+            work: None,
         })
         .send()
         .await
@@ -1468,6 +1469,7 @@ async fn registration_answer(
 ) -> (StatusCode, Bytes) {
     let body = serde_json::to_vec(&RegisterRequest {
         public_key: key.public_key(),
+        work: None,
     })
     .unwrap();
     signed_answer(relay, signer, Method::POST, PATH_DEVICES, body).await

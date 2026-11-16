@@ -8,6 +8,7 @@ pub mod signing;
 #[cfg(debug_assertions)]
 pub mod testing;
 pub mod wire;
+pub mod work;
 
 use std::io;
 
@@ -15,7 +16,7 @@ use thiserror::Error;
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
 use crate::{
-    api::{ErrorBody, ErrorCode},
+    api::{ErrorBody, ErrorCode, SuspensionReason},
     wire::{CONNECT_WIRE_VERSION, RefuseCode},
 };
 
@@ -42,6 +43,15 @@ pub enum ConnectError {
         code: ErrorCode,
         message: String,
     },
+    /// The relay answered [`ErrorCode::Suspended`]: the device must stop and not register again.
+    #[error("relay suspended the device ({reason:?}), contact {contact}: {message}")]
+    Suspended {
+        reason: SuspensionReason,
+        contact: String,
+        message: String,
+    },
+    #[error("relay asked for {0} bits of work, more than this build solves")]
+    TooMuchWork(u8),
     #[error("invalid connect JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("relay URL {0}")]
@@ -68,9 +78,22 @@ pub enum ConnectError {
 
 impl ConnectError {
     /// The error the relay answered with `status` and `body`, which is an [`ErrorBody`], or
-    /// plain text from something in front of the relay.
+    /// plain text from something in front of the relay. A suspension becomes
+    /// [`ConnectError::Suspended`].
     pub fn api(status: u16, body: &[u8]) -> Self {
         let (code, message) = match serde_json::from_slice::<ErrorBody>(body) {
+            Ok(ErrorBody {
+                code: ErrorCode::Suspended,
+                message,
+                reason,
+                contact,
+            }) => {
+                return Self::Suspended {
+                    reason: reason.unwrap_or(SuspensionReason::Other),
+                    contact: contact.unwrap_or_default(),
+                    message,
+                };
+            }
             Ok(body) => (body.code, body.message),
             Err(_) => (
                 ErrorCode::Other,
@@ -102,9 +125,14 @@ impl From<WebSocketError> for ConnectError {
 mod tests {
     use test_case::test_case;
 
-    use crate::{ConnectError, api::ErrorCode};
+    use crate::{
+        ConnectError,
+        api::{ErrorCode, SuspensionReason},
+    };
 
     const STATUS: u16 = 409;
+    const GONE: u16 = 410;
+    const CONTACT: &str = "abuse@caudra.ai";
     const MESSAGE: &str = "a certificate order is already pending";
 
     #[test_case(br#"{"code":"order_pending","message":"a certificate order is already pending"}"#, ErrorCode::OrderPending ; "error_body")]
@@ -119,5 +147,23 @@ mod tests {
             panic!("expected an API error");
         };
         assert_eq!((status, read, message.as_str()), (STATUS, code, MESSAGE));
+    }
+
+    #[test]
+    fn suspension_becomes_its_own_error() {
+        let error = ConnectError::api(
+            GONE,
+            br#"{"code":"suspended","message":"phishing","reason":"phishing","contact":"abuse@caudra.ai"}"#,
+        );
+        let ConnectError::Suspended {
+            reason, contact, ..
+        } = error
+        else {
+            panic!("expected a suspension");
+        };
+        assert_eq!(
+            (reason, contact.as_str()),
+            (SuspensionReason::Phishing, CONTACT)
+        );
     }
 }

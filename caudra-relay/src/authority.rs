@@ -276,6 +276,7 @@ impl Authority {
             host: self.config.device_host(&device.name, &device.location),
             id: device.id,
             name: device.name,
+            client_networks_capped_until: None,
         })
     }
 

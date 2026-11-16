@@ -6,6 +6,7 @@ use crate::key::PublicKey;
 
 pub const DEFAULT_DEVICE_ZONE: &str = "d.caudra.net";
 pub const PATH_DEVICES: &str = "/v1/devices";
+pub const PATH_REGISTER_CHALLENGE: &str = "/v1/register/challenge";
 pub const PATH_TUNNEL: &str = "/v1/tunnel";
 pub const PATH_HEALTH: &str = "/healthz";
 
@@ -20,6 +21,25 @@ pub fn certificate_path(id: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub public_key: PublicKey,
+    /// Required for a key the relay does not know yet; a known key registers without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<RegistrationWork>,
+}
+
+/// The answer to `POST` [`PATH_REGISTER_CHALLENGE`]: solve it with [`crate::work::solve`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationChallenge {
+    /// Opaque, single use, and sealed by the issuer.
+    pub nonce: String,
+    pub bits: u8,
+    /// Unix seconds after which the issuer refuses the nonce.
+    pub expires: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationWork {
+    pub nonce: String,
+    pub counter: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +47,10 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub host: String,
+    /// Unix seconds until which the relay refuses client networks it has not seen in the last
+    /// day, because the device reached its cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_networks_capped_until: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +125,32 @@ pub enum ErrorCode {
     TooEarly,
     /// The certificate `replaces` names was revoked; drop it and order without it.
     CertificateRevoked,
+    /// A new key must carry proof of work; fetch a challenge and solve it.
+    WorkRequired,
+    /// The work's nonce is unknown, expired, used, or the work is too little; fetch a new one.
+    InvalidWork,
+    /// An operator or the abuse checks suspended the device. The body carries `reason` and
+    /// `contact`, and the device must not register again on its own.
+    Suspended,
+    /// The client network may not register devices.
+    Banned,
+    /// The location takes no new devices for now; existing devices keep working.
+    RegistrationClosed,
     Internal,
+    #[serde(other)]
+    Other,
+}
+
+/// Why a device was suspended. A reason this build does not know decodes as
+/// [`SuspensionReason::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspensionReason {
+    Phishing,
+    Malware,
+    C2,
+    Report,
+    Cap,
     #[serde(other)]
     Other,
 }
@@ -111,6 +160,12 @@ pub enum ErrorCode {
 pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
+    /// Set with [`ErrorCode::Suspended`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SuspensionReason>,
+    /// Where to appeal, set with [`ErrorCode::Suspended`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<String>,
 }
 
 #[cfg(test)]
@@ -118,9 +173,11 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CertificateState, CertificateStatus, ErrorBody, ErrorCode, RenewalWindow, certificate_path,
-        device_path,
+        CertificateState, CertificateStatus, ErrorBody, ErrorCode, RenewalWindow, SuspensionReason,
+        certificate_path, device_path,
     };
+
+    const CONTACT: &str = "abuse@caudra.ai";
 
     #[test_case(
         CertificateStatus { state: CertificateState::Pending, chain_pem: None, cert_id: None, renewal: None, error: None },
@@ -161,6 +218,16 @@ mod tests {
     #[test_case(r#"{"code":"from_a_newer_relay","message":"busy"}"#, ErrorCode::Other ; "unknown")]
     fn error_body_decodes_codes(json: &str, code: ErrorCode) {
         assert_eq!(serde_json::from_str::<ErrorBody>(json).unwrap().code, code);
+    }
+
+    #[test_case(r#"{"code":"suspended","message":"suspended","reason":"c2","contact":"abuse@caudra.ai"}"#, SuspensionReason::C2 ; "known")]
+    #[test_case(r#"{"code":"suspended","message":"suspended","reason":"from_a_newer_relay","contact":"abuse@caudra.ai"}"#, SuspensionReason::Other ; "unknown")]
+    fn error_body_decodes_suspensions(json: &str, reason: SuspensionReason) {
+        let body = serde_json::from_str::<ErrorBody>(json).unwrap();
+        assert_eq!(
+            (body.code, body.reason, body.contact.as_deref()),
+            (ErrorCode::Suspended, Some(reason), Some(CONTACT))
+        );
     }
 
     #[test]

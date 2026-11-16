@@ -1,6 +1,9 @@
 //! The device's side: the signed API client and the tunnel.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use http::{
     HeaderMap, HeaderValue, Method,
@@ -10,6 +13,7 @@ use serde::de::DeserializeOwned;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
+    task::spawn_blocking,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -21,8 +25,9 @@ use url::Url;
 use crate::{
     ConnectError, Result,
     api::{
-        CertificateOrder, CertificateStatus, Device, PATH_DEVICES, PATH_TUNNEL, RegisterRequest,
-        certificate_path, device_path,
+        CertificateOrder, CertificateStatus, Device, ErrorCode, PATH_DEVICES,
+        PATH_REGISTER_CHALLENGE, PATH_TUNNEL, RegisterRequest, RegistrationChallenge,
+        RegistrationWork, certificate_path, device_path,
     },
     key::{DeviceKey, decode},
     mux::{self, Driver, Opened},
@@ -31,11 +36,24 @@ use crate::{
         Auth, CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, HANDSHAKE_DEADLINE, Handshake,
         MAX_STREAMS, Ready, SUBPROTOCOL, StreamOpen, receive, send, tunnel_message,
     },
+    work::{self, MAX_NONCE_CHARS, MAX_WORK_BITS},
 };
 
 pub use crate::mux::TunnelStream;
 
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
+/// Challenges a registration solves at most: the first, and one more for a nonce that expired
+/// or was refused while solving.
+const WORK_ATTEMPTS: usize = 2;
+
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Calls the relay's signed API. The caller builds `http` with its proxy settings.
 pub struct RelayClient {
@@ -49,12 +67,57 @@ impl RelayClient {
         Self { http, relay, key }
     }
 
+    /// Registers the key, or answers the device a known key already has. A new key needs proof
+    /// of work: the relay asks for it, and this solves a challenge off the runtime and sends
+    /// again, once more if the nonce expired meanwhile. Dropping the future stops the solver.
     pub async fn register(&self) -> Result<Device> {
+        let mut work = None;
+        for _ in 0..WORK_ATTEMPTS {
+            match self.register_with(work.take()).await {
+                Err(ConnectError::Api {
+                    code: ErrorCode::WorkRequired | ErrorCode::InvalidWork,
+                    ..
+                }) => work = Some(self.solve(self.challenge().await?).await?),
+                answer => return answer,
+            }
+        }
+        self.register_with(work).await
+    }
+
+    pub async fn challenge(&self) -> Result<RegistrationChallenge> {
+        self.json(Method::POST, PATH_REGISTER_CHALLENGE, Vec::new())
+            .await
+    }
+
+    async fn register_with(&self, work: Option<RegistrationWork>) -> Result<Device> {
         let body = RegisterRequest {
             public_key: self.key.public_key(),
+            work,
         };
         self.json(Method::POST, PATH_DEVICES, serde_json::to_vec(&body)?)
             .await
+    }
+
+    async fn solve(&self, challenge: RegistrationChallenge) -> Result<RegistrationWork> {
+        if challenge.bits > MAX_WORK_BITS {
+            return Err(ConnectError::TooMuchWork(challenge.bits));
+        }
+        if challenge.nonce.len() > MAX_NONCE_CHARS {
+            return Err(ConnectError::Protocol("challenge nonce is too long"));
+        }
+        let cancel = CancelOnDrop::default();
+        let flag = Arc::clone(&cancel.0);
+        let public_key = self.key.public_key();
+        let nonce = challenge.nonce.clone();
+        let counter =
+            spawn_blocking(move || work::solve(&nonce, &public_key, challenge.bits, &flag))
+                .await
+                .map_err(|_| ConnectError::Protocol("proof of work solver stopped"))?
+                .ok_or(ConnectError::Protocol("proof of work found no counter"))?;
+        Ok(RegistrationWork {
+            nonce: challenge.nonce,
+            counter,
+        })
     }
 
     pub async fn device(&self) -> Result<Device> {
@@ -244,13 +307,16 @@ mod tests {
     use url::Url;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{body_string_contains, method, path},
     };
 
     use super::{RelayClient, Tunnel, tunnel_request};
     use crate::{
         ConnectError,
-        api::{Device, ErrorCode, PATH_DEVICES, RegisterRequest},
+        api::{
+            Device, ErrorCode, PATH_DEVICES, PATH_REGISTER_CHALLENGE, RegisterRequest,
+            RegistrationChallenge,
+        },
         key::{DeviceKey, random_token, tests::golden_key},
         relay_side::{self, MAX_RELAY_STREAMS, RelayTunnel},
         signing::{RequestParts, SignedHeaders, Verifier},
@@ -259,10 +325,14 @@ mod tests {
             CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, Challenge, Handshake, Ready, RefuseCode,
             SILENCE_TIMEOUT, SUBPROTOCOL, StreamOpen, receive, send,
         },
+        work,
     };
 
     const NAME: &str = "quiet-otter-7f3k";
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const WORK_BITS: u8 = 8;
+    const WORK_NONCE: &str = "c2VhbGVkLW5vbmNl";
+    const WORK_REQUIRED_BODY: &str = r#"{"code":"work_required","message":"solve a challenge"}"#;
     const CLIENT_BYTES: &[u8] = b"\x16\x03\x01 client hello";
     const SERVER_BYTES: &[u8] = b"\x16\x03\x03 server hello";
     const REVOKED_REASON: &str = "device was revoked";
@@ -418,6 +488,7 @@ mod tests {
             id: golden_key().device_id(),
             name: NAME.into(),
             host: HOST.into(),
+            client_networks_capped_until: None,
         };
         Mock::given(method("POST"))
             .and(path(PATH_DEVICES))
@@ -445,6 +516,86 @@ mod tests {
             Verifier::new().verify(&key.public_key(), &parts, &headers),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn new_key_registers_with_solved_work() {
+        let server = MockServer::start().await;
+        let key = Arc::new(DeviceKey::generate().unwrap());
+        let device = Device {
+            id: key.device_id(),
+            name: NAME.into(),
+            host: HOST.into(),
+            client_networks_capped_until: None,
+        };
+        Mock::given(method("POST"))
+            .and(path(PATH_DEVICES))
+            .and(body_string_contains(WORK_NONCE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&device))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(PATH_DEVICES))
+            .respond_with(ResponseTemplate::new(400).set_body_string(WORK_REQUIRED_BODY))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(PATH_REGISTER_CHALLENGE))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(RegistrationChallenge {
+                    nonce: WORK_NONCE.into(),
+                    bits: WORK_BITS,
+                    expires: u64::MAX,
+                }),
+            )
+            .mount(&server)
+            .await;
+        let client = RelayClient::new(
+            reqwest::Client::new(),
+            Url::parse(&server.uri()).unwrap(),
+            key.clone(),
+        );
+        assert_eq!(client.register().await.unwrap(), device);
+        let requests = server.received_requests().await.unwrap();
+        let sent: RegisterRequest = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        let work = sent.work.unwrap();
+        assert!(work::verify(
+            &work.nonce,
+            &key.public_key(),
+            work.counter,
+            WORK_BITS
+        ));
+    }
+
+    #[tokio::test]
+    async fn excessive_work_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(PATH_DEVICES))
+            .respond_with(ResponseTemplate::new(400).set_body_string(WORK_REQUIRED_BODY))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(PATH_REGISTER_CHALLENGE))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(RegistrationChallenge {
+                    nonce: WORK_NONCE.into(),
+                    bits: work::MAX_WORK_BITS + 1,
+                    expires: u64::MAX,
+                }),
+            )
+            .mount(&server)
+            .await;
+        let client = RelayClient::new(
+            reqwest::Client::new(),
+            Url::parse(&server.uri()).unwrap(),
+            Arc::new(DeviceKey::generate().unwrap()),
+        );
+        assert!(matches!(
+            client.register().await,
+            Err(ConnectError::TooMuchWork(bits)) if bits == work::MAX_WORK_BITS + 1
+        ));
     }
 
     #[test_case(409, ORDER_PENDING_BODY, ErrorCode::OrderPending, ORDER_PENDING ; "error_body")]

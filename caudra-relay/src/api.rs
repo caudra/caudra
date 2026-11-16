@@ -130,11 +130,15 @@ impl ApiError {
         match self.code() {
             ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
             ErrorCode::UnknownDevice | ErrorCode::NoCertificate => StatusCode::NOT_FOUND,
-            ErrorCode::Revoked => StatusCode::GONE,
+            ErrorCode::Revoked | ErrorCode::Suspended => StatusCode::GONE,
+            ErrorCode::Banned => StatusCode::FORBIDDEN,
             ErrorCode::InvalidRequest if matches!(self, Self::BodyTimeout) => {
                 StatusCode::REQUEST_TIMEOUT
             }
-            ErrorCode::InvalidRequest | ErrorCode::InvalidCsr => StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest
+            | ErrorCode::InvalidCsr
+            | ErrorCode::WorkRequired
+            | ErrorCode::InvalidWork => StatusCode::BAD_REQUEST,
             ErrorCode::RateLimited
             | ErrorCode::RegistrationQuota
             | ErrorCode::OrderQuota
@@ -144,7 +148,7 @@ impl ApiError {
             | ErrorCode::NotCurrent
             | ErrorCode::TooEarly
             | ErrorCode::CertificateRevoked => StatusCode::CONFLICT,
-            ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Busy | ErrorCode::RegistrationClosed => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Internal | ErrorCode::Other => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -187,7 +191,16 @@ impl IntoResponse for ApiError {
             }
             _ => self.to_string(),
         };
-        (self.status(), Json(ErrorBody { code, message })).into_response()
+        (
+            self.status(),
+            Json(ErrorBody {
+                code,
+                message,
+                reason: None,
+                contact: None,
+            }),
+        )
+            .into_response()
     }
 }
 

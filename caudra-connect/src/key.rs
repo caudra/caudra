@@ -22,6 +22,10 @@ impl PublicKey {
         decode(text).map(Self).ok_or(ConnectError::Key)
     }
 
+    pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
+        &self.0
+    }
+
     pub fn device_id(&self) -> String {
         let mut id = encode(digest::digest(&digest::SHA256, &self.0).as_ref());
         id.truncate(DEVICE_ID_LENGTH);

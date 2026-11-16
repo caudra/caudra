@@ -1457,6 +1457,7 @@ mod tests {
                         id: key.device_id(),
                         name: DEVICE_NAME.into(),
                         host: HOST.into(),
+                        client_networks_capped_until: None,
                     };
                     respond(
                         &mut stream,
@@ -1578,6 +1579,7 @@ mod tests {
                             id: registration.public_key.device_id(),
                             name: DEVICE_NAME.into(),
                             host: format!("{DEVICE_NAME}.{id}.{DEFAULT_DEVICE_ZONE}"),
+                            client_networks_capped_until: None,
                         });
                         if lose_response {
                             continue;
@@ -1869,6 +1871,7 @@ mod tests {
                 id: key.device_id(),
                 name: DEVICE_NAME.into(),
                 host: HOST.into(),
+                client_networks_capped_until: None,
             };
             let requests = tokio::spawn(async move {
                 let (mut original, _) = listener.accept().await.unwrap();
