@@ -1,8 +1,9 @@
 //! The device's TLS certificates: a self-signed one from the moment connect
 //! starts, then one the relay orders from a CA for a CSR, renewed inside the
-//! CA's window. The TLS key never leaves the device, and a certificate kept
-//! across restarts is never ordered again while it is good, because the CA
-//! limits how often a name may be ordered.
+//! CA's window. Each names only `*.<device host>`, which covers the secret
+//! address below the host without naming it. The TLS key never leaves the
+//! device, and a certificate kept across restarts is never ordered again while
+//! it is good, because the CA limits how often a name may be ordered.
 
 use std::fmt;
 use std::future::Future;
@@ -11,6 +12,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::api::{CertificateOrder, CertificateState, CertificateStatus, ErrorCode};
+use caudra_connect::label::wildcard;
 use caudra_connect::{ConnectError, RelayClient};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData};
 use rustls::crypto::CryptoProvider;
@@ -18,8 +20,10 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use x509_parser::extensions::GeneralName;
+use x509_parser::certification_request::X509CertificationRequest;
+use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::parse_x509_certificate;
+use x509_parser::prelude::FromDer;
 
 use super::store::{PendingOrder, SelfSigned, Store, StoredCertificate};
 use super::{ConnectFailure, provider};
@@ -27,7 +31,8 @@ use super::{ConnectFailure, provider};
 const NO_CHAIN: &str = "the relay issued a certificate without its chain";
 const BAD_CHAIN: &str = "the certificate chain the relay issued does not parse";
 const NO_REASON: &str = "the relay gave no reason";
-const OTHER_NAME: &str = "the certificate the relay issued is not for this device's host alone";
+const OTHER_NAME: &str =
+    "the certificate the relay issued is not for the wildcard below this device's host alone";
 const OTHER_KEY: &str = "the relay answered the order in flight with a certificate for another key";
 
 /// The relay calls the certificate manager makes, so tests can stand in for
@@ -140,15 +145,17 @@ impl Certificates {
     }
 }
 
-/// The self-signed certificate for `host`, made and kept the first time.
+/// The self-signed certificate for the wildcard below `host`, made and kept
+/// the first time.
 pub(crate) fn self_signed(store: &Store, host: &str) -> Result<SelfSigned, ConnectFailure> {
-    if let Some(kept) = store.self_signed()?.filter(|kept| kept.host == host) {
+    let name = wildcard(host);
+    if let Some(kept) = store.self_signed()?.filter(|kept| kept.host == name) {
         return Ok(kept);
     }
     let key = KeyPair::generate()?;
-    let certificate = params(host)?.self_signed(&key)?;
+    let certificate = params(&name)?.self_signed(&key)?;
     let made = SelfSigned {
-        host: host.to_owned(),
+        host: name,
         key_pem: key.serialize_pem(),
         cert_pem: certificate.pem(),
     };
@@ -156,14 +163,42 @@ pub(crate) fn self_signed(store: &Store, host: &str) -> Result<SelfSigned, Conne
     Ok(made)
 }
 
-/// `host` as the only name and the common name, since the relay refuses a
+/// `name` as the only name and the common name, since the relay refuses a
 /// CSR with any other, such as rcgen's default.
-fn params(host: &str) -> Result<CertificateParams, rcgen::Error> {
-    let mut params = CertificateParams::new(vec![host.to_owned()])?;
-    let mut name = DistinguishedName::new();
-    name.push(DnType::CommonName, host);
-    params.distinguished_name = name;
+fn params(name: &str) -> Result<CertificateParams, rcgen::Error> {
+    let mut params = CertificateParams::new(vec![name.to_owned()])?;
+    let mut distinguished = DistinguishedName::new();
+    distinguished.push(DnType::CommonName, name);
+    params.distinguished_name = distinguished;
     Ok(params)
+}
+
+/// Whether `certificate` names `*.<host>` and nothing else. A device
+/// registered before labels kept one for its bare host, which no client
+/// reaches any more.
+pub(crate) fn names_only_the_wildcard(certificate: &StoredCertificate, host: &str) -> bool {
+    Leaf::parse(&certificate.chain_pem).is_ok_and(|leaf| leaf.names_only(&wildcard(host)))
+}
+
+/// Whether the CSR of `order` names `wanted` and nothing else.
+fn orders_only(order: &PendingOrder, wanted: &str) -> bool {
+    let Ok(der) = URL_SAFE_NO_PAD.decode(&order.csr) else {
+        return false;
+    };
+    let Ok((_, request)) = X509CertificationRequest::from_der(&der) else {
+        return false;
+    };
+    let names: Vec<&GeneralName<'_>> = request
+        .requested_extensions()
+        .into_iter()
+        .flatten()
+        .filter_map(|extension| match extension {
+            ParsedExtension::SubjectAlternativeName(names) => Some(&names.general_names),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    matches!(names.as_slice(), [GeneralName::DNSName(name)] if name.eq_ignore_ascii_case(wanted))
 }
 
 fn certified_key(chain_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, ConnectFailure> {
@@ -185,7 +220,7 @@ pub(crate) enum Next {
     At(u64),
 }
 
-/// Keeps a CA certificate for `host` in `store`, installed in `certificates`.
+/// Keeps a CA certificate for `*.<host>` in `store`, installed in `certificates`.
 pub(crate) struct CertificateManager<'a, R> {
     pub relay: &'a R,
     pub store: &'a Store,
@@ -195,12 +230,21 @@ pub(crate) struct CertificateManager<'a, R> {
 
 impl<R: Relay> CertificateManager<'_, R> {
     /// Installs the certificate kept, and when none is good or it is due,
-    /// orders one or asks after the order in flight.
+    /// orders one or asks after the order in flight. An order kept from
+    /// before labels names the bare host, which the relay refuses, so it is
+    /// dropped for a new one.
     pub(crate) async fn advance(&self, now: u64) -> Result<Next, ConnectFailure> {
         if let Some(order) = self.store.order()? {
-            return self.poll(order).await;
+            if orders_only(&order, &wildcard(self.host)) {
+                return self.poll(order).await;
+            }
+            self.store.save_order(None)?;
         }
-        let replaces = match self.store.certificate()? {
+        let kept = self
+            .store
+            .certificate()?
+            .filter(|kept| names_only_the_wildcard(kept, self.host));
+        let replaces = match kept {
             None => None,
             Some(kept) => {
                 if self.certificates.valid_until() != Some(kept.not_after) && now < kept.not_after {
@@ -240,11 +284,11 @@ impl<R: Relay> CertificateManager<'_, R> {
         self.store.save_order(None)
     }
 
-    /// Orders with a fresh key, which the CSR's only name is `host` for. The
-    /// order is kept before it is sent, so a restart never orders twice.
+    /// Orders with a fresh key, which the CSR's only name is `*.<host>` for.
+    /// The order is kept before it is sent, so a restart never orders twice.
     async fn order(&self, replaces: Option<String>) -> Result<Next, ConnectFailure> {
         let key = KeyPair::generate()?;
-        let csr = params(self.host)?.serialize_request(&key)?;
+        let csr = params(&wildcard(self.host))?.serialize_request(&key)?;
         let order = PendingOrder {
             key_pem: key.serialize_pem(),
             csr: URL_SAFE_NO_PAD.encode(csr.der()),
@@ -353,7 +397,7 @@ impl<R: Relay> CertificateManager<'_, R> {
     }
 
     /// Keeps and installs the certificate the relay issued for `order`'s key,
-    /// as long as `host` is its only name. A certificate for another key or
+    /// as long as `*.<host>` is its only name. A certificate for another key or
     /// another name means the relay misbehaves, so the caller waits long
     /// before it asks again. The order is kept for another key and dropped
     /// for another name.
@@ -383,8 +427,7 @@ impl<R: Relay> CertificateManager<'_, R> {
                 if leaf.public_key != key.subject_public_key_info() {
                     return Err(ConnectFailure::Mismatch(OTHER_KEY));
                 }
-                if !matches!(leaf.names.as_slice(), [Some(name)] if name.eq_ignore_ascii_case(self.host))
-                {
+                if !leaf.names_only(&wildcard(self.host)) {
                     self.store.save_order(None)?;
                     return Err(ConnectFailure::Mismatch(OTHER_NAME));
                 }
@@ -445,6 +488,10 @@ impl Leaf {
             not_after: seconds(leaf.validity().not_after.timestamp())?,
         })
     }
+
+    fn names_only(&self, wanted: &str) -> bool {
+        matches!(self.names.as_slice(), [Some(name)] if name.eq_ignore_ascii_case(wanted))
+    }
 }
 
 #[cfg(test)]
@@ -462,8 +509,8 @@ mod tests {
         SuspensionReason,
     };
     use rcgen::{
-        BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, DnValue,
-        IsCa, Issuer, KeyPair, SanType, date_time_ymd,
+        BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
+        DnType, DnValue, IsCa, Issuer, KeyPair, SanType, date_time_ymd,
     };
     use rustls::pki_types::CertificateSigningRequestDer;
     use tempfile::TempDir;
@@ -471,12 +518,14 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        CertificateManager, Certificates, Next, OTHER_KEY, OTHER_NAME, Relay, self_signed,
+        CertificateManager, Certificates, Next, OTHER_KEY, OTHER_NAME, Relay,
+        names_only_the_wildcard, self_signed,
     };
     use crate::connect::ConnectFailure;
-    use crate::connect::store::{Store, private_state};
+    use crate::connect::store::{PendingOrder, Store, StoredCertificate, private_state};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const WILDCARD_HOST: &str = "*.quiet-otter-7f3k.d.caudra.net";
     const OTHER_HOST: &str = "loud-heron-2q9z.d.caudra.net";
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const FIRST_ID: &str = "first-certificate";
@@ -522,21 +571,28 @@ mod tests {
         }
     }
 
-    /// Names a CA might put on a certificate other than the host alone.
+    /// Names a CA might put on a certificate other than the wildcard below the
+    /// host alone.
     #[derive(Clone, Copy, Debug)]
     enum Names {
-        HostAndAnother,
+        WildcardAndAnother,
         Another,
-        HostAndAddress,
+        WildcardAndAddress,
+        BareHost,
+        WildcardAndBareHost,
     }
 
     impl Names {
         fn sans(self) -> Vec<SanType> {
             let dns = |name: &str| SanType::DnsName(name.try_into().unwrap());
             match self {
-                Self::HostAndAnother => vec![dns(HOST), dns(OTHER_HOST)],
+                Self::WildcardAndAnother => vec![dns(WILDCARD_HOST), dns(OTHER_HOST)],
                 Self::Another => vec![dns(OTHER_HOST)],
-                Self::HostAndAddress => vec![dns(HOST), SanType::IpAddress(LOOPBACK)],
+                Self::WildcardAndAddress => {
+                    vec![dns(WILDCARD_HOST), SanType::IpAddress(LOOPBACK)]
+                }
+                Self::BareHost => vec![dns(HOST)],
+                Self::WildcardAndBareHost => vec![dns(WILDCARD_HOST), dns(HOST)],
             }
         }
     }
@@ -757,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_order_asks_for_the_host_alone() {
+    fn the_first_order_asks_for_the_wildcard_below_the_host_alone() {
         let fixture = Fixture::new();
         let relay = FakeRelay::new(&[Answer::Issue]);
 
@@ -772,12 +828,15 @@ mod tests {
         let request = CertificateSigningRequestParams::from_der(&der).unwrap();
         assert_eq!(
             request.params.subject_alt_names,
-            [SanType::DnsName(HOST.try_into().unwrap())]
+            [SanType::DnsName(WILDCARD_HOST.try_into().unwrap())]
         );
         let names: Vec<(&DnType, &DnValue)> = request.params.distinguished_name.iter().collect();
         assert_eq!(
             names,
-            [(&DnType::CommonName, &DnValue::Utf8String(HOST.to_owned()))]
+            [(
+                &DnType::CommonName,
+                &DnValue::Utf8String(WILDCARD_HOST.to_owned())
+            )]
         );
         assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
     }
@@ -1018,10 +1077,12 @@ mod tests {
         assert_ne!(fixture.presented(), presented);
     }
 
-    #[test_case(Names::HostAndAnother ; "host_and_another")]
+    #[test_case(Names::WildcardAndAnother ; "wildcard_and_another")]
     #[test_case(Names::Another ; "another_host")]
-    #[test_case(Names::HostAndAddress ; "host_and_an_address")]
-    fn a_certificate_for_more_than_the_host_is_never_installed(names: Names) {
+    #[test_case(Names::WildcardAndAddress ; "wildcard_and_an_address")]
+    #[test_case(Names::BareHost ; "bare_host")]
+    #[test_case(Names::WildcardAndBareHost ; "wildcard_and_bare_host")]
+    fn a_certificate_for_anything_but_the_wildcard_is_never_installed(names: Names) {
         let fixture = Fixture::new();
         let relay = FakeRelay::new(&[Answer::IssueNaming(names)]);
 
@@ -1042,6 +1103,74 @@ mod tests {
 
         assert!(matches!(error, ConnectFailure::Refused(reason) if reason == ORDER_REFUSED));
         assert!(fixture.store.order().unwrap().is_none());
+    }
+
+    /// A device registered before labels kept a certificate for its bare
+    /// host, which no client reaches, so it orders the wildcard at once.
+    #[test]
+    fn a_kept_certificate_for_the_bare_host_is_replaced_by_a_new_wildcard_order() {
+        let mut fixture = Fixture::new();
+        let authority = CertificateAuthority::new();
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        let csr = params.serialize_request(&key).unwrap();
+        let chain_pem = authority.sign(&URL_SAFE_NO_PAD.encode(csr.der()), None);
+        let bare = StoredCertificate {
+            key_pem: key.serialize_pem(),
+            chain_pem,
+            cert_id: Some(FIRST_ID.to_owned()),
+            not_before: NOT_BEFORE,
+            not_after: NOT_AFTER,
+            renewal: None,
+        };
+        fixture.store.save_certificate(Some(&bare)).unwrap();
+        assert!(!names_only_the_wildcard(&bare, HOST));
+        fixture.restart();
+        let relay = FakeRelay::new(&[Answer::Issue]);
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].replaces, None);
+        let kept = fixture.store.certificate().unwrap().unwrap();
+        assert!(names_only_the_wildcard(&kept, HOST));
+        assert_eq!(fixture.certificates.valid_until(), Some(NOT_AFTER));
+    }
+
+    /// An order kept from before labels names the bare host, which the
+    /// relay refuses whether it was sent or not, so a new wildcard order
+    /// replaces it at once.
+    #[test_case(false ; "unsubmitted")]
+    #[test_case(true ; "submitted")]
+    fn an_order_kept_for_the_bare_host_is_replaced_by_a_new_wildcard_order(submitted: bool) {
+        let mut fixture = Fixture::new();
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        let bare_csr = URL_SAFE_NO_PAD.encode(params.serialize_request(&key).unwrap().der());
+        fixture
+            .store
+            .save_order(Some(&PendingOrder {
+                key_pem: key.serialize_pem(),
+                csr: bare_csr.clone(),
+                replaces: None,
+                submitted,
+            }))
+            .unwrap();
+        fixture.restart();
+        let relay = FakeRelay::new(&[Answer::Issue]);
+
+        let next = block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+
+        assert_eq!(next, Next::At(WINDOW_START));
+        let orders = relay.orders();
+        assert_eq!(orders.len(), 1);
+        assert_ne!(orders[0].csr, bare_csr);
+        let kept = fixture.store.certificate().unwrap().unwrap();
+        assert!(names_only_the_wildcard(&kept, HOST));
     }
 
     #[test]

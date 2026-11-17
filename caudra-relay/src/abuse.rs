@@ -1,5 +1,6 @@
 //! The authority's side of abuse handling beyond the registry: counting the events, telling the
-//! operator's webhook about each, and how a suspended key hears why.
+//! operator's webhook about each, and how a suspended key hears why. Logs and alerts show an
+//! event's detail with any device label redacted, which only the registry keeps.
 
 use std::{
     collections::BTreeMap,
@@ -12,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use caudra_connect::label::redact;
 use serde::Serialize;
 use thiserror::Error;
 #[cfg(test)]
@@ -136,7 +138,7 @@ impl Abuse {
             name = event.name,
             source = event.source.label(),
             action = event.action.label(),
-            detail = event.detail,
+            detail = %redact(&event.detail),
             "abuse event"
         );
         let Some(alerts) = &self.alerts else {
@@ -146,7 +148,7 @@ impl Abuse {
             event: event.id,
             device: event.name.clone(),
             source: event.source.label(),
-            detail: event.detail.clone(),
+            detail: redact(&event.detail).into_owned(),
             action: event.action.label(),
         };
         if alerts.try_send(alert).is_err() {

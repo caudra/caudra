@@ -9,7 +9,10 @@ use std::{
 
 use caudra_connect::{
     PublicKey,
-    api::{CertificateState, CertificateStatus, RenewalWindow, SuspensionReason},
+    api::{
+        CertificateState, CertificateStatus, LABEL_CHANGES_PER_DAY, RenewalWindow, SuspensionReason,
+    },
+    label::LabelHash,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -239,6 +242,20 @@ const MIGRATIONS: &[&str] = &[
             WHERE excluded.until > banned_networks.until;
     DELETE FROM banned_networks WHERE network LIKE '%::/64';
 ",
+    "
+    ALTER TABLE devices ADD COLUMN label_hash TEXT;
+    ALTER TABLE mirror ADD COLUMN label_hash TEXT;
+    -- An older relay mirrored bindings without their hash, at versions the next full list
+    -- would not replace, so it lists them all again.
+    DELETE FROM mirror;
+    -- Labels a device replaced, so a report of an address it served before still names it.
+    CREATE TABLE device_labels (
+        device_id TEXT NOT NULL,
+        label_hash TEXT NOT NULL,
+        replaced_at INTEGER NOT NULL
+    );
+    CREATE INDEX device_labels_by_device ON device_labels (device_id, replaced_at);
+",
 ];
 
 #[derive(Debug, Error)]
@@ -257,8 +274,14 @@ pub enum RegistryError {
     Names,
     #[error("registry holds an invalid public key for device {0}")]
     Key(String),
+    #[error("registry holds an invalid label hash for device {0}")]
+    LabelHash(String),
     #[error("too many devices registered from this address today")]
     RegistrationQuota,
+    #[error(
+        "the device changed its label {LABEL_CHANGES_PER_DAY} times in the last 24 hours; try again later"
+    )]
+    LabelChangeLimit,
     #[error("the authority registered as many devices today as it allows")]
     RegistrationBudget,
     #[error("this network may not register devices")]
@@ -315,6 +338,27 @@ pub struct DeviceRecord {
     /// Until when the relay refuses client networks beyond the device's daily cap.
     #[serde(default)]
     pub capped_until: Option<u64>,
+    /// The hash of the label the device answers at, none for a device registered before
+    /// labels that has not set one yet.
+    #[serde(default)]
+    pub label_hash: Option<LabelHash>,
+}
+
+/// The key a registration names and the hash of the label it asks for.
+#[derive(Debug, Clone)]
+pub struct Applicant {
+    pub public_key: PublicKey,
+    pub label_hash: Option<LabelHash>,
+}
+
+#[cfg(test)]
+impl From<PublicKey> for Applicant {
+    fn from(public_key: PublicKey) -> Self {
+        Self {
+            public_key,
+            label_hash: None,
+        }
+    }
 }
 
 /// A registration challenge's nonce, spent by the registration its work carries.
@@ -336,11 +380,15 @@ pub enum Work {
     Exempt,
 }
 
-/// A name and key the authority binds to a device id.
+/// A name, key and label hash the authority binds to a device id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     pub name: String,
     pub public_key: PublicKey,
+    /// Absent from an authority that predates labels, whose devices the relay then never
+    /// reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_hash: Option<LabelHash>,
 }
 
 /// What the authority holds for a device id.
@@ -456,19 +504,25 @@ impl Registry {
             .await?
     }
 
-    /// Registers `public_key` under a fresh name in `location`, or returns its existing device
-    /// there. Only new devices count against `client`'s and the location's daily quotas, need a
-    /// network that is not banned, a location open to registrations, and `work` spent. A key
-    /// stays bound to the location it first registered in, even after its device expired.
+    /// Registers the applicant's key under a fresh name in `location`, or returns its existing
+    /// device there, which takes the applicant's label hash when it names one, as
+    /// [`Registry::set_label`] would. Only new devices
+    /// count against `client`'s and the location's daily quotas, need a network that is not
+    /// banned, a location open to registrations, and `work` spent. A key stays bound to the
+    /// location it first registered in, even after its device expired.
     pub async fn register(
         &self,
-        public_key: PublicKey,
+        applicant: Applicant,
         location: String,
         client: ClientKey,
         limits: RegistrationLimits,
         work: Work,
         now: u64,
     ) -> Result<DeviceRecord> {
+        let Applicant {
+            public_key,
+            label_hash,
+        } = applicant;
         let since = sql_int(now.saturating_sub(DAY_SECS));
         let now = sql_int(now);
         self.call(move |connection| {
@@ -477,7 +531,7 @@ impl Registry {
             if bound_location(&transaction, &id)?.is_some_and(|bound| bound != location) {
                 return Err(RegistryError::OtherLocation);
             }
-            if let Some(device) = device(&transaction, &id)? {
+            if let Some(mut device) = device(&transaction, &id)? {
                 if device.revoked {
                     return Err(RegistryError::Revoked);
                 }
@@ -485,6 +539,12 @@ impl Registry {
                     "UPDATE devices SET last_seen = ?2 WHERE id = ?1",
                     params![id, now],
                 )?;
+                if let Some(label_hash) = label_hash
+                    && device.label_hash.as_ref() != Some(&label_hash)
+                {
+                    replace_label_hash(&transaction, &device, &label_hash, now)?;
+                    device.label_hash = Some(label_hash);
+                }
                 transaction.commit()?;
                 return Ok(device);
             }
@@ -505,15 +565,17 @@ impl Registry {
             }
             let name = fresh_name(&transaction)?;
             transaction.execute(
-                "INSERT INTO devices (id, name, public_key, created, last_seen, location, network)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+                "INSERT INTO devices
+                 (id, name, public_key, created, last_seen, location, network, label_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)",
                 params![
                     id,
                     name,
                     public_key.to_string(),
                     now,
                     location,
-                    client.site()
+                    client.site(),
+                    label_hash.as_ref().map(LabelHash::as_str)
                 ],
             )?;
             transaction.execute(
@@ -539,7 +601,27 @@ impl Registry {
                 location,
                 suspended: None,
                 capped_until: None,
+                label_hash,
             })
+        })
+        .await
+    }
+
+    /// Sets the label hash of the device `id`, unless it is revoked or unknown, and returns
+    /// whether it did. A changed hash reaches the relays with the next sync, and the one it
+    /// replaces stays on record for a year. The hash the device holds already changes nothing.
+    pub async fn set_label(&self, id: String, label_hash: LabelHash, now: u64) -> Result<bool> {
+        let now = sql_int(now);
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let Some(device) = device(&transaction, &id)?.filter(|device| !device.revoked) else {
+                return Ok(false);
+            };
+            if device.label_hash.as_ref() != Some(&label_hash) {
+                replace_label_hash(&transaction, &device, &label_hash, now)?;
+            }
+            transaction.commit()?;
+            Ok(true)
         })
         .await
     }
@@ -590,6 +672,20 @@ impl Registry {
                 )?
                 .query_map([], |row| Ok((row.get(0)?, unix_int(row.get(1)?))))?
                 .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// The label hashes the device `id` held before its current one, kept for a year.
+    pub async fn former_label_hashes(&self, id: String) -> Result<Vec<LabelHash>> {
+        self.call(move |connection| {
+            connection
+                .prepare("SELECT label_hash FROM device_labels WHERE device_id = ?1")?
+                .query_map([&id], |row| row.get::<_, String>(0))?
+                .map(|hash| {
+                    LabelHash::parse(&hash?).map_err(|_| RegistryError::LabelHash(id.clone()))
+                })
+                .collect()
         })
         .await
     }
@@ -648,8 +744,10 @@ impl Registry {
 
     /// Removes devices unseen since `cutoff`, retiring their names for good, and forgets quota
     /// events no window looks at any more, spent nonces and bans that expired, and abuse events
-    /// older than a year. Suspended devices stay, so their keys keep hearing why. Returns the
-    /// retired names.
+    /// and labels replaced more than a year ago. Suspended devices stay, so their keys keep
+    /// hearing why. The labels a removed device replaced stay until that yearly prune too, on
+    /// purpose: every former label keeps the retention of the abuse events it explains, and
+    /// only a live device is ever named by a report. Returns the retired names.
     pub async fn expire(&self, cutoff: u64, now: u64) -> Result<Vec<String>> {
         let quota_cutoff = sql_int(now.saturating_sub(WEEK_SECS));
         let abuse_cutoff = sql_int(now.saturating_sub(YEAR_SECS));
@@ -677,6 +775,10 @@ impl Registry {
             transaction.execute("DELETE FROM banned_networks WHERE until <= ?1", [now])?;
             transaction.execute(
                 "DELETE FROM abuse_events WHERE observed_at < ?1",
+                [abuse_cutoff],
+            )?;
+            transaction.execute(
+                "DELETE FROM device_labels WHERE replaced_at < ?1",
                 [abuse_cutoff],
             )?;
             transaction.commit()?;
@@ -998,7 +1100,7 @@ impl Registry {
             let changes = transaction
                 .prepare(
                     "SELECT device_changes.version, device_changes.device, devices.name,
-                     devices.public_key, devices.revoked
+                     devices.public_key, devices.revoked, devices.label_hash
                      FROM device_changes LEFT JOIN devices ON devices.id = device_changes.device
                      WHERE device_changes.version > ?1 AND device_changes.location = ?2
                      ORDER BY device_changes.version",
@@ -1010,13 +1112,20 @@ impl Registry {
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, Option<bool>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .map(|row| {
-                    let (version, id, name, public_key, revoked) = row?;
+                    let (version, id, name, public_key, revoked, label_hash) = row?;
                     Ok(DeviceChange {
                         version: unix_int(version),
-                        state: device_state(&id, name, public_key, revoked.unwrap_or_default())?,
+                        state: device_state(
+                            &id,
+                            name,
+                            public_key,
+                            revoked.unwrap_or_default(),
+                            label_hash,
+                        )?,
                         id,
                     })
                 })
@@ -1069,13 +1178,15 @@ impl Registry {
         self.call(move |connection| {
             let row = connection
                 .query_row(
-                    "SELECT name, public_key, revoked FROM mirror WHERE id = ?1",
+                    "SELECT name, public_key, revoked, label_hash FROM mirror WHERE id = ?1",
                     [&id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
             match row {
-                Some((name, public_key, revoked)) => device_state(&id, name, public_key, revoked),
+                Some((name, public_key, revoked, label_hash)) => {
+                    device_state(&id, name, public_key, revoked, label_hash)
+                }
                 None => Ok(DeviceState::Unknown),
             }
         })
@@ -1085,7 +1196,8 @@ impl Registry {
     /// Mirrors each change over an older version of its device, keeping a row for a device the
     /// authority no longer knows so no older answer brings it back. With `full`, the cursor of
     /// the authority's whole list, it also drops rows the list lacks that are not newer. Returns
-    /// the names of devices that were admitted before and no longer are.
+    /// the names of devices that were admitted before and no longer are, or whose label hash
+    /// changed, so their tunnels close and come back with the new one.
     pub async fn apply_changes(
         &self,
         changes: Vec<DeviceChange>,
@@ -1095,30 +1207,33 @@ impl Registry {
             let transaction = connection.transaction()?;
             let mut lost = Vec::new();
             for change in &changes {
-                let before: Option<(Option<String>, bool, i64)> = transaction
+                let before: Option<(Option<String>, bool, i64, Option<String>)> = transaction
                     .query_row(
-                        "SELECT name, revoked, version FROM mirror WHERE id = ?1",
+                        "SELECT name, revoked, version, label_hash FROM mirror WHERE id = ?1",
                         [&change.id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()?;
                 let version = sql_int(change.version);
                 if before
                     .as_ref()
-                    .is_some_and(|(_, _, mirrored)| *mirrored >= version)
+                    .is_some_and(|(_, _, mirrored, _)| *mirrored >= version)
                 {
                     continue;
                 }
-                let admitted = before.and_then(|(name, revoked, _)| name.filter(|_| !revoked));
-                let (name, public_key, revoked) = match &change.state {
+                let (name, public_key, revoked, label_hash) = match &change.state {
                     DeviceState::Bound(binding) => (
                         Some(binding.name.as_str()),
                         Some(binding.public_key.to_string()),
                         false,
+                        binding.label_hash.as_ref().map(LabelHash::as_str),
                     ),
-                    DeviceState::Revoked => (None, None, true),
-                    DeviceState::Unknown => (None, None, false),
+                    DeviceState::Revoked => (None, None, true, None),
+                    DeviceState::Unknown => (None, None, false, None),
                 };
+                let admitted = before.and_then(|(name, revoked, _, admitted_hash)| {
+                    name.filter(|_| !revoked).map(|name| (name, admitted_hash))
+                });
                 if let Some(name) = name {
                     let taken: Option<(String, bool)> = transaction
                         .query_row(
@@ -1132,15 +1247,15 @@ impl Registry {
                     }
                 }
                 transaction.execute(
-                    "INSERT INTO mirror (id, name, public_key, revoked, version)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO mirror (id, name, public_key, revoked, version, label_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT (id) DO UPDATE SET name = excluded.name,
                      public_key = excluded.public_key, revoked = excluded.revoked,
-                     version = excluded.version",
-                    params![change.id, name, public_key, revoked, version],
+                     version = excluded.version, label_hash = excluded.label_hash",
+                    params![change.id, name, public_key, revoked, version, label_hash],
                 )?;
-                if let Some(admitted) = admitted
-                    && name != Some(admitted.as_str())
+                if let Some((admitted, admitted_hash)) = admitted
+                    && (name != Some(admitted.as_str()) || admitted_hash.as_deref() != label_hash)
                 {
                     lost.push(admitted);
                 }
@@ -1342,7 +1457,8 @@ fn migrate_to(connection: &mut Connection, target: usize) -> Result<()> {
 fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
     let row = connection
         .query_row(
-            "SELECT name, public_key, revoked, location, suspended_reason, capped_until
+            "SELECT name, public_key, revoked, location, suspended_reason, capped_until,
+             label_hash
              FROM devices WHERE id = ?1",
             [id],
             |row| {
@@ -1353,12 +1469,13 @@ fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
                     row.get(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(name, public_key, revoked, location, suspended, capped_until)| {
+        |(name, public_key, revoked, location, suspended, capped_until, label_hash)| {
             let public_key =
                 PublicKey::parse(&public_key).map_err(|_| RegistryError::Key(id.to_owned()))?;
             Ok(DeviceRecord {
@@ -1369,10 +1486,47 @@ fn device(connection: &Connection, id: &str) -> Result<Option<DeviceRecord>> {
                 location,
                 suspended: suspended.map(|reason| parse_reason(&reason)),
                 capped_until: capped_until.map(unix_int),
+                label_hash: parse_label_hash(id, label_hash)?,
             })
         },
     )
     .transpose()
+}
+
+fn parse_label_hash(id: &str, label_hash: Option<String>) -> Result<Option<LabelHash>> {
+    label_hash
+        .map(|hash| LabelHash::parse(&hash).map_err(|_| RegistryError::LabelHash(id.to_owned())))
+        .transpose()
+}
+
+/// Gives `device` the label hash `label_hash` and keeps the one it replaces, unless the device
+/// replaced [`LABEL_CHANGES_PER_DAY`] labels in the 24 hours before `now`. Setting the first
+/// label replaces none and is always allowed.
+fn replace_label_hash(
+    transaction: &Transaction<'_>,
+    device: &DeviceRecord,
+    label_hash: &LabelHash,
+    now: i64,
+) -> Result<()> {
+    if let Some(former) = &device.label_hash {
+        let changes: u32 = transaction.query_row(
+            "SELECT COUNT(*) FROM device_labels WHERE device_id = ?1 AND replaced_at > ?2",
+            params![device.id, now.saturating_sub(sql_int(DAY_SECS))],
+            |row| row.get(0),
+        )?;
+        if changes >= LABEL_CHANGES_PER_DAY {
+            return Err(RegistryError::LabelChangeLimit);
+        }
+        transaction.execute(
+            "INSERT INTO device_labels (device_id, label_hash, replaced_at) VALUES (?1, ?2, ?3)",
+            params![device.id, former.as_str(), now],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE devices SET label_hash = ?2 WHERE id = ?1",
+        params![device.id, label_hash.as_str()],
+    )?;
+    record_change(transaction, &device.id)
 }
 
 fn device_state(
@@ -1380,6 +1534,7 @@ fn device_state(
     name: Option<String>,
     public_key: Option<String>,
     revoked: bool,
+    label_hash: Option<String>,
 ) -> Result<DeviceState> {
     Ok(match (name, public_key) {
         _ if revoked => DeviceState::Revoked,
@@ -1387,6 +1542,7 @@ fn device_state(
             name,
             public_key: PublicKey::parse(&public_key)
                 .map_err(|_| RegistryError::Key(id.to_owned()))?,
+            label_hash: parse_label_hash(id, label_hash)?,
         }),
         _ => DeviceState::Unknown,
     })
@@ -1605,16 +1761,18 @@ mod tests {
     use caudra_connect::{
         DeviceKey,
         api::{CertificateState, SuspensionReason},
+        label::{Label, LabelHash},
     };
     use rusqlite::{Connection, params};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState, FailedOrder,
-        FlaggedDevice, MIGRATIONS, NetworkAdmission, OrderLimits, OrderRequest, RegistrationLimits,
-        Registry, RegistryError, RenewalWindow, Result, WEEK_SECS, Work,
-        client_networks::PENDING_FLAG_LIFETIME_SECS, migrate_to, sql_int, unix_int,
+        Applicant, Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState,
+        FailedOrder, FlaggedDevice, LABEL_CHANGES_PER_DAY, MIGRATIONS, NetworkAdmission,
+        OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError, RenewalWindow,
+        Result, WEEK_SECS, Work, YEAR_SECS, client_networks::PENDING_FLAG_LIFETIME_SECS,
+        migrate_to, sql_int, unix_int,
     };
     use crate::{Limits, certificates::Issued, issuer::TxtRecord, throttle::ClientKey};
 
@@ -1650,6 +1808,8 @@ mod tests {
     const BEFORE_ABUSE_CONTROLS: usize = 6;
     /// The schema version before networks were IPv6 /48s and client network flags were kept.
     const BEFORE_SLASH_48_NETWORKS: usize = 7;
+    /// The schema version before devices had a label.
+    const BEFORE_LABELS: usize = 8;
     const PHISHING: &str = "phishing";
     const MALWARE: &str = "malware";
     const LONG_BAN_DAYS: u64 = 7;
@@ -1707,7 +1867,7 @@ mod tests {
         let key = DeviceKey::generate().unwrap().public_key();
         registry
             .register(
-                key,
+                key.into(),
                 NO_LOCATION.into(),
                 client,
                 REGISTRATIONS,
@@ -1760,7 +1920,7 @@ mod tests {
         };
         let register_with = |client: ClientKey| {
             registry.register(
-                DeviceKey::generate().unwrap().public_key(),
+                DeviceKey::generate().unwrap().public_key().into(),
                 NO_LOCATION.into(),
                 client,
                 limits,
@@ -1814,7 +1974,7 @@ mod tests {
         assert_eq!(registry.device(device.id.clone()).await.unwrap(), None);
         let again = registry
             .register(
-                device.public_key,
+                device.public_key.into(),
                 NO_LOCATION.into(),
                 client(),
                 REGISTRATIONS,
@@ -1844,7 +2004,7 @@ mod tests {
         assert!(matches!(
             registry
                 .register(
-                    device.public_key,
+                    device.public_key.into(),
                     NO_LOCATION.into(),
                     client(),
                     REGISTRATIONS,
@@ -2048,7 +2208,7 @@ mod tests {
         let register_at = |index: u32, location: &str| {
             let address = Ipv4Addr::from(u32::from(CLIENT) + index);
             registry.register(
-                DeviceKey::generate().unwrap().public_key(),
+                DeviceKey::generate().unwrap().public_key().into(),
                 location.into(),
                 ClientKey::new(IpAddr::V4(address)),
                 REGISTRATIONS,
@@ -2168,6 +2328,7 @@ mod tests {
                 state: DeviceState::Bound(Binding {
                     name: device.name.clone(),
                     public_key: device.public_key.clone(),
+                    label_hash: None,
                 }),
             }]
         );
@@ -2194,6 +2355,7 @@ mod tests {
             state: DeviceState::Bound(Binding {
                 name: MIRRORED_NAME.into(),
                 public_key: key.public_key(),
+                label_hash: None,
             }),
         }
     }
@@ -2282,7 +2444,7 @@ mod tests {
         let key = DeviceKey::generate().unwrap().public_key();
         registry
             .register(
-                key,
+                key.into(),
                 location.into(),
                 client(),
                 REGISTRATIONS,
@@ -2368,7 +2530,7 @@ mod tests {
         assert!(matches!(
             registry
                 .register(
-                    expired,
+                    expired.into(),
                     EU.into(),
                     client(),
                     REGISTRATIONS,
@@ -2455,6 +2617,361 @@ mod tests {
         );
         let (_, versions) = bindings_and_versions(&path);
         assert_eq!(versions.len(), MIGRATIONS.len());
+    }
+
+    #[tokio::test]
+    async fn a_registry_from_before_labels_upgrades_with_its_devices_unlabelled() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DB_FILE);
+        let key = DeviceKey::generate().unwrap().public_key();
+        let mut connection = Connection::open(&path).unwrap();
+        migrate_to(&mut connection, BEFORE_LABELS).unwrap();
+        connection
+            .execute(
+                "INSERT INTO devices (id, name, public_key, created, last_seen, location)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                params![
+                    key.device_id(),
+                    MIRRORED_NAME,
+                    key.to_string(),
+                    sql_int(NOW),
+                    NO_LOCATION
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let registry = Registry::open(&path).unwrap();
+
+        let device = registry.device(key.device_id()).await.unwrap().unwrap();
+        assert_eq!(
+            (device.name.as_str(), device.label_hash),
+            (MIRRORED_NAME, None)
+        );
+        let (_, versions) = bindings_and_versions(&path);
+        assert_eq!(versions.len(), MIGRATIONS.len());
+        let label_hash = new_label_hash();
+        assert!(
+            registry
+                .set_label(device.id.clone(), label_hash.clone(), NOW)
+                .await
+                .unwrap()
+        );
+        let device = registry.device(device.id).await.unwrap().unwrap();
+        assert_eq!(device.label_hash, Some(label_hash));
+    }
+
+    #[tokio::test]
+    async fn a_mirror_from_before_labels_takes_the_hash_of_a_binding_at_the_same_version() {
+        let (_issuer_directory, issuer) = registry();
+        let label_hash = new_label_hash();
+        let device = issuer
+            .register(
+                Applicant {
+                    public_key: DeviceKey::generate().unwrap().public_key(),
+                    label_hash: Some(label_hash.clone()),
+                },
+                NO_LOCATION.into(),
+                client(),
+                REGISTRATIONS,
+                Work::Exempt,
+                NOW,
+            )
+            .await
+            .unwrap();
+        let listed = issuer.changes(0, NO_LOCATION.into()).await.unwrap();
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(DB_FILE);
+        let mut connection = Connection::open(&path).unwrap();
+        migrate_to(&mut connection, BEFORE_LABELS).unwrap();
+        connection
+            .execute(
+                "INSERT INTO mirror (id, name, public_key, revoked, version) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![
+                    device.id,
+                    device.name,
+                    device.public_key.to_string(),
+                    sql_int(listed.changes[0].version)
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let mirror = Registry::open(&path).unwrap();
+        mirror
+            .apply_changes(listed.changes, Some(listed.cursor))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mirrored_label_hash(mirror.mirrored(device.id).await.unwrap()),
+            Some(label_hash)
+        );
+    }
+
+    fn new_label_hash() -> LabelHash {
+        Label::generate().unwrap().hash()
+    }
+
+    fn mirrored_label_hash(state: DeviceState) -> Option<LabelHash> {
+        match state {
+            DeviceState::Bound(binding) => binding.label_hash,
+            state => panic!("expected a bound device, got {state:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_label_hash_is_stored_replaced_and_mirrored() {
+        let (_mirror_directory, mirror) = registry();
+        let (_directory, registry) = registry();
+        let key = DeviceKey::generate().unwrap().public_key();
+        let applicant = |label_hash: &LabelHash| Applicant {
+            public_key: key.clone(),
+            label_hash: Some(label_hash.clone()),
+        };
+        let first = new_label_hash();
+        let device = registry
+            .register(
+                applicant(&first),
+                NO_LOCATION.into(),
+                client(),
+                REGISTRATIONS,
+                Work::Exempt,
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(device.label_hash, Some(first.clone()));
+        let mirror_all = async || {
+            let changes = registry.changes(0, NO_LOCATION.into()).await.unwrap();
+            mirror.apply_changes(changes.changes, None).await.unwrap()
+        };
+        assert!(mirror_all().await.is_empty());
+        assert_eq!(
+            mirrored_label_hash(mirror.mirrored(device.id.clone()).await.unwrap()),
+            Some(first)
+        );
+
+        let second = new_label_hash();
+        assert!(
+            registry
+                .set_label(device.id.clone(), second.clone(), NOW)
+                .await
+                .unwrap()
+        );
+        assert_eq!(mirror_all().await, vec![device.name.clone()]);
+        assert_eq!(
+            mirrored_label_hash(mirror.mirrored(device.id.clone()).await.unwrap()),
+            Some(second)
+        );
+
+        let third = new_label_hash();
+        let registered_again = registry
+            .register(
+                applicant(&third),
+                NO_LOCATION.into(),
+                client(),
+                REGISTRATIONS,
+                Work::Exempt,
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(registered_again.label_hash, Some(third));
+
+        registry.revoke(device.id.clone(), NOW).await.unwrap();
+        assert!(
+            !registry
+                .set_label(device.id, new_label_hash(), NOW)
+                .await
+                .unwrap()
+        );
+        let unknown = DeviceKey::generate().unwrap().device_id();
+        assert!(
+            !registry
+                .set_label(unknown, new_label_hash(), NOW)
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn labelled_device(registry: &Registry, label_hash: &LabelHash) -> DeviceRecord {
+        registry
+            .register(
+                Applicant {
+                    public_key: DeviceKey::generate().unwrap().public_key(),
+                    label_hash: Some(label_hash.clone()),
+                },
+                NO_LOCATION.into(),
+                client(),
+                REGISTRATIONS,
+                Work::Exempt,
+                NOW,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_label_keeps_the_former_one_and_the_same_label_changes_nothing() {
+        let (_directory, registry) = registry();
+        let first = new_label_hash();
+        let device = labelled_device(&registry, &first).await;
+        assert!(
+            registry
+                .set_label(device.id.clone(), first.clone(), NOW)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            registry
+                .former_label_hashes(device.id.clone())
+                .await
+                .unwrap(),
+            Vec::<LabelHash>::new()
+        );
+
+        let second = new_label_hash();
+        assert!(
+            registry
+                .set_label(device.id.clone(), second.clone(), NOW)
+                .await
+                .unwrap()
+        );
+        assert!(
+            registry
+                .set_label(device.id.clone(), second.clone(), NOW)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            registry
+                .former_label_hashes(device.id.clone())
+                .await
+                .unwrap(),
+            vec![first]
+        );
+        assert_eq!(
+            registry
+                .device(device.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .label_hash,
+            Some(second)
+        );
+    }
+
+    /// How a device replaces its label: the label route, or registering its key again.
+    #[derive(Debug)]
+    enum LabelChange {
+        Put,
+        Register,
+    }
+
+    impl LabelChange {
+        async fn send(&self, registry: &Registry, device: &DeviceRecord, now: u64) -> Result<()> {
+            let label_hash = new_label_hash();
+            match self {
+                Self::Put => {
+                    assert!(
+                        registry
+                            .set_label(device.id.clone(), label_hash, now)
+                            .await?
+                    );
+                }
+                Self::Register => {
+                    let applicant = Applicant {
+                        public_key: device.public_key.clone(),
+                        label_hash: Some(label_hash),
+                    };
+                    registry
+                        .register(
+                            applicant,
+                            NO_LOCATION.into(),
+                            client(),
+                            REGISTRATIONS,
+                            Work::Missing,
+                            now,
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test_case(LabelChange::Put ; "put")]
+    #[test_case(LabelChange::Register ; "register")]
+    #[tokio::test]
+    async fn a_device_changes_its_label_at_most_the_daily_limit(change: LabelChange) {
+        let (_directory, registry) = registry();
+        let device = labelled_device(&registry, &new_label_hash()).await;
+        for _ in 0..LABEL_CHANGES_PER_DAY {
+            change.send(&registry, &device, NOW).await.unwrap();
+        }
+        let current = registry
+            .device(device.id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .label_hash
+            .unwrap();
+
+        assert!(matches!(
+            change.send(&registry, &device, NOW + DAY_SECS - 1).await,
+            Err(RegistryError::LabelChangeLimit)
+        ));
+        assert!(
+            registry
+                .set_label(device.id.clone(), current.clone(), NOW + DAY_SECS - 1)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            registry
+                .device(device.id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .label_hash,
+            Some(current)
+        );
+        let former = registry
+            .former_label_hashes(device.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            former.len(),
+            usize::try_from(LABEL_CHANGES_PER_DAY).unwrap()
+        );
+        change
+            .send(&registry, &device, NOW + DAY_SECS)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn former_labels_are_forgotten_a_year_after_they_were_replaced() {
+        let (_directory, registry) = registry();
+        let device = labelled_device(&registry, &new_label_hash()).await;
+        let kept = new_label_hash();
+        registry
+            .set_label(device.id.clone(), kept.clone(), NOW)
+            .await
+            .unwrap();
+        registry
+            .set_label(device.id.clone(), new_label_hash(), NOW + DAY_SECS)
+            .await
+            .unwrap();
+
+        registry.expire(NOW, NOW + YEAR_SECS + 1).await.unwrap();
+
+        assert_eq!(
+            registry.former_label_hashes(device.id).await.unwrap(),
+            vec![kept]
+        );
     }
 
     #[test_case(false ; "longest_ban_first")]
@@ -2682,7 +3199,7 @@ mod tests {
         let device = register_in(&registry, EU, NOW).await;
         let again = |location: &str| {
             registry.register(
-                device.public_key.clone(),
+                device.public_key.clone().into(),
                 location.into(),
                 client(),
                 REGISTRATIONS,
@@ -2710,7 +3227,7 @@ mod tests {
         registry.expire(NOW + 1, NOW + 1).await.unwrap();
         let again = |location: &str| {
             registry.register(
-                device.public_key.clone(),
+                device.public_key.clone().into(),
                 location.into(),
                 client(),
                 REGISTRATIONS,

@@ -21,13 +21,13 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use caudra_connect::{
     ConnectError, PublicKey, RelayTunnel, RequestParts, SignedHeaders, Verifier, VerifyError,
     api::{
         ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH, PATH_REGISTER_CHALLENGE, PATH_TUNNEL,
-        RegisterRequest, SuspensionReason, certificate_path, device_path,
+        RegisterRequest, SuspensionReason, certificate_path, device_path, label_path,
     },
     relay_side,
     signing::{HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP},
@@ -114,6 +114,8 @@ pub enum ApiError {
     Upgrade,
     #[error(transparent)]
     Work(#[from] WorkError),
+    #[error("a new device must name the hash of its label; upgrade Caudra")]
+    LabelRequired,
     #[error("the device was suspended for {}; to appeal, write to {contact}", reason_label(*.reason))]
     Suspended {
         reason: SuspensionReason,
@@ -146,8 +148,10 @@ impl ApiError {
             ErrorCode::InvalidRequest
             | ErrorCode::InvalidCsr
             | ErrorCode::WorkRequired
-            | ErrorCode::InvalidWork => StatusCode::BAD_REQUEST,
+            | ErrorCode::InvalidWork
+            | ErrorCode::LabelRequired => StatusCode::BAD_REQUEST,
             ErrorCode::RateLimited
+            | ErrorCode::LabelChangeLimit
             | ErrorCode::RegistrationQuota
             | ErrorCode::OrderQuota
             | ErrorCode::IssuanceBudget => StatusCode::TOO_MANY_REQUESTS,
@@ -178,6 +182,8 @@ impl ApiError {
             Self::Work(WorkError::Invalid) | Self::Registry(RegistryError::NonceUsed) => {
                 ErrorCode::InvalidWork
             }
+            Self::LabelRequired => ErrorCode::LabelRequired,
+            Self::Registry(RegistryError::LabelChangeLimit) => ErrorCode::LabelChangeLimit,
             Self::Registry(RegistryError::Banned) => ErrorCode::Banned,
             Self::Registry(RegistryError::RegistrationClosed) => ErrorCode::RegistrationClosed,
             Self::Body(_) | Self::BodyTimeout | Self::Upgrade => ErrorCode::InvalidRequest,
@@ -232,6 +238,7 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route(PATH_REGISTER_CHALLENGE, post(forward))
         .route(&device_path(ID), get(forward).delete(forward))
         .route(&certificate_path(ID), post(forward).get(forward))
+        .route(&label_path(ID), put(forward))
         .route(PATH_TUNNEL, get(tunnel))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&shared),
@@ -260,16 +267,17 @@ async fn throttle(State(shared): State<Arc<Shared>>, request: Request, next: Nex
         return ApiError::Throttled.into_response();
     }
     let response = next.run(request).await;
-    if registering && response.extensions().get::<WorkMissing>().is_some() {
+    if registering && response.extensions().get::<NoAttempt>().is_some() {
         shared.throttles.registrations.refund(&key);
     }
     response
 }
 
-/// Marks the answer to a registration that lacked valid work, which counts as no attempt: the
-/// device fetches a challenge and tries again.
+/// Marks the answer to a registration that lacked valid work or a label, which counts as no
+/// attempt: the device fetches a challenge and tries again, or only asked whether its key is
+/// known.
 #[derive(Debug, Clone, Copy)]
-struct WorkMissing;
+struct NoAttempt;
 
 pub(crate) async fn log_request(request: Request, next: Next) -> Response {
     let started = Instant::now();
@@ -394,11 +402,14 @@ async fn forward(
     if let Err(error) = mirror_answer(&shared, &request, &answer).await {
         warn!(%error, "mirroring the issuer's answer failed");
     }
-    let work_missing = answer.status == StatusCode::BAD_REQUEST
-        && answer_code(&answer) == Some(ErrorCode::WorkRequired);
+    let no_attempt = answer.status == StatusCode::BAD_REQUEST
+        && matches!(
+            answer_code(&answer),
+            Some(ErrorCode::WorkRequired | ErrorCode::LabelRequired)
+        );
     let mut response = answer.into_response();
-    if work_missing {
-        response.extensions_mut().insert(WorkMissing);
+    if no_attempt {
+        response.extensions_mut().insert(NoAttempt);
     }
     Ok(response)
 }
@@ -410,10 +421,11 @@ fn answer_code(answer: &Answer) -> Option<ErrorCode> {
 }
 
 /// Syncs the mirror at once when the answer says the authority registered, revoked or no longer
-/// knows a device the mirror holds otherwise, so a new device's tunnel is admitted and a revoked
-/// one's closes. The sync carries each change with its version, so no answer that arrives late
-/// undoes a newer change. Syncs nothing while the authority answers for another device zone,
-/// which only the background sync retries.
+/// knows a device the mirror holds otherwise, or took a new label, so a new device's tunnel is
+/// admitted, a revoked one's closes, and the new label reaches the device at once. The sync
+/// carries each change with its version, so no answer that arrives late undoes a newer change.
+/// Syncs nothing while the authority answers for another device zone, which only the
+/// background sync retries.
 async fn mirror_answer(
     shared: &Shared,
     request: &SignedRequest,
@@ -440,7 +452,7 @@ async fn mirror_answer(
         ))
     };
     let stale = match answer.status {
-        StatusCode::NO_CONTENT => request.method == Method::DELETE,
+        StatusCode::NO_CONTENT => matches!(request.method, Method::DELETE | Method::PUT),
         StatusCode::OK if registering => !admitted.await?,
         StatusCode::GONE | StatusCode::NOT_FOUND
             if matches!(
@@ -615,18 +627,21 @@ where
         Err(_) => return TunnelEnd::Timeout,
     };
     shared.metrics.tunnel_admitted();
-    let name = binding.name;
-    let registration =
-        shared
-            .tunnels
-            .insert(name.clone(), id.clone(), tunnel, &shared.config.limits);
+    let name = binding.name.clone();
+    let registration = shared.tunnels.insert(
+        name.clone(),
+        id.clone(),
+        binding.label_hash.clone(),
+        tunnel,
+        &shared.config.limits,
+    );
     // Every kick follows the mirror change it acts on, so a kick that ran before this insert
     // left a change this second look sees, and one after it finds this tunnel.
-    let revoked_meanwhile = !matches!(
+    let changed_meanwhile = !matches!(
         shared.registry.mirrored(id).await,
-        Ok(DeviceState::Bound(binding)) if binding.name == name
+        Ok(DeviceState::Bound(mirrored)) if mirrored == binding
     );
-    if revoked_meanwhile {
+    if changed_meanwhile {
         shared.tunnels.remove(&name, registration.generation);
         return TunnelEnd::Revoked;
     }

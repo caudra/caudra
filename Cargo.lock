@@ -1198,6 +1198,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "subtle",
  "test-case",
  "thiserror 2.0.21",
  "tokio",

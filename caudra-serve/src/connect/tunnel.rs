@@ -30,8 +30,8 @@ use url::{Host, Url};
 
 use super::certificate::Certificates;
 use super::{
-    Backoff, Connect, ConnectFailure, ConnectState, HTTPS_SCHEME, RelayNetwork, Session,
-    TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST, provider, stopped,
+    Backoff, Connect, ConnectFailure, ConnectState, RelayNetwork, Session, TUNNEL_RETRY_FIRST,
+    TUNNEL_RETRY_LAST, provider, stopped,
 };
 use crate::{Ingress, Peer, SERVE_LIMITS, Tailnet, serve_connection};
 
@@ -80,7 +80,6 @@ pub(super) async fn run(
             return Ok(());
         }
     };
-    let address = Url::parse(&format!("{HTTPS_SCHEME}{}", session.device.host)).ok();
     let slots = Arc::new(Semaphore::new(MAX_STREAMS));
     let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
     loop {
@@ -100,7 +99,7 @@ pub(super) async fn run(
                 tracing::info!(host = %tunnel.ready().host, "connect tunnel online");
                 connect.status.send_modify(|status| status.tunnel_online());
                 if let Some(links) = &connect.links
-                    && let Err(error) = links.set_connect_address(address.clone())
+                    && let Err(error) = links.set_connect_address(session.link_address())
                 {
                     tracing::warn!(%error, "the link address list has no connect address");
                 }
@@ -411,6 +410,7 @@ fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, ConnectFailu
 mod tests {
     use std::sync::Arc;
 
+    use caudra_connect::label::Label;
     use caudra_connect::{ConnectError, DeviceKey, RelayClient};
     use caudra_proxy::ProxyEnv;
     use caudra_relay::testing::TestRelay;
@@ -478,7 +478,10 @@ mod tests {
             relay.relay_url().clone(),
             Arc::clone(&key),
         );
-        let device = client.register().await.unwrap();
+        let device = client
+            .register(&Label::generate().unwrap().hash())
+            .await
+            .unwrap();
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
         let proxy_url = format!(
             "http://{}{}",

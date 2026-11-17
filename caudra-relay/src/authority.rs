@@ -17,15 +17,16 @@ use axum::{
     Extension, Json, Router,
     extract::{FromRequestParts, Path, State},
     http::{StatusCode, request::Parts},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use caudra_connect::{
     Verifier,
     api::{
-        CertificateOrder, CertificateState, CertificateStatus, Device, PATH_DEVICES,
+        CertificateOrder, CertificateState, CertificateStatus, Device, LabelRequest, PATH_DEVICES,
         PATH_REGISTER_CHALLENGE, RegisterRequest, RegistrationChallenge, SuspensionReason,
-        certificate_path, device_path,
+        certificate_path, device_path, label_path,
     },
+    label::{redact, wildcard},
     signing::MAX_FUTURE_SKEW_SECS,
 };
 use serde::{Deserialize, Serialize};
@@ -43,8 +44,8 @@ use crate::{
     metrics::write_metric,
     registration_work::{self, DEFAULT_REGISTRATION_WORK_BITS},
     registry::{
-        AbuseAction, CappedDevice, Changes, DeviceRecord, FailedOrder, FlaggedDevice, Hit,
-        OrderLimits, OrderRequest, Registrant, RegistrationLimits, Registry, RegistryError,
+        AbuseAction, Applicant, CappedDevice, Changes, DeviceRecord, FailedOrder, FlaggedDevice,
+        Hit, OrderLimits, OrderRequest, Registrant, RegistrationLimits, Registry, RegistryError,
         Reported, Work, reason_label,
     },
     secret::Secret,
@@ -216,6 +217,7 @@ impl Authority {
             .route(PATH_REGISTER_CHALLENGE, post(challenge))
             .route(&device_path(ID), get(device).delete(forget))
             .route(&certificate_path(ID), post(order).get(certificate))
+            .route(&label_path(ID), put(set_label))
             .route(PATH_SYNC, post(sync))
             .with_state(Arc::clone(self))
     }
@@ -336,7 +338,7 @@ impl Authority {
                 name = event.name,
                 source = event.source.label(),
                 reason = reason_label(event.reason),
-                detail = event.detail,
+                detail = %redact(&event.detail),
                 "suspended a device"
             );
         }
@@ -385,6 +387,7 @@ impl Authority {
         let now = unix_now();
         Json(Device {
             host: self.config.device_host(&device.name, &device.location),
+            label_set: device.label_hash.is_some(),
             id: device.id,
             name: device.name,
             client_networks_capped_until: device.capped_until.filter(|&until| until > now),
@@ -462,18 +465,28 @@ async fn register(
             ..
         }) => return Err(authority.suspended(reason)),
         Registrant::Known(_) | Registrant::Foreign => Work::Missing,
-        Registrant::New => Work::Spent(registration_work::check(
-            &authority.work_key,
-            &location,
-            body.work.as_ref(),
-            &body.public_key,
-            authority.config.work_bits,
-            now,
-        )?),
+        Registrant::New if body.label_hash.is_none() && body.work.is_some() => {
+            return Err(ApiError::LabelRequired);
+        }
+        Registrant::New => {
+            let spent = registration_work::check(
+                &authority.work_key,
+                &location,
+                body.work.as_ref(),
+                &body.public_key,
+                authority.config.work_bits,
+                now,
+            )?;
+            Work::Spent(spent)
+        }
+    };
+    let applicant = Applicant {
+        public_key: body.public_key,
+        label_hash: body.label_hash,
     };
     let device = authority
         .registry
-        .register(body.public_key, location, client, limits, work, now)
+        .register(applicant, location, client, limits, work, now)
         .await?;
     Ok(authority.device_json(device))
 }
@@ -502,6 +515,26 @@ async fn device(
 ) -> Result<Json<Device>, ApiError> {
     let device = authority.signed_device(&request, id, location).await?;
     Ok(authority.device_json(device))
+}
+
+/// Sets or replaces the hash of the label a live device answers at.
+async fn set_label(
+    State(authority): State<Arc<Authority>>,
+    Extension(RelayLocation(location)): Extension<RelayLocation>,
+    Path(id): Path<String>,
+    request: SignedRequest,
+) -> Result<StatusCode, ApiError> {
+    let device = authority.signed_device(&request, id, location).await?;
+    let body: LabelRequest = request.json()?;
+    if !authority
+        .registry
+        .set_label(device.id.clone(), body.label_hash, unix_now())
+        .await?
+    {
+        return Err(ApiError::Revoked);
+    }
+    info!(device = device.id, name = device.name, "device label set");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn forget(
@@ -536,7 +569,7 @@ async fn order(
     let device = authority.signed_device(&request, id, location).await?;
     let order: CertificateOrder = request.json()?;
     let csr = decode_csr(&order.csr)?;
-    let host = authority.config.device_host(&device.name, &device.location);
+    let host = wildcard(&authority.config.device_host(&device.name, &device.location));
     let key_hash = check_csr(&csr, &host)?;
     if !authority.issuer.ready() {
         return Err(ApiError::IssuerUnavailable);

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use caudra_config::ConnectConfig;
 use caudra_config::connect::{LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice};
+use caudra_connect::api::LABEL_CHANGES_PER_DAY;
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use tokio::runtime::Builder;
@@ -138,15 +139,14 @@ pub fn connect_location_change(
     if !moves {
         return Ok(preview);
     }
-    let current = status.host.map_or_else(
-        || {
-            format!(
-                "the pending registration at {}",
-                status.relay.as_deref().unwrap_or_default()
-            )
-        },
-        |host| format!("https://{host}"),
-    );
+    let current = match (status.host, status.device_host) {
+        (Some(host), _) => format!("https://{host}"),
+        (None, Some(device_host)) => device_host,
+        (None, None) => format!(
+            "the pending registration at {}",
+            status.relay.as_deref().unwrap_or_default()
+        ),
+    };
     let effective = location.map(LocationChoice::as_str).unwrap_or_else(|| {
         if status.location_auto {
             AUTO_DESTINATION
@@ -297,9 +297,16 @@ fn status_lines(status: &ConnectStatus) -> String {
         ConnectState::Unavailable => UNAVAILABLE.trim_end().to_owned(),
         ConnectState::Off => "caudra connect is off.".to_owned(),
         ConnectState::Registering => format!("caudra connect is registering with {relay}."),
+        ConnectState::Connecting if status.host.is_none() => {
+            format!("caudra connect is dialling {relay}.")
+        }
         ConnectState::Connecting => format!("caudra connect is dialling {relay} for {address}."),
+        ConnectState::Online if status.host.is_none() => "caudra connect is online.".to_owned(),
         ConnectState::Online => format!("caudra connect is online at {address}."),
     };
+    if status.label_pending && status.is_active() {
+        lines.push_str(&format!("\n{}", label_pending_line()));
+    }
     if let Some(location) = &status.location {
         let selected = if status.location_auto {
             " (chosen automatically)"
@@ -332,6 +339,13 @@ fn status_lines(status: &ConnectStatus) -> String {
         lines.push_str(&format!("\n{CAP_NOTICE} {until}. {KNOWN_NETWORKS}"));
     }
     lines
+}
+
+/// Why an active connect shows no address.
+fn label_pending_line() -> String {
+    format!(
+        "Waiting for the relay to accept a new address. The relay takes {LABEL_CHANGES_PER_DAY} label changes a day, and this server tries again later."
+    )
 }
 
 /// The reason the server's connect answered, as the error to print.
@@ -371,7 +385,7 @@ mod tests {
     use super::{
         AUTO_DESTINATION, CAP_NOTICE, Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE,
         KNOWN_NETWORKS, MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, RelayNetwork,
-        connect_forget, connect_location_change, refused, status_lines,
+        connect_forget, connect_location_change, label_pending_line, refused, status_lines,
     };
     use crate::ServeError;
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
@@ -502,6 +516,7 @@ mod tests {
                     .parse()
                     .unwrap(),
                 location: location.map(|location| location.id.into()),
+                label_hash: Some(Store::new(state.path()).label().unwrap().hash()),
             };
             Store::new(state.path()).save_device(&device).unwrap();
             device.host
@@ -583,12 +598,31 @@ mod tests {
             location: None,
             location_auto: false,
             host: Some(HOST.to_owned()),
+            device_host: None,
             certificate_valid_until: until,
             tunnel_error: None,
             certificate_error: None,
             suspended: None,
             client_networks_capped_until: None,
+            label_pending: false,
         }
+    }
+
+    #[test_case(ConnectState::Online, "caudra connect is online." ; "online")]
+    #[test_case(ConnectState::Connecting, "caudra connect is dialling https://relay.caudra.net/." ; "connecting")]
+    fn a_pending_label_shows_no_address_and_says_why(state: ConnectState, said: &str) {
+        let pending = ConnectStatus {
+            host: None,
+            label_pending: true,
+            ..status(state, None)
+        };
+
+        let lines = status_lines(&pending);
+
+        assert_eq!(
+            lines.lines().take(2).collect::<Vec<_>>(),
+            [said.to_owned(), label_pending_line()]
+        );
     }
 
     #[test_case(ConnectState::Online, Some(VALID_UNTIL), "online at https://quiet-otter-7f3k.d.caudra.net.", CERTIFICATE_LINE ; "online_with_a_certificate")]
@@ -638,6 +672,7 @@ mod tests {
                         .parse()
                         .unwrap(),
                     location: None,
+                    label_hash: Some(store.label().unwrap().hash()),
                 })
                 .unwrap();
             thread::spawn(move || {

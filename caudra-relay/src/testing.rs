@@ -46,8 +46,6 @@ use tokio_tungstenite::client_async_with_config;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-#[cfg(test)]
-use crate::relay::{SyncError, sync_mirror};
 use crate::{
     Limits, Registry, RelayConfig, RelayError,
     authority::{Authority, AuthorityConfig, PATH_SYNC, SyncRequest},
@@ -62,6 +60,11 @@ use crate::{
     tls::crypto_provider,
     unix_now,
 };
+#[cfg(test)]
+use crate::{
+    metrics::Outcome,
+    relay::{SyncError, sync_mirror},
+};
 
 pub const TEST_RELAY_HOST: &str = "relay.test";
 pub const TEST_DEVICE_ZONE: &str = "d.test";
@@ -73,6 +76,8 @@ const ISSUER_NAME: &str = "caudra-issuer";
 const RELAY_NAME: &str = "caudra-relay";
 const ROOT_NAME: &str = "caudra-relay test root";
 const CHALLENGE_PREFIX: &str = "_acme-challenge";
+/// A wildcard order's DNS-01 challenge sits at the name below it.
+const WILDCARD_PREFIX: &str = "*.";
 const CHALLENGE_VALUE: &str = "local-issuer";
 const VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const BACKDATE: Duration = Duration::from_secs(60);
@@ -81,6 +86,9 @@ const REFUSED_BEFORE_ORDERING: &str = "the test CA refused the order before crea
 const NO_LOCATION: &str = "";
 const FLAGS_RECORDED_FIELD: &str = "flags_recorded";
 const NOT_REMOTE: &str = "only the relay of a remote issuer dials it as a location's relay";
+/// How long a test waits for the relay to count the connections it closed.
+#[cfg(test)]
+const CONNECTIONS_ENDED_WAIT: Duration = Duration::from_secs(10);
 
 /// An rcgen CA that signs CSRs at once, after a DNS-01 round trip through its [`DnsProvider`],
 /// unless a test holds its orders.
@@ -232,9 +240,10 @@ impl Issuer for LocalIssuer {
                 REFUSED_BEFORE_ORDERING.to_owned(),
             ))));
         }
+        let authorized = domain.strip_prefix(WILDCARD_PREFIX).unwrap_or(domain);
         let record = self
             .dns
-            .set_txt(&format!("{CHALLENGE_PREFIX}.{domain}"), CHALLENGE_VALUE)
+            .set_txt(&format!("{CHALLENGE_PREFIX}.{authorized}"), CHALLENGE_VALUE)
             .await?;
         self.dns.remove_txt(&record).await?;
         let request = CertificateSigningRequestParams::from_der(
@@ -928,6 +937,20 @@ impl TestRelay {
             .network_cap
             .admit(&self.shared.registry, device, ip.into(), unix_now())
             .await
+    }
+
+    /// Resolves once `count` client connections ended with `outcome`. The relay counts a
+    /// connection after closing it, so a client sees the close first.
+    #[cfg(test)]
+    pub(crate) async fn connections_ended(&self, outcome: Outcome, count: u64) {
+        let counted = async {
+            while self.shared.metrics.connections(outcome) < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(CONNECTIONS_ENDED_WAIT, counted)
+            .await
+            .unwrap_or_else(|_| panic!("the relay never counted {count} {outcome:?} connections"));
     }
 
     /// How many syncs the authority answered for another device zone.

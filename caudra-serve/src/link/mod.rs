@@ -395,6 +395,16 @@ impl LinkHub {
         Ok(())
     }
 
+    /// The connect address linked nodes are told of, if any.
+    #[cfg(test)]
+    pub(crate) fn connect_address(&self) -> Option<String> {
+        self.addresses
+            .borrow()
+            .iter()
+            .find(|address| address.kind == AddressKind::Connect)
+            .map(|address| address.url.clone())
+    }
+
     pub(crate) async fn accept(&self, frames: Frames) -> Result<Session, LinkError> {
         self.acceptor.accept(frames).await
     }

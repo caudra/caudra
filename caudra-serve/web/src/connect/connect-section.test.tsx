@@ -2,15 +2,15 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, SUSPENDED_CONNECT, SUSPENDED_LABEL, connectApi, connectChangeSchema, type ConnectStatus } from "@/connect/api"
+import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, LABEL_PENDING, LABEL_PENDING_STATUS, SUSPENDED_CONNECT, SUSPENDED_LABEL, connectApi, connectChangeSchema, type ConnectStatus } from "@/connect/api"
 import { ConnectSection, CONNECT_UNAVAILABLE, connectLabel } from "@/connect/connect-section"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
-const HOST = "device.example.test"
+const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
 const NOW = Date.UTC(2026, 10, 15)
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
 const CONTACT = "abuse@caudra.ai"
@@ -89,6 +89,8 @@ test.each<[Partial<ConnectStatus>, string]>([
   [{ state: "online" }, "Waiting for certificate"],
   [{ state: "online", certificate_valid_until: NOW }, "Waiting for certificate"],
   [{ state: "online", certificate_valid_until: NOW + 1 }, "Online"],
+  [{ state: "online", label_pending: true }, LABEL_PENDING_STATUS],
+  [{ state: "connecting", label_pending: true }, LABEL_PENDING_STATUS],
   [{ state: "online", tunnel_error: REFUSED }, "Error"],
   [{ state: "online", certificate_error: REFUSED }, "Error"],
   [{ state: "off", tunnel_error: REFUSED }, "Off"],
@@ -126,6 +128,14 @@ test.each([true, false])("a network cap notice is shown only before it expires: 
   const { store } = server({ ...ONLINE, client_networks_capped_until: until })
   const container = await mount(store)
   expect(container.textContent?.includes(CAP_NOTICE)).toBe(future)
+})
+
+test("a label the relay has not accepted shows no address and says why", async () => {
+  const { store } = server({ ...ONLINE, host: null, label_pending: true })
+  const container = await mount(store)
+  expect(container.querySelector('[data-testid="connect-url"]')).toBeNull()
+  expect(container.querySelector('[data-testid="connect-label-pending"]')?.textContent).toBe(LABEL_PENDING)
+  expect(container.querySelector('[data-testid="connect-status"]')?.textContent).toBe(LABEL_PENDING_STATUS)
 })
 
 test("a suspension discovered during enable does not ask to move", async () => {

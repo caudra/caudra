@@ -1,6 +1,7 @@
 pub mod api;
 pub mod client;
 pub mod key;
+pub mod label;
 pub mod location;
 mod mux;
 pub mod relay_side;
@@ -74,6 +75,8 @@ pub enum ConnectError {
     Timeout,
     #[error("tunnel closed")]
     Closed,
+    #[error("the relay predates secret-label addresses, and its operator must upgrade it")]
+    RelayTooOld,
 }
 
 impl ConnectError {

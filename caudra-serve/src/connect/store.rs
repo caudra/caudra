@@ -1,6 +1,7 @@
 //! What connect keeps in `<state>/connect/`, each file owner-only: the
-//! device key, the device the relay registered, the self-signed certificate,
-//! the CA certificate, and an order the relay may still be working on.
+//! device key, the secret label of the device's address, the device the relay
+//! registered, the self-signed certificate, the CA certificate, and an order
+//! the relay may still be working on.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use caudra_connect::DeviceKey;
 use caudra_connect::api::RenewalWindow;
+use caudra_connect::label::{Label, LabelHash};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ use super::{ConnectFailure, Suspension};
 
 pub(crate) const CONNECT_DIRECTORY: &str = "connect";
 const KEY_FILE: &str = "device-key.der";
+pub(super) const LABEL_FILE: &str = "label";
 const DEVICE_FILE: &str = "device.json";
 const SUSPENSION_FILE: &str = "suspension.json";
 const REGISTRATION_FILE: &str = "registration.json";
@@ -53,6 +56,11 @@ pub(crate) struct StoredDevice {
     pub relay: Url,
     #[serde(default)]
     pub location: Option<String>,
+    /// The label hash the relay last took from this server. When it is not
+    /// the kept label's, as for a device registered before labels or one
+    /// whose label file was lost, the server sends the relay its label again.
+    #[serde(default)]
+    pub label_hash: Option<LabelHash>,
 }
 
 /// The destination bound to the saved key before the registration request is sent.
@@ -152,6 +160,29 @@ impl Store {
         let key = DeviceKey::generate()?;
         self.save(KEY_FILE, Some(key.pkcs8()))?;
         Ok(key)
+    }
+
+    /// The secret label clients reach this server under, made and saved the
+    /// first time.
+    pub(crate) fn label(&self) -> Result<Label, ConnectFailure> {
+        if let Some(label) = self.saved_label()? {
+            return Ok(label);
+        }
+        let label = Label::generate()?;
+        self.save(LABEL_FILE, Some(label.as_str().as_bytes()))?;
+        Ok(label)
+    }
+
+    /// The kept label, if any, never making one.
+    pub(crate) fn saved_label(&self) -> Result<Option<Label>, ConnectFailure> {
+        self.load(LABEL_FILE)?
+            .map(|bytes| {
+                str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| Label::parse(text).ok())
+                    .ok_or(ConnectFailure::Corrupt(LABEL_FILE))
+            })
+            .transpose()
     }
 
     pub(crate) fn device(&self) -> Result<Option<StoredDevice>, ConnectFailure> {
@@ -498,9 +529,10 @@ mod tests {
 
     use super::{
         CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FORGOTTEN_DIRECTORY, KEY_FILE,
-        PendingRegistration, RETIRING_EXTENSION, RetiringDevice, Store, StoredDevice,
+        LABEL_FILE, PendingRegistration, RETIRING_EXTENSION, RetiringDevice, Store, StoredDevice,
         WARNING_INTERVAL, private_state, warning_due,
     };
+    use crate::connect::ConnectFailure;
     use test_case::test_case;
 
     const BLOCKED: &[u8] = b"blocked";
@@ -508,12 +540,54 @@ mod tests {
     const OTHER_RECORD: &str = "renamed.json";
     #[cfg(unix)]
     const OTHER_ACCESS: u32 = 0o077;
+    #[cfg(unix)]
+    const OWNER_READ_WRITE: u32 = 0o600;
+    #[cfg(unix)]
+    const MODE_BITS: u32 = 0o777;
     const LEGACY_DEVICE: &str = r#"{"id":"id","name":"device","host":"device.d.example.net","relay":"https://relay.example.net"}"#;
 
     #[test_case((); "legacy_device")]
-    fn a_device_saved_before_locations_still_loads(_: ()) {
+    fn a_device_saved_before_locations_and_labels_still_loads(_: ()) {
         let device: StoredDevice = serde_json::from_str(LEGACY_DEVICE).unwrap();
-        assert_eq!(device.location, None);
+        assert_eq!((device.location, device.label_hash), (None, None));
+    }
+
+    #[test]
+    fn the_label_is_made_once_owner_only_and_goes_with_a_wipe() {
+        let state = private_state();
+        let store = Store::new(state.path());
+
+        assert_eq!(store.saved_label().unwrap(), None);
+
+        let made = store.label().unwrap();
+
+        assert_eq!(store.saved_label().unwrap(), Some(made.clone()));
+        assert_eq!(store.label().unwrap(), made);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(store.directory.join(LABEL_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & MODE_BITS,
+            OWNER_READ_WRITE
+        );
+        store.wipe().unwrap();
+        assert_eq!(store.saved_label().unwrap(), None);
+        assert_ne!(store.label().unwrap(), made);
+    }
+
+    #[test]
+    fn a_corrupt_label_is_reported_not_replaced() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        store.save(LABEL_FILE, Some(BLOCKED)).unwrap();
+
+        assert!(matches!(
+            store.label(),
+            Err(ConnectFailure::Corrupt(name)) if name == LABEL_FILE
+        ));
+        assert_eq!(store.load(LABEL_FILE).unwrap().as_deref(), Some(BLOCKED));
     }
 
     #[test_case((); "old_pending_record")]

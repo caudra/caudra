@@ -14,12 +14,11 @@ use url::Url;
 use super::{CAA, QUOTE, Record, RecordData, TXT, ZoneApi, ZoneRecord, host_name, parse_caa};
 use crate::issuer::{DnsError, DnsProvider, TxtRecord};
 
-/// The label below the device zone, or below a location in it, that a device name points at
-/// while it holds a challenge record. The `*.<device zone>` wildcard, or `*.<location>.<device
-/// zone>`, answers it with the relay's addresses and no CAA, so a CA that follows the alias to
-/// look up CAA climbs on to the device zone's own records. The relay host would not do: its CAA
-/// allows only TLS-ALPN-01. A device label holds only letters, digits and hyphens, so the label
-/// never names a device.
+/// The label below the device zone, or below a location in it, that the wildcard below a device
+/// name points at while the device name holds a challenge record. The `*.<device zone>`
+/// wildcard, or `*.<location>.<device zone>`, answers it with the relay's addresses and no CAA.
+/// The relay host would not do: its CAA allows only TLS-ALPN-01. A device label holds only
+/// letters, digits and hyphens, so the label never names a device.
 pub const RELAY_ALIAS_LABEL: &str = "_relay";
 
 /// Cloudflare's public resolver, asked over DNS-over-HTTPS whether a new record is visible.
@@ -29,6 +28,7 @@ const DNS_JSON: &str = "application/dns-json";
 const PROPAGATION_FLOOR: Duration = Duration::from_secs(2);
 const PROPAGATION_POLL: Duration = Duration::from_secs(2);
 const CHALLENGE_PREFIX: &str = "_acme-challenge.";
+const WILDCARD_PREFIX: &str = "*.";
 /// The TTL challenge records and their aliases ask for, raised to the host's minimum.
 const CHALLENGE_TTL: u32 = 60;
 const CAA_ISSUE: &str = "issue";
@@ -50,9 +50,11 @@ pub struct ChallengeDns {
 }
 
 /// A challenge TXT at `_acme-challenge.<device name>` makes the device name an empty
-/// non-terminal, which the wildcard of its location no longer answers (RFC 4592), and resolvers
-/// may cache that empty answer. While the TXT exists, a CNAME from the device name to
-/// [`RELAY_ALIAS_LABEL`] in its location keeps it resolving to its location's relay.
+/// non-terminal, so the wildcard of its location no longer answers the addresses below it
+/// (RFC 4592), and resolvers may cache that empty answer. While the TXT exists, a CNAME from
+/// `*.<device name>` to [`RELAY_ALIAS_LABEL`] in its location keeps them resolving to its
+/// location's relay. The bare device name, which older relays pinned, serves nothing any more,
+/// so its alias is always a stray.
 ///
 /// Device names are `<name>.<location>.<device zone>` for each of `locations`, and
 /// `<name>.<device zone>` for the empty location. Any other name is not a device's, so neither
@@ -75,6 +77,9 @@ struct ListedAlias<'a> {
 enum CaaWarning {
     /// The device zone's CAA records, which do not bind issuance to the account and DNS-01.
     Unbound(Vec<String>),
+    /// The device zone's CAA records, whose `issuewild` records let this account issue no
+    /// wildcard certificate, so no device gets one.
+    WildcardsBlocked(Vec<String>),
     /// CAA records at an alias target, which a CA uses for a device name during its challenge
     /// in place of the device zone's.
     AtAliasTarget {
@@ -223,8 +228,14 @@ impl ChallengeDns {
         let zone = self.alias.device_zone.as_str();
         let mut warnings = Vec::new();
         match self.resolve(zone, CAA).await {
-            Ok(records) if caa_binds(&records, account_url) => {}
-            Ok(records) => warnings.push(CaaWarning::Unbound(records)),
+            Ok(records) => {
+                if !caa_binds(&records, account_url) {
+                    warnings.push(CaaWarning::Unbound(records.clone()));
+                }
+                if wildcards_blocked(&records, account_url) {
+                    warnings.push(CaaWarning::WildcardsBlocked(records));
+                }
+            }
             Err(error) => warnings.push(unread(zone, error)),
         }
         for target in self.alias.targets() {
@@ -311,25 +322,39 @@ impl ChallengeAlias {
         format!("{CHALLENGE_PREFIX}{label}.{}", self.device_zone)
     }
 
+    /// `*.<device label>.<device zone>`, which keeps every address below the device name
+    /// resolving while the challenge record makes the device name an empty non-terminal.
     fn record(&self, label: &str, ttl: u32) -> Record {
         Record::new(
-            &format!("{label}.{}", self.device_zone),
+            &format!("{WILDCARD_PREFIX}{label}.{}", self.device_zone),
             ttl,
             RecordData::Cname(self.target(Self::location(label))),
         )
     }
 
-    /// The device label `record` points at its location's target, when it is an alias.
-    pub(super) fn pinned(&self, record: &Record) -> Option<String> {
+    /// The device label `record` points at its location's target, when it is an alias, and
+    /// whether it is the wildcard below the device name rather than the bare device name an
+    /// older relay pinned.
+    fn alias(&self, record: &Record) -> Option<(String, bool)> {
         let RecordData::Cname(target) = &record.data else {
             return None;
         };
-        self.device_label(&record.name)
+        let name = host_name(&record.name);
+        let (name, wildcard) = name
+            .strip_prefix(WILDCARD_PREFIX)
+            .map_or((name.as_str(), false), |below| (below, true));
+        self.device_label(name)
             .filter(|label| host_name(target) == self.target(Self::location(label)))
+            .map(|label| (label, wildcard))
     }
 
-    /// The aliases in `listed`, each needed while a challenge TXT for its device name is listed
-    /// too.
+    /// The device label `record` points at its location's target, in either alias form.
+    pub(super) fn pinned(&self, record: &Record) -> Option<String> {
+        self.alias(record).map(|(label, _)| label)
+    }
+
+    /// The aliases in `listed`. A wildcard alias is needed while a challenge TXT for its device
+    /// name is listed too, and a bare one never is.
     fn aliases<'a>(&'a self, listed: &'a [ZoneRecord]) -> impl Iterator<Item = ListedAlias<'a>> {
         let challenged: HashSet<String> = listed
             .iter()
@@ -337,46 +362,80 @@ impl ChallengeAlias {
             .filter_map(|listed| self.challenge_label(&listed.record.name))
             .collect();
         listed.iter().filter_map(move |listed| {
-            self.pinned(&listed.record).map(|label| ListedAlias {
-                listed,
-                needed: challenged.contains(&label),
-                label,
-            })
+            self.alias(&listed.record)
+                .map(|(label, wildcard)| ListedAlias {
+                    listed,
+                    needed: wildcard && challenged.contains(&label),
+                    label,
+                })
         })
     }
 }
 
-/// Whether the CAA records `records`, in presentation format, let only the ACME account at
-/// `account_url` issue, and only through DNS-01. With no `issue` record any CA may issue, and
-/// an `issuewild` record must forbid wildcards or be bound the same way.
-fn caa_binds(records: &[String], account_url: &str) -> bool {
-    let tagged: Vec<(String, String)> = records
+/// The tag and value of each CAA record in `records`, in presentation format.
+fn caa_tagged(records: &[String]) -> Vec<(String, String)> {
+    records
         .iter()
         .filter_map(|record| match parse_caa(record) {
             Some(RecordData::Caa { tag, value, .. }) => Some((tag, value)),
             _ => None,
         })
-        .collect();
-    let bound = |value: &str| {
-        caa_parameter(value, CAA_ACCOUNT) == Some(account_url)
-            && caa_parameter(value, CAA_METHODS)
-                .is_some_and(|methods| methods.split(',').all(|method| method == DNS_01))
-    };
-    let mut issuing = tagged.iter().filter(|(tag, _)| tag == CAA_ISSUE).peekable();
-    issuing.peek().is_some()
-        && issuing.all(|(_, value)| bound(value))
-        && tagged
-            .iter()
-            .filter(|(tag, _)| tag == CAA_ISSUE_WILD)
-            .all(|(_, value)| forbids(value) || bound(value))
+        .collect()
 }
 
-/// Whether a CAA value names no CA, so none may issue.
-fn forbids(value: &str) -> bool {
+/// Whether a CAA value lets only the ACME account at `account_url` issue, and only through
+/// DNS-01.
+fn caa_bound(value: &str, account_url: &str) -> bool {
+    caa_parameter(value, CAA_ACCOUNT) == Some(account_url)
+        && caa_parameter(value, CAA_METHODS)
+            .is_some_and(|methods| methods.split(',').all(|method| method == DNS_01))
+}
+
+/// Whether the CAA records `records` let no ACME account but the one at `account_url` issue,
+/// for device names and the wildcards below them alike, and only through DNS-01. With no `issue`
+/// record any CA may issue. Without an `issuewild` record, the `issue` records govern wildcards
+/// too. An `issuewild` record that names no CA lets nobody issue, which
+/// [`wildcards_blocked`] reports.
+fn caa_binds(records: &[String], account_url: &str) -> bool {
+    let tagged = caa_tagged(records);
+    let all = |wanted: &str, allowed: &dyn Fn(&str) -> bool| {
+        tagged
+            .iter()
+            .filter(|(tag, _)| tag == wanted)
+            .all(|(_, value)| allowed(value))
+    };
+    tagged.iter().any(|(tag, _)| tag == CAA_ISSUE)
+        && all(CAA_ISSUE, &|value| caa_bound(value, account_url))
+        && all(CAA_ISSUE_WILD, &|value| {
+            !names_a_ca(value) || caa_bound(value, account_url)
+        })
+}
+
+fn names_a_ca(value: &str) -> bool {
     value
         .split(CAA_SEPARATOR)
         .next()
-        .is_none_or(|issuer| issuer.trim().is_empty())
+        .is_some_and(|issuer| !issuer.trim().is_empty())
+}
+
+/// Whether a CAA value lets the ACME account at `account_url` issue through DNS-01: it names a
+/// CA, and any account or methods it lists include them.
+fn caa_permits(value: &str, account_url: &str) -> bool {
+    names_a_ca(value)
+        && caa_parameter(value, CAA_ACCOUNT).is_none_or(|account| account == account_url)
+        && caa_parameter(value, CAA_METHODS)
+            .is_none_or(|methods| methods.split(',').any(|method| method == DNS_01))
+}
+
+/// Whether `issuewild` records in `records` let no wildcard certificate be issued to the ACME
+/// account at `account_url`, so every order for a device fails.
+fn wildcards_blocked(records: &[String], account_url: &str) -> bool {
+    let tagged = caa_tagged(records);
+    let mut wild = tagged
+        .iter()
+        .filter(|(tag, _)| tag == CAA_ISSUE_WILD)
+        .peekable();
+    wild.peek().is_some() && !wild.any(|(_, value)| caa_permits(value, account_url))
 }
 
 /// The parameter `key` of a CAA value, after the issuer's domain.
@@ -493,6 +552,12 @@ impl DnsProvider for ChallengeDns {
                     ?records,
                     "CAA on the device zone does not bind issuance to this ACME account and DNS-01, so whoever controls the relay could get certificates for device names"
                 ),
+                CaaWarning::WildcardsBlocked(records) => warn!(
+                    zone,
+                    account = account_url,
+                    ?records,
+                    "CAA issuewild on the device zone does not let this ACME account issue, so every device certificate order fails. Bind issuewild to this account and DNS-01"
+                ),
                 CaaWarning::AtAliasTarget { name, records } => warn!(
                     name,
                     ?records,
@@ -526,7 +591,7 @@ mod tests {
 
     use super::{
         CHALLENGE_TTL, CaaWarning, ChallengeAlias, ChallengeDns, DNS_JSON, Propagation,
-        RELAY_ALIAS_LABEL, caa_binds,
+        RELAY_ALIAS_LABEL, caa_binds, wildcards_blocked,
     };
     use crate::{
         Challenges, Registry,
@@ -543,12 +608,15 @@ mod tests {
     const DEVICE: &str = "quiet-otter-7f3k.d.caudra.net";
     const OTHER_NAME: &str = "_acme-challenge.swift-owl-9xyz.d.caudra.net";
     const OTHER_DEVICE: &str = "swift-owl-9xyz.d.caudra.net";
+    const WILD_DEVICE: &str = "*.quiet-otter-7f3k.d.caudra.net";
+    const WILD_OTHER_DEVICE: &str = "*.swift-owl-9xyz.d.caudra.net";
     const ALIAS_TARGET: &str = "_relay.d.caudra.net";
     const EU: &str = "eu";
     const US: &str = "us";
     const EU_NAME: &str = "_acme-challenge.quiet-otter-7f3k.eu.d.caudra.net";
     const EU_LABEL: &str = "quiet-otter-7f3k.eu";
     const EU_DEVICE: &str = "quiet-otter-7f3k.eu.d.caudra.net";
+    const WILD_EU_DEVICE: &str = "*.quiet-otter-7f3k.eu.d.caudra.net";
     const EU_TARGET: &str = "_relay.eu.d.caudra.net";
     const US_TARGET: &str = "_relay.us.d.caudra.net";
     /// The ids [`FakeZone`] gives the first and second records it holds.
@@ -580,11 +648,12 @@ mod tests {
     const CAA_WILD_TAG: &str = "issuewild";
     const CAA_ISSUE_VALUE: &str = "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01";
     const ANY_ACCOUNT_VALUE: &str = "letsencrypt.org";
-    const CAA_NO_CA: &str = ";";
     const NO_WILDCARDS: &str = r#"0 issuewild ";""#;
     const NO_WILDCARDS_EMPTY: &str = r#"0 issuewild """#;
     const BOUND_WILDCARDS: &str = r#"0 issuewild "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1; validationmethods=dns-01""#;
     const ANY_WILDCARDS: &str = r#"0 issuewild "letsencrypt.org""#;
+    const OTHER_ACCOUNT_WILDCARDS: &str = r#"0 issuewild "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/2""#;
+    const ALPN_WILDCARDS: &str = r#"0 issuewild "letsencrypt.org; validationmethods=tls-alpn-01""#;
 
     /// A zone that refuses every alias it is asked to create, after creating it when `lands`,
     /// and fails every listing after that when `then_unlistable`.
@@ -699,6 +768,11 @@ mod tests {
     }
 
     #[test_case(DEVICE, ALIAS_TARGET, true ; "device_to_target")]
+    #[test_case(WILD_DEVICE, ALIAS_TARGET, true ; "wildcard_below_the_device_to_target")]
+    #[test_case("*.Quiet-Otter-7F3K.D.Caudra.Net.", "_Relay.D.Caudra.Net.", true ; "wildcard_in_mixed_case")]
+    #[test_case(WILD_DEVICE, RELAY_HOST, false ; "wildcard_to_relay_host")]
+    #[test_case("*.*.d.caudra.net", ALIAS_TARGET, false ; "double_wildcard")]
+    #[test_case("x.quiet-otter-7f3k.d.caudra.net", ALIAS_TARGET, false ; "address_below_the_device")]
     #[test_case(DEVICE, RELAY_HOST, false ; "device_to_relay_host")]
     #[test_case(DEVICE, "elsewhere.example.net", false ; "device_elsewhere")]
     #[test_case("www.caudra.net", ALIAS_TARGET, false ; "outside_the_device_zone")]
@@ -748,6 +822,8 @@ mod tests {
     }
 
     #[test_case(EU_DEVICE, EU_TARGET, true ; "device_to_its_locations_target")]
+    #[test_case(WILD_EU_DEVICE, EU_TARGET, true ; "wildcard_to_its_locations_target")]
+    #[test_case(WILD_EU_DEVICE, US_TARGET, false ; "wildcard_to_another_locations_target")]
     #[test_case("Quiet-Otter-7F3K.EU.D.Caudra.Net.", "_Relay.EU.D.Caudra.Net.", true ; "mixed_case_and_final_dot")]
     #[test_case("swift-owl-9xyz.us.d.caudra.net", US_TARGET, true ; "another_location")]
     #[test_case(EU_DEVICE, US_TARGET, false ; "device_to_another_locations_target")]
@@ -780,7 +856,7 @@ mod tests {
         let record = dns.set_txt(EU_NAME, VALUE).await.unwrap();
         assert_eq!(
             zone.snapshot(),
-            vec![cname(EU_DEVICE, EU_TARGET), txt(EU_NAME, VALUE)]
+            vec![cname(WILD_EU_DEVICE, EU_TARGET), txt(EU_NAME, VALUE)]
         );
         dns.remove_txt(&record).await.unwrap();
         assert!(zone.snapshot().is_empty());
@@ -803,10 +879,10 @@ mod tests {
         assert_eq!(
             zone.changes(),
             vec![
-                Change::Create(alias(DEVICE)),
+                Change::Create(alias(WILD_DEVICE)),
                 Change::Create(txt(NAME, VALUE)),
                 Change::Delete(listed(SECOND_ID, txt(NAME, VALUE))),
-                Change::Delete(listed(FIRST_ID, alias(DEVICE))),
+                Change::Delete(listed(FIRST_ID, alias(WILD_DEVICE))),
             ]
         );
         assert!(zone.snapshot().is_empty());
@@ -817,7 +893,7 @@ mod tests {
         let zone = Arc::new(FakeZone::default());
         let dns = challenges(zone.clone(), RESOLVER_PATH.into());
         let record = dns.set_txt(MIXED_CASE_NAME, VALUE).await.unwrap();
-        assert_eq!(zone.snapshot(), vec![alias(DEVICE), txt(NAME, VALUE)]);
+        assert_eq!(zone.snapshot(), vec![alias(WILD_DEVICE), txt(NAME, VALUE)]);
         dns.remove_txt(&TxtRecord {
             name: MIXED_CASE_NAME.into(),
             id: record.id,
@@ -836,7 +912,7 @@ mod tests {
         dns.remove_txt(&record).await.unwrap();
         assert_eq!(
             zone.snapshot(),
-            vec![alias(OTHER_DEVICE), txt(OTHER_NAME, VALUE)]
+            vec![alias(WILD_OTHER_DEVICE), txt(OTHER_NAME, VALUE)]
         );
     }
 
@@ -859,7 +935,10 @@ mod tests {
         });
         let dns = challenges(zone.clone(), RESOLVER_PATH.into());
         dns.set_txt(NAME, VALUE).await.unwrap();
-        assert_eq!(zone.zone.snapshot(), vec![alias(DEVICE), txt(NAME, VALUE)]);
+        assert_eq!(
+            zone.zone.snapshot(),
+            vec![alias(WILD_DEVICE), txt(NAME, VALUE)]
+        );
     }
 
     #[tokio::test]
@@ -878,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_challenge_record_already_gone_counts_as_removed() {
-        let zone = Arc::new(FakeZone::with(vec![alias(DEVICE)]));
+        let zone = Arc::new(FakeZone::with(vec![alias(DEVICE), alias(WILD_DEVICE)]));
         let dns = challenges(zone.clone(), RESOLVER_PATH.into());
         let gone = TxtRecord {
             name: NAME.into(),
@@ -913,7 +992,7 @@ mod tests {
         let dns = challenges(zone.clone(), RESOLVER_PATH.into());
         let record = dns.set_txt(NAME, VALUE).await.unwrap();
         dns.remove_txt(&record).await.unwrap();
-        assert_eq!(zone.snapshot(), vec![other, alias(DEVICE)]);
+        assert_eq!(zone.snapshot(), vec![other, alias(WILD_DEVICE)]);
         let other = TxtRecord {
             name: NAME.into(),
             id: FIRST_ID.into(),
@@ -924,14 +1003,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_existing_alias_is_reused() {
-        let zone = Arc::new(FakeZone::with(vec![alias(DEVICE)]));
+        let zone = Arc::new(FakeZone::with(vec![alias(WILD_DEVICE)]));
         let dns = challenges(zone.clone(), RESOLVER_PATH.into());
         dns.set_txt(NAME, VALUE).await.unwrap();
-        assert_eq!(zone.snapshot(), vec![alias(DEVICE), txt(NAME, VALUE)]);
+        assert_eq!(zone.snapshot(), vec![alias(WILD_DEVICE), txt(NAME, VALUE)]);
     }
 
-    #[test_case(FakeZone::default().refusing(DEVICE) ; "refused")]
-    #[test_case(FakeZone::with(vec![cname(DEVICE, RELAY_HOST)]) ; "name_taken")]
+    #[test_case(FakeZone::default().refusing(WILD_DEVICE) ; "refused")]
+    #[test_case(FakeZone::with(vec![cname(WILD_DEVICE, RELAY_HOST)]) ; "name_taken")]
     #[tokio::test]
     async fn no_challenge_record_without_its_alias(zone: FakeZone) {
         let zone = Arc::new(zone);
@@ -951,22 +1030,25 @@ mod tests {
         let record = dns.set_txt(NAME, VALUE).await.unwrap();
         assert_eq!(record.id, SECOND_ID);
         assert!(dns.remove_txt(&record).await.is_err());
-        assert_eq!(zone.snapshot(), vec![alias(DEVICE), txt(NAME, VALUE)]);
+        assert_eq!(zone.snapshot(), vec![alias(WILD_DEVICE), txt(NAME, VALUE)]);
     }
 
-    /// A run stopped between the alias and its challenge record leaves an alias that
-    /// the next start removes, along with only such aliases.
+    /// A run stopped between the alias and its challenge record leaves an alias that the next
+    /// start removes, along with every bare alias an older relay left, and only such aliases.
     #[tokio::test]
     async fn reconcile_removes_only_aliases_no_challenge_record_needs() {
         let kept = vec![
-            alias(OTHER_DEVICE),
+            alias(WILD_OTHER_DEVICE),
             txt(OTHER_NAME, VALUE),
             cname("brave-fox-2abc.d.caudra.net", RELAY_HOST),
             cname("www.caudra.net", ALIAS_TARGET),
             cname("a.b.d.caudra.net", ALIAS_TARGET),
         ];
         let zone = Arc::new(FakeZone::with(
-            [alias(DEVICE)].into_iter().chain(kept.clone()).collect(),
+            [alias(DEVICE), alias(WILD_DEVICE), alias(OTHER_DEVICE)]
+                .into_iter()
+                .chain(kept.clone())
+                .collect(),
         ));
         let dns = Arc::new(challenges(zone.clone(), RESOLVER_PATH.into()));
         let directory = TempDir::new().unwrap();
@@ -1057,7 +1139,7 @@ mod tests {
         }
     }
 
-    #[test_case(&[BOUND, NO_WILDCARDS], true ; "bound")]
+    #[test_case(&[BOUND, NO_WILDCARDS], true ; "issuewild_forbids_wildcards")]
     #[test_case(&[BOUND], true ; "bound_without_issuewild")]
     #[test_case(&[BOUND, NO_WILDCARDS_EMPTY], true ; "empty_issuewild")]
     #[test_case(&[BOUND, BOUND_WILDCARDS], true ; "bound_issuewild")]
@@ -1073,8 +1155,28 @@ mod tests {
         assert_eq!(caa_binds(&records, ACCOUNT), bound);
     }
 
+    #[test_case(&[BOUND], false ; "no_issuewild")]
+    #[test_case(&[BOUND, BOUND_WILDCARDS], false ; "bound_issuewild")]
+    #[test_case(&[BOUND, ANY_WILDCARDS], false ; "any_account")]
+    #[test_case(&[BOUND, NO_WILDCARDS], true ; "forbidden")]
+    #[test_case(&[BOUND, NO_WILDCARDS_EMPTY], true ; "empty")]
+    #[test_case(&[BOUND, OTHER_ACCOUNT_WILDCARDS], true ; "another_account")]
+    #[test_case(&[BOUND, ALPN_WILDCARDS], true ; "another_method")]
+    #[test_case(&[BOUND, NO_WILDCARDS, BOUND_WILDCARDS], false ; "one_record_permits")]
+    fn wildcards_are_blocked_when_no_issuewild_record_permits_the_account(
+        records: &[&str],
+        blocked: bool,
+    ) {
+        let records: Vec<String> = records.iter().map(ToString::to_string).collect();
+        assert_eq!(wildcards_blocked(&records, ACCOUNT), blocked);
+    }
+
     #[test_case(&[BOUND], &[], &[] ; "bound")]
+    #[test_case(&[BOUND, BOUND_WILDCARDS], &[], &[] ; "bound_with_issuewild")]
+    #[test_case(&[BOUND, NO_WILDCARDS], &[], &[CaaWarning::WildcardsBlocked(vec![BOUND.into(), NO_WILDCARDS.into()])] ; "wildcards_blocked")]
+    #[test_case(&[BOUND, ANY_WILDCARDS], &[], &[CaaWarning::Unbound(vec![BOUND.into(), ANY_WILDCARDS.into()])] ; "wildcards_unbound")]
     #[test_case(&[ANY_ACCOUNT], &[], &[CaaWarning::Unbound(vec![ANY_ACCOUNT.into()])] ; "unbound")]
+    #[test_case(&[ANY_ACCOUNT, NO_WILDCARDS], &[], &[CaaWarning::Unbound(vec![ANY_ACCOUNT.into(), NO_WILDCARDS.into()]), CaaWarning::WildcardsBlocked(vec![ANY_ACCOUNT.into(), NO_WILDCARDS.into()])] ; "unbound_and_wildcards_blocked")]
     #[test_case(&[BOUND], &[ANY_ACCOUNT], &[CaaWarning::AtAliasTarget { name: ALIAS_TARGET.into(), records: vec![ANY_ACCOUNT.into()] }] ; "caa_at_the_alias_target")]
     #[tokio::test]
     async fn checks_caa_on_the_device_zone_and_the_alias_target(
@@ -1147,7 +1249,7 @@ mod tests {
     fn caa_binds_reads_the_generic_form(issue: &str, bound: bool) {
         let records = [
             generic_caa(CAA_ISSUE_TAG, issue),
-            generic_caa(CAA_WILD_TAG, CAA_NO_CA),
+            generic_caa(CAA_WILD_TAG, issue),
         ];
         assert_eq!(caa_binds(&records, ACCOUNT), bound);
     }

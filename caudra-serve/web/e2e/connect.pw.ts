@@ -7,13 +7,13 @@ import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, S
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
-const HOST = "device.example.test"
+const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
 const QR = { size: 21, path: "M0 0h7v1h-7z" }
 const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false }
 const CONTACT = "abuse@caudra.ai"
 const SUSPENSION_MESSAGE = "This device was reported for phishing."
 const BANNED = "This client network is banned from registering devices. Contact abuse@caudra.ai to appeal. Registration will retry later."
@@ -243,7 +243,7 @@ test("Nodes pairs through connect and remembers a direct interface", async ({ pa
 })
 
 test("a stale confirmation refreshes the device and asks again", async ({ page }) => {
-  const changedHost = "changed.example.test"
+  const changedHost = "p3wn6ky2dqa7mzr5vxcj4thbue.changed.us.d.example.test"
   let status: ConnectStatus = { ...OFF, host: HOST, device_id: "old", move_required: true, location_auto: false, location: { id: "eu", name: "Europe" } }
   const changes: unknown[] = []
   await page.route("**/api/connect", async (route) => {

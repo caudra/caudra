@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use http::{
-    HeaderMap, HeaderValue, Method,
+    HeaderMap, HeaderValue, Method, StatusCode,
     header::{CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL},
 };
 use serde::de::DeserializeOwned;
@@ -25,11 +25,12 @@ use url::Url;
 use crate::{
     ConnectError, Result,
     api::{
-        CertificateOrder, CertificateStatus, Device, ErrorCode, PATH_DEVICES,
+        CertificateOrder, CertificateStatus, Device, ErrorCode, LabelRequest, PATH_DEVICES,
         PATH_REGISTER_CHALLENGE, PATH_TUNNEL, RegisterRequest, RegistrationChallenge,
-        RegistrationWork, certificate_path, device_path,
+        RegistrationWork, certificate_path, device_path, label_path,
     },
     key::{DeviceKey, decode},
+    label::LabelHash,
     mux::{self, Driver, Opened},
     signing::RequestParts,
     wire::{
@@ -45,6 +46,11 @@ const JSON: HeaderValue = HeaderValue::from_static("application/json");
 /// Challenges a registration solves at most: the first, and one more for a nonce that expired
 /// or was refused while solving.
 const WORK_ATTEMPTS: usize = 2;
+/// What a relay without the label route answers its path, with no error body of its own.
+const NO_ROUTE: [u16; 2] = [
+    StatusCode::NOT_FOUND.as_u16(),
+    StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+];
 
 #[derive(Default)]
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -67,13 +73,17 @@ impl RelayClient {
         Self { http, relay, key }
     }
 
-    /// Registers the key, or answers the device a known key already has. A new key needs proof
-    /// of work: the relay asks for it, and this solves a challenge off the runtime and sends
-    /// again, once more if the nonce expired meanwhile. Dropping the future stops the solver.
-    pub async fn register(&self) -> Result<Device> {
+    /// Registers the key with `label_hash`, or answers the device a known key already has,
+    /// which then takes `label_hash`. A new key needs proof of work: the relay asks for it, and
+    /// this solves a challenge off the runtime and sends again, once more if the nonce expired
+    /// meanwhile. Dropping the future stops the solver.
+    pub async fn register(&self, label_hash: &LabelHash) -> Result<Device> {
         let mut work = None;
         for _ in 0..WORK_ATTEMPTS {
-            match self.register_with(work.take()).await {
+            match self
+                .register_with(work.take(), Some(label_hash.clone()))
+                .await
+            {
                 Err(ConnectError::Api {
                     code: ErrorCode::WorkRequired | ErrorCode::InvalidWork,
                     ..
@@ -81,14 +91,14 @@ impl RelayClient {
                 answer => return answer,
             }
         }
-        self.register_with(work).await
+        self.register_with(work, Some(label_hash.clone())).await
     }
 
     /// Answers the device a known key already has without solving proof of work. A relay that
-    /// asks for work knows the key in no location. Bans, closed locations and quotas also answer
-    /// keys of another location, so they prove nothing.
+    /// asks for work or a label knows the key in no location. Bans, closed locations and quotas
+    /// also answer keys of another location, so they prove nothing.
     pub async fn known_device(&self) -> Result<Device> {
-        self.register_with(None).await
+        self.register_with(None, None).await
     }
 
     pub async fn challenge(&self) -> Result<RegistrationChallenge> {
@@ -96,10 +106,15 @@ impl RelayClient {
             .await
     }
 
-    async fn register_with(&self, work: Option<RegistrationWork>) -> Result<Device> {
+    async fn register_with(
+        &self,
+        work: Option<RegistrationWork>,
+        label_hash: Option<LabelHash>,
+    ) -> Result<Device> {
         let body = RegisterRequest {
             public_key: self.key.public_key(),
             work,
+            label_hash,
         };
         self.json(Method::POST, PATH_DEVICES, serde_json::to_vec(&body)?)
             .await
@@ -130,6 +145,30 @@ impl RelayClient {
     pub async fn device(&self) -> Result<Device> {
         self.json(Method::GET, &device_path(&self.key.device_id()), Vec::new())
             .await
+    }
+
+    /// Sets or replaces the hash of the label the device answers at. A relay that has no such
+    /// route predates labels and answers [`ConnectError::RelayTooOld`].
+    pub async fn set_label(&self, label_hash: &LabelHash) -> Result<()> {
+        let body = LabelRequest {
+            label_hash: label_hash.clone(),
+        };
+        match self
+            .send(
+                Method::PUT,
+                &label_path(&self.key.device_id()),
+                serde_json::to_vec(&body)?,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(ConnectError::Api {
+                status,
+                code: ErrorCode::Other,
+                ..
+            }) if NO_ROUTE.contains(&status) => Err(ConnectError::RelayTooOld),
+            Err(error) => Err(error),
+        }
     }
 
     /// Revokes the device: the relay closes its tunnel and revokes its certificate.
@@ -308,7 +347,7 @@ mod tests {
         sync::Arc,
     };
 
-    use http::header::SEC_WEBSOCKET_PROTOCOL;
+    use http::{StatusCode, header::SEC_WEBSOCKET_PROTOCOL};
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use url::Url;
@@ -321,10 +360,11 @@ mod tests {
     use crate::{
         ConnectError,
         api::{
-            Device, ErrorCode, PATH_DEVICES, PATH_REGISTER_CHALLENGE, RegisterRequest,
-            RegistrationChallenge,
+            Device, ErrorBody, ErrorCode, LabelRequest, PATH_DEVICES, PATH_REGISTER_CHALLENGE,
+            RegisterRequest, RegistrationChallenge, label_path,
         },
         key::{DeviceKey, random_token, tests::golden_key},
+        label::Label,
         relay_side::{self, MAX_RELAY_STREAMS, RelayTunnel},
         signing::{RequestParts, SignedHeaders, Verifier},
         testing::{TEST_RELAY_HOST, memory_sockets, memory_tunnel},
@@ -338,6 +378,7 @@ mod tests {
     const NAME: &str = "quiet-otter-7f3k";
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const WORK_BITS: u8 = 8;
+    const NO_CONTENT: u16 = 204;
     const WORK_NONCE: &str = "c2VhbGVkLW5vbmNl";
     const WORK_REQUIRED_BODY: &str = r#"{"code":"work_required","message":"solve a challenge"}"#;
     const CLIENT_BYTES: &[u8] = b"\x16\x03\x01 client hello";
@@ -495,6 +536,7 @@ mod tests {
             id: golden_key().device_id(),
             name: NAME.into(),
             host: HOST.into(),
+            label_set: true,
             client_networks_capped_until: None,
         };
         Mock::given(method("POST"))
@@ -508,11 +550,13 @@ mod tests {
             Url::parse(&server.uri()).unwrap(),
             key.clone(),
         );
-        assert_eq!(client.register().await.unwrap(), device);
+        let label = Label::generate().unwrap();
+        assert_eq!(client.register(&label.hash()).await.unwrap(), device);
         let requests = server.received_requests().await.unwrap();
         let request = &requests[0];
         let body: RegisterRequest = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body.public_key, key.public_key());
+        assert_eq!(body.label_hash, Some(label.hash()));
         let parts = RequestParts {
             method: request.method.as_str(),
             path_and_query: request.url.path(),
@@ -526,6 +570,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_label_puts_the_hash_in_a_signed_request() {
+        let server = MockServer::start().await;
+        let key = Arc::new(golden_key());
+        Mock::given(method("PUT"))
+            .and(path(label_path(&key.device_id())))
+            .respond_with(ResponseTemplate::new(NO_CONTENT))
+            .mount(&server)
+            .await;
+        let client = RelayClient::new(
+            reqwest::Client::new(),
+            Url::parse(&server.uri()).unwrap(),
+            key.clone(),
+        );
+        let label = Label::generate().unwrap();
+        client.set_label(&label.hash()).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let request = &requests[0];
+        let body: LabelRequest = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body.label_hash, label.hash());
+        let parts = RequestParts {
+            method: request.method.as_str(),
+            path_and_query: request.url.path(),
+            body: &request.body,
+        };
+        let headers = SignedHeaders::from_headers(&request.headers).unwrap();
+        assert_eq!(
+            Verifier::new().verify(&key.public_key(), &parts, &headers),
+            Ok(())
+        );
+    }
+
+    #[test_case(ResponseTemplate::new(StatusCode::NOT_FOUND.as_u16()), true ; "no_route")]
+    #[test_case(ResponseTemplate::new(StatusCode::METHOD_NOT_ALLOWED.as_u16()), true ; "no_method")]
+    #[test_case(
+        ResponseTemplate::new(StatusCode::NOT_FOUND.as_u16()).set_body_json(ErrorBody {
+            code: ErrorCode::UnknownDevice,
+            message: String::new(),
+            reason: None,
+            contact: None,
+        }),
+        false ;
+        "unknown_device"
+    )]
+    #[tokio::test]
+    async fn a_relay_without_the_label_route_is_too_old(answer: ResponseTemplate, too_old: bool) {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let client = RelayClient::new(
+            reqwest::Client::new(),
+            Url::parse(&server.uri()).unwrap(),
+            Arc::new(golden_key()),
+        );
+
+        let answered = client.set_label(&Label::generate().unwrap().hash()).await;
+
+        assert_eq!(
+            matches!(answered, Err(ConnectError::RelayTooOld)),
+            too_old,
+            "{answered:?}"
+        );
+        assert!(answered.is_err());
+    }
+
+    #[tokio::test]
     async fn new_key_registers_with_solved_work() {
         let server = MockServer::start().await;
         let key = Arc::new(DeviceKey::generate().unwrap());
@@ -533,6 +644,7 @@ mod tests {
             id: key.device_id(),
             name: NAME.into(),
             host: HOST.into(),
+            label_set: true,
             client_networks_capped_until: None,
         };
         Mock::given(method("POST"))
@@ -563,7 +675,8 @@ mod tests {
             Url::parse(&server.uri()).unwrap(),
             key.clone(),
         );
-        assert_eq!(client.register().await.unwrap(), device);
+        let label = Label::generate().unwrap();
+        assert_eq!(client.register(&label.hash()).await.unwrap(), device);
         let requests = server.received_requests().await.unwrap();
         let sent: RegisterRequest = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
         let work = sent.work.unwrap();
@@ -600,7 +713,7 @@ mod tests {
             Arc::new(DeviceKey::generate().unwrap()),
         );
         assert!(matches!(
-            client.register().await,
+            client.register(&Label::generate().unwrap().hash()).await,
             Err(ConnectError::TooMuchWork(bits)) if bits == work::MAX_WORK_BITS + 1
         ));
     }

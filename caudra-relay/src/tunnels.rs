@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use caudra_connect::RelayTunnel;
+use caudra_connect::{RelayTunnel, label::LabelHash};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +22,9 @@ const MAX_RETAINED_BUCKETS: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct Route {
     pub device: String,
+    /// The hash a client's label must match, none for a device without a label, which no
+    /// client reaches.
+    pub label_hash: Option<LabelHash>,
     pub tunnel: Arc<RelayTunnel>,
     pub streams: Arc<Semaphore>,
     /// Streams per client address.
@@ -63,6 +66,7 @@ impl Tunnels {
         &self,
         name: String,
         device: String,
+        label_hash: Option<LabelHash>,
         tunnel: RelayTunnel,
         limits: &Limits,
     ) -> Registration {
@@ -72,6 +76,7 @@ impl Tunnels {
         let bucket = self.bucket(&device, limits.bandwidth_per_device);
         let route = Route {
             device,
+            label_hash,
             tunnel: Arc::clone(&tunnel),
             streams: Arc::new(Semaphore::new(limits.streams_per_device)),
             clients: Slots::new(limits.streams_per_client),
@@ -199,7 +204,7 @@ mod tests {
         let (first_tunnel, second_tunnel) = (relay_tunnel().await, relay_tunnel().await);
         let tunnels = Tunnels::default();
         let limits = Limits::default();
-        let first = tunnels.insert(NAME.into(), DEVICE.into(), first_tunnel, &limits);
+        let first = tunnels.insert(NAME.into(), DEVICE.into(), None, first_tunnel, &limits);
         let drained = tunnels.route(NAME).unwrap().bucket;
         drained
             .take(usize::try_from(limits.bandwidth_per_device).unwrap())
@@ -207,7 +212,7 @@ mod tests {
         tunnels.remove(NAME, first.generation);
         tunnels.sweep_buckets();
 
-        let second = tunnels.insert(NAME.into(), DEVICE.into(), second_tunnel, &limits);
+        let second = tunnels.insert(NAME.into(), DEVICE.into(), None, second_tunnel, &limits);
         assert!(Arc::ptr_eq(&tunnels.route(NAME).unwrap().bucket, &drained));
         drop(drained);
         tunnels.remove(NAME, second.generation);

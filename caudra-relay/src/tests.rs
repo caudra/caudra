@@ -1,6 +1,13 @@
 //! End-to-end tests against the in-process relay.
 
-use std::{fmt::Debug, fs, future, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    fs, future,
+    io::{self, Write},
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{body::Bytes, http::Request};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -8,9 +15,11 @@ use caudra_connect::{
     ConnectError, DeviceKey, RelayClient, RequestParts, Tunnel,
     api::{
         CertificateOrder, CertificateState, CertificateStatus, Device, ErrorBody, ErrorCode,
-        PATH_DEVICES, PATH_HEALTH, RegisterRequest, certificate_path, device_path,
+        LABEL_CHANGES_PER_DAY, PATH_DEVICES, PATH_HEALTH, RegisterRequest, RegistrationWork,
+        certificate_path, device_path, label_path,
     },
     client::tunnel_request,
+    label::{Label, LabelHash, wildcard},
     signing::MAX_FUTURE_SKEW_SECS,
     wire::{RefuseCode, StreamOpen, websocket_config},
 };
@@ -34,6 +43,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
+use tracing_subscriber::{EnvFilter, fmt::MakeWriter};
 use x509_parser::parse_x509_certificate;
 
 use crate::{
@@ -44,7 +54,8 @@ use crate::{
     forward::{DeviceAuthority, IssuerLink, issuer_http},
     identity::Identity,
     issuer_server::{IssuerServer, IssuerStartError, RelayPins},
-    registry::{Changes, DeviceState, Work},
+    metrics::Outcome,
+    registry::{Changes, DeviceRecord, DeviceState, Work},
     relay::SyncError,
     relay::{APEX_HSTS, MAX_TUNNEL_HANDSHAKES_PER_ADDRESS},
     revoke,
@@ -84,11 +95,25 @@ const UNKNOWN_DEVICE_ANSWER: (StatusCode, ErrorCode) =
 const LONG_AGO: u64 = 0;
 /// A daily quota per address that the first registration uses up.
 const ONE_REGISTRATION: u32 = 1;
+const CLIENT_CONNECTION_LOG: &str = "client connection";
+const RELAY_LOGS: &str = "caudra_relay=trace";
 
 struct Registered {
     key: Arc<DeviceKey>,
     client: RelayClient,
     device: Device,
+    label: Label,
+}
+
+impl Registered {
+    /// `<label>.<host>`, where clients reach the device.
+    fn address(&self) -> String {
+        self.label.address(&self.device.host)
+    }
+}
+
+fn new_label_hash() -> LabelHash {
+    Label::generate().unwrap().hash()
 }
 
 /// How an operator names the device to revoke.
@@ -114,16 +139,19 @@ async fn register(relay: &TestRelay) -> Registered {
         relay.relay_url().clone(),
         Arc::clone(&key),
     );
-    let device = client.register().await.unwrap();
+    let label = Label::generate().unwrap();
+    let device = client.register(&label.hash()).await.unwrap();
     Registered {
         key,
         client,
         device,
+        label,
     }
 }
 
+/// An order for `*.<host>`, the name a device certificate holds.
 fn order_for(host: &str, replaces: Option<String>) -> (Vec<u8>, CertificateOrder) {
-    let (key_pkcs8, csr) = key_and_csr(host).unwrap();
+    let (key_pkcs8, csr) = key_and_csr(&wildcard(host)).unwrap();
     let order = CertificateOrder {
         csr: BASE64_URL_SAFE_NO_PAD.encode(csr),
         replaces,
@@ -219,7 +247,11 @@ async fn registering_twice_returns_the_same_device(topology: Topology) {
         .unwrap();
     let registered = register(&relay).await;
     assert_eq!(
-        registered.client.register().await.unwrap(),
+        registered
+            .client
+            .register(&registered.label.hash())
+            .await
+            .unwrap(),
         registered.device
     );
     assert_eq!(registered.client.device().await.unwrap(), registered.device);
@@ -328,7 +360,10 @@ async fn registrations_per_address_are_capped(topology: Topology) {
     };
     let relay = TestRelay::start_in(topology, limits).await.unwrap();
     let first = register(&relay).await;
-    assert_eq!(first.client.register().await.unwrap(), first.device);
+    assert_eq!(
+        first.client.register(&first.label.hash()).await.unwrap(),
+        first.device
+    );
     let second = RelayClient::new(
         relay.http_client().unwrap(),
         relay.relay_url().clone(),
@@ -336,7 +371,7 @@ async fn registrations_per_address_are_capped(topology: Topology) {
     );
     let tracked = relay.authority().tracked_nonces();
     assert_eq!(
-        api_error(second.register().await),
+        api_error(second.register(&new_label_hash()).await),
         (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RegistrationQuota)
     );
     assert_eq!(relay.authority().tracked_nonces(), tracked);
@@ -378,7 +413,7 @@ async fn registration_attempts_per_address_are_throttled() {
     let relay = TestRelay::start_with(limits).await.unwrap();
     let registered = register(&relay).await;
     assert_eq!(
-        api_error(registered.client.register().await),
+        api_error(registered.client.register(&registered.label.hash()).await),
         (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited)
     );
     assert_eq!(registered.client.device().await.unwrap(), registered.device);
@@ -475,15 +510,279 @@ async fn a_revoked_key_is_named_only_to_a_request_it_signed(topology: Topology) 
         .json(&RegisterRequest {
             public_key: registered.key.public_key(),
             work: None,
+            label_hash: None,
         })
         .send()
         .await
         .unwrap();
     assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        api_error(registered.client.register().await),
+        api_error(registered.client.register(&registered.label.hash()).await),
         (StatusCode::GONE, ErrorCode::Revoked)
     );
+}
+
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn a_new_device_names_its_label_hash_and_a_known_one_keeps_it(topology: Topology) {
+    let relay = TestRelay::start_in(topology, Limits::default())
+        .await
+        .unwrap();
+    let key = Arc::new(DeviceKey::generate().unwrap());
+    let client = RelayClient::new(
+        relay.http_client().unwrap(),
+        relay.relay_url().clone(),
+        Arc::clone(&key),
+    );
+    let unlabelled_work = serde_json::to_vec(&RegisterRequest {
+        public_key: key.public_key(),
+        work: Some(RegistrationWork {
+            nonce: NONCE.into(),
+            counter: 0,
+        }),
+        label_hash: None,
+    })
+    .unwrap();
+
+    let (status, body) =
+        signed_answer(&relay, &key, Method::POST, PATH_DEVICES, unlabelled_work).await;
+
+    assert_eq!(
+        (
+            status,
+            serde_json::from_slice::<ErrorBody>(&body).unwrap().code
+        ),
+        (StatusCode::BAD_REQUEST, ErrorCode::LabelRequired)
+    );
+    assert_eq!(
+        api_error(client.known_device().await),
+        (StatusCode::BAD_REQUEST, ErrorCode::WorkRequired)
+    );
+    assert_eq!(api_error(client.device().await), UNKNOWN_DEVICE_ANSWER);
+    let registered = register(&relay).await;
+    assert!(registered.device.label_set);
+    let (status, _) = signed_answer(
+        &relay,
+        &registered.key,
+        Method::POST,
+        PATH_DEVICES,
+        serde_json::to_vec(&RegisterRequest {
+            public_key: registered.key.public_key(),
+            work: None,
+            label_hash: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = stored_device(&relay, &registered).await;
+    assert_eq!(stored.label_hash, Some(registered.label.hash()));
+}
+
+async fn stored_device(relay: &TestRelay, registered: &Registered) -> DeviceRecord {
+    relay
+        .authority()
+        .registry()
+        .device(registered.device.id.clone())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn a_new_label_closes_the_tunnel_and_only_it_reaches_the_device(topology: Topology) {
+    let relay = TestRelay::start_in(topology, Limits::default())
+        .await
+        .unwrap();
+    let registered = register(&relay).await;
+    let (key_pkcs8, status) = issue(&registered, None).await;
+    let mut tunnel = relay.tunnel(&registered.key).await.unwrap();
+    let label = Label::generate().unwrap();
+
+    registered.client.set_label(&label.hash()).await.unwrap();
+    relay.sync_mirror().await.unwrap();
+
+    assert!(tunnel.accept().await.is_err());
+    assert_eq!(
+        stored_device(&relay, &registered).await.label_hash,
+        Some(label.hash())
+    );
+    match relay
+        .mirror()
+        .mirrored(registered.device.id.clone())
+        .await
+        .unwrap()
+    {
+        DeviceState::Bound(binding) => assert_eq!(binding.label_hash, Some(label.hash())),
+        state => panic!("expected a bound device, got {state:?}"),
+    }
+    let tunnel = relay.tunnel(&registered.key).await.unwrap();
+    let (_, _opened) = serve_device(tunnel, &status.chain_pem.unwrap(), key_pkcs8);
+    assert!(connect(&relay, &registered.address()).await.is_err());
+    let mut stream = connect(&relay, &label.address(&registered.device.host))
+        .await
+        .unwrap();
+    round_trip(&mut stream).await;
+}
+
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn only_a_live_device_sets_its_label_and_only_signed(topology: Topology) {
+    let relay = TestRelay::start_in(topology, Limits::default())
+        .await
+        .unwrap();
+    let registered = register(&relay).await;
+    let path = label_path(&registered.device.id);
+    let body = serde_json::to_vec(&json!({ "label_hash": new_label_hash() })).unwrap();
+    let unsigned = relay
+        .http_client()
+        .unwrap()
+        .put(relay.relay_url().join(&path).unwrap())
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    let stranger = DeviceKey::generate().unwrap();
+    let (status, _) = signed_answer(&relay, &stranger, Method::PUT, &path, body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        stored_device(&relay, &registered).await.label_hash,
+        Some(registered.label.hash())
+    );
+
+    registered.client.forget().await.unwrap();
+    assert_eq!(
+        api_error(registered.client.set_label(&new_label_hash()).await),
+        (StatusCode::GONE, ErrorCode::Revoked)
+    );
+}
+
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn a_device_past_its_daily_label_changes_keeps_its_label(topology: Topology) {
+    let relay = TestRelay::start_in(topology, Limits::default())
+        .await
+        .unwrap();
+    let registered = register(&relay).await;
+    let mut current = registered.label.hash();
+    for _ in 0..LABEL_CHANGES_PER_DAY {
+        current = new_label_hash();
+        registered.client.set_label(&current).await.unwrap();
+    }
+
+    assert_eq!(
+        api_error(registered.client.set_label(&new_label_hash()).await),
+        (StatusCode::TOO_MANY_REQUESTS, ErrorCode::LabelChangeLimit)
+    );
+    registered.client.set_label(&current).await.unwrap();
+    assert_eq!(
+        stored_device(&relay, &registered).await.label_hash,
+        Some(current)
+    );
+}
+
+/// Names a certificate order may hold besides `*.<device host>`, each refused.
+fn bare_name(host: &str) -> Vec<String> {
+    vec![host.to_owned()]
+}
+
+fn wildcard_and_bare_name(host: &str) -> Vec<String> {
+    vec![wildcard(host), host.to_owned()]
+}
+
+fn labelled_address(host: &str) -> Vec<String> {
+    vec![Label::generate().unwrap().address(host)]
+}
+
+fn deeper_wildcard(host: &str) -> Vec<String> {
+    vec![wildcard(&Label::generate().unwrap().address(host))]
+}
+
+#[test_case(bare_name ; "bare_name")]
+#[test_case(wildcard_and_bare_name ; "wildcard_and_bare_name")]
+#[test_case(labelled_address ; "labelled_address")]
+#[test_case(deeper_wildcard ; "deeper_wildcard")]
+#[tokio::test]
+async fn a_csr_must_name_only_the_wildcard_below_the_device(names: fn(&str) -> Vec<String>) {
+    let relay = TestRelay::start().await.unwrap();
+    let registered = register(&relay).await;
+    let key = KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(names(&registered.device.host)).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let order = CertificateOrder {
+        csr: BASE64_URL_SAFE_NO_PAD.encode(params.serialize_request(&key).unwrap().der()),
+        replaces: None,
+    };
+    assert_eq!(
+        api_error(registered.client.order_certificate(&order).await),
+        (StatusCode::BAD_REQUEST, ErrorCode::InvalidCsr)
+    );
+}
+
+/// Collects what the relay logs, for a test that checks what never reaches a log.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for CapturedLogs {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn connection_logs_hold_no_label() {
+    let logs = CapturedLogs::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(RELAY_LOGS))
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let relay = TestRelay::start().await.unwrap();
+    let (registered, _, _opened) = online_device(&relay).await;
+    let mut stream = connect(&relay, &registered.address()).await.unwrap();
+    round_trip(&mut stream).await;
+    drop(stream);
+    let wrong = Label::generate().unwrap();
+    assert!(
+        connect(&relay, &wrong.address(&registered.device.host))
+            .await
+            .is_err()
+    );
+    relay.connections_ended(Outcome::Spliced, 1).await;
+    relay.connections_ended(Outcome::WrongLabel, 1).await;
+
+    let logged = logs.text();
+    assert!(logged.contains(CLIENT_CONNECTION_LOG), "{logged}");
+    for label in [&registered.label, &wrong] {
+        assert!(!logged.contains(label.as_str()), "{logged}");
+    }
 }
 
 /// Upgrades to a device tunnel and stops before answering the relay's challenge.
@@ -579,7 +878,7 @@ async fn reusing_a_certificate_key_is_refused(topology: Topology) {
     );
     let other = register(&relay).await;
     let key = KeyPair::try_from(key_pkcs8.as_slice()).unwrap();
-    let mut params = rcgen::CertificateParams::new(vec![other.device.host.clone()]).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![wildcard(&other.device.host)]).unwrap();
     params.distinguished_name = rcgen::DistinguishedName::new();
     let csr = params.serialize_request(&key).unwrap();
     let stolen = CertificateOrder {
@@ -703,11 +1002,11 @@ async fn browser_tls_reaches_the_device_and_only_the_device_holds_the_key(topolo
         .await
         .unwrap();
     let (registered, key_pkcs8, mut opened) = online_device(&relay).await;
-    let mut stream = connect(&relay, &registered.device.host).await.unwrap();
+    let mut stream = connect(&relay, &registered.address()).await.unwrap();
     round_trip(&mut stream).await;
 
     let open = opened.recv().await.unwrap();
-    assert_eq!(open.sni, registered.device.host);
+    assert_eq!(open.sni, registered.address());
     assert_eq!(open.client_addr, stream.get_ref().0.local_addr().unwrap());
 
     let presented = &stream.get_ref().1.peer_certificates().unwrap()[0];
@@ -745,9 +1044,9 @@ async fn connections_for_other_names_are_closed(sni: &str, topology: Topology) {
 async fn streams_beyond_the_limit_are_closed(limits: Limits) {
     let relay = TestRelay::start_with(limits).await.unwrap();
     let (registered, _, _opened) = online_device(&relay).await;
-    let mut held = connect(&relay, &registered.device.host).await.unwrap();
+    let mut held = connect(&relay, &registered.address()).await.unwrap();
     round_trip(&mut held).await;
-    assert!(connect(&relay, &registered.device.host).await.is_err());
+    assert!(connect(&relay, &registered.address()).await.is_err());
     round_trip(&mut held).await;
 }
 
@@ -755,7 +1054,7 @@ async fn streams_beyond_the_limit_are_closed(limits: Limits) {
 async fn shutdown_stops_accepting_and_drains_open_streams() {
     let mut relay = TestRelay::start().await.unwrap();
     let (registered, _, _opened) = online_device(&relay).await;
-    let mut stream = connect(&relay, &registered.device.host).await.unwrap();
+    let mut stream = connect(&relay, &registered.address()).await.unwrap();
     round_trip(&mut stream).await;
     let addr = relay.addr();
 
@@ -915,7 +1214,7 @@ async fn a_relay_with_an_all_zero_issuer_pin_starts_and_answers_busy() {
         Arc::new(DeviceKey::generate().unwrap()),
     );
     assert_eq!(
-        api_error(client.register().await),
+        api_error(client.register(&new_label_hash()).await),
         (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy)
     );
 }
@@ -965,7 +1264,7 @@ async fn a_name_is_never_bound_to_another_key() {
     issue(&owner, None).await;
     owner.client.forget().await.unwrap();
     assert_eq!(
-        api_error(owner.client.register().await),
+        api_error(owner.client.register(&owner.label.hash()).await),
         (StatusCode::GONE, ErrorCode::Revoked)
     );
 
@@ -1018,15 +1317,17 @@ async fn an_unreachable_issuer_answers_busy_and_spends_no_quota() {
     );
     relay.split().unwrap().stop().await;
     assert_eq!(
-        api_error(client.register().await),
+        api_error(client.register(&new_label_hash()).await),
         (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy)
     );
     relay.split().unwrap().restart().await.unwrap();
-    let device = client.register().await.unwrap();
+    let label = Label::generate().unwrap();
+    let device = client.register(&label.hash()).await.unwrap();
     let registered = Registered {
         key,
         client,
         device,
+        label,
     };
 
     relay.split().unwrap().stop().await;
@@ -1054,7 +1355,7 @@ async fn a_replaced_relay_mirrors_its_devices_from_the_issuer() {
 
     let tunnel = relay.tunnel(&registered.key).await.unwrap();
     let (_serving, _opened) = serve_device(tunnel, &status.chain_pem.unwrap(), key_pkcs8);
-    let mut stream = connect(&relay, &registered.device.host).await.unwrap();
+    let mut stream = connect(&relay, &registered.address()).await.unwrap();
     round_trip(&mut stream).await;
     match relay.tunnel(&forgotten.key).await {
         Err(ConnectError::Refused { code, .. }) => assert_eq!(code, RefuseCode::Revoked),
@@ -1322,7 +1623,8 @@ async fn a_device_lives_only_in_the_location_whose_relay_registered_it() {
         *host,
         format!("{}.{EU}.{TEST_DEVICE_ZONE}", registered.device.name)
     );
-    round_trip(&mut connect(&europe, host).await.unwrap()).await;
+    let address = registered.address();
+    round_trip(&mut connect(&europe, &address).await.unwrap()).await;
 
     america.sync_mirror().await.unwrap();
     assert_eq!(
@@ -1333,7 +1635,7 @@ async fn a_device_lives_only_in_the_location_whose_relay_registered_it() {
             .unwrap(),
         DeviceState::Unknown
     );
-    assert!(connect(&america, host).await.is_err());
+    assert!(connect(&america, &address).await.is_err());
     let elsewhere = client_at(&america, &registered);
     let (_, order) = order_for(host, None);
     assert_eq!(api_error(elsewhere.device().await), UNKNOWN_DEVICE_ANSWER);
@@ -1346,7 +1648,10 @@ async fn a_device_lives_only_in_the_location_whose_relay_registered_it() {
         UNKNOWN_DEVICE_ANSWER
     );
     assert_eq!(api_error(elsewhere.forget().await), UNKNOWN_DEVICE_ANSWER);
-    assert_eq!(api_error(elsewhere.register().await), UNKNOWN_DEVICE_ANSWER);
+    assert_eq!(
+        api_error(elsewhere.register(&new_label_hash()).await),
+        UNKNOWN_DEVICE_ANSWER
+    );
     match america.tunnel(&registered.key).await {
         Err(ConnectError::Refused { code, .. }) => assert_eq!(code, RefuseCode::UnknownDevice),
         Err(error) => panic!("expected an unknown device refusal, got {error}"),
@@ -1439,7 +1744,10 @@ async fn an_expired_key_cannot_move_to_another_location(completed: bool) {
 
     let elsewhere = client_at(&america, &registered);
     let (_, order) = order_for(&registered.device.host, None);
-    assert_eq!(api_error(elsewhere.register().await), UNKNOWN_DEVICE_ANSWER);
+    assert_eq!(
+        api_error(elsewhere.register(&new_label_hash()).await),
+        UNKNOWN_DEVICE_ANSWER
+    );
     assert_eq!(
         api_error(elsewhere.certificate().await),
         UNKNOWN_DEVICE_ANSWER
@@ -1466,7 +1774,11 @@ async fn a_relay_mirrors_the_expiry_of_its_device_whatever_another_location_trie
 
     expire(europe.authority().registry(), &registered.device, EU).await;
     assert_eq!(
-        api_error(client_at(&america, &registered).register().await),
+        api_error(
+            client_at(&america, &registered)
+                .register(&new_label_hash())
+                .await
+        ),
         UNKNOWN_DEVICE_ANSWER
     );
     europe.sync_mirror().await.unwrap();
@@ -1503,6 +1815,7 @@ async fn registration_answer(
     let body = serde_json::to_vec(&RegisterRequest {
         public_key: key.public_key(),
         work: None,
+        label_hash: Some(new_label_hash()),
     })
     .unwrap();
     signed_answer(relay, signer, Method::POST, PATH_DEVICES, body).await
@@ -1581,7 +1894,7 @@ async fn assert_unknown_and_refused(relay: &TestRelay, registered: &Registered) 
         Err(error) => panic!("expected an unknown device refusal, got {error}"),
         Ok(_) => panic!("expected an unknown device refusal, got a tunnel"),
     }
-    assert!(connect(relay, &registered.device.host).await.is_err());
+    assert!(connect(relay, &registered.address()).await.is_err());
 }
 
 #[tokio::test]
@@ -1658,7 +1971,7 @@ async fn an_issuer_starts_only_with_a_relay_for_every_location_its_devices_live_
     );
     let register_in = |location: &str| {
         registry.register(
-            DeviceKey::generate().unwrap().public_key(),
+            DeviceKey::generate().unwrap().public_key().into(),
             location.into(),
             ClientKey::new(Ipv4Addr::LOCALHOST.into()),
             config.registrations,

@@ -9,6 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_connect::label::redact;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -63,6 +64,7 @@ pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
 /// leaked soon stops working. A page asks for another when one runs out.
 pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
+const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 /// How a node hears of the command line and of a device signed out since.
@@ -709,10 +711,7 @@ pub(crate) async fn require_known_host(
     }) {
         return next.run(request).await;
     }
-    tracing::debug!(
-        ?host,
-        "refused a request for a host the server does not know"
-    );
+    tracing::debug!(host = ?host.map(redact), "{UNKNOWN_HOST_REFUSED}");
     (StatusCode::MISDIRECTED_REQUEST, UNKNOWN_HOST).into_response()
 }
 
@@ -781,7 +780,10 @@ fn admits_origin(state: &AppState, request: &Request) -> bool {
 
 fn foreign_origin(request: &Request) -> Response {
     tracing::debug!(
-        origin = ?request.headers().get(ORIGIN),
+        origin = ?request
+            .headers()
+            .get(ORIGIN)
+            .map(|origin| redact(&String::from_utf8_lossy(origin.as_bytes())).into_owned()),
         method = %request.method(),
         route = route(request),
         "{FOREIGN_ORIGIN_REFUSED}"
@@ -858,9 +860,12 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
 
+    use caudra_connect::label::{Label, REDACTED_LABEL};
     use http::{HeaderName, Method, StatusCode};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
     use crate::Access;
@@ -1850,5 +1855,42 @@ mod tests {
             assert_eq!(choices[0].host(), CONNECT_HOST);
             assert!(!choices[0].is_loopback());
         }
+    }
+
+    /// A refused Host or Origin may name a connect address, whose secret
+    /// label never reaches a log line.
+    #[test]
+    fn refused_hosts_and_origins_log_no_label() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let label = Label::generate().unwrap();
+        let address = label.address(CONNECT_HOST);
+
+        let host = server.send(Method::GET, INFO_PATH, |request| {
+            request.header(HOST, &address)
+        });
+        let origin = server.send_without_origin(Method::POST, LOGIN_CODE_PATH, |request| {
+            request.header(ORIGIN, format!("{HTTPS_SCHEME}{address}"))
+        });
+
+        assert_eq!(host.status, StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(origin.status, StatusCode::FORBIDDEN);
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        for refusal in [UNKNOWN_HOST_REFUSED, FOREIGN_ORIGIN_REFUSED] {
+            let line = logs.lines().find(|line| line.contains(refusal));
+            assert!(
+                line.is_some_and(|line| line.contains(REDACTED_LABEL)),
+                "{logs}"
+            );
+        }
+        assert!(!logs.contains(label.as_str()), "{logs}");
     }
 }

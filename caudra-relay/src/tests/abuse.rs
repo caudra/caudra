@@ -13,6 +13,7 @@ use caudra_connect::{
     api::{
         ErrorBody, ErrorCode, PATH_DEVICES, RegisterRequest, RegistrationWork, SuspensionReason,
     },
+    label::{Label, LabelHash, REDACTED_LABEL},
     wire::RefuseCode,
 };
 use reqwest::{
@@ -27,6 +28,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
+use tracing_subscriber::EnvFilter;
 use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -34,17 +36,19 @@ use wiremock::{
 };
 
 use super::{
-    APEX_HOST, APEX_REDIRECT, Registered, api_error, connect, issue, online_device, order_for,
-    register, registration_answer, round_trip, signed_answer,
+    APEX_HOST, APEX_REDIRECT, CapturedLogs, RELAY_LOGS, Registered, api_error, connect, issue,
+    new_label_hash, online_device, order_for, register, registration_answer, round_trip,
+    serve_device, signed_answer, stored_device,
 };
 use crate::{
     AUTO_SUSPEND_MAX_PER_HOUR, AbuseAction, AbuseSource, AlertWebhook, DEFAULT_ABUSE_CONTACT,
     DEFAULT_INACTIVE_AFTER, DeferredIssuer, Limits, Registry, RelayConfig,
     abuse_monitor::{AbuseMonitor, MonitorConfig, URLSCAN_MAX_PAGES},
     authority::{Authority, AuthorityConfig},
+    metrics::Outcome,
     network_cap::ACCESS_DENIED_ALERT,
     registry::{
-        DAY_SECS, DeviceRecord, HOUR_SECS, Hit, RegistrationLimits, Reported, Work, capped_detail,
+        Applicant, DAY_SECS, HOUR_SECS, Hit, RegistrationLimits, Reported, Work, capped_detail,
         flagged_detail,
     },
     relay::{PATH_SECURITY_TXT, SECURITY_TXT_VALIDITY, TEXT_PLAIN, security_txt},
@@ -55,6 +59,12 @@ use crate::{
 };
 
 const LOCALHOST: &str = "127.0.0.1";
+/// A label below a device name that no label encodes to.
+const MALFORMED_LABEL: &str = "not-a-label";
+const NON_CANONICAL_LABEL: &str = "login";
+/// SHA-256 of [`NON_CANONICAL_LABEL`].
+const NON_CANONICAL_LABEL_HASH: &str =
+    "428821350e9691491f616b754cd8315fb86d797ab35d843479e732ef90665324";
 /// A client network no test connection comes from.
 const OTHER_NETWORK: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const NO_LOCATION: &str = "";
@@ -130,16 +140,6 @@ fn suspension(result: ConnectResult<impl Debug>) -> (SuspensionReason, String) {
     }
 }
 
-async fn record(relay: &TestRelay, registered: &Registered) -> DeviceRecord {
-    relay
-        .authority()
-        .registry()
-        .device(registered.device.id.clone())
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 /// A cap a device fills with one network.
 fn one_network() -> Limits {
     Limits {
@@ -164,7 +164,7 @@ async fn a_device_at_the_review_threshold_is_flagged_once_and_still_takes_client
     let (registered, _, _) = online_device(&relay).await;
 
     for _ in 0..2 {
-        let mut client = connect(&relay, &registered.device.host).await.unwrap();
+        let mut client = connect(&relay, &registered.address()).await.unwrap();
         round_trip(&mut client).await;
     }
     assert!(
@@ -346,7 +346,7 @@ async fn a_capped_device_answers_new_networks_with_an_alert_and_hears_until_when
 
     let mut client = TcpStream::connect(relay.addr()).await.unwrap();
     client
-        .write_all(&client_hello(&relay, &registered.device.host))
+        .write_all(&client_hello(&relay, &registered.address()))
         .await
         .unwrap();
     let mut answer = Vec::new();
@@ -374,7 +374,7 @@ async fn a_capped_device_answers_new_networks_with_an_alert_and_hears_until_when
 async fn a_capped_device_still_takes_clients_from_its_own_network() {
     let relay = TestRelay::start_with(one_network()).await.unwrap();
     let (registered, _, _) = online_device(&relay).await;
-    let mut first = connect(&relay, &registered.device.host).await.unwrap();
+    let mut first = connect(&relay, &registered.address()).await.unwrap();
     round_trip(&mut first).await;
 
     assert!(
@@ -383,9 +383,104 @@ async fn a_capped_device_still_takes_clients_from_its_own_network() {
             .await
     );
 
-    let mut again = connect(&relay, &registered.device.host).await.unwrap();
+    let mut again = connect(&relay, &registered.address()).await.unwrap();
     round_trip(&mut again).await;
     assert_eq!(relay.client_network_refusals(), 1);
+}
+
+/// Every address but `<label>.<name>` closes on the client before the relay counts its network
+/// or opens a stream to the device.
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn an_address_without_the_devices_label_closes_before_the_cap_and_the_device(
+    topology: Topology,
+) {
+    let relay = TestRelay::start_in(topology, one_network()).await.unwrap();
+    let (registered, _, mut opened) = online_device(&relay).await;
+    let other = register(&relay).await;
+    let host = &registered.device.host;
+    let wrong = [
+        host.clone(),
+        Label::generate().unwrap().address(host),
+        other.label.address(host),
+        format!("{MALFORMED_LABEL}.{host}"),
+    ];
+    for address in &wrong {
+        assert!(connect(&relay, address).await.is_err(), "{address}");
+    }
+    relay
+        .connections_ended(Outcome::WrongLabel, u64::try_from(wrong.len()).unwrap())
+        .await;
+
+    assert!(opened.try_recv().is_err());
+    assert_eq!(
+        (
+            relay.client_network_reviews(),
+            relay.client_network_refusals()
+        ),
+        (0, 0)
+    );
+    assert!(
+        relay
+            .admits_client(&registered.device.id, OTHER_NETWORK)
+            .await
+    );
+}
+
+/// A modified client can register the hash of any text, but the relay hashes only a canonical
+/// label, so `<word>.<name>` never reaches a device and every address it serves is a labelled
+/// one that abuse reports attribute. It closes before the cap and the tunnel, while a canonical
+/// label on the same relay still reaches its device.
+#[test_case(Topology::Local ; "local")]
+#[test_case(Topology::Split ; "split")]
+#[tokio::test]
+async fn a_device_registered_with_a_non_canonical_label_is_never_reached_by_it(topology: Topology) {
+    let relay = TestRelay::start_in(topology, one_network()).await.unwrap();
+    let word_hash = LabelHash::parse(NON_CANONICAL_LABEL_HASH).unwrap();
+    assert!(word_hash.matches(NON_CANONICAL_LABEL));
+    let key = Arc::new(DeviceKey::generate().unwrap());
+    let client = RelayClient::new(
+        relay.http_client().unwrap(),
+        relay.relay_url().clone(),
+        Arc::clone(&key),
+    );
+    let device = client.register(&word_hash).await.unwrap();
+    let registered = Registered {
+        key,
+        client,
+        device,
+        label: Label::generate().unwrap(),
+    };
+    let (key_pkcs8, status) = issue(&registered, None).await;
+    let tunnel = relay.tunnel(&registered.key).await.unwrap();
+    let (_, mut opened) = serve_device(tunnel, &status.chain_pem.unwrap(), key_pkcs8);
+    let host = &registered.device.host;
+
+    for address in [
+        format!("{NON_CANONICAL_LABEL}.{host}"),
+        format!("{}.{host}", NON_CANONICAL_LABEL.to_uppercase()),
+    ] {
+        assert!(connect(&relay, &address).await.is_err(), "{address}");
+    }
+    relay.connections_ended(Outcome::WrongLabel, 2).await;
+    assert!(opened.try_recv().is_err());
+    assert_eq!(
+        (
+            relay.client_network_reviews(),
+            relay.client_network_refusals()
+        ),
+        (0, 0)
+    );
+    assert!(
+        relay
+            .admits_client(&registered.device.id, OTHER_NETWORK)
+            .await
+    );
+
+    let (canonical, _, _) = online_device(&relay).await;
+    let mut stream = connect(&relay, &canonical.address()).await.unwrap();
+    round_trip(&mut stream).await;
 }
 
 async fn forged_answer(relay: &TestRelay, key: &DeviceKey) -> (StatusCode, ErrorCode) {
@@ -395,6 +490,7 @@ async fn forged_answer(relay: &TestRelay, key: &DeviceKey) -> (StatusCode, Error
             nonce: FORGED_NONCE.into(),
             counter: 0,
         }),
+        label_hash: Some(new_label_hash()),
     })
     .unwrap();
     let (status, body) = signed_answer(relay, key, Method::POST, PATH_DEVICES, forged).await;
@@ -445,7 +541,7 @@ async fn a_suspended_device_hears_why_and_its_network_registers_nothing_until_un
 
     let suspended = registry
         .suspend(
-            record(&relay, &registered).await,
+            stored_device(&relay, &registered).await,
             SuspensionReason::Phishing,
             None,
             Some(BAN_DAYS),
@@ -464,7 +560,14 @@ async fn a_suspended_device_hears_why_and_its_network_registers_nothing_until_un
     );
     let expected = (SuspensionReason::Phishing, DEFAULT_ABUSE_CONTACT.to_owned());
     assert_eq!(suspension(registered.client.device().await), expected);
-    assert_eq!(suspension(registered.client.register().await), expected);
+    assert_eq!(
+        suspension(registered.client.register(&registered.label.hash()).await),
+        expected
+    );
+    assert_eq!(
+        suspension(registered.client.set_label(&new_label_hash()).await),
+        expected
+    );
     let (_, renewal) = order_for(&registered.device.host, status.cert_id.clone());
     assert_eq!(
         suspension(registered.client.order_certificate(&renewal).await),
@@ -482,11 +585,11 @@ async fn a_suspended_device_hears_why_and_its_network_registers_nothing_until_un
         Arc::new(DeviceKey::generate().unwrap()),
     );
     assert_eq!(
-        api_error(stranger.register().await),
+        api_error(stranger.register(&new_label_hash()).await),
         (StatusCode::FORBIDDEN, ErrorCode::Banned)
     );
     assert!(registry.unban(LOCALHOST.into()).await.unwrap());
-    stranger.register().await.unwrap();
+    stranger.register(&new_label_hash()).await.unwrap();
 }
 
 #[test_case(Topology::Local ; "local")]
@@ -510,21 +613,25 @@ async fn a_closed_location_refuses_only_new_keys_until_it_opens(topology: Topolo
         .unwrap();
 
     assert_eq!(
-        api_error(newcomer.register().await),
+        api_error(newcomer.register(&new_label_hash()).await),
         (
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::RegistrationClosed
         )
     );
     assert_eq!(
-        registered.client.register().await.unwrap(),
+        registered
+            .client
+            .register(&registered.label.hash())
+            .await
+            .unwrap(),
         registered.device
     );
     registry
         .set_registrations(NO_LOCATION.into(), true, unix_now())
         .await
         .unwrap();
-    newcomer.register().await.unwrap();
+    newcomer.register(&new_label_hash()).await.unwrap();
 }
 
 /// A monitor of `relay`'s authority whose services are `server`.
@@ -541,6 +648,11 @@ fn monitor(relay: &TestRelay, server: &MockServer, feeds: Vec<Url>) -> AbuseMoni
 
 fn page(host: &str) -> String {
     format!("https://{host}/")
+}
+
+/// The address `registered` answers at, with its label.
+fn address(registered: &Registered) -> String {
+    registered.label.address(&registered.device.host)
 }
 
 #[tokio::test]
@@ -617,13 +729,13 @@ async fn urlscan_suspends_malicious_verdicts_flags_tags_and_ignores_foreign_host
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "results": [
                 {
-                    "page": {"domain": malicious.device.host},
-                    "task": {"url": page(&malicious.device.host)},
+                    "page": {"domain": address(&malicious)},
+                    "task": {"url": page(&address(&malicious))},
                     "verdicts": {"overall": {"malicious": true}},
                 },
                 {
-                    "page": {"domain": tagged.device.host},
-                    "task": {"url": page(&tagged.device.host), "tags": ["Phishing"]},
+                    "page": {"domain": address(&tagged)},
+                    "task": {"url": page(&address(&tagged)), "tags": ["Phishing"]},
                     "verdicts": {"overall": {"malicious": false}},
                 },
                 {
@@ -697,7 +809,7 @@ async fn urlscan_pages_through_a_search_across_ticks_and_reads_each_scan_once() 
         .and(path(URLSCAN_PATH))
         .and(query_param_is_missing(SEARCH_AFTER))
         .respond_with(scans(
-            vec![scan(FIRST_SCAN, &first.device.host, FIRST_SORT)],
+            vec![scan(FIRST_SCAN, &address(&first), FIRST_SORT)],
             true,
         ))
         .mount(&server)
@@ -709,7 +821,7 @@ async fn urlscan_pages_through_a_search_across_ticks_and_reads_each_scan_once() 
             format!("{FIRST_SORT},{FIRST_SCAN}"),
         ))
         .respond_with(scans(
-            vec![scan(SECOND_SCAN, &second.device.host, SECOND_SORT)],
+            vec![scan(SECOND_SCAN, &address(&second), SECOND_SORT)],
             false,
         ))
         .mount(&server)
@@ -747,23 +859,35 @@ async fn urlscan_pages_through_a_search_across_ticks_and_reads_each_scan_once() 
     assert!(query.ends_with(SEARCH_SINCE), "{query}");
 }
 
-#[test_case("{name}.eu.{zone}", true ; "own_location")]
-#[test_case("{NAME}.EU.{ZONE}", true ; "upper_case")]
-#[test_case("{name}.eu.{zone}.", true ; "trailing_dot")]
-#[test_case("{name}.us.{zone}", false ; "another_location")]
-#[test_case("{name}.{zone}", false ; "no_location")]
+#[test_case("{label}.{name}.eu.{zone}", true ; "own_location")]
+#[test_case("{LABEL}.{NAME}.EU.{ZONE}", true ; "upper_case")]
+#[test_case("{label}.{name}.eu.{zone}.", true ; "trailing_dot")]
+#[test_case("{former}.{name}.eu.{zone}", true ; "former_label")]
+#[test_case("{other}.{name}.eu.{zone}", false ; "another_label")]
+#[test_case("{name}.eu.{zone}", false ; "bare_name")]
+#[test_case("www.{label}.{name}.eu.{zone}", false ; "nested_part")]
+#[test_case("{label}.www.{name}.eu.{zone}", false ; "part_between")]
+#[test_case("{label}.{name}.us.{zone}", false ; "another_location")]
+#[test_case("{label}.{name}.{zone}", false ; "no_location")]
 #[test_case("{zone}", false ; "the_zone_itself")]
-#[test_case("eu.{zone}", false ; "a_location_zone")]
-#[test_case("www.{name}.eu.{zone}", false ; "nested_labels")]
-#[test_case("{name}.eu.x{zone}", false ; "zone_lookalike")]
-#[test_case("{name}.eu.example.com", false ; "foreign_host")]
+#[test_case("{label}.eu.{zone}", false ; "a_location_zone")]
+#[test_case("{label}.{name}.eu.x{zone}", false ; "zone_lookalike")]
+#[test_case("{label}.{name}.eu.example.com", false ; "foreign_host")]
 #[tokio::test]
-async fn a_host_names_a_live_device_only_in_its_own_location(template: &str, found: bool) {
+async fn a_host_names_a_live_device_only_with_its_label_in_its_own_location(
+    template: &str,
+    found: bool,
+) {
     let (_directory, authority) = alerting_authority(None).await;
+    let former = Label::generate().unwrap();
+    let label = Label::generate().unwrap();
     let device = authority
         .registry()
         .register(
-            DeviceKey::generate().unwrap().public_key(),
+            Applicant {
+                public_key: DeviceKey::generate().unwrap().public_key(),
+                label_hash: Some(former.hash()),
+            },
             EU.into(),
             ClientKey::new(LOCALHOST.parse().unwrap()),
             REGISTRATIONS,
@@ -772,7 +896,18 @@ async fn a_host_names_a_live_device_only_in_its_own_location(template: &str, fou
         )
         .await
         .unwrap();
+    assert!(
+        authority
+            .registry()
+            .set_label(device.id.clone(), label.hash(), unix_now())
+            .await
+            .unwrap()
+    );
     let host = template
+        .replace("{label}", label.as_str())
+        .replace("{former}", former.as_str())
+        .replace("{LABEL}", &label.as_str().to_ascii_uppercase())
+        .replace("{other}", Label::generate().unwrap().as_str())
         .replace("{name}", &device.name)
         .replace("{NAME}", &device.name.to_ascii_uppercase())
         .replace("{zone}", TEST_DEVICE_ZONE)
@@ -792,8 +927,57 @@ async fn a_feed_listing_a_device_suspends_it() {
     let unlisted = register(&relay).await;
     let server = MockServer::start().await;
     let feed = format!(
-        "# urls\n{}{LOGIN_PATH}\nhttps://{FOREIGN_HOST}/\n",
-        page(&listed.device.host)
+        "# urls\n{}{LOGIN_PATH}\n{}\n{}\nhttps://{FOREIGN_HOST}/\n",
+        page(&address(&listed)),
+        page(&unlisted.device.host),
+        page(&Label::generate().unwrap().address(&unlisted.device.host)),
+    );
+    Mock::given(method("GET"))
+        .and(path(FEED_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed))
+        .mount(&server)
+        .await;
+    let feeds = vec![base(&server).join(&FEED_PATH[1..]).unwrap()];
+    let logs = CapturedLogs::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(RELAY_LOGS))
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+
+    monitor(&relay, &server, feeds).check_feeds().await;
+
+    assert_eq!(
+        suspension(listed.client.device().await).0,
+        SuspensionReason::Report
+    );
+    unlisted.client.device().await.unwrap();
+    let logged = logs.text();
+    assert!(logged.contains(REDACTED_LABEL), "{logged}");
+    assert!(!logged.contains(listed.label.as_str()), "{logged}");
+}
+
+/// A device that changes its label after serving a page is still the one a later report of the
+/// page names, while a label it never held names nobody.
+#[tokio::test]
+async fn a_feed_listing_an_address_a_device_left_suspends_it() {
+    let relay = TestRelay::start().await.unwrap();
+    let listed = register(&relay).await;
+    let unlisted = register(&relay).await;
+    for registered in [&listed, &unlisted] {
+        registered
+            .client
+            .set_label(&new_label_hash())
+            .await
+            .unwrap();
+    }
+    let server = MockServer::start().await;
+    let feed = format!(
+        "{}{LOGIN_PATH}\n{}\n",
+        page(&address(&listed)),
+        page(&Label::generate().unwrap().address(&unlisted.device.host)),
     );
     Mock::given(method("GET"))
         .and(path(FEED_PATH))
@@ -837,7 +1021,7 @@ async fn hit(authority: &Authority, suspend: bool) -> Hit {
     let device = authority
         .registry()
         .register(
-            DeviceKey::generate().unwrap().public_key(),
+            DeviceKey::generate().unwrap().public_key().into(),
             NO_LOCATION.into(),
             ClientKey::new(LOCALHOST.parse().unwrap()),
             REGISTRATIONS,

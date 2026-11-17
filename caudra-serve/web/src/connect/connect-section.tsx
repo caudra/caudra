@@ -14,7 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -34,6 +34,7 @@ export function connectLabel(status: ConnectStatus, now: number): string {
   if (status.state === "off") return "Off"
   if (status.tunnel_error || status.certificate_error) return "Error"
   if (status.state === "registering") return "Registering"
+  if (status.label_pending) return LABEL_PENDING_STATUS
   if (status.state !== "online") return "Connecting"
   return status.certificate_valid_until !== null && status.certificate_valid_until > now ? "Online" : "Waiting for certificate"
 }
@@ -66,6 +67,7 @@ export function ConnectSection() {
       </div>
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
       {status?.host && !status.suspended && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
+      {active && status.label_pending && !status.suspended && <p className="text-xs text-muted-foreground" data-testid="connect-label-pending">{LABEL_PENDING}</p>}
       {status?.suspended && <p role="alert" className="text-xs text-destructive" data-testid="connect-suspension">
         {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message && <>{status.suspended.message} </>}{status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact} {APPEAL}. </>}{SUSPENDED_CONNECT}
       </p>}

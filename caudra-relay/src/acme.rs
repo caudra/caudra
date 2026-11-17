@@ -271,7 +271,10 @@ impl AcmeIssuer {
                     let mut challenge = authorization
                         .challenge(ChallengeType::Dns01)
                         .ok_or_else(|| IssueError::Refused(NO_DNS_01.into()))?;
-                    let name = format!("{CHALLENGE_PREFIX}.{}", challenge.identifier());
+                    let Identifier::Dns(domain) = challenge.identifier().identifier else {
+                        return Err(IssueError::Refused(NO_DNS_01.into()));
+                    };
+                    let name = format!("{CHALLENGE_PREFIX}.{domain}");
                     let value = challenge.key_authorization().dns_value();
                     placed.push(Placed::Txt(challenges.set(&name, &value).await?));
                     if let Err(error) = challenges.dns.wait_visible(&name, &value).await {

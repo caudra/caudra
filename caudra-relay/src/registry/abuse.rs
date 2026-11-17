@@ -758,7 +758,7 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<AbuseEvent> {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use caudra_connect::{DeviceKey, api::SuspensionReason};
+    use caudra_connect::{DeviceKey, PublicKey, api::SuspensionReason};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -813,7 +813,7 @@ mod tests {
     ) -> Result<DeviceRecord, RegistryError> {
         registry
             .register(
-                DeviceKey::generate().unwrap().public_key(),
+                DeviceKey::generate().unwrap().public_key().into(),
                 location.into(),
                 client(from),
                 LIMITS,
@@ -886,9 +886,9 @@ mod tests {
     async fn without_work_only_a_device_the_registry_holds_registers_again() {
         let (_directory, registry) = registry();
         let held = device(&registry).await;
-        let again = |public_key| {
+        let again = |public_key: PublicKey| {
             registry.register(
-                public_key,
+                public_key.into(),
                 NO_LOCATION.into(),
                 client(CLIENT),
                 LIMITS,
@@ -998,7 +998,7 @@ mod tests {
             .unwrap();
         let again = registry
             .register(
-                european.public_key.clone(),
+                european.public_key.clone().into(),
                 EU.into(),
                 client(CLIENT),
                 LIMITS,

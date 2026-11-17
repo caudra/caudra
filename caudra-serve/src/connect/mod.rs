@@ -31,6 +31,7 @@ use caudra_config::connect::{
     set_connect_location,
 };
 use caudra_connect::api::{DEFAULT_DEVICE_ZONE, ErrorCode, SuspensionReason};
+use caudra_connect::label::{Label, LabelError, LabelHash};
 use caudra_connect::location::{HOSTED_LOCATIONS, Location, NoLocation, fastest, probe};
 use caudra_connect::{ConnectError, DeviceKey, RelayClient};
 use caudra_storage::private_file::PrivateFileError;
@@ -159,6 +160,8 @@ pub(crate) enum ConnectFailure {
     Http(#[from] reqwest::Error),
     #[error("{SUSPENDED_DEVICE}")]
     Suspended,
+    #[error("could not make the connect address: {0}")]
+    Label(#[from] LabelError),
 }
 
 impl ConnectFailure {
@@ -172,10 +175,14 @@ impl ConnectFailure {
     fn registration_refused(&self) -> bool {
         matches!(
             self,
-            Self::Relay(ConnectError::Api {
-                code: ErrorCode::Banned | ErrorCode::RegistrationClosed,
-                ..
-            })
+            Self::Relay(
+                ConnectError::Api {
+                    code: ErrorCode::Banned
+                        | ErrorCode::RegistrationClosed
+                        | ErrorCode::LabelChangeLimit,
+                    ..
+                } | ConnectError::RelayTooOld
+            )
         )
     }
 }
@@ -237,6 +244,10 @@ pub(crate) struct ConnectStatus {
     pub location_auto: bool,
     /// Where browsers and nodes reach this server once the relay registered it.
     pub host: Option<String>,
+    /// The registered device's name in the device zone, without its label. It
+    /// names the device to its owner and never answers a browser.
+    #[serde(default)]
+    pub device_host: Option<String>,
     /// UTC milliseconds; `None` while the browser address waits for its
     /// certificate. Links work on the self-signed one meanwhile.
     pub certificate_valid_until: Option<u64>,
@@ -247,6 +258,10 @@ pub(crate) struct ConnectStatus {
     /// UTC milliseconds, matching `certificate_valid_until`.
     #[serde(default)]
     pub client_networks_capped_until: Option<u64>,
+    /// The relay has not accepted this server's label yet, so `host` stays
+    /// empty until a later device poll sends it again.
+    #[serde(default)]
+    pub label_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -472,6 +487,50 @@ struct Session {
     client: RelayClient,
     key: Arc<DeviceKey>,
     device: StoredDevice,
+    /// The label this server answers at once the relay holds its hash.
+    label: Label,
+    /// The label hash the relay holds for the device, as far as connect knows.
+    accepted: Mutex<Option<LabelHash>>,
+}
+
+impl Session {
+    fn new(client: RelayClient, key: Arc<DeviceKey>, device: StoredDevice, label: Label) -> Self {
+        let accepted = Mutex::new(device.label_hash.clone());
+        Self {
+            client,
+            key,
+            device,
+            label,
+            accepted,
+        }
+    }
+
+    fn accepted(&self) -> Option<LabelHash> {
+        self.accepted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Records the label hash the relay holds, and answers whether it changed.
+    fn accept(&self, label_hash: Option<LabelHash>) -> bool {
+        let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = *accepted != label_hash;
+        *accepted = label_hash;
+        changed
+    }
+
+    /// `<label>.<device host>`, the only address the relay passes on, once
+    /// the relay holds the label's hash. Nothing publishes another address.
+    fn address(&self) -> Option<String> {
+        (self.accepted() == Some(self.label.hash())).then(|| self.label.address(&self.device.host))
+    }
+
+    /// [`Session::address`] as the URL linked nodes dial.
+    fn link_address(&self) -> Option<Url> {
+        self.address()
+            .and_then(|address| Url::parse(&format!("{HTTPS_SCHEME}{address}")).ok())
+    }
 }
 
 /// The server's connect: off, or a task that keeps the device registered,
@@ -551,14 +610,17 @@ impl Connect {
                 .as_ref()
                 .is_some_and(|config| config.relay == RelayChoice::Hosted(LocationChoice::Auto)),
             host: None,
+            device_host: None,
             certificate_valid_until: None,
             tunnel_error: None,
             certificate_error: None,
             suspended: None,
             client_networks_capped_until: None,
+            label_pending: false,
         };
         if let Some(config) = &config {
             status.suspended = store.suspension();
+            let mut host = None;
             let kept = store
                 .finish_retirement()
                 .and_then(|()| store.device())
@@ -573,9 +635,16 @@ impl Connect {
                         if !status.move_required {
                             status.location = location_status(&device, &locations);
                         }
+                        let label = store.saved_label()?;
+                        let accepted = label
+                            .as_ref()
+                            .filter(|label| device.label_hash.as_ref() == Some(&label.hash()));
+                        status.label_pending = label.is_some() && accepted.is_none();
+                        status.host = accepted.map(|label| label.address(&device.host));
+                        status.device_host = Some(device.host.clone());
                         status.device_id = Some(device.id);
                         status.device_location = device.location;
-                        status.host = Some(device.host);
+                        host = Some(device.host);
                     } else if let Some(pending) = store.registration()? {
                         status.device_id = Some(store.device_key()?.device_id());
                         status.device_location = pending.location.clone();
@@ -590,8 +659,12 @@ impl Connect {
                     Ok(())
                 })
                 .and_then(|()| store.certificate())
-                .and_then(|kept| match kept {
-                    Some(kept) if status.suspended.is_none() && now() < kept.not_after => {
+                .and_then(|kept| match (kept, &host) {
+                    (Some(kept), Some(host))
+                        if status.suspended.is_none()
+                            && now() < kept.not_after
+                            && certificate::names_only_the_wildcard(&kept, host) =>
+                    {
                         certificates.install(&kept)
                     }
                     _ => Ok(()),
@@ -862,6 +935,8 @@ impl Connect {
         let choice = self.choice.lock().unwrap_or_else(PoisonError::into_inner);
         self.status.send_modify(|status| {
             status.host = None;
+            status.device_host = None;
+            status.label_pending = false;
             status.relay = None;
             status.device_id = None;
             status.device_location = None;
@@ -927,6 +1002,7 @@ impl Connect {
             status.state = ConnectState::Registering;
             status.tunnel_error = None;
             status.certificate_error = None;
+            status.label_pending = false;
         });
         let choice = self
             .choice
@@ -966,8 +1042,10 @@ impl Connect {
         {
             tracing::warn!(%error, "the connect address stays in the link address list");
         }
-        self.status
-            .send_modify(|status| status.state = ConnectState::Off);
+        self.status.send_modify(|status| {
+            status.state = ConnectState::Off;
+            status.label_pending = false;
+        });
     }
 
     async fn run(self: Arc<Self>, choice: RelayChoice, stop: CancellationToken) {
@@ -1098,16 +1176,117 @@ impl Connect {
 
     async fn poll_device(&self, session: &Session) -> Result<(), ConnectFailure> {
         match session.client.device().await {
-            Ok(device) => self.status.send_modify(|status| {
-                status.client_networks_capped_until = device
-                    .client_networks_capped_until
-                    .filter(|until| *until > now())
-                    .map(milliseconds);
-            }),
+            Ok(device) => {
+                match self.resend_label(session, device.label_set).await {
+                    Err(error) if error.is_suspension() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not send the connect label to the relay");
+                    }
+                    Ok(()) => {}
+                }
+                self.status.send_modify(|status| {
+                    status.client_networks_capped_until = device
+                        .client_networks_capped_until
+                        .filter(|until| *until > now())
+                        .map(milliseconds);
+                });
+            }
             Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
             Err(error) => tracing::warn!(%error, "could not read connect device status"),
         }
         Ok(())
+    }
+
+    /// Sends the session's label again when the relay holds none, or holds
+    /// another, which a relay at its daily limit of label changes leaves in
+    /// place. A relay that holds none no longer routes the address, so it is
+    /// withdrawn and forgotten first. Once the relay takes the label, the
+    /// address is published.
+    async fn resend_label(
+        &self,
+        session: &Session,
+        relay_has_label: bool,
+    ) -> Result<(), ConnectFailure> {
+        let label_hash = session.label.hash();
+        if relay_has_label && session.accepted().as_ref() == Some(&label_hash) {
+            return Ok(());
+        }
+        let control = Arc::clone(&self.control).lock_owned().await;
+        let (mut control, kept) = self.store_work(control, |store| store.device()).await?;
+        let Some(mut kept) = kept.filter(|kept| kept.id == session.device.id) else {
+            return Ok(());
+        };
+        if !relay_has_label {
+            kept.label_hash = None;
+            let saved = kept.clone();
+            (control, ()) = self
+                .store_work(control, move |store| store.save_device(&saved))
+                .await?;
+            if session.accept(None) {
+                self.publish_address(session);
+            }
+        }
+        let (_control, kept) = self
+            .send_label(control, &session.client, kept, &label_hash)
+            .await?;
+        if session.accept(kept.label_hash) {
+            self.publish_address(session);
+        }
+        Ok(())
+    }
+
+    /// Shows the session's address in the status and hands it to linked
+    /// nodes, or withdraws it while the relay has not accepted its label.
+    fn publish_address(&self, session: &Session) {
+        let address = session.address();
+        self.status.send_modify(|status| {
+            status.label_pending = address.is_none();
+            status.host = address;
+        });
+        if let Some(links) = &self.links
+            && let Err(error) = links.set_connect_address(session.link_address())
+        {
+            tracing::warn!(%error, "the link address list missed a connect address change");
+        }
+    }
+
+    /// Sends `label_hash` when `device` holds another, and keeps the device
+    /// with the hash the relay took. A relay at its daily limit of label
+    /// changes keeps routing the label it holds, and a later device poll
+    /// tries again.
+    async fn send_label(
+        &self,
+        control: OwnedMutexGuard<()>,
+        client: &RelayClient,
+        mut device: StoredDevice,
+        label_hash: &LabelHash,
+    ) -> Result<(OwnedMutexGuard<()>, StoredDevice), ConnectFailure> {
+        if device.label_hash.as_ref() == Some(label_hash) {
+            return Ok((control, device));
+        }
+        match client.set_label(label_hash).await {
+            Ok(()) => {}
+            Err(ConnectError::Api {
+                code: ErrorCode::LabelChangeLimit,
+                ..
+            }) => {
+                if self.status.borrow().label_pending {
+                    tracing::debug!(name = %device.name, "the relay still takes no connect label change");
+                } else {
+                    tracing::warn!(name = %device.name,
+                        "the relay takes no more connect label changes today; the new address waits");
+                }
+                return Ok((control, device));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        device.label_hash = Some(label_hash.clone());
+        let saved = device.clone();
+        let (control, ()) = self
+            .store_work(control, move |store| store.save_device(&saved))
+            .await?;
+        tracing::info!(name = %device.name, "connect moved this device to a secret address");
+        Ok((control, device))
     }
 
     /// The device the relay registered, registering it first when none is
@@ -1167,6 +1346,8 @@ impl Connect {
             self.certificates.clear();
             self.status.send_modify(|status| {
                 status.host = None;
+                status.device_host = None;
+                status.label_pending = false;
                 status.relay = None;
                 status.device_id = None;
                 status.device_location = None;
@@ -1176,10 +1357,13 @@ impl Connect {
             });
             kept = None;
         }
-        let (next_control, key) = self.store_work(control, |store| store.device_key()).await?;
+        let (next_control, (key, label)) = self
+            .store_work(control, |store| Ok((store.device_key()?, store.label()?)))
+            .await?;
         control = next_control;
         let key = Arc::new(key);
         let client = RelayClient::new(http, destination.relay.clone(), Arc::clone(&key));
+        let label_hash = label.hash();
         let device = match kept {
             Some(kept) => kept,
             None => {
@@ -1202,22 +1386,26 @@ impl Connect {
                 // minutes, so control is let go meanwhile: whatever changes
                 // the pending registration stops this run before it does.
                 drop(control);
-                let registered = client.register().await;
+                let registered = client.register(&label_hash).await;
                 control = Arc::clone(&self.control).lock_owned().await;
                 let registered = match registered {
                     Ok(device) => device,
                     Err(error) => {
-                        if matches!(
-                            &error,
+                        let refused = match &error {
                             ConnectError::Api {
-                                status: 400..500,
+                                code: ErrorCode::LabelChangeLimit,
                                 ..
-                            } | ConnectError::Api {
+                            } => false,
+                            ConnectError::Api {
+                                status: 400..500, ..
+                            }
+                            | ConnectError::Api {
                                 code: ErrorCode::RegistrationClosed,
                                 ..
-                            }
-                        ) && !previously_sent
-                        {
+                            } => true,
+                            _ => false,
+                        };
+                        if refused && !previously_sent {
                             destination.sent = false;
                             let saved = destination.clone();
                             self.store_work(control, move |store| {
@@ -1234,6 +1422,7 @@ impl Connect {
                     host: registered.host,
                     relay: destination.relay.clone(),
                     location: destination.location.clone(),
+                    label_hash: registered.label_set.then(|| label_hash.clone()),
                 };
                 self.validate_device(&device)?;
                 let saved = device.clone();
@@ -1245,6 +1434,9 @@ impl Connect {
             }
         };
         self.validate_device(&device)?;
+        let (control, device) = self
+            .send_label(control, &client, device, &label_hash)
+            .await?;
         let host = device.host.clone();
         let (_control, made) = self
             .store_work(control, move |store| {
@@ -1253,21 +1445,22 @@ impl Connect {
             })
             .await?;
         self.certificates.install_self_signed(&made)?;
+        let session = Session::new(client, key, device, label);
+        let address = session.address();
+        let device = &session.device;
         self.status.send_modify(|status| {
-            status.host = Some(device.host.clone());
+            status.label_pending = address.is_none();
+            status.host = address;
+            status.device_host = Some(device.host.clone());
             status.device_id = Some(device.id.clone());
             status.device_location = device.location.clone();
             status.move_required = false;
             status.relay = Some(device.relay.to_string());
-            status.location = location_status(&device, &self.locations);
+            status.location = location_status(device, &self.locations);
             status.state = ConnectState::Connecting;
             status.tunnel_error = None;
         });
-        Ok(Session {
-            client,
-            key,
-            device,
-        })
+        Ok(session)
     }
 
     async fn destination(
@@ -1355,7 +1548,7 @@ impl Connect {
                 Err(
                     ConnectError::Api { status: GONE, .. }
                     | ConnectError::Api {
-                        code: ErrorCode::WorkRequired,
+                        code: ErrorCode::WorkRequired | ErrorCode::LabelRequired,
                         ..
                     }
                     | ConnectError::Suspended { .. },
@@ -1630,6 +1823,7 @@ mod tests {
     use std::collections::HashSet;
     use std::fs;
     use std::net::TcpListener as StdTcpListener;
+    use std::path::Path;
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::PoisonError;
@@ -1645,12 +1839,14 @@ mod tests {
         DEFAULT_DEVICE_ZONE, Device, ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH,
         RegisterRequest, SuspensionReason,
     };
+    use caudra_connect::label::{Label, LabelHash};
     use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
     use caudra_connect::relay_side::accept as accept_device;
     use caudra_connect::wire::{RefuseCode, SUBPROTOCOL};
     use caudra_connect::{ConnectError, PublicKey, RelayClient};
     use futures_util::{FutureExt, poll};
     use http::StatusCode;
+    use jiff::Timestamp;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1672,15 +1868,23 @@ mod tests {
         REGISTRATION_CLOSED, RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, RelayNetwork,
         RunningConnect, Serving, Session, Suspension, WRONG_DEVICE_HOST, adopt_location,
         device_fits, milliseconds, now,
-        store::{CONNECT_DIRECTORY, StoredDevice, private_state},
+        store::{CONNECT_DIRECTORY, Store, StoredDevice, private_state},
     };
     use url::Url;
 
+    use crate::auth::{Auth, Secret};
+    use crate::devices::Devices;
+    use crate::instance::SERVE_DIRECTORY;
+    use crate::link::LinkHub;
+
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    /// [`HOST`] behind a secret label.
+    const ADDRESS: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa.quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
     const DEVICE_NAME: &str = "quiet-otter-7f3k";
     const CERTIFICATE_ERROR: &str = "certificate order failed";
     const TUNNEL_ERROR: &str = "tunnel disconnected";
+    const LABEL_CHANGE_LIMIT: &str = "the device changed its label too often today";
     const LOOPBACK: &str = "127.0.0.1:0";
     const VALID_UNTIL: u64 = 1;
     const NOW: u64 = 0;
@@ -1942,6 +2146,7 @@ mod tests {
                         host: HOST.into(),
                         relay,
                         location: None,
+                        label_hash: Some(connect.store.label().unwrap().hash()),
                     })
                     .unwrap();
             }
@@ -1951,6 +2156,7 @@ mod tests {
                 name: DEVICE_NAME.into(),
                 host: HOST.into(),
                 client_networks_capped_until: None,
+                label_set: true,
             };
             let answers = tokio::spawn(async move {
                 let mut refused_tunnel = false;
@@ -2091,6 +2297,7 @@ mod tests {
                         host: HOST.into(),
                         relay,
                         location: None,
+                        label_hash: Some(connect.store.label().unwrap().hash()),
                     })
                     .unwrap();
             }
@@ -2180,12 +2387,14 @@ mod tests {
                 host: HOST.into(),
                 relay,
                 location: None,
+                label_hash: Some(connect.store.label().unwrap().hash()),
             };
             let reply = Device {
                 id: device.id.clone(),
                 name: device.name.clone(),
                 host: device.host.clone(),
                 client_networks_capped_until: Some(until),
+                label_set: true,
             };
             let answer = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -2197,15 +2406,12 @@ mod tests {
                 )
                 .await;
             });
-            let session = Session {
-                client: RelayClient::new(
-                    connect.http_client(&device.relay, false).await.unwrap(),
-                    device.relay.clone(),
-                    Arc::clone(&key),
-                ),
-                key,
-                device,
-            };
+            let client = RelayClient::new(
+                connect.http_client(&device.relay, false).await.unwrap(),
+                device.relay.clone(),
+                Arc::clone(&key),
+            );
+            let session = Session::new(client, key, device, connect.store.label().unwrap());
             connect.poll_device(&session).await.unwrap();
             assert_eq!(
                 connect.status().client_networks_capped_until,
@@ -2215,6 +2421,210 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A connect with linked nodes, keeping a device on the relay at `listener`'s address whose
+    /// stored label hash is the one given, or else that of connect's own label.
+    struct LabelledConnect {
+        _directory: TempDir,
+        links: Arc<LinkHub>,
+        connect: Connect,
+        device: StoredDevice,
+        relay: Url,
+        address: String,
+    }
+
+    impl LabelledConnect {
+        fn new(listener: &TcpListener, label_hash: Option<LabelHash>) -> Self {
+            let directory = private_state();
+            let relay: Url = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let store = Store::new(directory.path());
+            let label = store.label().unwrap();
+            let device = StoredDevice {
+                id: store.device_key().unwrap().device_id(),
+                name: DEVICE_NAME.into(),
+                host: HOST.into(),
+                relay: relay.clone(),
+                location: None,
+                label_hash: Some(label_hash.unwrap_or_else(|| label.hash())),
+            };
+            store.save_device(&device).unwrap();
+            let links = Arc::new(link_hub(directory.path()));
+            let connect = Connect::new(
+                Some(ConnectConfig {
+                    enabled: true,
+                    relay: RelayChoice::Own(relay.clone()),
+                    device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
+                }),
+                RelayNetwork::default(),
+                directory.path(),
+                Some(Arc::clone(&links)),
+            );
+            Self {
+                _directory: directory,
+                links,
+                connect,
+                device,
+                relay,
+                address: label.address(HOST),
+            }
+        }
+
+        fn reply(&self, label_set: bool) -> Vec<u8> {
+            serde_json::to_vec(&Device {
+                id: self.device.id.clone(),
+                name: self.device.name.clone(),
+                host: self.device.host.clone(),
+                client_networks_capped_until: None,
+                label_set,
+            })
+            .unwrap()
+        }
+
+        /// The host in the status, whether the label is pending, whether the address is
+        /// admitted as a Host, and whether linked nodes are told of it.
+        fn published(&self) -> (Option<String>, bool, bool, bool) {
+            let status = self.connect.status();
+            (
+                status.host,
+                status.label_pending,
+                self.connect.admits_host(&self.address),
+                self.links
+                    .connect_address()
+                    .is_some_and(|url| url.contains(&self.address)),
+            )
+        }
+
+        fn stored_hash(&self) -> Option<LabelHash> {
+            self.connect.store.device().unwrap().unwrap().label_hash
+        }
+    }
+
+    /// Answers each request on `listener` in turn, checking its method.
+    fn answer(
+        listener: TcpListener,
+        answers: Vec<(&'static str, StatusCode, Vec<u8>)>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            for (method, status, body) in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(request(&mut stream).await.0.starts_with(method));
+                respond(&mut stream, status, &body).await;
+            }
+        })
+    }
+
+    /// A relay at its daily limit of label changes keeps routing the label it holds, so connect
+    /// publishes no address: none in its status, none admitted as a Host, none told to linked
+    /// nodes. A later device poll sends the label again and publishes the address once the
+    /// relay takes it.
+    #[tokio::test]
+    async fn a_label_change_past_the_daily_limit_waits_for_a_later_poll() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let held = Label::generate().unwrap().hash();
+            let labelled = LabelledConnect::new(&listener, Some(held.clone()));
+            let limit = serde_json::to_vec(&ErrorBody {
+                code: ErrorCode::LabelChangeLimit,
+                reason: None,
+                contact: None,
+                message: LABEL_CHANGE_LIMIT.into(),
+            })
+            .unwrap();
+            let answered = answer(
+                listener,
+                vec![
+                    ("PUT ", StatusCode::TOO_MANY_REQUESTS, limit.clone()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", StatusCode::TOO_MANY_REQUESTS, limit),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            let connect = &labelled.connect;
+            assert!(connect.status().label_pending);
+
+            let session = connect
+                .register(&RelayChoice::Own(labelled.relay.clone()))
+                .await
+                .unwrap();
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.published(), (None, true, false, false));
+            assert_eq!(session.address(), None);
+            assert_eq!(labelled.stored_hash(), Some(held));
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(
+                labelled.published(),
+                (Some(labelled.address.clone()), false, true, true)
+            );
+            assert_eq!(labelled.stored_hash(), Some(session.label.hash()));
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A relay that says it holds no label no longer routes the published address, so connect
+    /// withdraws it and forgets the accepted hash before sending the label again, and a send
+    /// that fails leaves nothing published.
+    #[tokio::test]
+    async fn a_relay_that_lost_the_label_withdraws_the_address_until_it_takes_it_again() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![
+                    ("GET ", StatusCode::OK, labelled.reply(false)),
+                    ("PUT ", StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
+                    ("GET ", StatusCode::OK, labelled.reply(false)),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            let connect = &labelled.connect;
+            assert!(!connect.status().label_pending);
+            let session = connect
+                .register(&RelayChoice::Own(labelled.relay.clone()))
+                .await
+                .unwrap();
+            connect.publish_address(&session);
+            assert_eq!(
+                labelled.published(),
+                (Some(labelled.address.clone()), false, true, true)
+            );
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.published(), (None, true, false, false));
+            assert_eq!(labelled.stored_hash(), None);
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(
+                labelled.published(),
+                (Some(labelled.address.clone()), false, true, true)
+            );
+            assert_eq!(labelled.stored_hash(), Some(session.label.hash()));
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    fn link_hub(state: &Path) -> LinkHub {
+        let devices = Devices::load(
+            &state.join(SERVE_DIRECTORY),
+            CancellationToken::new(),
+            Timestamp::now(),
+        )
+        .unwrap();
+        let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
+        LinkHub::open(state, auth, CancellationToken::new()).unwrap()
     }
 
     #[test_case((); "cancelled_store_work")]
@@ -2338,6 +2748,7 @@ mod tests {
                         name: DEVICE_NAME.into(),
                         host: HOST.into(),
                         client_networks_capped_until: None,
+                        label_set: true,
                     };
                     respond(
                         &mut stream,
@@ -2512,6 +2923,7 @@ mod tests {
                             name: DEVICE_NAME.into(),
                             host: format!("{DEVICE_NAME}.{id}.{DEFAULT_DEVICE_ZONE}"),
                             client_networks_capped_until: None,
+                            label_set: true,
                         });
                         if lose_response {
                             continue;
@@ -2723,6 +3135,7 @@ mod tests {
                     .parse()
                     .unwrap(),
                 location: None,
+                label_hash: Some(connect.store.label().unwrap().hash()),
             })
             .unwrap();
         connect.store.retire(NOW).unwrap();
@@ -2804,6 +3217,7 @@ mod tests {
                 name: DEVICE_NAME.into(),
                 host: HOST.into(),
                 client_networks_capped_until: None,
+                label_set: true,
             };
             let requests = tokio::spawn(async move {
                 let (mut original, _) = listener.accept().await.unwrap();
@@ -2816,7 +3230,10 @@ mod tests {
                 let (mut recovering, _) = listener.accept().await.unwrap();
                 let (headers, body) = request(&mut recovering).await;
                 assert!(headers.starts_with("POST "));
-                assert_eq!(body, original_body);
+                let sent: RegisterRequest = serde_json::from_slice(&original_body).unwrap();
+                let recovery: RegisterRequest = serde_json::from_slice(&body).unwrap();
+                assert_eq!(recovery.public_key, sent.public_key);
+                assert_eq!(recovery.label_hash, None);
                 let body = serde_json::to_vec(&device).unwrap();
                 respond(&mut original, StatusCode::OK, &body).await;
                 respond(&mut recovering, StatusCode::OK, &body).await;
@@ -2832,14 +3249,16 @@ mod tests {
                 respond(&mut later, StatusCode::GONE, &[]).await;
             });
             let sending = Arc::clone(&client);
-            let original = tokio::spawn(async move { sending.register().await });
+            let label_hash = Label::generate().unwrap().hash();
+            let sent_hash = label_hash.clone();
+            let original = tokio::spawn(async move { sending.register(&sent_hash).await });
             seen.await.unwrap();
             connect.store.retire(NOW).unwrap();
             assert!(!connect.retry_retirements().await.unwrap());
             assert!(connect.store.retirements().unwrap().is_empty());
             original.await.unwrap().unwrap();
             assert!(matches!(
-                client.register().await,
+                client.register(&label_hash).await,
                 Err(ConnectError::Api { status: GONE, .. })
             ));
             requests.await.unwrap();
@@ -2983,6 +3402,7 @@ mod tests {
                 host: format!("{DEVICE_NAME}.{EU_LOCATION_ID}.{DEFAULT_DEVICE_ZONE}"),
                 relay: HOSTED_LOCATIONS[0].relay.parse().unwrap(),
                 location: None,
+                label_hash: Some(seed.store.label().unwrap().hash()),
             })
             .unwrap();
         let connect = Connect::new(Some(config), RelayNetwork::default(), state.path(), None);
@@ -3009,6 +3429,7 @@ mod tests {
             host: HOST.into(),
             relay: RELAY.parse().unwrap(),
             location: None,
+            label_hash: Some(connect.store.label().unwrap().hash()),
         };
         connect.store.save_device(&kept).unwrap();
         let choice = location.map_or_else(
@@ -3039,6 +3460,7 @@ mod tests {
                     .parse()
                     .unwrap(),
                 location: None,
+                label_hash: Some(connect.store.label().unwrap().hash()),
             };
             connect.store.save_device(&device).unwrap();
             let requests = tokio::spawn(async move {
@@ -3086,6 +3508,7 @@ mod tests {
             host: format!("{DEVICE_NAME}.{}.{DEFAULT_DEVICE_ZONE}", location.id),
             relay: location.relay.parse().unwrap(),
             location: None,
+            label_hash: None,
         };
         assert!(device_fits(
             &device,
@@ -3128,7 +3551,7 @@ mod tests {
         );
         connect.status.send_modify(|status| {
             status.state = state;
-            status.host = Some(HOST.to_owned());
+            status.host = Some(ADDRESS.to_owned());
         });
         (directory, connect)
     }
@@ -3150,6 +3573,7 @@ mod tests {
             host: HOST.into(),
             relay: location.relay.parse().unwrap(),
             location: Some(id.into()),
+            label_hash: None,
         };
         assert_eq!(
             device_fits(&device, &RelayChoice::Hosted(choice), HOSTED_LOCATIONS),
@@ -3178,22 +3602,25 @@ mod tests {
         assert_eq!(waits.after(&Err(failure), NOW), expected);
     }
 
-    #[test_case(ConnectState::Online, HOST, true ; "its_host")]
-    #[test_case(ConnectState::Connecting, HOST, true ; "its_host_while_redialling")]
-    #[test_case(ConnectState::Online, "QUIET-otter-7f3k.d.caudra.net:443", true ; "its_host_on_the_https_port")]
-    #[test_case(ConnectState::Online, "quiet-otter-7f3k.d.caudra.net:8443", false ; "another_port")]
-    #[test_case(ConnectState::Online, "quiet-otter-7f3k.d.caudra.net:", false ; "an_empty_port")]
+    #[test_case(ConnectState::Online, ADDRESS, true ; "its_address")]
+    #[test_case(ConnectState::Connecting, ADDRESS, true ; "its_address_while_redialling")]
+    #[test_case(ConnectState::Online, "AAAAAAAAAAAAAAAAAAAAAAAAAA.QUIET-otter-7f3k.d.caudra.net:443", true ; "its_address_on_the_https_port")]
+    #[test_case(ConnectState::Online, "aaaaaaaaaaaaaaaaaaaaaaaaaa.quiet-otter-7f3k.d.caudra.net:8443", false ; "another_port")]
+    #[test_case(ConnectState::Online, "aaaaaaaaaaaaaaaaaaaaaaaaaa.quiet-otter-7f3k.d.caudra.net:", false ; "an_empty_port")]
+    #[test_case(ConnectState::Online, HOST, false ; "the_bare_device_host")]
+    #[test_case(ConnectState::Online, "QUIET-otter-7f3k.d.caudra.net:443", false ; "the_bare_device_host_on_the_https_port")]
+    #[test_case(ConnectState::Online, "bbbbbbbbbbbbbbbbbbbbbbbbbb.quiet-otter-7f3k.d.caudra.net", false ; "another_label")]
     #[test_case(ConnectState::Online, "localhost", false ; "localhost")]
     #[test_case(ConnectState::Online, "127.0.0.1", false ; "loopback")]
     #[test_case(ConnectState::Online, "other-otter.d.caudra.net", false ; "another_device")]
-    #[test_case(ConnectState::Off, HOST, false ; "while_off")]
+    #[test_case(ConnectState::Off, ADDRESS, false ; "while_off")]
     fn the_tunnel_answers_its_own_host_alone(state: ConnectState, field: &str, admitted: bool) {
         let (_directory, connect) = connect(state);
 
         assert_eq!(connect.admits_host(field), admitted);
     }
 
-    #[test_case(ConnectState::Online, Some(HOST) ; "online")]
+    #[test_case(ConnectState::Online, Some(ADDRESS) ; "online")]
     #[test_case(ConnectState::Off, None ; "off")]
     fn the_browser_link_waits_for_a_certificate(state: ConnectState, host: Option<&str>) {
         let (_directory, connect) = connect(state);
@@ -3237,6 +3664,44 @@ mod tests {
         assert_eq!(connect.status().state, ConnectState::Unavailable);
     }
 
+    #[tokio::test]
+    async fn a_relay_that_predates_labels_stops_setup_and_says_so() {
+        let (_directory, connect) = connect(ConnectState::Off);
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let relay = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let key = connect.store.device_key().unwrap();
+        connect
+            .store
+            .save_device(&StoredDevice {
+                id: key.device_id(),
+                name: DEVICE_NAME.into(),
+                host: HOST.into(),
+                relay: relay.clone(),
+                location: None,
+                label_hash: None,
+            })
+            .unwrap();
+        let answer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(request(&mut stream).await.0.starts_with("PUT "));
+            respond(&mut stream, StatusCode::NOT_FOUND, &[]).await;
+        });
+
+        let refused = connect.register(&RelayChoice::Own(relay)).await;
+
+        answer.await.unwrap();
+        let Err(error) = refused else {
+            panic!("a relay without labels gave this server an address");
+        };
+        assert!(error.registration_refused(), "{error}");
+        connect.failed(&error);
+        assert_eq!(
+            connect.status().tunnel_error,
+            Some(ConnectError::RelayTooOld.to_string())
+        );
+        assert_eq!(connect.store.device().unwrap().unwrap().label_hash, None);
+    }
+
     #[test_case(false, GONE ; "externally_revoked")]
     #[test_case(false, NOT_FOUND ; "already_removed")]
     #[test_case(true, GONE ; "lost_response_then_retry")]
@@ -3256,6 +3721,7 @@ mod tests {
                 host: HOST.into(),
                 relay,
                 location: None,
+                label_hash: Some(connect.store.label().unwrap().hash()),
             })
             .unwrap();
         let answer = tokio::spawn(async move {
@@ -3302,6 +3768,7 @@ mod tests {
             host: host.into(),
             relay: Url::parse(RELAY).unwrap(),
             location: None,
+            label_hash: None,
         };
         let result = connect.validate_device(&device);
         assert_eq!(result.is_ok(), accepted);

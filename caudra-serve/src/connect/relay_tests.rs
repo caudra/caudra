@@ -3,6 +3,7 @@
 //! server through it under the device's own name.
 
 use std::borrow::Cow;
+use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -40,7 +41,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
 
 use super::limits::PER_NETWORK;
-use super::store::private_state;
+use super::store::{CONNECT_DIRECTORY, LABEL_FILE, private_state};
 use super::{CONNECT_PATH, Connect, ConnectState, ConnectStatus, HTTPS_SCHEME, RelayNetwork};
 use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
@@ -410,6 +411,51 @@ fn a_browser_reaches_the_server_through_the_relay_under_a_ca_certificate(topolog
     assert!(host.ends_with(&format!(".{TEST_DEVICE_ZONE}")), "{host}");
     let reply = reply.unwrap();
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[test]
+fn the_device_name_without_its_label_never_reaches_the_server() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let (_, bare) = host.split_once('.').unwrap();
+
+    let reply = relay.browse(relay.browser(bare).get(https_url(bare, PAGE_PATH)));
+
+    assert!(reply.is_err(), "{:?}", reply.ok().map(|reply| reply.status));
+}
+
+#[test]
+fn a_lost_label_is_replaced_and_only_the_new_address_reaches_the_server() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let lost = relay.certified(&hub);
+    let label_file = hub
+        .state_dir
+        .persistent_path()
+        .join(CONNECT_DIRECTORY)
+        .join(LABEL_FILE);
+    fs::remove_file(&label_file).unwrap();
+
+    let hub = hub.restart_with_access(relay.access());
+    let replaced = relay.certified(&hub);
+
+    assert_ne!(replaced, lost);
+    assert!(fs::read_to_string(&label_file).is_ok_and(|label| replaced.starts_with(&label)));
+    let reply = relay
+        .browse(
+            relay
+                .browser(&replaced)
+                .get(https_url(&replaced, PAGE_PATH)),
+        )
+        .unwrap();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let refused = relay.browse(relay.browser(&lost).get(https_url(&lost, PAGE_PATH)));
+    assert!(
+        refused.is_err(),
+        "{:?}",
+        refused.ok().map(|reply| reply.status)
+    );
 }
 
 #[test_case(OWN_ORIGIN, StatusCode::OK ; "its_own_https_origin")]

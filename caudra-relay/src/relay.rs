@@ -22,6 +22,7 @@ use axum::{
 use caudra_connect::{
     ConnectError,
     api::{PATH_HEALTH, RenewalWindow},
+    label::Label,
     wire::StreamOpen,
 };
 use hyper::server::conn::http1;
@@ -703,10 +704,11 @@ impl AdmissionCell {
     }
 }
 
-/// Fields of the one log event each connection ends with.
+/// Fields of the one log event each connection ends with. Never the SNI, whose label would
+/// open the device to whoever reads the log.
 #[derive(Default)]
 struct ConnectionLog {
-    sni: Option<String>,
+    name: Option<String>,
     device: Option<String>,
 }
 
@@ -739,9 +741,9 @@ async fn connection(
     match log.device {
         Some(device) => info!(
             device,
+            name = log.name,
             client = %peer.ip(),
             location = %*shared.location.borrow(),
-            sni = log.sni,
             started_at,
             duration_ms,
             bytes_in,
@@ -751,7 +753,7 @@ async fn connection(
         ),
         None => debug!(
             client = %peer.ip(),
-            sni = log.sni,
+            name = log.name,
             started_at,
             duration_ms,
             bytes_in,
@@ -783,7 +785,6 @@ async fn route(
         ClientHello::NoServerName => return Outcome::NoServerName,
         ClientHello::Incomplete | ClientHello::Invalid => return Outcome::Invalid,
     };
-    log.sni = Some(sni.clone());
     if sni == shared.config.relay_host {
         return serve_api(shared, Replay::new(hello, stream), acceptor, api).await;
     }
@@ -833,12 +834,23 @@ async fn route(
     if !*shared.ready.borrow() {
         return Outcome::Offline;
     }
-    let Some(name) = shared.config.device_name(&sni) else {
+    let Some((label, name)) = shared.config.device_address(&sni) else {
         return Outcome::UnknownHost;
+    };
+    log.name = Some(name.to_owned());
+    let Some(Ok(label)) = label.map(Label::parse) else {
+        return Outcome::WrongLabel;
     };
     let Some(route) = shared.tunnels.route(name) else {
         return Outcome::Offline;
     };
+    if !route
+        .label_hash
+        .as_ref()
+        .is_some_and(|hash| hash.matches(label.as_str()))
+    {
+        return Outcome::WrongLabel;
+    }
     log.device = Some(route.device.clone());
     if !shared
         .network_cap

@@ -246,11 +246,18 @@ impl RelayConfig {
         }
     }
 
-    /// The device name an SNI addresses, if it is a single label under the device zone.
-    pub fn device_name<'a>(&self, sni: &'a str) -> Option<&'a str> {
-        sni.strip_suffix(self.device_zone.as_str())?
-            .strip_suffix('.')
-            .filter(|name| !name.is_empty() && !name.contains('.'))
+    /// The label and the device name an SNI addresses as `<label>.<name>.<device zone>`, or
+    /// `<name>.<device zone>` with no label. `None` for any other host.
+    pub fn device_address<'a>(&self, sni: &'a str) -> Option<(Option<&'a str>, &'a str)> {
+        let relative = sni
+            .strip_suffix(self.device_zone.as_str())?
+            .strip_suffix('.')?;
+        let (label, name) = match relative.split_once('.') {
+            Some((label, name)) => (Some(label), name),
+            None => (None, relative),
+        };
+        let nonempty = |part: &str| !part.is_empty() && !part.contains('.');
+        (nonempty(name) && label.is_none_or(nonempty)).then_some((label, name))
     }
 }
 
@@ -372,14 +379,20 @@ mod tests {
         assert_eq!(config.serves(answered_zone, location), served);
     }
 
-    #[test_case("quiet-otter-7f3k.d.caudra.net", Some("quiet-otter-7f3k") ; "device")]
-    #[test_case("a.b.d.caudra.net", None ; "nested_label")]
-    #[test_case(".d.caudra.net", None ; "empty_label")]
+    #[test_case("label.quiet-otter-7f3k.d.caudra.net", Some((Some("label"), "quiet-otter-7f3k")) ; "labelled_device")]
+    #[test_case("quiet-otter-7f3k.d.caudra.net", Some((None, "quiet-otter-7f3k")) ; "bare_device")]
+    #[test_case("a.b.c.d.caudra.net", None ; "nested_label")]
+    #[test_case(".quiet-otter-7f3k.d.caudra.net", None ; "empty_label")]
+    #[test_case("label..d.caudra.net", None ; "empty_name")]
+    #[test_case(".d.caudra.net", None ; "empty_bare_name")]
     #[test_case("d.caudra.net", None ; "zone_apex")]
     #[test_case("quiet-otter-7f3kd.caudra.net", None ; "no_separator")]
     #[test_case("relay.caudra.net", None ; "relay_host")]
-    fn device_name_takes_one_label_under_the_zone(sni: &str, name: Option<&str>) {
+    fn device_address_takes_a_label_and_a_name_under_the_zone(
+        sni: &str,
+        address: Option<(Option<&str>, &str)>,
+    ) {
         let config = RelayConfig::new("relay.caudra.net", "d.caudra.net");
-        assert_eq!(config.device_name(sni), name);
+        assert_eq!(config.device_address(sni), address);
     }
 }

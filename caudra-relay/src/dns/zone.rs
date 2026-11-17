@@ -9,20 +9,23 @@
 //! would cache that answer past the issuer's deadline. `_dmarc.<zone>` with `sp=reject` already
 //! covers mail from device names.
 //!
-//! While the issuer's challenge record exists for a device name, the name holds a CNAME to
-//! `_relay.<device zone>`, which the `*.<device zone>` wildcard answers. Without it the
-//! challenge record would hide the name from the wildcard. The plan never touches such a CNAME,
-//! even without its challenge record, because the issuer may be about to add one. The issuer
-//! removes the ones it left behind. The target is not the relay host, because a CA
-//! follows the CNAME when it looks up CAA, and the relay host's CAA allows only TLS-ALPN-01.
-//! Nothing is published at `_relay.<device zone>` itself, so its CAA lookup comes back empty
-//! and the CA climbs on to the device zone's CAA.
+//! A device's certificate is the wildcard below its device name, and its address is a secret
+//! label below that name. The device zone's CAA binds `issue` and `issuewild` alike to the
+//! issuer's ACME account and DNS-01.
+//!
+//! While the issuer's challenge record exists for a device name, `*.<device name>` holds a CNAME
+//! to `_relay.<device zone>`, which the `*.<device zone>` wildcard answers. Without it the
+//! challenge record would hide the addresses below the name from the wildcard. The plan never
+//! touches such a CNAME, nor the bare device name CNAME older issuers pinned, even without its
+//! challenge record, because the issuer may be about to add one. The issuer removes the ones it
+//! left behind. The target is not the relay host, whose CAA allows only TLS-ALPN-01. Nothing is
+//! published at `_relay.<device zone>` itself.
 //!
 //! With a relay per location, each relay is `<location>.<relay host>` and serves the device
-//! names `<name>.<location>.<device zone>`, which `*.<location>.<device zone>` answers, and a
-//! device name's alias points at `_relay.<location>.<device zone>`. The relay host keeps only
-//! its CAA, and no CAA sits at a location's names, so a CA climbs to the relay host's and the
-//! device zone's.
+//! names `<name>.<location>.<device zone>` and the addresses below them, which
+//! `*.<location>.<device zone>` answers, and a device's alias points at
+//! `_relay.<location>.<device zone>`. The relay host keeps only its CAA, and no CAA sits at a
+//! location's names, so a CA climbs to the relay host's and the device zone's.
 
 use std::{
     fmt,
@@ -172,7 +175,7 @@ impl ZoneSpec {
             records.extend(addresses(devices, relay));
         }
         records.push(caa(&self.device_zone, CAA_ISSUE, &device_caa));
-        records.push(caa(&self.device_zone, CAA_ISSUE_WILD, CAA_NO_CA));
+        records.push(caa(&self.device_zone, CAA_ISSUE_WILD, &device_caa));
         records.push(caa(&self.relay_host, CAA_ISSUE, RELAY_CAA));
         if let Some(apex) = &self.apex {
             records.extend(addresses(zone, apex));
@@ -353,6 +356,7 @@ mod tests {
     const CHALLENGE: &str = "_acme-challenge.quiet-otter-7f3k.d.caudra.net";
     const CHALLENGE_VALUE: &str = "challenge-digest";
     const DEVICE: &str = "quiet-otter-7f3k.d.caudra.net";
+    const WILD_DEVICE: &str = "*.quiet-otter-7f3k.d.caudra.net";
     const ALIAS_TARGET: &str = "_relay.d.caudra.net";
     const UNKNOWN: &str = "www.caudra.net";
     const TTL: u32 = 300;
@@ -486,7 +490,7 @@ mod tests {
                 a(DEVICES),
                 aaaa(DEVICES),
                 caa(DEVICE_ZONE, CAA_ISSUE, DEVICE_CAA),
-                caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+                caa(DEVICE_ZONE, CAA_ISSUE_WILD, DEVICE_CAA),
                 caa(RELAY_HOST, CAA_ISSUE, RELAY_CAA),
                 caa(ZONE, CAA_ISSUE, RELAY_CAA),
                 caa(ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
@@ -526,7 +530,7 @@ mod tests {
                 a("*.us.d.caudra.net", US_IPV4),
                 aaaa("*.us.d.caudra.net", US_IPV6),
                 caa(DEVICE_ZONE, CAA_ISSUE, DEVICE_CAA),
-                caa(DEVICE_ZONE, CAA_ISSUE_WILD, CAA_NO_CA),
+                caa(DEVICE_ZONE, CAA_ISSUE_WILD, DEVICE_CAA),
                 caa(RELAY_HOST, CAA_ISSUE, RELAY_CAA),
                 a(ZONE, IPV4),
                 aaaa(ZONE, IPV6),
@@ -543,6 +547,7 @@ mod tests {
     }
 
     #[test_case(EU_DEVICE, EU_ALIAS_TARGET, true ; "alias_in_a_location")]
+    #[test_case("*.quiet-otter-7f3k.eu.d.caudra.net", EU_ALIAS_TARGET, true ; "wildcard_alias_in_a_location")]
     #[test_case(EU_DEVICE, "_relay.us.d.caudra.net", false ; "alias_to_another_location")]
     #[test_case(DEVICE, ALIAS_TARGET, false ; "alias_without_a_location")]
     #[test_case("quiet-otter-7f3k.ap.d.caudra.net", "_relay.ap.d.caudra.net", false ; "unknown_location")]
@@ -646,6 +651,9 @@ mod tests {
     }
 
     #[test_case(DEVICE, ALIAS_TARGET, true, true ; "beside_its_challenge_record")]
+    #[test_case(WILD_DEVICE, ALIAS_TARGET, true, true ; "wildcard_beside_its_challenge_record")]
+    #[test_case(WILD_DEVICE, ALIAS_TARGET, false, true ; "wildcard_without_its_challenge_record")]
+    #[test_case(WILD_DEVICE, RELAY_HOST, false, false ; "wildcard_pointing_elsewhere")]
     #[test_case(DEVICE, ALIAS_TARGET, false, true ; "without_its_challenge_record")]
     #[test_case(DEVICE, RELAY_HOST, true, false ; "pointing_elsewhere")]
     #[test_case(UNKNOWN, ALIAS_TARGET, false, false ; "outside_the_device_zone")]

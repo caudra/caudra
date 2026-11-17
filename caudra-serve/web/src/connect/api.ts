@@ -11,6 +11,8 @@ export const APPEAL = "to appeal"
 export const SUSPENDED_CONNECT = "Connect is off and this address no longer works. Run caudra connect forget before enabling it again."
 export const CAP_NOTICE = "New client networks are refused until"
 export const KNOWN_NETWORKS = "Networks already seen keep working."
+export const LABEL_PENDING = "Waiting for the relay to accept a new address. The relay limits how often a server changes its address, and this server tries again later."
+export const LABEL_PENDING_STATUS = "Waiting for address"
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -36,6 +38,7 @@ export const connectStatusSchema = z.object({
     time: z.number().int().nonnegative(),
   }).nullable().default(null),
   client_networks_capped_until: z.number().int().nonnegative().nullable().default(null),
+  label_pending: z.boolean().default(false),
 })
 
 export type ConnectStatus = z.infer<typeof connectStatusSchema>

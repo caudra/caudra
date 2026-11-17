@@ -2,13 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::key::PublicKey;
+use crate::{key::PublicKey, label::LabelHash};
 
 pub const DEFAULT_DEVICE_ZONE: &str = "d.caudra.net";
 pub const PATH_DEVICES: &str = "/v1/devices";
 pub const PATH_REGISTER_CHALLENGE: &str = "/v1/register/challenge";
 pub const PATH_TUNNEL: &str = "/v1/tunnel";
 pub const PATH_HEALTH: &str = "/healthz";
+/// How many times a device may replace its label in any 24 hours, which bounds the former
+/// labels an issuer keeps for abuse reports.
+pub const LABEL_CHANGES_PER_DAY: u32 = 4;
 
 pub fn device_path(id: &str) -> String {
     format!("{PATH_DEVICES}/{id}")
@@ -18,12 +21,26 @@ pub fn certificate_path(id: &str) -> String {
     format!("{PATH_DEVICES}/{id}/certificate")
 }
 
+/// `PUT` a [`LabelRequest`] here to set or replace the device's label.
+pub fn label_path(id: &str) -> String {
+    format!("{PATH_DEVICES}/{id}/label")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub public_key: PublicKey,
     /// Required for a key the relay does not know yet; a known key registers without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<RegistrationWork>,
+    /// The hash of the device's [`crate::label::Label`]. Required for a new key, and for a
+    /// known key it replaces the one the relay holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_hash: Option<LabelHash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelRequest {
+    pub label_hash: LabelHash,
 }
 
 /// The answer to `POST` [`PATH_REGISTER_CHALLENGE`]: solve it with [`crate::work::solve`].
@@ -46,7 +63,12 @@ pub struct RegistrationWork {
 pub struct Device {
     pub id: String,
     pub name: String,
+    /// `<name>.<location>.<device zone>`, below which the device answers at its label.
     pub host: String,
+    /// Whether the relay holds a label hash for the device. Devices registered before labels
+    /// have none and set one.
+    #[serde(default)]
+    pub label_set: bool,
     /// Unix seconds until which the relay refuses client networks it has not seen in the last
     /// day, because the device reached its cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +151,11 @@ pub enum ErrorCode {
     WorkRequired,
     /// The work's nonce is unknown, expired, used, or the work is too little; fetch a new one.
     InvalidWork,
+    /// A new key must name the hash of its label. A client that predates labels must upgrade.
+    LabelRequired,
+    /// The device replaced its label as often as a day allows; keep the current one and try
+    /// again later.
+    LabelChangeLimit,
     /// An operator or the abuse checks suspended the device. The body carries `reason` and
     /// `contact`, and the device must not register again on its own.
     Suspended,
@@ -174,7 +201,7 @@ mod tests {
 
     use super::{
         CertificateState, CertificateStatus, ErrorBody, ErrorCode, RenewalWindow, SuspensionReason,
-        certificate_path, device_path,
+        certificate_path, device_path, label_path,
     };
 
     const CONTACT: &str = "abuse@caudra.ai";
@@ -234,5 +261,6 @@ mod tests {
     fn paths_name_the_device() {
         assert_eq!(device_path("abc"), "/v1/devices/abc");
         assert_eq!(certificate_path("abc"), "/v1/devices/abc/certificate");
+        assert_eq!(label_path("abc"), "/v1/devices/abc/label");
     }
 }

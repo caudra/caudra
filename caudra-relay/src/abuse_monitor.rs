@@ -1,7 +1,12 @@
 //! The issuer's watch for abuse at live device names: Google Web Risk lookups, urlscan.io
 //! searches, and plaintext or CSV URL feeds. A strong sign suspends the device, unless too many
-//! were suspended in the last hour; a weaker one waits for an operator's review. Only names of
-//! live devices inside the device zone count, never a relay's host or the zone itself.
+//! were suspended in the last hour; a weaker one waits for an operator's review. A urlscan.io
+//! scan or a feed counts only at the address of a live device with a label it holds or held
+//! within the last year, never at a bare name, a relay's host, or the zone itself.
+//!
+//! Web Risk is asked about bare names only, because the issuer keeps label hashes and never a
+//! label. It matches a listing of the bare name or a zone above it, never one of a labelled
+//! address, so labelled addresses reach the issuer through feeds and urlscan.io alone.
 
 use std::{
     collections::BTreeSet,
@@ -9,7 +14,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use caudra_connect::api::SuspensionReason;
+use caudra_connect::{api::SuspensionReason, label::Label};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -557,30 +562,47 @@ impl AbuseMonitor {
         Ok(())
     }
 
-    /// The live device whose host is `host`: `<name>.<device zone>`, or
-    /// `<name>.<location>.<device zone>` of the device's own location.
+    /// The live device whose address is `host`: `<label>.<name>.<device zone>`, or
+    /// `<label>.<name>.<location>.<device zone>` of the device's own location, with the label
+    /// the device holds or one it replaced within the last year, so changing its label after
+    /// serving a page does not hide it from a report. A name without its label reaches no
+    /// device, since the relay closes it, so a report of one names nobody, as does one with a
+    /// made-up label.
     pub(crate) async fn live_device(
         &self,
         host: &str,
     ) -> Result<Option<DeviceRecord>, RegistryError> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let zone = &self.authority.config().device_zone;
-        let Some(below) = host
+        let Some((label, below)) = host
             .strip_suffix(zone.as_str())
             .and_then(|below| below.strip_suffix('.'))
+            .and_then(|below| below.split_once('.'))
         else {
+            return Ok(None);
+        };
+        let Ok(label) = Label::parse(label) else {
             return Ok(None);
         };
         let (name, location) = below.split_once('.').unwrap_or((below, ""));
         if name.is_empty() || location.contains('.') {
             return Ok(None);
         }
-        Ok(self
-            .authority
-            .registry()
+        let registry = self.authority.registry();
+        let Some(device) = registry
             .find(name.to_owned())
             .await?
-            .filter(|device| !device.revoked && device.name == name && device.location == location))
+            .filter(|device| !device.revoked && device.name == name && device.location == location)
+        else {
+            return Ok(None);
+        };
+        let former = registry.former_label_hashes(device.id.clone()).await?;
+        let held = device
+            .label_hash
+            .iter()
+            .chain(&former)
+            .fold(false, |held, hash| held | hash.matches(label.as_str()));
+        Ok(held.then_some(device))
     }
 }
 

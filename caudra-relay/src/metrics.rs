@@ -22,10 +22,12 @@ pub enum Outcome {
     Validation,
     /// A client from a network beyond the device's daily cap, refused with a TLS alert.
     Capped,
+    /// A device name without the device's label, or with another, closed before the cap.
+    WrongLabel,
 }
 
 impl Outcome {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Api,
         Self::Apex,
         Self::Spliced,
@@ -38,6 +40,7 @@ impl Outcome {
         Self::Failed,
         Self::Validation,
         Self::Capped,
+        Self::WrongLabel,
     ];
 
     pub fn label(self) -> &'static str {
@@ -54,6 +57,7 @@ impl Outcome {
             Self::Failed => "failed",
             Self::Validation => "validation",
             Self::Capped => "capped",
+            Self::WrongLabel => "wrong_label",
         }
     }
 }
@@ -109,6 +113,11 @@ impl Metrics {
     #[cfg(test)]
     pub fn mirror_zone_mismatches(&self) -> u64 {
         self.mirror_zone_mismatches.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn connections(&self, outcome: Outcome) -> u64 {
+        self.connections[outcome as usize].load(Ordering::Relaxed)
     }
 
     #[cfg(debug_assertions)]
