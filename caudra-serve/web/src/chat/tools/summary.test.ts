@@ -36,20 +36,21 @@ function exited(): ToolItem {
 }
 
 test.each<[string, ToolItem[], string]>([
-  ["one read", [tool("file_read")], "Read 1 file · 6.0s"],
+  ["a read, which shows no time", [tool("file_read")], "Read 1 file"],
   [
-    "reads and commands, in a fixed order",
+    "reads and commands, in a fixed order, timed by the commands alone",
     [tool("shell"), tool("file_read"), tool("file_read"), tool("shell"), tool("file_read")],
-    "Read 3 files and ran 2 commands · 30s",
+    "Read 3 files and ran 2 commands · 12s",
   ],
-  ["searches counted as times", [tool("file_grep"), tool("file_glob")], "Searched twice · 12s"],
-  ["three kinds listed with commas", [tool("file_read"), tool("webfetch"), tool("shell")], "Read 1 file, fetched 1 page and ran 1 command · 18s"],
-  ["a call of no kind", [tool("file_read"), tool("something_new")], "Read 1 file and made 1 other call · 12s"],
-  ["a failure", [tool("file_read"), tool("shell", "failed")], "Read 1 file and ran 1 command · 12s · 1 failed"],
+  ["searches counted as times", [tool("file_grep"), tool("file_glob")], "Searched twice"],
+  ["three kinds listed with commas", [tool("file_read"), tool("webfetch"), tool("shell")], "Read 1 file, fetched 1 page and ran 1 command · 6.0s"],
+  ["a call of no kind", [tool("file_read"), tool("something_new")], "Read 1 file and made 1 other call"],
+  ["an MCP tool, which is timed", [tool("file_read"), tool("mcp__github__list_issues")], "Read 1 file and made 1 other call · 6.0s"],
+  ["a failure", [tool("file_read"), tool("shell", "failed")], "Read 1 file and ran 1 command · 6.0s · 1 failed"],
   ["a cancellation", [tool("shell", "cancelled")], "Ran 1 command · 6.0s · 1 cancelled"],
-  ["calls still running, untimed", [tool("file_read"), tool("shell", "running", null)], "Read 1 file and ran 1 command · 6.0s · 1 running"],
-  ["calls never timed", [tool("file_read", "succeeded", null)], "Read 1 file"],
-  ["calls left behind, however they ended", [tool("file_read"), abandoned("succeeded"), abandoned("failed"), abandoned("cancelled")], "Read 1 file and ran 3 commands · 24s · 3 abandoned"],
+  ["a command still running, with no time yet", [tool("file_read"), tool("shell", "running", null)], "Read 1 file and ran 1 command · 1 running"],
+  ["a command the server never timed", [tool("shell", "succeeded", null)], "Ran 1 command"],
+  ["calls left behind, however they ended", [tool("file_read"), abandoned("succeeded"), abandoned("failed"), abandoned("cancelled")], "Read 1 file and ran 3 commands · 18s · 3 abandoned"],
 ])("%s", (_name, tools, text) => {
   expect(workSummary(tools).text).toBe(text)
 })
@@ -63,7 +64,7 @@ test("a call left behind after it failed is no failure of the run", () => {
 })
 
 test.each<[string, ToolItem[], string]>([
-  ["a command that exited non-zero", [tool("file_read"), exited()], "Read 1 file and ran 1 command · 12s · 1 exited non-zero"],
+  ["a command that exited non-zero", [tool("file_read"), exited()], "Read 1 file and ran 1 command · 6.0s · 1 exited non-zero"],
   ["calls waiting for approval", [tool("shell", "awaitingApproval", null)], "Ran 1 command · 1 waiting for approval"],
   ["calls being written", [tool("shell", "drafting", null)], "Ran 1 command · 1 being written"],
   ["calls queued", [tool("shell", "queued", null)], "Ran 1 command · 1 queued"],

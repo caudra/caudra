@@ -53,6 +53,8 @@ export interface ToolEntry {
   /** Its verb in each tense, as the server's card table has it, for a call that
    * comes without a card: one made inside a batch or a snippet. */
   verbs?: Verbs
+  /** It can run long, so its row shows a clock while it runs and its time once done. */
+  timed?: true
 }
 
 export type Verbs = NonNullable<CardHints["verbs"]>
@@ -75,14 +77,14 @@ const ENTRIES: Readonly<Record<string, ToolEntry>> = {
   websearch: { icon: SearchIcon, work: "search", verbs: inflected("Search", "Searching", "Searched") },
   webfetch: { icon: GlobeIcon, work: "fetch", literal: true, verbs: inflected("Fetch", "Fetching", "Fetched") },
   tool_output: { icon: ScrollTextIcon, work: "lookup", verbs: inflected("Retrieve output", "Retrieving output", "Retrieved output") },
-  shell: { icon: SquareTerminalIcon, work: "command", literal: true, drafts: "command", verbs: RUN },
-  python_execution: { icon: SigmaIcon, verbs: inflected("Compute", "Computing", "Computed") },
+  shell: { icon: SquareTerminalIcon, work: "command", literal: true, drafts: "command", verbs: RUN, timed: true },
+  python_execution: { icon: SigmaIcon, verbs: inflected("Compute", "Computing", "Computed"), timed: true },
   source_code_context: { icon: LocateIcon, work: "search", verbs: inflected("Locate", "Locating", "Located") },
   source_code_refs: { icon: WaypointsIcon, work: "search", literal: true, verbs: inflected("Trace", "Tracing", "Traced") },
   execution_environment: { icon: CpuIcon, work: "lookup", verbs: inflected("Inspect", "Inspecting", "Inspected") },
-  task: { icon: BotIcon, verbs: inflected("Delegate", "Delegating", "Delegated") },
+  task: { icon: BotIcon, verbs: inflected("Delegate", "Delegating", "Delegated"), timed: true },
   task_control: { icon: ActivityIcon },
-  workflow: { icon: WorkflowIcon },
+  workflow: { icon: WorkflowIcon, timed: true },
   automation: { icon: RepeatIcon },
   batch: { icon: LayersIcon, verbs: inflected("Batch", "Batching", "Batched") },
   todo_write: { icon: ListTodoIcon, verbs: inflected("Update", "Updating", "Updated") },
@@ -99,11 +101,11 @@ const ENTRIES: Readonly<Record<string, ToolEntry>> = {
   read_topic: { icon: UsersIcon },
   work_assignment: { icon: UsersIcon },
   view_image: { icon: ImageIcon, literal: true, verbs: inflected("View", "Viewing", "Viewed") },
-  image_generate: { icon: ImagePlusIcon, verbs: inflected("Generate image", "Generating image", "Generated image") },
-  code: { icon: BracesIcon, drafts: "snippet", verbs: inflected("Run code", "Running code", "Ran code") },
+  image_generate: { icon: ImagePlusIcon, verbs: inflected("Generate image", "Generating image", "Generated image"), timed: true },
+  code: { icon: BracesIcon, drafts: "snippet", verbs: inflected("Run code", "Running code", "Ran code"), timed: true },
 }
 const GENERIC: ToolEntry = { icon: WrenchIcon }
-const MCP: ToolEntry = { icon: PlugIcon }
+const MCP: ToolEntry = { icon: PlugIcon, timed: true }
 /** How an MCP server's tool reaches the agent: `mcp__server__tool`, or `server.tool`. */
 const MCP_NAME = /^mcp__|__|\./
 const NAME_SEPARATORS = /[_\-.]+/g

@@ -29,7 +29,11 @@ export const PROBLEM_LABELS: Record<Problem, { state: string; counted: string }>
   notApplied: { state: "Not applied", counted: "not applied" },
 }
 
-export type HeaderClock = { since: number } | { ms: number } | null
+/** The time a row shows: a clock since its start while it runs, how long it
+ * took once done, a blank that holds a timed call's column until it has
+ * either, or null where its kind shows no time at all. */
+export type HeaderClock = { since: number } | { ms: number } | typeof BLANK_CLOCK | null
+export const BLANK_CLOCK = "blank"
 
 /** Everything a call's header says, in the order it says it. */
 export interface HeaderParts {
@@ -280,9 +284,11 @@ function toneOf(call: ToolCallState, output: ToolOutput | null, problem: Problem
   return problem !== null || foundNothing(output) ? "warning" : null
 }
 
-function clockOf(call: ToolCallState): HeaderClock {
+/** A call's time, for a kind its registry entry marks `timed` only. */
+export function clockOf(call: Pick<ToolCallState, "execution" | "startedAt" | "durationMs">, timed: boolean | undefined): HeaderClock {
+  if (!timed) return null
   if ((call.execution === "running" || call.execution === "cancelling") && call.startedAt !== undefined) return { since: call.startedAt }
-  return !isOpen(call.execution) && call.durationMs !== undefined ? { ms: call.durationMs } : null
+  return !isOpen(call.execution) && call.durationMs !== undefined ? { ms: call.durationMs } : BLANK_CLOCK
 }
 
 /** Why a run was left behind, and whether it ran to its end, or null where that is not known. */
@@ -330,6 +336,7 @@ export function headerOf(call: ToolCallState): HeaderParts {
   const output = settledOutput(call)
   const problem = problemOf(call)
   const verb = verbOf(call, problem)
+  const entry = toolEntry(call.structured?.card?.family, call.toolName)
   const parts: HeaderParts = {
     execution: call.execution,
     problem,
@@ -337,12 +344,12 @@ export function headerOf(call: ToolCallState): HeaderParts {
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
     verb,
     target: call.toolName === TODO_TOOL ? todoTarget(call) : targetOf(call, verb),
-    literal: !!toolEntry(call.structured?.card?.family, call.toolName).literal,
+    literal: !!entry.literal,
     qualifier: qualifierOf(call, output, problem),
     annotation: resultHolds(call.structured?.annotation || null, call.structured?.resultTokens ?? null),
     chips: NO_CHIPS,
     tone: toneOf(call, output, problem),
-    clock: clockOf(call),
+    clock: clockOf(call, entry.timed),
   }
   return provenanceParts(parts, call)
 }

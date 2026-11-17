@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { CardHints, StructuredTool } from "@/acp/structured"
 import type { CountFact, RowFacts } from "@/chat/count-facts"
-import { DETAIL_LABELS, exactEstimate, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS, tierOf, toolDetails, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import { BLANK_CLOCK, DETAIL_LABELS, exactEstimate, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS, tierOf, toolDetails, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -47,9 +47,9 @@ function header(execution: Execution, more: Partial<ToolCallState> = {}): Header
 
 describe("a call's header", () => {
   test.each<[Execution, string, string | null, HeaderParts["tone"], HeaderParts["clock"]]>([
-    ["drafting", "Shell", STATE_LABELS.drafting, null, null],
-    ["queued", "Run", STATE_LABELS.queued, null, null],
-    ["awaitingApproval", "Run", STATE_LABELS.awaitingApproval, "attention", null],
+    ["drafting", "Shell", STATE_LABELS.drafting, null, BLANK_CLOCK],
+    ["queued", "Run", STATE_LABELS.queued, null, BLANK_CLOCK],
+    ["awaitingApproval", "Run", STATE_LABELS.awaitingApproval, "attention", BLANK_CLOCK],
     ["running", "Running", null, null, { since: STARTED_AT }],
     ["cancelling", "Running", STATE_LABELS.cancelling, null, { since: STARTED_AT }],
     ["succeeded", "Ran", null, null, { ms: TOOK_MS }],
@@ -60,6 +60,15 @@ describe("a call's header", () => {
     const parts = header(execution)
 
     expect(parts).toMatchObject({ execution, state: STATE_LABELS[execution], verb, target: COMMAND, literal: true, qualifier, tone, clock })
+  })
+
+  test.each<[string, Partial<ToolCallState>, StructuredTool, HeaderParts["clock"]]>([
+    ["a running read", { toolName: "file_read", execution: "running" }, { card: READ_CARD }, null],
+    ["a finished read", { toolName: "file_read" }, { card: READ_CARD }, null],
+    ["a running MCP tool", { toolName: MCP_TOOL, execution: "running" }, {}, { since: STARTED_AT }],
+    ["a finished MCP tool", { toolName: MCP_TOOL }, {}, { ms: TOOK_MS }],
+  ])("only a kind that can run long shows its time: %s shows %p", (_name, overrides, structured, clock) => {
+    expect(headerOf(shell({ execution: "succeeded", startedAt: STARTED_AT, durationMs: TOOK_MS, ...overrides }, structured)).clock).toEqual(clock)
   })
 
   test.each<[Provenance, HeaderParts["chips"]]>([

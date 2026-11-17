@@ -15,7 +15,7 @@ import type { ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
-import { EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { BLANK_CLOCK, EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { cn } from "@/lib/utils"
 import "@/chat/tools/tools.css"
@@ -59,7 +59,8 @@ export function Qualifier({ text, hidden }: { text: string; hidden: boolean }) {
 }
 
 function ClockColumn({ clock }: { clock: HeaderClock }) {
-  if (clock === null) return <span className="tool-clock" />
+  if (clock === null) return null
+  if (clock === BLANK_CLOCK) return <span className="tool-clock" />
   return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock">{formatElapsed(clock.ms)}</span>
 }
 

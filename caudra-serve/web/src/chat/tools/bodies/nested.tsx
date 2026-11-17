@@ -7,7 +7,7 @@ import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
 import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
 import { ToolHeader } from "@/chat/tools/header"
-import { exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, rowName, STATE_LABELS, toolDetails, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
+import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, rowName, STATE_LABELS, toolDetails, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { Nest } from "@/chat/tools/nesting"
 import { useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
@@ -66,7 +66,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     annotation: call.annotation ?? null,
     chips: [],
     tone: toneOf(call.execution, problem !== null || foundNothing(output)),
-    clock: call.durationMs === undefined ? null : { ms: call.durationMs },
+    clock: clockOf(call, entry.timed),
   }
   const shown = provenanceParts(parts, call)
   const details = toolDetails({ ...call, toolName: call.tool })
