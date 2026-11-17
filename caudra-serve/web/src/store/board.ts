@@ -48,11 +48,11 @@ export interface BoardState {
   openBoardCard: (worktree: WorktreeRef, card: string) => void
   /** Forgets the card board tab `tab` was asked to open, once it opened it. */
   tookBoardCard: (tab: TabId) => void
-  /** New chats started from a card, by their tab, with the draft their session starts with. */
+  /** New session tabs opened from a card, by their tab, with the prompt they offer. */
   cardLaunches: Record<TabId, CardOrigin & { text: string }>
-  /** Opens a new chat in `cwd` whose session starts from `origin`'s card with `text` as its draft. */
+  /** Opens a new session tab in `cwd` whose session starts from `origin`'s card, offering `text` as its prompt. */
   launchFromCard: (origin: CardOrigin, cwd: string, text: string) => void
-  /** Gives the session chat `tab` started its card's draft, and links it once its node saves it. */
+  /** Links the session new session tab `tab` started to its card once its node saves it. */
   launchedSession: (tab: TabId, session: string) => void
   /** Sessions started from a card that the server has not linked yet, by
    * session id, kept across reloads until it does. */
@@ -112,10 +112,9 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       launchedSession: (tab, session) => {
         const { [tab]: launch, ...rest } = get().cardLaunches
         if (launch === undefined) return
-        const { text, ...origin } = launch
+        const { text: _text, ...origin } = launch
         set({ cardLaunches: rest })
         keep({ ...get().cardLinks, [session]: { ...origin, at: Date.now() } })
-        get().setDraft(session, { text, attachments: [] })
       },
       cardLinks: storedLinks(storage, Date.now()),
       linkSavedLaunches: () => {

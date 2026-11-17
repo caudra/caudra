@@ -1,45 +1,41 @@
-import { useContext, useEffect, useState, type FormEvent } from "react"
+import { useContext, useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import type { ChatPlacement } from "@/center/model"
 import { Button } from "@/components/ui/button"
-import { DialogBody, DialogFooter, DialogForm } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { PROCESS_KINDS, THIS_MACHINE } from "@/nodes/nodes-panel"
 import { instancePolicy, soleInstance } from "@/nodes/routing"
 import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
-import { modelsOf, newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
-import { workbenchClient } from "@/workbench/client"
+import type { SessionPlace } from "@/sessions/place"
+import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
 import { DEVICE_TOKEN } from "@/store/shell"
+import { workbenchClient } from "@/workbench/client"
 
 const NEW_WORKTREE = "__new__"
 /** Marks a root a node may start sessions in among the projects it lists. */
 const ROOT = "root:"
-const MODEL_KEY = "caudra.new-session-model"
 const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
+export const USE_PLACE = "Use this place"
+const CHOOSE_PLACE = "Choose a project or enter its directory"
+const WORKTREE_FAILED = "Could not create the worktree"
 
-/** Starts a session, its chat shown as `placement` says, in a new tab
- * unless given, offering `place` first when given. */
-export default function NewSession({
-  complete,
-  onBusyChange,
-  placement,
+/** Picks where a session starts: a machine, a project and its checkout, a
+ * new worktree, or any directory. Starts at `place` when given, and creates
+ * a new worktree before it hands the place to `pick`. */
+export default function PlacePicker({
   place,
-  dialog = false,
+  pick,
+  onBusyChange,
 }: {
-  complete?: (id: string) => void
+  place?: Partial<SessionPlace> | null
+  pick: (place: SessionPlace) => void
   onBusyChange?: (busy: boolean) => void
-  placement?: ChatPlacement
-  place?: { node?: NodeId; instance?: string; cwd?: string }
-  /** Lays the form out as a dialog's scrolling body and pinned footer. */
-  dialog?: boolean
 }) {
   const store = useContext(StoreContext)!
   const remotes = useApp(useShallow(remoteMachines))
   const [node, setNode] = useState<NodeId>(() => {
-    const initial = place?.node ?? newTerminalNode(store.getState())
+    const initial = place?.node ?? SELF_NODE
     const remote = remotes.find((machine) => machine.id === initial)
     return remote !== undefined && newSessionRefusal(remote) === null ? initial : SELF_NODE
   })
@@ -52,11 +48,7 @@ export default function NewSession({
   const listedProjects = useApp((state) => projectsOf(state, node))
   const projects = listedProjects?.filter((project) => !needsInstance && (instance === undefined || project.instance === instance))
   const roots = (instancePolicy(machine, instance)?.roots ?? []).filter((root) => !projects?.some((project) => project.root === root))
-  const directory = useApp((state) =>
-    place?.cwd !== undefined ? ((place.node ?? SELF_NODE) === node ? place.cwd : null) : newTerminalNode(state) === node ? newTerminalDirectory(state) : null
-  )
-  const catalog = useApp((state) => modelsOf(state, node, instance))
-  const refreshModels = useApp((state) => state.refreshModels)
+  const directory = place?.cwd !== undefined && (place.node ?? SELF_NODE) === node ? place.cwd : null
   const at = directory === null ? undefined : checkoutAt(directory, projects ?? [])
   const initial = at?.project ?? projects?.[0]
   /** The project and worktree the user chose, else those `directory` names
@@ -70,20 +62,12 @@ export default function NewSession({
   const [branch, setBranch] = useState("")
   const [base, setBase] = useState("")
   const [branches, setBranches] = useState<string[]>([])
-  const [model, setModel] = useState(() => localStorage.getItem(MODEL_KEY) ?? "")
-  const chosen = catalog?.models.some((row) => row.id === model) ? model : (catalog?.defaultModel ?? "")
   const [openedAdvanced, setAdvanced] = useState<boolean | null>(null)
   const advanced = openedAdvanced ?? !initial
   const [cwd, setCwd] = useState(directory ?? "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [created, setCreated] = useState<Worktree | null>(null)
-  useEffect(() => {
-    void refreshModels()
-  }, [refreshModels])
-  useEffect(() => {
-    if (node !== SELF_NODE && instance !== undefined) void refreshModels(node, instance)
-  }, [node, instance, refreshModels])
   useEffect(() => {
     let disposed = false
     setBranches([])
@@ -114,56 +98,46 @@ export default function NewSession({
     setAdvanced(first === "")
     setCwd("")
   }
+  const placeAt = (cwd: string): SessionPlace => (instance === undefined ? { node, cwd } : { node, instance, cwd })
+  const working = (value: boolean) => {
+    setBusy(value)
+    onBusyChange?.(value)
+  }
   const submit = async () => {
     if (busy) return
-    setBusy(true)
-    onBusyChange?.(true)
     setError(null)
+    if (advanced || worktreeId !== NEW_WORKTREE || !project) {
+      const target = advanced ? cwd.trim() : (root ?? worktree?.root ?? project?.root ?? "")
+      if (target) pick(placeAt(target))
+      else setError(CHOOSE_PLACE)
+      return
+    }
+    working(true)
     try {
-      let target = advanced ? cwd.trim() : (root ?? worktree?.root ?? project?.root ?? "")
-      if (!advanced && worktreeId === NEW_WORKTREE && project) {
-        const tree =
-          created ??
-          (await projectsApi(fetch, localStorage, nodeOf(project), instance).createWorktree(
-            project.id,
-            branch.trim(),
-            base || undefined
-          ))
-        setCreated(tree)
-        target = tree.root
-        void store.getState().refreshProjectsFor(tree.root, nodeOf(project))
-      }
-      if (!target) throw new Error("Choose a project or enter its directory")
-      const previous = store.getState().activeSessionId
-      await store.getState().newSession(target, chosen || undefined, node, instance, placement)
-      const state = store.getState()
-      if (state.chatError || !state.activeSessionId || state.activeSessionId === previous)
-        throw new Error(state.chatError ?? "Could not start the session")
-      if (model) localStorage.setItem(MODEL_KEY, model)
-      complete?.(state.activeSessionId)
+      const tree = created ?? (await projectsApi(fetch, localStorage, nodeOf(project), instance).createWorktree(project.id, branch.trim(), base || undefined))
+      setCreated(tree)
+      void store.getState().refreshProjectsFor(tree.root, nodeOf(project))
+      pick(placeAt(tree.root))
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Could not start the session")
+      setError(error instanceof Error ? error.message : WORKTREE_FAILED)
     } finally {
-      setBusy(false)
-      onBusyChange?.(false)
+      working(false)
     }
   }
-  const onSubmit = (event: FormEvent) => {
-    event.preventDefault()
-    void submit()
-  }
-  const fields = (
-    <>
+  return (
+    <form
+      data-testid="place-picker"
+      className="flex min-h-0 flex-col gap-4"
+      onSubmit={(event) => {
+        event.preventDefault()
+        void submit()
+      }}
+    >
       <fieldset disabled={busy} className="grid min-w-0 gap-4">
         {remotes.length > 0 && (
           <label className="grid min-w-0 gap-1.5 text-sm">
             Machine
-            <select
-              aria-label="Machine"
-              className={SELECT}
-              value={node}
-              onChange={(event) => chooseNode(event.target.value as NodeId)}
-            >
+            <select aria-label="Machine" className={SELECT} value={node} onChange={(event) => chooseNode(event.target.value as NodeId)}>
               <option value={SELF_NODE}>{THIS_MACHINE}</option>
               {remotes.map((remote) => {
                 const why = newSessionRefusal(remote)
@@ -276,22 +250,6 @@ export default function NewSession({
             </p>
           )
         )}
-        <label className="grid min-w-0 gap-1.5 text-sm">
-          Model
-          <select
-            aria-label="Model for new session"
-            className={SELECT}
-            value={chosen}
-            onChange={(event) => setModel(event.target.value)}
-          >
-            {!catalog && <option value="">Server default</option>}
-            {catalog?.models.map((model) => (
-              <option key={model.id} value={model.id}>
-                {model.name} · {model.provider}
-              </option>
-            ))}
-          </select>
-        </label>
         <details
           open={advanced}
           onToggle={(event) => {
@@ -300,9 +258,7 @@ export default function NewSession({
         >
           <summary className="py-2 text-sm">Advanced directory</summary>
           <label className="grid gap-1.5 text-xs text-muted-foreground">
-            {machine === undefined
-              ? "An absolute directory on the server"
-              : `An absolute directory on ${machine.label}, inside a root it shares`}
+            {machine === undefined ? "An absolute directory on the server" : `An absolute directory on ${machine.label}, inside a root it shares`}
             <Input
               aria-label="Project directory"
               data-testid="cwd"
@@ -310,16 +266,15 @@ export default function NewSession({
               onChange={(event) => setCwd(event.target.value)}
               placeholder="/path/to/project"
               autoCapitalize="none"
-              autoCorrect="off" autoComplete="off"
+              autoCorrect="off"
+              autoComplete="off"
               spellCheck={false}
             />
           </label>
         </details>
       </fieldset>
       {created && (
-        <p className="break-all text-xs text-muted-foreground">
-          Created worktree {created.root}. It stays available if starting the session fails.
-        </p>
+        <p className="break-all text-xs text-muted-foreground">Created worktree {created.root}. It stays available if starting the session fails.</p>
       )}
       {refusal !== null && (
         <p role="alert" className="text-sm text-destructive" data-testid="machine-refusal">
@@ -331,26 +286,13 @@ export default function NewSession({
           {error}
         </p>
       )}
-    </>
-  )
-  const start = (
-    <Button
-      type="submit"
-      disabled={busy || refusal !== null || needsInstance || (advanced ? !cwd.trim() : !project && root === null)}
-      data-testid="new-session"
-    >
-      {busy ? "Starting…" : "New session"}
-    </Button>
-  )
-  return dialog ? (
-    <DialogForm data-testid="new-session-flow" onSubmit={onSubmit}>
-      <DialogBody className="flex flex-col gap-4">{fields}</DialogBody>
-      <DialogFooter>{start}</DialogFooter>
-    </DialogForm>
-  ) : (
-    <form data-testid="new-session-flow" className="flex min-h-0 flex-col gap-4" onSubmit={onSubmit}>
-      {fields}
-      {start}
+      <Button
+        type="submit"
+        disabled={busy || refusal !== null || needsInstance || (advanced ? !cwd.trim() : !project && root === null)}
+        data-testid="use-place"
+      >
+        {busy ? "Creating the worktree…" : USE_PLACE}
+      </Button>
     </form>
   )
 }

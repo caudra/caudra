@@ -9,7 +9,7 @@ import { useIntegrationRead } from "../use-read"
 import { issueText } from "./model"
 import { IntegrationContentProvider } from "../content"
 
-const NewSession = lazy(() => import("@/sessions/new-session"))
+const SessionStarter = lazy(() => import("@/sessions/session-starter"))
 export const ATTACHMENT_REFUSED = "Caudra started the session. The issue is too large to attach, so add a shorter excerpt to its chat."
 
 export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChange }: { connection: string; issueKey: string; repo?: string; close: () => void; onBusyChange: (busy: boolean) => void }) {
@@ -32,7 +32,7 @@ export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChang
       <div className="flex flex-wrap items-center gap-2"><Badge variant={data.done ? "secondary" : "outline"}>{data.state}</Badge>{data.kind && <span>{data.kind}</span>}<ExternalLink url={data.url}>Open on the web</ExternalLink></div>
       {creating ? <>
         <Button variant="ghost" disabled={busy} onClick={() => setCreating(false)}>Back to issue</Button>
-        <Suspense fallback={<p role="status">Loading session options…</p>}><NewSession onBusyChange={value => { setBusy(value); onBusyChange(value) }} complete={id => {
+        <Suspense fallback={<p role="status">Loading…</p>}><SessionStarter sends={false} onBusyChange={value => { setBusy(value); onBusyChange(value) }} complete={id => {
           const added = attach(id, [textAttachment(data.key, issueText(data))])
           void router.navigate({ to: "/sessions/$sessionId", params: { sessionId: id }, search: { panel: "chat" } })
           if (added) close()
