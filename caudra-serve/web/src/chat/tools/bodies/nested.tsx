@@ -15,8 +15,8 @@ import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
 import type { Execution, Provenance } from "@/chat/types"
 
-/** Outputs made to be looked at, which a call inside another one shows open. */
-const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender"])
+/** Outputs made to be looked at, and the todo list, which a call inside another one shows open. */
+const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender", "TodoList"])
 
 /** A call made inside another one, by a batch or a snippet, in the shape the row draws. */
 export interface NestedCall {

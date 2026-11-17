@@ -15,7 +15,7 @@ import { CallBody } from "@/chat/tools/bodies/call"
 import { placeOf } from "@/chat/tools/bodies/registry"
 import { ToolHeader } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
-import { frameOf, headerOf, rowName, tierOf, toolDetails } from "@/chat/tools/model"
+import { frameOf, headerOf, isTodo, rowName, tierOf, toolDetails } from "@/chat/tools/model"
 import { Nest, useNestingDepth } from "@/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
@@ -31,12 +31,13 @@ export const REVIEW_APPROVAL = "Review"
 /** A call in its tier: a line that opens on request, a card that shows its
  * body, or a window over what a running call prints. The reader's choice of
  * open or closed outlives the row. A card open only because it ran as a
- * window folds as the session's density says, once out of view; one open for what it is (a
- * write, a diff, a call that `standsOut`) never does. The chevron only opens and closes
- * it; `Open full` takes its file or change to the workbench. While it runs,
- * and after that for as long as it is the last row, its body never gets
- * shorter. Under another row it draws no box (`frameOf`), and `children`, a
- * Vendor child's card, go under its body one level deeper. */
+ * window, and a todo list, fold as the session's density says, once out of
+ * view; one open for what it is (a write, a diff, a call that `standsOut`)
+ * never does. The chevron only opens and closes it; `Open full` takes its
+ * file or change to the workbench. While it runs, and after that for as long
+ * as it is the last row, its body never gets shorter. Under another row it
+ * draws no box (`frameOf`), and `children`, a Vendor child's card, go under
+ * its body one level deeper. */
 export const ToolView = memo(function ToolView({ item, children }: { item: ToolItem; children?: ReactNode }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const depth = useNestingDepth()
@@ -47,7 +48,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const ranAsWindow = useEver(`${sessionId}:${item.key}:window`, live === "window") && live !== "window"
   const tier = ranAsWindow ? "card" : live
   const density = useDensity(sessionId)
-  const folds = ranAsWindow && live === "row" && !standsOut(call)
+  const folds = ((ranAsWindow && live === "row") || isTodo(call)) && !standsOut(call)
   const away = useFoldOutOfSight(useTranscript((state) => folds && foldsAway(state.turns, state.turns.owner[item.key], density)))
   const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row", away.folded)
   const last = useTranscript((state) => endsTimeline(state, item.key))

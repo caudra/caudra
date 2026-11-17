@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { CardHints, StructuredTool } from "@/acp/structured"
 import type { CountFact, RowFacts } from "@/chat/count-facts"
+import { TODO_TOOL } from "@/chat/todos/model"
 import { BLANK_CLOCK, DETAIL_LABELS, exactEstimate, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS, tierOf, toolDetails, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
@@ -13,6 +14,8 @@ const VERBS = { plain: "Run", present: "Running", past: "Ran" }
 const SHELL_CARD: CardHints = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", family: "shell", verbs: VERBS, window: true }
 const READ_CARD: CardHints = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read", verbs: { plain: "Read", present: "Reading", past: "Read" } }
 const WRITE_CARD: CardHints = { ...READ_CARD, collapsed: false, row: false, write: true, family: "file_write", label: "Write" }
+const TODO_CARD: CardHints = { ...READ_CARD, collapsed: false, row: false, family: TODO_TOOL, label: "Update" }
+const COLLAPSED_TODO_CARD: CardHints = { ...TODO_CARD, collapsed: true, row: true }
 const NO_FILES = "No files found"
 const EDIT_VERBS = { plain: "Edit", present: "Editing", past: "Edited" }
 const CALL_ID = "call-7"
@@ -227,13 +230,19 @@ describe("a call's tier", () => {
     ["a write", shell({ execution: "succeeded" }, { card: WRITE_CARD }), "card"],
     ["a report", shell({ execution: "succeeded" }, { card: { ...READ_CARD, collapsed: false, family: "report_to_parent" } }), "card"],
     ["a diff", shell({ execution: "succeeded" }, { output: { Diff: { path: "a", before: "", after: "" } } } as unknown as StructuredTool), "card"],
+    ["a todo list", shell({ toolName: TODO_TOOL, execution: "succeeded" }, { card: TODO_CARD }), "card"],
+    ["a todo list the model is still writing, before its card", shell({ toolName: TODO_TOOL, execution: "drafting" }, {}), "card"],
+    ["a todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "succeeded" }, { card: COLLAPSED_TODO_CARD }), "row"],
+    ["a failed todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "failed" }, { card: COLLAPSED_TODO_CARD }), "card"],
   ])("%s takes the %s tier", (_name, call, tier) => {
     expect(tierOf(call)).toBe(tier)
   })
 
-  test("only a write or a window takes the wider size class, decided before the call settles", () => {
+  test("only a write, a window or a todo list takes the wider size class, decided before the call settles", () => {
     expect(opensWide(shell())).toBe(true)
     expect(opensWide(shell({}, { card: WRITE_CARD }))).toBe(true)
+    expect(opensWide(shell({ toolName: TODO_TOOL, execution: "drafting" }, {}))).toBe(true)
+    expect(opensWide(shell({ toolName: TODO_TOOL }, { card: COLLAPSED_TODO_CARD }))).toBe(false)
     expect(opensWide(shell({}, { card: READ_CARD }))).toBe(false)
   })
 })

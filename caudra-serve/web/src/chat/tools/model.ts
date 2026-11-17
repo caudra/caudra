@@ -343,7 +343,7 @@ export function headerOf(call: ToolCallState): HeaderParts {
     abandoned: false,
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
     verb,
-    target: call.toolName === TODO_TOOL ? todoTarget(call) : targetOf(call, verb),
+    target: isTodo(call) ? todoTarget(call) : targetOf(call, verb),
     literal: !!entry.literal,
     qualifier: qualifierOf(call, output, problem),
     annotation: resultHolds(call.structured?.annotation || null, call.structured?.resultTokens ?? null),
@@ -354,17 +354,22 @@ export function headerOf(call: ToolCallState): HeaderParts {
   return provenanceParts(parts, call)
 }
 
+/** A call that writes the model's todo list. */
+export function isTodo(call: Pick<ToolCallState, "toolName" | "structured">): boolean {
+  return call.toolName === TODO_TOOL || call.structured?.card?.family === TODO_TOOL
+}
+
 /** The tier a call takes: a running call the server draws in a window
  * follows there; failures, calls whose arguments changed after they
- * started, writes, diffs, images and reports show their body, unless the
- * server keeps the call to a row; everything else is a line that opens on
- * request. The reader's own choice, held by the row, outranks all of it. */
+ * started, todo lists, writes, diffs, images and reports show their body,
+ * unless the server keeps the call to a row; everything else is a line that
+ * opens on request. The reader's own choice, held by the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {
   const card = call.structured?.card
   if (card?.window && isOpen(call.execution)) return "window"
   if (isFailure(call) || call.revised) return "card"
   if (card?.collapsed) return "row"
-  if (card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
+  if (isTodo(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)
   return output !== null && CARD_OUTPUTS.has(Object.keys(output)[0]) ? "card" : "row"
 }
@@ -378,8 +383,9 @@ export function frameOf(tier: Tier, depth: number): Tier {
 }
 
 /** Whether the call's row takes the larger of the list's size classes from
- * the start: a write shows its body, and a windowed call its tail. */
+ * the start: a write shows its body, a windowed call its tail, and a todo
+ * call its list, unless the server keeps it to a row. */
 export function opensWide(call: ToolCallState): boolean {
   const card = call.structured?.card
-  return !!(card?.write || card?.window)
+  return !!(card?.write || card?.window) || (isTodo(call) && !card?.collapsed)
 }
