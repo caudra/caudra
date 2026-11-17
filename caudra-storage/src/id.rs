@@ -125,6 +125,8 @@ id_kinds! {
     Call / CallId => "call",
     /// A messaging name the hub pinned to a machine.
     Agent / AgentId => "agt",
+    /// A hub ingress token, which machines outside every session post mail with.
+    MailToken / MailTokenId => "mtk",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,

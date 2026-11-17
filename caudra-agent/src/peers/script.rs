@@ -221,13 +221,15 @@ impl ScriptSender {
             external: true,
             automation: None,
             node: None,
+            token: None,
+            external_hold: false,
         })
     }
 }
 
 /// Every message under one label shares a session, which groups its direct
 /// messages into one conversation and its arrivals under one rate limit.
-fn script_session(label: &str) -> SessionId {
+pub(super) fn script_session(label: &str) -> SessionId {
     let digest = Sha256::new()
         .chain_update(SESSION_DOMAIN)
         .chain_update(label)

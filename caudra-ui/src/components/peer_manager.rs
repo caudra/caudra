@@ -3534,6 +3534,8 @@ mod tests {
             sender_machine: None,
             reply_target: FIRST_TARGET.to_owned(),
             external: false,
+            token: None,
+            external_hold: false,
             workspace: Some(PathBuf::from(WORKSPACE)),
             mode: "Build".to_owned(),
             audience: PeerAudience::Direct,

@@ -81,7 +81,7 @@ impl MessageHistory {
         (Self { jobs }, HistoryWriter(None))
     }
 
-    fn open(
+    pub(super) fn open(
         state_dir: &StateDir,
         messaging: &MessagingConfig,
     ) -> Result<(Self, HistoryWriter), String> {

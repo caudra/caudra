@@ -44,6 +44,10 @@ wire_struct!(
     sender_machine: Option<String>,
     reply_target: String,
     external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_hold: bool,
     workspace: Option<PathBuf>,
     mode: String,
     audience: PeerAudience,

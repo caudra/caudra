@@ -45,7 +45,7 @@ const ATTEMPT_RETRIED: &str = "retried";
 const ATTEMPT_FAILED: &str = "failed";
 const ATTEMPT_PAUSED: &str = "paused";
 const ATTEMPT_EXPIRED: &str = "expired";
-const FIRST_WORK_COLUMN: usize = 16;
+const FIRST_WORK_COLUMN: usize = 18;
 const WORK_COLUMNS: &str = "w.id, w.name, g.name, w.state, w.attempts, g.max_attempts, \
     w.available_ms, w.owner_session, w.owner_name, w.owner_handle, w.lease_until_ms, w.reason, \
     w.result, w.created_ms, w.updated_ms, w.changed";
@@ -178,7 +178,8 @@ pub enum WorkRefusal {
     NamesExhausted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkState {
     /// Queued for any member, once `available_ms` passes.
     Pending,
@@ -232,7 +233,7 @@ impl fmt::Display for WorkState {
 }
 
 /// What every member of a group shares.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupPolicy {
     /// Items leased at once across the whole group.
     pub concurrency: u32,
@@ -267,7 +268,7 @@ impl GroupPolicy {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkCounts {
     pub pending: u64,
     /// Leased or pausing.
@@ -278,7 +279,7 @@ pub struct WorkCounts {
     pub cancelled: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkGroup {
     pub name: String,
     pub patterns: Vec<String>,
@@ -290,7 +291,7 @@ pub struct WorkGroup {
 }
 
 /// Fields of a group to change; `None` keeps the current value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupChange {
     pub patterns: Option<Vec<String>>,
     pub concurrency: Option<u32>,
@@ -308,14 +309,14 @@ pub struct Worker {
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkOwner {
     pub session: String,
     pub name: Option<String>,
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
     pub id: i64,
     pub name: String,
@@ -337,7 +338,7 @@ pub struct WorkItem {
     pub message: StoredMessage,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkAttempt {
     /// Numbers every claim the item ever had, across retries.
     pub attempt: u32,
@@ -348,7 +349,7 @@ pub struct WorkAttempt {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkDetail {
     pub item: WorkItem,
     pub attempts: Vec<WorkAttempt>,
@@ -374,7 +375,7 @@ pub struct Recorded {
     pub work: Vec<QueuedWork>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkFilter {
     pub group: Option<String>,
     pub owner: Option<String>,
@@ -1423,6 +1424,8 @@ mod tests {
                 permission: "ask".into(),
                 external: false,
                 automation: None,
+                node: None,
+                token: None,
             },
             text: TEXT.into(),
             reply_to: None,

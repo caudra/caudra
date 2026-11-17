@@ -1018,6 +1018,8 @@ mod tests {
                     permission: "ask".into(),
                     external,
                     automation: None,
+                    node: None,
+                    token: None,
                 },
                 text: text.into(),
                 reply_to: None,

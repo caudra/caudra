@@ -56,6 +56,15 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Undoes schema 58.
+#[cfg(test)]
+macro_rules! mail_ingress_downgrade {
+    () => {
+        "DROP TABLE mail_idempotency; DROP TABLE mail_token_usage; DROP TABLE mail_tokens; \
+         ALTER TABLE messages DROP COLUMN sender_token; ALTER TABLE messages DROP COLUMN sender_node;"
+    };
+}
+
 #[cfg(test)]
 macro_rules! mail_downgrade {
     () => {
@@ -96,12 +105,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 57 to 52, for the tests here and in the modules below that
+/// Undoes schemas 58 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            mail_ingress_downgrade!(),
             mail_downgrade!(),
             prefixed_ids_downgrade!(),
             board_downgrade!(),
@@ -167,7 +177,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 57;
+const SCHEMA_VERSION: i64 = 58;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1141,6 +1151,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 57,
         sql: crate::mail::TABLES,
     },
+    Migration {
+        from: 57,
+        to: 58,
+        sql: crate::mail_ingress::TABLES,
+    },
 ];
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
@@ -1442,7 +1457,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1472,7 +1487,8 @@ fn full_schema() -> String {
         crate::script_runs::REPORTS_TABLE,
         crate::commit_origins::TABLE,
         crate::board::TABLES,
-        crate::mail::TABLES
+        crate::mail::TABLES,
+        crate::mail_ingress::TABLES
     )
 }
 
@@ -8547,17 +8563,25 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const MAIL_DOWNGRADE: &str = mail_downgrade!();
+    const MAIL_INGRESS_DOWNGRADE: &str = mail_ingress_downgrade!();
+    const MAIL_INGRESS_PREVIOUS_SCHEMA: i64 = 57;
+    const MAIL_DOWNGRADE: &str = concat!(mail_ingress_downgrade!(), mail_downgrade!());
     const MAIL_PREVIOUS_SCHEMA: i64 = 56;
-    const BOARD_DOWNGRADE: &str = concat!(mail_downgrade!(), board_downgrade!());
+    const BOARD_DOWNGRADE: &str = concat!(
+        mail_ingress_downgrade!(),
+        mail_downgrade!(),
+        board_downgrade!()
+    );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        mail_ingress_downgrade!(),
         mail_downgrade!(),
         board_downgrade!(),
         commit_origins_downgrade!()
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        mail_ingress_downgrade!(),
         mail_downgrade!(),
         board_downgrade!(),
         commit_origins_downgrade!(),
@@ -16445,6 +16469,57 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
     }
 
+    #[test]
+    fn mail_ingress_migration_adds_the_token_tables_and_keeps_messages() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(MAIL_INGRESS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO messages (sender_route, message_id, kind, sender_session, sender_name,
+                     sender_mode, sender_permission, external, text, created_ms)
+                 VALUES ('route', 'message', 'broadcast', 'session', 'name', 'build', 'ask', 1,
+                     'text', 1)",
+                [],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MAIL_INGRESS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let provenance: (Option<String>, Option<String>) = migrated
+            .connection
+            .query_row(
+                "SELECT sender_node, sender_token FROM messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(provenance, (None, None));
+        for query in [
+            "SELECT 1 FROM mail_tokens",
+            "SELECT 1 FROM mail_token_usage",
+            "SELECT 1 FROM mail_idempotency",
+        ] {
+            assert!(migrated.connection.prepare(query).is_ok());
+        }
+    }
+
     fn turn_request(cost_usd: Option<f64>) -> TurnTotals {
         TurnTotals {
             input_tokens: 10,
@@ -17456,6 +17531,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::mail_ingress::TABLES, "")
                     .replace(crate::mail::TABLES, "")
                     .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
@@ -17582,6 +17658,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::mail_ingress::TABLES, "")
                     .replace(crate::mail::TABLES, "")
                     .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")

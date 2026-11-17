@@ -123,6 +123,8 @@ const HELD_POLICY: &str = "Receiver policy requires local approval";
 const HELD_COHORT: &str = "Automatic delivery requires Ask permissions, matching Plan/Build mode, and the same canonical workspace";
 const HELD_BLOCKED: &str = "Receiver is blocked; local input must resume it";
 const HELD_EXTERNAL: &str = "Automatic delivery admits only sessions; a script's message needs approval or the inbound policy accept";
+pub const HELD_INGRESS: &str =
+    "The hub holds a machine's message for approval unless its ingress token accepts it";
 pub const HELD_REMOTE: &str = "Automatic delivery admits only sessions on this machine; a message from another machine needs approval or the inbound policy accept";
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
 pub const NEEDS_SERVE: &str =
@@ -479,6 +481,10 @@ pub struct HeldMessageSummary {
     pub reply_target: String,
     /// Sent by a script outside every session; its mode means nothing.
     pub external: bool,
+    /// The hub ingress token an external sender posted with.
+    pub token: Option<String>,
+    /// Held whatever the inbound policy, as the sender's ingress token asks.
+    pub external_hold: bool,
     pub workspace: Option<PathBuf>,
     pub mode: String,
     pub audience: PeerAudience,
@@ -673,11 +679,13 @@ struct Arrival {
     text: [u8; 32],
 }
 
-/// Holding the open lock file is what makes the name unique; dropping the
-/// claim releases it, as process exit or a crash does.
+/// Holding the open lock file is what makes the name unique on this
+/// machine; dropping the claim releases it, as process exit or a crash does.
+/// With a hub linked, the hub keeps the name unique, so a claim it vouches
+/// for holds no lock when none could be taken.
 struct HandleClaim {
     handle: String,
-    _lock: File,
+    _lock: Option<File>,
 }
 
 struct InboxItem {
@@ -757,6 +765,8 @@ impl InboxItem {
             sender_machine: self.origin.sender_machine.clone(),
             reply_target: self.origin.reply_target.clone(),
             external: self.origin.external,
+            token: self.delivery.sender.token.clone(),
+            external_hold: self.delivery.sender.external_hold,
             workspace: self.delivery.sender.canonical_cwd.clone(),
             mode: self.delivery.sender.mode.as_str().into(),
             audience: self.delivery.audience.clone(),
@@ -1129,6 +1139,13 @@ struct Sender {
     /// machine that reached it without the hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<SenderNode>,
+    /// The hub ingress token an external sender posted with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    /// The hub holds this external message for review even under the
+    /// inbound policy `accept`, as its ingress token asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_hold: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1164,6 +1181,8 @@ impl Sender {
             permission: permission_name(&self.permission_mode).into(),
             external: self.external,
             automation: self.automation.clone(),
+            node: self.node.as_ref().map(|node| node.id.clone()),
+            token: self.token.clone(),
         }
     }
 
@@ -1178,6 +1197,8 @@ impl Sender {
             external: sender.external,
             automation: sender.automation.clone(),
             node: None,
+            token: sender.token.clone(),
+            external_hold: false,
         })
     }
 }
@@ -1256,6 +1277,12 @@ impl Delivery {
                     && self.reply_sender.is_none()
                     && self.sender.handle.is_none()
                     && self.sender.automation.is_none()))
+            && (self.sender.external || (self.sender.token.is_none() && !self.sender.external_hold))
+            && self
+                .sender
+                .token
+                .as_deref()
+                .is_none_or(|token| token.len() <= MAX_LABEL_BYTES)
             && self.sender.automation.as_deref().is_none_or(is_valid_name)
     }
 }
@@ -1727,6 +1754,7 @@ impl PolicyHold {
 /// Why `inbound` holds what `sender` sent for review, if it does.
 fn policy_hold(inbound: &InboundPolicy, sender: &Sender, same_cohort: bool) -> Option<PolicyHold> {
     match inbound {
+        InboundPolicy::Accept if sender.external_hold => Some(PolicyHold::Script),
         InboundPolicy::Accept => None,
         InboundPolicy::Hold | InboundPolicy::Refuse => Some(PolicyHold::Policy),
         InboundPolicy::Auto if sender.external => Some(PolicyHold::Script),
@@ -2015,7 +2043,13 @@ impl PeerHost {
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
     pub async fn reserve_handle(&self, session: SessionId, handle: &str) -> Result<(), String> {
-        if let Some(claim) = self.0.claim(session, handle)? {
+        let refusal = match self.0.mail() {
+            Some((link, _)) => link.claim(session, parse_handle(handle)?).await.err(),
+            None => None,
+        };
+        if refusal.is_none()
+            && let Some(claim) = self.0.claim(session, handle)?
+        {
             lock(&self.0.reserved).insert(session, claim);
             return Ok(());
         }
@@ -2024,12 +2058,13 @@ impl PeerHost {
                 .into_iter()
                 .find(|peer| peer.handle.as_deref() == Some(handle))
         });
-        Err(match holder {
-            Some(peer) => format!(
+        Err(match (holder, refusal) {
+            (Some(peer), _) => format!(
                 "Messaging name {HANDLE_PREFIX}{handle} is in use by {:?} in {:?}",
                 peer.name, peer.cwd
             ),
-            None => handle_in_use(handle),
+            (None, Some(refusal)) => format!("{}; {refusal}", handle_in_use(handle)),
+            (None, None) => handle_in_use(handle),
         })
     }
 
@@ -3583,6 +3618,8 @@ impl SessionState {
             external: false,
             automation: origin.automation().map(str::to_owned),
             node: None,
+            token: None,
+            external_hold: false,
         }
     }
 
@@ -3623,6 +3660,7 @@ impl SessionState {
         )
         .map(|hold| match hold {
             PolicyHold::Cohort if !self.same_node(&delivery.sender) => HELD_REMOTE,
+            PolicyHold::Script if delivery.sender.external_hold => HELD_INGRESS,
             hold => hold.reason(),
         })
     }
@@ -4123,18 +4161,35 @@ impl HostInner {
             return Ok(Some(claim));
         }
         #[cfg(unix)]
-        {
-            Ok(self
-                .endpoint
-                .directory()
-                .lock_handle(&handle)?
-                .map(|lock| HandleClaim {
-                    handle,
-                    _lock: lock,
-                }))
-        }
+        let locked = self.endpoint.directory().lock_handle(&handle);
         #[cfg(not(unix))]
-        Err(UNAVAILABLE.into())
+        let locked: Result<Option<File>, String> = Err(UNAVAILABLE.into());
+        match locked {
+            Ok(lock) => Ok(lock.map(|lock| HandleClaim {
+                handle,
+                _lock: Some(lock),
+            })),
+            Err(error) if self.mail().is_some() => {
+                tracing::debug!(%error, handle, "messaging name not locked; the hub keeps it unique");
+                Ok(self.unclaimed_here(&handle).then_some(HandleClaim {
+                    handle,
+                    _lock: None,
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether no session of this host holds or reserved `handle`.
+    fn unclaimed_here(&self, handle: &str) -> bool {
+        let reserved = lock(&self.reserved)
+            .values()
+            .any(|claim| claim.handle == handle);
+        !reserved
+            && !lock(&self.sessions)
+                .values()
+                .filter_map(Weak::upgrade)
+                .any(|session| lock(&session.state).claimed_handle().as_deref() == Some(handle))
     }
 
     /// The sessions that take messages, as the hub's directory lists them.
@@ -4371,15 +4426,15 @@ mod tests {
     use crate::native::WirePeerCommand;
 
     use super::history::MessageHistory;
-    use super::hub::LOOPBACK_NODE;
+    use super::hub::{ALIAS_HELD, LOOPBACK_LABEL, LOOPBACK_NODE};
     use super::mail::{MailFuture, MailLink};
     use super::script::tests::script;
     use super::unix::MAX_SHOWN_PEERS;
     use super::{
-        AMBIGUOUS_HANDLE, AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOSED, DIRECT_PUBLICATION,
-        DUPLICATE, DedupEntry, Delivery, FULL, HANDLE_PREFIX, HELD_BLOCKED, HELD_COHORT,
-        HELD_POLICY, HELD_REMOTE, HISTORY_HELD, HandleClaim, HistoryChannel, INVALID_HANDLE,
-        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
+        AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOSED, DIRECT_PUBLICATION, DUPLICATE,
+        DedupEntry, Delivery, FULL, HANDLE_PREFIX, HELD_BLOCKED, HELD_COHORT, HELD_EXTERNAL,
+        HELD_INGRESS, HELD_POLICY, HELD_REMOTE, HISTORY_HELD, HandleClaim, HistoryChannel,
+        INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
         MAX_HISTORY_PAGE, MAX_LABEL_BYTES, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES,
         MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel,
         MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB,
@@ -4401,6 +4456,7 @@ mod tests {
 
     const TEXT: &str = "/compact !not-a-command @not-an-attachment";
     const OTHER_TEXT: &str = "A separate request with its own text";
+    const INGRESS_TOKEN: &str = "mtk_brisk-calm-otter";
     const REPLY_TEXT: &str = "A reply to the original request";
     const QUEUED: &str = "queued";
     const HELD: &str = "held";
@@ -4538,6 +4594,8 @@ mod tests {
                 external: false,
                 automation: None,
                 node: None,
+                token: None,
+                external_hold: false,
             },
         }
     }
@@ -6665,7 +6723,7 @@ mod tests {
                     .reserve_handle(SessionId::generate(), HANDLE)
                     .await
                     .unwrap_err(),
-                handle_in_use(HANDLE)
+                format!("{}; {ALIAS_HELD} {LOOPBACK_LABEL}", handle_in_use(HANDLE))
             );
             let holder = named(&first, descriptor.clone(), HANDLE);
             holder.claim_handle().unwrap();
@@ -6720,7 +6778,7 @@ mod tests {
     }
 
     #[test]
-    fn names_advertised_twice_are_ambiguous() {
+    fn names_advertised_twice_reach_only_the_holder_the_hub_granted() {
         smol::block_on(async {
             let (directory, host, sender) = fixture(InboundPolicy::Auto);
             let receivers: Vec<_> = (0..2)
@@ -6730,27 +6788,53 @@ mod tests {
                         .unwrap();
                     lock(&receiver.0.state).claim = Some(HandleClaim {
                         handle: HANDLE.into(),
-                        _lock: tempfile().unwrap(),
+                        _lock: Some(tempfile().unwrap()),
                     });
                     receiver
                 })
                 .collect();
-            assert_eq!(
-                sender
-                    .send_named(&format!("{HANDLE_PREFIX}{HANDLE}"), TEXT, None, REQUEST_ID)
-                    .await
-                    .unwrap_err(),
-                AMBIGUOUS_HANDLE
-            );
-            assert!(receivers.iter().all(|receiver| receiver.claim().is_none()));
+            let sent = sender
+                .send_named(&format!("{HANDLE_PREFIX}{HANDLE}"), TEXT, None, REQUEST_ID)
+                .await
+                .unwrap();
+            assert_eq!(sent.status, QUEUED);
+            let claims: Vec<_> = receivers.iter().filter_map(PeerSession::claim).collect();
+            assert_eq!(claims.len(), 1);
             let listed = sender.list_named().await.unwrap();
             assert_eq!(listed.len(), receivers.len());
-            assert!(
-                listed
-                    .iter()
-                    .all(|peer| valid_name(&peer.target, PEER_WORDS) && peer.handle.is_none())
-            );
+            let holders: Vec<_> = listed.iter().filter(|peer| peer.handle.is_some()).collect();
+            assert_eq!(holders.len(), 1);
+            assert_eq!(holders[0].target, handle_address(HANDLE));
         });
+    }
+
+    #[test_case(InboundPolicy::Accept, false, None; "accept_admits_what_its_token_accepts")]
+    #[test_case(InboundPolicy::Accept, true, Some(HELD_INGRESS); "accept_still_holds_what_its_token_holds")]
+    #[test_case(InboundPolicy::Auto, false, Some(HELD_EXTERNAL); "auto_holds_every_machine")]
+    #[test_case(InboundPolicy::Auto, true, Some(HELD_INGRESS); "auto_names_the_token_hold")]
+    #[test_case(InboundPolicy::Hold, false, Some(HELD_POLICY); "hold_holds_whatever_the_token")]
+    fn ingress_mail_waits_for_review_unless_token_and_recipient_both_accept(
+        inbound: InboundPolicy,
+        external_hold: bool,
+        reason: Option<&str>,
+    ) {
+        let (_directory, _host, session) = fixture(inbound);
+        let mut delivery = delivery(&session);
+        delivery.sender.external = true;
+        delivery.sender.token = Some(INGRESS_TOKEN.into());
+        delivery.sender.external_hold = external_hold;
+        session
+            .0
+            .receive(delivery, Instant::now(), wall_ms())
+            .unwrap();
+        let held = session.held();
+        assert_eq!(held.first().map(|held| held.reason.as_str()), reason);
+        let summaries = session.inbox_snapshot().unwrap().messages;
+        assert_eq!(summaries.len(), held.len());
+        for summary in summaries {
+            assert_eq!(summary.token.as_deref(), Some(INGRESS_TOKEN));
+            assert_eq!(summary.external_hold, external_hold);
+        }
     }
 
     #[test]
@@ -8646,6 +8730,14 @@ mod tests {
 
         fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
             Box::pin(async {})
+        }
+
+        fn claim(
+            &self,
+            _session: SessionId,
+            _handle: String,
+        ) -> MailFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
 
         fn reads_roster(&self) -> bool {

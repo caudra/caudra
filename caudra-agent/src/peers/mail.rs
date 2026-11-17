@@ -1,6 +1,7 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":1,"type":...}`, the node's client that sends through
-//! it, and the [`MailLink`] a [`PeerHost`] sends through.
+//! frames tagged `{"v":2,"type":...}`, the node's client that sends through
+//! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
+//! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -12,6 +13,10 @@ use std::time::Duration;
 
 use async_io::Timer;
 use caudra_storage::id::SessionId;
+use caudra_storage::messages::{
+    DeliveryRecord, GroupChange, GroupPolicy, StoredMessage, WorkDetail, WorkFilter, WorkGroup,
+    WorkItem,
+};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
@@ -20,11 +25,11 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::{
-    Delivery, PeerHost, PeerInfo, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
-    SendReceipt, WeakPeerHost, lock,
+    Delivery, PeerHost, PeerInfo, PublishReceipt, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    STATUS_UNKNOWN, SendReceipt, WeakPeerHost, lock,
 };
 
-pub const MAIL_VERSION: u64 = 1;
+pub const MAIL_VERSION: u64 = 2;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -32,6 +37,7 @@ pub const MAIL_BACKLOG: usize = 64;
 /// Longer than the hub's own forward deadline, so its answer arrives first.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(5);
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
 const LENGTH_BYTES: usize = 4;
 const VERSION_KEY: &str = "v";
 pub const HUB_LOST: &str = "The link to the messaging hub closed";
@@ -92,6 +98,169 @@ pub enum MailFrame {
         id: u64,
         receipt: SendReceipt,
     },
+    /// Asks the hub for `handle` on behalf of `session`, before the session
+    /// lists it.
+    Claim {
+        id: u64,
+        session: SessionId,
+        handle: String,
+    },
+    /// The hub granted the claim `id`, unless `refusal` says why not.
+    Claimed {
+        id: u64,
+        refusal: Option<String>,
+    },
+    /// A command of a client outside every session.
+    Command {
+        id: u64,
+        command: Box<MailCommand>,
+    },
+    Answer {
+        id: u64,
+        answer: Box<CommandAnswer>,
+    },
+}
+
+/// What a client outside every session asks the hub. The hub records and
+/// sends a message as the external sender `from` names, attesting the
+/// machine itself; the client supplies no provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MailCommand {
+    /// Sends `text` to the session holding the messaging name `to`.
+    Send {
+        from: String,
+        to: String,
+        text: String,
+    },
+    Publish {
+        from: String,
+        topic: String,
+        text: String,
+    },
+    /// The newest `limit` messages on `channel`, newest first.
+    Log {
+        channel: LogChannel,
+        limit: u32,
+    },
+    Groups,
+    Group {
+        name: String,
+    },
+    CreateGroup {
+        name: String,
+        patterns: Vec<String>,
+        policy: GroupPolicy,
+    },
+    ChangeGroup {
+        name: String,
+        change: GroupChange,
+    },
+    DeleteGroup {
+        name: String,
+    },
+    /// Work items `filter` selects, newest first, older than the item `before` names.
+    Work {
+        filter: WorkFilter,
+        before: Option<String>,
+        limit: u32,
+    },
+    WorkDetail {
+        work: String,
+    },
+    RetryWork {
+        work: String,
+    },
+    HoldWork {
+        work: String,
+    },
+    CancelWork {
+        work: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "channel", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LogChannel {
+    All,
+    Broadcast,
+    /// Every stored topic the pattern matches.
+    Topics {
+        pattern: String,
+    },
+    /// Direct messages to or from whoever held the messaging name.
+    With {
+        handle: String,
+    },
+}
+
+/// A stored message with what became of it for each recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub message: StoredMessage,
+    pub deliveries: Vec<DeliveryRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommandAnswer {
+    Receipt {
+        receipt: PublishReceipt,
+    },
+    /// Newest first; the oldest entries are cut to fit a frame.
+    Log {
+        entries: Vec<LogEntry>,
+    },
+    Groups {
+        groups: Vec<WorkGroup>,
+    },
+    Group {
+        group: WorkGroup,
+    },
+    Deleted,
+    /// Newest first; the oldest items are cut to fit a frame.
+    Work {
+        items: Vec<WorkItem>,
+    },
+    WorkDetail {
+        detail: WorkDetail,
+    },
+    WorkItem {
+        item: WorkItem,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+impl CommandAnswer {
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self::Refused {
+            reason: reason.into(),
+        }
+    }
+
+    /// Cuts the oldest log entries or work items until the answer to call
+    /// `id` fits one frame.
+    pub(super) fn fit(&mut self, id: u64) {
+        match self {
+            Self::Log { entries } => fit_list(entries, |entries| MailFrame::Answer {
+                id,
+                answer: Box::new(Self::Log { entries }),
+            }),
+            Self::Work { items } => fit_list(items, |items| MailFrame::Answer {
+                id,
+                answer: Box::new(Self::Work { items }),
+            }),
+            Self::Receipt { .. }
+            | Self::Groups { .. }
+            | Self::Group { .. }
+            | Self::Deleted
+            | Self::WorkDetail { .. }
+            | Self::WorkItem { .. }
+            | Self::Refused { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -121,6 +290,8 @@ pub trait MailLink: Send + Sync {
     fn send(&self, target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt>;
     /// Replaces this instance's roster at the hub.
     fn roster(&self, peers: Vec<PeerInfo>) -> MailFuture<'_, ()>;
+    /// Asks the hub to grant `handle` to `session` alone, answering why not.
+    fn claim(&self, session: SessionId, handle: String) -> MailFuture<'_, Result<(), String>>;
     /// Whether the hub reads this instance's roster itself whenever it needs
     /// it, so the host never pushes one.
     fn reads_roster(&self) -> bool {
@@ -202,9 +373,15 @@ pub(super) fn fit_peers(peers: &mut Vec<PeerInfo>, frame: impl Fn(Vec<PeerInfo>)
             status.without_subagents();
         }
     }
-    let lengths: Vec<usize> = (0..=peers.len()).collect();
-    let fitting = lengths.partition_point(|&length| fits(&peers[..length]));
-    peers.truncate(fitting.saturating_sub(1));
+    fit_list(peers, frame);
+}
+
+/// Cuts the tail of `items` until the frame `frame` makes of them fits.
+pub(super) fn fit_list<T: Clone>(items: &mut Vec<T>, frame: impl Fn(Vec<T>) -> MailFrame) {
+    let fits = |items: &[T]| encode(&frame(items.to_vec())).is_ok();
+    let lengths: Vec<usize> = (0..=items.len()).collect();
+    let fitting = lengths.partition_point(|&length| fits(&items[..length]));
+    items.truncate(fitting.saturating_sub(1));
 }
 
 async fn within<T>(deadline: Duration, answer: impl Future<Output = Option<T>>) -> Option<T> {
@@ -220,6 +397,8 @@ struct Calls {
     next: AtomicU64,
     lists: Mutex<HashMap<u64, flume::Sender<Vec<PeerInfo>>>>,
     sends: Mutex<HashMap<u64, flume::Sender<SendReceipt>>>,
+    claims: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
+    commands: Mutex<HashMap<u64, flume::Sender<CommandAnswer>>>,
 }
 
 impl Calls {
@@ -304,6 +483,8 @@ async fn read(
         match frame {
             MailFrame::Peers { id, peers } => Calls::answer(&calls.lists, id, peers),
             MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
+            MailFrame::Claimed { id, refusal } => Calls::answer(&calls.claims, id, refusal),
+            MailFrame::Answer { id, answer } => Calls::answer(&calls.commands, id, *answer),
             MailFrame::Deliver { id, delivery } => {
                 let receipt = match host.upgrade() {
                     Some(host) => host.receive_mail(*delivery),
@@ -329,7 +510,9 @@ async fn read(
             | MailFrame::Roster { .. }
             | MailFrame::List { .. }
             | MailFrame::Send { .. }
-            | MailFrame::Receipt { .. } => {
+            | MailFrame::Receipt { .. }
+            | MailFrame::Claim { .. }
+            | MailFrame::Command { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
                 break;
             }
@@ -337,6 +520,8 @@ async fn read(
     }
     lock(&calls.lists).clear();
     lock(&calls.sends).clear();
+    lock(&calls.claims).clear();
+    lock(&calls.commands).clear();
     if let (Some(host), Some(client)) = (host.upgrade(), client.upgrade()) {
         let link: Arc<dyn MailLink> = client;
         host.detach_mail(&link);
@@ -392,8 +577,52 @@ impl MailLink for MailClient {
         })
     }
 
+    fn claim(&self, session: SessionId, handle: String) -> MailFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let (id, answer) = self.calls.open(&self.calls.claims);
+            let frame = MailFrame::Claim {
+                id,
+                session,
+                handle,
+            };
+            if self.outbound.send_async(frame).await.is_err() {
+                lock(&self.calls.claims).remove(&id);
+                return Err(HUB_LOST.into());
+            }
+            let refusal = within(CLAIM_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            lock(&self.calls.claims).remove(&id);
+            match refusal {
+                Some(None) => Ok(()),
+                Some(Some(refusal)) => Err(refusal),
+                None => Err(HUB_SILENT.into()),
+            }
+        })
+    }
+
     fn reads_roster(&self) -> bool {
         self.reads_roster
+    }
+}
+
+impl MailClient {
+    /// Runs `command` at the hub as a client outside every session would.
+    pub async fn command(&self, command: MailCommand) -> CommandAnswer {
+        let (id, answer) = self.calls.open(&self.calls.commands);
+        if self
+            .outbound
+            .send_async(MailFrame::Command {
+                id,
+                command: Box::new(command),
+            })
+            .await
+            .is_err()
+        {
+            lock(&self.calls.commands).remove(&id);
+            return CommandAnswer::refused(HUB_LOST);
+        }
+        let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+        lock(&self.calls.commands).remove(&id);
+        answer.unwrap_or_else(|| CommandAnswer::refused(HUB_SILENT))
     }
 }
 
@@ -402,7 +631,10 @@ mod tests {
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
-    use super::{MAX_MAIL_FRAME, MailError, MailFrame, decode, encode, read_frame};
+    use super::{
+        LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame, decode,
+        encode, read_frame,
+    };
     use crate::peers::{STATUS_QUEUED, SendReceipt};
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
@@ -418,6 +650,8 @@ mod tests {
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
     #[test_case(sent(); "sent")]
+    #[test_case(MailFrame::Claimed { id: 4, refusal: None }; "claimed")]
+    #[test_case(MailFrame::Command { id: 5, command: Box::new(MailCommand::Log { channel: LogChannel::Topics { pattern: "ci.*".into() }, limit: 20 }) }; "command")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
         let bytes = encode(&frame).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();
@@ -431,7 +665,10 @@ mod tests {
     fn a_frame_carries_its_version_and_type() {
         let bytes = encode(&MailFrame::List { id: 3 }).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes[4..]).unwrap();
-        assert_eq!(body, serde_json::json!({"v": 1, "type": "list", "id": 3}));
+        assert_eq!(
+            body,
+            serde_json::json!({"v": MAIL_VERSION, "type": "list", "id": 3})
+        );
     }
 
     #[test]
@@ -449,13 +686,15 @@ mod tests {
     }
 
     #[test_case(r#"{"type":"list","id":3}"#; "missing_version")]
-    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":1,"type":"list","id":3}"#; "older_version")]
+    #[test_case(r#"{"v":3,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":1,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":1,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":2,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":2,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":2,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(

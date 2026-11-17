@@ -29,7 +29,8 @@ const PENDING: &str = "pending";
 /// Every message column of `messages m`, in the order [`stored_message`] reads them.
 const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.topic, \
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
-    m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation";
+    m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation, \
+    m.sender_node, m.sender_token";
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
 /// may match more topics than SQLite allows parameters.
 const TOPICS_FILTER: &str = "m.kind = 'topic' AND m.topic IN (SELECT value FROM json_each(?3))";
@@ -128,7 +129,8 @@ pub enum MessageLogError {
     Random(getrandom::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageAudience {
     Direct,
     Topic(String),
@@ -153,7 +155,7 @@ impl MessageAudience {
 }
 
 /// The sender as its recipients judged it when the message arrived.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageSender {
     /// Unique to one live registration, so it keys a message with its id.
     pub route: String,
@@ -169,9 +171,15 @@ pub struct MessageSender {
     pub external: bool,
     /// The automation that sent the message on its session's behalf.
     pub automation: Option<String>,
+    /// The machine the hub attests the sender is on, by node id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The ingress token a machine outside every session posted it with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMessage {
     pub message_id: String,
     pub audience: MessageAudience,
@@ -181,7 +189,7 @@ pub struct NewMessage {
     pub created_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub seq: i64,
     pub message: NewMessage,
@@ -209,7 +217,8 @@ pub struct Retention {
 }
 
 /// Which messages a history read returns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HistoryChannel {
     /// Messages on any of these exact topics.
     Topics(Vec<String>),
@@ -248,7 +257,7 @@ pub struct ChannelSummary {
 }
 
 /// What became of a message for one recipient.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
     pub seq: i64,
     pub recipient_session: String,
@@ -320,8 +329,8 @@ impl MessageLog {
         let inserted = transaction.execute(
             "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
                 sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
-                text, reply_to, created_ms, sender_automation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                text, reply_to, created_ms, sender_automation, sender_node, sender_token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT (sender_route, message_id) DO NOTHING",
             params![
                 sender.route,
@@ -339,6 +348,8 @@ impl MessageLog {
                 message.reply_to,
                 created,
                 sender.automation,
+                sender.node,
+                sender.token,
             ],
         )?;
         let seq: i64 = transaction.query_row(
@@ -699,6 +710,8 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
                 permission: row.get(10)?,
                 external: row.get(11)?,
                 automation: row.get(15)?,
+                node: row.get(16)?,
+                token: row.get(17)?,
             },
             text: row.get(12)?,
             reply_to: row.get(13)?,
@@ -797,6 +810,8 @@ mod tests {
                 permission: "ask".into(),
                 external: false,
                 automation: None,
+                node: None,
+                token: None,
             },
             text: TEXT.into(),
             reply_to: None,

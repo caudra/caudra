@@ -1044,6 +1044,8 @@ mod tests {
                         permission: "ask".into(),
                         external: false,
                         automation: None,
+                        node: None,
+                        token: None,
                     },
                     text: STATE_VALUE.into(),
                     reply_to: None,
