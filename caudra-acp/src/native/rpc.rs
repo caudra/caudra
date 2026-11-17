@@ -21,6 +21,7 @@ use caudra_agent::native::{
 use caudra_agent::permissions::{
     ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
 };
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
@@ -350,13 +351,13 @@ pub enum WireOperation {
         message: Option<MessageId>,
     },
     Revert {
-        item_id: ItemId,
+        at: HistoryAnchor,
         mode: WireRestoreMode,
     },
     Unrevert,
-    /// Forks the session into one the host runs.
+    /// Forks the session into one the host runs, whole or as far as `at` reaches.
     Fork {
-        item_id: Option<MessageId>,
+        at: Option<HistoryAnchor>,
     },
     /// Starts the plan `target` names in a fresh session the host runs, as a tab's Clear and
     /// implement does in process. The session keeps running.
@@ -1432,6 +1433,7 @@ pub enum WireInvalid {
     RewindBusy,
     RewindEnded,
     RewindUnstored,
+    RewindUnknownAnchor { message: String },
 }
 
 impl WireInvalid {
@@ -1456,6 +1458,9 @@ impl WireInvalid {
             ControlError::Rewind(RewindError::Busy) => Self::RewindBusy,
             ControlError::Rewind(RewindError::Ended) => Self::RewindEnded,
             ControlError::Rewind(RewindError::Unstored) => Self::RewindUnstored,
+            ControlError::Rewind(RewindError::UnknownAnchor(error)) => Self::RewindUnknownAnchor {
+                message: error.to_string(),
+            },
             _ => return None,
         })
     }

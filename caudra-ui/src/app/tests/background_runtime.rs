@@ -2345,7 +2345,9 @@ fn a_fork_at_an_item_the_session_ran_carries_it() {
     smol::block_on(bounded(async {
         let (mut app, _handles, _tab, held) = after_one_turn().await;
         let reply = held.last().expect(HOST_TURN_UNREAD).id;
-        let forked = app.control_fork(Some(reply), None).expect(HOST_TURN_UNREAD);
+        let forked = app
+            .control_fork(Some(reply.into()), None)
+            .expect(HOST_TURN_UNREAD);
         assert_eq!(
             forked.session.messages().last().map(|item| item.id),
             Some(reply)

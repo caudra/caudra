@@ -117,7 +117,7 @@ A session can go back to before one of its prompts, named by the `messageId` its
 | --- | --- |
 | `_caudra/session/rewind` | Takes `sessionId` and `messageId`. Moves the conversation of a session this connection has open back to before that prompt, as a [conversation revert](/docs/sessions/#conversation-revert) in the TUI does, and answers `{"prompt": […]}`, the prompt as content blocks for the client to edit and send again. Text, images, and PDFs come back as they were sent, each PDF read back from the media store. A line that only mentions a file in the session's directory comes back as a `resource_link` to that file. A linked PDF comes back as the link and the PDF, and sending both again attaches the file once |
 | `_caudra/session/retry` | Takes `sessionId`, and optionally `prompt` and `_meta`. Rewinds to before the last prompt you wrote and runs it again, or runs `prompt` in its place. `_meta` takes what a `session/prompt` takes, so `_meta.caudra.messageId` names the new message. Caudra answers it as it answers `session/prompt`, when the new turn ends |
-| `_caudra/session/fork` | Takes the `session/fork` params and `messageId`. Forks the stored session as `session/fork` does, and answers as it does, but the new session stops before that prompt, as [**Fork here**](/docs/sessions/#fork-boundaries) on a prompt does in the TUI |
+| `_caudra/session/fork` | Takes the `session/fork` params and either `messageId` or `at`. Forks the stored session as `session/fork` does, and answers as it does, but the new session stops before that prompt, as [**Fork here**](/docs/sessions/#fork-boundaries) on a prompt does in the TUI. With `at`, the new session holds what a [revert at that anchor](#revert-at-an-anchor) keeps |
 
 A rewind leaves the files as they are. The messages after the prompt stay stored, as they do after a conversation revert. Before the rewind answers, every connection attached to the session gets `_caudra/session/rewound` with its `sessionId` and `messageId`, and should drop that prompt and what came after it from its view. Then every connection gets a [boundary](#shared-native-queues-and-boundaries), the one that sent the rewind included, and loads the session again to see the rewound conversation. A rewind while a turn runs, or while a permission prompt or a question waits for an answer, fails with `invalid_request`, and so does one while another session in the same directory runs a turn. A `messageId` that names no prompt of the conversation fails with `invalid_params`, for a rewind and a fork alike.
 
@@ -208,7 +208,7 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/automation/control` | `request: {action, ...}` from the automation table below | `{kind, detail?}`, with `kind` such as `automations`, `validation`, `automation`, `detail`, `state`, `firings`, or `controls` |
 | `_caudra/goal/control` | `request: {action: "set", condition}`, `{action: "clear"}`, or `{action: "setContinuationLimit", limit}` | Set returns `{status: "started", runId}`, `{status: "pending"}`, or `{status: "refused", reason, detail}`. Clear returns `{cleared}`, the previous condition or `null`. Setting the limit returns `{}` |
 | `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `{action: "stop"}` | `{engaged, goal}`, where `goal` is a goal-admission result or `null` |
-| `_caudra/session/revert` | `itemId`, `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert. A refusal is `{status: "refused", reason, detail}`, as [Revert and unrevert](#revert-and-unrevert) describes |
+| `_caudra/session/revert` | `itemId` or [`at`](#revert-at-an-anchor), `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert. A refusal is `{status: "refused", reason, detail}`, as [Revert and unrevert](#revert-and-unrevert) describes |
 | `_caudra/session/unrevert` | None | The same status shape as revert |
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation. A running task takes the change at its next request, and a stopped task keeps it for its next continuation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
@@ -256,10 +256,33 @@ A turn that starts after the preview drops it, and the next confirm is refused w
 A refusal leaves the conversation where it was, and only an `unsettled` one can have changed files. `detail` explains the refusal in words, or is `null`. `reason` is one of:
 
 - `busy`: a turn runs, a permission prompt or a question waits for an answer, or a cancel is still stopping a turn. So does another session in the same directory that runs a turn or is starting.
-- `target`: the conversation cannot go back to `itemId`.
+- `target`: the conversation cannot go back to `itemId` or `at`.
 - `files`: the file half changed nothing, for example because of a conflict or missing records.
 - `unsettled`: a file operation stopped part way. The session keeps the revert pending, and `_caudra/session/unrevert` puts back what it changed.
 - `history`: Caudra could not read the stored conversation.
+
+#### Revert at an anchor
+
+A client with [structured output](#structured-output-experimental) finds `session/revertAt` in a session's features when that session offers `session/revert`. Such a session takes `at` in place of `itemId` on `_caudra/session/revert`, and in place of `messageId` on `_caudra/session/fork`. Passing both, or neither, fails with `invalid_params`. `at` names a row of the conversation by the ids a load replays, in one of these shapes:
+
+| `at` | Keeps |
+| --- | --- |
+| `{"messageId", "role": "user"}` | What came before that prompt, as a rewind does. A fork drafts the prompt |
+| `{"messageId", "role": "agent"}` | The reply up to its last text. Tool calls the reply made after that text are dropped |
+| `{"messageId", "role": "thought", "part"}` | The reply up to the end of its thinking run `part`, the `<n>` in the run's `<message id>:thought:<n>` |
+| `{"toolCallId"}` | The reply up to that tool call and its result, along with the results of the calls made beside it. The call must have its own result, and so must every call made beside it |
+
+`role` takes `part` only when it is `thought`, and a message never goes with `toolCallId`. Any other shape fails with `invalid_params`. An anchor resolves only among the rows a load replays, the conversation as it stands now.
+
+A revert is refused with reason `target`, and a fork fails with `invalid_params`, when the conversation has nothing to go back to at the anchor:
+
+- No row of the conversation has that `messageId` and `role`, or the message has no thinking run `part`.
+- No call has that `toolCallId`, or more than one call has it.
+- The call, or a call made beside it, has no result yet.
+
+When Caudra cannot read the stored conversation, a revert is refused with reason `history`, and a fork fails with `internal_error`.
+
+Such a session also carries `_meta.caudra.pendingRevert` on its new, load, resume, and fork responses: `true` while a revert waits that `_caudra/session/unrevert` can undo, and `false` otherwise. Each time that changes, every connection attached to the session with structured output gets `_caudra/session/revertPending` with `sessionId` and `pending`. A revert or a rewind sets it. An unrevert clears it, and so does a prompt that starts a new turn. A revert or unrevert that fails to save leaves it as it was.
 
 ### Shared native queues and boundaries
 
@@ -480,6 +503,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
 | `workflow`, `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
 | `session/revert`, `session/unrevert` | Conversation and file restore controls |
+| `session/revertAt` | `at` on `_caudra/session/revert` and `_caudra/session/fork`, `_meta.caudra.pendingRevert`, and `_caudra/session/revertPending`, as [Revert at an anchor](#revert-at-an-anchor) describes. Only clients with structured output see it |
 | `session/liveSwitch`, `session/retryNow` | Change the active conversation's model or thinking, or wake its retry delay |
 | `session/compact` | `/compact` through the session's supported compaction path |
 | `session/cancel` | Run-fenced cancellation through `_caudra/session/cancel` |

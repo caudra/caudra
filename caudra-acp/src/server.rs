@@ -16,6 +16,7 @@ use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::remote_project_context::RemoteProjectContext;
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::ModelChoice;
 use caudra_agent::session::control::{
@@ -337,6 +338,11 @@ impl Connection {
 
     pub(crate) fn keeps_task_queues(&self) -> bool {
         self.client.as_ref().is_some_and(|client| client.task_queue)
+    }
+
+    /// What the client said on `initialize`, or nothing before it did.
+    pub(crate) fn profile(&self) -> ClientProfile {
+        self.client.clone().unwrap_or_default()
     }
 }
 
@@ -1106,6 +1112,14 @@ fn announce_when_ready(mcp: McpHandle, session: SessionId, events: WeakSender<In
 }
 
 impl Server {
+    /// What `connection`'s client said on `initialize`.
+    pub(crate) fn client_profile(&self, connection: ConnectionId) -> ClientProfile {
+        self.connections
+            .get(&connection)
+            .map(Connection::profile)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn new(
         params: AcpParams,
         storage: StateDir,
@@ -1552,18 +1566,19 @@ impl Server {
             return Err(failure.refusal());
         }
         let request = ForkSessionRequest::new(sid.clone(), cwd);
+        let at = before.map(|message| HistoryAnchor::Prompt { message });
         match self.sessions.get(&sid) {
             None => Ok(StartRequest::Fork {
                 source,
                 request,
-                before,
+                at,
             }),
             Some(SessionSlot::Active(state)) => Ok(StartRequest::LiveFork(Box::new(LiveFork {
                 source: sid,
                 model: state.model.clone(),
                 cwd: state.cwd.clone(),
                 request,
-                before,
+                at,
             }))),
             Some(SessionSlot::Stopping { .. }) => Err(still_stopping(&sid)),
             Some(SessionSlot::Starting { .. } | SessionSlot::Closing { .. }) => {

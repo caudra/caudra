@@ -15,12 +15,13 @@ use agent_client_protocol_schema::v1::{
     SetSessionModeResponse,
 };
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
     ModeModel, ModeSelected, QueueRequest, SessionCommand, SessionModel,
 };
 use caudra_agent::types::Answerer;
 use caudra_providers::ThinkingConfig;
-use caudra_storage::id::{MessageId, SessionRef};
+use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::{StoredMode, mark_opened};
 use flume::{Sender, WeakSender};
 use serde::{Deserialize, Serialize};
@@ -558,7 +559,7 @@ impl Server {
                     return;
                 };
                 let plan_choice = connection.makes_plan_choice();
-                let task_queue = connection.keeps_task_queues();
+                let client = connection.profile();
                 let connection = &connection.outbound;
                 let result = match how {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
@@ -568,7 +569,7 @@ impl Server {
                     Reopen::Resume => state.outbound.join_served(connection).map(|unsent| {
                         cancel_unsent(state, &unsent);
                         let mut response =
-                            resume_for(leaves_notice)(state, self.model_specs.get(), task_queue);
+                            resume_for(leaves_notice)(state, self.model_specs.get(), &client);
                         if plan_choice {
                             hand_over_in_force(state, &mut response);
                         }
@@ -719,7 +720,7 @@ impl Server {
             return;
         };
         let plan_choice = current.makes_plan_choice();
-        let task_queue = current.keeps_task_queues();
+        let client = current.profile();
         let queued = mem::take(&mut replaying.queued);
         drop(reserved);
         let result = match self.sessions.get_mut(&session) {
@@ -729,7 +730,7 @@ impl Server {
                 result.and_then(|ReplaySnapshot { updates, through }| {
                     let unsent = reading.attach(&connection, &session, updates, through)?;
                     cancel_unsent(state, &unsent);
-                    let mut response = load_response(state, self.model_specs.get(), task_queue);
+                    let mut response = load_response(state, self.model_specs.get(), &client);
                     if plan_choice {
                         hand_over_in_force(state, &mut response);
                     }
@@ -794,9 +795,9 @@ impl Server {
 
     /// A session this process runs forks through its runtime, as it holds
     /// its conversation, with its live permission mode; a stored one carries
-    /// the mode it saved. One `before` a prompt keeps only what came before
-    /// it. Either starts as a new session in the request's directory would.
-    pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, before: Option<MessageId>) {
+    /// the mode it saved. One `at` an anchor keeps only as much as a revert there would.
+    /// Either starts as a new session in the request's directory would.
+    pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, at: Option<HistoryAnchor>) {
         let request: ForkSessionRequest = match parse_params(&raw) {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
@@ -805,7 +806,7 @@ impl Server {
             return self.respond(caller, Err(error));
         }
         if self.serves_tabs() {
-            return self.fork_tab(caller, request, before);
+            return self.fork_tab(caller, request, at);
         }
         let fork = SessionRef::generate();
         if let Err(error) = check_additional_directories(
@@ -831,12 +832,12 @@ impl Server {
                 model: state.model.clone(),
                 cwd: state.cwd.clone(),
                 request,
-                before,
+                at,
             })),
             Ok(Target::Stored(source)) => StartRequest::Fork {
                 source,
                 request,
-                before,
+                at,
             },
             Err(error) => return self.respond(caller, Err(error)),
         };
@@ -854,8 +855,8 @@ impl Server {
         let served = match self.ownership {
             SessionOwnership::Spawned => None,
             SessionOwnership::Tabs(_) => {
-                let task_queue = self.keeps_task_queues(caller.connection);
-                match self.list_served(&request, task_queue) {
+                let client = self.client_profile(caller.connection);
+                match self.list_served(&request, &client) {
                     Ok(served) => Some(served),
                     Err(error) => return self.respond(caller, Err(error)),
                 }

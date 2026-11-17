@@ -3,13 +3,14 @@ use std::sync::Arc;
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, ForkSessionResponse, SessionId,
 };
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{ForkInto, ForkedSession, SessionCommand};
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use flume::Sender;
 use serde_json::{Value, json};
 
+use crate::asks::ClientProfile;
 use crate::errors::{control_error, invalid_params, invalid_request, unknown_session};
 use crate::methods;
 use crate::outbound::{Caller, Outbound};
@@ -30,7 +31,7 @@ pub(crate) type OwnerFork<T> = Result<(T, Value), AcpError>;
 /// session it starts, answered on `reply`.
 pub(crate) struct WriteFork {
     pub(crate) source: SessionId,
-    pub(crate) before: Option<MessageId>,
+    pub(crate) at: Option<HistoryAnchor>,
     pub(crate) into: ForkInto,
     pub(crate) reply: Sender<Result<(), AcpError>>,
 }
@@ -41,7 +42,7 @@ impl Server {
     pub(crate) fn write_fork(&self, write: WriteFork) {
         let WriteFork {
             source,
-            before,
+            at,
             into,
             reply,
         } = write;
@@ -50,7 +51,7 @@ impl Server {
             return;
         };
         let forking = state.owner.command(move |reply| SessionCommand::Fork {
-            item_id: before,
+            at,
             into: Some(Box::new(into)),
             reply,
         });
@@ -91,7 +92,7 @@ impl Server {
         state: &SessionState,
         caller: Caller,
         request: ForkSessionRequest,
-        item_id: Option<MessageId>,
+        at: Option<HistoryAnchor>,
         open: impl FnOnce(
             ForkedSession,
             Option<Arc<ConnectionPolicy>>,
@@ -101,7 +102,7 @@ impl Server {
         settled: impl FnOnce(Caller, SessionId, Outbound, OwnerFork<T>) -> Incoming + Send + 'static,
     ) {
         let forking = state.owner.command(move |reply| SessionCommand::Fork {
-            item_id,
+            at,
             into: None,
             reply,
         });
@@ -163,10 +164,10 @@ pub(crate) fn fork_response(
     parent: &SessionId,
     outbound: &Outbound,
     offer: Value,
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> AgentResponse {
     let sid = state.id();
-    let mut meta = methods::session_meta(state, None, task_queue);
+    let mut meta = methods::session_meta(state, None, client);
     meta.entry(META_NAMESPACE.to_owned())
         .or_insert_with(|| json!({}))["fork"] = offer.clone();
     outbound.notify_ext(

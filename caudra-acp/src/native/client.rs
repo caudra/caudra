@@ -264,6 +264,7 @@ pub async fn attach(
     let tab_reports = TabReportChannels::of(
         &tab.runtime,
         Arc::clone(&copy.shares().stop_latch),
+        Arc::clone(&copy.shares().revert_pending),
         RestoredInterruption::default(),
     );
     let reconciled = copy.tab().reconcile.clone().map(WireTabReport::Reconcile);

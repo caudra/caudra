@@ -1106,7 +1106,7 @@ fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
                 row: CLICKED_ROW,
             },
         );
-        let forked = ask(&mut hub, 3, WireOperation::Fork { item_id: None });
+        let forked = ask(&mut hub, 3, WireOperation::Fork { at: None });
         drop((hub, running, publication));
         shut(host, opener);
 
@@ -1370,7 +1370,7 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
         texts_until_reply(&opener.events, &mut opener.events.snapshot.sequence.clone());
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
 
-        let forked = ask(&mut hub, 1, WireOperation::Fork { item_id: None });
+        let forked = ask(&mut hub, 1, WireOperation::Fork { at: None });
         let fork = match &forked {
             Ok(WireOutcome::Forked { session, .. }) => Some(*session),
             _ => None,

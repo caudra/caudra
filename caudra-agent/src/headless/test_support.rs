@@ -30,7 +30,7 @@ use caudra_providers::{
 use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::GoalEnd;
-use caudra_storage::id::{ControllerId, MessageId, SessionId, SessionRef};
+use caudra_storage::id::{ControllerId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, StoredPeerControls,
@@ -70,6 +70,7 @@ use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
 use crate::permissions::{PermissionError, PermissionManager};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{PROFILE_DIR, PromptProfileCatalog, SystemPromptProfile};
+use crate::session::anchor::HistoryAnchor;
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
     ControlError, ControlReply, Controller, ForkedSession, GoalAdmission, GoalRequest, Leave,
@@ -1112,12 +1113,12 @@ pub(super) fn hold_requests(session: &WorkflowSession) -> flume::Sender<StreamRe
 
 pub(super) async fn fork_now(
     handle: &InteractiveHandle,
-    item_id: Option<MessageId>,
+    at: Option<HistoryAnchor>,
 ) -> Result<ForkedSession, ControlError> {
     within(
         NO_CONTROL_REPLY,
         command(handle, |reply| SessionCommand::Fork {
-            item_id,
+            at,
             into: None,
             reply,
         }),

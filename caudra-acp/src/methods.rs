@@ -14,6 +14,7 @@ use caudra_providers::model::Model;
 use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
+use crate::asks::ClientProfile;
 use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::compose::COMPOSE_FEATURE;
 use crate::session::SessionState;
@@ -58,6 +59,12 @@ pub(crate) const BTW_CLARIFY_FEATURE: &str = "btw/clarify";
 /// it carries `_meta.caudra.planChoice`.
 pub(crate) const PLAN_CHOICE_FEATURE: &str = "prompt/planChoice";
 const TASK_BACKGROUND_FEATURE: &str = "task/background";
+/// `_caudra/session/revert` and `_caudra/session/fork` take an `at` anchor, a session says
+/// whether it stands in a revert as `_meta.caudra.pendingRevert`, and its clients hear each
+/// move as `_caudra/session/revertPending`. Offered to a structured client only, so a plain
+/// one's sessions read as they did.
+pub(crate) const REVERT_AT_FEATURE: &str = "session/revertAt";
+pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
 pub(crate) const FEATURES: [&str; 27] = [
@@ -105,30 +112,39 @@ const SESSION_CONTROLS: [&str; 12] = [
     "btw/tasks",
 ];
 
-/// `meta` with the features of session `state` in `_meta.caudra`, as a connection that
-/// announced `caudra/taskQueue` or not, by `task_queue`, is offered them.
-pub(crate) fn session_meta(state: &SessionState, meta: Option<Meta>, task_queue: bool) -> Meta {
+/// `meta` with the features of session `state` in `_meta.caudra`, as `client` is offered them,
+/// and whether the session stands in a revert where `client` is offered
+/// [`REVERT_AT_FEATURE`].
+pub(crate) fn session_meta(
+    state: &SessionState,
+    meta: Option<Meta>,
+    client: &ClientProfile,
+) -> Meta {
     let mut meta = meta.unwrap_or_default();
-    meta.entry(META_NAMESPACE.to_owned())
-        .or_insert_with(|| json!({}))[META_FEATURES] = json!(session_features(
-        state,
-        &state.owner.control().capabilities(),
-        task_queue
-    ));
+    let features = session_features(state, &state.owner.control().capabilities(), client);
+    let caudra = meta
+        .entry(META_NAMESPACE.to_owned())
+        .or_insert_with(|| json!({}));
+    if features.contains(&REVERT_AT_FEATURE) {
+        caudra[META_PENDING_REVERT] = json!(state.owner.handle().revert_pending().get());
+    }
+    caudra[META_FEATURES] = json!(features);
     meta
 }
 
-/// The features of session `state` whose control offers `capabilities`.
+/// The features of session `state` whose control offers `capabilities`, as `client` is offered
+/// them.
 fn session_features(
     state: &SessionState,
     capabilities: &ControlCapabilities,
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> Vec<&'static str> {
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
         .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
-        .chain(task_queue.then_some(TASK_QUEUE_FEATURE))
+        .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
+        .chain(client.structured.then_some(REVERT_AT_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
                 "queue" | "queue/messageId" | "queue/lanes" | "queue/details" => {
@@ -149,7 +165,7 @@ fn session_features(
                     UnsupportedControl::GoalAdmission,
                 ],
                 "autopilot" => &[UnsupportedControl::Autopilot],
-                "session/revert" => &[UnsupportedControl::Revert],
+                "session/revert" | REVERT_AT_FEATURE => &[UnsupportedControl::Revert],
                 "session/unrevert" => &[UnsupportedControl::Unrevert],
                 "session/liveSwitch" => &[UnsupportedControl::LiveSwitch],
                 "session/retryNow" => &[UnsupportedControl::RetryNow],
@@ -446,7 +462,7 @@ mod tests {
             reads_queued_prompts || *capability != UnsupportedControl::QueuedPrompts
         });
 
-        let features = session_features(test.session(), &capabilities, false);
+        let features = session_features(test.session(), &capabilities, &ClientProfile::default());
 
         let offered = QUEUED_PROMPT_FEATURES.map(|feature| features.contains(&feature));
         assert!(features.contains(&"queue"));
@@ -462,7 +478,8 @@ mod tests {
             holds_plan_choice || *capability != UnsupportedControl::PlanChoice
         });
 
-        session_features(test.session(), &capabilities, false).contains(&PLAN_CHOICE_FEATURE)
+        session_features(test.session(), &capabilities, &ClientProfile::default())
+            .contains(&PLAN_CHOICE_FEATURE)
     }
 
     #[test_case(true, false, true => true ; "a_client_that_announced_it")]
@@ -480,10 +497,50 @@ mod tests {
             guides_tasks || *capability != UnsupportedControl::TaskGuidance
         });
 
-        let features = session_features(test.session(), &capabilities, task_queue);
+        let client = ClientProfile {
+            task_queue,
+            ..ClientProfile::default()
+        };
+        let features = session_features(test.session(), &capabilities, &client);
 
         assert!(!FEATURES.contains(&TASK_QUEUE_FEATURE));
         features.contains(&TASK_QUEUE_FEATURE)
+    }
+
+    #[test_case(true, true => true ; "a_structured_client_of_an_owner_that_reverts")]
+    #[test_case(false, true => false ; "a_plain_client")]
+    #[test_case(true, false => false ; "an_owner_that_cannot_revert")]
+    fn revert_at_is_offered_only_to_a_structured_client_where_reverts_go_through(
+        structured: bool,
+        reverts: bool,
+    ) -> bool {
+        let test = TestServer::with_session();
+        let capabilities = ControlCapabilities::matching(|capability| {
+            reverts || *capability != UnsupportedControl::Revert
+        });
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+
+        let features = session_features(test.session(), &capabilities, &client);
+
+        assert!(!FEATURES.contains(&REVERT_AT_FEATURE));
+        features.contains(&REVERT_AT_FEATURE)
+    }
+
+    #[test_case(true => Some(json!(false)) ; "a_structured_client_hears_it")]
+    #[test_case(false => None ; "a_plain_client_reads_as_before")]
+    fn pending_revert_rides_with_the_feature(structured: bool) -> Option<Value> {
+        let test = TestServer::with_session();
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+
+        let meta = session_meta(test.session(), None, &client);
+
+        meta[META_NAMESPACE].get(META_PENDING_REVERT).cloned()
     }
 
     #[test_case(false, false, true => false ; "a_session_asking_through_client_forms")]
@@ -502,7 +559,8 @@ mod tests {
             aside_threads || *capability != UnsupportedControl::AsideThreads
         });
 
-        session_features(test.session(), &capabilities, false).contains(&BTW_CLARIFY_FEATURE)
+        session_features(test.session(), &capabilities, &ClientProfile::default())
+            .contains(&BTW_CLARIFY_FEATURE)
     }
 
     #[test]
@@ -511,7 +569,7 @@ mod tests {
         let features = session_features(
             test.session(),
             &test.session().owner.control().capabilities(),
-            false,
+            &ClientProfile::default(),
         );
         assert!(features.contains(&"session/rename"));
         assert!(features.contains(&"session/rewind"));

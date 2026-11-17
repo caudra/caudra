@@ -248,9 +248,14 @@ pub(crate) fn parse_params<T: DeserializeOwned>(raw: &Value) -> Result<T, AcpErr
 
 #[cfg(test)]
 mod tests {
+    use caudra_agent::headless::RewindError;
+    use caudra_agent::session::anchor::AnchorError;
+    use caudra_providers::HistoryProjectionError;
+    use caudra_storage::id::MessageId;
     use test_case::test_case;
 
     use super::*;
+    use crate::native::WireControlError;
 
     const LOGIN_MISSING: &str = "no saved credentials for 'xai' — run `caudra auth login xai`";
     const REJECTED: &str =
@@ -258,6 +263,7 @@ mod tests {
     const RATE_LIMITED: &str = "rate limited: rate_limit_error: slow down (retry after 2m)";
     const BROKEN: &str = "server error (500): upstream exploded";
     const AUTH_REQUIRED_WIRE_CODE: i32 = -32000;
+    const UNKNOWN_CALL: &str = "call-missing";
 
     #[test_case(LOGIN_MISSING, ErrorCode::AuthRequired, None ; "missing_credentials_ask_for_sign_in")]
     #[test_case(REJECTED, ErrorCode::AuthRequired, None ; "rejected_credentials_ask_for_sign_in")]
@@ -271,6 +277,23 @@ mod tests {
         let data = error.data.expect("a failure carries data");
         assert_eq!(data[DATA_DETAILS], text);
         assert_eq!(data.get(DATA_KIND).and_then(Value::as_str), kind);
+    }
+
+    /// An anchor the conversation lacks is the client's mistake, and a conversation the owner
+    /// could not read is not, whether the owner answers in process or across the native wire.
+    #[test_case(AnchorError::NoToolCall(UNKNOWN_CALL.into()), ErrorCode::InvalidParams ; "an_anchor_the_conversation_lacks")]
+    #[test_case(AnchorError::UnresolvedToolCall(UNKNOWN_CALL.into()), ErrorCode::InvalidParams ; "a_call_without_its_result")]
+    #[test_case(AnchorError::History(HistoryProjectionError::NoncontiguousGroup { group_id: MessageId::generate() }), ErrorCode::InternalError ; "a_conversation_it_could_not_read")]
+    fn an_anchor_refusal_keeps_its_code_across_the_native_wire(
+        error: AnchorError,
+        code: ErrorCode,
+    ) {
+        let refused = || ControlError::Rewind(RewindError::from(error.clone()));
+        let in_process = control_error(refused());
+        let across = control_error(ControlError::from(WireControlError::from(refused())));
+
+        assert_eq!((in_process.code, across.code), (code, code));
+        assert_eq!(across.message, in_process.message);
     }
 
     /// Clients read the number, not the name: -32000 is what starts sign-in.

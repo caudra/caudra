@@ -22,6 +22,8 @@ use caudra_workspace::{LocalDocumentRef, WorkspaceSession};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::session::anchor::{AnchorError, HistoryAnchor};
+use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
 use crate::tools::native::plan::PlanTarget;
 use crate::{
@@ -51,6 +53,8 @@ pub enum SessionForkError {
     History(Box<HistoryProjectionError>),
     #[error("{0} is no prompt in the conversation to fork")]
     UnknownPrompt(MessageId),
+    #[error(transparent)]
+    Anchor(AnchorError),
     #[error("save fork session {target}: {source}")]
     Save {
         target: SessionRef,
@@ -63,6 +67,16 @@ pub enum SessionForkError {
 impl From<HistoryProjectionError> for SessionForkError {
     fn from(error: HistoryProjectionError) -> Self {
         Self::History(Box::new(error))
+    }
+}
+
+/// An anchor the conversation lacks, or one it could not read for.
+impl From<AnchorError> for SessionForkError {
+    fn from(error: AnchorError) -> Self {
+        match error {
+            AnchorError::History(error) => error.into(),
+            error => Self::Anchor(error),
+        }
     }
 }
 
@@ -336,18 +350,48 @@ pub fn fork_stored_session(
     fork_history(storage, source, target, active)
 }
 
-/// As [`fork_stored_session`], but only as far as the prompt committed as
-/// `message` on the source's active branch, which the fork leaves out with
-/// everything after it.
-pub fn fork_stored_session_before(
+/// As [`fork_stored_session`], but only as far as `at` reaches: before a prompt, which the
+/// fork drafts unless `target` brings a draft of its own, or through what a revert at `at`
+/// keeps.
+pub fn fork_stored_session_at(
+    storage: &StateDir,
+    source: &StoredSession,
+    mut target: ForkTarget<'_>,
+    at: &HistoryAnchor,
+) -> Result<Vec<HistoryItem>, SessionForkError> {
+    let head = match at {
+        HistoryAnchor::Prompt { message } => {
+            let prompt = stored_prompt(source, *message)?;
+            target.start.draft.get_or_insert(ForkDraft {
+                text: prompt.text,
+                images: prompt.images,
+            });
+            prompt.head
+        }
+        at => stored_anchor_target(source, at)?.head,
+    };
+    fork_stored_session_through(storage, source, target, head)
+}
+
+/// As [`fork_stored_session`], but only as far as `head`, an item of the source's
+/// conversation, or none of it.
+pub fn fork_stored_session_through(
     storage: &StateDir,
     source: &StoredSession,
     target: ForkTarget<'_>,
-    message: MessageId,
+    head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, SessionForkError> {
-    let before = stored_prompt(source, message)?;
-    let kept = active_history_items(source.messages(), before.head)?;
+    let kept = active_history_items(source.messages(), head)?;
     fork_history(storage, source, target, kept)
+}
+
+/// Where a fork of `source` at `at` ends, and the prompt it drafts, as a revert there would
+/// leave the conversation.
+pub fn stored_anchor_target(
+    source: &StoredSession,
+    at: &HistoryAnchor,
+) -> Result<RevertTarget, AnchorError> {
+    resolve_anchor_target(source.messages(), active_head(source), at)
 }
 
 /// The prompt committed as `message` on `source`'s active branch.
@@ -848,7 +892,7 @@ fn collect_task_metadata(content: &str, ids: &mut HashSet<String>) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_providers::{ContentBlock, Message, Role, TaskEventOrigin};
+    use caudra_providers::{ContentBlock, ImageMediaType, Message, Role, TaskEventOrigin};
     use caudra_storage::background::TaskRecord;
     use caudra_storage::id::SandboxId;
     use caudra_storage::permission_state::PermissionRuleRecord;
@@ -872,6 +916,7 @@ mod tests {
     const FORK_HISTORY: &str = "history retained without source authority";
     const FORK_REPLY: &str = "the reply the fork keeps";
     const LATER_PROMPT: &str = "the prompt the fork leaves out";
+    const DRAFT_IMAGE: &str = "aGVsbG8=";
     const TURN_TOKENS: u64 = 12;
     const TURN_COST_USD: f64 = 0.75;
     const TURN_DURATION_MS: u64 = 900;
@@ -1701,24 +1746,33 @@ mod tests {
                 ..Default::default()
             },
         ];
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from(DRAFT_IMAGE));
+        let later_prompt = Message::user_with_images(LATER_PROMPT.into(), vec![image.clone()]);
         let mut source = StoredSession::new(MODEL_SPEC, CWD);
         source.replace_messages(
-            History::new([kept.clone(), vec![Message::user(LATER_PROMPT.into())]].concat())
-                .into_items(),
+            History::new([kept.clone(), vec![later_prompt]].concat()).into_items(),
         );
         let later = source.messages().last().unwrap().group_id;
         let message = if known { later } else { MessageId::generate() };
         let target_id = SessionRef::generate();
 
-        let result = fork_stored_session_before(&storage, &source, target(&target_id), message);
+        let result = fork_stored_session_at(
+            &storage,
+            &source,
+            target(&target_id),
+            &HistoryAnchor::Prompt { message },
+        );
 
         let fork = crate::open_stored_session(target_id.id(), &storage);
         if known {
             result.unwrap();
+            let fork = fork.unwrap();
             assert_eq!(
-                serde_json::to_value(history_messages(fork.unwrap().messages().to_vec())).unwrap(),
+                serde_json::to_value(history_messages(fork.messages().to_vec())).unwrap(),
                 serde_json::to_value(kept).unwrap()
             );
+            assert_eq!(fork.meta.input_draft.as_deref(), Some(LATER_PROMPT));
+            assert_eq!(fork.meta.input_draft_images, [StoredImage::from(&image)]);
         } else {
             assert!(matches!(result, Err(SessionForkError::UnknownPrompt(id)) if id == message));
             assert!(fork.is_err());
@@ -1760,7 +1814,7 @@ mod tests {
         source.set_turn_totals(later, turn_spend(None));
         let target_id = SessionRef::generate();
 
-        fork_stored_session_before(
+        fork_stored_session_at(
             &storage,
             &source,
             ForkTarget {
@@ -1770,7 +1824,7 @@ mod tests {
                 },
                 ..target(&target_id)
             },
-            later,
+            &HistoryAnchor::Prompt { message: later },
         )
         .unwrap();
 
