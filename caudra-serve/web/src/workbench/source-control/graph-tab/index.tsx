@@ -7,6 +7,7 @@ import {
   LocateFixedIcon, PanelRightIcon, RefreshCwIcon,
 } from "lucide-react"
 
+import { CommitCards } from "@/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -190,7 +191,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="details" panelRef={details} defaultSize="35%" minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
         <DetailPane item={item} detail={detail} upstream={graph.upstream?.name ?? null} close={() => select(null)}
           select={commit => setPending(commit)} commands={commands} view={view} sessions={item?.commit ? commitSessions(item.commit.refs, sessions) : []}
-          webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null} />
+          webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null}
+          cards={item?.commit && <CommitCards key={item.commit.id} client={client} tree={worktree} commit={item.commit.id} />} />
       </ResizablePanel>
     </ResizablePanelGroup>
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}

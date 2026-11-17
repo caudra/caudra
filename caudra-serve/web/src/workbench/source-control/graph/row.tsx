@@ -187,6 +187,8 @@ type CommitRowProps = {
   /** Whether this row's hover card is the graph's one open card. */
   card?: boolean
   setCard?: (open: boolean) => void
+  /** The commit's board cards, as a line of its hover card. */
+  cards?: ReactNode
 }
 
 /** Whether `target` sits in a hover card, which the page renders outside the graph. */
@@ -197,7 +199,7 @@ export function inHoverCard(target: EventTarget | null): boolean {
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
  * shows its details on hover and its commands on right-click, and opens in
  * a commit tab on a double-click. */
-export function CommitRow({ item: { row, commit, origin }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard }: CommitRowProps) {
+export function CommitRow({ item: { row, commit, origin }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard, cards }: CommitRowProps) {
   const color = paint(row.color)
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
@@ -228,6 +230,7 @@ export function CommitRow({ item: { row, commit, origin }, graph, label, expande
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
         {labels.length > 0 && <div className="flex flex-wrap gap-1">{labels.map(label => <LabelBadge key={refKey(label.ref)} label={label} color={color} defaultBranch={states.defaultBranch} />)}</div>}
         <SessionLines sessions={working} />
+        {cards}
         <p className="flex flex-wrap items-center gap-2">
           <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={() => view?.()}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
           <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
 
+import { CommitCardLine } from "@/board/named-cards"
 import { Button } from "@/components/ui/button"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
@@ -180,7 +181,8 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
-              actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states} />
+              actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states}
+              cards={line.item.commit && <CommitCardLine client={client} tree={worktree} commit={line.item.commit.id} />} />
               : line.kind === "change" ? line.row.kind === "file"
                 ? <CommitFileRow row={line.row} lanes={line.lanes} tree={tree} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
                 : <CommitFolderRow row={line.row} lanes={line.lanes} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />

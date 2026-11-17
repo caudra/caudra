@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { CopyIcon, XIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
@@ -74,10 +74,12 @@ type DetailPaneProps = {
   webUrl: string | null
   /** The sessions at work on the selected commit's branches. */
   sessions: readonly BranchSession[]
+  /** The board cards of the selected commit, as a row of its details. */
+  cards?: ReactNode
 }
 
 /** The selected commit: its message, author, date, hash, parents, refs and files. */
-export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl, sessions }: DetailPaneProps) {
+export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl, sessions, cards }: DetailPaneProps) {
   if (!item) return <p className="wb-empty">Select a commit to see its details.</p>
   const { commit, row } = item
   const header = (title: string) => <div className="flex h-8 shrink-0 items-center gap-1 border-b pr-1 pl-3">
@@ -124,6 +126,7 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
         </>}
         <OriginRow origin={item.origin} />
         <SessionsRow sessions={sessions} />
+        {cards}
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
       {webUrl && <OpenOnHostButton url={webUrl} />}
