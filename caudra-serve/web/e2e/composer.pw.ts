@@ -27,6 +27,7 @@ import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionL
 import { MENU_LABELS, NEXT_LABEL, hintText } from "../src/composer/send-keys"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 import { QUEUE_CHANGED, QUEUE_REFUSAL_TEXTS } from "../src/acp/controls"
+import { startSession } from "./actions"
 
 const UNSENT = "Keep this per-session draft."
 const LARGE_TEXT = "Large pasted context.\n".repeat(1800)
@@ -93,10 +94,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   })
   const login = stdout.match(/#code=[A-Za-z0-9_-]+/)![0]
   await page.goto(`/${login}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, project)
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()
   await input.fill(UNSENT)

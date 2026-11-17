@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { PREVIEWS_PROMPT, PREVIEWS_REPLY, previewWav } from "./model"
 import { chooseTab } from "./tabs"
 import { openLatestRenderedPage, revealEarlier } from "./timeline"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 
@@ -104,11 +105,7 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible()))
-    await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
+  await startSession(page, root)
   await page.getByTestId("prompt").fill(PREVIEWS_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(PREVIEWS_REPLY, { exact: true })).toBeVisible()

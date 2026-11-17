@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { expectTabCount, openNewTab } from "./tabs"
+import { startSession } from "./actions"
 
 const UNTITLED = "Untitled-1"
 const FOLDER = "notes/new"
@@ -52,12 +53,7 @@ async function startIn(page: Page, name: string): Promise<string> {
   await exec("git", ["init", "-b", name], { cwd: root, env: runtime.env })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
-  await page.waitForURL(/\/sessions\/[^/?]+/)
+  await startSession(page, root)
   return root
 }
 
@@ -140,6 +136,9 @@ test("Alt+N opens the New picker, and closing an untitled file with text asks to
   const picker = page.getByRole("dialog", { name: "New", exact: true })
   await expect(picker.getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("ArrowDown")
+  await expect(picker.getByTestId("home")).toHaveAttribute("aria-selected", "true")
+  await page.keyboard.press("ArrowDown")
+  await expect(picker.getByTestId("new-file")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Enter")
   if (info.project.name === "phone") await editor(page).tap()
   await expect(editor(page)).toBeFocused()

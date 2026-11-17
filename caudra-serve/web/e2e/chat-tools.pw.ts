@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS, THINK_LINES, THINK_PROMPT, THINK_REPLY } from "./model"
 import { shoot } from "./timeline"
+import { startSession } from "./actions"
 import { AT_END_PX } from "../src/chat/follow"
 import { THINKING_LABEL, THOUGHT_LABEL } from "../src/chat/reasoning-summary"
 
@@ -69,10 +70,7 @@ async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   return runtime
 }
 

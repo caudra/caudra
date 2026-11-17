@@ -22,6 +22,7 @@ import {
   RETRY_FIRST_REPLY,
   RETRY_NEXT_REPLY
 } from "./model"
+import { startSession } from "./actions"
 
 const REWIND_FEATURE = "session/rewind"
 const FILE_PATH = "notes/fixture.txt"
@@ -57,11 +58,7 @@ async function session(page: Page, info: TestInfo, feature: string) {
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible()))
-    await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, project)
   await expect(page.getByTestId("prompt")).toBeEnabled()
   test.skip(!features.includes(feature), `Server does not advertise ${feature}`)
   return { runtime, requests, echoes, id: new URL(page.url()).pathname.split("/").at(-1)! }

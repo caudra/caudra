@@ -386,8 +386,8 @@ test("removing a worktree asks in a dialog first, and Cancel removes nothing", a
 })
 
 test.each([
-  ["a project", PROJECT_ROW, ["New chat", "New worktree…", OPEN_BOARD, "Copy path", "Remove…"]],
-  ["a worktree", `${WORKTREE_ROW} button`, ["New chat", OPEN_BOARD, "Copy path", "Remove…"]],
+  ["a project", PROJECT_ROW, ["New session", "New worktree…", OPEN_BOARD, "Copy path", "Remove…"]],
+  ["a worktree", `${WORKTREE_ROW} button`, ["New session", OPEN_BOARD, "Copy path", "Remove…"]],
 ])("a right click on %s row lists its commands", async (_, row, labels) => {
   const { container } = await shown([APP])
 

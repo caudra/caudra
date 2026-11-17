@@ -265,14 +265,15 @@ const sectionsOf = (container: HTMLElement) =>
   ])
 
 test("what needs the user lists first, pins keep their place while they work, and working sessions list above the rest", async () => {
-  const rows = ["idle", "busy", "asks", "failed", "pin"].map((id) => listedIn(id, APP))
-  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 4), { ...rows[4]!, pinned: true }]))
+  const rows = ["idle", "busy", "asks", "failed", "planned", "pin"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 5), { ...rows[5]!, pinned: true }]))
   await store.getState().refreshSessions()
   store.setState({
     statuses: {
       busy: statusOf("busy", "working"),
       asks: statusOf("asks", { blocked: "permission" }),
       failed: statusOf("failed", "error"),
+      planned: statusOf("planned", { blocked: "plan" }),
       pin: statusOf("pin", "working"),
     },
   })
@@ -280,13 +281,30 @@ test("what needs the user lists first, pins keep their place while they work, an
   const container = mount(store, <SessionList />)
 
   expect(sectionsOf(container)).toEqual([
-    ["needs", ["asks", "failed"]],
+    ["needs", ["asks", "failed", "planned"]],
     ["pinned", ["pin"]],
     ["working", ["busy"]],
     ["recent", ["idle"]],
   ])
   expect(container.querySelector('[data-section="needs"] summary')).toBeNull()
   expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
+  expect(container.querySelector(`${SESSION_ROW}[data-session-id="planned"] [data-testid="attention-pill"]`)?.textContent).toBe(ATTENTION_LABELS.plan)
+})
+
+test("working sessions keep their rows while a newer list reorders them, and one that starts working lists first", async () => {
+  const rows = ["first", "second", "third"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { first: statusOf("first", "working"), second: statusOf("second", "working") } })
+  const container = mount(store, <SessionList />)
+  const working = () => sectionsOf(container).find(([name]) => name === "working")?.[1]
+  expect(working()).toEqual(["first", "second"])
+
+  act(() => store.setState({ listed: [rows[1]!, rows[0]!, rows[2]!] }))
+  expect(working()).toEqual(["first", "second"])
+
+  act(() => store.setState({ statuses: { ...store.getState().statuses, third: statusOf("third", "working") } }))
+  expect(working()).toEqual(["third", "first", "second"])
 })
 
 const shelfOf = (container: HTMLElement, name: string) =>

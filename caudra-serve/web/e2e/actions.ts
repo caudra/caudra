@@ -1,6 +1,54 @@
-import type { Page } from "@playwright/test"
+import { expect, type Locator, type Page } from "@playwright/test"
 
 import { ACTION_LOG_GLOBAL, type ActionEntry, type ActionLogView, type Summary } from "../src/lib/action-log"
+
+const SESSION_PATH = /\/sessions\/[^/?]+/
+const PICK_STEP_MS = 5_000
+
+/** Starts a session in `root` from the session starter the page shows,
+ * sending `prompt` as its first message when given, and answers the new
+ * session's path once its chat shows. */
+export function startSession(page: Page, root: string, prompt?: string): Promise<string> {
+  return startSessionIn(page, page, root, prompt)
+}
+
+/** Like `startSession`, with the starter found inside `scope`. */
+export async function startSessionIn(page: Page, scope: Page | Locator, root: string, prompt?: string): Promise<string> {
+  const before = new URL(page.url()).pathname
+  const flow = await choosePlace(scope, root)
+  if (prompt !== undefined) await flow.getByTestId("starter-prompt").fill(prompt)
+  await flow.getByTestId("new-session").click()
+  const path = await sessionAfter(page, before)
+  await expect(page.getByTestId("prompt").filter({ visible: true }).first()).toBeVisible()
+  return path
+}
+
+/** Waits for the page to route to a session other than the one at path
+ * `before`, and answers its path. */
+export async function sessionAfter(page: Page, before: string): Promise<string> {
+  await page.waitForURL((url) => SESSION_PATH.test(url.pathname) && url.pathname !== before)
+  return new URL(page.url()).pathname
+}
+
+/** Points the session starter shown inside `scope` at the directory `root`
+ * through its place picker, and answers the starter. */
+export async function choosePlace(scope: Page | Locator, root: string): Promise<Locator> {
+  const flow = scope.getByTestId("new-session-flow").filter({ visible: true })
+  await expect(flow).toBeVisible()
+  const chip = flow.getByTestId("place-chip")
+  await expect(async () => {
+    if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click({ timeout: PICK_STEP_MS })
+    const picker = flow.getByTestId("place-picker")
+    const cwd = picker.getByTestId("cwd")
+    await expect(picker).toBeVisible({ timeout: PICK_STEP_MS })
+    if (!(await cwd.isVisible())) await picker.getByText("Advanced directory", { exact: true }).click({ timeout: PICK_STEP_MS })
+    await cwd.fill(root, { timeout: PICK_STEP_MS })
+    await picker.getByTestId("use-place").click({ timeout: PICK_STEP_MS })
+    await expect(chip).toHaveAttribute("title", root, { timeout: PICK_STEP_MS })
+  }).toPass()
+  await expect(chip).toHaveAttribute("aria-expanded", "false")
+  return flow
+}
 
 /** The effects of `type` the page's chat ran so far, as its action log summarized them. */
 export function loggedEffects(page: Page, type: string): Promise<Summary[]> {

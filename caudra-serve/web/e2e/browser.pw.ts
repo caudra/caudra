@@ -8,6 +8,7 @@ import { promisify } from "node:util"
 import { finger } from "./finger"
 import { openBrowserMenu, showScreencast } from "./grab-page"
 import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
+import { startSession } from "./actions"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
 const AGENT_PROTOCOL_VERSION = 2
@@ -41,12 +42,7 @@ async function signIn(page: Page, runtime: Runtime) {
   })
   const fragment = stdout.match(/http:\/\/127\.0\.0\.1:\d+\/(#code=[A-Za-z0-9_-]+)/)![1]
   await page.goto(`/${fragment}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible()))
-    await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
 }
 
 /** Opens a new browser tab beside the chat, adding the session's directory

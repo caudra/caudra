@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { loggedEffects } from "./actions"
+import { loggedEffects, startSession } from "./actions"
 import {
   AFTER_COMPACT_PROMPT,
   AFTER_COMPACT_REPLY,
@@ -125,11 +125,7 @@ async function openSession(page: Page, info: TestInfo, runtime: Runtime, name: s
   await exec("git", ["init", "-b", `${name}-test`], { cwd: project, env: runtime.env })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, project)
 }
 
 test("a server session offers only its own controls, fences Stop to the seen run and compacts", async ({ page }, info) => {

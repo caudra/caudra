@@ -1,0 +1,106 @@
+import { expect, test } from "bun:test"
+
+import type { PaneState, SessionStatus } from "@/events/stream"
+import { homePlaces, homeSessions, scopeName, type HomeState } from "@/home/model"
+import { projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
+import type { ListedSession } from "@/sessions/api"
+
+const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [{ id: "old", title: "Old work", cwd: "/work/app", updated_at: 100 }] }
+const FEATURE: Worktree = { id: "feature", root: "/work/app-feature", branch: "feature", main: false, sessions: [{ id: "new", title: "New work", cwd: "/work/app-feature", updated_at: 300 }] }
+const APP: Project = { id: "app", root: "/work/app", name: "app", worktrees: [MAIN, FEATURE], sessions: [] }
+const NOTES: Project = { id: "notes", root: "/notes", name: "notes", worktrees: null, sessions: [{ id: "notes-session", title: "Notes", cwd: "/notes", updated_at: 200 }] }
+
+function row(id: string, cwd: string, updatedAt: string, extra: Partial<ListedSession> = {}): ListedSession {
+  return { id, cwd, title: id, name: id, updatedAt, ...extra }
+}
+
+function status(session: string, state: PaneState): SessionStatus {
+  return { session, state, subagents: [], more: 0, holder: "server" }
+}
+
+function homeState(fields: Partial<HomeState> = {}): HomeState {
+  return {
+    statuses: {},
+    sessions: {},
+    unseenSessions: {},
+    known: {},
+    listed: null,
+    projectTree: [APP, NOTES],
+    nodeProjects: {},
+    group: null,
+    nodeListing: { kind: "listed", nodes: [] },
+    workingOrder: [],
+    ...fields,
+  }
+}
+
+const ids = (rows: ListedSession[]) => rows.map((each) => each.id)
+
+test("sessions waiting on the user come first, the most pressing first, then those working, then the newest of the rest", () => {
+  const known = Object.fromEntries(
+    [
+      row("failed", "/work/app", "2026-11-17T10:00:00Z"),
+      row("asks", "/work/app", "2026-11-17T09:00:00Z"),
+      row("approves", "/work/app", "2026-11-17T08:00:00Z"),
+      row("runs", "/work/app", "2026-11-17T07:00:00Z"),
+    ].map((each) => [each.id, each])
+  )
+  const statuses = {
+    failed: status("failed", "error"),
+    asks: status("asks", { blocked: "question" }),
+    approves: status("approves", { blocked: "permission" }),
+    runs: status("runs", "working"),
+  }
+
+  const sessions = homeSessions(homeState({ known, statuses }))
+
+  expect(ids(sessions.needs)).toEqual(["approves", "asks", "failed"])
+  expect(ids(sessions.working)).toEqual(["runs"])
+  expect(ids(sessions.recent)).toEqual(["new", "notes-session", "old"])
+})
+
+test("working sessions list the latest to start first, however recently each changed", () => {
+  const known = Object.fromEntries(
+    [row("early", "/work/app", "2026-11-17T10:00:00Z"), row("late", "/work/app", "2026-11-17T07:00:00Z")].map((each) => [each.id, each])
+  )
+  const statuses = { early: status("early", "working"), late: status("late", "working") }
+
+  const sessions = homeSessions(homeState({ known, statuses, workingOrder: ["late", "early"] }))
+
+  expect(ids(sessions.working)).toEqual(["late", "early"])
+})
+
+test("a session no list showed yet is asked about rather than shown", () => {
+  const sessions = homeSessions(homeState({ statuses: { stranger: status("stranger", "working") } }))
+
+  expect(sessions.working).toEqual([])
+  expect(sessions.unknown).toEqual(["stranger"])
+})
+
+test("archived sessions and those past the limit stay off Home", () => {
+  const known = { archived: row("archived", "/work/app", "2026-11-17T10:00:00Z", { archivedAt: 1 }) }
+
+  const sessions = homeSessions(homeState({ known }), 2)
+
+  expect(ids(sessions.recent)).toEqual(["new", "notes-session"])
+})
+
+test("a picked worktree shows only its own sessions and checkout", () => {
+  const group = worktreeGroup(FEATURE)
+  const listed = [row("new", FEATURE.root, "2026-11-17T10:00:00Z")]
+  const statuses = { elsewhere: status("elsewhere", "working") }
+  const known = { elsewhere: row("elsewhere", "/notes", "2026-11-17T09:00:00Z") }
+  const state = homeState({ group, listed, statuses, known })
+
+  const sessions = homeSessions(state)
+
+  expect(sessions.working).toEqual([])
+  expect(ids(sessions.recent)).toEqual(["new"])
+  expect(homePlaces(state).map((place) => place.group.root)).toEqual([FEATURE.root])
+  expect(scopeName(state)).toBe("app · feature")
+})
+
+test("checkouts list the most recently worked in first, and a picked project lists each of its own", () => {
+  expect(homePlaces(homeState()).map((place) => place.label)).toEqual(["app · feature", "notes", "app · main"])
+  expect(homePlaces(homeState({ group: projectGroup(APP) })).map((place) => place.label)).toEqual(["app · feature", "app · main"])
+})

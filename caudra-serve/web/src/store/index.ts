@@ -6,6 +6,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { updateToast } from "@/lib/toast"
 import { images } from "@/media/image-store"
+import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
@@ -108,6 +109,11 @@ export function createAppStore(deps: StoreDeps): AppStore {
       state.followEvents()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
+    if (state.statuses !== previous.statuses || state.sessions !== previous.sessions) {
+      const ids = new Set([...Object.keys(state.statuses), ...Object.keys(state.sessions)])
+      const order = workingOrder(state.workingOrder, [...ids].filter((id) => sessionAttention(state, id) === "working"))
+      if (order !== state.workingOrder) store.setState({ workingOrder: order })
+    }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
       images.clear()

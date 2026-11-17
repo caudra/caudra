@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { startSession } from "./actions"
 
 const COMMIT = "test: cursor fixture"
 const FILE = "README.md"
@@ -37,11 +38,11 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  const chip = page.getByTestId("place-chip")
+  await expect(chip).toHaveCSS("cursor", POINTER)
+  if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
   await expect(page.locator("summary", { hasText: "Advanced directory" })).toHaveCSS("cursor", POINTER)
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
+  await startSession(page, root)
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()
   const session = new URL(page.url()).pathname

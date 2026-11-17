@@ -45,6 +45,8 @@ pub(crate) const PLAN_CHOICE_KIND: &str = "planChoice";
 pub(crate) const PLAN_STOP_FAILED: &str = "the work running outside Plan did not stop";
 pub(crate) const SEND_AGAIN_TO_RETRY: &str = "send the prompt again to retry";
 pub(crate) const STOP_FAILED_KIND: &str = "stopFailed";
+pub(crate) const NO_PLAN: &str = "the session has no finished plan waiting to be implemented";
+pub(crate) const NO_PLAN_KIND: &str = "noPlan";
 
 pub(crate) fn json_str(e: &(impl Display + ?Sized)) -> Value {
     Value::String(e.to_string())
@@ -128,6 +130,15 @@ pub(crate) fn plan_choice_needed() -> AcpError {
         ErrorCode::InvalidRequest,
         PLAN_CHOICE_NEEDED,
         json!({ DATA_DETAILS: PLAN_CHOICE_NEEDED, DATA_KIND: PLAN_CHOICE_KIND }),
+    )
+}
+
+/// An implementation asked of a session whose main agent finished no plan it still waits on.
+pub(crate) fn no_plan() -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        NO_PLAN,
+        json!({ DATA_DETAILS: NO_PLAN, DATA_KIND: NO_PLAN_KIND }),
     )
 }
 

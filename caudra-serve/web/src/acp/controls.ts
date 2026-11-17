@@ -138,6 +138,22 @@ export const PLAN_CHOICE_CODE = -32600
 export const STOP_FAILED_KIND = "stopFailed"
 export const stopFailedText = (details: string) =>
   `The running work did not stop, so the Plan prompt did not run: ${details}. Send it again to retry.`
+/** Implements the plan a session finished in Plan, in it or in a fresh session. */
+export const SESSION_IMPLEMENT_PLAN = "_caudra/session/implementPlan"
+export const IMPLEMENT_PLAN_FEATURE = "session/implementPlan"
+/** What implementing a plan answers: for a fresh session, the session and why the plan did not come over whole. */
+export const implementedSchema = z.object({ sessionId: z.string().optional(), warning: z.string().optional() })
+/** The words of the TUI's own Plan complete form, so both offer the same choices. */
+export const PLAN_READY_TEXTS = {
+  title: "Plan complete",
+  implement: "Implement plan",
+  implementHint: "Keep current context, implement the plan",
+  clear: "Clear context and implement",
+  clearHint: "Start fresh session, then implement the plan",
+  refine: "Refine plan",
+  refineHint: "Dismiss and keep editing the plan",
+  failed: "Could not implement the plan",
+} as const
 /** How a prompt that would plan behind Build work goes in: next in the queue, or in place of that work. */
 export type PlanChoice = "queue" | "stop"
 /** The words of the TUI's own Plan choice, so both ask the same question. */

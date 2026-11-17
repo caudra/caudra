@@ -9,6 +9,7 @@ import { chatAction, clickOutside } from "./menus"
 import { BTW_STOPPED } from "../src/btw/reducer"
 import { thoughtHeader } from "../src/chat/reasoning-summary"
 import { ABOUT_CHANGES, unreportedEditsExplanation } from "../src/changes/tree"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 
@@ -38,11 +39,7 @@ async function start(page: Page, info: TestInfo, name: string) {
   page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => { sent.push(JSON.parse(payload.toString())) }))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, project)
   return { errors, watch, sent, session: new URL(page.url()).pathname }
 }
 

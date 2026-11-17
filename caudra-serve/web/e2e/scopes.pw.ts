@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
@@ -46,20 +47,12 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(join(runtime.project, second!))
-  await page.getByTestId("new-session").click()
+  await startSession(page, join(runtime.project, second!))
   await chat(page, `${SMOKE_PROMPT} ${SEARCH_WORD}`)
   const found = new URL(page.url()).pathname
 
-  await page.getByRole("button", { name: "New session", exact: true }).click()
-  const flow = page.getByRole("dialog", { name: "New session", exact: true })
-  if (!(await flow.getByTestId("cwd").isVisible())) await flow.getByText("Advanced directory", { exact: true }).click()
-  await flow.getByTestId("cwd").fill(join(runtime.project, first!))
-  await flow.getByTestId("new-session").click()
-  await expect(flow).not.toBeVisible()
-  await expect(page).not.toHaveURL((url) => url.pathname === found)
+  await page.getByTestId("sidebar-buttons").getByRole("button", { name: "New session", exact: true }).click()
+  expect(await startSession(page, join(runtime.project, first!))).not.toBe(found)
   await chat(page, SMOKE_PROMPT)
 
   const pick = async (name: string) => {

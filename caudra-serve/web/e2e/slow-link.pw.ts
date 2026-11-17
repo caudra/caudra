@@ -8,6 +8,7 @@ import { constants, createDeflateRaw } from "node:zlib"
 
 import { TERMINAL_METRICS_GLOBAL, type MetricsSnapshot, type TerminalMetricsView } from "../src/terminal/metrics"
 import { LINK_VARIABLE } from "./slow-link"
+import { startSession } from "./actions"
 
 const KEYS = "abcdefghij"
 const FLOOD_LINES = 30_000
@@ -42,11 +43,7 @@ async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
 }
 
 const metrics = (page: Page) =>

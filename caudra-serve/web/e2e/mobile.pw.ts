@@ -10,6 +10,7 @@ import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE, UNSCRIPTED_REPLY } from "./model"
 import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
@@ -33,11 +34,7 @@ async function signIn(page: Page, cwd: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, cwd)
 }
 
 const noPageScroll = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.body.scrollWidth <= innerWidth)

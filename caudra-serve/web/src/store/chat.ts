@@ -5,7 +5,16 @@ import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
-import { QUEUE_LANES_FEATURE, TASK_QUEUE_FEATURE, type PlanChoice, type QueuedDelivery, type RevertAnchor } from "@/acp/controls"
+import {
+  IMPLEMENT_PLAN_FEATURE,
+  implementedSchema,
+  QUEUE_LANES_FEATURE,
+  SESSION_IMPLEMENT_PLAN,
+  TASK_QUEUE_FEATURE,
+  type PlanChoice,
+  type QueuedDelivery,
+  type RevertAnchor,
+} from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
@@ -77,6 +86,9 @@ export interface ChatState {
   refreshQueue: (sessionId: string) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
+  /** Implements the plan `sessionId` finished in Plan: in it, or with `clearContext` in a fresh
+   * session that opens in a tab. Answers why the plan did not come over whole, when it did not. */
+  implementPlan: (sessionId: string, clearContext: boolean) => Promise<string | null>
   retryPrompt: (sessionId: string) => Promise<void>
   /** Forks `id`, before `messageId` if given, and opens the child as
    * `placement` says, beside `id`'s chat unless given, and it loads before
@@ -218,6 +230,18 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       rewindPrompt: async (sessionId, messageId) => {
         const content = await connected(sessionId).rewind(sessionId, messageId)
         get().setDraft(sessionId, draftFromBlocks(content))
+      },
+      implementPlan: async (sessionId, clearContext) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, IMPLEMENT_PLAN_FEATURE)) throw new Error(NEWER_SERVER)
+        const answer = implementedSchema.parse(await explained(through.control(sessionId, SESSION_IMPLEMENT_PLAN, { clearContext })))
+        if (answer.sessionId !== undefined) {
+          const target = sessionTarget(get(), sessionId)
+          const cwd = get().sessions[sessionId]?.cwd ?? (await runtime.api(target).directory(sessionId)).cwd
+          get().open({ id: answer.sessionId, cwd, title: null, ...target }, "tab")
+          void get().refreshSessions()
+        }
+        return answer.warning ?? null
       },
       retryPrompt: async (sessionId) => {
         if (!supports(sessionId, RETRY_FEATURE)) throw new Error(NEWER_SERVER)

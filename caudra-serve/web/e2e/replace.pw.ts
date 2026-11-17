@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { chooseTheme } from "./settings"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const ORIGINAL = "hello item-12\n"
@@ -33,11 +34,7 @@ test("preview and replace saved files without losing drafts or stale edits", asy
   page.on("console", message => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, root)
   await page.goto(`${new URL(page.url()).pathname}?panel=files&file=a.txt:1`)
   const clean = page.getByRole("textbox", { name: "Editor for a.txt", exact: true })
   await expect(clean).toContainText(ORIGINAL.trim())

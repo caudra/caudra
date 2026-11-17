@@ -39,7 +39,6 @@ use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
-use caudra_storage::plans::PlanFile;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
@@ -136,15 +135,15 @@ use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
     FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
 };
-use crate::types::{AutopilotEvent, BatchToolEntry, HOST_EVENT_RUN_ID, TodoItem};
+use crate::types::{AutopilotEvent, HOST_EVENT_RUN_ID, TodoItem};
 use crate::workflow::{KeepRecord, WorkflowHandle};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
     ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
     McpSession, OpenTurn, PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox,
     SettingsChange, SharedHistory, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore,
-    SubagentTaskSpec, ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines, commits,
-    mentions, open_stored_session_with_cursor, record_tool_call, template,
+    SubagentTaskSpec, ThinkingConfig, ToolDoneEvent, ToolOutputLines, commits, mentions,
+    open_stored_session_with_cursor, record_tool_call, template,
 };
 #[cfg(debug_assertions)]
 use crate::{ExtractedCommand, InterruptSource};
@@ -206,10 +205,6 @@ const MILLIS_PER_SECOND: i64 = 1_000;
 
 /// The facts' `status_since`, which the session's tally stamps.
 const UNSTAMPED_STATUS: i64 = 0;
-
-const IMPLEMENT_VERB: &str = "Implement";
-
-const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
 
 const LOCAL_CD_BUSY: &str =
     "cd: wait for queued prompts, subagents and workflow runs to finish first";
@@ -3624,14 +3619,7 @@ impl PlanHandoff {
         }
         match &envelope.event {
             AgentEvent::ToolDone(done) => {
-                let written = done.plan_write_result().or_else(|| match &done.output {
-                    ToolOutput::Batch { entries, .. } => entries
-                        .iter()
-                        .rev()
-                        .find_map(BatchToolEntry::plan_write_result),
-                    _ => None,
-                });
-                let written = written?;
+                let written = done.written_plan()?;
                 let mut state = self.lock();
                 (state.written.as_ref() != Some(&written))
                     .then(|| state.written.insert(written).clone())
@@ -3665,33 +3653,15 @@ impl PlanHandoff {
     }
 }
 
-/// The plan `written` names as the session holds it now, so an edit saved to its file after the
-/// agent wrote it is what runs. A file that no longer reads keeps what the agent wrote.
-async fn held_plan(written: PlanWriteResult) -> PlanWriteResult {
-    let PlanTarget::Local(path) = written.target().clone() else {
-        return written;
-    };
-    match smol::unblock(move || PlanFile::new(path)?.read()).await {
-        Ok(content) if !content.trim().is_empty() => {
-            PlanWriteResult::new(written.target().clone(), content)
-        }
-        Ok(_) => written,
-        Err(error) => {
-            warn!(%error, "the plan to implement no longer reads, so it runs as the agent wrote it");
-            written
-        }
-    }
-}
-
 /// The implement run's opening, as the plan card's Implement words it. It is an autopilot
 /// observation rather than a message, so the run reads as no human's.
 fn implement_message(seq: u32, written: &PlanWriteResult) -> Message {
-    let header = match written.target() {
-        PlanTarget::Local(path) => format!("{IMPLEMENT_PLAN_PREFIX} from `{}`.", path.display()),
-        PlanTarget::Remote(_) => format!("{IMPLEMENT_VERB} {}.", plan::SESSION_PLAN_LABEL),
-    };
     Message::autopilot_observation(
-        format!("{header}\n\n{}", written.content()),
+        format!(
+            "{}\n\n{}",
+            plan::implement_header(written.target()),
+            written.content()
+        ),
         AutopilotOrigin {
             seq,
             kind: AutopilotMessageKind::Implement,
@@ -5938,6 +5908,7 @@ fn bounded(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ToolOutput;
     use crate::session::control::QueueControl;
     use caudra_storage::id::ControllerId;
 

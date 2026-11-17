@@ -70,6 +70,7 @@ mod caudra;
 mod conflict;
 mod hunk;
 mod intel;
+mod overview;
 
 const FILE: &str = "hello.txt";
 const CLONE: &str = "clone";

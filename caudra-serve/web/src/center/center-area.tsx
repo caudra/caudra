@@ -18,6 +18,7 @@ import { nodeOf } from "@/lib/node"
 import { routedSession, useLeaveSession, useOpenSession } from "@/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
+const Home = lazy(() => import("@/home/home"))
 const IntelSurfaces = lazy(() => import("@/intel/surfaces"))
 const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
 const BrowserPage = lazy(() => import("@/browser/page"))
@@ -125,14 +126,23 @@ function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
   const { shown, focused } = useTabShown(id)
   const launched = useApp((state) => state.launchedSession)
+  const offered = useApp((state) => state.cardLaunches[id]?.text)
   if (tab === undefined) return null
   switch (tab.kind) {
+    case "home":
+      return (
+        <MainPane>
+          <Suspense fallback={<p className={LOADING}>Loading Home…</p>}>
+            <Home id={id} shown={shown} />
+          </Suspense>
+        </MainPane>
+      )
     case "chat":
       return <ChatContent tab={tab} shown={shown} />
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} complete={(session) => launched(id, session)} />
+          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} prompt={offered} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":

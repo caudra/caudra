@@ -22,6 +22,7 @@ import { shoot } from "./timeline"
 import { PLAN_CHOICE_TEXTS, SESSION_CANCEL } from "../src/acp/controls"
 import { ACTION_LABELS, MODE_NAMES, ROW_MENU_LABEL, STOP_WORK_LABEL, WAITS_FOR_WORK_TEXT } from "../src/composer/lanes"
 import { pendingModeText } from "../src/controls/model"
+import { startSession } from "./actions"
 
 const PENDING = pendingModeText({ selected: PLAN_MODE, inForce: MODE_NAMES.build })
 const ADMISSION = "_caudra/queue/admission"
@@ -91,10 +92,7 @@ async function withBackgroundWork(page: Page, info: TestInfo, runtime: Runtime, 
   await exec("git", ["init", "-b", `${name}-test`], { cwd: project, env: runtime.env })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, project)
   const start = await modelLogLength()
   const input = page.getByTestId("prompt")
   await input.fill(PLAN_WAIT_PROMPT)

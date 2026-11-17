@@ -144,17 +144,18 @@ test("issue details render code safely and attach verbatim body and comments to 
   expect(close).toHaveBeenCalledTimes(1)
 })
 
-test("start a session runs the existing creation flow and attaches to its returned session", async () => {
+test("start a session picks a place, starts there and attaches the issue to its returned session", async () => {
   const close = mock()
   const busy = mock()
   const { store, router } = await mount(<IssueDetailPane connection={CONNECTION.id} issueKey={ISSUE.key} close={close} onBusyChange={busy} />, async () => Response.json(ISSUE))
   const create = mock(async () => { store.setState({ activeSessionId: SESSION }) })
   store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {} })
   await click(button("Start a session"))
-  await act(async () => { await import("@/sessions/new-session") })
+  await act(async () => { await import("@/sessions/session-starter"); await import("@/sessions/place-picker") })
   expect(document.querySelector('[data-testid="new-session-flow"]')).not.toBeNull()
   await type(document.querySelector<HTMLInputElement>('[data-testid="cwd"]')!, "/workspace/project")
-  await act(async () => { document.querySelector("form")!.requestSubmit() })
+  await act(async () => { document.querySelector<HTMLFormElement>('[data-testid="place-picker"]')!.requestSubmit() })
+  await act(async () => { document.querySelector<HTMLFormElement>('[data-testid="new-session-flow"] form')!.requestSubmit() })
   expect(create).toHaveBeenCalledTimes(1)
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", text: issueText(ISSUE) }])
   expect(router.state.location.pathname).toBe(`/sessions/${SESSION}`)

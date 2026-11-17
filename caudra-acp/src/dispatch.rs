@@ -67,7 +67,8 @@ use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{
-    btw, changes, compose, controls, locked, mcp_resources, rename, rewind, task_queue, tasks,
+    btw, changes, compose, controls, implement, locked, mcp_resources, rename, rewind, task_queue,
+    tasks,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -158,7 +159,7 @@ struct ReplaySnapshot {
     through: Option<u64>,
 }
 
-enum SelectedSetting {
+pub(crate) enum SelectedSetting {
     Model(Box<SessionModel>),
     Mode(Box<ModeSelected>),
     Thinking(ThinkingConfig),
@@ -169,13 +170,46 @@ enum SelectedSetting {
 pub(crate) struct SettingsSelected {
     session: SessionId,
     outbound: Outbound,
-    caller: Caller,
+    /// `None` when the server selected the setting itself, and only `applied` hears of it.
+    caller: Option<Caller>,
     mode_response: bool,
     result: Result<SelectedSetting, AcpError>,
-    applied: Sender<()>,
+    applied: Sender<Result<(), AcpError>>,
 }
 
 type SettingFuture = Pin<Box<dyn Future<Output = Result<SelectedSetting, AcpError>> + Send>>;
+
+/// Has the server apply `result`, the setting selected for `session`, and answer `caller`, when
+/// there is one, as a `mode_response` or a config option's. Resolves once the server applied it,
+/// to whether it did.
+pub(crate) async fn apply_setting(
+    events: WeakSender<Incoming>,
+    session: SessionId,
+    outbound: Outbound,
+    caller: Option<Caller>,
+    mode_response: bool,
+    result: Result<SelectedSetting, AcpError>,
+) -> Result<(), AcpError> {
+    let Some(events) = events.upgrade() else {
+        if let Some(caller) = caller {
+            outbound.reply(caller, Err(session_ended()));
+        }
+        return Err(session_ended());
+    };
+    let (applied, response) = flume::bounded(1);
+    let _ = events.send(Incoming::SettingsSelected(Box::new(SettingsSelected {
+        session,
+        outbound,
+        caller,
+        mode_response,
+        result,
+        applied,
+    })));
+    response
+        .recv_async()
+        .await
+        .unwrap_or_else(|_| Err(session_ended()))
+}
 
 enum ReplayQueued {
     Request(Value),
@@ -346,6 +380,7 @@ impl Server {
                     controls::SESSION_UNREVERT,
                     controls::LIVE_SWITCH,
                     controls::RETRY_NOW,
+                    implement::SESSION_IMPLEMENT_PLAN,
                 ]
                 .contains(&method))
         {
@@ -361,6 +396,7 @@ impl Server {
             rewind::SESSION_REWIND => self.rewind(caller, &raw),
             rewind::SESSION_RETRY => self.retry(caller, &raw),
             rename::SESSION_RENAME => self.rename(caller, &raw),
+            implement::SESSION_IMPLEMENT_PLAN => self.implement_plan(caller, &raw),
             SESSION_LIST => self.list_stored_sessions(caller, &raw),
             SESSION_CANCEL | SESSION_CANCEL_FENCED => self.cancel_session(caller.connection, raw),
             SESSION_CLOSE => self.close_session(caller, raw, Closing::Close),
@@ -1054,20 +1090,8 @@ impl Server {
             let mode_response = method == SESSION_SET_MODE;
             state.owner.dispatch(async move {
                 let result = selecting.await;
-                let (applied, response) = flume::bounded(1);
-                if let Some(events) = events.upgrade() {
-                    let _ = events.send(Incoming::SettingsSelected(Box::new(SettingsSelected {
-                        session: sid,
-                        outbound,
-                        caller,
-                        mode_response,
-                        result,
-                        applied,
-                    })));
-                    let _ = response.recv_async().await;
-                } else {
-                    outbound.reply(caller, Err(session_ended()));
-                }
+                let _ =
+                    apply_setting(events, sid, outbound, Some(caller), mode_response, result).await;
             });
             return;
         }
@@ -1123,8 +1147,10 @@ impl Server {
             }
             _ => Err(request_cancelled()),
         };
-        outbound.reply(caller, result);
-        drop(applied);
+        let _ = applied.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        if let Some(caller) = caller {
+            outbound.reply(caller, result);
+        }
     }
 
     fn active(&self, sid: &SessionId) -> Result<&SessionState, AcpError> {

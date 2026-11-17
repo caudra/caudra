@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { startSession } from "./actions"
 
 const FILE = "tracked.ts"
 const UNTRACKED = "untracked.ts"
@@ -29,12 +30,7 @@ async function fixture(name: string) {
 async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
-  await page.waitForURL(/\/sessions\/[^/?]+/)
+  await startSession(page, cwd)
   return new URL(page.url()).pathname
 }
 

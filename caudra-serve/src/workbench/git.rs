@@ -566,7 +566,7 @@ pub(super) async fn origins(
 
 /// The sessions this node shows that made any of `commits`. They only
 /// annotate the history, so a store that cannot say leaves them out.
-fn origins_of(
+pub(super) fn origins_of(
     node: &NodeState,
     repo: &Repo,
     commits: &[&str],

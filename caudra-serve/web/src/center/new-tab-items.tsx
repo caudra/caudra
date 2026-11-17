@@ -1,10 +1,10 @@
 import { useContext, type ReactNode } from "react"
-import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, SquareTerminalIcon } from "lucide-react"
+import { FilePlusIcon, GlobeIcon, HouseIcon, MessageSquarePlusIcon, SquareTerminalIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { sessionBrowserProject, useSessionBrowserProject } from "@/browser/discovery"
-import type { GroupId } from "@/center/model"
-import { NEW_CHAT, newChatTab } from "@/center/tab-menu"
+import { HOME, type GroupId } from "@/center/model"
+import { HOME_LABEL, NEW_CHAT, newChatTab } from "@/center/tab-menu"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
@@ -30,7 +30,7 @@ export interface OpenPlace {
 /** What a New menu offers: a tab it opens at once, or `places` to pick from
  * first, each greyed out with the reason its machine refuses when `refuses`. */
 export interface NewTabItem {
-  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab"
+  id: "home" | "new-chat" | "new-file" | "new-terminal" | "new-browser-tab"
   label: string
   icon: ReactNode
   disabled: boolean
@@ -69,6 +69,17 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
       target = sessionBrowserProject(store.getState(), sessionId).project
     }
     if (target !== null) openTab({ kind: "browser-new", node, project: target, nonce: randomId() }, { group, focus: true })
+  }
+  const home: NewTabItem = {
+    id: "home",
+    label: HOME_LABEL,
+    icon: <HouseIcon />,
+    disabled: false,
+    note: null,
+    run: () => {
+      opened()
+      openTab(HOME, { group, focus: true })
+    },
   }
   const chat: NewTabItem = {
     id: "new-chat",
@@ -152,5 +163,5 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
             void openBrowser()
           },
         }
-  return [chat, file, terminal, browser]
+  return [chat, home, file, terminal, browser]
 }

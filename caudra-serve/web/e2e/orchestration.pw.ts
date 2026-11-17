@@ -54,6 +54,7 @@ import {
 } from "../src/chat/children/words"
 import { SESSION_MENU } from "../src/lib/menu-labels"
 import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
+import { startSession } from "./actions"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
   page,
@@ -99,11 +100,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       cwd: runtime.project
     })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible()))
-      await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(ORCHESTRATION_PROMPT)
     await page.getByTestId("send").click()
     await expect(
@@ -247,10 +244,7 @@ test("two children stream into their cards and conversations, take guidance and 
     expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
   await page.getByTestId("send").click()
   const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
@@ -379,10 +373,7 @@ test("a running child moves to the background from its card, and its card and th
   try {
     const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(BACKGROUND_PROMPT)
     await page.getByTestId("send").click()
     const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
@@ -462,10 +453,7 @@ test("in a session whose children have no sessions of their own, each child's ca
   try {
     const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
     await page.getByTestId("send").click()
     await modelReached(CHILD_A_WAIT)

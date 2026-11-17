@@ -10,6 +10,7 @@ import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, R
 import { ABANDON_REASONS, ABANDONED_EFFECTS, REVISED_NOTE } from "../src/chat/tools/provenance"
 import { ALL_ABANDONED } from "../src/chat/tools/summary"
 import { TURN_DETAILS, TURN_LABELS } from "../src/chat/turn/facts"
+import { startSession } from "./actions"
 
 /** The recorded wire of one early turn, as `caudra-acp` sent it to a structured client: live, then on reload. */
 const RECORDED = new URL("./fixtures/early/", import.meta.url)
@@ -96,10 +97,7 @@ async function start(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(HOLD_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })

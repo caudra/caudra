@@ -40,7 +40,7 @@ use super::{
     SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
     WorkStop, WorkTest, acknowledge_workflow_messages, announce_goal, announce_host,
     automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
-    count_autopilot_continuation, goal_kickoff_input, held_plan, implement_message, let_flushes_go,
+    count_autopilot_continuation, goal_kickoff_input, implement_message, let_flushes_go,
     lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
     prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
     record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
@@ -101,7 +101,7 @@ use crate::session::{
     SessionState, SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
 };
 use crate::task_guidance::TaskGuidance;
-use crate::tools::native::plan::PlanTarget;
+use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter};
 use crate::types::{BACKGROUND_EVENT_RUN_ID, CompactOutcome};
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
@@ -3019,7 +3019,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             let (Some(continuation), Some((seq, plan))) = (&continuation, chosen) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
-            let plan = held_plan(plan).await;
+            let plan = plan::held_plan(plan).await;
             automatic_input(continuation, vec![implement_message(seq, &plan)])
         };
         let before = selection_news.selection();

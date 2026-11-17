@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { chooseTab } from "./tabs"
 import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, CITED_OUT_OF_VIEW } from "../src/chat/cite-source"
+import { startSession } from "./actions"
 
 const FILE_TEXT = "composer-cite-file-context-5521"
 const FILE_CHIP = "fixture.txt:1"
@@ -52,10 +53,7 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   }))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, project)
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()
   const session = new URL(page.url()).pathname
