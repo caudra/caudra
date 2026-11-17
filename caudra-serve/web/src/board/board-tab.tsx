@@ -4,7 +4,7 @@ import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon,
 import { UNTITLED } from "@/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
@@ -28,7 +28,7 @@ import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } f
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
 import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
-import { activityOf, boardLabels, boardRepositories, boardSessions, cardDraft, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, filtering, launchDraft, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { useBoard } from "./use-board"
 
 const MARKDOWN_TYPE = "text/markdown;charset=utf-8"
@@ -76,7 +76,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const held = (lane: string) => board.cards.filter(card => card.lane === lane).length
   const startSession = (card: BoardCard) => {
     setOpened(null)
-    launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, cardDraft(card))
+    launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, launchDraft([card], board.lanes))
     if (phone) setPanel("chat")
   }
   const actions: BoardActions = {
@@ -170,7 +170,7 @@ function FilterBar({ board, tree, filter, setFilter, working }: FilterBarProps) 
             onCheckedChange={picked => toggle(label, picked)}>{label}</DropdownMenuCheckboxItem>)}
       </DropdownMenuContent>
     </DropdownMenu>
-    <SessionFilter board={board} filter={filter} setFilter={setFilter} />
+    <SessionFilter board={board} tree={tree} filter={filter} setFilter={setFilter} />
     <Button variant="ghost" size="xs" className="rounded-sm aria-pressed:bg-accent" aria-pressed={filter.working} onClick={() => setFilter({ ...filter, working: !filter.working })}>
       <ActivityIcon />Working now
     </Button>
@@ -228,8 +228,10 @@ function RepositoryPicker({ tree }: { tree: Worktree }) {
   </DropdownMenu>
 }
 
-/** Picks the session whose cards the board shows, among those linked to any card. */
-function SessionFilter({ board, filter, setFilter }: { board: Board; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+/** Picks the session whose cards the board shows, among those linked to any
+ * card, each named with the checkout it works in. */
+function SessionFilter({ board, tree, filter, setFilter }: { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+  const projects = useApp(state => projectsOf(state, nodeOf(tree)))
   const sessions = boardSessions(board.cards)
   const picked = sessions.find(link => link.session === filter.session)
   const label = picked ? picked.title || UNTITLED : null
@@ -243,10 +245,17 @@ function SessionFilter({ board, filter, setFilter }: { board: Board; filter: Boa
       {sessions.length === 0 ? <DropdownMenuItem disabled>No linked sessions yet</DropdownMenuItem>
         : sessions.map(link => <DropdownMenuCheckboxItem key={link.session} checked={filter.session === link.session}
           onCheckedChange={checked => setFilter({ ...filter, session: checked ? link.session : null })}>
-          <span className="truncate">{link.title || UNTITLED}</span>
+          <SessionName title={link.title || UNTITLED} checkout={checkoutNameAt(link.cwd, projects ?? [])} />
         </DropdownMenuCheckboxItem>)}
     </DropdownMenuContent>
   </DropdownMenu>
+}
+
+function SessionName({ title, checkout }: { title: string; checkout: string | null }) {
+  return <span className="flex min-w-0 flex-col">
+    <span className="truncate">{title}</span>
+    {checkout && <span className="truncate text-xs text-muted-foreground">{checkout}</span>}
+  </span>
 }
 
 type DeleteLaneProps = { lane: BoardLane; lanes: BoardLane[]; cards: number; api: BoardApi; apply: (board: Board) => void; close: () => void }
@@ -265,21 +274,23 @@ function DeleteLaneDialog({ lane, lanes, cards, api, apply, close }: DeleteLaneP
   }
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent onCloseAutoFocus={returnFocus}>
-      <form className="space-y-4" onSubmit={event => { event.preventDefault(); remove() }}>
+      <DialogForm onSubmit={event => { event.preventDefault(); remove() }}>
         <DialogHeader>
           <DialogTitle>Delete lane {lane.name}?</DialogTitle>
           <DialogDescription>It holds {cards === 1 ? "1 card" : `${cards} cards`}. Choose the lane they move to.</DialogDescription>
         </DialogHeader>
-        <Select value={destination} disabled={busy} onValueChange={setDestination}>
-          <SelectTrigger aria-label="Move cards to" className="w-full"><SelectValue /></SelectTrigger>
-          <SelectContent>{others.map(other => <SelectItem key={other.id} value={other.id}>{other.name}</SelectItem>)}</SelectContent>
-        </Select>
-        {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
+        <DialogBody className="space-y-4">
+          <Select value={destination} disabled={busy} onValueChange={setDestination}>
+            <SelectTrigger aria-label="Move cards to" className="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent>{others.map(other => <SelectItem key={other.id} value={other.id}>{other.name}</SelectItem>)}</SelectContent>
+          </Select>
+          {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
+        </DialogBody>
         <DialogFooter>
           <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={close}>Cancel</Button>
           <Button type="submit" variant="destructive" className="min-h-11 sm:min-h-9" disabled={busy || !destination}>{busy ? "Deleting…" : "Delete Lane"}</Button>
         </DialogFooter>
-      </form>
+      </DialogForm>
     </DialogContent>
   </Dialog>
 }

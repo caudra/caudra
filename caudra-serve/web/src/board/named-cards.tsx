@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useState } from "react"
 import { KanbanIcon, LinkIcon, PinIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -52,18 +52,32 @@ function TreeSessionCards({ tree, sessionId }: { tree: Worktree; sessionId: stri
   return <div className="flex min-w-0 shrink items-center gap-1" data-testid="session-cards"><CardChips named={named} tree={tree} /></div>
 }
 
-/** The cards that pin commit `id` or are linked to the session that made it,
- * and a button to pin it on another, as a row of a commit's header. */
-export function CommitCards({ client, tree, commit }: { client: ReturnType<typeof workbenchClient>; tree: Worktree; commit: string }) {
-  const api = useMemo(() => boardApi(client), [client])
-  const read = useCallback(() => api.commitCards(commit), [api, commit])
-  const named = useNamedCards(read, nodeOf(tree))
+type CommitCardsProps = { client: ReturnType<typeof workbenchClient>; tree: Worktree; commit: string }
+
+function useCommitCards({ client, tree, commit }: CommitCardsProps) {
+  const read = useCallback(() => boardApi(client).commitCards(commit), [client, commit])
+  return useNamedCards(read, nodeOf(tree))
+}
+
+/** The cards that pin `commit` or are linked to the session that made it, as
+ * a line of a commit's hover card: none when there are none. */
+export function CommitCardLine(props: CommitCardsProps) {
+  const named = useCommitCards(props)
+  if (!named?.cards.length) return null
+  return <p className="flex flex-wrap items-center gap-1 text-muted-foreground" data-testid="commit-cards">Cards <CardChips named={named} tree={props.tree} /></p>
+}
+
+/** The cards that pin `commit` or are linked to the session that made it,
+ * and a button to pin it on another, as a row of a commit's details. */
+export function CommitCards(props: CommitCardsProps) {
+  const { client, commit } = props
+  const named = useCommitCards(props)
   const [picking, setPicking] = useState(false)
   const pinned = (id: string) => named?.cards.some(card => card.id === id && card.pinned) ?? false
   return <>
     <dt className="text-muted-foreground">Cards</dt>
     <dd className="flex min-w-0 flex-wrap items-center gap-1">
-      {named && <CardChips named={named} tree={tree} />}
+      {named && <CardChips named={named} tree={props.tree} />}
       <Button variant="ghost" size="xs" onClick={() => setPicking(true)}><LinkIcon />Link to card…</Button>
       {picking && <CardPicker client={client} title="Link commit to card" description="The card lists the commit under Pinned commits."
         linked={card => pinned(card.id)} link={(board, card) => board.addRef(card.id, { kind: "commit", value: commit })} close={() => setPicking(false)} />}

@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { untitledTitle, type CenterTab, type TabId } from "@/center/model"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
@@ -137,54 +137,56 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench" showCloseButton={!busy} data-testid="save-as">
       {replacing !== null
-        ? <form onSubmit={event => { event.preventDefault(); replace(replacing) }} className="space-y-4">
+        ? <DialogForm onSubmit={event => { event.preventDefault(); replace(replacing) }}>
           <DialogHeader>
             <DialogTitle>{`${REPLACE} ${replacing.split("/").at(-1)}?`}</DialogTitle>
             <DialogDescription className="break-words">{`${target?.root}/${replacing}`} already exists. Replacing it overwrites its contents.</DialogDescription>
           </DialogHeader>
-          {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
+          {error && <DialogBody><p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p></DialogBody>}
           <DialogFooter>
             <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={() => { setReplacing(null); setError(null) }}>Back</Button>
             <Button autoFocus className="min-h-11" variant="destructive" type="submit" disabled={busy}>{busy ? "Working…" : REPLACE}</Button>
           </DialogFooter>
-        </form>
-        : <form onSubmit={event => { event.preventDefault(); create() }} className="space-y-4">
+        </DialogForm>
+        : <DialogForm onSubmit={event => { event.preventDefault(); create() }}>
           <DialogHeader>
             <DialogTitle>{SAVE_AS_TITLE}</DialogTitle>
             <DialogDescription>Pick where {untitledTitle(tab)} goes. Caudra makes any missing folders.</DialogDescription>
           </DialogHeader>
-          {worktrees.length === 0
-            ? <p className="text-sm text-muted-foreground">{NO_WORKTREES}</p>
-            : <fieldset disabled={busy} className="grid min-w-0 gap-4">
-              <label className="grid min-w-0 gap-1.5 text-sm">
-                Worktree
-                <select aria-label="Worktree" className={SELECT} value={chosen ?? ""} onChange={event => { setChosen(event.target.value); setPlace(WORKTREE_PLACE); setFolder("") }}>
-                  {projects.map(project => <optgroup key={`${nodeOf(project)}/${project.instance ?? ""}/${project.id}`} label={remote ? `${machines[nodeOf(project)]}${PLACE_SEPARATOR}${project.name}` : project.name}>
-                    {(project.worktrees ?? []).map(tree => <option key={keyOf(tree)} value={keyOf(tree)}>{worktreeName(tree)}</option>)}
-                  </optgroup>)}
-                </select>
-              </label>
-              <label className="grid min-w-0 gap-1.5 text-sm">
-                Save in
-                <select aria-label="Save in" className={SELECT} value={place} onChange={event => { setPlace(event.target.value as Place); setFolder("") }}>
-                  <option value={WORKTREE_PLACE}>The worktree</option>
-                  {mounts.map(mount => <option key={mount.kind} value={mount.kind}>{CAUDRA_TITLES[mount.kind]}</option>)}
-                </select>
-              </label>
-              <Input aria-label="Folder path" placeholder="Folder, blank for the top level" list={listId} value={folder} onChange={event => setFolder(event.target.value)} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
-              <datalist id={listId}>{folders.map(entry => <option key={entry} value={entry} />)}</datalist>
-              <label className="grid min-w-0 gap-1.5 text-sm">
-                Name
-                <Input autoFocus aria-label="File name" value={fileName} onChange={event => setName(event.target.value)} required autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
-              </label>
-              {target && <p className="break-all text-xs text-muted-foreground" data-testid="save-as-path">{`${target.root}/${path}`}</p>}
-            </fieldset>}
-          {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
+          <DialogBody className="space-y-4">
+            {worktrees.length === 0
+              ? <p className="text-sm text-muted-foreground">{NO_WORKTREES}</p>
+              : <fieldset disabled={busy} className="grid min-w-0 gap-4">
+                <label className="grid min-w-0 gap-1.5 text-sm">
+                  Worktree
+                  <select aria-label="Worktree" className={SELECT} value={chosen ?? ""} onChange={event => { setChosen(event.target.value); setPlace(WORKTREE_PLACE); setFolder("") }}>
+                    {projects.map(project => <optgroup key={`${nodeOf(project)}/${project.instance ?? ""}/${project.id}`} label={remote ? `${machines[nodeOf(project)]}${PLACE_SEPARATOR}${project.name}` : project.name}>
+                      {(project.worktrees ?? []).map(tree => <option key={keyOf(tree)} value={keyOf(tree)}>{worktreeName(tree)}</option>)}
+                    </optgroup>)}
+                  </select>
+                </label>
+                <label className="grid min-w-0 gap-1.5 text-sm">
+                  Save in
+                  <select aria-label="Save in" className={SELECT} value={place} onChange={event => { setPlace(event.target.value as Place); setFolder("") }}>
+                    <option value={WORKTREE_PLACE}>The worktree</option>
+                    {mounts.map(mount => <option key={mount.kind} value={mount.kind}>{CAUDRA_TITLES[mount.kind]}</option>)}
+                  </select>
+                </label>
+                <Input aria-label="Folder path" placeholder="Folder, blank for the top level" list={listId} value={folder} onChange={event => setFolder(event.target.value)} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
+                <datalist id={listId}>{folders.map(entry => <option key={entry} value={entry} />)}</datalist>
+                <label className="grid min-w-0 gap-1.5 text-sm">
+                  Name
+                  <Input autoFocus aria-label="File name" value={fileName} onChange={event => setName(event.target.value)} required autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
+                </label>
+                {target && <p className="break-all text-xs text-muted-foreground" data-testid="save-as-path">{`${target.root}/${path}`}</p>}
+              </fieldset>}
+            {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
+          </DialogBody>
           <DialogFooter>
             <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={close}>Cancel</Button>
             <Button className="min-h-11" type="submit" disabled={busy || !target || fileName.trim() === ""}>{busy ? "Working…" : SAVE}</Button>
           </DialogFooter>
-        </form>}
+        </DialogForm>}
     </DialogContent>
   </Dialog>
 }

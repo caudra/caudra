@@ -15,6 +15,11 @@ import {
 import { revisionUrl, worktreeImageUrl, type ImageSource, type MediaSource } from "./model"
 
 export const UNAVAILABLE = "No longer available"
+export const LOADING_IMAGE = "Loading image…"
+const UNPREVIEWABLE = "This image format cannot be previewed."
+/** The query field naming the root session a stored image shows in. */
+export const SESSION_FIELD = "in_session"
+const NOT_MODIFIED = 304
 const IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -25,7 +30,16 @@ const IMAGE_TYPES = new Set([
 ])
 const MAX_BASE64_CHARS = 32 * 1024 * 1024
 const NO_REVISION_TICKET = "A file from a revision opens from its bytes, not a ticket."
-type MediaWorktree = Pick<Worktree, "id" | "root" | "node" | "instance">
+export type MediaWorktree = Pick<Worktree, "id" | "root" | "node" | "instance">
+/** Where an image source is read from: the worktree its file paths resolve
+ * in, the node and instance, and the root session that shows it. */
+export type ImageTarget = {
+  tree?: MediaWorktree | null
+  node?: NodeId
+  instance?: string
+  session?: string
+}
+export type ImageRead = { blob: Blob; etag: string | null }
 
 export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
@@ -138,27 +152,39 @@ export async function svgFrameTicket(
   return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node, instance)).url
 }
 
-export async function imageBlob(
+/** Fetches the image `source` names, or null when the server says the copy
+ * tagged `etag` is still current. A stored image names `session`, the root
+ * session that shows it, so the server finds its reference there first. */
+export async function fetchImage(
   source: ImageSource,
   signal: AbortSignal,
-  tree: MediaWorktree | null = null,
-  node?: NodeId,
-  instance?: string
-): Promise<Blob> {
-  let blob: Blob
+  { tree = null, node, instance, session }: ImageTarget,
+  etag: string | null = null
+): Promise<ImageRead | null> {
   if (source.type === "base64") {
     if (source.data.length > MAX_BASE64_CHARS || !IMAGE_TYPES.has(source.media_type))
-      throw new Error("This image format cannot be previewed.")
-    blob = new Blob([Uint8Array.from(atob(source.data), (char) => char.charCodeAt(0))], {
+      throw new Error(UNPREVIEWABLE)
+    // A reader that gives up in the same task, as a remounting view does, stops the decode.
+    await Promise.resolve()
+    signal.throwIfAborted()
+    const blob = new Blob([Uint8Array.from(atob(source.data), (char) => char.charCodeAt(0))], {
       type: source.media_type
     })
-  } else {
-    const url = sourceUrl(source, tree, node, instance)
-    blob = await (await mediaRequest(url, { signal })).blob()
+    return { blob, etag: null }
   }
-  if (!IMAGE_TYPES.has(blob.type.split(";")[0]))
-    throw new Error("This image format cannot be previewed.")
-  return blob
+  let url = sourceUrl(source, tree, node, instance)
+  if (source.type === "media" && session)
+    url += `${url.includes("?") ? "&" : "?"}${new URLSearchParams({ [SESSION_FIELD]: session })}`
+  let response: Response
+  try {
+    response = await mediaRequest(url, { signal, ...(etag !== null && { headers: { "If-None-Match": etag } }) })
+  } catch (error) {
+    if (error instanceof Refused && error.status === NOT_MODIFIED) return null
+    throw error
+  }
+  const blob = await response.blob()
+  if (!IMAGE_TYPES.has(blob.type.split(";")[0])) throw new Error(UNPREVIEWABLE)
+  return { blob, etag: response.headers.get("ETag") }
 }
 
 /** The bytes `source` names as an object URL, which the caller revokes. */

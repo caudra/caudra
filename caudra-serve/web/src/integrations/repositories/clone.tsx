@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { isAbsolute } from "@/lib/paths"
@@ -76,29 +76,31 @@ export function CloneForm({ node: initialNode, parent: initialParent, close }: {
     } catch (error) { if (current === version.current) setError(error) }
     finally { paging.current = false; if (current === version.current) setBusy(false) }
   }
-  return <Dialog open onOpenChange={value => { if (!value) close() }}><DialogContent className="max-h-[90dvh] overflow-auto">
+  return <Dialog open onOpenChange={value => { if (!value) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{CLONE_FROM_SERVICE}</DialogTitle><DialogDescription>Git uses this machine's credentials. Enter an absolute path to an allowed parent directory, or browse for one.</DialogDescription></DialogHeader>
-    <form className="space-y-3" onSubmit={event => {
+    <DialogForm onSubmit={event => {
       event.preventDefault()
       if (!selected || !parent.trim() || !reachable) return
       void clone({ id: randomId(), https_url: selected.clone_urls.https, ssh_url: selected.clone_urls.ssh, parent: parent.trim(), ...(name.trim() ? { name: name.trim() } : {}) }, node)
       close()
     }}>
-      <label className="grid gap-1 text-sm">Connection<select value={connection} onChange={event => setConnection(event.target.value)} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{connections.map(({ connection, descriptor }) => <option key={connection.id} value={connection.id}>{descriptor.name} · {connection.host}</option>)}</select></label>
-      <label className="grid gap-1 text-sm">Search repositories<Input value={query} onChange={event => setQuery(event.target.value)} /></label>
-      <div className="max-h-48 space-y-1 overflow-auto" role="group" aria-label="Repositories">{items.map(item => <Button type="button" key={item.path} variant={selected?.path === item.path ? "secondary" : "ghost"} className="w-full justify-start pointer-coarse:min-h-11" aria-pressed={selected?.path === item.path} onClick={() => setSelected(item)}>{item.path}{item.private ? " · Private" : ""}</Button>)}</div>
-      {busy && <p role="status" className="text-sm">Searching repositories…</p>}
-      {!busy && !items.length && !error && <p className="text-sm text-muted-foreground">No repositories found.</p>}
-      {cursor && <Button type="button" variant="ghost" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void more() }}>Load more</Button>}
-      <div className="grid gap-1 text-sm"><label htmlFor={parentId}>{PARENT_DIRECTORY}</label><div className="flex gap-1">
-        <Input id={parentId} value={parent} onChange={event => setParent(event.target.value)} placeholder="Absolute path of a directory" required />
-        <Button type="button" variant="outline" className="shrink-0 pointer-coarse:min-h-11" disabled={!reachable} onClick={() => setBrowsing(true)}>{BROWSE}</Button>
-      </div></div>
-      <label className="grid gap-1 text-sm">Machine<select value={node} onChange={event => { const selected = nodes.find(node => node === event.target.value); if (selected) setNode(selected) }} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{nodes.map((node, index) => <option key={node} value={node}>{nodeNames[index]}</option>)}</select></label>
-      <label className="grid gap-1 text-sm">Folder name (optional)<Input value={name} onChange={event => setName(event.target.value)} placeholder={selected?.path.split("/").at(-1)} /></label>
-      {error !== null && <IntegrationFailure error={error} />}
-      <Button className="pointer-coarse:min-h-11" disabled={!selected || !parent.trim() || !reachable}>Clone</Button>
-    </form>
+      <DialogBody className="space-y-3">
+        <label className="grid gap-1 text-sm">Connection<select value={connection} onChange={event => setConnection(event.target.value)} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{connections.map(({ connection, descriptor }) => <option key={connection.id} value={connection.id}>{descriptor.name} · {connection.host}</option>)}</select></label>
+        <label className="grid gap-1 text-sm">Search repositories<Input value={query} onChange={event => setQuery(event.target.value)} /></label>
+        <div className="max-h-48 space-y-1 overflow-auto" role="group" aria-label="Repositories">{items.map(item => <Button type="button" key={item.path} variant={selected?.path === item.path ? "secondary" : "ghost"} className="w-full justify-start pointer-coarse:min-h-11" aria-pressed={selected?.path === item.path} onClick={() => setSelected(item)}>{item.path}{item.private ? " · Private" : ""}</Button>)}</div>
+        {busy && <p role="status" className="text-sm">Searching repositories…</p>}
+        {!busy && !items.length && !error && <p className="text-sm text-muted-foreground">No repositories found.</p>}
+        {cursor && <Button type="button" variant="ghost" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void more() }}>Load more</Button>}
+        <div className="grid gap-1 text-sm"><label htmlFor={parentId}>{PARENT_DIRECTORY}</label><div className="flex gap-1">
+          <Input id={parentId} value={parent} onChange={event => setParent(event.target.value)} placeholder="Absolute path of a directory" required />
+          <Button type="button" variant="outline" className="shrink-0 pointer-coarse:min-h-11" disabled={!reachable} onClick={() => setBrowsing(true)}>{BROWSE}</Button>
+        </div></div>
+        <label className="grid gap-1 text-sm">Machine<select value={node} onChange={event => { const selected = nodes.find(node => node === event.target.value); if (selected) setNode(selected) }} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{nodes.map((node, index) => <option key={node} value={node}>{nodeNames[index]}</option>)}</select></label>
+        <label className="grid gap-1 text-sm">Folder name (optional)<Input value={name} onChange={event => setName(event.target.value)} placeholder={selected?.path.split("/").at(-1)} /></label>
+        {error !== null && <IntegrationFailure error={error} />}
+      </DialogBody>
+      <DialogFooter><Button className="pointer-coarse:min-h-11" disabled={!selected || !parent.trim() || !reachable}>Clone</Button></DialogFooter>
+    </DialogForm>
     {browsing && <FolderPicker node={node} title={CLONE_INTO} action={CHOOSE} {...(isAbsolute(parent.trim()) ? { start: parent.trim() } : {})} pick={async path => { setParent(path); return null }} close={() => setBrowsing(false)} />}
   </DialogContent></Dialog>
 }

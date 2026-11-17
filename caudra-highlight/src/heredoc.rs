@@ -90,7 +90,6 @@ impl Heredoc {
     }
 }
 
-#[derive(Debug, PartialEq)]
 struct Opening {
     delimiter: String,
     strip_tabs: bool,
@@ -187,41 +186,31 @@ fn language(command: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
+    use serde_json::{Value, json};
 
-    use super::{Opening, opened_by};
+    use super::opened_by;
 
-    #[test_case("python3 - <<'PY'", "PY", false, Some("python"); "a_quoted_python_delimiter")]
-    #[test_case("cd /tmp && /usr/bin/python3.12 - <<EOF", "EOF", false, Some("python"); "a_versioned_path_after_a_list")]
-    #[test_case("PYTHONPATH=src python3 <<-\"END\"", "END", true, Some("python"); "an_assignment_and_tab_stripping")]
-    #[test_case("sqlite3 db.sqlite <<'SQL'", "SQL", false, Some("sql"); "an_exact_name_with_a_digit")]
-    #[test_case("x=$(node <<JS", "JS", false, Some("js"); "inside_a_substitution")]
-    #[test_case("cat <<EOF > notes.md", "EOF", false, None; "a_command_with_no_language")]
-    #[test_case("cat <<\\E'N'D", "END", false, None; "an_escaped_and_partly_quoted_delimiter")]
-    #[test_case("cat <<<'x' && python3 - <<'PY'", "PY", false, Some("python"); "after_a_here_string")]
-    fn a_heredoc_names_its_delimiter_and_language(
-        line: &str,
-        delimiter: &str,
-        strip_tabs: bool,
-        language: Option<&'static str>,
-    ) {
-        assert_eq!(
-            opened_by(line),
-            Some(Opening {
-                delimiter: delimiter.into(),
-                strip_tabs,
-                language,
-            })
-        );
-    }
+    /// Shared with the web client's port in `caudra-serve/web`, so the two
+    /// cannot drift on which lines open a heredoc.
+    const SHARED_CASES: &str = include_str!("../testdata/heredoc.json");
 
-    #[test_case("python3 - <<<'print(1)'"; "a_here_string")]
-    #[test_case("echo 'python3 - <<PY'"; "inside_single_quotes")]
-    #[test_case("echo \"a <<PY\""; "inside_double_quotes")]
-    #[test_case("echo a \\<<PY"; "an_escaped_operator")]
-    #[test_case("ls # python3 <<PY"; "inside_a_comment")]
-    #[test_case("python3 - <<"; "no_delimiter")]
-    fn a_line_opens_no_heredoc(line: &str) {
-        assert_eq!(opened_by(line), None);
+    #[test]
+    fn every_shared_case_opens_what_it_names() {
+        let cases: Vec<Value> = serde_json::from_str(SHARED_CASES).unwrap();
+        for case in cases {
+            let opened = opened_by(case["line"].as_str().unwrap()).map(|opening| {
+                json!({
+                    "delimiter": opening.delimiter,
+                    "strip_tabs": opening.strip_tabs,
+                    "language": opening.language,
+                })
+            });
+            assert_eq!(
+                opened.unwrap_or(Value::Null),
+                case["opens"],
+                "{}",
+                case["name"]
+            );
+        }
     }
 }

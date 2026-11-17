@@ -19,22 +19,30 @@ import "./media.css"
 
 const Lightbox = lazy(() => import("./lightbox"))
 const NO_SUBSCRIPTION = () => () => {}
-const MediaContext = createContext<{ sessionId: string; open: (item: MediaItem) => void } | null>(
-  null
-)
+const MediaContext = createContext<{
+  sessionId: string
+  rootSessionId: string
+  open: (item: MediaItem) => void
+} | null>(null)
 
 export function MediaProvider({
   media,
   sessionId,
+  rootSessionId = sessionId,
   children
 }: {
   /** Every media item of the conversation, read only once one is opened. */
   media: () => MediaItem[]
   sessionId: string
+  /** The session whose history holds the conversation: a subagent's parent. */
+  rootSessionId?: string
   children: ReactNode
 }) {
   const [selected, setSelected] = useState<MediaItem | null>(null)
-  const value = useMemo(() => ({ sessionId, open: setSelected }), [sessionId])
+  const value = useMemo(
+    () => ({ sessionId, rootSessionId, open: setSelected }),
+    [sessionId, rootSessionId]
+  )
   return (
     <MediaContext value={value}>
       {children}
@@ -60,6 +68,11 @@ export function MediaProvider({
 
 export function useMedia() {
   return useContext(MediaContext)
+}
+
+/** The saved session whose history holds the media shown, if any. */
+export function useMediaSession(): string | undefined {
+  return useMedia()?.rootSessionId || undefined
 }
 
 export function useMediaCwd(): string | null {
@@ -98,7 +111,7 @@ export function useMediaWorktreeKey(): string {
     store?.subscribe ?? NO_SUBSCRIPTION,
     () => {
       const tree = worktree()
-      return tree ? `${tree.instance ?? ""}\n${tree.id}\n${tree.root}` : ""
+      return tree ? `${tree.node ?? ""}\n${tree.instance ?? ""}\n${tree.id}\n${tree.root}` : ""
     },
     () => ""
   )

@@ -2,7 +2,7 @@ import { useRef, type RefObject } from "react"
 
 import { PLAN_CHOICE_TEXTS, type PlanChoice } from "@/acp/controls"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { useApp } from "@/store"
 
@@ -30,7 +30,6 @@ export function PlanChoiceDialog({ sessionId, input }: { sessionId: string; inpu
       }}
     >
       <DialogContent
-        className="composer-dialog"
         data-testid="plan-choice"
         showCloseButton={false}
         onCloseAutoFocus={(event) => {
@@ -38,15 +37,19 @@ export function PlanChoiceDialog({ sessionId, input }: { sessionId: string; inpu
           moveKeyboardTo(input.current)
         }}
       >
-        <DialogTitle>{PLAN_CHOICE_TEXTS.title}</DialogTitle>
-        <DialogDescription asChild>
-          <div className="flex flex-col gap-1">
-            {PLAN_CHOICE_TEXTS.body.map((line) => (
-              <p key={line}>{line}</p>
-            ))}
-          </div>
-        </DialogDescription>
-        <div className="flex flex-col gap-2">
+        <DialogHeader>
+          <DialogTitle>{PLAN_CHOICE_TEXTS.title}</DialogTitle>
+        </DialogHeader>
+        <DialogBody>
+          <DialogDescription asChild>
+            <div className="flex flex-col gap-1">
+              {PLAN_CHOICE_TEXTS.body.map((line) => (
+                <p key={line}>{line}</p>
+              ))}
+            </div>
+          </DialogDescription>
+        </DialogBody>
+        <DialogFooter className="flex-col sm:flex-col">
           <Button variant="outline" className="min-h-11" onClick={() => choose(null)}>
             {PLAN_CHOICE_TEXTS.keepEditing}
           </Button>
@@ -56,7 +59,7 @@ export function PlanChoiceDialog({ sessionId, input }: { sessionId: string; inpu
           <Button variant="destructive" className="min-h-11" onClick={() => choose("stop")}>
             {PLAN_CHOICE_TEXTS.stop}
           </Button>
-        </div>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )

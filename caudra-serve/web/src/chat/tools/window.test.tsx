@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { SCROLL_INPUT_MS } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 import { inCapturedWindow } from "@/chat/following-window"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -21,6 +22,9 @@ const TALL_PX = 120
 const SHORT_PX = 40
 const TALLER_PX = 160
 const TAIL_BURST = 20
+/** Where the reader scrolled a window back to, and how far a finger moves. */
+const BACK_PX = 300
+const TOUCH_FROM_PX = 400
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -69,7 +73,7 @@ describe("a live window", () => {
     if (window) Object.defineProperty(window, "scrollHeight", { configurable: true, get: () => CONTENT_PX })
     const print = (tail: string) => act(() => transcript.set((session = reduce(session, [printed(tail)]))))
     const wheel = (deltaY: number) => act(() => void window.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true })))
-    const drag = () => act(() => void window.dispatchEvent(new Event("touchmove", { bubbles: true })))
+    const drag = () => act(() => void window.dispatchEvent(new TouchEvent("touchmove", { bubbles: true })))
     return { container, window, print, wheel, wheels: () => pageWheels, drag, drags: () => pageDrags }
   }
 
@@ -129,6 +133,89 @@ describe("a live window", () => {
 
     expect(container.textContent).toContain(PAUSED)
     expect(inCapturedWindow(window)).toBe(true)
+  })
+
+  /** A window the reader focused, scrolled back to `top` and paused, while the call printed on. */
+  function paused() {
+    const view = shown()
+    act(() => view.window.focus())
+    view.wheel(-1)
+    view.window.scrollTop = BACK_PX
+    view.print("line 1\nline 2\n")
+    const scrolled = (top: number) =>
+      act(() => {
+        view.window.scrollTop = top
+        view.window.dispatchEvent(new Event("scroll"))
+      })
+    const following = () => view.container.textContent!.includes(FOLLOWING) && view.window.textContent!.includes("line 2")
+    return { ...view, scrolled, following }
+  }
+
+  const key = (key: string, shiftKey = false) => new KeyboardEvent("keydown", { key, shiftKey, bubbles: true })
+  const touch = (type: string, clientY: number) => new TouchEvent(type, { bubbles: true, touches: [{ clientY } as Touch] })
+  const TOWARD_THE_END: [string, (window: HTMLElement) => void][] = [
+    ["the wheel", (window) => window.dispatchEvent(new WheelEvent("wheel", { deltaY: 1, bubbles: true }))],
+    ...["ArrowDown", "PageDown", "End", " "].map((name): [string, (window: HTMLElement) => void] => [`the ${JSON.stringify(name)} key`, (window) => window.dispatchEvent(key(name))]),
+    ["a finger", (window) => {
+      window.dispatchEvent(touch("touchstart", TOUCH_FROM_PX))
+      window.dispatchEvent(touch("touchmove", TOUCH_FROM_PX - BACK_PX))
+    }],
+    ["its scrollbar", (window) => window.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))],
+  ]
+
+  test.each(TOWARD_THE_END)("scrolled back to its end by %s, it follows again", (_, input) => {
+    const { window, scrolled, following } = paused()
+
+    act(() => input(window))
+    scrolled(CONTENT_PX - BACK_PX)
+    expect(following()).toBe(false)
+    scrolled(CONTENT_PX)
+
+    expect(following()).toBe(true)
+    expect(window.scrollTop).toBe(CONTENT_PX)
+  })
+
+  test("the wheel toward the end of a window paused at its end follows again at once", () => {
+    const { window, wheel, scrolled, following } = paused()
+    scrolled(CONTENT_PX)
+
+    wheel(1)
+
+    expect(following()).toBe(true)
+    expect(window.scrollTop).toBe(CONTENT_PX)
+  })
+
+  test("a scroll to its end that the reader did not make leaves it paused", () => {
+    const { container, window, scrolled, following } = paused()
+
+    scrolled(CONTENT_PX)
+    expect(following()).toBe(false)
+    act(() => void window.dispatchEvent(key("ArrowUp")))
+    scrolled(CONTENT_PX)
+    expect(following()).toBe(false)
+    act(() => void window.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })))
+    act(() => void window.ownerDocument.defaultView!.dispatchEvent(new PointerEvent("pointerup")))
+    scrolled(CONTENT_PX)
+    expect(following()).toBe(false)
+    expect(container.textContent).toContain(`${PAUSED} · ${RESUME}`)
+  })
+
+  test("a scroll toward the end long after the reader's input leaves it paused, and Shift+Space pauses it", () => {
+    const clock = spyOn(performance, "now").mockReturnValue(0)
+    try {
+      const { window, wheel, scrolled, following } = paused()
+      wheel(1)
+      clock.mockReturnValue(SCROLL_INPUT_MS + 1)
+      scrolled(CONTENT_PX)
+      expect(following()).toBe(false)
+      act(() => [...window.parentElement!.querySelectorAll("button")].find((button) => button.textContent === RESUME)!.click())
+      expect(following()).toBe(true)
+
+      act(() => void window.dispatchEvent(key(" ", true)))
+      expect(window.parentElement!.textContent).toContain(PAUSED)
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   test("a window that is not live takes no focus and captures nothing", () => {

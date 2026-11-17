@@ -1,6 +1,18 @@
+import { CheckIcon, CircleIcon } from "lucide-react"
+import { useMemo } from "react"
+
+import { answerSheet } from "@/chat/answered"
+import { NO_ANSWER } from "@/chat/ask-words"
 import { Markdown } from "@/chat/markdown"
 import { FileLink } from "@/chat/file-link"
+import { BoundedText } from "@/chat/show-more"
 import { Details, Entries, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { cn } from "@/lib/utils"
+
+export const PICKED = "Picked"
+export const NOT_PICKED = "Not picked"
+const AUTOPILOT = "Autopilot"
+const NOTE = "Note"
 
 export function PlainBody({ value }: BodyProps<OutputOf<"Plain" | "ReadDir">>) {
   return <Text text={value.text} />
@@ -31,21 +43,56 @@ export function InstructionsBody({ value }: BodyProps<OutputOf<"Instructions">>)
   )
 }
 
-export function AnswersBody({ value }: BodyProps<OutputOf<"Answers">>) {
+function AnswerOption({ label, description, picked }: { label: string; description: string; picked: boolean }) {
+  const Mark = picked ? CheckIcon : CircleIcon
+  return (
+    <li className="flex items-start gap-1.5" data-picked={picked}>
+      <Mark
+        role="img"
+        aria-label={picked ? PICKED : NOT_PICKED}
+        className={cn("mt-0.5 size-3.5 shrink-0", picked ? "text-(--git-added)" : "p-0.5 text-muted-foreground")}
+      />
+      <span className={cn("min-w-0 whitespace-pre-wrap", !picked && "text-muted-foreground")}>
+        {label}
+        {description && <span className="block text-muted-foreground">{description}</span>}
+      </span>
+    </li>
+  )
+}
+
+/** Each question as it was answered, as the TUI draws it: what it asked, the
+ * options it offered with the picked ones marked, what was typed instead,
+ * and the note under all of them. */
+export function AnswersBody({ value, input }: BodyProps<OutputOf<"Answers">>) {
+  const sheet = useMemo(() => answerSheet(value, input), [value, input])
   return (
     <>
-      {!Array.isArray(value) && <p>{value.note}</p>}
-      <Entries entries={Array.isArray(value) ? value : value.answers} list="dl">
-        {(answer, index) => (
-          <div key={index} className="mb-2">
-            <dt className="font-medium">{answer.header}</dt>
-            <dd>
-              {answer.labels.join(", ")}
-              {answer.by === "autopilot" && <span className="text-muted-foreground"> · Autopilot</span>}
-            </dd>
-          </div>
+      <Entries entries={sheet.questions} list="ol" className="flex flex-col gap-2">
+        {(question, index) => (
+          <li key={index} className="flex flex-col gap-0.5" data-testid="answered-question">
+            <p className="font-medium">
+              {question.header}
+              {question.autopilot && <span className="font-normal text-muted-foreground"> · {AUTOPILOT}</span>}
+            </p>
+            {question.question && <BoundedText text={question.question} className="font-sans whitespace-pre-wrap text-muted-foreground" />}
+            <ul className="flex flex-col gap-0.5">
+              {question.options.map((option) => (
+                <AnswerOption key={option.label} {...option} />
+              ))}
+              {question.typed.map((label, typed) => (
+                <AnswerOption key={`typed:${typed}`} label={label} description="" picked />
+              ))}
+              {question.typed.length === 0 && question.options.every((option) => !option.picked) && <li className="text-muted-foreground">{NO_ANSWER}</li>}
+            </ul>
+          </li>
         )}
       </Entries>
+      {sheet.note && (
+        <div className="flex flex-col gap-0.5">
+          <p className="font-medium">{NOTE}</p>
+          <p className="whitespace-pre-wrap">{sheet.note}</p>
+        </div>
+      )}
     </>
   )
 }

@@ -1,6 +1,7 @@
 import type { SessionStatus } from "@/events/stream"
-import type { Project, Worktree } from "@/projects/api"
-import type { Board, BoardCard, CardSession, Place } from "./api"
+import { checkoutAt, worktreeName, type Project, type Worktree } from "@/projects/api"
+import type { ListedSession } from "@/sessions/api"
+import type { Board, BoardCard, BoardLane, CardSession, Place } from "./api"
 
 /** Chip colours from the theme's chart palette, so labels read in light and dark themes. */
 export const LABEL_TONES = [
@@ -21,6 +22,12 @@ export const LINK_HOW: Record<CardSession["how"], string> = { launched: "Started
 /** How many reads in a row may fail before the page waits for the next
  * clock the stream tells, or for the stream to come back. */
 export const BOARD_READ_TRIES = 3
+/** How many sessions the link picker lists, newest first. */
+export const LINKABLE_SESSIONS = 200
+/** Lane names, as {@link laneKey} writes them, that say work is under way. */
+const WORKING_LANES = ["inprogress", "doing", "wip"]
+/** Lane names, as {@link laneKey} writes them, that say work waits for review. */
+const REVIEW_LANES = ["review", "inreview", "codereview"]
 
 /** Which cards a board shows. `session` keeps the cards linked to that
  * session, and `working` those linked to a session at work now. */
@@ -99,6 +106,76 @@ export function boardSessions(cards: BoardCard[]): CardSession[] {
 /** What a session started from `card` is first asked: its title, then its description. */
 export function cardDraft(card: Pick<BoardCard, "title" | "description">): string {
   return [card.title.trim(), card.description.trim()].filter(Boolean).join("\n\n")
+}
+
+/** `name` in lower case without spaces, dashes and underscores. */
+function laneKey(name: string): string {
+  return name.toLowerCase().replace(/[\s_-]+/g, "")
+}
+
+/** The lanes a session started from a card moves it to: the one that says
+ * work is under way, and the one that says it waits for review, else the lane
+ * right before the first done lane when that comes after the first. Neither
+ * is ever a done lane. */
+export function workLanes(lanes: BoardLane[]): { working?: BoardLane; review?: BoardLane } {
+  const named = (names: string[]) => lanes.find(lane => !lane.done && names.includes(laneKey(lane.name)))
+  const working = named(WORKING_LANES)
+  const beforeDone = lanes[lanes.findIndex(lane => lane.done) - 1]
+  const fallback = working !== undefined && beforeDone !== undefined && lanes.indexOf(beforeDone) > lanes.indexOf(working) ? beforeDone : undefined
+  return { working, review: named(REVIEW_LANES) ?? fallback }
+}
+
+/** `items` joined as a sentence lists them: `a`, `a and b`, `a, b and c`. */
+function listed(items: string[]): string {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`
+}
+
+/** Tells a session's agent to keep the cards `cards` current on the board
+ * with the `board` module: into the working lane as it starts, into the
+ * review lane as it finishes, never into a done lane. */
+export function boardInstruction(cards: string[], lanes: BoardLane[]): string {
+  const { working, review } = workLanes(lanes)
+  const them = cards.length === 1 ? "it" : "them"
+  const steps = [working && `to "${working.name}" when you start`, review && `to "${review.name}" when you finish`].filter(Boolean)
+  const moves = steps.length === 0 ? "" : `: move ${them} ${steps.join(" and ")}`
+  const ids = listed(cards.map(card => `\`${card}\``))
+  return `Keep board ${cards.length === 1 ? "card" : "cards"} ${ids} current with the \`board\` module of the \`code\` tool${moves}. Never move ${them} to a done lane.`
+}
+
+/** What a session started from `cards` is first asked: each card's title and
+ * description, then how to keep the cards current. */
+export function launchDraft(cards: [BoardCard, ...BoardCard[]], lanes: BoardLane[]): string {
+  return [...cards.map(cardDraft), boardInstruction(cards.map(card => card.id), lanes)].filter(Boolean).join("\n\n")
+}
+
+/** The labels on `cards`, archived ones too, that `taken` lacks and that hold
+ * `query` in any case, the most used first, then by name. */
+export function labelSuggestions(cards: Pick<BoardCard, "labels">[], taken: string[], query: string): string[] {
+  const uses = new Map<string, number>()
+  for (const label of cards.flatMap(card => card.labels)) uses.set(label, (uses.get(label) ?? 0) + 1)
+  const wanted = query.trim().toLowerCase()
+  return [...uses]
+    .filter(([label]) => !taken.includes(label) && label.toLowerCase().includes(wanted))
+    .sort(([a, used], [b, other]) => other - used || a.localeCompare(b))
+    .map(([label]) => label)
+}
+
+/** A session to link, and the name of the checkout it works in. */
+export type CheckoutSession = { session: ListedSession; checkout: string }
+
+/** The sessions each checkout of a repository lists, once each, the newest
+ * first, at most `limit`. */
+export function checkoutSessions(checkouts: { checkout: string; sessions: ListedSession[] }[], limit = LINKABLE_SESSIONS): CheckoutSession[] {
+  const seen = new Map<string, CheckoutSession>()
+  for (const { checkout, sessions } of checkouts) for (const session of sessions) if (!seen.has(session.id)) seen.set(session.id, { session, checkout })
+  const at = ({ session }: CheckoutSession) => Date.parse(session.updatedAt ?? "") || 0
+  return [...seen.values()].sort((a, b) => at(b) - at(a)).slice(0, limit)
+}
+
+/** The checkout among `projects` that holds `cwd`, named by its branch or directory, or null outside one. */
+export function checkoutNameAt(cwd: string, projects: Project[]): string | null {
+  const worktree = checkoutAt(cwd, projects)?.worktree
+  return worktree === undefined ? null : worktreeName(worktree)
 }
 
 /** The change request `value` names, as a change-request tab opens it: a

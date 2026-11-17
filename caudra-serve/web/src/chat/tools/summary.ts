@@ -68,8 +68,8 @@ function runState(states: ReadonlyMap<Execution, number>, failed: number, proble
 
 /** A sentence for a run of calls from what each kind of call did, how many
  * still wait, run or are written, how many failed, went wrong or were left
- * behind, and the time the finished ones took, e.g. "Read 3 files and ran 2
- * commands · 18s · 1 failed · 1 exited non-zero · 1 abandoned". */
+ * behind, and the time the finished timed ones took, e.g. "Read 3 files and
+ * ran 2 commands · 18s · 1 failed · 1 exited non-zero · 1 abandoned". */
 export function workSummary(tools: readonly ToolItem[]): WorkSummary {
   const counts = new Map<WorkKind | typeof OTHER, number>()
   const states = new Map<Execution, number>()
@@ -78,10 +78,11 @@ export function workSummary(tools: readonly ToolItem[]): WorkSummary {
   let abandoned = 0
   let took: number | null = null
   for (const { call } of tools) {
-    const kind = toolEntry(call.structured?.card?.family, call.toolName).work ?? OTHER
+    const entry = toolEntry(call.structured?.card?.family, call.toolName)
+    const kind = entry.work ?? OTHER
     counts.set(kind, (counts.get(kind) ?? 0) + 1)
     if (isOpen(call.execution)) open++
-    else if (call.durationMs !== undefined) took = (took ?? 0) + call.durationMs
+    else if (entry.timed && call.durationMs !== undefined) took = (took ?? 0) + call.durationMs
     if (call.provenance === "abandoned") {
       abandoned++
       continue

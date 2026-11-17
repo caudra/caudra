@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -11,12 +11,14 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
+import { ROW_CARD_DELAY_MS } from "@/sessions/session-row"
 import { ALL_PROJECTS } from "@/projects/project-tree"
 import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "@/projects/scope-picker"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
 import { NO_SESSIONS } from "@/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { drag } from "@/test/touch"
 
 const APP = "/work/app"
 const LISTED: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the build" }
@@ -32,6 +34,8 @@ const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
 const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
 const TOGGLE_SIDEBAR = "Toggle Sidebar"
+const CLOSE_SIDEBAR = '[aria-label="Close sidebar"]'
+const MOBILE_SIDEBAR = '[data-slot="sidebar"][data-mobile="true"]'
 const DOCS = "/work/docs"
 const MAIN = "main"
 const PROJECT: Project = {
@@ -50,6 +54,7 @@ const RAIL_SESSION = '[data-testid="rail-session"]'
 const RAIL_SUBAGENTS = '[data-testid="rail-subagents"]'
 const RAIL_SHELLS = '[data-testid="rail-shells"]'
 const RAIL_CARD = '[data-testid="rail-card"]'
+const SIDEBAR_CONTENT = '[data-sidebar="content"]'
 const LISTED_SUBAGENTS = 2
 const BUSY_SUBAGENTS = MAX_BADGE + 3
 const BUSY_SHELLS = 2
@@ -109,14 +114,14 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function sidebar(store: AppStore, open = true, beside: ReactNode = null): ReactNode {
+function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): ReactNode {
   return (
     <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
       <StoreContext.Provider value={store}>
         <TooltipProvider>
           <SidebarProvider open={open}>
             <ShellContext.Provider value={SHELL}>
-              <AppSidebar collapsible="none" />
+              <AppSidebar collapsible={mobileSheet ? "offcanvas" : "none"} />
               {beside}
             </ShellContext.Provider>
           </SidebarProvider>
@@ -128,12 +133,12 @@ function sidebar(store: AppStore, open = true, beside: ReactNode = null): ReactN
 
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
-function mountSidebar(store: AppStore, open = true, beside: ReactNode = null): HTMLElement {
+function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(sidebar(store, open, beside)))
+  act(() => root.render(sidebar(store, open, beside, mobileSheet)))
   void store.getState().refreshSessions()
   return container
 }
@@ -209,6 +214,35 @@ test("the sidebar says there are no sessions only once an empty list arrives", (
 
 const buttonNames = (container: HTMLElement, within: string) =>
   [...container.querySelectorAll(`${within} button`)].map((button) => button.getAttribute("aria-label") ?? button.textContent)
+
+test("the phone sidebar keeps its brand and close button outside the list, and the button does not drag", async () => {
+  const media = spyOn(window, "matchMedia").mockImplementation(query => ({ matches: true, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
+  try {
+    const store = onlineStore()
+    store.setState({ listSessions: paged([LISTED]) })
+    const container = mountSidebar(store, true, <DrawerToggle />, true)
+    await settle()
+    click(container, DRAWER_TOGGLE)
+    await settle()
+
+    const sheet = document.querySelector<HTMLElement>(MOBILE_SIDEBAR)!
+    const close = sheet.querySelector<HTMLElement>(CLOSE_SIDEBAR)!
+    const header = sheet.querySelector('[data-sidebar="header"]')!
+    const content = sheet.querySelector('[data-sidebar="content"]')!
+    expect(header.querySelector("h1")?.textContent).toBe("Caudra")
+    expect(header.contains(close)).toBe(true)
+    expect(content.contains(header)).toBe(false)
+    expect(content.querySelector(SESSION_ROW)).not.toBeNull()
+
+    await drag([[250, 40], [239, 40], [180, 40], [100, 40]], { target: close })
+    expect(sheet.style.transform).toBe("")
+    click(sheet, CLOSE_SIDEBAR)
+    await settle()
+    expect(document.querySelector(MOBILE_SIDEBAR)).toBeNull()
+  } finally {
+    media.mockRestore()
+  }
+})
 
 test.each([
   ["open", true],
@@ -318,6 +352,44 @@ test("focusing a marker opens its card, and Escape closes it", async () => {
     expect(opened).toContain(asks.name)
     expect(document.querySelector(RAIL_CARD)).toBeNull()
     expect(document.activeElement).toBe(marker)
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test("one row's card shows at a time, and scrolling, leaving the list or the window closes it", async () => {
+  const other: ListedSession = { id: "s2", cwd: APP, title: null, name: "write the notes" }
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED, other]) })
+  const container = mountSidebar(store)
+  await settle()
+  const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  const list = container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!.parentElement!
+  const cards = () => [...document.querySelectorAll(RAIL_CARD)].map((card) => card.textContent)
+  expect(container.querySelector(`${SESSION_ROW}[title], ${SESSION_ROW} [title]`)).toBeNull()
+  jest.useFakeTimers()
+  try {
+    const hover = (id: string) =>
+      act(() => {
+        row(id).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+        jest.advanceTimersByTime(ROW_CARD_DELAY_MS)
+      })
+
+    hover(LISTED.id)
+    expect(cards()).toEqual([expect.stringContaining(LISTED.name)])
+    hover(other.id)
+    expect(cards()).toEqual([expect.stringContaining(other.name)])
+
+    act(() => list.querySelector(SIDEBAR_CONTENT)!.dispatchEvent(new Event("scroll")))
+    expect(cards()).toEqual([])
+
+    hover(LISTED.id)
+    act(() => list.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: document.body })))
+    expect(cards()).toEqual([])
+
+    hover(LISTED.id)
+    act(() => window.dispatchEvent(new Event("blur")))
+    expect(cards()).toEqual([])
   } finally {
     jest.useRealTimers()
   }

@@ -3,9 +3,11 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { drag, hold, lift, settled, touch, type At, type Finger } from "@/test/touch"
-import { nodeIdSchema } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { imageCache } from "./image-cache"
-import ImageViewer, { LOADING_IMAGE, type Neighbours } from "./image-viewer"
+import { images as shared, readImage } from "./image-store"
+import { LOADING_IMAGE } from "./client"
+import ImageViewer, { type Neighbours } from "./image-viewer"
 import { mediaKey, type ImageMedia } from "./model"
 
 declare global {
@@ -46,6 +48,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  shared.clear()
   for (const undo of restore.splice(0)) undo()
 })
 
@@ -81,6 +84,44 @@ test("a workbench image reads from its own node and instance without a media pro
   expect(fetch).toHaveBeenCalledTimes(1)
   expect(fetch.mock.calls[0][0]).toBe(`/api/n/${NODE}/worktrees/tree/read?path=chart.png&instance=${INSTANCE}`)
   expect(document.body.textContent).not.toContain(LOADING_IMAGE)
+})
+
+test("an image a thumbnail read opens from the shared store, ready to download at once", async () => {
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response(new Blob(["image"], { type: "image/png" })))
+  restore.push(() => fetch.mockRestore())
+  const stored: ImageMedia = { kind: "image", title: "stored.png", source: { type: "media", sha256: "b".repeat(64), bytes: 5 } }
+  await readImage(stored.source, {})
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+
+  act(() => root.render(<ImageViewer item={stored} />))
+  expect(document.body.textContent).not.toContain(LOADING_IMAGE)
+  expect([...document.querySelectorAll("button")].find((button) => button.textContent === "Download")!.disabled).toBe(false)
+  await reads()
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+test("an open viewer redraws a file whose bytes changed while it showed the kept copy", async () => {
+  const replies = [["one", '"first"'], ["two", '"second"']].map(([body, etag]) => new Response(new Blob([body], { type: "image/png" }), { headers: { ETag: etag } }))
+  const fetch = spyOn(globalThis, "fetch").mockImplementation((async () => replies.shift()!) as unknown as typeof globalThis.fetch)
+  restore.push(() => fetch.mockRestore())
+  const decodedTexts: string[] = []
+  Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async (blob: Blob) => {
+    const text = await blob.text()
+    decodedTexts.push(text)
+    return { text, width: 100, height: 50, close: () => undefined }
+  } })
+  const file: ImageMedia = { kind: "image", title: "chart.png", source: { type: "file", path: "chart.png", worktreeId: "tree" } }
+  await readImage(file.source, { node: SELF_NODE })
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+
+  await act(async () => root.render(<ImageViewer item={file} />))
+  await reads()
+  await reads()
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(decodedTexts).toEqual(["one", "two"])
+  expect(drawn.mock.lastCall?.[0]).toMatchObject({ text: "two" })
 })
 
 test.each([

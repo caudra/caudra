@@ -7,7 +7,7 @@ import { modelGroups } from "@/composer/catalog"
 import { omittedCount } from "@/acp/meta"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import {
   Select,
@@ -119,59 +119,64 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
           <ChevronDownIcon />
         </Button>
       </DialogTrigger>
-      <DialogContent className="composer-dialog">
-        <DialogTitle>Choose a model</DialogTitle>
-        <DialogDescription>Models available on this server.</DialogDescription>
+      <DialogContent className="max-h-[85dvh]">
+        <DialogHeader>
+          <DialogTitle>Choose a model</DialogTitle>
+          <DialogDescription>Models available on this server.</DialogDescription>
+        </DialogHeader>
         <Input
           aria-label="Search models"
           placeholder="Search models…"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
+          className="shrink-0"
         />
-        <ul className="max-h-72 overflow-y-auto overscroll-contain" aria-label="Models">
-          {groups.map((group) => (
-            <li key={group.name}>
-              <h3 className="px-3 py-2 text-xs font-medium text-muted-foreground">{group.name}</h3>
-              <ul aria-label={group.name}>
-                {group.models.map((model) => (
-                  <li key={model.id} className="flex min-w-0 items-center gap-1">
-                    <Button
-                      type="button"
-                      variant={model.id === option.currentValue ? "secondary" : "ghost"}
-                      className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
-                      onClick={() => {
-                        void setOption(sessionId, MODEL_OPTION, model.id)
-                        setOpen(false)
-                      }}
-                    >
-                      <span className="min-w-0">
-                        <span className="block truncate">{model.name}</span>
-                        <span className="block truncate text-xs text-muted-foreground">
-                          {model.provider} · {model.contextWindow.toLocaleString()} context
+        <DialogBody className="overscroll-contain">
+          <ul aria-label="Models">
+            {groups.map((group) => (
+              <li key={group.name}>
+                <h3 className="px-3 py-2 text-xs font-medium text-muted-foreground">{group.name}</h3>
+                <ul aria-label={group.name}>
+                  {group.models.map((model) => (
+                    <li key={model.id} className="flex min-w-0 items-center gap-1">
+                      <Button
+                        type="button"
+                        variant={model.id === option.currentValue ? "secondary" : "ghost"}
+                        className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
+                        onClick={() => {
+                          void setOption(sessionId, MODEL_OPTION, model.id)
+                          setOpen(false)
+                        }}
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate">{model.name}</span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            {model.provider} · {model.contextWindow.toLocaleString()} context
+                          </span>
                         </span>
-                      </span>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      className="size-11 shrink-0"
-                      aria-label={`${model.favorite ? "Unstar" : "Star"} ${model.name}`}
-                      aria-pressed={model.favorite ?? false}
-                      onClick={() => {
-                        void favoriteModel(model.id, !model.favorite, node, instance).catch((error) =>
-                          toast.error(error instanceof Error ? error.message : "Could not update favorites.")
-                        )
-                      }}
-                    >
-                      <StarIcon className={model.favorite ? "fill-current" : ""} />
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            </li>
-          ))}
-          {groups.length === 0 && <li className="p-3 text-sm text-muted-foreground">No matching models.</li>}
-        </ul>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="size-11 shrink-0"
+                        aria-label={`${model.favorite ? "Unstar" : "Star"} ${model.name}`}
+                        aria-pressed={model.favorite ?? false}
+                        onClick={() => {
+                          void favoriteModel(model.id, !model.favorite, node, instance).catch((error) =>
+                            toast.error(error instanceof Error ? error.message : "Could not update favorites.")
+                          )
+                        }}
+                      >
+                        <StarIcon className={model.favorite ? "fill-current" : ""} />
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+            {groups.length === 0 && <li className="p-3 text-sm text-muted-foreground">No matching models.</li>}
+          </ul>
+        </DialogBody>
       </DialogContent>
     </Dialog>
   )
@@ -217,12 +222,14 @@ export function Pickers({
             <span className="composer-settings-label">Settings</span>
           </Button>
         </DialogTrigger>
-        <DialogContent className="composer-dialog">
-          <DialogTitle>Session settings</DialogTitle>
-          <DialogDescription>Changes apply to the next prompt.</DialogDescription>
-          <div className="flex flex-col gap-3">
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Session settings</DialogTitle>
+            <DialogDescription>Changes apply to the next prompt.</DialogDescription>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-3">
             <Options sessionId={sessionId} options={options} ready={ready} />
-          </div>
+          </DialogBody>
         </DialogContent>
       </Dialog>
       {omitted !== null && (

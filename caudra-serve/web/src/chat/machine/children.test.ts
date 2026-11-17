@@ -13,7 +13,7 @@ import { toolKey } from "@/chat/draft"
 import { chatStory, effects, given, LOAD_SIDE_EFFECTS, message, model, opens, says, SELF, selfReady, SESSION, staysPut, type ChatStep } from "@/chat/machine/fixtures"
 import type { ChatModel } from "@/chat/machine/model"
 import { itemsOf } from "@/chat/reducer"
-import { useStreaming } from "@/chat/streaming"
+import { ConversationRunning, useStreaming } from "@/chat/streaming"
 import { rowDeriver } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import type { ChildBackground, ChildTier, Subagent } from "@/chat/types"
@@ -440,7 +440,8 @@ describe("a Vendor child's calls", () => {
     const streaming = (current: ChatModel) => {
       const [reply] = rowKeys(current).at(-1)!.filter((key) => key.startsWith("agent:"))
       const Probe = () => String(useStreaming(reply))
-      return renderToStaticMarkup(createElement(TranscriptContext, { value: fixedTranscript(session(current)) }, createElement(Probe)))
+      const running = createElement(ConversationRunning, { value: session(current).turn !== null }, createElement(Probe))
+      return renderToStaticMarkup(createElement(TranscriptContext, { value: fixedTranscript(session(current)) }, running))
     }
     chatStory(
       given({}, LISTING),

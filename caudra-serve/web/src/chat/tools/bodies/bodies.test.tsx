@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import type { ChangeView } from "@/acp/changes"
 import { toolOutputSchema, type BatchEntry, type StructuredTool, type ToolOutput } from "@/acp/structured"
+import { NO_ANSWER } from "@/chat/ask-words"
 import { SUMMARY_CHARS } from "@/chat/budget"
 import { OPEN_FULL } from "@/chat/file-link"
 import { LINK_STYLE } from "@/chat/markdown"
@@ -17,6 +18,7 @@ import { FallbackBody, OutputBody, TOO_DEEP } from "@/chat/tools/bodies/output"
 import { bodyOf } from "@/chat/tools/bodies/registry"
 import { MAX_MARKED_LINE, MAX_MARKED_LINES, MAX_MARKS_PER_LINE } from "@/chat/tools/bodies/search"
 import { cutLine, filteredLine, OUTPUT_LIMIT, OUTPUT_REDUCTION, REDUCTION_LABELS, SHOW_FILTERED, SHOW_RAW, STDERR } from "@/chat/tools/bodies/shell"
+import { NOT_PICKED, PICKED } from "@/chat/tools/bodies/text"
 import { toolEntry } from "@/chat/tools/registry"
 import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
@@ -34,6 +36,7 @@ const PRINTED_BYTES = 3 * 1024 * 1024
 const BACKTRACKING_RUN = 64
 /** Well under the second the engine backtracks for before it gives up on a match. */
 const PROMPT_MS = 500
+const ANSWER_NOTE = "Ship it on Friday."
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -123,6 +126,21 @@ describe("bodies", () => {
     expect(performance.now() - started).toBeLessThan(PROMPT_MS)
     expect(container.querySelector('[data-hit="true"]')?.textContent).toContain(text)
     expect(container.querySelector("mark")).toBeNull()
+  })
+
+  test("answers show each question with its options, the picks marked, a typed answer, none, and the note", () => {
+    const input = { questions: [{ question: "Which region?", header: "Region", options: [{ label: "eu", description: "" }, { label: "us", description: "" }] }, { question: "Release name?", header: "Release", options: [] }, { question: "Anything else?", header: "Extra", options: [] }] }
+    const output: ToolOutput = { Answers: { answers: [{ header: "Region", labels: ["us"] }, { header: "Release", labels: ["Aurora"] }, { header: "Extra", labels: [] }], note: ANSWER_NOTE } }
+    const container = mount(<OutputBody output={output} scope="answers" input={input} />)
+    const questions = [...container.querySelectorAll('[data-testid="answered-question"]')]
+    const marks = (question: Element) => [...question.querySelectorAll("[data-picked]")].map((option) => [option.textContent, option.querySelector('[role="img"]')?.getAttribute("aria-label")])
+
+    expect(questions.map((question) => question.querySelector("p")?.textContent)).toEqual(["Region", "Release", "Extra"])
+    expect(questions[0].textContent).toContain("Which region?")
+    expect(marks(questions[0])).toEqual([["eu", NOT_PICKED], ["us", PICKED]])
+    expect(marks(questions[1])).toEqual([["Aurora", PICKED]])
+    expect(questions[2].textContent).toContain(NO_ANSWER)
+    expect(container.textContent?.endsWith(ANSWER_NOTE)).toBe(true)
   })
 
   test("a search marks a bounded number of matches in a line and of lines in a body", () => {
@@ -229,11 +247,36 @@ describe("bodies", () => {
 
   test.each<[string, boolean, ToolOutput]>([
     ["a picture it made", true, fixture("media").output],
+    ["a todo list", true, { TodoList: [{ content: "Open the list", status: "pending", priority: "medium" }] }],
     ["text it read", false, { Plain: { text: "deepest" } }],
-  ])("a call inside a batch that returned %s shows it open: %p", (_name, open, output) => {
-    const container = mount(<OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, effect: "read_only", output }], text: "" } }} scope={`shown-${open}`} />)
+  ])("a call inside a batch that returned %s shows it open: %p", (name, open, output) => {
+    const container = mount(<OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, effect: "read_only", output }], text: "" } }} scope={`shown-${name}`} />)
 
     expect(container.querySelector('[data-testid="nested-call"] .tool-body') !== null).toBe(open)
+  })
+
+  test("a viewed image is captioned with its name, size and note, the full path and tool text in its title", () => {
+    const path = "/tmp/test results/shot.png"
+    const text = `[image: ${path} 66KB 1440x420, downscaled from 2880x840]`
+    const output: ToolOutput = { Image: { source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" }, text } }
+    const caption = mount(<OutputBody output={output} scope="caption" input={{ path }} />).querySelector("figcaption")!
+
+    expect(caption.className).toBe("tool-caption")
+    expect(caption.textContent).toBe("shot.png · 1440×420 · 66 KB, downscaled from 2880×840")
+    expect(caption.querySelector("[title]")?.getAttribute("title")).toBe(`${path}\n${text}`)
+  })
+
+  test("a saved image keeps the tool's text in its caption's title and shows its notes beneath", () => {
+    const path = "out/art.png"
+    const note = "Not honoured: size 4096x4096."
+    const text = `Generated image saved to out/art.png. ${note} Call view_image on it to see the result.`
+    const output: ToolOutput = { SavedImage: { path, text, media: { sha256: "a".repeat(64), bytes: 2 * 1024 * 1024, width: 1024, height: 768 } } }
+    const caption = mount(<OutputBody output={output} scope="saved-caption" />).querySelector("figcaption")!
+    const line = caption.querySelector("[title]")!
+
+    expect(line.textContent).toBe("art.png · 1024×768 · 2.0 MB")
+    expect(line.getAttribute("title")).toBe(`${path}\n${text}`)
+    expect(caption.lastElementChild?.textContent).toBe(note)
   })
 
   test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {

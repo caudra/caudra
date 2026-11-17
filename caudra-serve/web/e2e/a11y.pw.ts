@@ -11,6 +11,7 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 const exec = promisify(execFile)
 const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
+const MIN_TOUCH_TARGET = 44
 const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Controls", "Session menu", "Message", "Attach images"]
 const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 1`, "Menu", "Session menu", "Message", "Attach images", "Tabs", "Files", "Changes", "Tasks"]
 
@@ -65,6 +66,21 @@ test("keyboard reaches every region with a visible focus, focus returns, motion 
   expect(stops.filter((stop) => !stop.visible || !stop.onScreen)).toEqual([])
   const labels = new Set(stops.map((stop) => stop.label))
   for (const label of phone ? PHONE_STOPS : DESKTOP_STOPS) expect(labels, label).toContain(label)
+  const call = page.getByTestId("tool-card").first()
+  const rowDetails = call.locator(".tool-header").first().getByTestId("row-details")
+  expect(labels).toContain(await rowDetails.getAttribute("aria-label"))
+  if (info.project.use.hasTouch === true) {
+    const box = (await rowDetails.boundingBox())!
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
+  }
+  await call.locator(".tool-toggle").first().focus()
+  await page.keyboard.press("Shift+F10")
+  const callDetails = page.getByRole("dialog", { name: "Details" })
+  await expect(callDetails).toBeVisible()
+  await expect(callDetails).toHaveAttribute("data-testid", "row-details-panel")
+  await page.keyboard.press("Escape")
+  await expect(callDetails).toBeHidden()
+  await expect(rowDetails).toBeFocused()
   await expect(page.getByRole("log", { name: "Conversation" })).toHaveAttribute("aria-live", "off")
   await expect(page.getByTestId("turn-announcement")).toContainText(SMOKE_REPLY)
 

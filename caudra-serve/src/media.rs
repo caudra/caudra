@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, post};
 use axum::{Extension, Json, Router};
 use caudra_browser::render::FRAME_CSP;
+use caudra_storage::id::SessionId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::SessionDatabase;
 use futures_util::StreamExt;
@@ -175,6 +176,19 @@ impl TicketQuery {
     }
 }
 
+/// The root session a viewer shows a stored file in, which is searched for
+/// its reference first. A routing `session` field would pick the instance.
+#[derive(Deserialize)]
+pub(crate) struct MediaQuery {
+    in_session: Option<String>,
+}
+
+impl MediaQuery {
+    fn session(&self) -> Option<SessionId> {
+        self.in_session.as_deref()?.parse().ok()
+    }
+}
+
 pub(crate) async fn frame_ticket(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
@@ -214,7 +228,7 @@ async fn published(
 ) -> Result<String, Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let scope = delivery.path(&state.prefix, &hash);
-    open(Arc::clone(state), hash, delivery).await?;
+    open(Arc::clone(state), hash, delivery, None).await?;
     Ok(scope)
 }
 
@@ -267,7 +281,7 @@ async fn framed(
             Instant::now(),
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let MediaFile { file, size, .. } = open(state, hash, delivery).await?;
+    let MediaFile { file, size, .. } = open(state, hash, delivery, None).await?;
     let body = Body::from_stream(ReaderStream::new(
         tokio::fs::File::from_std(file).take(size),
     ));
@@ -339,7 +353,7 @@ pub(crate) async fn play(
             Instant::now(),
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let MediaFile { file, size, kind } = open(state, hash, Delivery::Play).await?;
+    let MediaFile { file, size, kind } = open(state, hash, Delivery::Play, None).await?;
     let response = ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
     Ok(playback(response, kind))
 }
@@ -378,11 +392,13 @@ fn ticketed(scope: &str, ticket: &str, instance: Option<&str>) -> String {
 pub(crate) async fn get(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
+    Query(query): Query<MediaQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let etag = format!("\"{hash}\"");
-    let MediaFile { file, size, kind } = open(state, hash, Delivery::Download).await?;
+    let MediaFile { file, size, kind } =
+        open(state, hash, Delivery::Download, query.session()).await?;
 
     let not_modified = headers
         .get(IF_NONE_MATCH)
@@ -458,10 +474,14 @@ pub(crate) async fn ranged(
     Ok(response)
 }
 
+/// The stored file `hash` names, once a session the caller may see refers to
+/// it in a form `delivery` serves. `shown_in` is searched first, and only
+/// while it is visible.
 async fn open(
     state: Arc<NodeState>,
     hash: MediaHash,
     delivery: Delivery,
+    shown_in: Option<SessionId>,
 ) -> Result<MediaFile, Refusal> {
     spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let database =
@@ -476,7 +496,12 @@ async fn open(
                 database.references_html_render_where(&hash, |id| visible.contains(id))
             }
             Delivery::Download | Delivery::Play | Delivery::Svg => {
-                database.references_media_where(&hash, |id| visible.contains(id))
+                let shown = shown_in.filter(|session| visible.contains(*session));
+                match shown.map(|session| database.references_media_in_session(&hash, session)) {
+                    Some(Ok(true)) => Ok(true),
+                    Some(Err(error)) => Err(error),
+                    _ => database.references_media_where(&hash, |id| visible.contains(id)),
+                }
             }
         };
         if !referenced.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
@@ -626,7 +651,7 @@ mod tests {
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
     use crate::node::SELF_PREFIX;
-    use crate::routes::{NO_REFERRER, NO_SNIFF};
+    use crate::routes::{NO_REFERRER, NO_SNIFF, NO_STORE};
     use crate::test_server::TestServer;
     use crate::workbench::{self, file_scope};
 
@@ -656,6 +681,8 @@ mod tests {
     const FRAME_FIXTURE: &str = "web/src/media/frame-ticket.json";
     const PLAY_FIXTURE: &str = "web/src/media/play-ticket.json";
     const SVG_FRAME_FIXTURE: &str = "web/src/media/svg-frame-ticket.json";
+    const SESSION_FIELD: &str = "in_session";
+    const MALFORMED_SESSION: &str = "not-a-session";
 
     enum Change {
         AnotherHash,
@@ -866,6 +893,67 @@ mod tests {
         assert!(cached.body.is_empty());
         assert_eq!(cached.headers[CONTENT_SECURITY_POLICY], CSP);
         assert_eq!(cached.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+        for sent in [&reply, &cached] {
+            assert_eq!(sent.headers[CACHE_CONTROL], NO_STORE);
+        }
+    }
+
+    /// Which session a request names as the one showing the image.
+    #[derive(Clone, Copy)]
+    enum Shown {
+        Own,
+        Another,
+        Unsaved,
+        Malformed,
+    }
+
+    #[test_case(Shown::Own, true, StatusCode::OK; "its_own_session")]
+    #[test_case(Shown::Another, true, StatusCode::OK; "another_session_falls_back_to_every_session")]
+    #[test_case(Shown::Unsaved, true, StatusCode::OK; "an_unsaved_session_falls_back")]
+    #[test_case(Shown::Malformed, true, StatusCode::OK; "a_malformed_session_falls_back")]
+    #[test_case(Shown::Own, false, StatusCode::NOT_FOUND; "a_hidden_session_grants_nothing")]
+    #[test_case(Shown::Another, false, StatusCode::NOT_FOUND; "a_visible_session_grants_nothing_it_lacks")]
+    fn media_looks_first_in_the_session_that_shows_it(
+        shown: Shown,
+        own_visible: bool,
+        status: StatusCode,
+    ) {
+        let (server, host) = TestServer::start_restricted();
+        let saved_image = |bytes: &[u8]| {
+            let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+            let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+            let id = save(
+                &server,
+                ToolOutput::SavedImage {
+                    path: SAVED_PATH.into(),
+                    text: String::new(),
+                    media: Some(media),
+                    generated: None,
+                },
+            );
+            (path, id)
+        };
+        let (path, own) = saved_image(PNG);
+        let (_, another) = saved_image(VIDEO);
+        host.show_only(if own_visible {
+            vec![own, another]
+        } else {
+            vec![another]
+        });
+        let named = match shown {
+            Shown::Own => own.to_string(),
+            Shown::Another => another.to_string(),
+            Shown::Unsaved => SessionId::generate().to_string(),
+            Shown::Malformed => MALFORMED_SESSION.to_owned(),
+        };
+
+        let reply = server.send(
+            Method::GET,
+            &format!("{path}?{SESSION_FIELD}={named}"),
+            |request| request.bearer_auth(server.device_token()),
+        );
+
+        assert_eq!(reply.status, status);
     }
 
     #[test_case("bytes=0-3", StatusCode::PARTIAL_CONTENT, "<!do"; "closed")]

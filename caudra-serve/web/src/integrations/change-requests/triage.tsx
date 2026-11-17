@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { CheckIcon, TagsIcon, UserPlusIcon } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Popover, PopoverBody, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useApp } from "@/store"
 import type { ChangeRequestDetail, Descriptor, Label, Participant, RequestRef, Reviewer } from "../schema"
@@ -19,25 +19,25 @@ type Props = { request: RequestRef; detail: ChangeRequestDetail; descriptor: Des
 function Picker({ label, disabled, reason, icon, children, open, setOpen }: { label: string; disabled: boolean; reason: string; icon: ReactNode; children: ReactNode; open: boolean; setOpen: (open: boolean) => void }) {
   return <Popover open={open} onOpenChange={setOpen}>
     <Tooltip><TooltipTrigger asChild><span><PopoverTrigger asChild><Button variant="ghost" size="icon" aria-label={label} disabled={disabled} className="pointer-coarse:min-h-11 pointer-coarse:min-w-11">{icon}</Button></PopoverTrigger></span></TooltipTrigger><TooltipContent>{disabled ? reason : label}</TooltipContent></Tooltip>
-    <PopoverContent className="w-80 max-w-[calc(100vw-2rem)] space-y-2" align="start">{children}</PopoverContent>
+    <PopoverContent className="w-80 max-w-[calc(100vw-2rem)] [&>p]:shrink-0 [&>[role=status]]:shrink-0" align="start" showCloseButton><PopoverHeader><PopoverTitle>{label}</PopoverTitle></PopoverHeader>{children}</PopoverContent>
   </Popover>
 }
 
 function Search({ label, query, setQuery, list }: { label: string; query: string; setQuery: (query: string) => void; list: string }) {
-  return <input role="combobox" aria-label={label} aria-controls={list} aria-expanded aria-autocomplete="list" placeholder={label} value={query} className="w-full rounded border bg-background p-2 pointer-coarse:min-h-11" onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+  return <input role="combobox" aria-label={label} aria-controls={list} aria-expanded aria-autocomplete="list" placeholder={label} value={query} className="w-full shrink-0 rounded border bg-background p-2 pointer-coarse:min-h-11" onChange={event => setQuery(event.target.value)} onKeyDown={event => {
     if (event.key === "ArrowDown") { event.preventDefault(); document.getElementById(list)?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus() }
   }} />
 }
 
 function Options({ id, children }: { id: string; children: ReactNode }) {
-  return <div id={id} role="listbox" aria-multiselectable className="max-h-64 space-y-1 overflow-y-auto" onKeyDown={event => {
+  return <PopoverBody id={id} role="listbox" aria-multiselectable className="max-h-64 space-y-1" onKeyDown={event => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
     const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
     const index = rows.findIndex(row => row === document.activeElement)
     const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length
     event.preventDefault()
     rows[next]?.focus()
-  }}>{children}</div>
+  }}>{children}</PopoverBody>
 }
 
 export function ReviewersRow({ request, detail, refresh }: Props) {

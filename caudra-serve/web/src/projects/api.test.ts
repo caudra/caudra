@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { CenterTab } from "@/center/model"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { checkoutAt, goneTabs, type Project, type Worktree } from "@/projects/api"
+import { checkoutAt, goneTabs, groupHolds, groupsHolding, projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
 
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
 const IN_APP = "s-app"
@@ -50,6 +50,19 @@ test.each<[string, string, string | undefined, string | undefined]>([
 ])("checkoutAt finds %s", (_, directory, project, worktree) => {
   const found = checkoutAt(directory, [APP, NOTES])
   expect([found?.project.id, found?.worktree?.id]).toEqual([project, worktree])
+})
+
+test.each<[string, string, boolean]>([
+  ["the project's row", "project", true],
+  ["the main checkout's row", "app", false],
+  ["the linked worktree's row", "login", true],
+])("whether %s lists a session in a linked worktree: %p", (_, row, listed) => {
+  const group = row === "project" ? projectGroup(APP) : worktreeGroup(APP.worktrees!.find((tree) => tree.id === row)!)
+  expect(groupHolds(group, CWDS[IN_APP]!, [APP, NOTES])).toBe(listed)
+})
+
+test("the rows that list a session in a linked worktree put the worktree's first, then its project's", () => {
+  expect(groupsHolding(CWDS[IN_APP]!, [APP, NOTES])).toEqual([worktreeGroup(APP.worktrees![1]!), projectGroup(APP)])
 })
 
 test("a removed worktree closes its own tabs but not its sessions' chats, which move to the main checkout", () => {

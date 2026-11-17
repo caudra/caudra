@@ -1,6 +1,7 @@
-import { useState } from "react"
+import { useState, type FormEvent } from "react"
 
 import { Button } from "@/components/ui/button"
+import { DialogBody, DialogFooter, DialogForm } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import type { ListedSession } from "@/sessions/api"
 import { useApp } from "@/store"
@@ -11,29 +12,30 @@ export const RENAME_KEY = "F2"
 export default function RenameSession({
   session,
   close,
+  dialog = false,
 }: {
   session: ListedSession
   close: () => void
+  /** Lays the form out as a dialog's body and pinned footer. */
+  dialog?: boolean
 }) {
   const change = useApp((state) => state.changeSession)
   const [title, setTitle] = useState(session.title || session.name)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  return (
-    <form
-      className="min-w-0 space-y-1 p-1"
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (!title.trim() || saving) return
-        setSaving(true)
-        void change(session, { title: title.trim() }, "Session renamed")
-          .then(close)
-          .catch((error) => {
-            setError(error instanceof Error ? error.message : "Could not rename the session")
-          })
-          .finally(() => setSaving(false))
-      }}
-    >
+  const onSubmit = (event: FormEvent) => {
+    event.preventDefault()
+    if (!title.trim() || saving) return
+    setSaving(true)
+    void change(session, { title: title.trim() }, "Session renamed")
+      .then(close)
+      .catch((error) => {
+        setError(error instanceof Error ? error.message : "Could not rename the session")
+      })
+      .finally(() => setSaving(false))
+  }
+  const fields = (
+    <>
       <Input
         aria-label="Session title"
         autoFocus
@@ -53,6 +55,25 @@ export default function RenameSession({
           {error}
         </p>
       )}
+    </>
+  )
+  if (dialog)
+    return (
+      <DialogForm onSubmit={onSubmit}>
+        <DialogBody className="space-y-1">{fields}</DialogBody>
+        <DialogFooter>
+          <Button type="button" variant="outline" disabled={saving} onClick={close}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={saving || !title.trim()}>
+            Save
+          </Button>
+        </DialogFooter>
+      </DialogForm>
+    )
+  return (
+    <form className="min-w-0 space-y-1 p-1" onSubmit={onSubmit}>
+      {fields}
       <div className="flex gap-1">
         <Button type="submit" size="sm" disabled={saving || !title.trim()}>
           Save

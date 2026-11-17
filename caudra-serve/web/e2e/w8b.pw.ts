@@ -71,10 +71,10 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   for (const name of ["Session chart", "Parent chart"]) {
     const thumbnail = reply.getByRole("button", { name: `Open image: ${name}`, exact: true })
     await thumbnail.scrollIntoViewIfNeeded()
-    await expect(thumbnail.locator("canvas")).toBeVisible()
+    await expect(thumbnail.locator("img")).toBeVisible()
     await expect(thumbnail.locator(".media-placeholder")).toHaveCount(0)
   }
-  await expect(reply.locator("img")).toHaveCount(0)
+  await expect(reply.locator("img:not([src^=\"blob:\"])")).toHaveCount(0)
   const remote = reply.getByRole("link", { name: "Remote image: Remote chart", exact: true })
   await expect(remote).toHaveAttribute("href", "https://external.invalid/chart.png")
   expect(reads).toEqual(expect.arrayContaining(["docs/assets/session chart.png", "parent.png"]))

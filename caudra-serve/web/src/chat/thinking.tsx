@@ -1,66 +1,86 @@
+import { BrainIcon, ChevronRightIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 
 import { CITE_THINKING } from "@/chat/cite-source"
 import type { MessageItem } from "@/chat/types"
 import { BoundedText } from "@/chat/show-more"
-import { Button } from "@/components/ui/button"
 import { Clock } from "@/chat/clock-leaf"
 import { formatElapsed } from "@/chat/clock"
 import { useFollowingWindow } from "@/chat/following-window"
+import { messageDetails } from "@/chat/message-details"
+import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
 import { useStreaming } from "@/chat/streaming"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { WindowControl } from "@/chat/tools/window"
 import "@/chat/streaming.css"
+import "@/chat/thinking.css"
+import "@/chat/tools/tools.css"
 
 const THINKING_CHARS = 4096
 export const LIVE_REASONING = "Live reasoning"
 
+/** A quiet line in the tool rows' columns: chevron, the live dot where a
+ * call's state sits, an icon, then the title and its time where a call's
+ * verb starts. It opens to the reasoning; a settled thought that is only
+ * its title opens to nothing, so it draws no toggle. Its ⋮ names the model,
+ * the thinking level and, once it has ended, how long it took. Outside the
+ * timeline the ⋮ ends the line. */
 export function Thinking({ item }: { item: MessageItem }) {
   const live = useStreaming(item.key)
   const [expanded, setExpanded] = useState(false)
   const since = useRef(Date.now())
   const { title, body } = live ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
   const window = useFollowingWindow(body.slice(-THINKING_CHARS), live)
+  const header = thoughtHeader(title, live)
+  const details = messageDetails(item, live ? undefined : item.durationMs)
+  const detailsKey = useRowDetailsKey(details)
   useEffect(() => {
     if (!live) setExpanded(false)
   }, [live])
-  const header = <span className="min-w-0 truncate">{thoughtHeader(title, live)}</span>
+  const foldable = live || body !== ""
+  const time = live ? <Clock since={since.current} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
+  const line = (
+    <>
+      {foldable ? <ChevronRightIcon className="tool-chevron" aria-hidden /> : <span className="tool-chevron" />}
+      <span className="thought-state" data-streaming={live || undefined}>
+        {live && <span className="thought-activity" aria-hidden />}
+      </span>
+      <BrainIcon className="tool-icon" aria-hidden />
+      <span className="thought-title">{header}</span>
+      {time && <span className="thought-time">· {time}</span>}
+    </>
+  )
   return (
-    <section
-      className="rounded-md border-l-2 pl-3 text-xs text-muted-foreground"
-      data-testid="thought"
-      data-cite={CITE_THINKING}
-    >
-      <div className="flex items-center gap-2" data-streaming={live || undefined}>
-        {live && <span className="thought-activity size-1.5 shrink-0 rounded-full bg-current" aria-hidden />}
-        {live || body !== "" ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="min-w-0 px-0 text-left"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            <span aria-hidden>{expanded ? "▾" : "▸"}</span>
-            {header}
-          </Button>
-        ) : header}
-        {live ? <Clock since={since.current} /> : item.durationMs !== undefined && <span className="shrink-0">· {formatElapsed(item.durationMs)}</span>}
+    <section className="thought" data-testid="thought" data-cite={CITE_THINKING} {...detailsKey.row}>
+      <div className="thought-header">
+        {foldable ? (
+          <button type="button" className="thought-line" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {line}
+          </button>
+        ) : (
+          <div className="thought-line">{line}</div>
+        )}
+        <RowDetails {...details} label={header} placement="gutter" {...detailsKey.control} />
       </div>
-      {expanded && body !== "" && (live ? <>
-        <pre
-          {...window.props}
-          role="group"
-          aria-label={LIVE_REASONING}
-          className="max-h-[10lh] overflow-hidden whitespace-pre-wrap font-sans data-[captured]:overflow-auto data-[captured]:overscroll-contain"
-        >{window.shown}</pre>
-        <WindowControl paused={window.paused} resume={window.resume} />
-      </> : (
-        <BoundedText
-          text={body}
-          className="max-h-80 overflow-auto font-sans whitespace-pre-wrap"
-        />
-      ))}
+      {expanded && body !== "" && (
+        <div className="thought-body">
+          {live ? (
+            <>
+              <pre
+                {...window.props}
+                role="group"
+                aria-label={LIVE_REASONING}
+                className="max-h-[10lh] overflow-hidden whitespace-pre-wrap font-sans data-[captured]:overflow-auto data-[captured]:overscroll-contain"
+              >
+                {window.shown}
+              </pre>
+              <WindowControl paused={window.paused} resume={window.resume} />
+            </>
+          ) : (
+            <BoundedText text={body} className="max-h-80 overflow-auto font-sans whitespace-pre-wrap" />
+          )}
+        </div>
+      )}
     </section>
   )
 }

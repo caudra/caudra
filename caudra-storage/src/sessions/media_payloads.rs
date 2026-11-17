@@ -42,6 +42,7 @@ use crate::{StateDir, StorageError, atomic_write_permissions};
 /// The first schema whose payloads hold media references.
 pub(super) const MEDIA_SCHEMA: i64 = 44;
 const MEDIA_SESSION_COLUMN: usize = 1;
+const NEWEST_SESSIONS: &str = "SELECT id FROM sessions ORDER BY updated_at DESC, id DESC";
 const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const INLINE_TYPE: &str = "base64";
 /// What a payload holding an inline image must contain, as serde writes it.
@@ -677,38 +678,34 @@ impl SessionDatabase {
         self.references_media_where(hash, |_| true)
     }
 
+    /// Visits sessions most recently updated first, each through its own
+    /// keys, so a hash a recent session shows is found without reading the
+    /// rest, and a session `visible` refuses is never read.
     pub fn references_media_where(
         &self,
         hash: &MediaHash,
         visible: impl Fn(SessionId) -> bool,
     ) -> Result<bool, SessionError> {
         let transaction = self.connection().unchecked_transaction()?;
-        let mut found = HashSet::new();
-        for column in &IMAGE_COLUMNS {
-            let query = if column.table == "sessions" {
-                format!("SELECT {}, id FROM sessions", column.payload)
-            } else if column.keys.first() == Some(&"session_id") {
-                format!(
-                    "SELECT {}, session_id FROM {} WHERE session_id IN (SELECT id FROM sessions)",
-                    column.payload, column.table
-                )
-            } else {
-                continue;
-            };
-            let mut select = transaction.prepare(&query)?;
-            let mut rows = select.query([])?;
-            while let Some(row) = rows.next()? {
-                if !visible(id_from_row(row, MEDIA_SESSION_COLUMN)?) {
-                    continue;
-                }
-                referenced_media(&column.read(row, 0)?, &mut found);
-                if found.contains(hash) {
-                    return Ok(true);
-                }
-                found.clear();
+        let mut select = transaction.prepare(NEWEST_SESSIONS)?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let session = id_from_row(row, 0)?;
+            if visible(session) && session_references_media(&transaction, hash, session)? {
+                return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether `session`'s own payloads name `hash`: what a viewer showing
+    /// that session asks first. False for a session that is not saved.
+    pub fn references_media_in_session(
+        &self,
+        hash: &MediaHash,
+        session: SessionId,
+    ) -> Result<bool, SessionError> {
+        session_references_media(self.connection(), hash, session)
     }
 
     /// Deletes media files nothing references once they are past
@@ -767,6 +764,38 @@ impl SessionDatabase {
         }
         Ok(report)
     }
+}
+
+/// Reads only `session`'s rows, which every session-keyed table finds by its
+/// primary key's first column.
+fn session_references_media(
+    connection: &Connection,
+    hash: &MediaHash,
+    session: SessionId,
+) -> Result<bool, SessionError> {
+    let mut found = HashSet::new();
+    for column in &IMAGE_COLUMNS {
+        let query = if column.table == "sessions" {
+            format!("SELECT {} FROM sessions WHERE id = ?1", column.payload)
+        } else if column.keys.first() == Some(&"session_id") {
+            format!(
+                "SELECT {} FROM {} WHERE session_id = ?1 AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+                column.payload, column.table
+            )
+        } else {
+            continue;
+        };
+        let mut select = connection.prepare_cached(&query)?;
+        let mut rows = select.query([session.as_bytes().as_slice()])?;
+        while let Some(row) = rows.next()? {
+            referenced_media(&column.read(row, 0)?, &mut found);
+            if found.contains(hash) {
+                return Ok(true);
+            }
+            found.clear();
+        }
+    }
+    Ok(false)
 }
 
 fn rendered_media(output: &Value, hash: &MediaHash) -> bool {
@@ -1694,6 +1723,88 @@ mod tests {
                 missing: vec![hash_of(&missing)],
                 corrupt: vec![hash_of(&corrupt)],
             }
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Holder {
+        Metadata,
+        ToolOutput,
+        AnotherSession,
+        Unsaved,
+    }
+
+    fn drafted(reference: &str) -> String {
+        format!(r#"{{"input_draft_images":[{reference}]}}"#)
+    }
+
+    #[test_case(Holder::Metadata, true; "its_metadata")]
+    #[test_case(Holder::ToolOutput, true; "its_tool_output")]
+    #[test_case(Holder::AnotherSession, false; "another_session")]
+    #[test_case(Holder::Unsaved, false; "an_unsaved_session")]
+    fn a_session_scoped_search_reads_only_that_session(holder: Holder, found: bool) {
+        let fixture = PruneFixture::new();
+        let (_, reference) = fixture.old_file(b"shown");
+        let connection = &fixture.database.connection;
+        let (asked, other) = (SessionId::generate(), SessionId::generate());
+        let metadata = |holds: bool| {
+            if holds {
+                drafted(&reference)
+            } else {
+                EMPTY_METADATA.to_owned()
+            }
+        };
+        let elsewhere = matches!(holder, Holder::AnotherSession | Holder::Unsaved);
+        insert_session(connection, other, &metadata(elsewhere));
+        if holder != Holder::Unsaved {
+            insert_session(connection, asked, &metadata(holder == Holder::Metadata));
+        }
+        if holder == Holder::ToolOutput {
+            let output = format!(r#"{{"Image":{{"source":{reference},"text":""}}}}"#);
+            connection
+                .execute(
+                    "INSERT INTO tool_outputs (session_id, tool_id, payload, byte_count) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        asked.as_bytes().as_slice(),
+                        TOOL_ID,
+                        compress_payload(&output).unwrap(),
+                        output.len() as i64
+                    ],
+                )
+                .unwrap();
+        }
+
+        let referenced = fixture
+            .database
+            .references_media_in_session(&hash_of(&reference), asked)
+            .unwrap();
+
+        assert_eq!(referenced, found);
+    }
+
+    #[test]
+    fn a_search_of_every_session_still_finds_the_oldest_reference() {
+        let fixture = PruneFixture::new();
+        let (_, reference) = fixture.old_file(b"old");
+        let connection = &fixture.database.connection;
+        let (oldest, newest) = (SessionId::generate(), SessionId::generate());
+        insert_session(connection, oldest, &drafted(&reference));
+        insert_session(connection, newest, EMPTY_METADATA);
+        connection
+            .execute(
+                "UPDATE sessions SET updated_at = 1 WHERE id = ?1",
+                params![newest.as_bytes().as_slice()],
+            )
+            .unwrap();
+        let hash = hash_of(&reference);
+
+        assert!(fixture.database.references_media(&hash).unwrap());
+        assert!(
+            !fixture
+                .database
+                .references_media_where(&hash, |id| id != oldest)
+                .unwrap()
         );
     }
 }

@@ -95,3 +95,23 @@ test.each([
 
   expect(shown.querySelectorAll('[data-testid="inline-ask"]')).toHaveLength(asks)
 })
+
+const QUESTION_CALL = "ask-region"
+const REGION_ANSWERS = { Answers: [{ header: "Region", labels: ["eu"] }] }
+const PUT_OFF = { Plain: { text: "The question waits as a task." } }
+const SECRET = { kind: "secret", name: "TOKEN" } as const
+
+test.each<[string, Partial<Extract<Ask, { kind: "question" }>>, string, "completed" | "in_progress", unknown, number]>([
+  ["the agent's question, whose call shows the answers, leaves the timeline no row", {}, "question", "completed", REGION_ANSWERS, 0],
+  ["the agent's question, while its call still settles, leaves the timeline no row", {}, "question", "in_progress", undefined, 0],
+  ["a question put off keeps its row, as its call shows no answers", {}, "question", "completed", PUT_OFF, 1],
+  ["a secret keeps its row", { questions: [{ question: "Token?", header: "Token", options: [], multiple: false, optional: false, default: [], answer: SECRET }] }, "request_secret", "in_progress", undefined, 1],
+  ["a question no call on the page asked keeps its row", { callId: "elsewhere" }, "question", "completed", REGION_ANSWERS, 1],
+])("once answered, %s", (_name, change, toolName, status, output, asks) => {
+  const ask: Ask = { kind: "question", requestId: 1, nativeId: "q", message: "", questions: [], source: null, subagentId: null, callId: QUESTION_CALL, ...change }
+  const call = { sessionUpdate: "tool_call", toolCallId: QUESTION_CALL, title: "Ask", status, _meta: { caudra: { toolName, ...(output === undefined ? {} : { output }) } } }
+  const parent = reduce(emptySession(PARENT, null), [{ type: "update", update: call as SessionUpdate }, { type: "ask", ask }, { type: "ask-settled", requestId: 1, answer: "eu" }])
+  const shown = rendered(parent, deriveRows(null, parent).rows.map((row) => <TimelineItem key={row.key} row={row} />))
+
+  expect(shown.querySelectorAll('[data-testid="inline-ask"]')).toHaveLength(asks)
+})

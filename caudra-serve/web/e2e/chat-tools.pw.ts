@@ -5,8 +5,10 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS, THINK_LINES, THINK_PROMPT, THINK_REPLY } from "./model"
 import { shoot } from "./timeline"
+import { AT_END_PX } from "../src/chat/follow"
+import { THINKING_LABEL, THOUGHT_LABEL } from "../src/chat/reasoning-summary"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
@@ -19,6 +21,9 @@ const SLOP_PX = 1.5
 const WHEEL_PX = 120
 const FOLLOWING = "Following"
 const PAUSED = "Paused"
+const LIVE_REASONING = "Live reasoning"
+/** How long a thought took, once the server said it. */
+const SETTLED_TIME = /^· \d+(\.\d)?s$/
 const SHOW_RAW = "Show raw"
 const LOAD_FULL = "Load full output"
 const NOT_APPLIED = "Not applied"
@@ -204,7 +209,7 @@ test("a shell that ends a followed timeline keeps its place when it settles shor
   await page.getByTestId("stop").click()
 })
 
-test("the wheel over a window scrolls the timeline until the reader clicks inside", async ({ page }, info) => {
+test("the wheel over a window scrolls the timeline until the reader clicks inside, and the window follows again back at its end", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "a wheel is a desktop pointer")
   await start(page)
   const window = await runningShell(page, WINDOW_LINES + MORE_LINES)
@@ -231,7 +236,47 @@ test("the wheel over a window scrolls the timeline until the reader clicks insid
   await expect.poll(inside).toBeLessThan(windowBefore)
   expect(await scrolled()).toBe(listHeld)
   await expect(window).toContainText(PAUSED)
+
+  const newest = `test case ${WINDOW_LINES + MORE_LINES} ... ok`
+  await printed(page, SHELL_ID, lines(0, WINDOW_LINES + MORE_LINES + 1))
+  await expect(scroller).not.toContainText(newest)
+  await page.mouse.wheel(0, WHEEL_PX * MORE_LINES)
+  await expect(window).toContainText(FOLLOWING)
+  await expect(scroller).toContainText(newest)
+  expect(await scrolled()).toBe(listHeld)
   await page.getByTestId("stop").click()
+})
+
+test("a thought says it is thinking, with its clock, until it ends, and its open window keeps to its end", async ({ page }, info) => {
+  const runtime = await openSession(page)
+  await page.getByTestId("prompt").fill(THINK_PROMPT)
+  await page.getByTestId("send").click()
+  const thought = page.getByTestId("thought")
+  const title = thought.locator(".thought-title")
+  await expect(title).toHaveText(THINKING_LABEL, { timeout: 15000 })
+  await expect(thought.locator(".thought-time").getByTestId("clock")).toBeVisible()
+
+  await thought.locator("button.thought-line").click()
+  const reasoning = thought.getByRole("group", { name: LIVE_REASONING, exact: true })
+  await expect(reasoning).toContainText(`Step ${THINK_LINES} of`)
+  const fromEnd = () => reasoning.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight)
+  await expect.poll(fromEnd).toBeLessThanOrEqual(AT_END_PX)
+  await expect(thought).toContainText(FOLLOWING)
+  if (info.project.name === "desktop") {
+    const box = (await reasoning.boundingBox())!
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.wheel(0, -WHEEL_PX)
+    await expect(thought).toContainText(PAUSED)
+    await page.mouse.wheel(0, WHEEL_PX * MORE_LINES)
+    await expect(thought).toContainText(FOLLOWING)
+    await expect.poll(fromEnd).toBeLessThanOrEqual(AT_END_PX)
+  }
+
+  await page.request.post(`${runtime.modelOrigin}/release`)
+  await expect(page.getByText(THINK_REPLY, { exact: true })).toBeVisible({ timeout: 15000 })
+  await expect(title).toHaveText(THOUGHT_LABEL)
+  await expect(thought.locator(".thought-time")).toHaveText(SETTLED_TIME)
+  await expect(thought.getByTestId("clock")).toHaveCount(0)
 })
 
 /** Each kind of body, drawn from its fixture, saved in both themes for a person to look at. */

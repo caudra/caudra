@@ -1,7 +1,7 @@
 import { useId, useState } from "react"
 import { CheckIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Popover, PopoverBody, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import type { SearchRow, SearchPreferences } from "./search-model"
 import { searchPreferencesSchema, SORTS } from "./search-model"
 import { parseSearch, rewriteQualifier, type Qualifier } from "./search-query"
@@ -13,9 +13,10 @@ function LoadedPicker({ name, options, selected, choose, multiple = false }: { n
   const shown = [...new Set([...selected, ...options])].filter(option => option.toLowerCase().includes(query.toLowerCase()))
   return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild><Button variant="outline" className="pointer-coarse:min-h-11">{name}{selected.length ? ` (${selected.length})` : ""}</Button></PopoverTrigger>
-    <PopoverContent className="w-72 space-y-2" align="start">
-      <input role="combobox" aria-label={`Search ${name.toLowerCase()}`} aria-expanded aria-controls={id} aria-autocomplete="list" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); document.getElementById(id)?.querySelector<HTMLButtonElement>("button")?.focus() } }} className="w-full rounded border bg-background p-2 pointer-coarse:min-h-11" />
-      <div id={id} role="listbox" aria-label={name} aria-multiselectable={multiple} className="max-h-64 overflow-auto" onKeyDown={event => {
+    <PopoverContent className="w-72" align="start" showCloseButton>
+      <PopoverHeader><PopoverTitle>{name}</PopoverTitle></PopoverHeader>
+      <input role="combobox" aria-label={`Search ${name.toLowerCase()}`} aria-expanded aria-controls={id} aria-autocomplete="list" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); document.getElementById(id)?.querySelector<HTMLButtonElement>("button")?.focus() } }} className="w-full shrink-0 rounded border bg-background p-2 pointer-coarse:min-h-11" />
+      <PopoverBody id={id} role="listbox" aria-label={name} aria-multiselectable={multiple} className="max-h-64" onKeyDown={event => {
         if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
         const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")]
         const index = options.findIndex(option => option === document.activeElement)
@@ -24,7 +25,7 @@ function LoadedPicker({ name, options, selected, choose, multiple = false }: { n
       }}>
         {shown.map(option => <Button key={option} role="option" aria-selected={selected.includes(option)} variant="ghost" className="w-full justify-start pointer-coarse:min-h-11" onClick={() => { choose(option); if (!multiple) setOpen(false) }}>{selected.includes(option) && <CheckIcon className="size-4" />}{option}</Button>)}
         {!shown.length && <p className="p-2 text-sm text-muted-foreground">No matches in the loaded results.</p>}
-      </div>
+      </PopoverBody>
     </PopoverContent>
   </Popover>
 }

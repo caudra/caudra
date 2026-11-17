@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { useCopied } from "@/hooks/use-copied"
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -55,19 +56,23 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
   const [chosen, choose] = useChosenInterface(invitation.links)
   if (remaining <= 0) {
     return (
-      <div className="flex flex-col items-start gap-2">
-        <p role="status" data-testid="pair-link-expired">
-          {LINK_EXPIRED}
-        </p>
-        <Button size="sm" onClick={mint} data-testid="mint-again">
-          New link
-        </Button>
-      </div>
+      <>
+        <DialogBody>
+          <p role="status" data-testid="pair-link-expired">
+            {LINK_EXPIRED}
+          </p>
+        </DialogBody>
+        <DialogFooter>
+          <Button onClick={mint} data-testid="mint-again">
+            New link
+          </Button>
+        </DialogFooter>
+      </>
     )
   }
   const link = invitation.links[chosen]
   return (
-    <div className="flex min-w-0 flex-col gap-3">
+    <DialogBody className="flex min-w-0 flex-col gap-3">
       {invitation.advice && (
         <Alert data-testid="pair-advice">
           <AlertDescription>{invitation.advice}</AlertDescription>
@@ -84,7 +89,7 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
         Expires in {countdown(remaining)}
       </p>
       <p className="text-xs text-muted-foreground">{LINK_SECRET}</p>
-    </div>
+    </DialogBody>
   )
 }
 
@@ -122,25 +127,31 @@ export function PairDeviceDialog() {
           Pair a device
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Pair a device</DialogTitle>
           <DialogDescription>{PAIR_DEVICE_DETAIL}</DialogDescription>
         </DialogHeader>
-        {pairing?.kind === "minting" && <p role="status">{MAKING_LINK}</p>}
+        {pairing?.kind === "minting" && (
+          <DialogBody>
+            <p role="status">{MAKING_LINK}</p>
+          </DialogBody>
+        )}
         {pairing?.kind === "refused" && (
-          <p role="alert" className="text-sm text-destructive" data-testid="pair-error">
-            {pairing.reason}
-          </p>
+          <>
+            <DialogBody>
+              <p role="alert" className="text-sm text-destructive" data-testid="pair-error">
+                {pairing.reason}
+              </p>
+            </DialogBody>
+            <DialogFooter>
+              <Button variant="outline" onClick={mint}>
+                Try again
+              </Button>
+            </DialogFooter>
+          </>
         )}
         {pairing?.kind === "minted" && <Minted invitation={pairing.invitation} mint={mint} />}
-        {pairing?.kind === "refused" && (
-          <DialogFooter>
-            <Button variant="outline" onClick={mint}>
-              Try again
-            </Button>
-          </DialogFooter>
-        )}
       </DialogContent>
     </Dialog>
   )

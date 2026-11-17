@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { AskedQuestion } from "@/acp/controls"
-import { initialDraft, openableUrl, pick, questionAnswers, secretQuestion } from "@/chat/question"
+import { initialDraft, nextUnanswered, openableUrl, pick, questionAnswers, secretQuestion } from "@/chat/question"
 
 const RED = "Red"
 const GREEN = "Green"
@@ -35,6 +35,16 @@ test("a single choice keeps one label, and a multiple choice keeps each picked",
   expect(pick(single, pick(single, empty, RED, true), GREEN, true).picked).toEqual([GREEN])
   expect(pick(many, pick(many, empty, RED, true), GREEN, true).picked).toEqual([RED, GREEN])
   expect(pick(many, { picked: [RED, GREEN], typed: "" }, RED, false).picked).toEqual([GREEN])
+})
+
+test.each<[string, boolean[], number | undefined, number]>([
+  ["from the start, the first without an answer", [true, false, false], undefined, 1],
+  ["after a question, the next one on", [false, true, false], 0, 2],
+  ["past the last, round to the first", [false, true, true], 1, 0],
+  ["where only the one after which it looks is left, that one", [true, false, true], 1, 1],
+  ["where every question is answered, none", [true, true], undefined, -1],
+])("the next question without an answer, %s", (_name, answered, after, next) => {
+  expect(nextUnanswered(answered, after)).toBe(next)
 })
 
 test("a choice sends what was typed as one more label, and a skipped one sends none", () => {

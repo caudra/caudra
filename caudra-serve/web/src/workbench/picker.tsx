@@ -25,7 +25,7 @@ export default function WorkbenchPicker({ kind, link, close }: { kind: PickerKin
   const title = kind === "quick" ? "Quick open" : "Search project"
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench wb-picker flex max-h-[85dvh] flex-col sm:max-w-xl" showCloseButton={!busy}>
-      <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : reason}</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : reason}</DialogDescription></DialogHeader>
       {worktree ? <Picker key={keyOf(worktree)} worktree={worktree} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} /> : <WorktreeChoice />}
     </DialogContent>
   </Dialog>

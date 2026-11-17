@@ -5,7 +5,24 @@ import { createRoot, type Root } from "react-dom/client"
 import type { AskAnswer } from "@/acp/connection"
 import { BTW_FEATURE } from "@/acp/btw"
 import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE, DEFERRED_ANSWER, questionReply, type AskedQuestion, type QuestionDelivery } from "@/acp/controls"
-import { ADD_NOTE, ASK_ABOUT, asideText, DEFERRED_QUESTION, DISMISS, LATER, PUT_ASIDE, SHOW_ASIDE, SKIP, STOP_AGENT } from "@/chat/ask-words"
+import {
+  ADD_NOTE,
+  ANSWERED_MARK,
+  answeredCountText,
+  ASK_ABOUT,
+  asideText,
+  BACK,
+  DEFERRED_QUESTION,
+  DISMISS,
+  LATER,
+  NO_ANSWER,
+  nextUnansweredText,
+  PUT_ASIDE,
+  SHOW_ASIDE,
+  SKIP,
+  STOP_AGENT,
+  UNANSWERED_MARK,
+} from "@/chat/ask-words"
 import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "@/chat/attention"
 import { clarification } from "@/chat/clarify"
 import { SHOWN_LINES } from "@/chat/budget"
@@ -13,6 +30,7 @@ import { askedBy } from "@/chat/attention"
 import { askPosition, AttentionSeat, NEXT_ASK } from "@/chat/attention-seat"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { QuestionAsk } from "@/chat/question"
+import { SUBMIT } from "@/chat/question-card"
 import type { Ask, ChatSession, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
 import { quietStore, SEAT_SESSION, seated, seatSession } from "@/test/seat"
 import { runAt, sessionOf } from "@/test/transcript"
@@ -383,6 +401,72 @@ describe("a question's footer", () => {
     act(() => attend(ask.requestId))
 
     expect(container.querySelector('[data-testid="question-card"]')).not.toBeNull()
+  })
+
+  describe("a form of several questions", () => {
+    const RELEASE: AskedQuestion = { ...REGION, question: "Release name?", header: "Release", options: [{ label: "Aurora", description: "" }] }
+    const EXTRA: AskedQuestion = { ...REGION, question: "Anything else?", header: "Extra", options: [{ label: "No", description: "" }] }
+    const several = (): QuestionAsk => ({ ...native(1), questions: [REGION, RELEASE, EXTRA] })
+    const fields = (shown: HTMLElement) => [...shown.querySelectorAll("fieldset")]
+    const choose = (shown: HTMLElement, index: number) => act(() => fields(shown)[index].querySelector<HTMLInputElement>('input[type="radio"]')!.click())
+    const other = (shown: HTMLElement, index: number) => fields(shown)[index].querySelector<HTMLInputElement>('input[type="text"]')!
+    const testId = (shown: HTMLElement, id: string) => shown.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+    const enter = (target: Element) => act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })))
+
+    test("counts and marks the answered questions, and its main button goes to the first one without an answer", () => {
+      const { shown, answers } = seat([several()])
+      expect(testId(shown(), "ask-progress")?.textContent).toBe(answeredCountText(0, 3))
+
+      choose(shown(), 0)
+      act(() => testId(shown(), "ask-next-unanswered")!.click())
+
+      expect(testId(shown(), "ask-progress")?.textContent).toBe(answeredCountText(1, 3))
+      expect(fields(shown()).map((field) => field.querySelector("legend [role=img]")?.getAttribute("aria-label"))).toEqual([ANSWERED_MARK, UNANSWERED_MARK, UNANSWERED_MARK])
+      expect(testId(shown(), "ask-next-unanswered")?.textContent).toBe(nextUnansweredText(2))
+      expect(document.activeElement === fields(shown())[1].querySelector("input")).toBe(true)
+      expect(answers).toEqual([])
+    })
+
+    test("Enter in a field goes to the next question without an answer, and sends once none is left", () => {
+      const { shown, answers } = seat([several()])
+
+      type(other(shown(), 0), DRAFT)
+      enter(other(shown(), 0))
+      expect(document.activeElement === fields(shown())[1].querySelector("input")).toBe(true)
+      expect(answers).toEqual([])
+      choose(shown(), 1)
+      choose(shown(), 2)
+      enter(other(shown(), 0))
+
+      expect(answers).toEqual([[1, questionReply([[DRAFT], ["Aurora"], ["No"]], "")]])
+    })
+
+    test("Send anyway shows what would go, Esc and Back return to the form, and Send sends the unanswered ones empty", () => {
+      const { shown, answers } = seat([several()])
+      choose(shown(), 0)
+      const review = () => testId(shown(), "ask-review")
+
+      act(() => testId(shown(), "ask-send-anyway")!.click())
+      expect([...review()!.querySelectorAll("dd")].map((answer) => answer.textContent)).toEqual(["eu", NO_ANSWER, NO_ANSWER])
+      keyed(testId(shown(), "ask-send")!, "Escape")
+      expect(review()).toBeNull()
+      act(() => testId(shown(), "ask-send-anyway")!.click())
+      act(() => [...shown().querySelectorAll("button")].find((each) => each.textContent === BACK)!.click())
+      expect(review()).toBeNull()
+      expect(answers).toEqual([])
+      act(() => testId(shown(), "ask-send-anyway")!.click())
+      act(() => testId(shown(), "ask-send")!.click())
+
+      expect(answers).toEqual([[1, questionReply([["eu"], [], []], "")]])
+    })
+
+    test("a lone question keeps its one Answer and no count", () => {
+      const { shown } = seat([native(1)])
+
+      expect(testId(shown(), "ask-progress")).toBeNull()
+      expect(shown().querySelector("legend [role=img]")).toBeNull()
+      expect(shown().querySelector('button[type="submit"]')?.textContent).toBe(SUBMIT)
+    })
   })
 
   test("F4 puts the question off from anywhere on the page, the rest of the keys only from inside the seat", () => {

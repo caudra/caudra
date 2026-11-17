@@ -4,6 +4,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { TURN_LABELS } from "../src/chat/turn/facts"
 import { TIMELINE_PROMPT } from "./model"
 import { chooseTheme } from "./settings"
 
@@ -12,6 +13,12 @@ const DONE_FILL = "rgb(46, 125, 50)"
 const TIMELINE_MATH = 3
 /** The chat lane is narrower than a side-by-side diff needs. */
 const TOO_NARROW = "Too narrow for side by side"
+const TIMELINE_DONE = "The structured timeline check is complete."
+/** The model every e2e session runs on, which each reply names. */
+const SCRIPTED_MODEL = "scripted/scripted"
+/** The `printf`s in the shell call's heredoc body, each its own token only
+ * when the body is coloured as shell commands rather than one heredoc string. */
+const HEREDOC_COMMANDS = 2
 
 async function newSession(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -54,9 +61,15 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   await page.getByTestId("prompt").fill(TIMELINE_PROMPT)
   await page.getByTestId("send").click()
   await expect(
-    page.getByText("The structured timeline check is complete.", { exact: true })
+    page.getByText(TIMELINE_DONE, { exact: true })
   ).toBeVisible({ timeout: 45_000 })
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await page.getByTestId("agent-message").filter({ hasText: TIMELINE_DONE }).getByTestId("row-details").click()
+  const replyDetails = page.getByTestId("row-details-panel")
+  await expect(replyDetails.locator("dt")).toContainText([TURN_LABELS.model])
+  await expect(replyDetails.locator("dd")).toContainText([SCRIPTED_MODEL])
+  await page.keyboard.press("Escape")
+  await expect(replyDetails).toHaveCount(0)
   await expect(page.getByTestId("mermaid").getByRole("img", { name: "Diagram" })).toBeVisible({
     timeout: DIAGRAM_WAIT_MS
   })
@@ -92,6 +105,7 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   if ((await shell.getByRole("button").first().getAttribute("aria-expanded")) === "false")
     await shell.getByRole("button").first().click()
   await expect(shell).toContainText("timeline shell output")
+  await expect(shell.getByTestId("code-block").first().locator(".code-token[style]", { hasText: /^printf$/ })).toHaveCount(HEREDOC_COMMANDS)
   await expect(shell).toHaveAttribute("data-status", "succeeded")
   await page.getByTestId("prompt").focus()
   await page.keyboard.press("Control+f")
@@ -105,7 +119,7 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   await page.keyboard.press("Escape")
   await page.reload()
   await expect(
-    page.getByText("The structured timeline check is complete.", { exact: true })
+    page.getByText(TIMELINE_DONE, { exact: true })
   ).toBeVisible()
   await expect(
     page.getByTestId("mermaid").getByRole("img", { name: "Diagram", exact: true })

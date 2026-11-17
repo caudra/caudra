@@ -105,9 +105,9 @@ function useAskAbout(sessionId: string, ask: Ask): (() => void) | null {
   return () => setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }) })
 }
 
-/** An ask's footer: its answers, then Later and Dismiss, and at the end the
- * note, a side question about the form, and Stop, with a row naming their
- * keys where a keyboard has them.
+/** An ask's footer: anything `above` its buttons, its answers, then Later
+ * and Dismiss, and at the end the note, a side question about the form, and
+ * Stop, with a row naming their keys where a keyboard has them.
  * An ask that offers no note or no Later passes null. */
 export function AskFooter({
   children,
@@ -116,6 +116,7 @@ export function AskFooter({
   later,
   dismiss,
   note,
+  above,
 }: {
   children: ReactNode
   ask: Ask
@@ -123,6 +124,7 @@ export function AskFooter({
   later: FooterAction | null
   dismiss: FooterAction | null
   note: FooterNote | null
+  above?: ReactNode
 }) {
   const stop = useStopFromAsk(seat.sessionId, ask)
   const about = useAskAbout(seat.sessionId, ask)
@@ -135,6 +137,7 @@ export function AskFooter({
   ].filter(Boolean)
   return (
     <CardFooter className="flex flex-col items-stretch gap-1">
+      {above}
       <div className="flex flex-wrap items-center gap-2">
         {children}
         {later !== null && (

@@ -53,7 +53,7 @@ pub(crate) const LOGIN_CODE_PATH: &str = "/api/login-code";
 pub const LOGIN_PATH: &str = "/auth/login";
 /// The field of a login request that carries the code.
 pub const LOGIN_CODE_FIELD: &str = "code";
-const NO_STORE: &str = "no-store";
+pub(crate) const NO_STORE: &str = "no-store";
 pub(crate) const ONLY_OWN_RESOURCES: &str =
     "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 pub(crate) const NO_SNIFF: &str = "nosniff";

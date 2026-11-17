@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test"
 
 import type { Project, Worktree } from "@/projects/api"
-import type { Board, BoardCard } from "./api"
-import { BOARD_READ_TRIES, boardLabels, boardRepositories, boardSessions, cardDraft, changeRequestRef, dropPlace, filtering, LABEL_TONES, labelTone, movedCard, movedLane, NO_FILTER, readAgain, shows, stepPlace, withLabel } from "./model"
+import type { ListedSession } from "@/sessions/api"
+import type { Board, BoardCard, BoardLane } from "./api"
+import {
+  BOARD_READ_TRIES, boardInstruction, boardLabels, boardRepositories, boardSessions, cardDraft, changeRequestRef, checkoutNameAt, checkoutSessions, dropPlace, filtering,
+  LABEL_TONES, labelSuggestions, labelTone, launchDraft, movedCard, movedLane, NO_FILTER, readAgain, shows, stepPlace, withLabel,
+} from "./model"
 
 const TODO = "todo"
 const DONE = "done"
@@ -152,6 +156,61 @@ describe("cardDraft", () => {
   })
 })
 
+const lane = (id: string, name: string, done = false): BoardLane => ({ id, name, done })
+const DEFAULT_LANES = [lane("backlog", "Backlog"), lane("todo", "Todo"), lane("doing", "In progress"), lane("review", "Review"), lane(DONE, "Done", true)]
+const KEEP_CURRENT = "Keep board card `card_1` current with the `board` module of the `code` tool"
+
+describe("boardInstruction", () => {
+  test.each([
+    ["the default lanes", DEFAULT_LANES, `${KEEP_CURRENT}: move it to "In progress" when you start and to "Review" when you finish. Never move it to a done lane.`],
+    ["lanes named in other cases and spellings", [lane("wip", "WIP"), lane("check", "code-review"), lane(DONE, "Shipped", true)], `${KEEP_CURRENT}: move it to "WIP" when you start and to "code-review" when you finish. Never move it to a done lane.`],
+    ["no review lane, the lane before the done lane", [lane("doing", "Doing"), lane("qa", "QA"), lane(DONE, "Done", true)], `${KEEP_CURRENT}: move it to "Doing" when you start and to "QA" when you finish. Never move it to a done lane.`],
+    ["the lane before the done lane is the working lane", [lane("todo", "Todo"), lane("doing", "In progress"), lane(DONE, "Done", true)], `${KEEP_CURRENT}: move it to "In progress" when you start. Never move it to a done lane.`],
+    ["no working lane", [lane("todo", "Todo"), lane("next", "Next"), lane(DONE, "Done", true)], `${KEEP_CURRENT}. Never move it to a done lane.`],
+    ["a review lane flagged done", [lane("doing", "In progress"), lane("review", "Review", true)], `${KEEP_CURRENT}: move it to "In progress" when you start. Never move it to a done lane.`],
+  ])("%s", (_, lanes, expected) => {
+    expect(boardInstruction(["card_1"], lanes)).toBe(expected)
+  })
+
+  test("names several cards", () => {
+    expect(boardInstruction(["a", "b", "c"], [])).toBe("Keep board cards `a`, `b` and `c` current with the `board` module of the `code` tool. Never move them to a done lane.")
+  })
+})
+
+test("launchDraft asks for each card, then how to keep them current", () => {
+  const cards: [BoardCard, ...BoardCard[]] = [card("card_1", TODO, { title: "Fix it", description: "Steps" }), card("card_2", TODO, { title: "Test it" })]
+  expect(launchDraft(cards, DEFAULT_LANES)).toBe(`Fix it\n\nSteps\n\nTest it\n\n${boardInstruction(["card_1", "card_2"], DEFAULT_LANES)}`)
+})
+
+describe("labelSuggestions", () => {
+  const cards = [{ labels: ["ui", "Bug"] }, { labels: ["bug", "Bug"] }, { labels: ["Bug", "docs"] }]
+
+  test.each([
+    ["every label, the most used first, then by name", [], "", ["Bug", "bug", "docs", "ui"]],
+    ["less those on the card", ["Bug", "docs"], "", ["bug", "ui"]],
+    ["holding the query in any case", [], " BU", ["Bug", "bug"]],
+    ["none when nothing matches", [], "perf", []],
+  ])("%s", (_, taken, query, expected) => {
+    expect(labelSuggestions(cards, taken, query)).toEqual(expected)
+  })
+})
+
+describe("checkoutSessions", () => {
+  const listed = (id: string, updatedAt?: string): ListedSession => ({ id, cwd: "/work/app", title: id, name: id, ...(updatedAt === undefined ? {} : { updatedAt }) })
+
+  test("merges the checkouts' sessions once each, the newest first", () => {
+    const merged = checkoutSessions([
+      { checkout: "main", sessions: [listed("old", "2026-01-01T00:00:00Z"), listed("undated")] },
+      { checkout: "login", sessions: [listed("new", "2026-03-01T00:00:00Z"), listed("old", "2026-01-01T00:00:00Z")] },
+    ])
+    expect(merged.map(({ session, checkout }) => [session.id, checkout])).toEqual([["new", "login"], ["old", "main"], ["undated", "main"]])
+  })
+
+  test("keeps at most the limit", () => {
+    expect(checkoutSessions([{ checkout: "main", sessions: [listed("a"), listed("b")] }], 1)).toHaveLength(1)
+  })
+})
+
 describe("changeRequestRef", () => {
   test.each([
     ["a GitHub pull request", "https://github.com/team/app/pull/12", { host: "github.com", repo: "team/app", number: 12 }],
@@ -201,4 +260,12 @@ test.each([
   const { repositories, current: own } = boardRepositories([APP, NOTES, DOCS, ELSEWHERE], { id: tree })
   expect(repositories.map(({ project, main }) => [project.id, main.id])).toEqual([["app", "app"], ["docs", "docs"]])
   expect(own?.project.id).toBe(current)
+})
+
+test.each([
+  ["a linked worktree outside the main checkout", "/elsewhere/login/src", "login"],
+  ["the main checkout", "/work/app", "app"],
+  ["no checkout", "/tmp/scratch", null],
+])("checkoutNameAt names %s", (_, cwd, expected) => {
+  expect(checkoutNameAt(cwd, [APP, NOTES])).toBe(expected)
 })

@@ -1,6 +1,6 @@
 import { cut } from "@/chat/budget"
 import { formatElapsed } from "@/chat/clock"
-import type { CountFact } from "@/chat/count-details"
+import type { CountFact } from "@/chat/count-facts"
 import { turnUsage, type Turn, type UsageTotals } from "@/chat/turns"
 import type { Transcript } from "@/chat/types"
 
