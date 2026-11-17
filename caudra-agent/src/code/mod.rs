@@ -5,6 +5,7 @@
 //! the calls it offers; only the gateway authorizes, records and runs them.
 
 pub mod args;
+pub mod board;
 pub mod decide;
 pub mod declarations;
 pub mod gateway;
@@ -38,6 +39,7 @@ pub const CODE_LANGUAGE: &str = "typescript";
 /// list is the same for every session; what a session can reach shows in `help()`.
 pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &history::DOC,
+    &board::DOC,
     &crate::mcp::code::module::DOC,
     &decide::DOC,
     &tool_module::IMAGE_DOC,

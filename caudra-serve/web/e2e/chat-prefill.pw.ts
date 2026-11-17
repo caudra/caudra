@@ -176,7 +176,8 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   await main.progress(CACHED)
   await expect(bar).toHaveAttribute("aria-valuenow", String(percentOf(CACHED, TOTAL)))
   await expect(bar).toHaveAttribute("aria-valuetext", prefillText({ processed: CACHED, total: TOTAL, cache: CACHED }))
-  await expect(meter.getByText(PROCESSING_PROMPT, { exact: true })).toBeVisible()
+  const caption = meter.getByText(PROCESSING_PROMPT, { exact: true })
+  await (info.project.use.isMobile === true ? expect(caption).toBeHidden() : expect(caption).toBeVisible())
   expect((await box(meter.getByTestId("prefill-cached"))).width).toBeGreaterThan(0)
   await expect(rate).toHaveCount(0)
   expect(await box(strip)).toEqual(resting.strip)
@@ -226,7 +227,7 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
 
   await main.replies(REPLY)
   await expect(meter).toHaveCount(0)
-  await expect(prompt).toBeFocused()
+  await (info.project.use.hasTouch ? expect(prompt).not : expect(prompt)).toBeFocused()
   await main.progress(READ + 1)
   await expect(page.getByText(REPLY, { exact: true })).toBeVisible()
   await expect(meter).toHaveCount(0)

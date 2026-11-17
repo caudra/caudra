@@ -40,7 +40,19 @@ export function MainPane({ children }: { children: ReactNode }) {
 }
 
 /** A new chat tab: where a session starts, which then takes the tab's place. */
-export function NewChat({ placement, node, cwd }: { placement: ChatPlacement; node?: NodeId; cwd?: string }) {
+export function NewChat({
+  placement,
+  node,
+  instance,
+  cwd,
+  complete,
+}: {
+  placement: ChatPlacement
+  node?: NodeId
+  instance?: string
+  cwd?: string
+  complete?: (session: string) => void
+}) {
   const summary = useApp(serverSummary)
   return (
     <div className="min-h-0 flex-1 overflow-auto p-6" data-testid="new-chat-form">
@@ -50,7 +62,7 @@ export function NewChat({ placement, node, cwd }: { placement: ChatPlacement; no
           <p className="mt-1 text-sm text-muted-foreground">Choose where Caudra works and which model to use.</p>
         </div>
         <Suspense fallback={<p role="status">Loading session options…</p>}>
-          <NewSession placement={placement} place={{ node, cwd }} />
+          <NewSession placement={placement} place={{ node, instance, cwd }} complete={complete} />
         </Suspense>
         {summary && (
           <p className="text-xs text-muted-foreground" data-testid="server-summary">

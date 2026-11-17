@@ -3,6 +3,7 @@ import { Fragment } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { BTW_FEATURE } from "@/acp/btw"
+import { SessionCards } from "@/board/named-cards"
 import { SESSION_CONTROLS } from "@/controls/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { usePhoneLayout } from "@/hooks/use-mobile"
@@ -48,6 +49,7 @@ export function ChatActions({ sessionId, node, cwd, openControls }: { sessionId:
   const setRenaming = useApp((state) => state.setRenaming)
   return (
     <div className="status-actions">
+      <SessionCards sessionId={sessionId} />
       {!phone && <MachineChip node={node} sessionId={sessionId} className="min-w-0 shrink" />}
       {!phone && sideQuestion && (
         <button type="button" className="status-action" aria-label={SIDE_QUESTION} title={SIDE_QUESTION} onClick={() => setBtwOpen(sessionId)} data-testid="open-btw">

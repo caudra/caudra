@@ -8,7 +8,7 @@ import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { PROCESS_KINDS, THIS_MACHINE } from "@/nodes/nodes-panel"
 import { instancePolicy, soleInstance } from "@/nodes/routing"
-import { projectsApi, type Worktree } from "@/projects/api"
+import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
 import { modelsOf, newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
 import { workbenchClient } from "@/workbench/client"
 import { DEVICE_TOKEN } from "@/store/shell"
@@ -30,7 +30,7 @@ export default function NewSession({
   complete?: (id: string) => void
   onBusyChange?: (busy: boolean) => void
   placement?: ChatPlacement
-  place?: { node?: NodeId; cwd?: string }
+  place?: { node?: NodeId; instance?: string; cwd?: string }
 }) {
   const store = useContext(StoreContext)!
   const remotes = useApp(useShallow(remoteMachines))
@@ -40,7 +40,9 @@ export default function NewSession({
     return remote !== undefined && newSessionRefusal(remote) === null ? initial : SELF_NODE
   })
   const machine = remotes.find((remote) => remote.id === node)
-  const [instance, setInstance] = useState(() => soleInstance(machine)?.instance)
+  const [instance, setInstance] = useState(() =>
+    place?.instance !== undefined && place.node === node ? place.instance : soleInstance(machine)?.instance
+  )
   const needsInstance = machine !== undefined && machine.instances.length > 1 && instance === undefined
   const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
   const listedProjects = useApp((state) => projectsOf(state, node))
@@ -51,22 +53,23 @@ export default function NewSession({
   )
   const catalog = useApp((state) => modelsOf(state, node, instance))
   const refreshModels = useApp((state) => state.refreshModels)
-  const initial = projects?.find((project) => directory?.startsWith(project.root)) ?? projects?.[0]
-  const [projectId, setProject] = useState(initial?.id ?? "")
+  const at = directory === null ? undefined : checkoutAt(directory, projects ?? [])
+  const initial = at?.project ?? projects?.[0]
+  /** The project and worktree the user chose, else those `directory` names
+   * once the projects are listed. */
+  const [picked, setPicked] = useState<{ project: string; worktree: string } | null>(null)
+  const projectId = picked?.project ?? initial?.id ?? ""
   const project = projects?.find((project) => project.id === projectId)
   const root = projectId.startsWith(ROOT) ? projectId.slice(ROOT.length) : null
-  const [worktreeId, setWorktree] = useState(
-    project?.worktrees?.find((tree) => tree.root === directory)?.id ??
-      project?.worktrees?.find((tree) => tree.main)?.id ??
-      ""
-  )
+  const worktreeId = picked?.worktree ?? (at?.worktree ?? initial?.worktrees?.find((tree) => tree.main))?.id ?? ""
   const worktree = project?.worktrees?.find((tree) => tree.id === worktreeId)
   const [branch, setBranch] = useState("")
   const [base, setBase] = useState("")
   const [branches, setBranches] = useState<string[]>([])
   const [model, setModel] = useState(() => localStorage.getItem(MODEL_KEY) ?? "")
   const chosen = catalog?.models.some((row) => row.id === model) ? model : (catalog?.defaultModel ?? "")
-  const [advanced, setAdvanced] = useState(!initial)
+  const [openedAdvanced, setAdvanced] = useState<boolean | null>(null)
+  const advanced = openedAdvanced ?? !initial
   const [cwd, setCwd] = useState(directory ?? "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -93,10 +96,7 @@ export default function NewSession({
     }
   }, [project?.id, project?.instance])
   const chooseProject = (id: string) => {
-    setProject(id)
-    setWorktree(
-      projects?.find((row) => row.id === id)?.worktrees?.find((tree) => tree.main)?.id ?? ""
-    )
+    setPicked({ project: id, worktree: projects?.find((row) => row.id === id)?.worktrees?.find((tree) => tree.main)?.id ?? "" })
     setCreated(null)
   }
   const chooseNode = (chosen: NodeId, selected = soleInstance(remotes.find((remote) => remote.id === chosen))?.instance) => {
@@ -105,8 +105,7 @@ export default function NewSession({
     const first = listed?.[0]?.id ?? (shared[0] === undefined ? "" : `${ROOT}${shared[0]}`)
     setNode(chosen)
     setInstance(selected)
-    setProject(first)
-    setWorktree(listed?.[0]?.worktrees?.find((tree) => tree.main)?.id ?? "")
+    setPicked({ project: first, worktree: listed?.[0]?.worktrees?.find((tree) => tree.main)?.id ?? "" })
     setCreated(null)
     setAdvanced(first === "")
     setCwd("")
@@ -221,7 +220,7 @@ export default function NewSession({
               className={SELECT}
               value={worktreeId}
               onChange={(event) => {
-                setWorktree(event.target.value)
+                setPicked({ project: projectId, worktree: event.target.value })
                 setCreated(null)
               }}
             >
@@ -292,7 +291,12 @@ export default function NewSession({
             ))}
           </select>
         </label>
-        <details open={advanced} onToggle={(event) => setAdvanced(event.currentTarget.open)}>
+        <details
+          open={advanced}
+          onToggle={(event) => {
+            if (event.currentTarget.open !== advanced) setAdvanced(event.currentTarget.open)
+          }}
+        >
           <summary className="py-2 text-sm">Advanced directory</summary>
           <label className="grid gap-1.5 text-xs text-muted-foreground">
             {machine === undefined

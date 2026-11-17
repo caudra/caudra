@@ -6,7 +6,8 @@
 //! linked one, then tells only what changed.
 //! The server's own sessions are told by its host as they change; terminals,
 //! leases, whether the store saved each session, and whether the session
-//! list changed are asked once a second, and only while a stream is open.
+//! list or a board changed are asked once a second, and only while a stream
+//! is open.
 //! The projects, terminals and browsers are listed again as they say they
 //! changed, and only while a stream is open; a linked node's are fetched
 //! again by the link hub as the node says they changed. A stream also tells
@@ -79,6 +80,8 @@ pub(crate) const SESSIONS_EVENT: &str = "sessions";
 pub(crate) const BROWSER_EVENT: &str = "browser";
 pub(crate) const NODE_EVENT: &str = "node";
 pub(crate) const NODES_EVENT: &str = "nodes";
+/// A repository's board changed: its clock moved.
+pub(crate) const BOARD_EVENT: &str = "board";
 /// The last event of a stream that reached its age, which its page answers
 /// by opening another at once, still showing what it heard until the new
 /// snapshot replaces it.
@@ -287,13 +290,15 @@ pub(crate) struct NodePresence {
 
 /// What the streams were told: every session open anywhere, each node
 /// that linked, unlinked, was revoked, or shared a policy since the server
-/// started, and the lists of the server's own node and of each linked one.
+/// started, the lists of the server's own node and of each linked one, and
+/// the clock of each board of the server's own node.
 #[derive(Default)]
 struct Told {
     sessions: BTreeMap<CaudraId, SessionStatus>,
     nodes: BTreeMap<String, NodePresence>,
     lists: Lists,
     linked: BTreeMap<String, Lists>,
+    boards: Arc<BTreeMap<String, u64>>,
 }
 
 /// What a node lists, each as its event tells it, `None` until first
@@ -325,6 +330,14 @@ struct TerminalsTold<'a, T: ?Sized> {
 #[derive(Serialize)]
 struct SessionsTold<'a> {
     node: &'a str,
+    clock: u64,
+}
+
+/// A `board` event.
+#[derive(Serialize)]
+struct BoardTold<'a> {
+    node: &'a str,
+    repository: &'a str,
     clock: u64,
 }
 
@@ -523,6 +536,7 @@ struct Seen {
     saved: HashSet<CaudraId>,
     /// The session list clock.
     clock: u64,
+    boards: Arc<BTreeMap<String, u64>>,
 }
 
 impl EventHub {
@@ -664,6 +678,7 @@ impl Sources {
                     .as_deref()
                     .map(LinkHub::lists)
                     .unwrap_or_default(),
+                boards: Arc::clone(&seen.boards),
             };
             let counts = changes.borrow_and_update().clone();
             let asking = !streams.is_empty() || !waiting.is_empty();
@@ -742,10 +757,10 @@ impl Sources {
             .unwrap_or_default();
         let asked_at = Instant::now();
         polls.spawn_blocking(move || {
-            let clock = clock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .tick(&state_dir);
+            let (clock, boards) = {
+                let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
+                (clock.tick(&state_dir), clock.boards())
+            };
             let visible = host
                 .session_visibility()
                 .snapshot(&state_dir)
@@ -774,6 +789,7 @@ impl Sources {
                 visible,
                 saved: HashSet::new(),
                 clock,
+                boards,
             };
             let open = seen
                 .own
@@ -986,7 +1002,24 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
     let linked = current.linked.iter().flat_map(|(node, now)| {
         list_changes(node, now, sent.linked.get(node).unwrap_or(&unlisted))
     });
-    sessions.chain(nodes).chain(own).chain(linked).collect()
+    let boards = current
+        .boards
+        .iter()
+        .filter(|(repository, clock)| sent.boards.get(*repository) != Some(*clock))
+        .map(|(repository, &clock)| {
+            let told = BoardTold {
+                node: SELF_NODE,
+                repository,
+                clock,
+            };
+            (BOARD_EVENT, json(&told))
+        });
+    sessions
+        .chain(nodes)
+        .chain(own)
+        .chain(linked)
+        .chain(boards)
+        .collect()
 }
 
 /// The server's own node and its lists, then each linked node and its.
@@ -1219,6 +1252,7 @@ mod tests {
     const LINKED_PID: u32 = 42;
     const MODEL: &str = "test/model";
     const CWD: &str = "/work/project";
+    const BOARD_REPOSITORY: &str = "/work/project/.git";
     const REPOSITORY_DIR: &str = "repository";
     const LINKED_DIR: &str = "linked";
     const LINKED_BRANCH: &str = "feature/linked";
@@ -2215,6 +2249,11 @@ mod tests {
         &[TERMINALS_EVENT];
         "the_terminals_changed"
     )]
+    #[test_case(
+        Told { boards: Arc::new(BTreeMap::from([(BOARD_REPOSITORY.to_owned(), 1)])), ..listing(1, &[PROJECT_ID]) },
+        &[BOARD_EVENT];
+        "a_board_changed"
+    )]
     #[test_case(listing(1, &[PROJECT_ID, OTHER_PROJECT_ID]), &[BROWSER_EVENT]; "a_browser_came")]
     #[test_case(listing(1, &[]), &[BROWSER_EVENT]; "a_browser_went")]
     fn only_the_lists_that_changed_are_told(current: Told, told: &[&str]) {
@@ -2254,6 +2293,41 @@ mod tests {
         let lease = SessionLease::acquire(&state_dir, session.id).unwrap();
         database.rename(&lease, RENAMED).unwrap();
         assert_eq!(clock.tick(&state_dir), 2);
+    }
+
+    #[test]
+    fn the_board_clocks_are_read_again_as_the_store_changes() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let database = SessionDatabase::open_state(&state_dir).unwrap();
+        let mut clock = SessionsClock::default();
+        clock.tick(&state_dir);
+        assert!(clock.boards().is_empty());
+
+        database.board(Path::new(BOARD_REPOSITORY)).unwrap();
+        clock.tick(&state_dir);
+
+        assert_eq!(
+            *clock.boards(),
+            BTreeMap::from([(BOARD_REPOSITORY.to_owned(), 1)])
+        );
+    }
+
+    #[test]
+    fn a_board_changed_in_the_store_is_told_to_an_open_stream() {
+        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        events.next_named(&server, SESSIONS_EVENT);
+
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .board(Path::new(BOARD_REPOSITORY))
+            .unwrap();
+
+        assert_eq!(
+            events.next_named(&server, BOARD_EVENT),
+            json!({"node": SELF_NODE, "repository": BOARD_REPOSITORY, "clock": 1})
+        );
     }
 
     #[test]

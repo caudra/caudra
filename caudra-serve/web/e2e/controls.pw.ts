@@ -282,7 +282,7 @@ test("a prompt that would plan behind Build work asks how it goes in, and keeps 
     await page.keyboard.press("Escape")
     await expect(kept.dialog).toHaveCount(0)
     await expect(input).toHaveValue(PLAN_QUEUE_PROMPT)
-    await expect(input).toBeFocused()
+    await (info.project.use.hasTouch ? expect(input).not : expect(input)).toBeFocused()
 
     const reloaded = await refusedForChoice(page, answered, PLAN_QUEUE_PROMPT)
     await page.reload()

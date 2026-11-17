@@ -82,7 +82,8 @@ export const sessionPlacementSchema = z.strictObject({ id: z.string(), title: z.
 export type SessionPlacement = z.infer<typeof sessionPlacementSchema>
 
 export const groupedSessionSchema = z.strictObject({
-  id: z.string(), cwd: z.string(), title: z.string(), name: z.string(), ...arrangement,
+  id: z.string(), cwd: z.string(), title: z.string(), name: z.string(), updatedAt: z.string().optional(),
+  model: z.string().optional(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(), ...arrangement,
 })
 export const sessionPageSchema = z.strictObject({
   sessions: z.array(groupedSessionSchema), nextCursor: z.string().nullable(),

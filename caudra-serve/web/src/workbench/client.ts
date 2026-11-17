@@ -14,7 +14,9 @@ const BAD_FRAME = "The server sent an invalid workbench event"
 
 export class WorkbenchError extends Error {
   readonly status: number
-  constructor(status: number, message: string) { super(message); this.status = status }
+  /** The refusal's JSON body, for a caller that needs more than its message. */
+  readonly body: unknown
+  constructor(status: number, message: string, body?: unknown) { super(message); this.status = status; this.body = body }
 }
 
 export type FileRead = { status: 304; hash: string } | {
@@ -60,8 +62,9 @@ export function workbenchClient(id: string, options: Options) {
     if (!response.ok && response.status !== 304) {
       const body = await response.text()
       let message = body || `${response.status} ${response.statusText}`
-      try { message = errorSchema.parse(JSON.parse(body)).error } catch {}
-      throw new WorkbenchError(response.status, message)
+      let parsed: unknown
+      try { parsed = JSON.parse(body); message = errorSchema.parse(parsed).error } catch {}
+      throw new WorkbenchError(response.status, message, parsed)
     }
     return response
   }

@@ -1,7 +1,8 @@
-import { useEffect, useEffectEvent, useMemo, useState } from "react"
+import { useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react"
 import { cn } from "cn"
 import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, FileIcon, GitCompareIcon, GitGraphIcon } from "lucide-react"
 
+import { CommitCards } from "@/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { NearRoot, useNear } from "@/chat/near"
 import { FileTypeIcon } from "@/components/file-icon"
@@ -90,7 +91,8 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   return <div {...pager.surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
     <div ref={pager.track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain">
-        <CommitHeader detail={detail.value} client={client} sessions={commitSessions(detail.value.refs, branchSessions)} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)} />
+        <CommitHeader detail={detail.value} client={client} sessions={commitSessions(detail.value.refs, branchSessions)} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)}
+          cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
         <NearRoot.Provider value={scroller}>
           {files.map(file => <FileSection key={file.path} file={file} client={client} commands={commands} open={!closed.has(file.path)} toggle={() => toggle(file.path)} />)}
         </NearRoot.Provider>
@@ -119,9 +121,19 @@ function CommitPeek({ client, id, className }: { client: Client; id: string; cla
   </div>
 }
 
-type CommitHeaderProps = { detail: CommitDetail; client: Client; sessions: readonly BranchSession[]; newer?: () => void; older?: () => void; openParent: (id: string) => void; showInGraph: () => void }
+type CommitHeaderProps = {
+  detail: CommitDetail
+  client: Client
+  sessions: readonly BranchSession[]
+  newer?: () => void
+  older?: () => void
+  openParent: (id: string) => void
+  showInGraph: () => void
+  /** The board cards that name the commit, as rows of its details. */
+  cards?: ReactNode
+}
 
-function CommitHeader({ detail, client, sessions, newer, older, openParent, showInGraph }: CommitHeaderProps) {
+function CommitHeader({ detail, client, sessions, newer, older, openParent, showInGraph, cards }: CommitHeaderProps) {
   return <header aria-label="Commit" className="space-y-3 border-b p-4 text-[13px]">
     <div>
       <h2 className="text-base font-semibold break-words whitespace-pre-wrap"><Linked text={detail.summary} /></h2>
@@ -143,6 +155,7 @@ function CommitHeader({ detail, client, sessions, newer, older, openParent, show
       </>}
       <OriginRow origin={detail.origin ? originTarget(detail.origin, client) : undefined} />
       <SessionsRow sessions={sessions} />
+      {cards}
     </dl>
     {detail.refs.length > 0 && <div className="flex flex-wrap gap-1">{detail.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={paint("current")} />)}</div>}
     <div className="flex flex-wrap items-center gap-2 text-xs">

@@ -7,7 +7,7 @@ import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS } from "@/sessions/organization"
-import { CARD_SUBAGENTS, planProgress, RailCard } from "@/sessions/rail-card"
+import { CARD_SUBAGENTS, FIRST_PROMPT, LAST_PROMPT, planProgress, RailCard } from "@/sessions/rail-card"
 import { moreSubagents, shellsLabel, STOPPING } from "@/status/session-status"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
@@ -102,6 +102,35 @@ test("a session the page has not loaded, whose node went offline, says so and le
     expect(shown.innerHTML).not.toContain(line)
   }
   expect(shown.textContent).not.toContain(STOPPING)
+})
+
+const IDLE: SessionStatus = { session: SESSION.id, state: "idle", holder: "server", subagents: [], more: 0 }
+const FIRST_LINE = '[data-testid="card-first-prompt"]'
+const LAST_LINE = '[data-testid="card-last-prompt"]'
+const MODEL_LINE = '[data-testid="card-model"]'
+
+test.each<[string, Partial<ListedSession>, string | null, string | null, string | null]>([
+  [
+    "both prompts and the model",
+    { firstPrompt: "fix the build", lastPrompt: "now the tests", model: "anthropic/claude-opus-5-5" },
+    "fix the build",
+    "now the tests",
+    "claude-opus-5-5",
+  ],
+  ["one prompt when the last is the first", { firstPrompt: "fix the build", lastPrompt: " fix the build " }, "fix the build", null, null],
+  ["no prompt or model it does not know", {}, null, null, null],
+])("a card shows %s", (_case, fields, first, last, model) => {
+  const container = document.createElement("div")
+  container.innerHTML = renderToStaticMarkup(
+    <StoreContext.Provider value={store(IDLE, false)}>
+      <RailCard session={{ ...SESSION, ...fields }} pill={null} />
+    </StoreContext.Provider>
+  )
+  const text = (selector: string) => container.querySelector(selector)?.lastChild?.textContent ?? null
+
+  expect(container.querySelector(FIRST_LINE)?.textContent ?? null).toBe(first && `${FIRST_PROMPT}: ${first}`)
+  expect(container.querySelector(LAST_LINE)?.textContent ?? null).toBe(last && `${LAST_PROMPT}: ${last}`)
+  expect(text(MODEL_LINE)).toBe(model)
 })
 
 test.each([

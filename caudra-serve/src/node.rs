@@ -4,6 +4,7 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::Request;
@@ -178,13 +179,15 @@ impl NodeChanges {
 
 /// The session list clock: one connection to the store kept across polls,
 /// so SQLite's `data_version` moves with every commit another makes, and
-/// the fingerprint of the list read as it did.
+/// the fingerprint of the list read as it did. The clock of every board is
+/// read again as `data_version` moves.
 #[derive(Default)]
 pub(crate) struct SessionsClock {
     database: Option<SessionDatabase>,
     data_version: Option<i64>,
     fingerprint: Option<u64>,
     clock: u64,
+    boards: Arc<BTreeMap<String, u64>>,
 }
 
 impl SessionsClock {
@@ -196,6 +199,11 @@ impl SessionsClock {
             self.data_version = None;
         }
         self.clock
+    }
+
+    /// The clock of each repository's board as the last tick read it.
+    pub(crate) fn boards(&self) -> Arc<BTreeMap<String, u64>> {
+        Arc::clone(&self.boards)
     }
 
     fn read(&mut self, state_dir: &StateDir) -> Result<(), SessionError> {
@@ -211,6 +219,10 @@ impl SessionsClock {
             return Ok(());
         }
         let fingerprint = database.listing_fingerprint()?;
+        match database.board_clocks() {
+            Ok(boards) => self.boards = Arc::new(boards.into_iter().collect()),
+            Err(error) => tracing::debug!(%error, "could not read the board clocks"),
+        }
         self.data_version = Some(data_version);
         if self.fingerprint != Some(fingerprint) {
             self.fingerprint = Some(fingerprint);

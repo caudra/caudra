@@ -6,6 +6,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { updateToast } from "@/lib/toast"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
+import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createBtwSlice, type BtwState } from "@/store/btw"
 import { createCenterSlice, type CenterState } from "@/store/center"
@@ -26,6 +27,7 @@ import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/
 const DEVTOOLS_NAME = "caudra"
 
 export * from "@/store/chat"
+export * from "@/store/board"
 export * from "@/store/browser"
 export * from "@/store/btw"
 export * from "@/store/center"
@@ -46,6 +48,7 @@ export * from "@/store/terminals"
  * under, what each session does, the terminals beside the chat, the
  * browsers signed in, and the nodes linked. */
 export type AppState = ShellState &
+  BoardState &
   BrowserState &
   BtwState &
   CenterState &
@@ -71,6 +74,7 @@ export type StoreDeps = ChatDeps &
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()(devtools((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
+    ...createBoardSlice(deps.fetch, deps.storage)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
     ...createCenterSlice(deps.storage, deps.tabStorage)(...slice),
@@ -93,6 +97,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
       state.resume()
       state.followEvents()
     }
+    if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
       store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })

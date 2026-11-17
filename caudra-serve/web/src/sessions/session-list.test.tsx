@@ -33,7 +33,7 @@ import {
 import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { RENAME_KEY } from "@/sessions/rename-form"
-import { ARCHIVE, ARCHIVE_KEY } from "@/sessions/session-row"
+import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
@@ -119,6 +119,7 @@ const mounted: Root[] = []
 
 afterEach(() => {
   jest.useRealTimers()
+  localStorage.clear()
   for (const root of mounted.splice(0)) {
     act(() => root.unmount())
   }
@@ -258,7 +259,7 @@ const statusOf = (session: string, state: SessionStatus["state"], more = 0, shel
   shells,
 })
 const sectionsOf = (container: HTMLElement) =>
-  [...container.querySelectorAll("[data-section]")].map((section) => [
+  [...container.querySelectorAll('[data-testid="sessions"] [data-section]')].map((section) => [
     section.getAttribute("data-section"),
     [...section.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id")),
   ])
@@ -284,6 +285,110 @@ test("what needs the user lists first, pins keep their place while they work, an
     ["working", ["busy"]],
     ["recent", ["idle"]],
   ])
+  expect(container.querySelector('[data-section="needs"] summary')).toBeNull()
+  expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
+})
+
+const shelfOf = (container: HTMLElement, name: string) =>
+  container.querySelector<HTMLDetailsElement>(`details[data-section="${name}"]`)!
+
+/** Folds or opens `shelf` as a click on its heading does. */
+function setOpen(shelf: HTMLDetailsElement, open: boolean) {
+  act(() => {
+    shelf.open = open
+    shelf.dispatchEvent(new Event("toggle"))
+  })
+}
+
+/** An idle pinned session, an idle unpinned one, and one that waits on the user. */
+async function threeSections() {
+  const rows = [listedIn("asks", APP), { ...listedIn("pin", APP), pinned: true }, listedIn("idle", APP)]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { asks: statusOf("asks", { blocked: "permission" }) } })
+  return store
+}
+
+test.each([
+  ["pinned", "recent"],
+  ["recent", "pinned"],
+])("the %s section folds and stays folded as the user left it, apart from the %s section", async (name, other) => {
+  const store = await threeSections()
+  const first = mount(store, <SessionList />)
+  expect(shelfOf(first, name).open).toBe(true)
+
+  setOpen(shelfOf(first, name), false)
+
+  const again = mount(store, <SessionList />)
+  expect(shelfOf(again, name).open).toBe(false)
+  expect(shelfOf(again, other).open).toBe(true)
+})
+
+test("the archived section starts folded, lists its sessions only once opened, and stays open as the user left it", async () => {
+  const archived = { ...listedIn("old", APP), archivedAt: 1 }
+  const listSessions = mock(async (_cursor?: string, only?: boolean) => onePage(only ? [archived] : NEWEST_FIRST))
+  const { store } = sessionsStore(heldAnswer, listSessions)
+  await store.getState().refreshSessions()
+  const first = mount(store, <SessionList />)
+  expect(shelfOf(first, "archived").open).toBe(false)
+  expect(listSessions.mock.calls.some(([, only]) => only)).toBe(false)
+
+  setOpen(shelfOf(first, "archived"), true)
+
+  expect(await loaded(first, `details[data-section="archived"] ${SESSION_ROW}[data-session-id="old"]`)).not.toBeNull()
+  expect(shelfOf(mount(store, <SessionList />), "archived").open).toBe(true)
+})
+
+test.each(["pinned", "recent"])("switching to a session in the folded %s section opens it", async (name) => {
+  const store = await threeSections()
+  const container = mount(store, <SessionList />)
+  setOpen(shelfOf(container, name), false)
+
+  act(() => store.setState({ activeSessionId: name === "pinned" ? "pin" : "idle" }))
+
+  expect(shelfOf(container, name).open).toBe(true)
+})
+
+test("arrow keys and Shift skip the rows of a folded section", async () => {
+  const store = await threeSections()
+  const container = mount(store, <SessionList />)
+  const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  setOpen(shelfOf(container, "pinned"), false)
+  row("asks").focus()
+
+  press(row("asks"), "ArrowDown")
+  expect(document.activeElement).toBe(row("idle"))
+
+  clickWith(row("asks"), { ctrlKey: true })
+  clickWith(row("idle"), { shiftKey: true })
+  expect(container.querySelector('[data-testid="selection"]')?.textContent).toContain(selectedLabel(2))
+})
+
+test("a session dropped on the folded pinned section's heading moves to the end of the pins, and the section opens", async () => {
+  const store = await threeSections()
+  const reorderPin = mock(async (_id: string, _before: string | null) => undefined)
+  store.setState({ reorderPin })
+  const container = mount(store, <SessionList />)
+  const shelf = shelfOf(container, "pinned")
+  setOpen(shelf, false)
+  const drop = new Event("drop", { bubbles: true, cancelable: true })
+  Object.defineProperty(drop, "dataTransfer", { value: { types: [PIN_DRAG_TYPE], getData: () => "pin" } })
+
+  act(() => void shelf.querySelector("summary")!.dispatchEvent(drop))
+
+  expect(reorderPin.mock.calls).toEqual([["pin", null]])
+  expect(shelf.open).toBe(true)
+})
+
+test("Show more folds away with the recent section", async () => {
+  const { answer } = groupedUnderApp(PAST_A_PAGE)
+  const { store } = sessionsStore(answer, async () => onePage([]))
+  store.setState({ group: APP_GROUP })
+  await store.getState().refreshSessions()
+
+  const container = mount(store, <SessionList />)
+
+  expect(container.querySelector(SHOW_MORE_BUTTON)?.closest("details")).toBe(shelfOf(container, "recent"))
 })
 
 test("the working shelf stays folded as the user left it", async () => {
@@ -383,6 +488,87 @@ test("a row says where its session works, what it does in a word, and how many s
 
   expect(row("busy").querySelector('[data-testid="session-place"]')).toBeNull()
   expect(row("ending").querySelector('[data-testid="session-place"]')?.textContent).toBe("App")
+})
+
+const FIRST_PROMPT = "fix the flaky login test"
+const LAST_PROMPT = "now   run\nthe whole suite"
+const SNIPPET = '[data-testid="session-snippet"]'
+const MARKER = '[data-testid="session-marker"]'
+const MODEL_BADGE = '[data-testid="session-model"]'
+const MODEL_ID = "anthropic/claude-opus-5-5"
+const OTHER_MODEL_ID = "openai/gpt-6-astra"
+const MODEL_NAME = "Claude Opus 5.5"
+
+test.each([
+  ["the latest prompt, on one line", { firstPrompt: FIRST_PROMPT, lastPrompt: LAST_PROMPT }, "now run the whole suite"],
+  ["the first prompt before any other", { firstPrompt: FIRST_PROMPT, lastPrompt: null }, FIRST_PROMPT],
+  ["nothing where the prompt is the title", { title: FIRST_PROMPT.toUpperCase(), firstPrompt: FIRST_PROMPT, lastPrompt: null }, null],
+  ["nothing without prompts", { firstPrompt: null, lastPrompt: null }, null],
+])("under its title a row shows %s", (_case, fields: Partial<ListedSession>, expected) => {
+  const row = { ...listedIn("s1", APP), ...fields }
+  const { store } = sessionsStore(heldAnswer, async () => onePage([row]))
+  store.setState({ listed: [row] })
+
+  const container = mount(store, <SessionList />)
+
+  expect(container.querySelector(SNIPPET)?.textContent ?? null).toBe(expected)
+})
+
+test("rows from one checkout with one model have no colour bar or model name, and rows from several have both", () => {
+  const rows = [
+    { ...listedIn("main", APP), model: MODEL_ID },
+    { ...listedIn("nested", `${APP}/src`), model: MODEL_ID },
+    { ...listedIn("linked", WORKTREE), model: MODEL_ID },
+  ]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  store.setState({ projectTree: PROJECTS, listed: rows.slice(0, 2) })
+  const container = mount(store, <SessionList />)
+  const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  expect(container.querySelector(MARKER)).toBeNull()
+  expect(container.querySelector(MODEL_BADGE)).toBeNull()
+
+  act(() => store.setState({ listed: [...rows.slice(0, 2), { ...rows[2]!, model: OTHER_MODEL_ID }] }))
+
+  const hue = (id: string) => row(id).querySelector(MARKER)?.getAttribute("data-hue")
+  expect(hue("main")).toMatch(/^\d$/)
+  expect(hue("nested")).toBe(hue("main")!)
+  expect(hue("linked")).toMatch(/^\d$/)
+  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe("claude-opus-5-5")
+  expect(row("linked").querySelector(MODEL_BADGE)?.textContent).toBe("gpt-6-astra")
+
+  act(() => store.setState({ modelCatalog: { defaultModel: MODEL_ID, models: [{ id: MODEL_ID, name: MODEL_NAME, provider: "anthropic", contextWindow: 1, efforts: [], fast: false }] } }))
+
+  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe(MODEL_NAME)
+})
+
+const RECENT_DIVIDER = '[data-testid="recent-divider"]'
+const DAYS_AGO_THIS_WEEK = 4
+const DAYS_AGO_OLDER = 30
+
+test("Recent heads each day group its rows span, in their order, and draws no heading for one group", () => {
+  const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+  const rows = [
+    { ...listedIn("today", APP), updatedAt: daysAgo(0) },
+    { ...listedIn("week", APP), updatedAt: daysAgo(DAYS_AGO_THIS_WEEK) },
+    { ...listedIn("old", APP), updatedAt: daysAgo(DAYS_AGO_OLDER) },
+    listedIn("undated", APP),
+  ]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  store.setState({ listed: rows })
+  const container = mount(store, <SessionList />)
+
+  expect([...container.querySelectorAll(RECENT_DIVIDER)].map((divider) => divider.textContent)).toEqual([
+    "Today",
+    "This week",
+    "Older",
+  ])
+  expect([...container.querySelectorAll<HTMLElement>(SESSION_ROW)].map((row) => row.dataset.sessionId)).toEqual(
+    rows.map((row) => row.id)
+  )
+
+  act(() => store.setState({ listed: rows.slice(2) }))
+
+  expect(container.querySelector(RECENT_DIVIDER)).toBeNull()
 })
 
 test("the open row lists the shells its session runs in place of the counts", async () => {
@@ -771,9 +957,18 @@ test("after a reload in a picked row, a working session a linked process holds l
   expect(Object.hasOwn(store.getState().known, "stranger")).toBe(false)
 })
 
-test("learning a session its holder lists without a title keeps the title known for it", async () => {
-  const known: ListedSession = { ...listedIn("held", DOCS), title: KNOWN_TITLE, name: KNOWN_TITLE }
-  const { store } = sessionsStore(heldAnswer, async () => onePage([{ ...listedIn("held", DOCS), name: "held" }]))
+test("learning a session its holder lists without a title, prompts, or model keeps those known for it", async () => {
+  const known: ListedSession = {
+    ...listedIn("held", DOCS),
+    title: KNOWN_TITLE,
+    name: KNOWN_TITLE,
+    firstPrompt: FIRST_PROMPT,
+    lastPrompt: LAST_PROMPT,
+    model: MODEL_ID,
+  }
+  const { store } = sessionsStore(heldAnswer, async () =>
+    onePage([{ ...listedIn("held", DOCS), name: "held", firstPrompt: null, lastPrompt: null }])
+  )
   store.setState({ known: { held: known } })
 
   await store.getState().learnSessions(["held"])

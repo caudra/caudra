@@ -77,7 +77,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
     <Action label={commitLabel(primary)} reason={blocker(primary)} onClick={() => { void commit(primary) }}><CheckIcon /></Action>
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
-    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} />
+    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} openBoard={() => openInTab.board(worktreeRefOf(worktree))} />
   </>}>
     <ChangeList status={status} tree={tree} busy={!!git.running} worktree={worktreeRefOf(worktree)} discard={discard}
       stage={(group, paths) => { void mutate(group === "staged" ? "Unstage" : "Stage", group === "staged" ? "unstage" : "stage", paths) }} head={<>

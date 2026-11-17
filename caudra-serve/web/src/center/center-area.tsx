@@ -27,6 +27,7 @@ const LanguagePicker = lazy(() => import("@/workbench/language-picker"))
 const SaveAsDialog = lazy(() => import("@/workbench/save-as-dialog"))
 const DiffTab = lazy(() => import("@/workbench/diff-tab"))
 const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
+const BoardTab = lazy(() => import("@/board/board-tab"))
 const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
 const MergeTab = lazy(() => import("@/merge/merge-tab"))
 const ChangeRequestTab = lazy(() => import("@/integrations/change-requests/tab"))
@@ -123,6 +124,7 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
 function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
   const { shown, focused } = useTabShown(id)
+  const launched = useApp((state) => state.launchedSession)
   if (tab === undefined) return null
   switch (tab.kind) {
     case "chat":
@@ -130,7 +132,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} />
+          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":
@@ -165,6 +167,12 @@ function TabContent({ id }: { id: TabId }) {
       return (
         <Suspense fallback={<p className={LOADING}>Loading graph…</p>}>
           <GraphTab id={id} tab={tab} />
+        </Suspense>
+      )
+    case "board":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading board…</p>}>
+          <BoardTab id={id} tab={tab} />
         </Suspense>
       )
     case "commit":

@@ -4,11 +4,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
-import { APP_MENU, RENAME_SESSION, SESSION_MENU } from "../src/lib/menu-labels"
+import { ALL_TABS, APP_MENU, RENAME_SESSION, SESSION_MENU, TAB_SWITCHER } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE, UNSCRIPTED_REPLY } from "./model"
+import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
@@ -235,9 +236,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot("changes")
   if (phoneLayout) await tabs.getByRole("button", { name: "Tabs", exact: true }).click()
-  const newTab = page.getByRole("button", { name: "New tab", exact: true })
-  await newTab.click()
-  await page.getByTestId("new-browser-tab").click()
+  await openNewTab(page, "new-browser-tab")
   await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
   await shot("browser")
 
@@ -245,8 +244,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   page.on("websocket", (socket) => {
     if (socket.url().includes("/api/n/self/terminals/")) socket.on("framesent", ({ payload }) => { if (typeof payload !== "string") sent.push(payload) })
   })
-  await newTab.click()
-  await page.getByTestId("new-terminal").click()
+  await openNewTab(page, "new-terminal")
   await expect(page.getByTestId("terminal-screen").filter({ visible: true })).toBeVisible()
   const keys = page.getByRole("group", { name: "Terminal keys" }).filter({ visible: true })
   await shot("terminal")
@@ -272,6 +270,22 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await expect(terminalField).not.toBeFocused()
     await expect(toggle).toHaveAccessibleName(SHOW_KEYBOARD)
   } else await expect(keys).toHaveCount(0)
+  if (phoneLayout) {
+    const bar = page.getByRole("tablist", { name: "Open tabs", exact: true })
+    await expect(bar.getByRole("tab")).toHaveCount(1)
+    const list = await tabsOf(page)
+    const rows = list.getByRole("tablist", { name: ALL_TABS, exact: true }).getByRole("tab")
+    await expect(rows.first()).toBeVisible()
+    await expect.poll(async () => await page.getByTestId(TAB_SWITCHER).getAttribute("aria-label") === `${ALL_TABS}, ${await rows.count()}`).toBe(true)
+    await expect(list.getByTestId("terminal-tab")).toHaveAttribute("aria-selected", "true")
+    await shot("tab-list")
+    await list.getByTestId("chat-tab").click()
+    await expect(page.getByRole("dialog", { name: ALL_TABS, exact: true })).toHaveCount(0)
+    await expect(bar.getByRole("tab")).toHaveCount(1)
+    await expect(bar.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
+    await chooseTab(page, (scope) => scope.getByTestId("terminal-tab"))
+    await expect(bar.getByTestId("terminal-tab")).toHaveAttribute("aria-selected", "true")
+  }
 
   if (touch) for (const target of await page.locator("button:visible").all()) {
     const size = await target.boundingBox()
@@ -363,15 +377,15 @@ test("with a finger, nothing but a tap on a field raises the keyboard", async ({
   expect.soft(await typing(), "renaming").toBe(false)
   await page.keyboard.press("Escape")
 
-  await page.getByRole("button", { name: "New tab", exact: true }).tap()
-  await page.getByTestId("new-terminal").tap()
+  await openNewTab(page, "new-terminal", true)
   await expect(page.getByTestId("terminal-tab")).toHaveAttribute("aria-selected", "true")
   await expect(page.locator(".xterm-helper-textarea")).toHaveAttribute("autocomplete", "off")
   expect.soft(await typing(), "a new terminal").toBe(false)
 
-  await page.getByTestId("chat-tab").filter({ visible: true }).first().tap()
+  await (await tabsOf(page)).getByTestId("chat-tab").filter({ visible: true }).first().tap()
   expect.soft(await typing(), "the chat").toBe(false)
   await page.getByTestId("prompt").tap()
   expect(await typing()).toBe(true)
-  await page.getByTestId("close-terminal").filter({ visible: true }).first().click()
+  await (await tabsOf(page)).getByTestId("close-terminal").filter({ visible: true }).first().click()
+  await closeTabList(page)
 })

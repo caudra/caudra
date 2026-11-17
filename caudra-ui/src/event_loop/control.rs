@@ -7909,6 +7909,10 @@ mod tests {
                             "_caudra/btw/ask",
                             json!({"taskId": MARKER, "question": REMOTE_PROMPT}),
                         ),
+                        "btw/clarify" => (
+                            "_caudra/btw/ask",
+                            json!({"question": REMOTE_PROMPT, "clarify": {"context": FEATURE_TITLE}}),
+                        ),
                         "session/changes" => ("_caudra/session/changes", json!({})),
                         "diff" => (
                             "_caudra/diff",

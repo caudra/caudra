@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { finger } from "./finger"
+import { chooseTab, expectTabCount } from "./tabs"
 
 const GIT_TIMEOUT = 20_000
 const MERGE = "Merge branch 'feature/login'"
@@ -150,7 +151,7 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await expect(details).toContainText("1 file changed")
   await details.getByRole("list", { name: "Changed files", exact: true }).getByRole("listitem", { name: "b.ts, A", exact: true }).click()
   await expect(page.getByTestId("diff-tab").filter({ hasText: "b.ts" })).toHaveAttribute("aria-selected", "true")
-  await page.getByTestId("graph-tab").click()
+  await chooseTab(page, (scope) => scope.getByTestId("graph-tab"))
 
   const search = page.getByRole("textbox", { name: "Search commits", exact: true })
   await search.fill("validate LOGIN")
@@ -186,7 +187,7 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await page.getByRole("menuitem", { name: "Show in Graph", exact: true }).click()
   await expect(row("Add a")).toHaveAttribute("aria-selected", "true")
   await page.getByTestId("graph-tab").locator("..").getByTestId("close-tab").click()
-  await expect(page.getByTestId("graph-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("graph-tab"), 0)
 
   await page.goto(`${session}?panel=changes`)
   await sidebarGraph.getByRole("treeitem", { name: NESTED_COMMIT, exact: true }).click()

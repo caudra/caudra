@@ -4,8 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { Badge } from "@/components/ui/badge"
 import type { NodeId } from "@/lib/node"
-import { OFFLINE, ONLINE, PAUSED } from "@/nodes/nodes-panel"
-import { machineOf, REVOKED, useApp, type Machine, type Reach } from "@/store"
+import { machineOf, OFFLINE, ONLINE, PAUSED, REVOKED, useApp, type Machine, type Reach } from "@/store"
 
 export const REACH_TEXT: Record<Reach, string> = {
   revoked: REVOKED,

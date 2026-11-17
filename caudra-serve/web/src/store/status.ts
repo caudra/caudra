@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import {
+  BOARD_EVENT,
   BROWSER_EVENT,
   INFO_EVENT,
   NODE_EVENT,
@@ -27,6 +28,11 @@ export const STATUS_RETRY_MAX_MS = 15000
 export const STREAM_SILENCE_MS = 30_000
 export const STREAM_SILENT = "the event stream went silent"
 export const UNSEEN_KEY = "caudra-unseen-sessions"
+
+/** The key of a repository's board on `node` in {@link StatusState.boardClocks}. */
+export function boardKey(node: NodeId, repository: string): string {
+  return `${node}\n${repository}`
+}
 
 /** The sessions this browser saw finish and has not opened since. */
 function storedUnseen(storage: TokenStorage): Record<string, true> {
@@ -57,6 +63,11 @@ export interface StatusState {
   /** Whether `statuses` is live, rather than what was last heard before the
    * stream dropped. */
   statusLive: boolean
+  /** The clock each board last told on this stream, by {@link boardKey}. */
+  boardClocks: Record<string, number>
+  /** The session clock each node last told, which moves as its sessions are
+   * saved, renamed or deleted. */
+  sessionClocks: Record<NodeId, number>
   /** Follows the event stream, reconnecting with backoff, until
    * `stopEvents`. */
   followEvents: () => void
@@ -152,11 +163,14 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       } else if (event.kind === SESSIONS_EVENT) {
         if (clocks.get(event.node) === event.clock) return
         clocks.set(event.node, event.clock)
+        set({ sessionClocks: { ...get().sessionClocks, [event.node]: event.clock } })
         get().hearSessions(event.node)
       } else if (event.kind === TERMINALS_EVENT) {
         get().hearTerminals(event.node, event.terminals)
       } else if (event.kind === BROWSER_EVENT) {
         get().hearBrowser(event.browser)
+      } else if (event.kind === BOARD_EVENT) {
+        set({ boardClocks: { ...get().boardClocks, [boardKey(event.node, event.repository)]: event.clock } })
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }
@@ -228,6 +242,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       },
       statuses: {},
       statusLive: false,
+      boardClocks: {},
+      sessionClocks: {},
       followEvents,
       stopEvents: () => {
         following?.abort()

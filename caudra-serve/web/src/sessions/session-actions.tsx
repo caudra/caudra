@@ -1,6 +1,7 @@
 import { DropdownMenu } from "radix-ui"
-import type { ReactNode } from "react"
+import { lazy, Suspense, useState, type ReactNode } from "react"
 
+import { useSessionWorktree } from "@/board/use-board"
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import { useCoarsePointer } from "@/hooks/use-mobile"
 import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
@@ -21,6 +22,8 @@ import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
 import { copy } from "@/lib/clipboard"
+
+const SessionCardPicker = lazy(() => import("@/board/session-card-picker"))
 
 export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"
@@ -67,6 +70,8 @@ export default function SessionActions({
     )
   }
   const title = useSessionLabel(session)
+  const tree = useSessionWorktree(session)
+  const [linking, setLinking] = useState(false)
   const href = `/sessions/${encodeURIComponent(session.id)}`
   return (
     <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
@@ -193,6 +198,11 @@ export default function SessionActions({
             >
               {session.archivedAt == null ? ARCHIVE : "Unarchive"}
             </DropdownMenu.Item>
+            {tree && (
+              <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
+                Link to card…
+              </DropdownMenu.Item>
+            )}
             {!forkWithheld && (
               <DropdownMenu.Item
                 className={MENU_ITEM}
@@ -225,6 +235,7 @@ export default function SessionActions({
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </SidebarMenuItem>
+      {linking && tree && <Suspense fallback={null}><SessionCardPicker tree={tree} session={session.id} close={() => setLinking(false)} /></Suspense>}
     </DropdownMenu.Root>
   )
 }

@@ -262,6 +262,11 @@
   }
 }
 @container status-activity (max-width: 17rem) {
+  .status-prefill-label {
+    display: none;
+  }
+}
+@container status-activity (max-width: 12rem) {
   .status-prefill-counts {
     display: none;
   }

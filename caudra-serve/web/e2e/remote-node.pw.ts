@@ -8,6 +8,7 @@ import { promisify } from "node:util"
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import { checkMachineChip } from "./menus"
 import { openSettings } from "./settings"
+import { expectTabCount, openNewTab } from "./tabs"
 
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
@@ -219,8 +220,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     await test.step("4. a Terminal on the node runs pwd inside its root", async () => {
       const socket = page.waitForEvent("websocket", (socket) => socket.url().includes(`/api/n/${id}/terminals/`))
       if (phone) await panels.getByRole("button", { name: "Tabs", exact: true }).click()
-      await page.getByRole("button", { name: "New tab", exact: true }).filter({ visible: true }).click()
-      await page.getByTestId("new-terminal").click()
+      await openNewTab(page, "new-terminal")
       await socket
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`).filter({ visible: true })).toBeVisible()
       const input = page.locator(".xterm-helper-textarea").filter({ visible: true })
@@ -247,8 +247,8 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`)).toHaveCount(0)
       await hideProjects()
 
-      await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`)).toHaveCount(0)
       if (phone) await panels.getByRole("button", { name: "Tabs", exact: true }).click()
+      await expectTabCount(page, (scope) => scope.locator(`[data-testid="terminal-tab"][data-node="${id}"]`), 0)
       await expect(page.getByTestId("machine-notice").filter({ visible: true })).toHaveAttribute("data-reach", "revoked")
       await checkMachineChip(page, (chip) => expect(chip).toHaveAttribute("data-reach", "revoked"))
       await page.getByTestId("prompt").fill(DRAFT)

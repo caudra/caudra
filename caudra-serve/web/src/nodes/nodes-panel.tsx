@@ -28,15 +28,14 @@ import { formatTime, type PanelSheet } from "@/devices/devices-panel"
 import { TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
 import { PairDialog } from "@/nodes/pair-dialog"
 import type { ProcessKind } from "@/events/stream"
-import { OFFLINE, PAUSED, useApp } from "@/store"
+import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
 
 export const NODES_DETAIL =
   "Caudra processes linked to this server. Their sessions, projects, files, and terminals show here as the server's own do."
 export const NO_NODES = "No node is linked. Pair one to work with its sessions here."
 export const UNAVAILABLE = "This server links no processes now."
 export const THIS_MACHINE = "This machine"
-export const ONLINE = "Online"
-export { OFFLINE, PAUSED }
+export { OFFLINE, ONLINE, PAUSED }
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
 export const TUI_ACCESS = "Its TUI can open sessions through this server"

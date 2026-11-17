@@ -1,0 +1,355 @@
+import { test, expect, type Locator, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { basename, join } from "node:path"
+import { promisify } from "node:util"
+
+import { UNSCRIPTED_REPLY } from "./model"
+import { closeTabList, tabsOf } from "./tabs"
+
+const DEFAULT_LANES = ["Backlog", "Todo", "In progress", "Review", "Done"]
+const FIRST = "Fix the login form"
+const EDITED = "Fix the login form on Safari"
+const SECOND = "Write the release notes"
+const LABEL = "bug"
+const DESCRIPTION = "Safari drops the **cookie**."
+const RENAMED = "QA"
+const ADDED = "Blocked"
+const PINNED = "Add the login form"
+const LINKED_PROMPT = "Note what the login form needs."
+const CHANGE_REQUEST = "https://github.com/team/app/pull/12"
+const REPLY_TIMEOUT = 30_000
+/** The server tells the page a new session is saved within a poll or two. */
+const LINK_TIMEOUT = 15_000
+const BRANCH = "login"
+const DEVICE_TOKEN = "caudra-device-token"
+const exec = promisify(execFile)
+
+/** Closes the tab with test id `testId`, which a phone reaches through the list of every tab. */
+async function closeTab(page: Page, testId: string) {
+  await (await tabsOf(page)).getByTestId(testId).locator("..").getByTestId("close-tab").click()
+  await closeTabList(page)
+  await expect(page.getByTestId(testId)).toHaveCount(0)
+}
+
+async function fixture(name: string) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, name)
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
+  await mkdir(root, { recursive: true })
+  await git("init", "-q", "-b", "main")
+  await git("config", "user.name", "Ada Lovelace")
+  await git("config", "user.email", "ada@example.invalid")
+  await git("config", "commit.gpgsign", "false")
+  await writeFile(join(root, "README.md"), "# Demo\n")
+  await git("add", ".")
+  await git("commit", "-q", "-m", "Initial commit")
+  return { runtime, root }
+}
+
+async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(cwd)
+  await page.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+  return new URL(page.url()).pathname
+}
+
+test("plan work on the board: add, edit, move and archive cards, and rename, add and delete lanes", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`board-${info.project.name}`)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "More Actions…", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Open Board", exact: true }).click()
+  await expect(page.getByTestId("board-tab")).toHaveAttribute("aria-selected", "true")
+
+  const lane = (name: string) => page.getByRole("region", { name, exact: true })
+  const card = (where: Locator, title: string) => where.getByTestId("board-card").filter({ hasText: title })
+  const cardMenu = async (where: Locator, title: string, item: string) => {
+    await card(where, title).getByRole("button", { name: `Card actions for ${title}`, exact: true }).click()
+    await page.getByRole("menuitem", { name: item, exact: true }).click()
+  }
+  const laneMenu = async (name: string, item: string) => {
+    await lane(name).getByRole("button", { name: `Lane actions for ${name}`, exact: true }).click()
+    await page.getByRole("menuitem", { name: item, exact: true }).click()
+  }
+  await expect(page.getByTestId("board-lane")).toHaveCount(DEFAULT_LANES.length)
+  for (const name of DEFAULT_LANES) await expect(lane(name)).toBeAttached()
+
+  await lane("Backlog").getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  const title = lane("Backlog").getByRole("textbox", { name: "New card in Backlog", exact: true })
+  await title.fill(FIRST)
+  await title.press("Enter")
+  await expect(card(lane("Backlog"), FIRST)).toBeVisible()
+  await expect(title).toHaveValue("")
+  await title.fill(SECOND)
+  await title.press("Enter")
+  await expect(card(lane("Backlog"), SECOND)).toBeVisible()
+
+  await card(lane("Backlog"), FIRST).getByRole("button", { name: FIRST, exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Edit card", exact: true })
+  await dialog.getByRole("textbox", { name: "Title", exact: true }).fill(EDITED)
+  await dialog.getByRole("textbox", { name: "Add label", exact: true }).fill(LABEL)
+  await dialog.getByRole("textbox", { name: "Add label", exact: true }).press("Enter")
+  await expect(dialog.getByRole("button", { name: `Remove label ${LABEL}`, exact: true })).toBeVisible()
+  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
+  await dialog.getByRole("tab", { name: "Preview", exact: true }).click()
+  await expect(dialog.getByTestId("card-preview").locator("strong")).toHaveText("cookie")
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(card(lane("Backlog"), EDITED)).toContainText(LABEL)
+
+  if (info.project.name === "desktop") {
+    await card(lane("Backlog"), EDITED).dragTo(lane("Todo").getByRole("list", { name: "Todo cards", exact: true }))
+  } else {
+    await cardMenu(lane("Backlog"), EDITED, "Move to lane")
+    await page.getByRole("menuitem", { name: "Todo", exact: true }).click()
+  }
+  await expect(card(lane("Todo"), EDITED)).toBeVisible()
+  await expect(card(lane("Backlog"), EDITED)).toHaveCount(0)
+
+  await cardMenu(lane("Backlog"), SECOND, "Move to lane")
+  await page.getByRole("menuitem", { name: "Review", exact: true }).click()
+  await expect(card(lane("Review"), SECOND)).toBeVisible()
+
+  const filter = page.getByRole("textbox", { name: "Filter cards", exact: true })
+  await filter.fill("safari")
+  await expect(card(lane("Todo"), EDITED)).toBeVisible()
+  await expect(card(lane("Review"), SECOND)).toHaveCount(0)
+  await filter.fill("")
+  await page.getByRole("button", { name: "Filter by label", exact: true }).click()
+  await page.getByRole("menuitemcheckbox", { name: LABEL, exact: true }).click()
+  await page.keyboard.press("Escape")
+  await expect(card(lane("Review"), SECOND)).toHaveCount(0)
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click()
+  await expect(card(lane("Review"), SECOND)).toBeVisible()
+
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  await cardMenu(lane("Todo"), EDITED, "Copy as Markdown")
+  const copiedCard = `## ${EDITED}\n\nLane: Todo · Labels: ${LABEL}\n\n${DESCRIPTION}\n`
+  await expect.poll(clipboard).toBe(copiedCard)
+  await page.evaluate(() => navigator.clipboard.writeText(""))
+  await card(lane("Todo"), EDITED).getByRole("button", { name: `${EDITED} ${LABEL}`, exact: true }).click()
+  await dialog.getByRole("button", { name: "Copy as Markdown", exact: true }).click()
+  await expect.poll(clipboard).toBe(copiedCard)
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Copied 5 lines" }).first()).toBeVisible()
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await filter.fill("safari")
+  await page.getByRole("button", { name: "Export", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Copy as Markdown", exact: true }).click()
+  await expect.poll(clipboard).toBe(`# ${basename(root)} board\n\nFiltered: query "safari"\n\n## Todo (1)\n\n- **${EDITED}** [${LABEL}]\n\n  ${DESCRIPTION}\n`)
+  const download = page.waitForEvent("download")
+  await page.getByRole("button", { name: "Export", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Download as Markdown", exact: true }).click()
+  expect((await download).suggestedFilename()).toBe(`${basename(root)}-board.md`)
+  await filter.fill("")
+
+  await laneMenu("Review", "Rename")
+  const rename = page.getByRole("textbox", { name: "Rename lane Review", exact: true })
+  await rename.fill(RENAMED)
+  await rename.press("Enter")
+  await expect(lane(RENAMED)).toBeAttached()
+  await expect(lane("Review")).toHaveCount(0)
+
+  await page.getByRole("button", { name: "Add lane", exact: true }).click()
+  const adding = page.getByRole("dialog", { name: "Add lane", exact: true })
+  await adding.getByRole("textbox", { name: "Lane name", exact: true }).fill(ADDED)
+  await adding.getByRole("button", { name: "Add Lane", exact: true }).click()
+  await expect(lane(ADDED)).toBeAttached()
+  await expect(page.getByTestId("board-lane").last()).toHaveAttribute("aria-label", ADDED)
+
+  await laneMenu(RENAMED, "Delete lane…")
+  const deleting = page.getByRole("dialog", { name: `Delete lane ${RENAMED}?`, exact: true })
+  await expect(deleting).toContainText("It holds 1 card")
+  await deleting.getByRole("combobox", { name: "Move cards to", exact: true }).click()
+  await page.getByRole("option", { name: "Done", exact: true }).click()
+  await deleting.getByRole("button", { name: "Delete Lane", exact: true }).click()
+  await expect(lane(RENAMED)).toHaveCount(0)
+  await expect(card(lane("Done"), SECOND)).toBeVisible()
+
+  await cardMenu(lane("Done"), SECOND, "Archive")
+  await expect(card(lane("Done"), SECOND)).toHaveCount(0)
+  const archived = page.getByRole("button", { name: "Show archived", exact: true })
+  await archived.click()
+  await expect(archived).toHaveAttribute("aria-pressed", "true")
+  await expect(card(lane("Done"), SECOND)).toContainText("Archived")
+  await cardMenu(lane("Done"), SECOND, "Unarchive")
+  await archived.click()
+  await expect(card(lane("Done"), SECOND)).toBeVisible()
+
+  await closeTab(page, "board-tab")
+  expect(errors).toEqual([])
+})
+
+test("link a session and a commit to a card, follow the links both ways, and start a session from the card", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const { runtime, root } = await fixture(`board-links-${info.project.name}`)
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
+  await writeFile(join(root, "login.ts"), "export const login = true\n")
+  await git("add", ".")
+  await git("commit", "-q", "-m", PINNED)
+  const commit = (await git("rev-parse", "HEAD")).stdout.trim()
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+  await page.getByTestId("prompt").fill(LINKED_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "More Actions…", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Open Board", exact: true }).click()
+  const backlog = page.getByRole("region", { name: "Backlog", exact: true })
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(FIRST)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const card = backlog.getByTestId("board-card").filter({ hasText: FIRST })
+  await card.getByRole("button", { name: FIRST, exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Edit card", exact: true })
+  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(DESCRIPTION)
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await card.getByRole("button", { name: FIRST, exact: true }).click()
+  const sessions = dialog.getByRole("region", { name: "Sessions", exact: true })
+  await sessions.getByRole("button", { name: "Link session…", exact: true }).click()
+  await page.getByRole("list", { name: "Sessions", exact: true }).getByRole("button").first().click()
+  await expect(sessions).toContainText("Linked")
+  await dialog.getByRole("combobox", { name: "Reference kind", exact: true }).click()
+  await page.getByRole("option", { name: "Change request", exact: true }).click()
+  await dialog.getByRole("textbox", { name: "Add change request", exact: true }).fill(CHANGE_REQUEST)
+  await dialog.getByRole("textbox", { name: "Add change request", exact: true }).press("Enter")
+  await expect(dialog.getByRole("list", { name: "References", exact: true })).toContainText(CHANGE_REQUEST)
+  await expect(dialog).toBeVisible()
+
+  await sessions.getByRole("button", { name: /^Open session / }).click()
+  await expect(dialog).toBeHidden()
+  const chips = page.getByTestId("session-cards").filter({ visible: true })
+  await expect(chips).toContainText(FIRST)
+  await chips.getByRole("button", { name: `Open card ${FIRST}`, exact: true }).click()
+  await expect(page.getByTestId("board-tab")).toHaveAttribute("aria-selected", "true")
+  await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(FIRST)
+
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(SECOND)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const unlinked = backlog.getByTestId("board-card").filter({ hasText: SECOND })
+  await expect(unlinked).toBeVisible()
+  await page.getByRole("button", { name: "Filter by session", exact: true }).click()
+  await page.getByRole("menuitemcheckbox").first().click()
+  await expect(unlinked).toBeHidden()
+  await expect(card).toBeVisible()
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click()
+  await expect(unlinked).toBeVisible()
+
+  await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Start session", exact: true }).click()
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
+  await page.getByTestId("new-session").filter({ visible: true }).click()
+  const prompt = page.getByTestId("prompt").filter({ visible: true })
+  await expect(prompt).toHaveValue(`${FIRST}\n\n${DESCRIPTION}`)
+  await page.getByTestId("send").filter({ visible: true }).click()
+  await expect(page.getByTestId("chat").filter({ visible: true }).getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+  await expect(page.getByTestId("session-cards").filter({ visible: true })).toContainText(FIRST, { timeout: LINK_TIMEOUT })
+
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "More Actions…", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Open Graph", exact: true }).click()
+  const commits = page.getByRole("grid", { name: "Commits", exact: true })
+  await commits.getByRole("row", { name: PINNED, exact: true }).click()
+  await commits.focus()
+  await page.keyboard.press("Enter")
+  const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
+  await expect(header).toContainText(commit)
+  await header.getByRole("button", { name: "Link to card…", exact: true }).click()
+  const picker = page.getByRole("dialog", { name: "Link commit to card", exact: true })
+  await picker.getByRole("button", { name: new RegExp(`^${FIRST}`) }).click()
+  await expect(picker).toBeHidden()
+  await header.getByRole("button", { name: `Open card ${FIRST}`, exact: true }).click()
+  await expect(dialog.getByRole("region", { name: "Commits", exact: true }).getByRole("button", { name: `Open commit ${commit.slice(0, 7)}`, exact: true })).toBeVisible()
+  await expect(sessions).toContainText("Started from this card")
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await closeTab(page, tab)
+  expect(errors).toEqual([])
+})
+
+type ListedProject = { worktrees: { root: string; sessions: { id: string; cwd: string }[] }[] | null }
+
+/** Sends `init` to the server's own `/api/n/self/projects` as the signed-in page. */
+function projectsRequest<T>(page: Page, init: { method?: string; body?: string } = {}): Promise<T> {
+  return page.evaluate(async ({ key, init }) => {
+    const response = await fetch("/api/n/self/projects", { ...init, headers: { Authorization: `Bearer ${localStorage.getItem(key)}`, "Content-Type": "application/json" } })
+    if (!response.ok) throw new Error(`projects answered ${response.status}`)
+    return response.json()
+  }, { key: DEVICE_TOKEN, init })
+}
+
+test("open a linked worktree's board from the sidebar, switch repositories, and start a session in that worktree", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const phone = info.project.name === "phone"
+  const { runtime, root } = await fixture(`board-linked-${info.project.name}`)
+  /** Lists before the linked worktree's repository, which a new chat must not fall back to. */
+  const other = await fixture(`board-another-${info.project.name}`)
+  const linked = join(runtime.project, `board-worktrees-${info.project.name}`, BRANCH)
+  await exec("git", ["worktree", "add", "-q", "-b", BRANCH, linked], { cwd: root, env: runtime.env })
+  const linkedRoot = await realpath(linked)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  await signIn(page, runtime, root)
+  await projectsRequest(page, { method: "POST", body: JSON.stringify({ path: other.root }) })
+  await page.reload()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+
+  const openBoardFromSidebar = async () => {
+    if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    await page.getByTestId("scope").filter({ visible: true }).click()
+    const project = page.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
+    await project.getByTestId("worktree").filter({ hasText: BRANCH }).getByRole("button").first().click({ button: "right" })
+    await page.getByRole("menuitem", { name: "Open board", exact: true }).click()
+    await expect(page.getByTestId("scope-projects")).toBeHidden()
+  }
+  const repository = page.getByRole("button", { name: /^Repository: / }).filter({ visible: true })
+  const switchTo = async (name: string) => {
+    await repository.click()
+    await page.getByRole("menuitemradio", { name, exact: true }).click()
+    await expect(repository).toHaveAccessibleName(`Repository: ${name}`)
+  }
+  await openBoardFromSidebar()
+  await expect(repository).toHaveAccessibleName(`Repository: ${basename(root)}`)
+  await switchTo(basename(other.root))
+  await switchTo(basename(root))
+  await openBoardFromSidebar()
+
+  const backlog = page.getByRole("region", { name: "Backlog", exact: true }).filter({ visible: true })
+  await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).fill(FIRST)
+  await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
+  const card = backlog.getByTestId("board-card").filter({ hasText: FIRST })
+  await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Start session", exact: true }).click()
+  const form = page.getByTestId("new-session-flow").filter({ visible: true })
+  await expect(form).toContainText(`Branch ${BRANCH} · ${linkedRoot}`)
+  await form.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt").filter({ visible: true })).toHaveValue(FIRST)
+  await page.getByTestId("send").filter({ visible: true }).click()
+  await expect(page.getByTestId("chat").filter({ visible: true }).getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
+
+  await expect.poll(async () => {
+    const projects = await projectsRequest<ListedProject[]>(page)
+    return projects.flatMap(project => project.worktrees ?? []).find(tree => tree.root === linkedRoot)?.sessions.map(session => session.cwd)
+  }, { timeout: LINK_TIMEOUT }).toEqual([linkedRoot])
+  expect(errors).toEqual([])
+})

@@ -373,6 +373,11 @@ mod tests {
     use crate::code::{MODULE_DOCS, history, pstack, tool_module};
 
     const UNSAFE_CALLS: &[&str] = &[
+        "board.create",
+        "board.update",
+        "board.move",
+        "board.link",
+        "board.unlink",
         "decisions.decide",
         "decisions.rerank",
         "image.generate",

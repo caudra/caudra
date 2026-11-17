@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { PREVIEWS_PROMPT, PREVIEWS_REPLY, previewWav } from "./model"
+import { chooseTab } from "./tabs"
 import { openLatestRenderedPage, revealEarlier } from "./timeline"
 
 const exec = promisify(execFile)
@@ -162,7 +163,7 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   ).toHaveCount(0)
 
   await page.goto(`${session}?panel=chat`)
-  await page.getByTestId("center-pane").getByTestId("chat-tab").click()
+  await chooseTab(page, (scope) => scope.getByTestId("chat-tab"), page.getByTestId("center-pane"))
   for (const extension of ["csv", "svg", "wav", "md"]) {
     const chip = page.getByRole("button", {
       name: `preview.${extension} ${extension === "md" ? "Markdown" : extension === "wav" ? "AUDIO" : extension.toUpperCase()}`,

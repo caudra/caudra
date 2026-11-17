@@ -64,6 +64,7 @@ use crate::routes::NO_REFERRER;
 use crate::sessions::tests::Message as TranscriptMessage;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
+mod board;
 mod caudra;
 mod conflict;
 mod hunk;
@@ -339,6 +340,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("git/refs"; "refs")]
 #[test_case("git/stashes"; "stashes")]
 #[test_case("git/commit?id=abcd"; "commit_detail")]
+#[test_case("board"; "board")]
 fn endpoints_require_a_credential(suffix: &str) {
     let fixture = Fixture::new();
     let reply = fixture

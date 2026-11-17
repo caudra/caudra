@@ -6,6 +6,7 @@ use super::MODULE_DOCS;
 /// The one global function the gateway defines beside the modules' namespaces.
 pub const HELP: &str = "help";
 pub const HISTORY_MODULE: &str = "history";
+pub const BOARD_MODULE: &str = "board";
 pub const MCP_MODULE: &str = "mcp";
 pub const DECISIONS_MODULE: &str = "decisions";
 pub const IMAGE_MODULE: &str = "image";

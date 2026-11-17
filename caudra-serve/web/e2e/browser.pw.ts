@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 import { finger } from "./finger"
 import { openBrowserMenu, showScreencast } from "./grab-page"
+import { chooseTab, closeTabList, openNewTab, tabsOf } from "./tabs"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
 const AGENT_PROTOCOL_VERSION = 2
@@ -56,14 +57,13 @@ async function newBrowserTab(page: Page, phone: boolean) {
       .getByRole("navigation", { name: "Workspace", exact: true })
       .getByRole("button", { name: "Tabs", exact: true })
       .click()
-  await page.getByRole("button", { name: "New tab", exact: true }).click()
-  await page.getByTestId("new-browser-tab").click()
+  await openNewTab(page, "new-browser-tab")
   await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
 }
 
 /** Shows the chat tab, which lets the browser tab's viewer go. */
 async function showChat(page: Page) {
-  await page.getByTestId("chat-tab").click()
+  await chooseTab(page, (scope) => scope.getByTestId("chat-tab"))
   await expect(page.getByRole("region", { name: "Built-in browser" })).toHaveCount(0)
 }
 
@@ -279,10 +279,9 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await page.getByRole("button", { name: "Close", exact: true }).click()
     await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Hand back to agent" }).click()
     const opened = await agent(runtime, { action: "open", url: `${app.url}/agent` })
-    const agentTab = page.getByRole("tab", { name: /Browser fixture.*Agent/ })
-    await expect(agentTab).toBeVisible()
-    await agentTab.click()
-    await expect(agentTab).toHaveAttribute("aria-selected", "true")
+    const agentTab = (scope: Page | Locator) => scope.getByRole("tab", { name: /Browser fixture.*Agent/ })
+    await chooseTab(page, agentTab)
+    await expect(agentTab(page)).toHaveAttribute("aria-selected", "true")
     const owner = page.getByTestId("browser-owner")
     await expect(owner).toHaveText("Agent")
     await expect(owner).toHaveAttribute("title", "Agent is using this tab")
@@ -310,10 +309,10 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     await expect(page).toHaveURL(deepLink)
     const activeViewer = viewers.at(-1)!
-    const changedTab = page.getByRole("tab", { name: /Agent changed title/ })
+    const changedTab = (scope: Page | Locator) => scope.getByRole("tab", { name: /Agent changed title/ })
     await showChat(page)
     await expect.poll(() => activeViewer.closed).toBe(true)
-    await changedTab.click()
+    await chooseTab(page, changedTab)
     await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     await expect
       .poll(() => viewers.at(-1)!.sent.some((value) => JSON.parse(value).type === "ack"))
@@ -336,7 +335,7 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       })
     })
     await showChat(page)
-    await changedTab.click()
+    await chooseTab(page, changedTab)
     const devtools = (await openBrowserMenu(page)).getByRole("menuitem", { name: "DevTools", exact: true })
     await expect(devtools).toHaveAttribute("aria-disabled", "true")
     await expect(devtools).toHaveAccessibleDescription(/DevTools is unavailable with headless shell/)
@@ -348,11 +347,12 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await page.mouse.move(0, 0)
     await expect(page.locator("[data-sonner-toast]")).toHaveCount(0)
     await page.getByRole("button", { name: "Close Agent changed title", exact: true }).click()
-    const closeFixture = page.getByRole("button", { name: "Close Browser fixture", exact: true })
+    const closeFixture = (await tabsOf(page)).getByRole("button", { name: "Close Browser fixture", exact: true })
     for (let count = await closeFixture.count(); count > 0; count--) {
       await closeFixture.first().click()
       await expect(closeFixture).toHaveCount(count - 1)
     }
+    await closeTabList(page)
   } finally {
     await app.close()
   }
@@ -528,7 +528,7 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
     await copy.getByRole("button", { name: "Close modal", exact: true }).click()
     await expect(copy.getByRole("dialog")).toBeHidden()
     await showChat(page)
-    await page.locator(`[data-tab-id="${fixtureId}"] [role="tab"]`).click()
+    await chooseTab(page, (scope) => scope.locator(`[data-tab-id="${fixtureId}"] [role="tab"]`))
     await expect(copy.getByRole("button", { name: "Clicked 1", exact: true })).toBeVisible()
     const viewChecked = async (name: string) => {
       await expect((await openBrowserMenu(page)).getByRole("menuitemradio", { name, exact: true })).toBeChecked()
