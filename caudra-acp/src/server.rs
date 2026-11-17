@@ -641,8 +641,8 @@ pub struct AcpHost {
 pub struct ForkRunner(WeakSender<Incoming>);
 
 impl ForkRunner {
-    /// Runs `fork` as a client's load of it would, once it lets go of the fork's lease, and
-    /// answers the session it became.
+    /// Runs `fork` as a client's load of it would, once it lets go of the fork's lease, in the
+    /// permission mode the fork carries, and answers the session it became.
     pub fn run(&self, fork: ForkedSession) -> Resolving<CaudraSessionId> {
         let ForkedSession { session, lease, .. } = fork;
         drop(lease);
@@ -652,10 +652,11 @@ impl ForkRunner {
         };
         let opening = open_native_on(self.0.upgrade().as_ref(), open, TabParams::default());
         Box::pin(async move {
-            opening
-                .await
-                .map(|_| session.id)
-                .map_err(|error| error.to_string())
+            let attachment = opening.await.map_err(|error| error.to_string())?;
+            if let Some(mode) = session.meta.permission_mode {
+                attachment.reads.permissions.set_session_mode(Some(mode));
+            }
+            Ok(session.id)
         })
     }
 

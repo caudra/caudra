@@ -176,8 +176,7 @@ pub(crate) struct SettingsSelected {
     applied: Sender<Result<(), AcpError>>,
 }
 
-pub(crate) type SettingFuture =
-    Pin<Box<dyn Future<Output = Result<SelectedSetting, AcpError>> + Send>>;
+type SettingFuture = Pin<Box<dyn Future<Output = Result<SelectedSetting, AcpError>> + Send>>;
 
 /// Has the server apply `result`, the setting selected for `session`, and answer `caller`, when
 /// there is one, as a `mode_response` or a config option's. Resolves once the server applied it,
@@ -1533,17 +1532,7 @@ fn session_setting(
         let request: SetSessionConfigOptionRequest = parse_params(raw)?;
         (request.config_id.0.to_string(), request.value)
     };
-    select_setting(state, connection, &id, value)
-}
-
-/// Has session `state` select `value` for its config option `id`, as `connection` may.
-pub(crate) fn select_setting(
-    state: &SessionState,
-    connection: Option<&ConnectionPolicy>,
-    id: &str,
-    value: SessionConfigOptionValue,
-) -> Result<SettingFuture, AcpError> {
-    Ok(match id {
+    Ok(match id.as_str() {
         methods::MODEL_CONFIG_ID => {
             let spec = value_id(&value)?.to_owned();
             let selecting = state

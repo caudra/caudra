@@ -63,10 +63,11 @@ test("approval wins over working, failure and unseen completion, and an unfinish
 
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
 
-test("a finished plan waits behind an open ask and before failure", () => {
+test("a finished plan waits behind an open ask and a turn this page started, and before failure", () => {
   const asking = { ...emptySession(ROW.id, ROW.cwd), failure: "failed" }
   expect(attention(status({ blocked: "plan" }), asking, true)).toBe("plan")
   expect(attention(status({ blocked: "plan" }), { ...asking, asks: [PERMISSION] }, true)).toBe("approval")
+  expect(attention(status({ blocked: "plan" }), { ...asking, turn: { promptId: null } }, true)).toBe("working")
 })
 
 test("a holder that went offline says nothing of what its session does", () => {

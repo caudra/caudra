@@ -30,7 +30,7 @@ export function attention(
     session?.asks.some((ask) => ask.kind !== "permission")
   )
     return "input"
-  if (blocked === "plan") return "plan"
+  if (blocked === "plan" && !session?.turn) return "plan"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
   return unseen ? "unseen" : null

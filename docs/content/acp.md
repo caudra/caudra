@@ -217,7 +217,7 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId?` | `{cancelled}`. With `runId`, it stops only that run, so a late stop cannot cancel its replacement. Without it, it stops the last side question a client asked in the session |
 
-A plan waits from the end of the run that wrote it in Plan until the next prompt, a switch out of Plan, its implementation, or a revert. ACP sends no update for the wait. `caudra serve` reports it as the `{"blocked": "plan"}` [session status](/docs/serve/#session-status). A restart of the host forgets it.
+A plan waits from the end of the run that wrote it in Plan until the next prompt, a switch out of Plan, its implementation, a revert, or a move to another directory or prompt profile. A `clearContext` request that fails leaves the session in Plan with its plan waiting. ACP sends no update for the wait. `caudra serve` reports it as the `{"blocked": "plan"}` [session status](/docs/serve/#session-status). A restart of the host forgets it.
 
 Every connection attached to a native session gets the same `_caudra/btw/started`, `_caudra/btw/update`, and `_caudra/btw/ended` notifications as above for every side question the owner runs. That includes questions asked in the TUI or by another connection. `controller` is left out when the question was asked in the TUI, and the notifications can also carry:
 

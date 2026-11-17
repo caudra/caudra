@@ -419,6 +419,8 @@ struct Audience {
     /// The plan the main agent finished while planning, which waits for the user to implement
     /// or refine it.
     ready_plan: Option<PlanWriteResult>,
+    /// Whether a client implements `ready_plan`, so no other may.
+    plan_claimed: bool,
     /// The connections told, since the latest turn started or ended, that
     /// they were sent nothing of an update.
     told_unshown: BTreeSet<ConnectionId>,
@@ -1049,13 +1051,25 @@ impl Outbound {
     /// moved the session on.
     pub(crate) fn plan_settled(&self) {
         let mut audience = locked(&self.0);
+        audience.plan_claimed = false;
         if audience.ready_plan.take().is_some() {
             audience.tell_activity();
         }
     }
 
-    pub(crate) fn ready_plan(&self) -> Option<PlanWriteResult> {
-        locked(&self.0).ready_plan.clone()
+    /// The plan waiting once the run that wrote it ended, for the one client that implements
+    /// it, until [`Self::release_plan`] hands it back or it settles.
+    pub(crate) fn claim_plan(&self) -> Option<PlanWriteResult> {
+        let mut audience = locked(&self.0);
+        let free = audience.running.is_none() && !audience.plan_claimed;
+        let plan = audience.ready_plan.clone().filter(|_| free)?;
+        audience.plan_claimed = true;
+        Some(plan)
+    }
+
+    /// The implementation that claimed the plan failed, so the plan waits for a client again.
+    pub(crate) fn release_plan(&self) {
+        locked(&self.0).plan_claimed = false;
     }
 
     pub(crate) fn attached(&self, connection: ConnectionId) -> bool {
@@ -3863,7 +3877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_plan_waits_once_its_run_ends_until_it_settles() {
+    fn a_finished_plan_waits_once_its_run_ends_for_one_implementation_until_it_settles() {
         let (_, session, _frames) = opened();
         let told = watched(&session);
         let plan = PlanWriteResult::new(
@@ -3873,8 +3887,14 @@ mod tests {
 
         session.run_started(FIRST_RUN);
         session.plan_ready(plan.clone());
+        let while_running = session.claim_plan();
         session.runs_ended_before(FIRST_RUN + 1);
-        assert_eq!(session.ready_plan(), Some(plan));
+        let claims = [session.claim_plan(), session.claim_plan()];
+        session.release_plan();
+        assert_eq!(
+            (while_running, claims, session.claim_plan()),
+            (None, [Some(plan.clone()), None], Some(plan))
+        );
         session.plan_settled();
         session.plan_settled();
 
@@ -3887,7 +3907,7 @@ mod tests {
                 PaneState::Idle,
             ]
         );
-        assert_eq!(session.ready_plan(), None);
+        assert_eq!(session.claim_plan(), None);
     }
 
     #[test]

@@ -308,3 +308,28 @@ fn a_session_without_a_finished_plan_refuses_to_implement_one() {
         );
     });
 }
+
+/// A fresh session the host refuses to start leaves the session in Plan with its plan waiting,
+/// so the plan can still be implemented in it.
+#[test]
+fn a_refused_fresh_session_leaves_the_plan_waiting_in_plan() {
+    isolated(|| {
+        let (host, states) = host(None);
+        let mut client = host.connect();
+        let (sid, script) = plan_written(&mut client, &states, &MessageId::generate());
+
+        let refused = implement(&mut client, &sid, true);
+        script.reply(Reply::Text(IMPLEMENTED));
+        let implemented = implement(&mut client, &sid, false);
+        script.requested();
+        let sent = said(&script.last_sent());
+        host.shutdown();
+
+        assert!(
+            refused.last().unwrap()["error"].is_object() && !switched_to_build(&refused),
+            "{refused:?}"
+        );
+        assert_eq!(implemented.last().unwrap()["result"], json!({}));
+        assert!(sent.contains(PLAN_TEXT), "{NOT_IMPLEMENTED}: {sent}");
+    });
+}

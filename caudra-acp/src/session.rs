@@ -1060,6 +1060,7 @@ impl EventPump {
                 }
                 if !run.automatic || !run.mode.is_planning() {
                     outbound.plan_settled();
+                    planning_runs.retain(|&planning| planning >= run.run_id);
                 }
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));

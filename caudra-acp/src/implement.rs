@@ -4,20 +4,20 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use agent_client_protocol_schema::v1::{Error as AcpError, SessionConfigOptionValue, SessionId};
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
 use caudra_agent::session::control::{
-    HostImplemented, PlanImplementation, QueueAdmission, QueueOutcome, QueuePrompt, QueueRequest,
-    SessionCommand,
+    HostImplemented, ModeModel, PlanImplementation, QueueAdmission, QueueOutcome, QueuePrompt,
+    QueueRequest, SessionCommand,
 };
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::{AgentInput, AgentMode, PromptAdmission};
+use caudra_storage::sessions::StoredMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dispatch::{apply_setting, ext_response, select_setting};
+use crate::dispatch::{SelectedSetting, apply_setting, ext_response};
 use crate::errors::{control_error, internal, invalid_params, no_plan, parse_params};
 use crate::locked;
-use crate::methods::{MODE_BUILD, MODE_CONFIG_ID};
 use crate::native::HostIntents;
 use crate::outbound::Caller;
 use crate::owner::tell;
@@ -57,13 +57,16 @@ impl Server {
     pub(crate) fn implement_plan(&self, caller: Caller, raw: &Value) {
         let prepared = parse_params::<ImplementPlan>(raw).and_then(|request| {
             let state = self.attached(&request.session_id, caller.connection)?;
-            let written = state.outbound.ready_plan().ok_or_else(no_plan)?;
+            let written = state.outbound.claim_plan().ok_or_else(no_plan)?;
             let implementing = if request.clear_context {
-                self.implement_fresh(state, &caller, written)?
+                self.implement_fresh(state, &caller, written)
             } else {
-                self.implement_here(state, &caller, written)?
+                Ok(self.implement_here(state, &caller, written))
             };
-            Ok((state, implementing))
+            if implementing.is_err() {
+                state.outbound.release_plan();
+            }
+            Ok((state, implementing?))
         });
         let (state, implementing) = match prepared {
             Ok(prepared) => prepared,
@@ -72,8 +75,9 @@ impl Server {
         let outbound = state.outbound.clone();
         state.owner.dispatch(async move {
             let answer = implementing.await;
-            if answer.is_ok() {
-                outbound.plan_settled();
+            match &answer {
+                Ok(_) => outbound.plan_settled(),
+                Err(_) => outbound.release_plan(),
             }
             outbound.reply(
                 caller,
@@ -88,14 +92,14 @@ impl Server {
         state: &SessionState,
         caller: &Caller,
         written: PlanWriteResult,
-    ) -> Result<Pending<Implemented>, AcpError> {
-        let to_build = self.to_build(state, caller)?;
+    ) -> Pending<Implemented> {
+        let to_build = self.to_build(state);
         let controller = locked(&state.pending)
             .turns
             .controller(caller.connection, &state.outbound);
         let mut input = state.input(String::new(), Vec::new(), None);
         let control = state.owner.detached_control();
-        Ok(Box::pin(async move {
+        Box::pin(async move {
             let written = plan::held_plan(written).await;
             to_build.await?;
             implementing(&mut input, written.target(), written.content());
@@ -114,7 +118,7 @@ impl Server {
                 QueueOutcome::Refused(reason) => Err(refused(reason)),
                 _ => Ok(Implemented::default()),
             }
-        }))
+        })
     }
 
     /// Starts the plan in a fresh session as the host's front end does, then leaves this one in
@@ -133,7 +137,7 @@ impl Server {
         let target = intents
             .plan(written.target().clone())
             .map_err(|refusal| invalid_params(&refusal))?;
-        let to_build = self.to_build(state, caller)?;
+        let to_build = self.to_build(state);
         let mut input = state.input(String::new(), Vec::new(), None);
         Ok(Box::pin(async move {
             let written = plan::held_plan(written).await;
@@ -156,24 +160,25 @@ impl Server {
         }))
     }
 
-    /// Resolves once the session runs its next prompts in Build, which every attached client
-    /// hears as a mode one of them picked.
-    fn to_build(&self, state: &SessionState, caller: &Caller) -> Result<Pending<()>, AcpError> {
+    /// Once awaited, switches the session to Build as a client's mode pick does, and resolves
+    /// when every attached client heard it.
+    fn to_build(&self, state: &SessionState) -> Pending<()> {
         let session = state.id();
-        let policy = self
-            .connections
-            .get(&caller.connection)
-            .and_then(|connection| connection.policy.as_deref());
-        let build = SessionConfigOptionValue::ValueId {
-            value: MODE_BUILD.into(),
-        };
-        let selecting = select_setting(state, policy, MODE_CONFIG_ID, build)?;
+        let control = state.owner.detached_control();
         let events = self.events.clone();
         let outbound = state.outbound.clone();
-        Ok(Box::pin(async move {
-            let selected = selecting.await;
+        Box::pin(async move {
+            let selected = tell(control.as_ref(), |reply| SessionCommand::SetMode {
+                mode: StoredMode::Build,
+                plan: None,
+                model: ModeModel::Remembered,
+                reply,
+            })
+            .await
+            .map(|selected| SelectedSetting::Mode(Box::new(selected)))
+            .map_err(control_error);
             apply_setting(events, session, outbound, None, true, selected).await
-        }))
+        })
     }
 }
 
