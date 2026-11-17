@@ -285,6 +285,7 @@ automations = true
 | `cross_session_messaging` | `false` | Local [cross-session messaging](/docs/messaging/): the `list_sessions`, `send_message`, `publish_message`, `read_topic`, and `work_assignment` tools, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, live session inboxes, consumer groups, and the message history. Both processes must opt in. |
 | `automations` | `false` | [Automations](/docs/automations/): scripts that act on session events when their conditions hold, within the limits in [`[automations]`](#automations), and the `caudra-automation-dev` skill. Messaging triggers and actions also need `cross_session_messaging`, and workflow triggers and actions also need `workflows`. |
 | `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
+| `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
 
 Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error. `caudra remote` and `/remote` work when either `sandboxes` or `remote_workcell` is on, and each session checks the switch for its own source.
 
@@ -961,6 +962,23 @@ This table sets what a hub may do on this machine once it is [linked](/docs/serv
 roots = ["/home/me/projects"]
 max_permission_mode = "ask"
 services = ["workbench", "terminal"]
+```
+
+### `[connect]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `false` | Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off |
+| `device_zone` | string | `d.caudra.net` | The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net |
+| `location` | string | `auto` | The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address |
+| `relay` | string | unset | A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content |
+
+`caudra connect` makes a running `caudra serve` reachable from anywhere through a relay that sees only encrypted traffic. It is experimental and needs `connect = true` under [`[experimental]`](#experimental-features). `caudra connect` sets `enabled` and `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot put your server on the internet. The server reads it when it starts.
+
+```toml
+[connect]
+enabled = true
+relay = "https://relay.example.net"
 ```
 
 ## Plugins

@@ -1,0 +1,552 @@
+//! The tunnel to the relay: dialled again with backoff whenever it ends,
+//! and each stream it carries served through TLS by the server's router.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use caudra_connect::client::tunnel_request;
+use caudra_connect::wire::{
+    HANDSHAKE_DEADLINE, MAX_STREAMS, RefuseCode, StreamOpen, websocket_config,
+};
+use caudra_connect::{ConnectError, DeviceKey, Tunnel, TunnelStream};
+use caudra_proxy::ProxyRoute;
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
+use hyper_util::rt::TokioIo;
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_tungstenite::client_async_with_config;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_util::sync::CancellationToken;
+use url::{Host, Url};
+
+use super::certificate::Certificates;
+use super::{
+    Backoff, Connect, ConnectFailure, ConnectState, RelayNetwork, Session, TUNNEL_RETRY_FIRST,
+    TUNNEL_RETRY_LAST, provider, stopped,
+};
+use crate::{Ingress, Peer, SERVE_LIMITS, Tailnet, serve_connection};
+
+/// What the acceptor offers a browser, HTTP/2 first. A node that dials in
+/// offers no protocol, so its WebSocket speaks HTTP/1.1.
+const H2: &[u8] = b"h2";
+const HTTP_1_1: &[u8] = b"http/1.1";
+const HTTPS: &str = "https";
+const NO_HOST: &str = "has no host";
+const NO_PORT: &str = "has no port";
+const NO_SERVER_NAME: &str = "has no valid TLS server name";
+const BYPASS_SEPARATOR: &str = ",";
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const UNREADABLE_ROOTS: &str = "the certificate authorities trusted for the relay do not parse";
+const HTTP: &str = "http";
+const HTTP_PORT: u16 = 80;
+const INVALID_PROXY: &str = "the tunnel proxy URL is invalid";
+const UNSUPPORTED_PROXY: &str =
+    "the connect tunnel requires an http:// proxy; other proxy schemes are not supported";
+const PROXY_REFUSED: &str = "the HTTP proxy refused the connect tunnel";
+const PROXY_HEADER_LIMIT: usize = 8192;
+const WRONG_READY_HOST: &str = "the tunnel host differs from the registered device host";
+
+/// Keeps the tunnel open until `stop`: online while it lasts, dialled again
+/// from half a second up to half a minute apart. The connect address stays
+/// in the link address list across a drop, so nodes keep it as a fallback.
+pub(super) async fn run(
+    connect: &Connect,
+    session: &Session,
+    stop: &CancellationToken,
+) -> Result<(), ConnectFailure> {
+    let Some(serving) = connect.serving.get() else {
+        return Ok(());
+    };
+    let acceptor = match acceptor(Arc::clone(&connect.certificates)) {
+        Ok(acceptor) => acceptor,
+        Err(error) => {
+            connect.failed(&error);
+            return Ok(());
+        }
+    };
+    let tls = match client_tls(&connect.network) {
+        Ok(tls) => tls,
+        Err(error) => {
+            connect.failed(&error);
+            return Ok(());
+        }
+    };
+    let slots = Arc::new(Semaphore::new(MAX_STREAMS));
+    let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
+    loop {
+        let dialled = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            dialled = dial(
+                &session.device.relay,
+                connect.network.relay_address,
+                &session.key,
+                Arc::clone(&tls),
+                &session.device.host,
+            ) => dialled,
+        };
+        match dialled {
+            Ok(mut tunnel) => {
+                retry.reset();
+                tracing::info!(host = %tunnel.ready().host, "connect tunnel online");
+                connect.status.send_modify(|status| status.tunnel_online());
+                if let Some(links) = &connect.links
+                    && let Err(error) = links.set_connect_address(session.link_address())
+                {
+                    tracing::warn!(%error, "the link address list has no connect address");
+                }
+                let ended = loop {
+                    let accepted = tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        accepted = tunnel.accept() => accepted,
+                    };
+                    let (open, stream) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => break error,
+                    };
+                    let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                        tracing::debug!(client = %open.client_addr, "dropped a tunnel stream past the limit");
+                        continue;
+                    };
+                    tokio::spawn(serve_stream(
+                        open,
+                        stream,
+                        acceptor.clone(),
+                        serving.router.clone(),
+                        stop.clone(),
+                        slot,
+                    ));
+                };
+                connect.failed(&ended.into());
+            }
+            Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
+            Err(
+                error @ ConnectError::Refused {
+                    code: RefuseCode::Revoked | RefuseCode::UnknownDevice,
+                    ..
+                },
+            ) => {
+                tokio::select! {
+                    () = stop.cancelled() => return Ok(()),
+                    result = connect.poll_device(session) => result?,
+                }
+                connect.failed(&error.into());
+            }
+            Err(error) => connect.failed(&error.into()),
+        }
+        connect
+            .status
+            .send_modify(|status| status.state = ConnectState::Connecting);
+        if stopped(retry.next(), stop).await {
+            return Ok(());
+        }
+    }
+}
+
+/// Ends TLS for one client with the certificate presented now, then serves
+/// it as the listeners serve theirs, as a client at the address the relay
+/// saw.
+async fn serve_stream(
+    open: StreamOpen,
+    stream: TunnelStream,
+    acceptor: TlsAcceptor,
+    router: Router,
+    stop: CancellationToken,
+    slot: OwnedSemaphorePermit,
+) {
+    let tls = match time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, client = %open.client_addr, "a connect client failed TLS");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(client = %open.client_addr, "a connect client timed out in TLS");
+            return;
+        }
+    };
+    serve_connection(
+        TokioIo::new(tls),
+        router,
+        Peer::from(open.client_addr),
+        Tailnet(false),
+        Ingress::Connect,
+        SERVE_LIMITS.lifetime,
+        stop,
+    )
+    .await;
+    drop(slot);
+}
+
+fn acceptor(certificates: Arc<Certificates>) -> Result<TlsAcceptor, ConnectFailure> {
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certificates);
+    config.alpn_protocols = vec![H2.to_vec(), HTTP_1_1.to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Opens the tunnel to `relay`, at `address` in place of its host's when
+/// given, and authenticates as `key`.
+async fn dial(
+    relay: &Url,
+    address: Option<SocketAddr>,
+    key: &DeviceKey,
+    tls: Arc<ClientConfig>,
+    expected_host: &str,
+) -> Result<Tunnel, ConnectError> {
+    dial_with_route(
+        relay,
+        address,
+        key,
+        tls,
+        expected_host,
+        &caudra_config::proxy_route(relay),
+    )
+    .await
+}
+
+async fn dial_with_route(
+    relay: &Url,
+    address: Option<SocketAddr>,
+    key: &DeviceKey,
+    tls: Arc<ClientConfig>,
+    expected_host: &str,
+    route: &ProxyRoute,
+) -> Result<Tunnel, ConnectError> {
+    let host = relay.host_str().ok_or(ConnectError::RelayUrl(NO_HOST))?;
+    let name = match relay.host().ok_or(ConnectError::RelayUrl(NO_HOST))? {
+        Host::Domain(name) => name.to_owned(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    };
+    let port = relay
+        .port_or_known_default()
+        .ok_or(ConnectError::RelayUrl(NO_PORT))?;
+    let request = tunnel_request(relay)?;
+    let proxy = tunnel_proxy(relay, route)?;
+    let stream = time::timeout(HANDSHAKE_DEADLINE, async {
+        if let Some(proxy) = proxy {
+            return proxy_connect(&proxy, host, port).await;
+        }
+        Ok(match address {
+            Some(address) => TcpStream::connect(address).await?,
+            None => TcpStream::connect((name.as_str(), port)).await?,
+        })
+    })
+    .await
+    .map_err(|_| ConnectError::Timeout)??;
+    stream.set_nodelay(true)?;
+    if relay.scheme() != HTTPS {
+        return upgrade(stream, request, key, host, expected_host).await;
+    }
+    let name = ServerName::try_from(name).map_err(|_| ConnectError::RelayUrl(NO_SERVER_NAME))?;
+    let stream = time::timeout(
+        HANDSHAKE_DEADLINE,
+        TlsConnector::from(tls).connect(name, stream),
+    )
+    .await
+    .map_err(|_| ConnectError::Timeout)??;
+    upgrade(stream, request, key, host, expected_host).await
+}
+
+fn tunnel_proxy(relay: &Url, route: &ProxyRoute) -> Result<Option<Intercept>, ConnectError> {
+    let Some((proxy, bypass)) = route.proxy() else {
+        return Ok(None);
+    };
+    let destination = relay
+        .as_str()
+        .parse()
+        .map_err(|_| ConnectError::RelayUrl(NO_HOST))?;
+    let matcher = Matcher::builder().all(proxy.to_string()).build();
+    if matcher.intercept(&destination).is_none() {
+        return Err(ConnectError::RelayUrl(INVALID_PROXY));
+    }
+    let proxy = Matcher::builder()
+        .all(proxy.to_string())
+        .no(bypass.join(BYPASS_SEPARATOR))
+        .build()
+        .intercept(&destination);
+    if proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.uri().scheme_str() != Some(HTTP))
+    {
+        return Err(ConnectError::RelayUrl(UNSUPPORTED_PROXY));
+    }
+    Ok(proxy)
+}
+
+async fn proxy_connect(
+    proxy: &Intercept,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, ConnectError> {
+    let address = proxy.uri();
+    let proxy_host = address
+        .host()
+        .ok_or(ConnectError::RelayUrl(INVALID_PROXY))?
+        .trim_matches(['[', ']']);
+    let mut stream =
+        TcpStream::connect((proxy_host, address.port_u16().unwrap_or(HTTP_PORT))).await?;
+    let authority = format!("{host}:{port}");
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
+    if let Some(auth) = proxy.basic_auth() {
+        request.extend_from_slice(b"Proxy-Authorization: ");
+        request.extend_from_slice(auth.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
+    stream.write_all(&request).await?;
+    let mut response = Vec::new();
+    while response.len() < PROXY_HEADER_LIMIT {
+        response.push(stream.read_u8().await?);
+        if response.ends_with(b"\r\n\r\n") {
+            let status = String::from_utf8_lossy(&response);
+            let mut fields = status.lines().next().unwrap_or_default().split_whitespace();
+            if matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+                && fields
+                    .next()
+                    .and_then(|field| field.parse::<u16>().ok())
+                    .is_some_and(|status| (200..300).contains(&status))
+            {
+                return Ok(stream);
+            }
+            break;
+        }
+    }
+    Err(ConnectError::RelayUrl(PROXY_REFUSED))
+}
+
+async fn upgrade<S>(
+    stream: S,
+    request: Request,
+    key: &DeviceKey,
+    relay_host: &str,
+    expected_host: &str,
+) -> Result<Tunnel, ConnectError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let upgraded = client_async_with_config(request, stream, Some(websocket_config()));
+    let (socket, _) = time::timeout(HANDSHAKE_DEADLINE, upgraded)
+        .await
+        .map_err(|_| ConnectError::Timeout)?
+        .map_err(ConnectError::from)?;
+    let tunnel = Tunnel::handshake(socket, key, relay_host).await?;
+    if tunnel.ready().host != expected_host {
+        return Err(ConnectError::RelayUrl(WRONG_READY_HOST));
+    }
+    Ok(tunnel)
+}
+
+/// The client for the relay's API over `network`, through the proxy
+/// Caudra's own requests to `relay` take, never one the process environment
+/// names.
+pub(super) fn http_client(relay: &Url, network: &RelayNetwork) -> Result<Client, ConnectFailure> {
+    Ok(http_builder(relay, network)?.build()?)
+}
+
+pub(super) fn probe_client(relay: &Url, network: &RelayNetwork) -> Result<Client, ConnectFailure> {
+    Ok(http_builder(relay, network)?
+        .pool_max_idle_per_host(0)
+        .http1_only()
+        .build()?)
+}
+
+pub(super) fn http_builder(
+    relay: &Url,
+    network: &RelayNetwork,
+) -> Result<ClientBuilder, ConnectFailure> {
+    let tls = Arc::unwrap_or_clone(client_tls(network)?);
+    let mut builder = Client::builder()
+        .tls_backend_preconfigured(tls)
+        .user_agent(caudra_proxy::user_agent())
+        .timeout(REQUEST_TIMEOUT)
+        .no_proxy();
+    if let (Some(address), Some(host)) = (network.relay_address, relay.host_str()) {
+        builder = builder.resolve(host, address);
+    }
+    if let Some((proxy, bypass)) = caudra_config::proxy_route(relay).proxy() {
+        let bypass = NoProxy::from_string(&bypass.join(BYPASS_SEPARATOR));
+        builder = builder.proxy(Proxy::all(proxy.to_string())?.no_proxy(bypass));
+    }
+    Ok(builder)
+}
+
+/// Trusts the system's certificate authorities, or only those `network`
+/// names.
+fn client_tls(network: &RelayNetwork) -> Result<Arc<ClientConfig>, ConnectFailure> {
+    let mut roots = RootCertStore::empty();
+    if let Some(pem) = &network.roots_pem {
+        for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots.add(certificate.map_err(|_| ConnectFailure::Certificate(UNREADABLE_ROOTS))?)?;
+        }
+        return client_config(roots);
+    }
+    let native = rustls_native_certs::load_native_certs();
+    for error in &native.errors {
+        tracing::debug!(%error, "a system certificate authority did not load");
+    }
+    roots.add_parsable_certificates(native.certs);
+    client_config(roots)
+}
+
+fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, ConnectFailure> {
+    Ok(Arc::new(
+        ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use caudra_connect::label::Label;
+    use caudra_connect::{ConnectError, DeviceKey, RelayClient};
+    use caudra_proxy::ProxyEnv;
+    use caudra_relay::testing::TestRelay;
+    use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+    use tokio::net::{TcpListener, TcpStream};
+    use url::Url;
+
+    use super::{
+        PROXY_REFUSED, UNSUPPORTED_PROXY, WRONG_READY_HOST, client_tls, dial_with_route,
+        http_client, tunnel_proxy,
+    };
+    use crate::connect::RelayNetwork;
+
+    const TARGET: &str = "https://relay.example.test";
+    const AUTHORITY: &str = "http://user:p%40ss@127.0.0.1:8080";
+    const BASIC_AUTH: &str = "Proxy-Authorization: Basic dXNlcjpwQHNz\r\n";
+    const LOOPBACK: &str = "127.0.0.1:0";
+    const WRONG_HOST: &str = "wrong.d.example.test";
+
+    #[test_case("", false ; "proxied")]
+    #[test_case(".example.test", true ; "domain_bypass")]
+    #[test_case("*", true ; "all_bypass")]
+    fn tunnel_uses_the_shared_proxy_route(bypass: &str, direct: bool) {
+        let relay = Url::parse(TARGET).unwrap();
+        let route = ProxyEnv::from_lookup(|key| match key {
+            "HTTPS_PROXY" => Some(AUTHORITY.into()),
+            "NO_PROXY" => Some(bypass.into()),
+            _ => None,
+        })
+        .route(&relay);
+        assert_eq!(tunnel_proxy(&relay, &route).unwrap().is_none(), direct);
+    }
+
+    #[test_case("socks5://127.0.0.1:1080" ; "socks")]
+    #[test_case("https://127.0.0.1:8080" ; "https_proxy")]
+    fn unsupported_proxy_never_falls_back_to_direct(proxy: &str) {
+        let relay = Url::parse(TARGET).unwrap();
+        let route = ProxyEnv::from_lookup(|key| (key == "HTTPS_PROXY").then(|| proxy.to_owned()))
+            .route(&relay);
+        assert!(matches!(
+            tunnel_proxy(&relay, &route),
+            Err(ConnectError::RelayUrl(UNSUPPORTED_PROXY))
+        ));
+    }
+
+    #[test_case(false, false, false ; "connect_then_tls_and_websocket")]
+    #[test_case(true, false, false ; "proxy_basic_auth")]
+    #[test_case(false, true, false ; "proxy_refusal")]
+    #[test_case(false, false, true ; "ready_host_must_match_registration")]
+    #[tokio::test]
+    async fn tunnel_dials_through_an_http_connect_proxy(
+        auth: bool,
+        refuse: bool,
+        wrong_host: bool,
+    ) {
+        let relay = TestRelay::start().await.unwrap();
+        let network = RelayNetwork {
+            roots_pem: Some(relay.root_pem().into()),
+            relay_address: Some(relay.addr()),
+            transparency: None,
+        };
+        let key = Arc::new(DeviceKey::generate().unwrap());
+        let client = RelayClient::new(
+            http_client(relay.relay_url(), &network).unwrap(),
+            relay.relay_url().clone(),
+            Arc::clone(&key),
+        );
+        let device = client
+            .register(&Label::generate().unwrap().hash())
+            .await
+            .unwrap();
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let proxy_url = format!(
+            "http://{}{}",
+            if auth { "user:p%40ss@" } else { "" },
+            listener.local_addr().unwrap()
+        );
+        let route =
+            ProxyEnv::from_lookup(|name| (name == "HTTPS_PROXY").then(|| proxy_url.clone()))
+                .route(relay.relay_url());
+        let upstream = relay.addr();
+        let authority = format!(
+            "{}:{}",
+            relay.relay_url().host_str().unwrap(),
+            relay.relay_url().port_or_known_default().unwrap()
+        );
+        let proxy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with(&format!("CONNECT {authority} HTTP/1.1\r\n")));
+            assert_eq!(request.contains(BASIC_AUTH), auth);
+            if refuse {
+                stream
+                    .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                let mut target = TcpStream::connect(upstream).await.unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let _ = copy_bidirectional(&mut stream, &mut target).await;
+            }
+        });
+        let expected_host = if wrong_host { WRONG_HOST } else { &device.host };
+        let result = dial_with_route(
+            relay.relay_url(),
+            None,
+            &key,
+            client_tls(&network).unwrap(),
+            expected_host,
+            &route,
+        )
+        .await;
+        if refuse {
+            assert!(matches!(result, Err(ConnectError::RelayUrl(PROXY_REFUSED))));
+        } else if wrong_host {
+            assert!(matches!(
+                result,
+                Err(ConnectError::RelayUrl(WRONG_READY_HOST))
+            ));
+        } else {
+            let tunnel = result.unwrap();
+            assert_eq!(tunnel.ready().host, device.host);
+            drop(tunnel);
+        }
+        proxy.abort();
+        let _ = proxy.await;
+    }
+}

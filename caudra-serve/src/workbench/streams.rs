@@ -11,8 +11,6 @@ use caudra_files::fs::watch::{Changes, Watch};
 use caudra_files::search::engine::{Event, Query as SearchQuery, Run};
 use futures_util::StreamExt;
 use http::StatusCode;
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::{task, time};
 use tokio_tungstenite::WebSocketStream;
@@ -27,6 +25,7 @@ use super::{Access, ApiError, run, watch_reach};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
 use crate::auth::Principal;
 use crate::node::NodeState;
+use crate::websocket;
 
 pub(crate) const PROTOCOL: &str = "caudra.workbench";
 const HANDSHAKE: Handshake = Handshake {
@@ -43,7 +42,7 @@ const MAX_WATCH_PATHS: usize = 1000;
 const MAX_QUERY_BYTES: usize = 4096;
 const WATCH_UNAVAILABLE: &str = "The filesystem watcher could not start";
 
-pub(super) type Socket = WebSocketStream<TokioIo<Upgraded>>;
+pub(super) type Socket = WebSocketStream<websocket::Socket>;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,7 +191,7 @@ pub(super) async fn connect(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     task::spawn(async move {
-        if let Ok(upgraded) = accepted.upgrading.await {
+        if let Ok(opened) = accepted.upgrading.opened().await {
             let (input_limit, frame_limit) = if matches!(kind, StreamKind::Intel) {
                 (intel::MAX_INPUT, intel::MAX_FRAME)
             } else {
@@ -202,12 +201,8 @@ pub(super) async fn connect(
                 .max_message_size(Some(input_limit))
                 .max_frame_size(Some(input_limit))
                 .max_write_buffer_size(frame_limit * 2);
-            let mut socket = WebSocketStream::from_raw_socket(
-                TokioIo::new(upgraded),
-                Role::Server,
-                Some(config),
-            )
-            .await;
+            let mut socket =
+                WebSocketStream::from_raw_socket(opened, Role::Server, Some(config)).await;
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),

@@ -14,12 +14,13 @@ use std::time::Duration;
 use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{
-    Control, Counter, Holder, InventorySession, Message, StatusActivity, StatusSubagent,
+    ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, Message, StatusActivity,
+    StatusSubagent,
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
-    Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
-    Responder,
+    Channel, ChannelKind, CloseCode, HubAddress, HubPins, Link, LinkError, OpenHeader,
+    PIPE_CAPACITY, PublicIdentity, Responder,
 };
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
@@ -50,6 +51,7 @@ use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionsClock};
 use crate::projects::Projects;
+use crate::websocket;
 use tokio::task::JoinSet;
 
 /// How often a node asks its sources what its sessions do, as the hub's
@@ -143,6 +145,7 @@ pub(crate) async fn serve_link(
     served: Served,
     policy: Option<(LiveNodePolicy, Counter)>,
     activity: Option<(LinkActivity, Hub)>,
+    pins: Option<Arc<dyn HubPins>>,
 ) -> CloseCode {
     let served = Arc::new(served);
     let hub = node_id(hub);
@@ -194,7 +197,7 @@ pub(crate) async fn serve_link(
         future::or(accepting, disabled),
         future::or(
             future::or(policies, tell_changes(&link, &served.projects)),
-            future::or(announce(&link, &served), hear(&link)),
+            future::or(announce(&link, &served), hear(&link, pins.as_deref(), &hub)),
         ),
     )
     .await;
@@ -479,9 +482,15 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
                 .is_some_and(|value| value == SAME_ORIGIN),
         };
         let mut request = request.map(Body::new);
+        let accept = websocket::as_connect(&mut request);
         request.extensions_mut().insert(caller);
         request.extensions_mut().insert(lifetime.clone());
-        node.http(request).map(Ok::<_, Infallible>)
+        node.http(request).map(|mut response| {
+            if let Some(accept) = accept {
+                websocket::as_switched(&mut response, accept);
+            }
+            Ok::<_, Infallible>(response)
+        })
     });
     if let Err(error) = http1::Builder::new()
         .serve_connection(TokioIo::new(channel.compat()), service)
@@ -675,14 +684,44 @@ fn inventory(
 }
 
 /// Notes each control message the hub sends until the link ends.
-async fn hear(link: &Link) -> LinkError {
+async fn hear(link: &Link, pins: Option<&dyn HubPins>, hub: &str) -> LinkError {
+    let negotiated = match link.ready().await {
+        Ok(negotiated) => negotiated,
+        Err(error) => return error,
+    };
+    if let Some(pins) = pins
+        && (negotiated.selected.features.contains(ADDRESSES_FEATURE)
+            || !negotiated.selected.addresses.is_empty())
+        && let Err(error) = save_addresses(pins, hub, negotiated.selected.addresses).await
+    {
+        return error;
+    }
     let mut control = link.control();
     loop {
         match control.recv().await {
+            Ok(Message::Addresses { addresses }) => {
+                if let Some(pins) = pins
+                    && let Err(error) = save_addresses(pins, hub, addresses).await
+                {
+                    return error;
+                }
+            }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
             Err(error) => return error,
         }
     }
+}
+
+async fn save_addresses(
+    pins: &dyn HubPins,
+    hub: &str,
+    addresses: Vec<HubAddress>,
+) -> Result<(), LinkError> {
+    if let Some(mut pin) = pins.load_pin(hub).await? {
+        pin.addresses = addresses;
+        pins.save_pin(&pin).await?;
+    }
+    Ok(())
 }
 
 /// The status message that tells what `session` does.
@@ -732,22 +771,220 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
-    use caudra_link::{ChannelKind, CloseCode, OpenHeader};
+    use caudra_link::control::{Counter, ProcessKind};
+    use caudra_link::identity::random_id;
+    use caudra_link::transport::{WebSocketTransport, memory_pair};
+    use caudra_link::{
+        AddressKind, ChannelKind, CloseCode, HubAddress, HubPin, HubPins, HubTrust, Invitation,
+        Link, LinkError, LinkOptions, NodeIdentity, OpenHeader, Session,
+    };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::PermissionMode;
+    use futures_util::{FutureExt, future::BoxFuture};
+    use rcgen::generate_simple_self_signed;
+    use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
+    use tokio::time::{Duration, timeout};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::accept_async_with_config;
+    use url::Url;
 
-    use super::{NodeSession, admit_native};
+    use super::{NodeSession, admit_native, hear};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
+    use crate::link::tests::link_hub;
+    use crate::link::{LinkHub, hello, now_ms};
     use crate::roots::Roots;
+    use crate::test_server::private_dir;
 
     const NODE_KEY: &str = "node-key";
     const OTHER_NODE_KEY: &str = "other-node-key";
     const REQUEST: &str = "request";
     const CONTROLLER: &str = "controller";
     const NOT_AN_ID: &str = "not-an-id";
+    const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
+    const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
+    const SAVE_DEADLINE: Duration = Duration::from_secs(10);
+    const LOOPBACK: &str = "127.0.0.1:0";
+    const CERTIFICATE_NAME: &str = "untrusted.example";
+
+    struct NotedPins {
+        trust: HubTrust,
+        saved: watch::Sender<Option<HubPin>>,
+    }
+
+    impl HubPins for NotedPins {
+        fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>, LinkError>> {
+            self.trust.load_pin(id)
+        }
+
+        fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+            async move {
+                self.trust.save_pin(pin).await?;
+                self.saved.send_replace(Some(pin.clone()));
+                Ok(())
+            }
+            .boxed()
+        }
+    }
+
+    async fn connect_endpoint(hub: Arc<LinkHub>) -> (Url, JoinHandle<Session>) {
+        let certificate = generate_simple_self_signed(vec![CERTIFICATE_NAME.into()]).unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        let address = Url::parse(&format!(
+            "wss://{}/api/link",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = TlsAcceptor::from(Arc::new(config))
+                .accept(stream)
+                .await
+                .unwrap();
+            let socket = accept_async_with_config(stream, Some(WebSocketTransport::config()))
+                .await
+                .unwrap();
+            hub.accept(WebSocketTransport.from_socket(socket).unwrap())
+                .await
+                .unwrap()
+        });
+        (address, server)
+    }
+
+    #[test_case(false; "hello_and_push")]
+    #[test_case(true; "withdrawn_only_connect_reconnects_with_connect_verifier")]
+    #[tokio::test]
+    async fn hello_and_address_messages_replace_the_stored_pin(connect_only: bool) {
+        let hub_state = private_dir();
+        let hub = Arc::new(link_hub(hub_state.path()));
+        let endpoint = if connect_only {
+            Some(connect_endpoint(Arc::clone(&hub)).await)
+        } else {
+            None
+        };
+        let connect_address = endpoint.as_ref().map_or_else(
+            || Url::parse(CONNECT_ADDRESS).unwrap(),
+            |(url, _)| url.clone(),
+        );
+        let advertised = if connect_only {
+            hub.set_connect_address(Some(connect_address.clone()))
+                .unwrap();
+            Vec::new()
+        } else {
+            vec![Url::parse(DIRECT_ADDRESS).unwrap()]
+        };
+        let node_state = private_dir();
+        let (saved, mut changes) = watch::channel(None);
+        let pins = Arc::new(NotedPins {
+            trust: HubTrust::open(node_state.path()).unwrap(),
+            saved,
+        });
+        let identity = NodeIdentity::generate().unwrap();
+        let invited = hub.invite(&advertised).await.unwrap();
+        let invitation = Invitation::parse(&invited.urls[0]).unwrap();
+        let (node_frames, hub_frames) = memory_pair();
+        let (node_session, hub_session) = futures_util::try_join!(
+            Session::pair(node_frames, &identity, &invitation, pins.as_ref(), now_ms()),
+            hub.accept(hub_frames),
+        )
+        .unwrap();
+        let hub_id = node_session.peer_identity().fingerprint().to_string();
+        changes.borrow_and_update();
+        let (link, driver) = Link::start(
+            node_session,
+            LinkOptions {
+                hello: hello(
+                    identity.public(),
+                    random_id().unwrap(),
+                    ProcessKind::Headless,
+                ),
+                addresses: Vec::new(),
+                link_epoch: Counter(1),
+                authorize: Arc::new(|_| Ok(())),
+            },
+        )
+        .unwrap();
+        let driven = tokio::spawn(driver);
+        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+        let hearing = tokio::spawn({
+            let link = link.clone();
+            let pins = Arc::clone(&pins);
+            let hub_id = hub_id.clone();
+            async move { hear(&link, Some(pins.as_ref()), &hub_id).await }
+        });
+        timeout(SAVE_DEADLINE, changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let first =
+            HubAddress::new(invitation.dial_address().clone(), invitation.kind().clone()).unwrap();
+        assert_eq!(pins.trust.list().unwrap()[0].addresses, vec![first.clone()]);
+        if !connect_only {
+            hub.set_connect_address(Some(connect_address)).unwrap();
+            timeout(SAVE_DEADLINE, changes.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                pins.trust.list().unwrap()[0].addresses,
+                vec![
+                    first.clone(),
+                    HubAddress {
+                        url: CONNECT_ADDRESS.into(),
+                        kind: AddressKind::Connect
+                    }
+                ]
+            );
+        }
+        hub.set_connect_address(None).unwrap();
+        timeout(SAVE_DEADLINE, changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let pin = pins.trust.list().unwrap().pop().unwrap();
+        assert_eq!(pin.addresses, vec![first.clone()]);
+        assert_eq!(pin.url, first.url);
+        assert_eq!(pin.url_kind, first.kind);
+        assert_eq!(pin.id, hub_id);
+        link.close(CloseCode::Normal);
+        driven.abort();
+        serving.abort();
+        hearing.abort();
+        if let Some((url, server)) = endpoint {
+            assert!(changes.borrow().as_ref().unwrap().addresses.is_empty());
+            hub.set_connect_address(Some(url)).unwrap();
+            let reconnected = async {
+                let address = &pin.addresses[0];
+                let frames = WebSocketTransport
+                    .dial_address(&Url::parse(&address.url).unwrap(), &address.kind)
+                    .await
+                    .unwrap();
+                Session::reconnect(frames, &identity, &pins.trust, &pin.id, now_ms())
+                    .await
+                    .unwrap()
+            };
+            let (node_session, hub_session) =
+                timeout(SAVE_DEADLINE, async { tokio::join!(reconnected, server) })
+                    .await
+                    .unwrap();
+            assert_eq!(node_session.peer_identity(), hub.acceptor.identity());
+            assert_eq!(hub_session.unwrap().peer_identity(), identity.public());
+        }
+    }
 
     /// A node holding one shown session in its only root, and the policy that root is in.
     struct Held {

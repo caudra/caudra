@@ -36,6 +36,10 @@ const QUICK_LIMIT: usize = 50;
 const IMAGE_TYPE: &str = "image/";
 const OCTET_STREAM: &str = "application/octet-stream";
 const SANDBOX: &str = "sandbox; default-src 'none'";
+/// What starts a weak entity tag.
+pub(super) const WEAK_PREFIX: &str = "W/";
+const ANY_TAG: &str = "*";
+const TAG_SEPARATOR: char = ',';
 
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
@@ -128,16 +132,23 @@ pub(super) async fn tree(
     .await
 }
 
-/// Whether `headers` ask for a body the client already holds as `etag`.
+/// Whether `headers` ask for a body the client already holds as `etag`,
+/// compared weakly as `If-None-Match` is (RFC 9110).
 pub(super) fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+    let held = opaque(etag);
     headers
         .get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
             value
-                .split(',')
-                .any(|tag| tag.trim().trim_start_matches("W/") == etag || tag.trim() == "*")
+                .split(TAG_SEPARATOR)
+                .map(str::trim)
+                .any(|tag| tag == ANY_TAG || opaque(tag) == held)
         })
+}
+
+fn opaque(tag: &str) -> &str {
+    tag.strip_prefix(WEAK_PREFIX).unwrap_or(tag)
 }
 
 fn binary(bytes: &[u8]) -> bool {

@@ -1,0 +1,29 @@
+# Build from the repository root: docker build -f caudra-relay/Dockerfile .
+FROM rust:1.100.0-trixie AS builder
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY . .
+RUN cargo build --locked --release --package caudra-relay \
+    && mkdir -p /out \
+    && strip -o /out/caudra-relay target/release/caudra-relay
+
+FROM debian:13.7-slim AS runtime
+
+RUN apt-get update \
+    && apt-get upgrade --yes --no-install-recommends \
+    && apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 relay \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin relay
+
+COPY --from=builder /out/caudra-relay /usr/local/bin/caudra-relay
+
+USER 10001:10001
+EXPOSE 443
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/caudra-relay"]

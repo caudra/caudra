@@ -1,6 +1,7 @@
 //! Hooks other crates' tests use to order a race against a link that would
-//! otherwise land only by chance.
+//! otherwise land only by chance, and to dial a name no DNS knows.
 
+use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -13,6 +14,7 @@ use crate::{Driver, Link, LinkOptions, Result, Session};
 type Watch = (u32, Box<dyn FnOnce() + Send>);
 
 static AWAITING_ADVISORY: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
+static RESOLVED: Mutex<Vec<(String, SocketAddr)>> = Mutex::new(Vec::new());
 
 /// A clock that never moves, so no deadline set on it passes.
 struct StillClock(Instant);
@@ -56,6 +58,23 @@ pub(crate) fn began_awaiting_close_advisory(channel: u32) {
     for (_, then) in began {
         then();
     }
+}
+
+/// Makes every WebSocket dial to `host`, on any port, in this process reach
+/// `at` instead, still naming `host` in TLS and HTTP, as a fake DNS would.
+pub fn resolve(host: &str, at: SocketAddr) {
+    let mut resolved = RESOLVED.lock().unwrap_or_else(PoisonError::into_inner);
+    resolved.retain(|(name, _)| !name.eq_ignore_ascii_case(host));
+    resolved.push((host.to_owned(), at));
+}
+
+pub(crate) fn resolved(host: &str) -> Option<SocketAddr> {
+    RESOLVED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(host))
+        .map(|(_, at)| *at)
 }
 
 fn watched() -> MutexGuard<'static, Vec<Watch>> {

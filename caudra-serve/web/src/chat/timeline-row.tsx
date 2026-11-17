@@ -21,10 +21,11 @@ import { BoundedText } from "@/chat/show-more"
 import { ChildControls } from "@/chat/subagent-card"
 import { WorkGroup } from "@/chat/tools/group"
 import { Qualifier, StateSlot } from "@/chat/tools/header"
-import { STATE_LABELS } from "@/chat/tools/model"
+import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, TranscriptContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
-import type { Ask, Execution, MessageItem, NoticeItem, Transcript } from "@/chat/types"
+import { secretQuestion } from "@/chat/question"
+import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 import { Button } from "@/components/ui/button"
@@ -142,12 +143,29 @@ function askSubject(ask: Ask): string {
   return ask.message
 }
 
+/** The call an ask is about, or the `question` call that asked it, whose card may say what the ask row would. */
+function askedCall(ask: Ask): string {
+  if (ask.kind === "permission") return toolKey(ask.toolCall.toolCallId)
+  return ask.kind === "question" && ask.callId !== undefined ? toolKey(ask.callId) : ""
+}
+
+/** Whether the card of the call that asked the agent's own question shows
+ * the answers, or will once the call ends with them. A secret, a server's
+ * form, and a question put off keep their row. */
+function answersOnCard(ask: Ask, call: ToolCallState): boolean {
+  if (ask.kind !== "question" || ask.source !== null || secretQuestion(ask.questions) !== null) return false
+  return isOpen(call.execution) || holdsAnswers(call)
+}
+
 /** An ask in the order it came: while open, the way to the seat that answers
  * it, unless the call it asks about already shows that; once settled, what
- * this page answered. */
+ * this page answered, unless the card of the question call that asked shows
+ * the answers. */
 function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?: string }) {
-  const asked = useItem(ask.kind === "permission" ? toolKey(ask.toolCall.toolCallId) : "")
-  if (!settled && asked?.type === "tool" && asked.call.execution === "awaitingApproval" && !projected(asked)) return null
+  const asked = useItem(askedCall(ask))
+  const call = asked?.type === "tool" && !projected(asked) ? asked.call : null
+  if (!settled && ask.kind === "permission" && call?.execution === "awaitingApproval") return null
+  if (settled && call !== null && answersOnCard(ask, call)) return null
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
   return (
     <div className="chat-ask" data-testid="inline-ask" data-settled={settled}>

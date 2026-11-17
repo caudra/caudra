@@ -9,9 +9,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_connect::label::redact;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
-use http::{HeaderMap, Method, StatusCode};
+use http::uri::Authority;
+use http::{HeaderMap, Method, StatusCode, Uri};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -19,19 +21,22 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use url::Host;
 
-use crate::ServeError;
 use crate::acp_socket::single;
+use crate::connect::{CONNECT_INTERFACE, ConnectLink, HTTPS_SCHEME};
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
 use crate::node::Caller;
 use crate::routes::AppState;
 use crate::terminal::TerminalId;
+use crate::{Ingress, ServeError};
 
 const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
 const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. Run `caudra serve`, or `caudra serve pair` for another device, for a fresh one.\n";
 const CLI_ONLY: &str = "Only the command line may do this, with the secret in serve.json\n";
-const UNKNOWN_HOST: &str = "This server answers only to localhost, to its own addresses, and to the names [serve] allowed_hosts lists\n";
+pub(crate) const TOO_MANY_SIGN_INS: &str =
+    "Too many sign-ins through caudra connect. Wait a minute, then open the link again.\n";
+pub(crate) const UNKNOWN_HOST: &str = "This server answers only to localhost, to its own addresses, and to the names [serve] allowed_hosts lists\n";
 pub(crate) const FOREIGN_ORIGIN: &str =
     "Only a page this server served, or one [serve] allowed_origins lists, may do this\n";
 const NO_RANDOM: &str = "No secure random source\n";
@@ -59,6 +64,7 @@ pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
 /// leaked soon stops working. A page asks for another when one runs out.
 pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
+const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does not know";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 /// How a node hears of the command line and of a device signed out since.
@@ -147,16 +153,32 @@ impl LoginCode {
         format!("{server}{LOGIN_FRAGMENT}{}", self.0)
     }
 
+    pub(crate) fn connect_url(&self, connect: &ConnectLink) -> String {
+        format!("{}{LOGIN_FRAGMENT}{}", connect.url(), self.0)
+    }
+
     /// A link with this one code at each of `interfaces`, so whichever one
-    /// device opens first spends them all.
-    pub(crate) fn pair_choices(&self, interfaces: &[PairInterface]) -> Vec<PairChoice> {
-        interfaces
-            .iter()
-            .map(|interface| PairChoice {
+    /// device opens first spends them all, after the `connect` one while a
+    /// browser trusts its certificate.
+    pub(crate) fn pair_choices(
+        &self,
+        interfaces: &[PairInterface],
+        connect: Option<&ConnectLink>,
+    ) -> Vec<PairChoice> {
+        let connect = connect
+            .filter(|connect| connect.certified)
+            .map(|connect| PairChoice {
+                interface: CONNECT_INTERFACE.to_owned(),
+                address: connect.address(),
+                url: self.connect_url(connect),
+            });
+        connect
+            .into_iter()
+            .chain(interfaces.iter().map(|interface| PairChoice {
                 interface: interface.interface.clone(),
-                address: interface.address,
+                address: interface.address.to_string(),
                 url: self.login_url(&ServerUrl::from(interface.address)),
-            })
+            }))
             .collect()
     }
 }
@@ -238,7 +260,8 @@ impl<T> Codes<T> {
 
 /// The codes in flight, each kept with whoever a ticket opens a socket for.
 struct SignIn {
-    login_codes: Codes,
+    /// Each with the browser that minted it, `None` for the command line.
+    login_codes: Codes<Option<DeviceId>>,
     tickets: Codes<Principal>,
     terminal_tickets: Codes<(TerminalId, Principal)>,
     workbench_tickets: Codes<(String, Principal)>,
@@ -277,12 +300,14 @@ pub(crate) enum LoginRefusal {
     Unknown,
     NoRandom,
     NotSaved,
+    TooMany,
 }
 
 impl IntoResponse for LoginRefusal {
     fn into_response(self) -> Response {
         match self {
             Self::Unknown => (StatusCode::UNAUTHORIZED, LOGIN_REFUSED),
+            Self::TooMany => (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_SIGN_INS),
             Self::NoRandom => (StatusCode::INTERNAL_SERVER_ERROR, NO_RANDOM),
             Self::NotSaved => (StatusCode::INTERNAL_SERVER_ERROR, DEVICE_NOT_SAVED),
         }
@@ -315,27 +340,54 @@ impl Auth {
         &self.devices
     }
 
+    /// A login code for the command line, which only signing out every
+    /// device spends.
     pub(crate) fn mint_login_code(&self, now: Instant) -> Result<LoginCode, ServeError> {
-        self.sign_in().login_codes.mint(now, ()).map(LoginCode)
+        self.sign_in().login_codes.mint(now, None).map(LoginCode)
+    }
+
+    /// A login code `minter` asks for. A browser's is bound to it: minted
+    /// only while it is signed in, and redeemed only while it still is.
+    /// Neither its sign-out nor signing out every device can come between
+    /// the check and the mint, and signing out every device after it spends
+    /// the code. `None` for a browser that was signed out.
+    pub(crate) fn mint_login_code_by(
+        &self,
+        minter: &Principal,
+        now: Instant,
+    ) -> Result<Option<LoginCode>, ServeError> {
+        let Principal::Device(device) = minter else {
+            return self.mint_login_code(now).map(Some);
+        };
+        let _signing = self.signing();
+        self.devices
+            .while_signed_in(device, Timestamp::now(), || {
+                self.sign_in()
+                    .login_codes
+                    .mint(now, Some(device.clone()))
+                    .map(LoginCode)
+            })
+            .transpose()
     }
 
     /// Signs in the browser `label` names, which keeps the token it gets
     /// until it goes unused, grows too old, or is signed out. Signing out
     /// every device cannot miss it: one that finishes after this spent its
-    /// code refuses it, and one that starts after waits for its save.
+    /// code refuses it, and one that starts after waits for its save. A code
+    /// a browser minted signs nobody in once that browser is signed out.
     pub(crate) fn redeem(
         &self,
         code: &str,
         label: String,
         now: Instant,
     ) -> Result<DeviceToken, LoginRefusal> {
-        let signed_out_all = {
+        let (minter, signed_out_all) = {
             let mut sign_in = self.sign_in();
-            if sign_in.login_codes.redeem(code, now).is_none() {
+            let Some(minter) = sign_in.login_codes.redeem(code, now) else {
                 tracing::debug!("refused an unknown or expired login code");
                 return Err(LoginRefusal::Unknown);
-            }
-            sign_in.signed_out_all
+            };
+            (minter, sign_in.signed_out_all)
         };
         let _signing = self.signing();
         if self.sign_in().signed_out_all != signed_out_all {
@@ -350,10 +402,22 @@ impl Auth {
             }
         };
         let token = random_token().map_err(refusal)?;
-        self.devices
-            .add(fingerprint(&token), label, Timestamp::now())
-            .map_err(refusal)?;
-        Ok(DeviceToken(token))
+        match self
+            .devices
+            .add_by(
+                fingerprint(&token),
+                label,
+                Timestamp::now(),
+                minter.as_ref(),
+            )
+            .map_err(refusal)?
+        {
+            Some(_) => Ok(DeviceToken(token)),
+            None => {
+                tracing::debug!("refused a login code whose browser was signed out");
+                Err(LoginRefusal::Unknown)
+            }
+        }
     }
 
     /// Signs out every device, and spends every login code and ticket not
@@ -644,41 +708,70 @@ impl Hosts {
     }
 }
 
-/// A request with two Host fields could name a known host in the one this
-/// check reads and another host in the one a proxy or handler reads.
+/// How `request` reached the server. Only the tunnel's connections say
+/// [`Ingress::Connect`], so a request that says nothing came directly.
+fn ingress(request: &Request) -> Ingress {
+    request
+        .extensions()
+        .get::<Ingress>()
+        .copied()
+        .unwrap_or(Ingress::Direct)
+}
+
+/// The host a request names: its URI's authority, where HTTP/2 puts
+/// `:authority` and sends no `Host` field, else its one `Host` field. A
+/// request with two Host fields, or a Host field and an authority that
+/// differ, could name a known host in the one a check reads and another in
+/// the one a proxy or handler reads, so it names none.
+pub(crate) fn request_host<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
+    let mut fields = headers.get_all(HOST).iter();
+    let field = match (fields.next(), fields.next()) {
+        (None, _) => None,
+        (Some(field), None) => Some(field.to_str().ok()?),
+        (Some(_), Some(_)) => return None,
+    };
+    match (uri.authority().map(Authority::as_str), field) {
+        (Some(authority), Some(field)) => authority.eq_ignore_ascii_case(field).then_some(field),
+        (authority, field) => authority.or(field),
+    }
+}
+
+/// One request through the `caudra connect` tunnel names its host and no
+/// other.
 pub(crate) async fn require_known_host(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let mut hosts = request.headers().get_all(HOST).iter();
-    let host = hosts.next();
-    if hosts.next().is_none()
-        && host
-            .and_then(|host| host.to_str().ok())
-            .is_some_and(|host| state.hosts.admits(host))
-    {
+    let host = request_host(request.uri(), request.headers());
+    let ingress = ingress(&request);
+    if host.is_some_and(|host| match ingress {
+        Ingress::Direct => state.hosts.admits(host),
+        Ingress::Connect => state.connect.admits_host(host),
+    }) {
         return next.run(request).await;
     }
-    tracing::debug!(
-        ?host,
-        "refused a request for a host the server does not know"
-    );
+    tracing::debug!(host = ?host.map(redact), "{UNKNOWN_HOST_REFUSED}");
     (StatusCode::MISDIRECTED_REQUEST, UNKNOWN_HOST).into_response()
 }
 
 /// A browser names the page that sends a request in its one Origin field. A
 /// page this server served has the origin of the Host it asked for, which
-/// the Host check admitted, and a page on another origin may stand in only
-/// when `allowed` lists it.
-fn same_origin(headers: &HeaderMap, allowed: &[String]) -> bool {
+/// the Host check admitted, over HTTPS when it came through the `caudra
+/// connect` tunnel, and a page on another origin may stand in only when
+/// `allowed` lists it.
+fn same_origin(uri: &Uri, headers: &HeaderMap, ingress: Ingress, allowed: &[String]) -> bool {
     let Some(origin) = single(headers, ORIGIN) else {
         return false;
     };
+    let scheme = match ingress {
+        Ingress::Direct => HTTP_SCHEME,
+        Ingress::Connect => HTTPS_SCHEME,
+    };
     allowed.iter().any(|allowed| allowed == origin)
-        || single(headers, HOST).is_some_and(|host| {
+        || request_host(uri, headers).is_some_and(|host| {
             origin
-                .strip_prefix(HTTP_SCHEME)
+                .strip_prefix(scheme)
                 .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
         })
 }
@@ -716,13 +809,21 @@ fn admits_origin(state: &AppState, request: &Request) -> bool {
     let reads =
         matches!(*request.method(), Method::GET | Method::HEAD) && !headers.contains_key(UPGRADE);
     reads
-        || same_origin(headers, &state.allowed_origins)
+        || same_origin(
+            request.uri(),
+            headers,
+            ingress(request),
+            &state.allowed_origins,
+        )
         || (!headers.contains_key(ORIGIN) && state.auth.holds_secret(headers))
 }
 
 fn foreign_origin(request: &Request) -> Response {
     tracing::debug!(
-        origin = ?request.headers().get(ORIGIN),
+        origin = ?request
+            .headers()
+            .get(ORIGIN)
+            .map(|origin| redact(&String::from_utf8_lossy(origin.as_bytes())).into_owned()),
         method = %request.method(),
         route = route(request),
         "{FOREIGN_ORIGIN_REFUSED}"
@@ -794,18 +895,22 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, SET_COOKIE};
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
 
+    use caudra_connect::label::{Label, REDACTED_LABEL};
     use http::{HeaderName, Method, StatusCode};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
     use crate::Access;
     use crate::acp_socket::TICKET_PATH;
+    use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
     use crate::events::EVENTS_PATH;
@@ -858,12 +963,22 @@ mod tests {
     const SOCKETS_LEFT_OPEN: &str = "a signed-out device's sockets stayed open";
     const WEBSOCKET: &str = "websocket";
     const UPGRADE_TOKEN: &str = "Upgrade";
+    const CONNECT_HOST: &str = "quiet-otter.d.caudra.net";
+    const CONNECT_URI: &str = "https://quiet-otter.d.caudra.net/api/info";
+    const LAN_INTERFACE: &str = "eth0";
+    const LAN_PAIR_ADDRESS: &str = "10.0.58.22:22837";
+    /// 256 bits: out of reach of guessing, at any rate, from anywhere.
+    const INTERNET_CODE_BYTES: usize = 32;
     /// Every hub route under `/api` that a credential guards, each method it
     /// takes. Kept by hand, as axum lists no router's routes: every `/api`
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 55] = [
+    const HUB_ROUTES: [(Method, &str); 59] = [
+        (Method::GET, CONNECT_PATH),
+        (Method::POST, CONNECT_PATH),
+        (Method::DELETE, CONNECT_PATH),
+        (Method::POST, CONNECT_DISABLE_PATH),
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -1009,7 +1124,7 @@ mod tests {
         }
     }
 
-    fn auth() -> (TempDir, Auth) {
+    pub(crate) fn auth() -> (TempDir, Auth) {
         let dir = TempDir::new().unwrap();
         let devices = Devices::load(
             &dir.path().join(SERVE_DIRECTORY),
@@ -1021,7 +1136,7 @@ mod tests {
     }
 
     /// A browser signed in to `auth`, as the device it became.
-    fn signed_in(auth: &Auth, now: Instant) -> Principal {
+    pub(crate) fn signed_in(auth: &Auth, now: Instant) -> Principal {
         let code = auth.mint_login_code(now).unwrap();
         let token = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
         Principal::Device(
@@ -1029,6 +1144,16 @@ mod tests {
                 .admit_saving_later(fingerprint(&token.0), Timestamp::now())
                 .unwrap(),
         )
+    }
+
+    /// How many login codes `auth` would still redeem at `now`.
+    pub(crate) fn redeemable_codes(auth: &Auth, now: Instant) -> usize {
+        auth.sign_in()
+            .login_codes
+            .expiries
+            .values()
+            .filter(|(expiry, _)| now < *expiry)
+            .count()
     }
 
     fn status_with(server: &TestServer, token: &str) -> StatusCode {
@@ -1341,6 +1466,55 @@ mod tests {
             auth.admit_playback_ticket(&playback.0, SCOPE, now)
                 .is_none()
         );
+    }
+
+    enum Minter {
+        TheCommandLine,
+        TheSignedOutBrowser,
+        AnotherBrowser,
+    }
+
+    /// A sign-in code a browser minted signs nobody in once that browser is
+    /// signed out, while one the command line or another browser minted
+    /// still does.
+    #[test_case(Minter::TheCommandLine, true ; "command_line")]
+    #[test_case(Minter::TheSignedOutBrowser, false ; "signed_out_browser")]
+    #[test_case(Minter::AnotherBrowser, true ; "another_browser")]
+    fn a_browser_code_dies_with_its_browser(minter: Minter, redeemed: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let leaving = signed_in(&auth, now);
+        let staying = signed_in(&auth, now);
+        let minter = match minter {
+            Minter::TheCommandLine => Principal::Cli,
+            Minter::TheSignedOutBrowser => leaving.clone(),
+            Minter::AnotherBrowser => staying,
+        };
+        let code = auth.mint_login_code_by(&minter, now).unwrap().unwrap();
+        let Principal::Device(leaving) = leaving else {
+            unreachable!("a sign-in makes a device")
+        };
+
+        assert!(auth.devices().sign_out(&leaving).unwrap());
+
+        assert_eq!(
+            auth.redeem(&code.0, LABEL.to_owned(), now).is_ok(),
+            redeemed
+        );
+    }
+
+    #[test]
+    fn a_signed_out_browser_mints_no_code() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let leaving = signed_in(&auth, now);
+        let Principal::Device(id) = &leaving else {
+            unreachable!("a sign-in makes a device")
+        };
+        assert!(auth.devices().sign_out(id).unwrap());
+
+        assert!(auth.mint_login_code_by(&leaving, now).unwrap().is_none());
+        assert_eq!(redeemable_codes(&auth, now), 0);
     }
 
     #[test_case(Duration::ZERO, true ; "fresh")]
@@ -1700,5 +1874,123 @@ mod tests {
     #[test_case("\u{1b}[2JAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ; "escape_sequence")]
     fn secret_is_only_what_a_server_writes(text: &str) {
         assert_eq!(Secret::try_from(text.to_owned()).err(), Some(NOT_A_SECRET));
+    }
+
+    /// A page through the tunnel came over HTTPS, and one directly over
+    /// plain HTTP, so neither origin stands in for the other.
+    #[test_case(Ingress::Direct, "http://quiet-otter.d.caudra.net", true ; "plain_page_directly")]
+    #[test_case(Ingress::Direct, "https://quiet-otter.d.caudra.net", false ; "https_page_directly")]
+    #[test_case(Ingress::Connect, "https://quiet-otter.d.caudra.net", true ; "https_page_through_connect")]
+    #[test_case(Ingress::Connect, "http://quiet-otter.d.caudra.net", false ; "plain_page_through_connect")]
+    #[test_case(Ingress::Connect, "https://elsewhere.example", false ; "another_site_through_connect")]
+    fn connect_pages_have_an_https_origin(ingress: Ingress, origin: &str, admitted: bool) {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, CONNECT_HOST.parse().unwrap());
+        headers.insert(ORIGIN, origin.parse().unwrap());
+
+        assert_eq!(
+            same_origin(&Uri::default(), &headers, ingress, &[]),
+            admitted
+        );
+    }
+
+    /// HTTP/2 names the host in `:authority`, which hyper puts in the URI,
+    /// and sends no Host field.
+    #[test_case(Some(CONNECT_URI), &[], Some(CONNECT_HOST) ; "authority_alone")]
+    #[test_case(None, &[CONNECT_HOST], Some(CONNECT_HOST) ; "host_field_alone")]
+    #[test_case(Some(CONNECT_URI), &[CONNECT_HOST], Some(CONNECT_HOST) ; "both_agree")]
+    #[test_case(Some(CONNECT_URI), &[LOCALHOST], None ; "both_differ")]
+    #[test_case(None, &[CONNECT_HOST, CONNECT_HOST], None ; "two_host_fields")]
+    #[test_case(None, &[], None ; "neither")]
+    fn request_host_reads_the_authority_else_the_host_field(
+        uri: Option<&str>,
+        fields: &[&str],
+        named: Option<&str>,
+    ) {
+        let uri = uri.map_or_else(Uri::default, |uri| uri.parse().unwrap());
+        let mut headers = HeaderMap::new();
+        for field in fields {
+            headers.append(HOST, field.parse().unwrap());
+        }
+
+        assert_eq!(request_host(&uri, &headers), named);
+    }
+
+    /// A login code is offered to anyone on the internet once connect is
+    /// on, so guessing one must stay out of reach whatever the rate limit.
+    #[test]
+    fn login_code_is_unguessable_from_the_internet() {
+        let (_directory, auth) = auth();
+
+        let code = auth.mint_login_code(Instant::now()).unwrap();
+
+        assert!(URL_SAFE_NO_PAD.decode(&code.0).unwrap().len() >= INTERNET_CODE_BYTES);
+    }
+
+    #[test_case(true, &[CONNECT_INTERFACE, LAN_INTERFACE] ; "certified_comes_first")]
+    #[test_case(false, &[LAN_INTERFACE] ; "waiting_is_left_out")]
+    fn connect_link_signs_in_with_the_same_code(certified: bool, interfaces: &[&str]) {
+        let code = LoginCode(random_token().unwrap());
+        let lan = PairInterface {
+            interface: LAN_INTERFACE.to_owned(),
+            address: LAN_PAIR_ADDRESS.parse().unwrap(),
+        };
+        let connect = ConnectLink {
+            host: CONNECT_HOST.to_owned(),
+            certified,
+        };
+
+        let choices = code.pair_choices(&[lan], Some(&connect));
+
+        let names: Vec<&str> = choices
+            .iter()
+            .map(|choice| choice.interface.as_str())
+            .collect();
+        assert_eq!(names, interfaces);
+        if certified {
+            assert_eq!(
+                choices[0].url,
+                format!("https://{CONNECT_HOST}{LOGIN_FRAGMENT}{}", code.0)
+            );
+            assert_eq!(choices[0].host(), CONNECT_HOST);
+            assert!(!choices[0].is_loopback());
+        }
+    }
+
+    /// A refused Host or Origin may name a connect address, whose secret
+    /// label never reaches a log line.
+    #[test]
+    fn refused_hosts_and_origins_log_no_label() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let label = Label::generate().unwrap();
+        let address = label.address(CONNECT_HOST);
+
+        let host = server.send(Method::GET, INFO_PATH, |request| {
+            request.header(HOST, &address)
+        });
+        let origin = server.send_without_origin(Method::POST, LOGIN_CODE_PATH, |request| {
+            request.header(ORIGIN, format!("{HTTPS_SCHEME}{address}"))
+        });
+
+        assert_eq!(host.status, StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(origin.status, StatusCode::FORBIDDEN);
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        for refusal in [UNKNOWN_HOST_REFUSED, FOREIGN_ORIGIN_REFUSED] {
+            let line = logs.lines().find(|line| line.contains(refusal));
+            assert!(
+                line.is_some_and(|line| line.contains(REDACTED_LABEL)),
+                "{logs}"
+            );
+        }
+        assert!(!logs.contains(label.as_str()), "{logs}");
     }
 }

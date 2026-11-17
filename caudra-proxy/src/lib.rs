@@ -150,6 +150,13 @@ impl ProxyRoute {
         self.proxy.is_none()
     }
 
+    /// The proxy and its bypass list, for a client that is not isahc.
+    pub fn proxy(&self) -> Option<(&Uri, &[String])> {
+        self.proxy
+            .as_ref()
+            .map(|proxy| (proxy, self.bypass.as_slice()))
+    }
+
     /// Sets the bypass list even when it is empty: an unset one would let
     /// libcurl read `no_proxy` from the process environment.
     pub fn apply<C: Configurable>(&self, builder: C) -> C {

@@ -1,6 +1,7 @@
 use crate::browser::{BROWSER_TABLE, BrowserConfig};
 use crate::code_intel::{CODE_INTEL_TABLE, CodeIntelConfig};
 use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
+use crate::connect::{CONNECT_TABLE, ConnectConfig};
 use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig, FeatureMode};
 use crate::experimental::{Feature, FeatureFlags};
 use crate::files::{self, CONFIG_FILES};
@@ -76,6 +77,9 @@ const LINK_ABOUT: &str = "What a hub this process links to may do here: `caudra 
      a machine of its own, or the TUI. A session a hub starts, the files it reads, and the \
      terminals it opens stay inside `roots`. Only the global caudra.toml may hold this table, and \
      a change applies when the process starts.";
+const CONNECT_ABOUT: &str = "Whether `caudra serve` keeps a tunnel to a relay open, so browsers \
+     and linked nodes reach it from anywhere. It needs `connect = true` under [experimental]. Only \
+     the global caudra.toml may hold this table, and `caudra connect` writes `enabled` there.";
 const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
      always local. The web editor uses them unless `web` is off. Agents get them only when \
      `edit_feedback` or `tool` asks.";
@@ -192,6 +196,7 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),
         Table::of(Header::Fixed("serve".into()), ServeConfig::FIELDS).about(SERVE_ABOUT),
         Table::of(Header::Fixed(LINK_TABLE.into()), LinkConfig::FIELDS).about(LINK_ABOUT),
+        Table::of(Header::Fixed(CONNECT_TABLE.into()), ConnectConfig::FIELDS).about(CONNECT_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),

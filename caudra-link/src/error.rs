@@ -98,11 +98,16 @@ impl LinkError {
     /// lock is not one, and neither is anything the network or a hub did.
     pub fn is_storage_refusal(&self) -> bool {
         match self {
-            Self::Storage(PrivateFileError::Busy | PrivateFileError::Conflict) => false,
+            Self::Storage(
+                PrivateFileError::Busy
+                | PrivateFileError::Conflict
+                | PrivateFileError::Io(_)
+                | PrivateFileError::DurabilityUnknown,
+            ) => false,
             Self::Storage(_)
             | Self::UnsupportedStoragePlatform(_)
-            | Self::StoreVersion { .. }
-            | Self::CorruptStore(_) => true,
+            | Self::CorruptStore(_)
+            | Self::StoreVersion { .. } => true,
             _ => false,
         }
     }

@@ -7,6 +7,8 @@ mod assets;
 mod auth;
 mod browser;
 mod client;
+mod compression;
+mod connect;
 mod detect_language;
 mod devices;
 mod docs;
@@ -38,6 +40,7 @@ mod take_over;
 mod terminal;
 #[cfg(test)]
 mod test_server;
+mod websocket;
 mod workbench;
 
 use std::fmt::{self, Display};
@@ -51,7 +54,7 @@ use std::net::{self, IpAddr, SocketAddr};
 use std::os::windows::io::AsRawSocket;
 use std::panic;
 use std::path::PathBuf;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::process;
 #[cfg(unix)]
 use std::ptr;
@@ -60,9 +63,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
-use axum::{Extension, Router};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_config::ConnectConfig;
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
@@ -71,7 +75,8 @@ use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::Service;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -86,12 +91,13 @@ use tokio::signal::windows::{CtrlC, CtrlClose, ctrl_c, ctrl_close};
 use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
-use url::Host;
+use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
 use acp_socket::{SocketLimits, Sockets};
 use auth::{Auth, Hosts, Secret};
+use connect::Connect;
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
@@ -107,6 +113,13 @@ use take_over::TakeOvers;
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
+#[cfg(debug_assertions)]
+pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
+pub use connect::{
+    CONNECT_INTERFACE, ConnectPreview, RelayNetwork, STALE_CONNECT, connect_disable,
+    connect_enable, connect_forget, connect_location_change, connect_rotate,
+    connect_rotation_preview, connect_status,
+};
 pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
@@ -166,6 +179,23 @@ const THREAD_NAME: &str = "caudra-serve";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
 const WORKER_THREADS: usize = 2;
+const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Streams one HTTP/2 connection carries at once: a tab's sockets and the
+/// requests it sends at the same time, many times over.
+const MAX_H2_STREAMS: u32 = 128;
+/// The decoded headers of one HTTP/2 request. Requests carry a bearer token
+/// and no cookie, so this is far above what a browser sends, and far below
+/// hyper's default of 16 MiB.
+const MAX_H2_HEADER_LIST_BYTES: u32 = 64 * 1024;
+/// hyper's own defaults against streams opened and reset in a flood (CVE-2023-44487)
+/// and against a peer that makes the server reset streams, set here so they
+/// stay on.
+const MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+/// An idle HTTP/2 connection pings its peer this often, and drops it once a
+/// ping goes unanswered this long.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(60);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long open connections and sockets may finish once a stop is
 /// requested, or once they reach their lifetime. Whatever is still open after
 /// it is dropped, so a stop always ends.
@@ -344,6 +374,9 @@ pub enum ServeError {
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]
     LinkingUnavailable { reason: String },
+    /// The server's `caudra connect` did nothing, for the reason it answered.
+    #[error("{reason}")]
+    ConnectRefused { reason: String },
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -390,7 +423,7 @@ pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String 
     let mut lines = format!(
         "{PAIR_SCREEN_LINE}\n{} ({}): {}",
         link.interface,
-        link.address.ip(),
+        link.host(),
         link.url
     );
     if let Some(code) = qr::terminal(&link.url) {
@@ -410,7 +443,7 @@ pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String 
             "\n{marker} {}) {:<width$}  {}",
             index + 1,
             link.interface,
-            link.address.ip()
+            link.host()
         ));
     }
     lines.push_str(&format!("\n{PAIR_PROMPT}"));
@@ -422,7 +455,7 @@ pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String 
 pub fn no_interface_line(wanted: &str, links: &[PairChoice]) -> String {
     let choices: Vec<String> = links
         .iter()
-        .map(|link| format!("{} ({})", link.interface, link.address.ip()))
+        .map(|link| format!("{} ({})", link.interface, link.host()))
         .collect();
     format!(
         "{NO_INTERFACE}{wanted}. {CHOOSE_INTERFACE}{}",
@@ -460,12 +493,16 @@ pub struct Server {
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
-/// more names a browser may reach it under, and the origins of pages besides
-/// its own that may send it requests that change something.
+/// more names a browser may reach it under, the origins of pages besides
+/// its own that may send it requests that change something, and the
+/// `caudra connect` relay, `None` while the experiment is off, and how to
+/// reach it, from the environment when `None`.
 #[derive(Default)]
 pub struct Access {
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
+    pub connect: Option<ConnectConfig>,
+    pub connect_network: Option<RelayNetwork>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -523,15 +560,30 @@ impl Server {
             Timestamp::now(),
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
+        let pair_interfaces = pair_interfaces(bound, dual_stack);
+        let link_addresses: Vec<_> = pair_interfaces
+            .iter()
+            .filter_map(|interface| Url::parse(&format!("{HTTP_SCHEME}{}", interface.address)).ok())
+            .collect();
         let links = LinkHub::open(state_dir.persistent_path(), Arc::clone(&auth), stop.clone())
-            .map(Arc::new)
+            .and_then(|hub| {
+                hub.set_addresses(&link_addresses)?;
+                Ok(Arc::new(hub))
+            })
             .inspect_err(|unavailable| {
                 tracing::warn!(reason = %unavailable, "the server starts without linking");
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
         let links_at_stop = links.as_ref().ok().cloned();
+        let connect = Arc::new(Connect::new(
+            access.connect,
+            access
+                .connect_network
+                .unwrap_or_else(RelayNetwork::from_env),
+            state_dir.persistent_path(),
+            links.as_ref().ok().cloned(),
+        ));
         let listens_beyond_loopback = !bound.ip().is_loopback();
-        let pair_interfaces = pair_interfaces(bound, dual_stack);
         let reachable = pair_interfaces
             .iter()
             .map(|interface| interface.address.ip())
@@ -619,7 +671,9 @@ impl Server {
             allowed_origins: access.allowed_origins,
             pair_interfaces: pair_interfaces.clone(),
             listens_beyond_loopback,
+            connect: Arc::clone(&connect),
         });
+        connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
         }
@@ -705,7 +759,7 @@ impl Server {
         let links = self
             .auth
             .mint_login_code(Instant::now())?
-            .pair_choices(&others);
+            .pair_choices(&others, None);
         lines.push_str(&format!("\n{}", pair_lines(&links)));
         if qr_codes && let Some(code) = qr::terminal(&links[0].url) {
             lines.push_str(&format!(
@@ -965,12 +1019,24 @@ impl LocalIp for UnixStream {
     }
 }
 
-/// Hands each request on a connection the [`Peer`] at its other end, and
-/// whether the connection runs over [`Tailnet`].
+/// How a connection reached the server: at one of its own listeners, or
+/// through the `caudra connect` tunnel, whose clients may be anyone on the
+/// internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ingress {
+    Direct,
+    Connect,
+}
+
+/// Hands each request on a connection the [`Peer`] at its other end,
+/// whether the connection runs over [`Tailnet`], its [`Ingress`], and its
+/// [`Lifetime`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
     tailnet: Tailnet,
+    ingress: Ingress,
+    lifetime: Lifetime,
 }
 
 impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> {
@@ -982,7 +1048,129 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
         let extensions = request.extensions_mut();
         extensions.insert(self.peer.clone());
         extensions.insert(self.tailnet);
+        extensions.insert(self.ingress);
+        extensions.insert(self.lifetime.clone());
         self.service.call(request)
+    }
+}
+
+/// Serves one connection with `router` until it ends, it reaches
+/// `lifetime`, or a stop, then lets it wind down within [`DRAIN_BUDGET`].
+/// The tunnel's connections speak HTTP/2 as well, so a browser carries a
+/// tab's pages, requests and sockets on one; plaintext listeners speak
+/// HTTP/1.1 only, as browsers never speak HTTP/2 without TLS.
+pub(crate) async fn serve_connection<I>(
+    io: I,
+    router: Router,
+    peer: Peer,
+    tailnet: Tailnet,
+    ingress: Ingress,
+    lifetime: Duration,
+    stop: CancellationToken,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let lifetime = Lifetime::starting_now(lifetime);
+    let service = WithPeer {
+        service: TowerToHyperService::new(router),
+        peer,
+        tailnet,
+        ingress,
+        lifetime: lifetime.clone(),
+    };
+    match ingress {
+        Ingress::Direct => {
+            let connection = http1::Builder::new()
+                .serve_connection(io, service)
+                .with_upgrades();
+            drive(
+                connection,
+                |connection| connection.graceful_shutdown(),
+                &lifetime,
+                &stop,
+            )
+            .await;
+        }
+        Ingress::Connect => {
+            let builder = connect_builder();
+            let connection = builder.serve_connection_with_upgrades(io, service);
+            drive(
+                connection,
+                |connection| connection.graceful_shutdown(),
+                &lifetime,
+                &stop,
+            )
+            .await;
+        }
+    }
+}
+
+/// HTTP/1.1 with a deadline for the head, and HTTP/2 with WebSockets over
+/// extended `CONNECT`, bounded streams and headers, pings that find a peer
+/// that is gone, and hyper's guards against streams reset in a flood.
+fn connect_builder() -> AutoBuilder<TokioExecutor> {
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(CONNECT_HEADER_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .enable_connect_protocol()
+        .max_concurrent_streams(MAX_H2_STREAMS)
+        .max_header_list_size(MAX_H2_HEADER_LIST_BYTES)
+        .max_pending_accept_reset_streams(MAX_PENDING_ACCEPT_RESET_STREAMS)
+        .max_local_error_reset_streams(MAX_LOCAL_ERROR_RESET_STREAMS)
+        .keep_alive_interval(H2_PING_INTERVAL)
+        .keep_alive_timeout(H2_PING_TIMEOUT);
+    builder
+}
+
+/// Runs `connection` until it ends, or until `lifetime` ends or a stop
+/// comes, when `shut_down` asks it to finish what it carries and take
+/// nothing more: an HTTP/2 one sends GOAWAY, even while its sockets hold it.
+/// Whatever it still carries once the drain budget passed and no request or
+/// socket holds it is dropped, and a stop drops every socket an HTTP/2
+/// connection carries once the budget passed.
+async fn drive<C, E>(
+    connection: C,
+    shut_down: impl FnOnce(Pin<&mut C>),
+    lifetime: &Lifetime,
+    stop: &CancellationToken,
+) where
+    C: Future<Output = Result<(), E>>,
+    E: Display,
+{
+    let mut connection = pin!(connection);
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        () = async {
+            tokio::select! {
+                () = lifetime.ended() => {}
+                () = stop.cancelled() => {}
+            }
+        } => {
+            shut_down(connection.as_mut());
+            let stopped = async {
+                stop.cancelled().await;
+                time::sleep(DRAIN_BUDGET).await;
+            };
+            let dropped = async {
+                tokio::select! {
+                    () = lifetime.drained(DRAIN_BUDGET) => {}
+                    () = stopped => {}
+                }
+                tracing::debug!("dropped a connection that did not wind down");
+            };
+            tokio::select! {
+                result = connection => result,
+                () = dropped => Ok(()),
+            }
+        }
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "connection ended with an error");
     }
 }
 
@@ -1065,7 +1253,6 @@ impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
     /// Takes a free slot before each accept, so a full pool leaves new
     /// connections in the listen backlog, until a stop is requested.
     async fn serve(&mut self, router: &Router, stop: &CancellationToken) {
-        let http = http1::Builder::new();
         loop {
             let accepted = async {
                 let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
@@ -1081,51 +1268,17 @@ impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
                     None => break,
                 },
             };
-            let lifetime = Lifetime::starting_now(self.limits.lifetime);
-            let connection = http
-                .serve_connection(
-                    TokioIo::new(stream),
-                    WithPeer {
-                        service: TowerToHyperService::new(
-                            router.clone().layer(Extension(lifetime.clone())),
-                        ),
-                        peer,
-                        tailnet,
-                    },
-                )
-                .with_upgrades();
-            let stop = stop.clone();
+            let connection = serve_connection(
+                TokioIo::new(stream),
+                router.clone(),
+                peer,
+                tailnet,
+                Ingress::Direct,
+                self.limits.lifetime,
+                stop.clone(),
+            );
             tokio::spawn(async move {
-                let mut connection = pin!(connection);
-                let result = tokio::select! {
-                    result = connection.as_mut() => result,
-                    () = async {
-                        tokio::select! {
-                            () = lifetime.ended() => {}
-                            () = stop.cancelled() => {}
-                        }
-                    } => {
-                        connection.as_mut().graceful_shutdown();
-                        let stopped = async {
-                            stop.cancelled().await;
-                            time::sleep(DRAIN_BUDGET).await;
-                        };
-                        let dropped = async {
-                            tokio::select! {
-                                () = lifetime.drained(DRAIN_BUDGET) => {}
-                                () = stopped => {}
-                            }
-                            tracing::debug!("dropped a connection that did not wind down");
-                        };
-                        tokio::select! {
-                            result = connection => result,
-                            () = dropped => Ok(()),
-                        }
-                    }
-                };
-                if let Err(error) = result {
-                    tracing::debug!(%error, "connection ended with an error");
-                }
+                connection.await;
                 drop(slot);
             });
         }
@@ -1258,17 +1411,50 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
     use std::sync::mpsc;
 
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process;
+    use futures_util::{SinkExt, StreamExt};
     use http::Method;
+    use http::header::SEC_WEBSOCKET_VERSION;
+    use hyper::client::conn::http2::{self, SendRequest};
+    use hyper::ext::Protocol;
+    use hyper::upgrade::Upgraded;
     use test_case::test_case;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
     use crate::auth::LoginCode;
     use crate::test_server::{TestServer, UNFINISHED_BODY};
+    use crate::websocket::{self, WEBSOCKET};
 
     const HELD_CONNECTIONS: u32 = 2;
+    const PARTIAL_CONNECT_HEADERS: &[u8] = b"GET / HTTP/1.1\r\nHost: incomplete";
+    const CONNECT_TIMEOUT_RESPONSE: &[u8] = b"HTTP/1.1 408 Request Timeout\r\n";
+    const CONNECT_TEST_BUFFER: usize = 1024;
+    const CONNECT_TEST_PORT: u16 = 1;
+    const CONNECT_TEST_MARGIN: Duration = Duration::from_secs(1);
+    const H2_TEST_BUFFER: usize = 1024 * 1024;
+    const H2_PAGE_URL: &str = "http://localhost/";
+    const H2_SOCKET_URL: &str = "http://localhost/socket";
+    const H2_SOCKET_PATH: &str = "/socket";
+    const OVERSIZED_FIELD: &str = "x-oversized";
+    const WEBSOCKET_VERSION: &str = "13";
+    const SOCKETS_PER_CONNECTION: usize = 2;
+    const ECHOED: &str = "echoed";
+    const SOCKET_DROPPED: &str = "a socket ended while it held its connection open";
+    const SOCKET_OUTLIVED_STOP: &str = "a socket outlived the stop and the drain budget";
+    const STREAM_AFTER_GOAWAY: &str =
+        "a connection held by its sockets took a stream past its lifetime";
+
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
     const PAIR_ADDRESS: &str = "192.168.1.20:22837";
@@ -1324,6 +1510,185 @@ mod tests {
     const ADDRESS_FAMILY_UNSUPPORTED: i32 = 10047;
     #[cfg(unix)]
     const ADDRESS_FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
+
+    #[test_case(Ingress::Connect, true ; "connect_headers_expire")]
+    #[test_case(Ingress::Direct, false ; "direct_ingress_unchanged")]
+    #[tokio::test(start_paused = true)]
+    async fn connect_half_sent_headers_release_the_stream(ingress: Ingress, expires: bool) {
+        let (mut client, server) = tokio::io::duplex(CONNECT_TEST_BUFFER);
+        let task = tokio::spawn(serve_connection(
+            TokioIo::new(server),
+            Router::new(),
+            Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, CONNECT_TEST_PORT))),
+            Tailnet(false),
+            ingress,
+            SERVE_LIMITS.lifetime,
+            CancellationToken::new(),
+        ));
+        client.write_all(PARTIAL_CONNECT_HEADERS).await.unwrap();
+        tokio::task::yield_now().await;
+        time::advance(CONNECT_HEADER_TIMEOUT + CONNECT_TEST_MARGIN).await;
+        tokio::task::yield_now().await;
+        if expires {
+            time::timeout(CONNECT_TEST_MARGIN, task)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(response.is_empty() || response.starts_with(CONNECT_TIMEOUT_RESPONSE));
+        } else {
+            assert!(!task.is_finished());
+            task.abort();
+        }
+    }
+
+    /// Echoes what a socket on the connection says, until the page ends it.
+    async fn echo_socket(mut request: Request) -> Response {
+        let opening = match websocket::opening(&request) {
+            Ok(opening) => opening,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let (response, upgrading) = opening.accept(&mut request, None);
+        tokio::spawn(async move {
+            let Ok(socket) = upgrading.opened().await else {
+                return;
+            };
+            let mut socket = WebSocketStream::from_raw_socket(socket, Role::Server, None).await;
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_text() && socket.send(message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        response
+    }
+
+    /// One connection served as `ingress` for `lifetime`, and an HTTP/2
+    /// client on its other end.
+    async fn http2_to(
+        ingress: Ingress,
+        lifetime: Duration,
+        stop: &CancellationToken,
+    ) -> (SendRequest<Body>, JoinHandle<()>) {
+        let (client, server): (DuplexStream, DuplexStream) = tokio::io::duplex(H2_TEST_BUFFER);
+        let router = Router::new()
+            .route(H2_SOCKET_PATH, websocket::route(echo_socket))
+            .fallback(get(|| async { StatusCode::OK }));
+        let served = tokio::spawn(serve_connection(
+            TokioIo::new(server),
+            router,
+            Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, CONNECT_TEST_PORT))),
+            Tailnet(false),
+            ingress,
+            lifetime,
+            stop.clone(),
+        ));
+        let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        (sender, served)
+    }
+
+    fn page(oversized: bool) -> http::Request<Body> {
+        let mut page = http::Request::get(H2_PAGE_URL);
+        if oversized {
+            page = page.header(
+                OVERSIZED_FIELD,
+                "a".repeat(MAX_H2_HEADER_LIST_BYTES as usize),
+            );
+        }
+        page.body(Body::empty()).unwrap()
+    }
+
+    /// Plaintext listeners speak HTTP/1.1 only; the tunnel's TLS
+    /// connections speak HTTP/2 too, with bounded headers.
+    #[test_case(Ingress::Connect, false, true ; "connect_ingress")]
+    #[test_case(Ingress::Direct, false, false ; "direct_ingress")]
+    #[test_case(Ingress::Connect, true, false ; "headers_past_the_bound")]
+    #[tokio::test]
+    async fn http2_reaches_only_the_tunnels_connections(
+        ingress: Ingress,
+        oversized: bool,
+        answered: bool,
+    ) {
+        let stop = CancellationToken::new();
+        let (mut sender, _served) = http2_to(ingress, SERVE_LIMITS.lifetime, &stop).await;
+
+        let status = sender
+            .send_request(page(oversized))
+            .await
+            .map(|reply| reply.status());
+
+        assert_eq!(
+            status.is_ok_and(|status| status == StatusCode::OK),
+            answered
+        );
+    }
+
+    /// Opens a socket on the HTTP/2 connection `sender` holds, once the
+    /// server's settings allow it.
+    async fn open_socket(sender: &mut SendRequest<Body>) -> WebSocketStream<TokioIo<Upgraded>> {
+        sender.send_request(page(false)).await.unwrap();
+        let opening = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri(H2_SOCKET_URL)
+            .extension(Protocol::from_static(WEBSOCKET))
+            .header(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION)
+            .body(Body::empty())
+            .unwrap();
+        let opened = sender.send_request(opening).await.unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let upgraded = hyper::upgrade::on(opened).await.unwrap();
+        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None).await
+    }
+
+    /// An HTTP/2 connection carries its sockets, so they hold it open past
+    /// its lifetime, though it sends GOAWAY then and takes no new stream,
+    /// and a stop drops them with it once the drain budget passed.
+    #[test_case(false ; "past_the_lifetime")]
+    #[test_case(true ; "at_a_stop")]
+    #[tokio::test(start_paused = true)]
+    async fn http2_sockets_live_and_end_with_their_connection(stopped: bool) {
+        let stop = CancellationToken::new();
+        let (mut sender, served) = http2_to(Ingress::Connect, SHORT_LIFETIME, &stop).await;
+        let mut sockets = Vec::new();
+        for _ in 0..SOCKETS_PER_CONNECTION {
+            sockets.push(open_socket(&mut sender).await);
+        }
+
+        if stopped {
+            stop.cancel();
+            time::timeout(DRAIN_BUDGET + CONNECT_TEST_MARGIN, served)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            time::advance(SHORT_LIFETIME + DRAIN_BUDGET + CONNECT_TEST_MARGIN).await;
+            assert!(
+                sender.send_request(page(false)).await.is_err(),
+                "{STREAM_AFTER_GOAWAY}"
+            );
+            assert!(!served.is_finished(), "{SOCKET_DROPPED}");
+        }
+
+        for socket in &mut sockets {
+            let echoed = async {
+                socket.send(Message::text(ECHOED)).await.ok()?;
+                socket.next().await?.ok()
+            };
+            if stopped {
+                assert!(echoed.await.is_none(), "{SOCKET_OUTLIVED_STOP}");
+            } else {
+                assert_eq!(
+                    echoed.await,
+                    Some(Message::text(ECHOED)),
+                    "{SOCKET_DROPPED}"
+                );
+            }
+        }
+    }
 
     /// Whether IPv6 is off on this host: unsupported, or with no address to
     /// bind.
@@ -1616,7 +1981,7 @@ mod tests {
             assert_ne!(pair_code, own_code, "{SHARED_CODE}");
             assert_eq!(server.redeem(pair_code).status, StatusCode::OK);
             let code = LoginCode::try_from(pair_code.to_owned()).unwrap();
-            pair_lines(&code.pair_choices(&others))
+            pair_lines(&code.pair_choices(&others, None))
         };
         assert_eq!(pair.join("\n"), expected);
         assert_eq!(server.redeem(own_code).status, StatusCode::OK);

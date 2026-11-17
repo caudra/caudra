@@ -72,6 +72,8 @@ const INTERFACES = [
   { interface: "eth0", address: "[2001:db8::7]:4610" },
 ]
 const LINK_COMMAND = '[data-testid="link-command"]'
+const CONNECT_URL = "wss://device.example.test/api/link#v=1&id=a&secret=s&hub=h&via=connect"
+const CONNECT_QR = { size: 21, path: "M2 2h3v1h-3z" }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -87,7 +89,7 @@ afterEach(() => {
 
 /** A hub that pairs `nodes`, mints invitations that live five minutes, and
  * records what each request asked; with `unavailable` it links nothing. */
-function fakeHub(nodes: LinkedNode[], unavailable: string | null = null) {
+function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, connect = false) {
   const paired = new Map(nodes.map((node) => [node.id, node]))
   const asked: { method: string; path: string; body?: unknown }[] = []
   const fetch = async (path: string, init?: RequestInit) => {
@@ -104,9 +106,9 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null) {
     }
     if (path === INVITATIONS_PATH && method === "POST") {
       const invitation: Invitation = {
-        urls: INVITATION_URLS,
+        urls: connect ? [...INVITATION_URLS, CONNECT_URL] : INVITATION_URLS,
         interfaces: INTERFACES,
-        qr_codes: QR_PATHS.map((path) => ({ size: 21, path })),
+        qr_codes: [...QR_PATHS.map((path) => ({ size: 21, path })), ...(connect ? [CONNECT_QR] : [])],
         expires_at: Date.now() + LIFETIME_MS,
       }
       return Response.json(invitation)
@@ -377,4 +379,21 @@ test("the pair dialog shows why the hub refused to mint", async () => {
   await openPairDialog()
 
   expect(document.querySelector('[data-testid="pair-error"]')?.textContent).toBe(REASON)
+})
+
+test("a connect URL without an interface entry becomes the first choice with its own QR", async () => {
+  const store = hubStore(fakeHub([], null, true).fetch)
+  mount(store, <PairDialog />)
+  await openPairDialog()
+  expect(document.querySelector('[data-testid="pair-interface"] option')?.textContent).toBe("caudra connect · device.example.test")
+  expect(shownCommand()).toEqual({ command: linkCommand(CONNECT_URL), qr: CONNECT_QR.path })
+
+  const select = document.querySelector('[data-testid="pair-interface"]') as HTMLSelectElement
+  const setValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!
+  act(() => {
+    setValue.call(select, "1")
+    select.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+  expect(shownCommand()).toEqual({ command: linkCommand(INVITATION_URLS[0]!), qr: QR_PATHS[0] })
+  expect(JSON.parse(localStorage.getItem(PAIR_INTERFACE_KEY)!)).toEqual(INTERFACES[0])
 })

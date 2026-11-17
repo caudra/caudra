@@ -1,8 +1,10 @@
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use flate2::{Compression, GzBuilder};
 
 #[path = "src/stamp.rs"]
 mod stamp;
@@ -19,6 +21,26 @@ const INDEX: &str = "index.html";
 const DIST_ENV: &str = "CAUDRA_WEB_UI_DIST";
 /// The directory `src/assets.rs` embeds.
 const EMBED_ENV: &str = "CAUDRA_WEB_UI_EMBED";
+const EMBED_DIR: &str = "web-ui";
+const OUT_DIR_ENV: &str = "OUT_DIR";
+const NO_OUT_DIR: &str = "OUT_DIR is not set";
+/// The suffix `src/assets.rs` looks for after an asset's own name.
+const GZIP_SUFFIX: &str = ".gz";
+const MIN_GZIP_BYTES: usize = 1024;
+const MIN_GZIP_SAVING_DIVISOR: usize = 10;
+const COMPRESSIBLE: [&str; 11] = [
+    "html",
+    "js",
+    "mjs",
+    "css",
+    "json",
+    "webmanifest",
+    "svg",
+    "wasm",
+    "map",
+    "txt",
+    "xml",
+];
 const BUN: &str = "bun";
 /// Pins the sources as the only build input, whatever bun's `.env` default.
 const NO_ENV_FILE: &str = "--no-env-file";
@@ -33,8 +55,9 @@ const NO_BUN: &str = "the web-ui feature builds the web UI with bun, which is no
     or build without --features web-ui";
 
 fn main() -> ExitCode {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=src/stamp.rs");
     if env::var_os("CARGO_FEATURE_WEB_UI").is_none() {
-        println!("cargo::rerun-if-changed=build.rs");
         return ExitCode::SUCCESS;
     }
     let web = Path::new(WEB_DIR);
@@ -46,7 +69,11 @@ fn main() -> ExitCode {
         Some(dist) => prebuilt(web, PathBuf::from(dist)),
         None => built(web),
     };
-    match embedded {
+    match embedded.and_then(|dist| {
+        let output = PathBuf::from(env::var_os(OUT_DIR_ENV).ok_or(NO_OUT_DIR)?).join(EMBED_DIR);
+        embed(&dist, &output).map_err(|error| format!("embedding {}: {error}", dist.display()))?;
+        Ok(output)
+    }) {
         Ok(dist) => {
             println!("cargo::rustc-env={EMBED_ENV}={}", dist.display());
             ExitCode::SUCCESS
@@ -56,6 +83,79 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn embed(source: &Path, output: &Path) -> io::Result<()> {
+    fs::create_dir_all(output)?;
+    let mut entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    let mut retained = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = entry.path();
+        let mut name = entry.file_name();
+        if entry.file_type()?.is_dir() {
+            embed(&path, &output.join(&name))?;
+        } else {
+            let raw = fs::read(&path)?;
+            let compressed = compress(&path, &raw)?;
+            let bytes = if let Some(ref gzip) = compressed {
+                name.push(GZIP_SUFFIX);
+                if source.join(&name).exists() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!(
+                            "compressed asset conflicts with {}",
+                            source.join(&name).display()
+                        ),
+                    ));
+                }
+                gzip.as_slice()
+            } else {
+                raw.as_slice()
+            };
+            let destination = output.join(&name);
+            match fs::read(&destination) {
+                Ok(existing) if existing == bytes => {}
+                Ok(_) => fs::write(&destination, bytes)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    fs::write(&destination, bytes)?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        retained.push(name);
+    }
+    for entry in fs::read_dir(output)? {
+        let entry = entry?;
+        if !retained.contains(&entry.file_name()) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compress(path: &Path, bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if bytes.len() < MIN_GZIP_BYTES
+        || path
+            .file_name()
+            .is_some_and(|name| name == INDEX || name == STAMP_FILE)
+        || !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| COMPRESSIBLE.contains(&extension))
+    {
+        return Ok(None);
+    }
+    let mut encoder = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::best());
+    encoder.write_all(bytes)?;
+    let gzip = encoder.finish()?;
+    Ok((gzip.len() <= bytes.len() - bytes.len().div_ceil(MIN_GZIP_SAVING_DIVISOR)).then_some(gzip))
 }
 
 /// A dist built elsewhere, embedded only when its stamp names these sources,

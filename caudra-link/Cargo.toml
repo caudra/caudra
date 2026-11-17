@@ -18,6 +18,8 @@ bytes = { workspace = true }
 caudra-storage = { workspace = true }
 futures = { workspace = true }
 ring = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 snow = { workspace = true }
@@ -30,6 +32,8 @@ yamux = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "test-util"] }
+tokio-rustls = { workspace = true }

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
+use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     LinkHub, LinkingUnavailable, LiveNodePolicy, PAUSED, PolicyAdmission, RoutingRefusal, Selection,
@@ -43,6 +44,7 @@ use crate::terminal::{
     self, TERMINAL_CONNECT_PATH, TERMINAL_OPEN_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH,
     TERMINALS_PATH, Terminals,
 };
+use crate::websocket;
 use crate::workbench::{self, Diffs};
 use crate::{browser, media};
 
@@ -317,26 +319,18 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     let credentialed = Router::new()
+        .merge(compressed_reads(serving(
+            LinkService::Workbench,
+            workbench::reads(),
+        )))
         .merge(serving(LinkService::Workbench, workbench::routes()))
         .merge(serving(LinkService::Browser, browser::routes()))
-        .route(SEARCH_PATH, get(sessions::search))
-        .route(HELD_PATH, get(sessions::held))
-        .route(PROJECTS_PATH, get(sessions::projects))
-        .route(
-            projects::PROJECTS_PATH,
-            get(projects::list).post(projects::add),
-        )
-        .route(
-            PROJECT_WORKTREES_PATH,
-            get(projects::worktrees).post(projects::create),
-        )
-        .route(projects::FOLDERS_PATH, get(projects::folders))
+        .route(projects::PROJECTS_PATH, post(projects::add))
+        .route(PROJECT_WORKTREES_PATH, post(projects::create))
         .route(projects::CLONE_PATH, post(projects::clone))
         .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))
         .route(PROJECT_PATH, delete(projects::remove_project))
         .route(WORKTREE_PATH, delete(projects::remove))
-        .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
-        .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
         .route(
             SESSION_PATH,
             get(projects::session_directory).patch(sessions::arrange),
@@ -353,7 +347,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Browser, browser::socket_routes()))
         .merge(serving(
             LinkService::Terminal,
-            Router::new().route(TERMINAL_CONNECT_PATH, get(terminal::connect)),
+            Router::new().route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect)),
         ))
         .merge(credentialed)
         .route_layer(middleware::from_fn(require_admitted_origin));
@@ -392,6 +386,24 @@ fn services(state: Arc<NodeState>) -> Router {
             }
         }))
         .with_state(state)
+}
+
+/// The node's large reads, [`compressed`]: session lists and search,
+/// projects and worktrees, and `workbench`'s reads. Each is user content
+/// and carries no secret the server issues. Tickets, terminals, the
+/// browser, media, raw file bytes and every change stay out.
+fn compressed_reads(workbench: Router<Arc<NodeState>>) -> Router<Arc<NodeState>> {
+    compressed(
+        workbench
+            .route(SEARCH_PATH, get(sessions::search))
+            .route(HELD_PATH, get(sessions::held))
+            .route(PROJECTS_PATH, get(sessions::projects))
+            .route(projects::PROJECTS_PATH, get(projects::list))
+            .route(PROJECT_WORKTREES_PATH, get(projects::worktrees))
+            .route(projects::FOLDERS_PATH, get(projects::folders))
+            .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
+            .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree)),
+    )
 }
 
 /// Runs `request` when the node serves `service`, else refuses it, naming

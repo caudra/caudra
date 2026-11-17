@@ -33,15 +33,15 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
-    Counter, Hello, Holder, Inventory, InventorySession, Message, Policy, ProcessKind,
-    StatusActivity, StatusSubagent,
+    ADDRESSES_FEATURE, Counter, Hello, Holder, Inventory, InventorySession, Message, Policy,
+    ProcessKind, StatusActivity, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
-    Acceptor, ChannelKind, CloseCode, Driver, HubAuthenticator, Invitation, Link, LinkError,
-    LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
+    Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
+    Invitation, Link, LinkError, LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -50,15 +50,16 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
 use crate::events::{HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
+use crate::interfaces::is_tailscale;
 use crate::node::{Node, NodeLookup};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
@@ -79,7 +80,7 @@ pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
 };
-pub(crate) use linked::HUB_HEADER_PREFIX;
+pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
 pub(crate) use policy::PAUSED;
@@ -247,6 +248,7 @@ pub(crate) struct LinkHub {
     acceptor: Acceptor<Trust>,
     pairing: Arc<Pairing>,
     hello: Hello,
+    addresses: watch::Sender<Vec<HubAddress>>,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
     /// Each node that linked, unlinked, or was revoked since the server
@@ -291,6 +293,7 @@ impl LinkHub {
             acceptor: Acceptor::new(identity, Trust(Arc::clone(&pairing))),
             pairing,
             hello: hello(&public, random_id()?, ProcessKind::Server),
+            addresses: watch::channel(Vec::new()).0,
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
             presences: Mutex::default(),
@@ -309,9 +312,13 @@ impl LinkHub {
     /// Mints an invitation that pairs one node, once, within five minutes,
     /// with a URL for each of `addresses` the node may dial.
     pub(crate) async fn invite(&self, addresses: &[Url]) -> Result<NodeInvitation, LinkError> {
+        self.set_addresses(addresses)?;
+        let addresses = self.addresses.borrow().clone();
         let first = addresses.first().ok_or(LinkError::Invitation)?;
-        let invitation =
-            Invitation::generate(first.clone(), self.acceptor.identity().fingerprint())?;
+        let invitation = Invitation::generate(
+            Url::parse(&first.url).map_err(|_| LinkError::Invitation)?,
+            self.acceptor.identity().fingerprint(),
+        )?;
         self.pairing
             .invitations
             .lock()
@@ -324,7 +331,12 @@ impl LinkHub {
         let urls = addresses
             .iter()
             .map(|address| {
-                Invitation::parse(&format!("{address}{FRAGMENT}{fragment}"))
+                let via = if address.kind == AddressKind::Connect {
+                    "&via=connect"
+                } else {
+                    ""
+                };
+                Invitation::parse(&format!("{}{FRAGMENT}{fragment}{via}", address.url))
                     .map(|invitation| invitation.pairing_url())
             })
             .collect::<Result<_, _>>()?;
@@ -332,6 +344,65 @@ impl LinkHub {
             urls,
             expires_at: now_ms() + duration_ms(INVITATION_TTL),
         })
+    }
+
+    pub(crate) fn set_addresses(&self, addresses: &[Url]) -> Result<(), LinkError> {
+        let direct = addresses
+            .iter()
+            .map(|url| {
+                let kind = match url.host() {
+                    Some(Host::Ipv4(ip)) if is_tailscale(ip.into()) => AddressKind::Tailnet,
+                    Some(Host::Ipv6(ip)) if is_tailscale(ip.into()) => AddressKind::Tailnet,
+                    _ => AddressKind::Direct,
+                };
+                HubAddress::new(url.clone(), kind)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.addresses.send_if_modified(|current| {
+            let mut next = direct;
+            next.extend(
+                current
+                    .iter()
+                    .filter(|address| address.kind == AddressKind::Connect)
+                    .cloned(),
+            );
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+        Ok(())
+    }
+
+    pub(crate) fn set_connect_address(&self, address: Option<Url>) -> Result<(), LinkError> {
+        let connect = address
+            .map(|url| HubAddress::new(url, AddressKind::Connect))
+            .transpose()?;
+        self.addresses.send_if_modified(|current| {
+            let mut next: Vec<_> = current
+                .iter()
+                .filter(|address| address.kind != AddressKind::Connect)
+                .cloned()
+                .collect();
+            next.extend(connect);
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+        Ok(())
+    }
+
+    /// The connect address linked nodes are told of, if any.
+    #[cfg(test)]
+    pub(crate) fn connect_address(&self) -> Option<String> {
+        self.addresses
+            .borrow()
+            .iter()
+            .find(|address| address.kind == AddressKind::Connect)
+            .map(|address| address.url.clone())
     }
 
     pub(crate) async fn accept(&self, frames: Frames) -> Result<Session, LinkError> {
@@ -375,7 +446,9 @@ impl LinkHub {
             NodeKind::Remote
         };
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut addresses = self.addresses.subscribe();
         let options = LinkOptions {
+            addresses: advertised_addresses(&addresses.borrow_and_update(), kind),
             hello: self.hello.clone(),
             link_epoch: Counter(epoch),
             authorize: Arc::new(relay::native_only),
@@ -396,6 +469,16 @@ impl LinkHub {
                     tokio::select! {
                         () = self.listen(&id, &instance, &link) => {}
                         () = self.open_channels(&id, kind, &instance, &link) => {}
+                        () = async {
+                            loop {
+                                if addresses.changed().await.is_err() { return; }
+                                let message = Message::Addresses { addresses: advertised_addresses(&addresses.borrow_and_update(), kind) };
+                                if let Err(error) = link.link.control().send(message) {
+                                    link.close(error.close_code());
+                                    return;
+                                }
+                            }
+                        }, if negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
                     }
                 }
                 Some(instance)
@@ -926,6 +1009,24 @@ impl LinkHub {
     }
 }
 
+fn advertised_addresses(addresses: &[HubAddress], kind: NodeKind) -> Vec<HubAddress> {
+    addresses
+        .iter()
+        .filter(|address| {
+            kind == NodeKind::Local
+                || Url::parse(&address.url).is_ok_and(|url| match url.host() {
+                    Some(Host::Ipv4(ip)) => !ip.is_loopback(),
+                    Some(Host::Ipv6(ip)) => {
+                        !ip.is_loopback() && !ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+                    }
+                    Some(Host::Domain(host)) => !host.eq_ignore_ascii_case("localhost"),
+                    None => false,
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 /// A paired node as listed, and as it is linked now if it is.
 fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
     let label = record.label().to_owned();
@@ -996,7 +1097,10 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         app_version: VERSION.to_owned(),
         link_versions: BTreeSet::from([WIRE_VERSION]),
         native_version: Some(NATIVE_PROTOCOL_VERSION),
-        features: BTreeSet::from([ChannelKind::Native.as_str().to_owned()]),
+        features: BTreeSet::from([
+            ChannelKind::Native.as_str().to_owned(),
+            ADDRESSES_FEATURE.to_owned(),
+        ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,

@@ -7,6 +7,7 @@ import { Markdown } from "@/chat/markdown"
 import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { mathDelimiters } from "@/chat/math-syntax"
 import { thoughtHeader } from "@/chat/reasoning-summary"
+import { ConversationRunning } from "@/chat/streaming"
 import { LIVE_REASONING, Thinking } from "@/chat/thinking"
 import { FOLLOWING, PAUSED, RESUME } from "@/chat/tools/window"
 import { TranscriptContext, fixedTranscript } from "@/chat/transcript"
@@ -125,9 +126,7 @@ describe("thinking summary", () => {
     const draw = (text: string) => {
       const item: MessageItem = { type: "message", key: "thought", role: "thought", text }
       const session = sessionOf([item])
-      const owner = session.turns.owner[item.key]!
-      session.turns = { ...session.turns, byId: { ...session.turns.byId, [owner]: { ...session.turns.byId[owner]!, state: "running" } } }
-      act(() => root!.render(<div onWheel={() => pageWheels++}><TranscriptContext value={fixedTranscript(session)}><Thinking item={item} /></TranscriptContext></div>))
+      act(() => root!.render(<div onWheel={() => pageWheels++}><TranscriptContext value={fixedTranscript(session)}><ConversationRunning value><Thinking item={item} /></ConversationRunning></TranscriptContext></div>))
     }
     draw("# Inspecting cancellation\nEarlier reasoning.\nNewest reasoning.")
     act(() => host.querySelector<HTMLButtonElement>("button")!.click())

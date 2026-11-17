@@ -161,7 +161,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   const openPromptImage = async () => {
     await revealEarlier(page, promptImage)
     await promptImage.scrollIntoViewIfNeeded()
-    await expect(promptImage.locator("canvas")).toBeVisible()
+    await expect(promptImage.locator("img")).toBeVisible()
     await expect(promptImage.locator(".media-placeholder")).toHaveCount(0)
     await promptImage.click()
   }
@@ -452,10 +452,10 @@ test("timeline images load once they come within the margin of the visible timel
         }
         const offset = () => list.getBoundingClientRect().top - image.getBoundingClientRect().bottom
         list.scrollTop -= offset() - gap
-        const canvas = image.querySelector("canvas") !== null
-        return { offset: Math.round(offset()), loaded: canvas && !image.querySelector(".media-placeholder"), canvas }
+        const shown = image.querySelector("img") !== null
+        return { offset: Math.round(offset()), loaded: shown && !image.querySelector(".media-placeholder"), shown }
       }, { gap, label: ATTACHED_IMAGE })
-      expect(placed).toEqual({ offset: gap, loaded: true, canvas: true })
+      expect(placed).toEqual({ offset: gap, loaded: true, shown: true })
     }).toPass()
 
   await addFiller(FILLER_ROWS)
@@ -466,7 +466,7 @@ test("timeline images load once they come within the margin of the visible timel
 
   await expect(async () => {
     await timeline.evaluate((list) => { list.scrollTop = 0 })
-    await expect(image.locator("canvas")).toBeVisible({ timeout: 1_000 })
+    await expect(image.locator("img")).toBeVisible({ timeout: 1_000 })
   }).toPass()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-near.png`) })
 })

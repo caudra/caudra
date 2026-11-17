@@ -30,6 +30,7 @@
         "headless",
         "acp",
         "serve",
+        "connect",
         "integrations"
       ]
     },

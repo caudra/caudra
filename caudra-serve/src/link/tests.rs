@@ -1,9 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{self, Command};
+use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -13,15 +15,17 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_link::control::{
-    Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
+    ADDRESSES_FEATURE, Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::transport::{Frames, WebSocketTransport};
+use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
-    CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions, NodeIdentity, Session,
+    AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
+    LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
+use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
 };
@@ -38,6 +42,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use test_case::test_case;
+#[cfg(unix)]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
@@ -88,6 +94,12 @@ use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSess
 
 const INTEL_SOURCE: &str = "intel.rs";
 const INTEL_TEXT: &str = "fn linked_symbol() {}\n";
+const CONNECT_ADDRESS: &str = "wss://hub.example/api/link";
+const DIRECT_ADDRESS: &str = "ws://192.168.1.2/api/link";
+const TAILNET_ADDRESS: &str = "ws://100.64.0.1/api/link";
+const TAILNET_V6_ADDRESS: &str = "ws://[fd7a:115c:a1e0::1]/api/link";
+const NO_ADDRESS_UPDATE: &str = "the hub did not send its changed addresses";
+const LOOPBACK_ADDRESS: &str = "ws://127.0.0.1/api/link";
 
 /// Long enough for a link to open or close and its node to be told, so a
 /// hub that never tells fails the test instead of hanging it.
@@ -496,6 +508,7 @@ impl TestNode {
     fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
         let options = LinkOptions {
+            addresses: Vec::new(),
             hello: Hello {
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
@@ -531,7 +544,7 @@ impl TestNode {
             node_key: node_id(self.identity.public()),
         };
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -597,7 +610,11 @@ impl Linked {
     }
 
     fn start_with(node: TestNode) -> Self {
-        let rig = Rig::start();
+        Self::around(Rig::start(), node)
+    }
+
+    /// `node` paired and linked with the hub `rig` drives.
+    fn around(rig: Rig, node: TestNode) -> Self {
         let open = node.pair(&rig.invite()).unwrap();
         let id = node.id();
         rig.until_online(&id, true);
@@ -611,6 +628,29 @@ impl Linked {
 
     fn path(&self, path: &str) -> String {
         format!("{NODES_PREFIX}{}{path}", self.id)
+    }
+
+    /// Opens a terminal on the node that echoes what is typed, and answers
+    /// the hub's path to its socket and a fresh ticket for it.
+    #[cfg(unix)]
+    fn echoing_terminal(&self) -> (String, String) {
+        let opened = self.rig.send(
+            Method::POST,
+            &self.path(TERMINALS_PATH),
+            Some(json!({ "cwd": self.node.root(), "command": ECHOES_INPUT })),
+        );
+        assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+        let terminal: Value = serde_json::from_str(&opened.body).unwrap();
+        let at = |template: &str| {
+            self.path(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()))
+        };
+        let ticket = self.rig.send(Method::POST, &at(TERMINAL_TICKET_PATH), None);
+        assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+        let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+        (
+            at(TERMINAL_CONNECT_PATH),
+            ticket[TICKET_FIELD].as_str().unwrap().to_owned(),
+        )
     }
 
     /// Adds a git repository with [`FILE`] in it as a project of the node,
@@ -1014,54 +1054,43 @@ fn paired_node_reads_and_writes_files_through_the_hub() {
 #[test]
 fn paired_node_terminal_streams_over_its_ticketed_socket() {
     let linked = Linked::start(Arc::default());
-    let opened = linked.rig.send(
-        Method::POST,
-        &linked.path(TERMINALS_PATH),
-        Some(json!({ "cwd": linked.node.root(), "command": ECHOES_INPUT })),
-    );
-    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
-    let terminal: Value = serde_json::from_str(&opened.body).unwrap();
-    let at = |template: &str| {
-        linked.path(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()))
-    };
-    let ticket = linked
-        .rig
-        .send(Method::POST, &at(TERMINAL_TICKET_PATH), None);
-    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
-    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+    let (path, ticket) = linked.echoing_terminal();
 
     let mut socket = linked.rig.open_socket(
-        &at(TERMINAL_CONNECT_PATH),
-        &format!(
-            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
-            ticket[TICKET_FIELD].as_str().unwrap()
-        ),
+        &path,
+        &format!("{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
     );
-    let typed = format!("{TYPED}{ENTER}").into_bytes();
-    let echoed = linked.rig.hub.block_on(async {
-        let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0, RAW_MODE);
-        socket.send(Message::binary(hello)).await.unwrap();
-        socket
-            .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
-            .await
-            .unwrap();
-        let mut output = Vec::new();
-        time::timeout(WAIT, async {
-            while !String::from_utf8_lossy(&output).contains(TYPED) {
-                match socket.next().await {
-                    Some(Ok(Message::Binary(frame))) if frame[0] == OUTPUT_TAG => {
-                        output.extend_from_slice(&frame[1..]);
-                    }
-                    Some(Ok(_)) => {}
-                    None | Some(Err(_)) => return false,
-                }
-            }
-            true
-        })
-        .await
-    });
+    let echoed = linked.rig.hub.block_on(echoes(&mut socket));
 
-    assert_eq!(echoed.ok(), Some(true), "{NEVER_ECHOED}");
+    assert!(echoed, "{NEVER_ECHOED}");
+}
+
+/// Types into a terminal's socket, and answers whether the terminal echoed
+/// it within [`WAIT`].
+#[cfg(unix)]
+async fn echoes<S: AsyncRead + AsyncWrite + Unpin>(socket: &mut WebSocketStream<S>) -> bool {
+    let typed = format!("{TYPED}{ENTER}").into_bytes();
+    let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0, RAW_MODE);
+    socket.send(Message::binary(hello)).await.unwrap();
+    socket
+        .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    time::timeout(WAIT, async {
+        while !String::from_utf8_lossy(&output).contains(TYPED) {
+            match socket.next().await {
+                Some(Ok(Message::Binary(frame))) if frame[0] == OUTPUT_TAG => {
+                    output.extend_from_slice(&frame[1..]);
+                }
+                Some(Ok(_)) => {}
+                None | Some(Err(_)) => return false,
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[test]
@@ -1598,8 +1627,133 @@ fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
 
 /// A hub's link side alone, with its key and paired nodes in `state`, on
 /// the runtime of the test that opens it.
-fn link_hub(state: &Path) -> LinkHub {
+pub(super) fn link_hub(state: &Path) -> LinkHub {
     link_hub_until(state, CancellationToken::new())
+}
+
+#[test_case(LOOPBACK_ADDRESS, NodeKind::Remote, false ; "remote_ipv4")]
+#[test_case("ws://[::1]/api/link", NodeKind::Remote, false ; "remote_ipv6")]
+#[test_case("ws://[::ffff:127.0.0.1]/api/link", NodeKind::Remote, false ; "remote_mapped_ipv4")]
+#[test_case("ws://localhost/api/link", NodeKind::Remote, false ; "remote_localhost")]
+#[test_case(LOOPBACK_ADDRESS, NodeKind::Local, true ; "local_node")]
+#[test_case(DIRECT_ADDRESS, NodeKind::Remote, true ; "remote_lan")]
+fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, advertised: bool) {
+    let address = HubAddress::new(Url::parse(url).unwrap(), AddressKind::Direct).unwrap();
+    let addresses = super::advertised_addresses(&[address], kind);
+    assert_eq!(!addresses.is_empty(), advertised);
+}
+
+#[test_case(true; "feature_advertised")]
+#[test_case(false; "old_node")]
+#[tokio::test]
+async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(state.path()));
+    let node_state = private_dir();
+    let identity = NodeIdentity::generate().unwrap();
+    let pins = HubTrust::open(node_state.path()).unwrap();
+    let direct = Url::parse(DIRECT_ADDRESS).unwrap();
+    let invited = hub.invite(&[direct]).await.unwrap();
+    let invitation = Invitation::parse(&invited.urls[0]).unwrap();
+    let (node_frames, hub_frames) = memory_pair();
+    let (node_session, hub_session) = futures_util::try_join!(
+        Session::pair(node_frames, &identity, &invitation, &pins, now_ms()),
+        hub.accept(hub_frames),
+    )
+    .unwrap();
+    hub.set_addresses(&[
+        Url::parse(DIRECT_ADDRESS).unwrap(),
+        Url::parse(LOOPBACK_ADDRESS).unwrap(),
+    ])
+    .unwrap();
+    let mut greeting = hello(
+        identity.public(),
+        random_id().unwrap(),
+        ProcessKind::Headless,
+    );
+    if !supports {
+        greeting.features.remove(ADDRESSES_FEATURE);
+    }
+    let (link, driver) = Link::start(
+        node_session,
+        LinkOptions {
+            hello: greeting,
+            addresses: Vec::new(),
+            link_epoch: Counter(FIRST_EPOCH),
+            authorize: Arc::new(|_| Ok(())),
+        },
+    )
+    .unwrap();
+    let driven = tokio::spawn(driver);
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+    let initial = link.ready().await.unwrap();
+    hub.changed().await;
+    time::pause();
+    assert_eq!(
+        initial.selected.addresses,
+        vec![HubAddress {
+            url: DIRECT_ADDRESS.into(),
+            kind: AddressKind::Direct
+        }]
+    );
+    hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
+        .unwrap();
+    let mut control = link.control();
+    let changed = time::timeout(WAIT, control.recv()).await;
+    if supports {
+        let message = changed.expect(NO_ADDRESS_UPDATE).unwrap();
+        assert_eq!(
+            message,
+            ControlMessage::Addresses {
+                addresses: super::advertised_addresses(&hub.addresses.borrow(), NodeKind::Remote)
+            }
+        );
+        hub.set_connect_address(None).unwrap();
+        assert_eq!(
+            time::timeout(WAIT, control.recv())
+                .await
+                .expect(NO_ADDRESS_UPDATE)
+                .unwrap(),
+            ControlMessage::Addresses {
+                addresses: initial.selected.addresses
+            }
+        );
+    } else {
+        assert!(changed.is_err());
+    }
+    link.close(CloseCode::Normal);
+    driven.abort();
+    serving.abort();
+}
+
+#[test_case(() ; "advertised_addresses")]
+#[tokio::test]
+async fn invitation_includes_connect_and_classifies_tailnet(_: ()) {
+    let state = private_dir();
+    let hub = link_hub(state.path());
+    hub.set_connect_address(Some(Url::parse(CONNECT_ADDRESS).unwrap()))
+        .unwrap();
+    let direct: Vec<_> = [DIRECT_ADDRESS, TAILNET_ADDRESS, TAILNET_V6_ADDRESS]
+        .into_iter()
+        .map(|url| Url::parse(url).unwrap())
+        .collect();
+    let invitation = hub.invite(&direct).await.unwrap();
+    let connect = Invitation::parse(invitation.urls.last().unwrap()).unwrap();
+    assert_eq!(connect.kind(), &AddressKind::Connect);
+    assert_eq!(connect.dial_address().as_str(), CONNECT_ADDRESS);
+    assert_eq!(
+        hub.addresses
+            .borrow()
+            .iter()
+            .map(|address| address.kind.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            AddressKind::Direct,
+            AddressKind::Tailnet,
+            AddressKind::Tailnet,
+            AddressKind::Connect
+        ]
+    );
 }
 
 /// [`link_hub`], stopped by `stop`.
@@ -1770,11 +1924,85 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
     assert!(kept.authorize(now_ms()).is_ok(), "{PIN_LOST}");
 }
 
+mod connect;
 mod directory;
 mod headless;
 mod native;
 mod relay;
 mod stalled_disk;
+
+#[test_case(4, false ; "post_handshake_load_retries_io")]
+#[test_case(5, false ; "post_handshake_save_retries_io")]
+#[test_case(4, true ; "post_handshake_load_stops_on_corruption")]
+#[test_case(5, true ; "post_handshake_save_stops_on_corruption")]
+#[tokio::test(start_paused = true)]
+async fn post_handshake_pin_errors_retry_unless_storage_refuses(fail_at: usize, corrupt: bool) {
+    let (hub_state, node_state) = (private_dir(), private_dir());
+    let hub = link_hub(hub_state.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ANY_PORT))
+        .await
+        .unwrap();
+    let address = Url::parse(&format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let invitation =
+        Invitation::parse(&hub.invite(slice::from_ref(&address)).await.unwrap().urls[0]).unwrap();
+    let store = LinkStore::open(node_state.path()).unwrap();
+    let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
+        hub.accept(accepted(&listener).await).await
+    });
+    paired.unwrap();
+    let mut pin = pin.unwrap();
+    pin.addresses = vec![HubAddress::new(address, AddressKind::Direct).unwrap()];
+    pin.url = DIRECT_ADDRESS.into();
+    store.save_pin(&pin).await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    assert!(
+        store
+            .stall()
+            .set(Box::new(move || {
+                let count = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == fail_at {
+                    return Err(if corrupt {
+                        LinkError::CorruptStore("link/hubs.json")
+                    } else {
+                        LinkError::Storage(PrivateFileError::Io(ErrorKind::Interrupted))
+                    });
+                }
+                Ok(())
+            }))
+            .is_ok()
+    );
+    let stop = CancellationToken::new();
+    let dialer = dialer(store, node_state.path(), stop.clone());
+    let mut linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
+        id: pin.id,
+        label: pin.label,
+    }));
+    if corrupt {
+        let (ended, accepted) = futures_util::join!(&mut linking, async {
+            hub.accept(accepted(&listener).await).await
+        });
+        accepted.unwrap();
+        assert!(matches!(ended.unwrap(), Err(LinkError::CorruptStore(_))));
+        return;
+    }
+    let answer = async {
+        for _ in 0..2 {
+            hub.accept(accepted(&listener).await).await.unwrap();
+        }
+    };
+    tokio::select! {
+        () = answer => {},
+        ended = &mut linking => panic!("{NEVER_DIALED_AGAIN}: {ended:?}"),
+    }
+    assert!(calls.load(Ordering::SeqCst) > fail_at);
+    stop.cancel();
+    assert_eq!(linking.await.unwrap().unwrap(), HubEnd::Stopped);
+}
 
 #[cfg(unix)]
 mod over_the_socket {

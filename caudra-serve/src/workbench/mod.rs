@@ -34,6 +34,7 @@ use crate::node::NodeState;
 use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
 use crate::terminal::TERMINALS_OFF;
+use crate::websocket;
 
 #[cfg(test)]
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
@@ -237,7 +238,12 @@ async fn run<T: Send + 'static>(
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
-pub(crate) fn routes() -> Router<Arc<NodeState>> {
+/// What the workbench reads of a worktree: its tree, git state, diffs,
+/// previews and code intelligence. Each is user content and carries no
+/// secret the server issues, so the node gzips them under the rule of
+/// [`compressed`](crate::compression::compressed). Tickets, file and blob
+/// bytes, and every change stay in [`routes`].
+pub(crate) fn reads() -> Router<Arc<NodeState>> {
     Router::new()
         .route(OVERVIEW_PATH, get(overview::overview))
         .route("/worktrees/{id}/intel/status", get(intel::status))
@@ -250,14 +256,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/intel/completion", get(intel::query))
         .route("/worktrees/{id}/caudra", get(caudra::mounts))
         .route("/worktrees/{id}/tree", get(files::tree))
-        .route("/worktrees/{id}/read", get(files::read))
-        .route("/worktrees/{id}/write", post(files::write))
-        .route("/worktrees/{id}/create", post(files::create))
-        .route("/worktrees/{id}/rename", post(files::rename))
-        .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/quick-open", get(files::quick_open))
         .route("/worktrees/{id}/replace/preview", post(replace::preview))
-        .route("/worktrees/{id}/replace/apply", post(replace::apply))
         .route("/worktrees/{id}/git/status", get(git::status))
         .route("/worktrees/{id}/git/graph", get(git::graph))
         .route("/worktrees/{id}/git/origins", get(git::origins))
@@ -308,23 +308,32 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
-        .route("/worktrees/{id}/git/blob", get(git::blob))
         .route("/worktrees/{id}/git/range", get(git::range))
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
+        .route("/worktrees/{id}/git/commit", get(git::commit_detail))
+        .route(TEMPLATES_PATH, get(git::templates))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+}
+
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
+    Router::new()
+        .route("/worktrees/{id}/git/commit", post(git::commit))
+        .route("/worktrees/{id}/read", get(files::read))
+        .route("/worktrees/{id}/write", post(files::write))
+        .route("/worktrees/{id}/create", post(files::create))
+        .route("/worktrees/{id}/rename", post(files::rename))
+        .route("/worktrees/{id}/delete", post(files::delete))
+        .route("/worktrees/{id}/replace/apply", post(replace::apply))
+        .route("/worktrees/{id}/git/blob", get(git::blob))
         .route("/worktrees/{id}/git/resolve", post(conflict::resolve))
         .route("/worktrees/{id}/git/stage", post(git::stage))
         .route("/worktrees/{id}/git/unstage", post(git::unstage))
         .route("/worktrees/{id}/git/discard", post(git::discard))
         .route("/worktrees/{id}/git/hunk", post(git::hunk))
-        .route(
-            "/worktrees/{id}/git/commit",
-            get(git::commit_detail).post(git::commit),
-        )
         .route("/worktrees/{id}/git/undo-commit", post(git::undo_commit))
         .route("/worktrees/{id}/git/fetch", post(git::fetch))
         .route("/worktrees/{id}/git/push", post(git::push))
         .route(PUBLISH_PATH, post(git::publish))
-        .route(TEMPLATES_PATH, get(git::templates))
         .route("/worktrees/{id}/git/pull", post(git::pull))
         .route("/worktrees/{id}/git/switch", post(git::switch))
         .route("/worktrees/{id}/git/branch", post(git::branch))
@@ -356,7 +365,10 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
 /// The routes a ticket opens instead of a bearer token.
 pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route("/worktrees/{id}/{stream}/connect", get(streams::connect))
+        .route(
+            "/worktrees/{id}/{stream}/connect",
+            websocket::route(streams::connect),
+        )
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
 }

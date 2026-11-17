@@ -10,7 +10,7 @@ use axum::{Extension, Json};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{LOGIN_CODE_LIFETIME, Principal};
+use crate::auth::{LOGIN_CODE_LIFETIME, Principal, unauthorized};
 use crate::interfaces::PairChoice;
 use crate::link::{duration_ms, now_ms};
 use crate::no_pair_line;
@@ -31,6 +31,10 @@ pub(crate) struct DevicePairing {
     /// every link is on loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice: Option<String>,
+    /// What stands in for the `caudra connect` link while its browser
+    /// address waits for its certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_waiting: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,19 +48,19 @@ pub(crate) async fn invite(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    let minted = state
-        .auth
-        .mint_login_code(Instant::now())
-        .map_err(|error| error.to_string())
-        .and_then(|code| {
-            code.pair_choices(&state.pair_interfaces)
-                .into_iter()
-                .map(|choice| {
-                    let qr = qr::view(&choice.url).map_err(|error| error.to_string())?;
-                    Ok(PairLink { choice, qr })
-                })
-                .collect::<Result<Vec<_>, String>>()
-        });
+    let connect = state.connect.link();
+    let minted = match state.auth.mint_login_code_by(&principal, Instant::now()) {
+        Ok(Some(code)) => code
+            .pair_choices(&state.pair_interfaces, connect.as_ref())
+            .into_iter()
+            .map(|choice| {
+                let qr = qr::view(&choice.url).map_err(|error| error.to_string())?;
+                Ok(PairLink { choice, qr })
+            })
+            .collect::<Result<Vec<_>, String>>(),
+        Ok(None) => return unauthorized(),
+        Err(error) => Err(error.to_string()),
+    };
     match minted {
         Ok(links) => {
             tracing::info!(
@@ -72,6 +76,9 @@ pub(crate) async fn invite(
                 links,
                 expires_at: now_ms() + duration_ms(LOGIN_CODE_LIFETIME),
                 advice,
+                connect_waiting: connect
+                    .filter(|connect| !connect.certified)
+                    .map(|connect| connect.waiting_line()),
             })
             .into_response()
         }
@@ -119,7 +126,7 @@ mod tests {
         let addresses: Vec<SocketAddr> = pairing
             .links
             .iter()
-            .map(|link| link.choice.address)
+            .map(|link| link.choice.address.parse().unwrap())
             .collect();
         let expected: Vec<SocketAddr> = interfaces
             .iter()
@@ -136,7 +143,7 @@ mod tests {
                 link.choice.url,
                 format!(
                     "{}{LOGIN_FRAGMENT}{code}",
-                    ServerUrl::from(link.choice.address)
+                    ServerUrl::from(link.choice.address.parse::<SocketAddr>().unwrap())
                 )
             );
             assert_eq!(link.qr, qr::view(&link.choice.url).unwrap());

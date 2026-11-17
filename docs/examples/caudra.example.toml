@@ -78,6 +78,10 @@ version = 6
 # Type: bool.
 # serve = false
 
+# Turn on `caudra connect` and its relay tunnel.
+# Type: bool.
+# connect = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -1388,6 +1392,35 @@ version = 6
 # machine, through that server's socket.
 # Type: bool.
 # auto_local = true
+
+[connect]
+# Whether `caudra serve` keeps a tunnel to a relay open, so browsers and linked
+# nodes reach it from anywhere. It needs `connect = true` under [experimental].
+# Only the global caudra.toml may hold this table, and `caudra connect` writes
+# `enabled` there.
+
+# Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked
+# nodes reach the server from anywhere. `caudra connect` turns it on and
+# `caudra connect disable` off.
+# Type: bool.
+# enabled = false
+
+# The DNS zone for a self-hosted relay's device names. Ignored when relay is
+# unset, since hosted locations always use d.caudra.net.
+# Type: string.
+# device_zone = "d.caudra.net"
+
+# The hosted relay location. Auto measures latency from this server at
+# registration and keeps the fastest location. Changing location gives the
+# device a new address.
+# Type: string.
+# location = "auto"
+
+# A self-hosted relay URL. Leave unset to use the hosted locations. When set,
+# location must be auto or unset. The relay sees host names, addresses, timing,
+# and volume, never content.
+# Type: string. Default: unset.
+# relay = <string>
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

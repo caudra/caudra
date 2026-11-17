@@ -2,9 +2,11 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { formatElapsed } from "@/chat/clock"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { THINKING_LABEL, THOUGHT_LABEL, thoughtHeader } from "@/chat/reasoning-summary"
-import { Thinking } from "@/chat/thinking"
+import { ConversationRunning } from "@/chat/streaming"
+import { LIVE_REASONING, Thinking } from "@/chat/thinking"
 import { TranscriptContext } from "@/chat/transcript"
 import type { ChatEvent, ChatSession, MessageItem } from "@/chat/types"
 import { liveTranscript } from "@/test/transcript"
@@ -20,6 +22,11 @@ const FENCE = "**"
 const TITLED_CHUNKS = ["**Weigh", "ing it", " up*", "*", "\n", "\nBoth read", " the same file."]
 const PARTS = [["First", "One."], ["Second", "Two."]] as const
 const THOUGHT_RUN = ":thought:"
+const MORE = "\n\nThen I will count what it found."
+const TOOK_MS = 9_700
+const TIME_SEPARATOR = "· "
+const REASONING_PX = 640
+const USAGE = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
 
 let root: Root | undefined
 afterEach(() => {
@@ -33,6 +40,8 @@ function thought(text: string, messageId = MESSAGE): ChatEvent {
 }
 
 const ENDED: ChatEvent = { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }
+const took: ChatEvent = { type: "structured", notification: { sessionId: "s", runId: 1, event: { type: "thinkingDuration", messageId: MESSAGE, durationMs: TOOK_MS } } }
+const usage: ChatEvent = { type: "structured", notification: { sessionId: "s", runId: 1, event: { type: "turnUsage", usage: USAGE, costUsd: null, model: "m", provider: "p" } } }
 
 /** The thoughts of the transcript `events` make, drawn, and whatever the test sends next. */
 function drawn(...events: ChatEvent[]) {
@@ -43,12 +52,17 @@ function drawn(...events: ChatEvent[]) {
   root = createRoot(host)
   const draw = () => {
     const thoughts = itemsOf(session).filter((item): item is MessageItem => item.type === "message" && item.role === "thought")
-    act(() => root!.render(<TranscriptContext value={transcript.source}>{thoughts.map((item) => <Thinking key={item.key} item={item} />)}</TranscriptContext>))
+    act(() => root!.render(
+      <TranscriptContext value={transcript.source}>
+        <ConversationRunning value={session.turn !== null}>{thoughts.map((item) => <Thinking key={item.key} item={item} />)}</ConversationRunning>
+      </TranscriptContext>
+    ))
   }
   draw()
   return {
     headers: () => [...host.querySelectorAll('[data-testid="thought"] .thought-title')].map((header) => header.textContent),
     header: () => host.querySelector('[data-testid="thought"] .thought-title')?.textContent ?? null,
+    time: () => host.querySelector('[data-testid="thought"] .thought-time')?.textContent ?? null,
     host,
     body: () => host.querySelector('[data-testid="thought"] .thought-body > :first-child')?.textContent ?? "",
     expand: () => act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click()),
@@ -105,4 +119,36 @@ test("a settled thought that is only its title draws a plain header, not a fold 
 test("each reasoning part the server sends as its own thought shows its own title", () => {
   const card = drawn(...PARTS.map(([title, body], index) => thought(`**${title}**\n\n${body}`, `${MESSAGE}${THOUGHT_RUN}${index}`)), ENDED)
   expect(card.headers()).toEqual(PARTS.map(([title]) => thoughtHeader(title, false)))
+})
+
+test("a live thought shows how long it has thought, and once the server says how long it took, that time", () => {
+  const card = drawn(thought(ANTHROPIC_THOUGHT))
+  expect(card.time()).toStartWith(TIME_SEPARATOR)
+  expect(card.host.querySelector('.thought-time [data-testid="clock"]')).not.toBeNull()
+
+  card.send(took)
+
+  expect(card.header()).toBe(THOUGHT_LABEL)
+  expect(card.time()).toBe(`${TIME_SEPARATOR}${formatElapsed(TOOK_MS)}`)
+  expect(card.host.querySelector('[data-testid="clock"]')).toBeNull()
+})
+
+test("a thought the server never timed, as a reload replays it, shows no time once settled", () => {
+  const card = drawn(thought(ANTHROPIC_THOUGHT), ENDED)
+
+  expect(card.header()).toBe(THOUGHT_LABEL)
+  expect(card.time()).toBeNull()
+})
+
+test("an open live thought keeps its end in view as it grows, past a request's usage", () => {
+  const card = drawn(thought(ANTHROPIC_THOUGHT))
+  card.expand()
+  const window = card.host.querySelector<HTMLElement>(`[role="group"][aria-label="${LIVE_REASONING}"]`)!
+  Object.defineProperty(window, "scrollHeight", { configurable: true, get: () => REASONING_PX })
+
+  card.send(usage, thought(MORE))
+
+  expect(card.header()).toBe(THINKING_LABEL)
+  expect(window.textContent).toEndWith(MORE.trim())
+  expect(window.scrollTop).toBe(REASONING_PX)
 })

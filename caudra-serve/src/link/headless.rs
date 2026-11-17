@@ -584,6 +584,8 @@ mod tests {
             identity: identity.public().clone(),
             label: label.to_owned(),
             url: HUB_URL.to_owned(),
+            url_kind: Default::default(),
+            addresses: Vec::new(),
             state: TrustState::Active,
             created_at: 0,
             expires_at: None,

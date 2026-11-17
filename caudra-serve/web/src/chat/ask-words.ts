@@ -12,6 +12,13 @@ export const NOTE_LABEL = "Note for the agent"
 export const NOTE_PLACEHOLDER = "Sent with your answer or dismissal"
 export const DEFERRED_QUESTION = "Deferred question"
 export const SHOW_ASIDE = "Show"
+export const SEND_ANYWAY = "Send anyway"
+export const SEND = "Send"
+export const BACK = "Back"
+export const ANSWERED_MARK = "Answered"
+export const UNANSWERED_MARK = "Not answered"
+export const NO_ANSWER = "(no answer)"
+export const REVIEW_LABEL = "What the agent gets"
 
 export const LATER_HINT = "later"
 export const NEXT_HINT = "next"
@@ -29,7 +36,17 @@ export const TIP_NOTE = "Write a note the agent gets with your answer or dismiss
 export const TIP_ASK_ABOUT = "Ask a side question about this form without answering it"
 export const TIP_STOP = "Stop the agent that asked. Your note goes to the message box"
 export const TIP_SKIP = "Answer nothing. The agent carries on"
+export const TIP_NEXT_UNANSWERED = "Go to the next question without an answer"
+export const TIP_SEND_ANYWAY = "Check what the agent gets, then send it with questions unanswered"
 
 export function asideText(count: number): string {
   return count === 1 ? "1 question put aside" : `${count} questions put aside`
+}
+
+export function answeredCountText(answered: number, total: number): string {
+  return `${answered} of ${total} answered`
+}
+
+export function nextUnansweredText(left: number): string {
+  return `Next unanswered (${left} left)`
 }

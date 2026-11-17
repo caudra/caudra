@@ -5,7 +5,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use caudra_browser::viewer::{self, Outgoing};
@@ -13,27 +12,22 @@ use caudra_browser::wire::{ClientMessage, ServerMessage, ViewerKind};
 use caudra_browser::{Browser, Supervisor, devtools, dom};
 use caudra_config::LinkService;
 use futures_util::StreamExt;
-use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
-use http::{HeaderValue, StatusCode};
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
+use http::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{
     CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode,
 };
 
 use super::dom::resources;
 use super::{ApiError, NOT_RUNNING, devtools_scope, viewer_scope};
-use crate::acp_socket::{
-    CONNECTION_UPGRADE, Handshake, TOO_MANY_SOCKETS, WEBSOCKET, accept, handshake_key, send,
-};
+use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept, send};
 use crate::link::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 use crate::node::NodeState;
 use crate::roots::Roots;
+use crate::websocket::{self, Socket as Opened};
 
 pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
 const HANDSHAKE: Handshake = Handshake {
@@ -52,7 +46,7 @@ const INPUT_QUEUE: usize = 64;
 pub(crate) const OUTSIDE_ROOTS: &str =
     "is outside the directories this machine lets a hub reach, so the browser does not open it";
 
-type Socket = WebSocketStream<TokioIo<Upgraded>>;
+type Socket = WebSocketStream<Opened>;
 
 fn config(max_message: usize) -> WebSocketConfig {
     WebSocketConfig::default()
@@ -104,9 +98,9 @@ pub(super) async fn viewer(
     };
     let closed = accepted.closed;
     tokio::spawn(async move {
-        if let Ok(upgraded) = accepted.upgrading.await {
+        if let Ok(socket) = accepted.upgrading.opened().await {
             let socket = WebSocketStream::from_raw_socket(
-                TokioIo::new(upgraded),
+                socket,
                 Role::Server,
                 Some(config(MAX_INPUT_BYTES)),
             )
@@ -207,10 +201,10 @@ fn admitted(roots: Option<&Roots>, message: ClientMessage) -> Result<ClientMessa
 pub(super) async fn devtools(
     State(state): State<Arc<NodeState>>,
     Path((project, tab, ticket)): Path<(String, String, String)>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
-    let key = match handshake_key(request.headers()) {
-        Ok(key) => derive_accept_key(key.as_bytes()),
+    let opening = match websocket::opening(&request) {
+        Ok(opening) => opening,
         Err(refusal) => return refusal.into_response(),
     };
     let Some(closed) = state.auth.redeem_workbench_ticket(
@@ -228,17 +222,14 @@ pub(super) async fn devtools(
     else {
         return ApiError::new(StatusCode::CONFLICT, NOT_RUNNING).into_response();
     };
-    let Ok(accept) = HeaderValue::from_str(&key) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
     let Some(slot) = state.sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
-    let upgrading = hyper::upgrade::on(request);
+    let (response, upgrading) = opening.accept(&mut request, None);
     tokio::spawn(async move {
-        if let Ok(upgraded) = upgrading.await {
+        if let Ok(socket) = upgrading.opened().await {
             let socket = WebSocketStream::from_raw_socket(
-                TokioIo::new(upgraded),
+                socket,
                 Role::Server,
                 Some(config(MAX_DEVTOOLS_BYTES)),
             )
@@ -251,12 +242,6 @@ pub(super) async fn devtools(
         }
         drop(slot);
     });
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let headers = response.headers_mut();
-    headers.insert(UPGRADE, HeaderValue::from_static(WEBSOCKET));
-    headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
-    headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
     response
 }
 

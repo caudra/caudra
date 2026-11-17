@@ -5,6 +5,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { BUNDLE_VERSION } from "@/lib/version"
 import { updateToast } from "@/lib/toast"
+import { images } from "@/media/image-store"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
@@ -13,6 +14,7 @@ import { createCenterSlice, type CenterState } from "@/store/center"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
+import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
@@ -55,6 +57,7 @@ export type AppState = ShellState &
   ChangesState &
   ComposerState &
   ControlsState &
+  ConnectState &
   ChatState &
   SessionsState &
   ProjectsState &
@@ -69,7 +72,7 @@ export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
   Partial<Pick<TerminalDeps, "openTerminalSocket">> &
-  Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">>
+  Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">> & { page?: PageLocation }
 
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()(devtools((...slice) => ({
@@ -82,6 +85,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),
     ...createControlsSlice()(...slice),
+    ...createConnectSlice(deps.fetch, deps.storage, deps.page)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: updateToast, ...deps })(...slice),
@@ -100,6 +104,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
+      images.clear()
       store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })
     }
   })
