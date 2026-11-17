@@ -314,6 +314,15 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
   await expect(dialog).toBeHidden()
 
+  if (info.project.name === "desktop") {
+    await page.getByTestId("graph-tab").click()
+    await commits.getByRole("row", { name: PINNED, exact: true }).click()
+    await expect(page.getByRole("region", { name: "Commit details", exact: true }).getByRole("button", { name: `Open card ${FIRST}`, exact: true })).toBeVisible()
+    await page.goto(`${session}?panel=changes`)
+    await page.getByRole("tree", { name: "Commit graph", exact: true }).getByRole("treeitem", { name: PINNED, exact: true }).hover()
+    await expect(page.getByTestId("commit-cards").filter({ visible: true })).toContainText(FIRST)
+  }
+
   for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await closeTab(page, tab)
   expect(errors).toEqual([])
 })
