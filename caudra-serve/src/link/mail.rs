@@ -3,6 +3,7 @@
 //! server's own sessions as one more endpoint, and a node opens one channel
 //! to the hub that holds its mail, through which its [`PeerHost`] sends.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,12 +13,14 @@ use caudra_agent::peers::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, SenderNode, read_frame, write_frame,
 };
 use caudra_config::{LinkService, MessagingConfig};
-use caudra_link::control::{Control, Message};
+use caudra_link::control::{Control, Message, Policy};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
 use caudra_storage::StateDir;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, split};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -289,10 +292,43 @@ pub(super) fn mail_hub<'a>(
     }
 }
 
+/// Whether a process's hello `policy` asks for a link that carries only its
+/// mail channel: it lists the mail service alone, shares no root, and takes
+/// no new session.
+pub(super) fn mail_only(policy: &Policy) -> bool {
+    policy.services.len() == 1
+        && policy.services.contains(LinkService::Mail.name())
+        && policy.scopes.is_empty()
+        && policy.roots.is_empty()
+        && !policy.allow_new_sessions
+}
+
+/// The hello policy of a process that links only to message.
+pub(super) fn mail_only_policy() -> Policy {
+    Policy {
+        services: BTreeSet::from([LinkService::Mail.name().to_owned()]),
+        ..Policy::default()
+    }
+}
+
 /// Opens a `mail` channel over `link` as controller `controller`, says
 /// `host`'s hello, and once welcomed sends `host`'s mail through it until
 /// it ends, which detaches the host again.
 async fn link_mail(link: Link, host: PeerHost, controller: String) {
+    if let Some(carrying) = attach_mail(&link, &host, controller).await {
+        carrying.await;
+    }
+}
+
+/// Opens a `mail` channel over `link` as controller `controller`, says
+/// `host`'s hello, and once welcomed attaches `host` to it. Answers what
+/// carries its frames until it ends, which detaches the host again, or
+/// `None` when the hub took no channel or welcomed none.
+pub(super) async fn attach_mail(
+    link: &Link,
+    host: &PeerHost,
+    controller: String,
+) -> Option<BoxFuture<'static, ()>> {
     let opened = match random_id() {
         Ok(request) => {
             let header = OpenHeader::new(ChannelKind::Mail, request.to_string(), controller);
@@ -304,37 +340,42 @@ async fn link_mail(link: Link, host: PeerHost, controller: String) {
         Ok(channel) => channel,
         Err(error) => {
             tracing::warn!(%error, "the hub took no mail channel from this machine");
-            return;
+            return None;
         }
     };
     let (mut reader, mut writer) = split(channel);
-    let node = match welcomed(&mut reader, &mut writer, &host).await {
+    let node = match welcomed(&mut reader, &mut writer, host).await {
         Ok(node) => node,
         Err(error) => {
             tracing::warn!(%error, "the mail channel closed before the hub welcomed it");
-            return;
+            return None;
         }
     };
     let (outbound, to_hub) = flume::bounded(MAIL_BACKLOG);
     let (from_hub, inbound) = flume::bounded(MAIL_BACKLOG);
-    MailClient::attach(&host, node, outbound, inbound, None);
-    let reading = async {
-        while let Some(frame) = read_frame(&mut reader).await? {
-            if from_hub.send_async(frame).await.is_err() {
-                break;
+    MailClient::attach(host, node, outbound, inbound, None);
+    Some(
+        async move {
+            let reading = async {
+                while let Some(frame) = read_frame(&mut reader).await? {
+                    if from_hub.send_async(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Ok::<_, MailError>(())
+            };
+            let writing = async {
+                while let Ok(frame) = to_hub.recv_async().await {
+                    write_frame(&mut writer, &frame).await?;
+                }
+                Ok::<_, MailError>(())
+            };
+            if let Err(error) = future::or(reading, writing).await {
+                tracing::debug!(%error, "the mail channel to the hub ended");
             }
         }
-        Ok::<_, MailError>(())
-    };
-    let writing = async {
-        while let Ok(frame) = to_hub.recv_async().await {
-            write_frame(&mut writer, &frame).await?;
-        }
-        Ok::<_, MailError>(())
-    };
-    if let Err(error) = future::or(reading, writing).await {
-        tracing::debug!(%error, "the mail channel to the hub ended");
-    }
+        .boxed(),
+    )
 }
 
 /// Says `host`'s hello and answers the machine the hub's welcome names.

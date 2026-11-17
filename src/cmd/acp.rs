@@ -25,6 +25,7 @@ use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_providers::provider::available_model_specs;
+use caudra_serve::MailLink;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -286,6 +287,10 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     let _instance = hold_instance(&storage).context("register this Caudra as running")?;
     let served = prepare(model_arg, cli, storage, setup::MODE_ACP, started)?;
+    let _mail_link = served
+        .peer_host
+        .as_deref()
+        .and_then(|host| MailLink::start(&served.storage, &served.link, host));
     caudra_acp::run(served.params)
 }
 

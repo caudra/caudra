@@ -1892,17 +1892,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
         .validate_bindings(registry.iter().iter().map(|entry| entry.name()))
         .map_err(InteractiveStartError)?;
     let tool_ceiling = ToolFilter::ceiling_from_config(&params.config, &params.excluded_tools);
-    let peer_host = if params.workspace_session.is_some() || params.host_cwd.is_some() {
-        None
-    } else {
-        match PeerHost::start(params.config.features, &params.config.messaging) {
-            Ok(host) => host,
-            Err(error) => {
-                warn!(%error, "cross-session messaging unavailable");
-                None
-            }
-        }
-    };
+    let peer_host = params.peer_host.take();
     if peer_host.is_none() {
         params
             .excluded_tools
@@ -6056,6 +6046,7 @@ mod tests {
             host_cwd: None,
             local_documents: None,
             autopilot: None,
+            peer_host: None,
         };
 
         let _store = open_print_store(&params, state_dir.clone(), session, CWD).unwrap();

@@ -86,10 +86,10 @@ pub use headless::{
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
-use mail::HubRouter;
+use mail::{HubRouter, mail_only};
 pub use mail_client::{
-    MAIL_OFF, MailHubError, NO_SUCH_TOKEN, NOT_THE_HUB, change_mail_token, create_mail_token,
-    mail_command, mail_tokens, revoke_mail_token,
+    MAIL_OFF, MailHubError, MailLink, NO_SUCH_TOKEN, NOT_THE_HUB, change_mail_token,
+    create_mail_token, mail_command, mail_tokens, revoke_mail_token,
 };
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
@@ -218,11 +218,23 @@ struct Attached {
     epoch: u64,
     link: HubLink,
     policy: PolicyView,
-    /// Its link carries only what it holds and Moves, as one a process opens
-    /// while its normal links are off.
-    control_only: bool,
+    carries: Carries,
     /// What the process last said of how often the node's lists changed.
     heard: Option<Heard>,
+}
+
+/// What a process's link carries besides its control channel. Only a link
+/// that carries channels lists the process, routes to it, or shows its node
+/// online.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Carries {
+    Channels,
+    /// What the process holds and Moves, as a link it opens while its normal
+    /// links are off.
+    Control,
+    /// Its one `mail` channel, as a process that messages and serves the hub
+    /// nothing else opens.
+    Mail,
 }
 
 /// A session a node announced, as it last told it.
@@ -484,17 +496,23 @@ impl LinkHub {
         let instance = match link.link.ready().await {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
-                let control_only = negotiated.selected.is_local_control();
-                if control_only && kind != NodeKind::Local {
+                let carries = if negotiated.selected.is_local_control() {
+                    Carries::Control
+                } else if mail_only(&negotiated.peer.policy) {
+                    Carries::Mail
+                } else {
+                    Carries::Channels
+                };
+                if carries == Carries::Control && kind != NodeKind::Local {
                     tracing::warn!(node = %id, "refused a local-control link from another state");
                     link.close(CloseCode::PolicyDenied);
                 } else if self
-                    .attach(&id, kind, epoch, &negotiated.peer, &link, control_only)
+                    .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
                     .await
                 {
                     tokio::select! {
                         () = self.listen(&id, &instance, &link) => {}
-                        () = self.open_channels(&id, kind, &instance, &link), if !control_only => {}
+                        () = self.open_channels(&id, kind, &instance, &link, carries == Carries::Mail), if carries != Carries::Control => {}
                         () = async {
                             loop {
                                 if addresses.changed().await.is_err() { return; }
@@ -504,7 +522,7 @@ impl LinkHub {
                                     return;
                                 }
                             }
-                        }, if !control_only && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
+                        }, if carries == Carries::Channels && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
                     }
                 }
                 Some(instance)
@@ -727,9 +745,9 @@ impl LinkHub {
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
     /// has no name yet. Its initial policy is registered with the process,
-    /// and `control_only` says its link carries only what it holds and
-    /// Moves. False when the node was revoked meanwhile: a revoke that lands after
-    /// [`Self::admit`] is seen under `linked`, the lock it closes links in.
+    /// and `carries` says what its link carries. False when the node was revoked
+    /// meanwhile: a revoke that lands after [`Self::admit`] is seen under
+    /// `linked`, the lock it closes links in.
     async fn attach(
         &self,
         id: &str,
@@ -737,7 +755,7 @@ impl LinkHub {
         epoch: u64,
         hello: &Hello,
         link: &HubLink,
-        control_only: bool,
+        carries: Carries,
     ) -> bool {
         let admitted = kind == NodeKind::Local || self.admit(id, hello.label.clone()).await;
         let mut linked = self.linked();
@@ -770,7 +788,7 @@ impl LinkHub {
             epoch,
             link: link.clone(),
             policy: hello.policy.clone().into(),
-            control_only,
+            carries,
             heard: None,
         });
         self.note_presence(id, Some(node), false);
@@ -924,6 +942,7 @@ impl LinkHub {
             .instances
             .iter()
             .find(|attached| attached.instance == *instance)
+            .filter(|attached| attached.carries != Carries::Mail)
         else {
             return;
         };

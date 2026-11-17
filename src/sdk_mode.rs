@@ -28,6 +28,7 @@ use caudra_agent::headless::{
     TabRuntime,
 };
 use caudra_agent::mcp;
+use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::{
     PermissionAnswer, PermissionLifetime, PermissionManager, PluginRuleStore,
 };
@@ -1536,6 +1537,7 @@ pub struct SdkParams {
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub automations: AutomationsConfig,
     pub autopilot: AutopilotConfig,
+    pub peer_host: Option<Arc<PeerHost>>,
 }
 
 struct Shared {
@@ -1628,6 +1630,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         local_documents,
         automations,
         autopilot,
+        peer_host,
     } = params;
     cli.warn_ignored_flags();
     if let Some(max) = cli.max_turns {
@@ -1829,10 +1832,7 @@ pub fn run(params: SdkParams) -> Result<()> {
             .then(|| std::env::current_dir().ok())
             .flatten(),
         local_documents,
-        peer_host: remote_environment
-            .is_none()
-            .then(|| headless::messaging_host(config.features, &config.messaging))
-            .flatten(),
+        peer_host,
         tab: TabRuntime {
             task_host: true,
             selects_own_mode: true,

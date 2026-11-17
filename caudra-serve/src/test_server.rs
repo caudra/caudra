@@ -406,12 +406,12 @@ impl TestServer {
         Self::claimed(state, state_dir, access)
     }
 
-    /// [`Self::start_claimed`] over the state directory `state`, which
-    /// processes of that state may already use.
+    /// [`Self::start_claimed_with_access`] over the state directory `state`,
+    /// which processes of that state may already use.
     #[cfg(unix)]
-    pub(crate) fn start_claimed_in(state: TempDir) -> Self {
+    pub(crate) fn start_claimed_in(state: TempDir, access: Access) -> Self {
         let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
-        Self::claimed(state, state_dir, Access::default())
+        Self::claimed(state, state_dir, access)
     }
 
     /// [`Self::start_claimed`] in a private state directory whose parent

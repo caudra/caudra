@@ -7,7 +7,7 @@ use caudra_storage::id::{SessionId, SessionRef};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use super::{Attached, Linked, PolicyView};
+use super::{Attached, Carries, Linked, PolicyView};
 use crate::node::NOT_SERVED;
 use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
@@ -172,7 +172,7 @@ impl Linked {
     pub(super) fn serving(&self) -> impl Iterator<Item = &Attached> {
         self.instances
             .iter()
-            .filter(|attached| !attached.control_only)
+            .filter(|attached| attached.carries == Carries::Channels)
     }
 
     /// The process that announced `session`, while its link carries channels.

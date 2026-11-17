@@ -1956,6 +1956,8 @@ mod headless;
 #[cfg(unix)]
 mod mail;
 #[cfg(unix)]
+mod mail_link;
+#[cfg(unix)]
 mod moves;
 mod native;
 mod relay;

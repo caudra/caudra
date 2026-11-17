@@ -10,6 +10,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use caudra_agent::StoredSession;
+use caudra_agent::peers::NO_HUB;
+use caudra_agent::tools::native::peers::LIST_NAME;
+use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Value, json};
@@ -33,11 +36,12 @@ const PROXY_ENV: [&str; 8] = [
     "no_proxy",
 ];
 const XDG_HOMES: [(&str, &str); 4] = [
-    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_CONFIG_HOME", CONFIG_HOME),
     ("XDG_STATE_HOME", STATE_HOME),
     ("XDG_DATA_HOME", "data"),
     ("XDG_CACHE_HOME", "cache"),
 ];
+const CONFIG_HOME: &str = "config";
 const STATE_HOME: &str = "state";
 const WORK_DIR: &str = "work";
 const CASSETTE: &str = "cassette.json";
@@ -45,6 +49,16 @@ const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
 /// The lane a request that offers tools is answered from.
 const WITH_TOOLS: &str = " with tools";
 const UNKNOWN_TOOL: &str = "no_such_tool";
+const CALL_ID: &str = "call-1";
+const TOOL_USE: &str = "tool_use";
+const END_TURN: &str = "end_turn";
+const JSON: &str = "json";
+const STREAM_JSON: &str = "stream-json";
+const MESSAGING: [&str; 2] = ["serve", "cross_session_messaging"];
+const TYPE: &str = "type";
+const USER: &str = "user";
+const DONE: &str = "done";
+const YOLO: &str = "--yolo";
 const PROMPT: &str = "look something up";
 const REQUEST_TOKENS: u64 = 100;
 const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -54,31 +68,51 @@ const SESSION_ID: &str = "session_id";
 const IS_ERROR: &str = "is_error";
 const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its failure before it stores the turn, so the turn keeps its length";
 
-/// One answered request that calls a tool nobody has, so the run asks
-/// again and the cassette has no answer left: the run fails after a request
-/// completed.
-fn one_answer_then_none(path: &Path) {
-    let cassette = json!({
-        "model": MODEL_SPEC,
-        "answers": [{
-            "lane": format!("{MODEL_SPEC}{WITH_TOOLS}"),
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "call-1", "name": UNKNOWN_TOOL, "input": {}}],
-            },
-            "usage": {
-                "input_tokens": REQUEST_TOKENS,
-                "output_tokens": REQUEST_TOKENS,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-            },
-            "stop_reason": "tool_use",
-        }],
-    });
-    fs::write(path, cassette.to_string()).expect("cassette");
+fn answer(content: Value, stop_reason: &str) -> Value {
+    json!({
+        "lane": format!("{MODEL_SPEC}{WITH_TOOLS}"),
+        "message": {"role": "assistant", "content": content},
+        "usage": {
+            "input_tokens": REQUEST_TOKENS,
+            "output_tokens": REQUEST_TOKENS,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        },
+        "stop_reason": stop_reason,
+    })
 }
 
-fn print_run(home: &Path) -> Output {
+fn calling(tool: &str) -> Value {
+    answer(
+        json!([{"type": "tool_use", "id": CALL_ID, "name": tool, "input": {}}]),
+        TOOL_USE,
+    )
+}
+
+fn write_cassette(home: &Path, answers: &[Value]) {
+    let cassette = json!({"model": MODEL_SPEC, "answers": answers});
+    fs::write(home.join(CASSETTE), cassette.to_string()).expect("cassette");
+}
+
+/// A home with a work directory, whose config turns on what `experimental` lists.
+fn home_with(experimental: &[&str]) -> TempDir {
+    let home = TempDir::new().expect("tempdir");
+    fs::create_dir_all(home.path().join(WORK_DIR)).expect("work directory");
+    let config = home.path().join(CONFIG_HOME).join(NAMESPACE);
+    fs::create_dir_all(&config).expect("config directory");
+    let switches: String = experimental
+        .iter()
+        .map(|switch| format!("{switch} = true\n"))
+        .collect();
+    fs::write(
+        config.join(CONFIG_FILE),
+        format!("version = {CONFIG_VERSION}\n[experimental]\n{switches}"),
+    )
+    .expect("config");
+    home
+}
+
+fn print_run(home: &Path, format: &str, flags: &[&str]) -> Output {
     let mut command = Command::new(BINARY);
     for (variable, _) in env::vars_os() {
         if variable
@@ -97,10 +131,11 @@ fn print_run(home: &Path) -> Output {
             "-m",
             MODEL_SPEC,
             "--output-format",
-            "json",
+            format,
             "--prompt",
             PROMPT,
         ])
+        .args(flags)
         .env(HOME_ENV, home)
         .env(NAMESPACE_ENV, NAMESPACE)
         .env(PROVIDER_REPLAY_ENV, home.join(CASSETTE))
@@ -125,11 +160,12 @@ fn print_run(home: &Path) -> Output {
 
 #[test]
 fn a_failed_print_run_stores_how_long_its_turn_took() {
-    let home = TempDir::new().expect("tempdir");
-    fs::create_dir_all(home.path().join(WORK_DIR)).expect("work directory");
-    one_answer_then_none(&home.path().join(CASSETTE));
+    let home = home_with(&[]);
+    // The run calls a tool nobody has, asks again, and finds the cassette
+    // empty, so it fails after one request completed.
+    write_cassette(home.path(), &[calling(UNKNOWN_TOOL)]);
 
-    let output = print_run(home.path());
+    let output = print_run(home.path(), JSON, &[]);
 
     let said = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(FAILED), "{said}");
@@ -146,5 +182,32 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
         matches!(turns.as_slice(), [turn]
             if turn.input_tokens == REQUEST_TOKENS && turn.duration_ms.is_some()),
         "{FAILED_TURN_KEEPS_ITS_LENGTH}: {turns:?}"
+    );
+}
+
+#[test]
+fn a_print_run_with_no_hub_finishes_and_its_messaging_tools_say_so() {
+    let home = home_with(&MESSAGING);
+    write_cassette(
+        home.path(),
+        &[
+            calling(LIST_NAME),
+            answer(json!([{"type": "text", "text": DONE}]), END_TURN),
+        ],
+    );
+
+    let output = print_run(home.path(), STREAM_JSON, &[YOLO]);
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let results: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event[TYPE] == USER)
+        .map(|event| event.to_string())
+        .collect();
+    assert!(
+        matches!(results.as_slice(), [result] if result.contains(NO_HUB)),
+        "{results:?}"
     );
 }

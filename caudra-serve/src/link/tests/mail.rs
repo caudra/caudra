@@ -44,8 +44,8 @@ const CONTROLLER: &str = "controller";
 const HOST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const SESSION_NAME: &str = "reviewer";
 const ALIAS: &str = "builder";
-const TEXT: &str = "the nightly build failed";
-const REQUEST: &str = "nightly-failure";
+pub(super) const TEXT: &str = "the nightly build failed";
+pub(super) const REQUEST: &str = "nightly-failure";
 const NEVER_ANSWERED: &str = "the hub never answered the mail channel";
 const NEVER_WELCOMED: &str = "the hub never welcomed the mail channel";
 const NEVER_LISTED: &str = "the hub never listed the recipient";
@@ -191,7 +191,7 @@ async fn a_frame_that_breaks_the_protocol_closes_the_mail_channel() {
 
 /// A machine paired with a hub, whose TUI links there with messaging of
 /// its own.
-struct Machine {
+pub(super) struct Machine {
     id: String,
     host: PeerHost,
     linked: Option<LinkedProcess>,
@@ -200,7 +200,7 @@ struct Machine {
 }
 
 impl Machine {
-    fn linked(rig: &Rig) -> Self {
+    pub(super) fn linked(rig: &Rig) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
@@ -259,12 +259,12 @@ impl Machine {
         trust.save(&pin).unwrap();
     }
 
-    fn register(&self, alias: Option<&str>) -> PeerSession {
+    pub(super) fn register(&self, alias: Option<&str>) -> PeerSession {
         register(&self.host, self.peers.path(), alias)
     }
 }
 
-fn register(host: &PeerHost, cwd: &Path, alias: Option<&str>) -> PeerSession {
+pub(super) fn register(host: &PeerHost, cwd: &Path, alias: Option<&str>) -> PeerSession {
     let descriptor = PeerDescriptor {
         session_id: SessionId::generate(),
         name: SESSION_NAME.to_owned(),
@@ -287,7 +287,7 @@ fn register(host: &PeerHost, cwd: &Path, alias: Option<&str>) -> PeerSession {
 }
 
 /// `wanted` as the hub lists it to `session`, once it does.
-fn listed(session: &PeerSession, wanted: SessionId) -> PeerInfo {
+pub(super) fn listed(session: &PeerSession, wanted: SessionId) -> PeerInfo {
     let mut found = None;
     eventually(NEVER_LISTED, || {
         found = listing(session, wanted);
@@ -320,11 +320,11 @@ fn held_reasons(session: &PeerSession) -> Vec<String> {
     session.held().into_iter().map(|held| held.reason).collect()
 }
 
-fn routing_mail(host: Option<PeerHost>) -> Rig {
+pub(super) fn routing_mail(host: Option<PeerHost>) -> Rig {
     Rig::around(TestServer::start_with_access(messaging(host)))
 }
 
-fn messaging(host: Option<PeerHost>) -> Access {
+pub(super) fn messaging(host: Option<PeerHost>) -> Access {
     Access {
         messaging: Some(Messaging {
             host,

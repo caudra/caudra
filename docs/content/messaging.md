@@ -3,7 +3,7 @@ title: "Cross-session messaging"
 description: "Let live sessions on your machines, and scripts, message each other through your hub (experimental)."
 ---
 
-Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI and the sessions that `caudra serve` and `caudra node` run, and a script or a [webhook](#webhooks-and-machine-senders) can send to them. A `--print` run, an SDK stream session, and a standalone `caudra acp` link to no hub, so they neither send nor receive messages, as [Headless](/docs/headless/#cross-session-messaging) describes. Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
+Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. A script or a [webhook](#webhooks-and-machine-senders) can send to them. Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 
@@ -22,7 +22,7 @@ With `cross_session_messaging` on and `serve` off, a TUI starts without messagin
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 

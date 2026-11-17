@@ -64,7 +64,9 @@ The JSON fields, `--output-format` options, and `--verbose` behavior are the sam
 
 ## Cross-session messaging
 
-Messages travel through a [hub](/docs/messaging/#the-hub), and only a process linked to one takes part. Sessions that `caudra serve` runs and those of [`caudra node`](/docs/serve/#linked-processes-experimental) take part once `experimental.cross_session_messaging = true` is set in the global `caudra.toml`. A one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts link to no hub, so they neither send nor receive messages. A send from one fails with `Messaging needs a running hub`.
+Messages travel through a [hub](/docs/messaging/#the-hub), and only a process linked to one takes part. Once messaging is [enabled](/docs/messaging/) in the global `caudra.toml`, these sessions take part: those that `caudra serve` and [`caudra node`](/docs/serve/#linked-processes-experimental) run, a one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts.
+
+The last three link to the hub that holds this machine's mail, picked as [The hub](/docs/messaging/#the-hub) describes. That link carries only messages. The hub shows neither the process nor its sessions in the web UI and opens nothing on the link. While the process runs, it dials again after a lost or failed link, so a hub started later picks it up. As it starts, the process waits at most one second for the hub. Without one it runs anyway, and a send fails with `Messaging needs a running hub`.
 
 A session that takes part answers to a [messaging name](/docs/messaging/#messaging-names) that resuming keeps, along with its inbound policy. Messages that arrive during a run join it at a safe boundary. A message to an idle session starts an automatic run that reads it. `--group` is TUI-only, but a session opened with saved [consumer group](/docs/messaging/#consumer-groups) memberships keeps them and takes their work between runs, as a TUI member does. A `--print` run never takes work.
 

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::autopilot::{ActionName, AutopilotHandle};
 use caudra_agent::headless::{HeadlessHandle, HeadlessParams};
+use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME};
@@ -349,6 +350,7 @@ pub fn run(
     remote_project_context: Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     autopilot_limits: Option<AutopilotConfig>,
+    peer_host: Option<Arc<PeerHost>>,
 ) -> Result<ExitCode> {
     let prompt = prompt_arg.ok_or_else(|| eyre!(NO_PROMPT))?;
 
@@ -427,6 +429,7 @@ pub fn run(
         remote_project_context,
         local_documents,
         autopilot: autopilot.clone(),
+        peer_host,
     })?;
 
     let HeadlessHandle {

@@ -211,7 +211,11 @@ impl Process {
 
     /// Opens a native channel through the hub to `session` on the node
     /// whose key is `node_key`.
-    async fn open(&self, node_key: &str, session: SessionId) -> Result<Channel, LinkError> {
+    pub(super) async fn open(
+        &self,
+        node_key: &str,
+        session: SessionId,
+    ) -> Result<Channel, LinkError> {
         time::timeout(WAIT, open_native(&self.link, node_key, session, CONTROLLER))
             .await
             .expect(NEVER_ANSWERED)
@@ -260,7 +264,7 @@ pub(super) fn refusal(opened: Result<Channel, LinkError>) -> CloseCode {
 }
 
 /// A hub and its own host, which shows `shown` and echoes every channel.
-fn hub_hosting(shown: SessionId) -> (Arc<LinkHub>, Arc<Echo>, TempDir) {
+pub(super) fn hub_hosting(shown: SessionId) -> (Arc<LinkHub>, Arc<Echo>, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let host = Arc::new(Echo::default());

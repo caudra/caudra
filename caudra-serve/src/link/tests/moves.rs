@@ -40,6 +40,7 @@ use super::{
     ANY_PORT, Agent, FIRST_EPOCH, HUB_LABEL, KIND_FIELD, POLL, Probe, Rig, WAIT, WEBSOCKET_SCHEME,
     accepted, dialer_holding, link_hub, told_status,
 };
+use crate::Access;
 use crate::link::api::local::own_uid;
 use crate::link::channels::{HostedSessions, Served, open_native, serve_control};
 use crate::link::dial::{self, Hub, LinkStore};
@@ -274,7 +275,7 @@ fn a_tuis_sessions_reach_a_server_of_its_state_started_after_it() {
     let session = SessionId::generate();
     let process = tui(&storage, root.path(), &[session], false, true);
 
-    let rig = Rig::around(TestServer::start_claimed_in(state));
+    let rig = Rig::around(TestServer::start_claimed_in(state, Access::default()));
 
     shown_by_a_tui(&rig, session);
     process.disconnect().unwrap();

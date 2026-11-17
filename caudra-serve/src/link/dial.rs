@@ -285,7 +285,7 @@ impl Dialer {
             let admitted = self.policy.snapshot().revision;
             self.activity.phase(&hub, LinkPhase::Connecting);
             let tried = tokio::select! {
-                tried = self.try_link(&hub) => tried?,
+                tried = dial(&self.store, &hub) => tried?,
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
                 () = self.policy.disabled_since(admitted) => continue,
             };
@@ -332,21 +332,6 @@ impl Dialer {
             print_line(line);
         } else {
             tracing::info!(message = %line, "link state changed");
-        }
-    }
-
-    /// Dials `hub` once. Fails only when the node's link storage refuses.
-    async fn try_link(&self, hub: &Hub) -> Result<Tried, LinkError> {
-        match hub {
-            Hub::Paired { id, .. } => dial_paired(&self.store, id).await,
-            #[cfg(unix)]
-            Hub::Local(path) => {
-                let session = match socket::dial(path).await {
-                    Ok(frames) => Session::local(frames, &self.store.identity, true).await,
-                    Err(error) => return unreachable(error),
-                };
-                handshaken(session, hub)
-            }
         }
     }
 
@@ -553,6 +538,23 @@ impl Dialer {
     }
 }
 
+/// Dials `hub` once, the server of this state over its socket only once that
+/// server proves it runs as this user. Fails only when the node's link
+/// storage refuses.
+pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, LinkError> {
+    match hub {
+        Hub::Paired { id, .. } => dial_paired(store, id).await,
+        #[cfg(unix)]
+        Hub::Local(path) => {
+            let session = match socket::dial(path).await {
+                Ok(frames) => Session::local(frames, &store.identity, true).await,
+                Err(error) => return unreachable(error),
+            };
+            handshaken(session, hub)
+        }
+    }
+}
+
 /// Dials paired hub `id` once, at each address it has in turn until one
 /// takes the handshake, and keeps that address as the one to dial first.
 /// Fails only when the node's link storage refuses.
@@ -677,7 +679,7 @@ fn unreachable(error: LinkError) -> Result<Tried, LinkError> {
 /// Capped exponential backoff with jitter: each ceiling doubles up to
 /// [`LAST_RETRY`], and each wait is drawn from the upper half of its
 /// ceiling, so nodes that lost a hub together do not dial it together.
-struct Backoff {
+pub(super) struct Backoff {
     ceiling: Duration,
 }
 
@@ -690,7 +692,7 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    fn next_wait(&mut self) -> Duration {
+    pub(super) fn next_wait(&mut self) -> Duration {
         let ceiling = self.ceiling;
         self.ceiling = ceiling.saturating_mul(2).min(LAST_RETRY);
         let half = ceiling / 2;

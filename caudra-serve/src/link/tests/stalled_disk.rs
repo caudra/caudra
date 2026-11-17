@@ -29,7 +29,7 @@ use super::{
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use crate::link::linked::HubLink;
 use crate::link::registry::node_id;
-use crate::link::{LINK_PATH, LinkHub, NodeKind, Selection, Trust, hello, now_ms};
+use crate::link::{Carries, LINK_PATH, LinkHub, NodeKind, Selection, Trust, hello, now_ms};
 use crate::node::NodeLookup;
 use crate::test_server::private_dir;
 
@@ -370,7 +370,14 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
     let waker = Waker::from(Arc::clone(&woken));
     let mut context = Context::from_waker(&waker);
     let _entered = runtime.enter();
-    let mut attaching = pin!(hub.attach(&id, NodeKind::Remote, FIRST_EPOCH, &hello, &link, false));
+    let mut attaching = pin!(hub.attach(
+        &id,
+        NodeKind::Remote,
+        FIRST_EPOCH,
+        &hello,
+        &link,
+        Carries::Channels
+    ));
 
     assert!(attaching.as_mut().poll(&mut context).is_pending());
     disk.release();

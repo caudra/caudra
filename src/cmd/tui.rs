@@ -17,6 +17,7 @@ use flume::{RecvTimeoutError as PatternRecvError, Sender as ChannelSender};
 use caudra_acp::STOP_WITHIN;
 use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
+use caudra_agent::headless;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
@@ -31,6 +32,7 @@ use caudra_config::{Config, Feature, SkillPacks, StorageConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::model::Model;
 use caudra_sandbox::InstanceRecord;
+use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
@@ -908,6 +910,23 @@ fn project_env_present(cwd: &Path) -> bool {
     }
 }
 
+/// The messaging host of a `--print` run or an SDK session, linked to the hub
+/// that holds this machine's mail when one does. A run in a sandbox messages
+/// no one.
+fn linked_messaging(
+    remote: bool,
+    config: &Config,
+    storage: &StateDir,
+) -> (Option<Arc<PeerHost>>, Option<MailLink>) {
+    let host = (!remote)
+        .then(|| headless::messaging_host(config.agent.features, &config.agent.messaging))
+        .flatten();
+    let mail = host
+        .as_deref()
+        .and_then(|host| MailLink::start(storage, &config.link, host));
+    (host, mail)
+}
+
 /// Holds `name` for the session before the UI starts, so a conflict stops
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
@@ -1643,6 +1662,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             .collect_prompt_slots(&stack.config.agent);
         let timeouts = stack.timeouts();
         let features = cli.startup.features;
+        let (peer_host, _mail_link) =
+            linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
         crate::sdk_mode::run(crate::sdk_mode::SdkParams {
             cli,
             model: stack.model,
@@ -1671,6 +1692,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             }),
             automations: stack.config.automations,
             autopilot: stack.config.autopilot,
+            peer_host,
         })
         .context("run sdk mode")?;
         super::sandbox::remember_session_source(
@@ -1698,6 +1720,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             .map(caudra_providers::ThinkingConfig::from)
             .unwrap_or_default();
         let timeouts = stack.timeouts();
+        let (peer_host, _mail_link) =
+            linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
         return crate::print::run(
             &stack.model,
             initial_prompt,
@@ -1728,6 +1752,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             workcell_runtime.remote_project_context().cloned(),
             workcell_runtime.local_documents().cloned(),
             cli.autopilot.then_some(stack.config.autopilot),
+            peer_host,
         )
         .map(Finish::Exit)
         .context("run print mode");
