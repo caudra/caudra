@@ -593,19 +593,17 @@ async fn stored_device(relay: &TestRelay, registered: &Registered) -> DeviceReco
 #[test_case(Topology::Local ; "local")]
 #[test_case(Topology::Split ; "split")]
 #[tokio::test]
-async fn a_new_label_closes_the_tunnel_and_only_it_reaches_the_device(topology: Topology) {
+async fn a_new_label_keeps_the_tunnel_and_only_it_reaches_the_device(topology: Topology) {
     let relay = TestRelay::start_in(topology, Limits::default())
         .await
         .unwrap();
-    let registered = register(&relay).await;
-    let (key_pkcs8, status) = issue(&registered, None).await;
-    let mut tunnel = relay.tunnel(&registered.key).await.unwrap();
+    let (registered, _, _opened) = online_device(&relay).await;
+    let mut open = connect(&relay, &registered.address()).await.unwrap();
     let label = Label::generate().unwrap();
 
     registered.client.set_label(&label.hash()).await.unwrap();
     relay.sync_mirror().await.unwrap();
 
-    assert!(tunnel.accept().await.is_err());
     assert_eq!(
         stored_device(&relay, &registered).await.label_hash,
         Some(label.hash())
@@ -619,13 +617,12 @@ async fn a_new_label_closes_the_tunnel_and_only_it_reaches_the_device(topology: 
         DeviceState::Bound(binding) => assert_eq!(binding.label_hash, Some(label.hash())),
         state => panic!("expected a bound device, got {state:?}"),
     }
-    let tunnel = relay.tunnel(&registered.key).await.unwrap();
-    let (_, _opened) = serve_device(tunnel, &status.chain_pem.unwrap(), key_pkcs8);
     assert!(connect(&relay, &registered.address()).await.is_err());
     let mut stream = connect(&relay, &label.address(&registered.device.host))
         .await
         .unwrap();
     round_trip(&mut stream).await;
+    round_trip(&mut open).await;
 }
 
 #[test_case(Topology::Local ; "local")]

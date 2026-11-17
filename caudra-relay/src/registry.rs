@@ -323,6 +323,15 @@ pub enum Registrant {
     New,
 }
 
+/// What mirroring a batch of changes did to the devices the relay admitted.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MirrorChanges {
+    /// Names of devices no longer admitted, whose tunnels close.
+    pub lost: Vec<String>,
+    /// Devices that kept their name under a new label hash.
+    pub relabelled: Vec<(String, Option<LabelHash>)>,
+}
+
 /// A device as its authority binds it, and as the relay mirrors it for tunnels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
@@ -1196,16 +1205,17 @@ impl Registry {
     /// Mirrors each change over an older version of its device, keeping a row for a device the
     /// authority no longer knows so no older answer brings it back. With `full`, the cursor of
     /// the authority's whole list, it also drops rows the list lacks that are not newer. Returns
-    /// the names of devices that were admitted before and no longer are, or whose label hash
-    /// changed, so their tunnels close and come back with the new one.
+    /// the devices that were admitted before and no longer are, whose tunnels close, and those
+    /// that kept their name under a new label hash, whose tunnels take it in place.
     pub async fn apply_changes(
         &self,
         changes: Vec<DeviceChange>,
         full: Option<u64>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<MirrorChanges> {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let mut lost = Vec::new();
+            let mut relabelled = Vec::new();
             for change in &changes {
                 let before: Option<(Option<String>, bool, i64, Option<String>)> = transaction
                     .query_row(
@@ -1226,7 +1236,7 @@ impl Registry {
                         Some(binding.name.as_str()),
                         Some(binding.public_key.to_string()),
                         false,
-                        binding.label_hash.as_ref().map(LabelHash::as_str),
+                        binding.label_hash.as_ref(),
                     ),
                     DeviceState::Revoked => (None, None, true, None),
                     DeviceState::Unknown => (None, None, false, None),
@@ -1252,12 +1262,21 @@ impl Registry {
                      ON CONFLICT (id) DO UPDATE SET name = excluded.name,
                      public_key = excluded.public_key, revoked = excluded.revoked,
                      version = excluded.version, label_hash = excluded.label_hash",
-                    params![change.id, name, public_key, revoked, version, label_hash],
+                    params![
+                        change.id,
+                        name,
+                        public_key,
+                        revoked,
+                        version,
+                        label_hash.map(LabelHash::as_str)
+                    ],
                 )?;
-                if let Some((admitted, admitted_hash)) = admitted
-                    && (name != Some(admitted.as_str()) || admitted_hash.as_deref() != label_hash)
-                {
-                    lost.push(admitted);
+                if let Some((admitted, admitted_hash)) = admitted {
+                    if name != Some(admitted.as_str()) {
+                        lost.push(admitted);
+                    } else if admitted_hash.as_deref() != label_hash.map(LabelHash::as_str) {
+                        relabelled.push((admitted, label_hash.cloned()));
+                    }
                 }
             }
             if let Some(cursor) = full {
@@ -1279,7 +1298,7 @@ impl Registry {
                 }
             }
             transaction.commit()?;
-            Ok(lost)
+            Ok(MirrorChanges { lost, relabelled })
         })
         .await
     }
@@ -1769,10 +1788,10 @@ mod tests {
 
     use super::{
         Applicant, Binding, ChallengeIntent, DAY_SECS, DeviceChange, DeviceRecord, DeviceState,
-        FailedOrder, FlaggedDevice, LABEL_CHANGES_PER_DAY, MIGRATIONS, NetworkAdmission,
-        OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError, RenewalWindow,
-        Result, WEEK_SECS, Work, YEAR_SECS, client_networks::PENDING_FLAG_LIFETIME_SECS,
-        migrate_to, sql_int, unix_int,
+        FailedOrder, FlaggedDevice, LABEL_CHANGES_PER_DAY, MIGRATIONS, MirrorChanges,
+        NetworkAdmission, OrderLimits, OrderRequest, RegistrationLimits, Registry, RegistryError,
+        RenewalWindow, Result, WEEK_SECS, Work, YEAR_SECS,
+        client_networks::PENDING_FLAG_LIFETIME_SECS, migrate_to, sql_int, unix_int,
     };
     use crate::{Limits, certificates::Issued, issuer::TxtRecord, throttle::ClientKey};
 
@@ -2389,7 +2408,8 @@ mod tests {
             true => Vec::<String>::new(),
             false => vec![MIRRORED_NAME.to_owned()],
         };
-        assert_eq!(lost, expected_lost);
+        assert_eq!(lost.lost, expected_lost);
+        assert!(lost.relabelled.is_empty());
         assert_eq!(
             registry
                 .mirrored(key.public_key().device_id())
@@ -2746,7 +2766,7 @@ mod tests {
             let changes = registry.changes(0, NO_LOCATION.into()).await.unwrap();
             mirror.apply_changes(changes.changes, None).await.unwrap()
         };
-        assert!(mirror_all().await.is_empty());
+        assert_eq!(mirror_all().await, MirrorChanges::default());
         assert_eq!(
             mirrored_label_hash(mirror.mirrored(device.id.clone()).await.unwrap()),
             Some(first)
@@ -2759,7 +2779,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(mirror_all().await, vec![device.name.clone()]);
+        assert_eq!(
+            mirror_all().await,
+            MirrorChanges {
+                lost: Vec::new(),
+                relabelled: vec![(device.name.clone(), Some(second.clone()))],
+            }
+        );
         assert_eq!(
             mirrored_label_hash(mirror.mirrored(device.id.clone()).await.unwrap()),
             Some(second)

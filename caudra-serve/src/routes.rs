@@ -440,6 +440,8 @@ mod tests {
     const SPOOFED_CONTROLLER: &str = "caudra-controller";
     const KEPT_HEADER: &str = "x-kept";
     const SOME_VALUE: &str = "someone";
+    const FOREIGN_HOST: &str = "elsewhere.example";
+    const UNKNOWN_API_PATH: &str = "/api/no-such-route";
 
     /// Loopback is always the last link, and the advice for a server no
     /// other device reaches tells a wildcard with no other address from a
@@ -488,6 +490,22 @@ mod tests {
     #[test]
     fn api_responses_are_never_cached_framed_or_sniffed() {
         assert_hardened(INFO_PATH);
+    }
+
+    /// Refusals tell browsers to send no referrer as well, so no page hands
+    /// its address to a site it links to, whatever it answered.
+    #[test_case(Some(FOREIGN_HOST), INFO_PATH, StatusCode::MISDIRECTED_REQUEST ; "unknown_host")]
+    #[test_case(None, UNKNOWN_API_PATH, StatusCode::NOT_FOUND ; "unknown_route")]
+    fn refusals_send_no_referrer(host: Option<&str>, path: &str, expected: StatusCode) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| match host {
+            Some(host) => request.header(HOST, host),
+            None => request.bearer_auth(server.server.secret().expose()),
+        });
+
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
     }
 
     #[cfg(not(feature = "web-ui"))]

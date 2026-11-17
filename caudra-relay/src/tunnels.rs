@@ -130,6 +130,14 @@ impl Tunnels {
         }
     }
 
+    /// Makes every later client of `name` match `label_hash`. Streams already open keep going,
+    /// and the device answers only requests for its current address on them.
+    pub fn relabel(&self, name: &str, label_hash: Option<LabelHash>) {
+        if let Some(entry) = self.online().get_mut(name) {
+            entry.route.label_hash = label_hash;
+        }
+    }
+
     pub fn kick(&self, name: &str) {
         if let Some(entry) = self.online().remove(name) {
             entry.kicked.cancel();

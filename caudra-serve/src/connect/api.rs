@@ -1,7 +1,9 @@
 //! `/api/connect`, where the command line and any signed-in device read
-//! connect's status, enable it, disable it, and forget the device.
+//! connect's status, enable it, disable it, rotate its address, and forget
+//! the device.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -10,12 +12,17 @@ use axum::{Extension, Json, Router};
 use caudra_config::connect::LocationChoice;
 use serde::{Deserialize, Serialize};
 
-use super::{Connect, ConnectRefusal, ConnectStatus, ENABLE_ANSWER_WITHIN};
+use super::{
+    Connect, ConnectLink, ConnectRefusal, ConnectStatus, ENABLE_ANSWER_WITHIN, ROTATE_ANSWER_WITHIN,
+};
+use crate::Ingress;
+use crate::auth::{Auth, Principal};
 use crate::lifetime::Lifetime;
 use crate::routes::AppState;
 
 pub(crate) const CONNECT_PATH: &str = "/api/connect";
 pub(crate) const CONNECT_DISABLE_PATH: &str = "/api/connect/disable";
+pub(crate) const CONNECT_ROTATE_PATH: &str = "/api/connect/rotate";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,10 +31,21 @@ pub(crate) struct ConnectChange {
     pub expected_device_id: Option<String>,
 }
 
+/// What rotating answers: connect's status, and for a browser that asked
+/// through the old address, a link that signs it in at the new one.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Rotated {
+    #[serde(flatten)]
+    pub status: ConnectStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+}
+
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(CONNECT_PATH, get(status).post(enable).delete(forget))
         .route(CONNECT_DISABLE_PATH, post(disable))
+        .route(CONNECT_ROTATE_PATH, post(rotate))
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Json<ConnectStatus> {
@@ -66,6 +84,78 @@ async fn disable(State(state): State<Arc<AppState>>) -> Response {
     answer(state.connect.disable().await)
 }
 
+/// `POST /api/connect/rotate`: gives the device a new secret address, once
+/// the relay answers, which can outlast the connection's lifetime.
+async fn rotate(
+    State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Extension(ingress): Extension<Ingress>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let _hold = lifetime.hold(ROTATE_ANSWER_WITHIN);
+    answer_rotation(
+        &state.auth,
+        state.connect.rotate(),
+        || state.connect.link(),
+        ingress,
+        &principal,
+    )
+    .await
+}
+
+/// Answers `rotation` once it ends. A browser that asked through the old
+/// address, which no longer reaches this server, also gets a one-time
+/// sign-in link at `link`, the new one, but only while it is still signed
+/// in then, so a browser signed out while the relay answered gets none. The
+/// link signs nobody in once that browser is signed out.
+async fn answer_rotation(
+    auth: &Auth,
+    rotation: impl Future<Output = Result<ConnectStatus, ConnectRefusal>>,
+    link: impl FnOnce() -> Option<ConnectLink>,
+    ingress: Ingress,
+    principal: &Principal,
+) -> Response {
+    let status = match rotation.await {
+        Ok(status) => status,
+        Err(refusal) => return answer(Err(refusal)),
+    };
+    let moved = ingress == Ingress::Connect
+        && matches!(principal, Principal::Device(_))
+        && status.rotation_pending.is_none();
+    let sign_in_url = moved
+        .then(link)
+        .flatten()
+        .and_then(|link| sign_in_link(auth, &link, principal));
+    Json(Rotated {
+        status,
+        sign_in_url,
+    })
+    .into_response()
+}
+
+fn sign_in_link(auth: &Auth, link: &ConnectLink, principal: &Principal) -> Option<String> {
+    match auth.mint_login_code_by(principal, Instant::now()) {
+        Ok(Some(code)) => {
+            tracing::info!(
+                ?principal,
+                "minted a sign-in code at the rotated connect address"
+            );
+            Some(code.connect_url(link))
+        }
+        Ok(None) => {
+            tracing::info!(
+                ?principal,
+                "a device signed out while it rotated the connect address gets no sign-in code"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not mint a sign-in code at the rotated connect address");
+            None
+        }
+    }
+}
+
 /// `DELETE /api/connect`: revokes the device at the relay and wipes it here.
 async fn forget(State(state): State<Arc<AppState>>) -> Response {
     answer(state.connect.forget().await)
@@ -90,6 +180,7 @@ mod tests {
     use std::fs;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::Arc;
+    use std::time::Instant;
 
     use axum::body::{Body, to_bytes};
     use axum::routing::post;
@@ -107,15 +198,20 @@ mod tests {
     use test_case::test_case;
     use tokio::io::duplex;
     use tokio::runtime::Handle;
+    use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
 
-    use super::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectChange, ConnectStatus, enable_holding};
-    use crate::auth::LOCALHOST;
+    use super::{
+        CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange, ConnectLink,
+        ConnectStatus, Rotated, answer_rotation, enable_holding,
+    };
+    use crate::auth::tests::{auth, redeemable_codes, signed_in};
+    use crate::auth::{LOCALHOST, Principal};
     use crate::connect::relay_tests::LocalRelay;
     use crate::connect::store::{Store, private_state};
     use crate::connect::{
-        Connect, ConnectState, RelayNetwork, STALE_CONNECT, SUSPENDED_DEVICE, Suspension,
-        UNAVAILABLE,
+        Connect, ConnectState, ROTATION_OFF, RelayNetwork, STALE_CONNECT, SUSPENDED_DEVICE,
+        Suspension, UNAVAILABLE,
     };
     use crate::lifetime::Lifetime;
     use crate::test_server::TestServer;
@@ -126,6 +222,7 @@ mod tests {
     const LOOPBACK: &str = "127.0.0.1:0";
     const BUFFER: usize = 64 * 1024;
     const PEER_PORT: u16 = 1;
+    const NEW_HOST: &str = "fresh-label.quiet-otter-7f3k.d.example.test";
 
     #[test_case((); "suspension_conflict")]
     fn enabling_a_suspended_device_returns_its_reason_and_contact(_: ()) {
@@ -294,6 +391,7 @@ mod tests {
     #[test_case(Method::POST, CONNECT_PATH ; "enable")]
     #[test_case(Method::POST, CONNECT_DISABLE_PATH ; "disable")]
     #[test_case(Method::DELETE, CONNECT_PATH ; "forget")]
+    #[test_case(Method::POST, CONNECT_ROTATE_PATH ; "rotate")]
     fn every_change_says_how_to_turn_the_experiment_on(method: Method, path: &str) {
         let server = TestServer::start();
         let token = server.device_token();
@@ -302,6 +400,76 @@ mod tests {
 
         assert_eq!(reply.status, StatusCode::CONFLICT);
         assert_eq!(reply.body, UNAVAILABLE);
+    }
+
+    #[test_case((); "connect_off")]
+    fn rotating_while_connect_is_off_says_to_turn_it_on(_: ()) {
+        let relay = LocalRelay::start();
+        let mut access = relay.access();
+        access.connect.as_mut().unwrap().enabled = false;
+        let server = TestServer::start_with_access(access);
+
+        let reply = server.send(Method::POST, CONNECT_ROTATE_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+        assert_eq!(reply.body.trim(), ROTATION_OFF);
+    }
+
+    enum SignOut {
+        Nobody,
+        TheDevice,
+        EveryDevice,
+    }
+
+    /// A browser signed out while the relay answers its rotation must not
+    /// get a sign-in link at the new address, nor leave a code behind.
+    #[test_case(SignOut::Nobody, true ; "still_signed_in")]
+    #[test_case(SignOut::TheDevice, false ; "device_signed_out")]
+    #[test_case(SignOut::EveryDevice, false ; "every_device_signed_out")]
+    #[tokio::test]
+    async fn a_rotation_links_only_a_browser_still_signed_in(sign_out: SignOut, linked: bool) {
+        let (_dir, auth) = auth();
+        let principal = signed_in(&auth, Instant::now());
+        let Principal::Device(device) = principal.clone() else {
+            unreachable!("a sign-in makes a device")
+        };
+        let state = private_state();
+        let connect = Connect::new(None, RelayNetwork::default(), state.path(), None);
+        let (arrived, put_arrived) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let rotation = async {
+            arrived.send(()).unwrap();
+            released.await.unwrap();
+            Ok(connect.status())
+        };
+        let link = || {
+            Some(ConnectLink {
+                host: NEW_HOST.to_owned(),
+                certified: true,
+            })
+        };
+        let signing_out = async {
+            put_arrived.await.unwrap();
+            match sign_out {
+                SignOut::Nobody => {}
+                SignOut::TheDevice => assert!(auth.devices().sign_out(&device).unwrap()),
+                SignOut::EveryDevice => auth.sign_out_all().unwrap(),
+            }
+            release.send(()).unwrap();
+        };
+
+        let (reply, ()) = tokio::join!(
+            answer_rotation(&auth, rotation, link, Ingress::Connect, &principal),
+            signing_out
+        );
+
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+        let rotated: Rotated = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rotated.sign_in_url.is_some(), linked);
+        assert_eq!(redeemable_codes(&auth, Instant::now()), usize::from(linked));
     }
 
     #[test_case((); "forget_receipt")]

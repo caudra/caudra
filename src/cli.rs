@@ -1141,6 +1141,13 @@ pub enum ConnectAction {
     Disable,
     /// Revoke this device at the relay and delete its keys and certificates
     Forget,
+    /// Give this device a new secret address. The current one stops working
+    /// once the relay accepts the new one
+    Rotate {
+        /// Confirm the address change without prompting
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -1996,6 +2003,8 @@ mod tests {
     #[test_case(&["caudra", "connect", "status"], Some(ConnectAction::Status) ; "status")]
     #[test_case(&["caudra", "connect", "disable"], Some(ConnectAction::Disable) ; "disable")]
     #[test_case(&["caudra", "connect", "forget"], Some(ConnectAction::Forget) ; "forget")]
+    #[test_case(&["caudra", "connect", "rotate"], Some(ConnectAction::Rotate { yes: false }) ; "rotate")]
+    #[test_case(&["caudra", "connect", "rotate", "--yes"], Some(ConnectAction::Rotate { yes: true }) ; "rotate_without_prompting")]
     fn connect_actions_parse(args: &[&str], expected: Option<ConnectAction>) {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(

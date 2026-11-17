@@ -8,7 +8,8 @@ use caudra_config::global_config_path;
 use caudra_lua::PluginHost;
 use caudra_serve::{
     Claim, ConnectPreview, Instance, STALE_CONNECT, connect_disable, connect_enable,
-    connect_forget, connect_location_change, connect_status,
+    connect_forget, connect_location_change, connect_rotate, connect_rotation_preview,
+    connect_status,
 };
 use caudra_storage::StateDir;
 use color_eyre::Result;
@@ -25,6 +26,8 @@ const ENABLED_FOR_NEXT: &str =
 const DISABLED_FOR_NEXT: &str = "caudra connect is off. No Caudra server runs.";
 const NO_SERVER: &str = "No Caudra server runs. Start one with caudra serve.";
 const CONFIRM_LOCATION: &str = "Changing location gives this device a new address. Run with --yes to confirm without a terminal.";
+const CONFIRM_ROTATION: &str =
+    "Rotating gives this device a new address. Run with --yes to confirm without a terminal.";
 const CONTINUE_PROMPT: &str = "Continue? [y/N] ";
 
 /// `caudra connect`: turns connect on in the global config and in the running
@@ -43,13 +46,12 @@ pub fn run(
         if let Some(message) = &preview.message {
             drop(claim);
             eprintln!("{message}");
-            if !confirm_location(yes, io::stdin().is_terminal(), || {
-                eprint!("{CONTINUE_PROMPT}");
-                io::stderr().flush()?;
-                let mut answer = String::new();
-                io::stdin().read_line(&mut answer)?;
-                Ok(answer)
-            })? {
+            if !confirm(
+                yes,
+                io::stdin().is_terminal(),
+                CONFIRM_LOCATION,
+                read_answer,
+            )? {
                 return Ok(ExitCode::FAILURE);
             }
             claim = Instance::claim(&storage, CLAIM_BUDGET)?;
@@ -69,7 +71,9 @@ pub fn run(
         && let Some(enabled) = match action {
             None => Some(true),
             Some(ConnectAction::Disable) => Some(false),
-            Some(ConnectAction::Status | ConnectAction::Forget) => None,
+            Some(ConnectAction::Status | ConnectAction::Forget | ConnectAction::Rotate { .. }) => {
+                None
+            }
         }
     {
         let path = global_config_path().ok_or_eyre(NO_GLOBAL_CONFIG)?;
@@ -84,7 +88,19 @@ pub fn run(
         )?,
         (None, Claim::Won(_)) => ENABLED_FOR_NEXT.to_owned(),
         (Some(ConnectAction::Status), Claim::Running(running)) => connect_status(&running)?,
-        (Some(ConnectAction::Status), Claim::Won(_)) => {
+        (Some(ConnectAction::Rotate { yes }), Claim::Running(running)) => {
+            eprintln!("{}", connect_rotation_preview(&running)?);
+            if !confirm(
+                yes,
+                io::stdin().is_terminal(),
+                CONFIRM_ROTATION,
+                read_answer,
+            )? {
+                return Ok(ExitCode::FAILURE);
+            }
+            connect_rotate(&running)?
+        }
+        (Some(ConnectAction::Status | ConnectAction::Rotate { .. }), Claim::Won(_)) => {
             eprintln!("{NO_SERVER}");
             return Ok(ExitCode::FAILURE);
         }
@@ -125,16 +141,19 @@ fn enable_preview(
     )?)
 }
 
-fn confirm_location(
+/// Whether the user confirmed an address change: `yes`, or an answer read
+/// on a terminal. Without one, it fails with `without_terminal`.
+fn confirm(
     yes: bool,
     terminal: bool,
+    without_terminal: &'static str,
     read_answer: impl FnOnce() -> io::Result<String>,
 ) -> Result<bool> {
     if yes {
         return Ok(true);
     }
     if !terminal {
-        bail!(CONFIRM_LOCATION);
+        bail!(without_terminal);
     }
     Ok(matches!(
         read_answer()?.trim().to_ascii_lowercase().as_str(),
@@ -142,21 +161,32 @@ fn confirm_location(
     ))
 }
 
+fn read_answer() -> io::Result<String> {
+    eprint!("{CONTINUE_PROMPT}");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::{CONFIRM_LOCATION, confirm_location};
+    use super::{CONFIRM_LOCATION, CONFIRM_ROTATION, confirm};
 
-    #[test_case(true, false; "yes_without_terminal")]
-    #[test_case(true, true; "yes_with_terminal")]
-    #[test_case(false, false; "non_interactive_refusal")]
-    fn confirmation_without_input(yes: bool, terminal: bool) {
-        let result = confirm_location(yes, terminal, || panic!("must not read input"));
+    #[test_case(true, false, CONFIRM_LOCATION; "yes_without_terminal")]
+    #[test_case(true, true, CONFIRM_LOCATION; "yes_with_terminal")]
+    #[test_case(false, false, CONFIRM_LOCATION; "non_interactive_refusal")]
+    #[test_case(false, false, CONFIRM_ROTATION; "non_interactive_rotation_refusal")]
+    fn confirmation_without_input(yes: bool, terminal: bool, without_terminal: &'static str) {
+        let result = confirm(yes, terminal, without_terminal, || {
+            panic!("must not read input")
+        });
         if yes {
             assert!(result.unwrap());
         } else {
-            assert_eq!(result.unwrap_err().to_string(), CONFIRM_LOCATION);
+            assert_eq!(result.unwrap_err().to_string(), without_terminal);
         }
     }
 
@@ -167,7 +197,7 @@ mod tests {
     #[test_case("", false; "end_of_input")]
     fn interactive_confirmation(answer: &str, confirmed: bool) {
         assert_eq!(
-            confirm_location(false, true, || Ok(answer.into())).unwrap(),
+            confirm(false, true, CONFIRM_LOCATION, || Ok(answer.into())).unwrap(),
             confirmed
         );
     }

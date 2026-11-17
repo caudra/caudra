@@ -51,7 +51,7 @@ use crate::{
     issuer::{IssueError, Issuer},
     metrics::{Metrics, Outcome, write_metric},
     network_cap::{ACCESS_DENIED_ALERT, NetworkCap},
-    registry::{Pruned, Registry, RegistryError, RelayCertificate},
+    registry::{MirrorChanges, Pruned, Registry, RegistryError, RelayCertificate},
     secret::{Secret, SecretError},
     sni::{ClientHello, read_client_hello},
     splice::{Traffic, splice},
@@ -605,19 +605,24 @@ pub(crate) async fn sync_mirror(shared: &Shared, full: bool) -> Result<(), SyncE
     }
     shared.location.send_replace(changes.location.clone());
     let changed = changes.changes.len();
-    let lost = shared
+    let MirrorChanges { lost, relabelled } = shared
         .registry
         .apply_changes(changes.changes, full.then_some(changes.cursor))
         .await?;
     for name in &lost {
         shared.tunnels.kick(name);
     }
+    let relabelled_count = relabelled.len();
+    for (name, label_hash) in relabelled {
+        shared.tunnels.relabel(&name, label_hash);
+    }
     *cursor = changes.cursor;
-    if full || !lost.is_empty() {
+    if full || !lost.is_empty() || relabelled_count > 0 {
         info!(
             full,
             changed,
             closed = lost.len(),
+            relabelled = relabelled_count,
             "mirrored the authority's devices"
         );
     }

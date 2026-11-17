@@ -10,7 +10,7 @@ use axum::{Extension, Json};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{LOGIN_CODE_LIFETIME, Principal};
+use crate::auth::{LOGIN_CODE_LIFETIME, Principal, unauthorized};
 use crate::interfaces::PairChoice;
 use crate::link::{duration_ms, now_ms};
 use crate::no_pair_line;
@@ -49,19 +49,18 @@ pub(crate) async fn invite(
     Extension(principal): Extension<Principal>,
 ) -> Response {
     let connect = state.connect.link();
-    let minted = state
-        .auth
-        .mint_login_code(Instant::now())
-        .map_err(|error| error.to_string())
-        .and_then(|code| {
-            code.pair_choices(&state.pair_interfaces, connect.as_ref())
-                .into_iter()
-                .map(|choice| {
-                    let qr = qr::view(&choice.url).map_err(|error| error.to_string())?;
-                    Ok(PairLink { choice, qr })
-                })
-                .collect::<Result<Vec<_>, String>>()
-        });
+    let minted = match state.auth.mint_login_code_by(&principal, Instant::now()) {
+        Ok(Some(code)) => code
+            .pair_choices(&state.pair_interfaces, connect.as_ref())
+            .into_iter()
+            .map(|choice| {
+                let qr = qr::view(&choice.url).map_err(|error| error.to_string())?;
+                Ok(PairLink { choice, qr })
+            })
+            .collect::<Result<Vec<_>, String>>(),
+        Ok(None) => return unauthorized(),
+        Err(error) => Err(error.to_string()),
+    };
     match minted {
         Ok(links) => {
             tracing::info!(

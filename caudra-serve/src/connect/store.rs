@@ -1,5 +1,6 @@
 //! What connect keeps in `<state>/connect/`, each file owner-only: the
-//! device key, the secret label of the device's address, the device the relay
+//! device key, the secret label of the device's address and the one a
+//! rotation waits to replace it with, the device the relay
 //! registered, the self-signed certificate, the CA certificate, and an order
 //! the relay may still be working on.
 
@@ -32,7 +33,9 @@ use super::{ConnectFailure, Suspension};
 pub(crate) const CONNECT_DIRECTORY: &str = "connect";
 const KEY_FILE: &str = "device-key.der";
 pub(super) const LABEL_FILE: &str = "label";
-const DEVICE_FILE: &str = "device.json";
+pub(super) const NEXT_LABEL_FILE: &str = "label.next";
+const ROTATION_REFUSED_FILE: &str = "rotation-refused";
+pub(super) const DEVICE_FILE: &str = "device.json";
 const SUSPENSION_FILE: &str = "suspension.json";
 const REGISTRATION_FILE: &str = "registration.json";
 const RETIRING_DIRECTORY: &str = "connect-retiring";
@@ -46,6 +49,8 @@ const FILE_LIMIT: usize = 64 * 1024;
 const WARNING_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(all(test, unix))]
 const PRIVATE_MODE: u32 = 0o700;
+#[cfg(test)]
+pub(super) const SAVE_FAILED: &str = "the test made this save fail";
 
 /// The device the relay registered, and the relay that did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +147,9 @@ pub(crate) struct PendingOrder {
 pub(crate) struct Store {
     directory: PathBuf,
     warnings: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    /// The files whose saves fail, for tests of what a failed write leaves.
+    #[cfg(test)]
+    failing: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Store {
@@ -149,6 +157,18 @@ impl Store {
         Self {
             directory: state.join(CONNECT_DIRECTORY),
             warnings: Arc::default(),
+            #[cfg(test)]
+            failing: Arc::default(),
+        }
+    }
+
+    /// Makes every later save of `name` fail, or succeed again.
+    #[cfg(test)]
+    pub(super) fn fail_saving(&self, name: &'static str, failing: bool) {
+        let mut names = self.failing.lock().unwrap_or_else(PoisonError::into_inner);
+        names.retain(|kept| *kept != name);
+        if failing {
+            names.push(name);
         }
     }
 
@@ -165,22 +185,86 @@ impl Store {
     /// The secret label clients reach this server under, made and saved the
     /// first time.
     pub(crate) fn label(&self) -> Result<Label, ConnectFailure> {
-        if let Some(label) = self.saved_label()? {
-            return Ok(label);
-        }
-        let label = Label::generate()?;
-        self.save(LABEL_FILE, Some(label.as_str().as_bytes()))?;
-        Ok(label)
+        self.made_label(LABEL_FILE)
     }
 
     /// The kept label, if any, never making one.
     pub(crate) fn saved_label(&self) -> Result<Option<Label>, ConnectFailure> {
-        self.load(LABEL_FILE)?
+        self.kept_label(LABEL_FILE)
+    }
+
+    /// The label a rotation replaces the label with once the relay holds its
+    /// hash, made and saved the first time.
+    pub(crate) fn next_label(&self) -> Result<Label, ConnectFailure> {
+        self.made_label(NEXT_LABEL_FILE)
+    }
+
+    pub(crate) fn saved_next_label(&self) -> Result<Option<Label>, ConnectFailure> {
+        self.kept_label(NEXT_LABEL_FILE)
+    }
+
+    pub(crate) fn drop_next_label(&self) -> Result<(), ConnectFailure> {
+        self.save(NEXT_LABEL_FILE, None)
+    }
+
+    /// Why the relay refused the label the last rotation asked for, kept
+    /// until another rotation or forgetting the device.
+    pub(crate) fn rotation_refusal(&self) -> Result<Option<String>, ConnectFailure> {
+        self.load(ROTATION_REFUSED_FILE)?
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| ConnectFailure::Corrupt(ROTATION_REFUSED_FILE))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn save_rotation_refusal(
+        &self,
+        refusal: Option<&str>,
+    ) -> Result<(), ConnectFailure> {
+        self.save(ROTATION_REFUSED_FILE, refusal.map(str::as_bytes))
+    }
+
+    /// Makes `next` the label, then drops the pending one. Interrupted
+    /// between the two, both files hold `next`, which
+    /// [`Store::settle_rotation`] finishes.
+    pub(crate) fn finish_rotation(&self, next: &Label) -> Result<(), ConnectFailure> {
+        self.save(LABEL_FILE, Some(next.as_str().as_bytes()))?;
+        self.drop_next_label()
+    }
+
+    /// Finishes a rotation interrupted after the relay took its hash, which
+    /// `accepted`, the hash the device record says the relay holds, shows,
+    /// and answers the pending label that still waits for the relay.
+    pub(crate) fn settle_rotation(
+        &self,
+        accepted: Option<&LabelHash>,
+    ) -> Result<Option<Label>, ConnectFailure> {
+        let Some(next) = self.saved_next_label()? else {
+            return Ok(None);
+        };
+        if accepted == Some(&next.hash()) || self.saved_label()?.as_ref() == Some(&next) {
+            self.finish_rotation(&next)?;
+            return Ok(None);
+        }
+        Ok(Some(next))
+    }
+
+    fn made_label(&self, name: &'static str) -> Result<Label, ConnectFailure> {
+        if let Some(label) = self.kept_label(name)? {
+            return Ok(label);
+        }
+        let label = Label::generate()?;
+        self.save(name, Some(label.as_str().as_bytes()))?;
+        Ok(label)
+    }
+
+    fn kept_label(&self, name: &'static str) -> Result<Option<Label>, ConnectFailure> {
+        self.load(name)?
             .map(|bytes| {
                 str::from_utf8(&bytes)
                     .ok()
                     .and_then(|text| Label::parse(text).ok())
-                    .ok_or(ConnectFailure::Corrupt(LABEL_FILE))
+                    .ok_or(ConnectFailure::Corrupt(name))
             })
             .transpose()
     }
@@ -400,6 +484,8 @@ impl Store {
         Self {
             directory: self.directory.with_file_name(RETIRING_DIRECTORY),
             warnings: Arc::clone(&self.warnings),
+            #[cfg(test)]
+            failing: Arc::clone(&self.failing),
         }
     }
 
@@ -471,6 +557,15 @@ impl Store {
     /// Writes `contents`, or removes the file for `None`, over whatever
     /// another writer saved first.
     fn save(&self, name: &str, contents: Option<&[u8]>) -> Result<(), ConnectFailure> {
+        #[cfg(test)]
+        if self
+            .failing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&name)
+        {
+            return Err(io::Error::other(SAVE_FAILED).into());
+        }
         Self::save_file(self.file(name)?, contents)
     }
 
@@ -529,8 +624,8 @@ mod tests {
 
     use super::{
         CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FORGOTTEN_DIRECTORY, KEY_FILE,
-        LABEL_FILE, PendingRegistration, RETIRING_EXTENSION, RetiringDevice, Store, StoredDevice,
-        WARNING_INTERVAL, private_state, warning_due,
+        LABEL_FILE, NEXT_LABEL_FILE, PendingRegistration, RETIRING_EXTENSION, RetiringDevice,
+        Store, StoredDevice, WARNING_INTERVAL, private_state, warning_due,
     };
     use crate::connect::ConnectFailure;
     use test_case::test_case;
@@ -575,6 +670,58 @@ mod tests {
         store.wipe().unwrap();
         assert_eq!(store.saved_label().unwrap(), None);
         assert_ne!(store.label().unwrap(), made);
+    }
+
+    enum Interrupted {
+        BeforeTheRelayTookIt,
+        AfterTheDeviceRecord,
+        AfterTheLabelFile,
+    }
+
+    /// A pending label replaces the label only once the device record holds
+    /// its hash, which the relay took, or once the label file already holds
+    /// it. Otherwise the label stays and the rotation still waits.
+    #[test_case(Interrupted::BeforeTheRelayTookIt, true ; "before_the_relay_took_it")]
+    #[test_case(Interrupted::AfterTheDeviceRecord, false ; "after_the_device_record")]
+    #[test_case(Interrupted::AfterTheLabelFile, false ; "after_the_label_file")]
+    fn an_interrupted_rotation_settles_only_on_what_the_relay_took(
+        interrupted: Interrupted,
+        waits: bool,
+    ) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let live = store.label().unwrap();
+        let next = store.next_label().unwrap();
+        let accepted = match interrupted {
+            Interrupted::BeforeTheRelayTookIt => live.hash(),
+            Interrupted::AfterTheDeviceRecord => next.hash(),
+            Interrupted::AfterTheLabelFile => {
+                store
+                    .save(LABEL_FILE, Some(next.as_str().as_bytes()))
+                    .unwrap();
+                next.hash()
+            }
+        };
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(store.directory.join(NEXT_LABEL_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & MODE_BITS,
+            OWNER_READ_WRITE
+        );
+
+        let waiting = store.settle_rotation(Some(&accepted)).unwrap();
+
+        let (label, pending) = if waits {
+            (live, Some(next))
+        } else {
+            (next, None)
+        };
+        assert_eq!(waiting, pending);
+        assert_eq!(store.saved_label().unwrap(), Some(label));
+        assert_eq!(store.saved_next_label().unwrap(), pending);
     }
 
     #[test]

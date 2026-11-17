@@ -21,6 +21,8 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -58,10 +60,10 @@ use store::{PendingRegistration, RetiringDevice, Store, StoredDevice};
 
 pub(crate) use api::routes;
 #[cfg(test)]
-pub(crate) use api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
+pub(crate) use api::{CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH};
 pub use command::{
     ConnectPreview, connect_disable, connect_enable, connect_forget, connect_location_change,
-    connect_status,
+    connect_rotate, connect_rotation_preview, connect_status,
 };
 
 /// How `caudra serve pair` and the sign-in dialogs name the connect link.
@@ -101,9 +103,20 @@ const ENABLE_ANSWER_SLACK: Duration = Duration::from_secs(5);
 /// open that long, past the connection's own lifetime, and the command
 /// line waits as long for the answer.
 const ENABLE_ANSWER_WITHIN: Duration = ENABLE_WAIT.saturating_add(ENABLE_ANSWER_SLACK);
+/// How long a rotation waits for another connect change to end before it
+/// says connect is busy.
+const ROTATE_CONTROL_WAIT: Duration = Duration::from_secs(5);
+/// How long a rotation request may take, as [`ENABLE_ANSWER_WITHIN`] says
+/// for enabling: the wait for other changes, the relay's answer to the new
+/// label, and the slack to write it back.
+const ROTATE_ANSWER_WITHIN: Duration = ROTATE_CONTROL_WAIT
+    .saturating_add(tunnel::REQUEST_TIMEOUT)
+    .saturating_add(ENABLE_ANSWER_SLACK);
 const MILLISECONDS_PER_SECOND: u64 = 1000;
+const BAD_REQUEST: u16 = 400;
 const NOT_FOUND: u16 = 404;
 const GONE: u16 = 410;
+const FIRST_SERVER_ERROR: u16 = 500;
 const MAX_DEVICE_LABEL: usize = 63;
 const RETIREMENT_RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETIREMENT_RETRY_LAST: Duration = Duration::from_secs(60 * 60);
@@ -121,6 +134,14 @@ pub const STALE_CONNECT: &str =
     "The connect device changed since confirmation. Refresh its status and confirm the move again.";
 const WRONG_DEVICE_HOST: &str = "the relay returned a device host outside the configured device zone or inconsistent with its name";
 const UNAVAILABLE: &str = "caudra connect is experimental and off on the running server. Set `connect = true` under [experimental] in the global caudra.toml, then restart caudra serve.\n";
+const ROTATION_OFF: &str =
+    "caudra connect is off. Turn it on with caudra connect before you rotate its address.";
+const ROTATION_WITHOUT_ADDRESS: &str = "This server has no connect address yet. Rotate it once the relay has registered it and accepted its address.";
+const ROTATION_WAITING: &str = "The new address waits for the relay. The current address keeps working, and this server tries again later.";
+const ROTATION_LIMIT: &str = "The relay takes no more address changes today. The current address keeps working, and this server tries again later.";
+const CONNECT_BUSY: &str = "caudra connect is busy with another change. Try again in a moment.";
+const ROTATION_REFUSED: &str = "The relay refused the new address: ";
+const ROTATE_AGAIN: &str = "Rotate again.";
 
 #[derive(Debug, Error)]
 pub(crate) enum ConnectFailure {
@@ -172,6 +193,37 @@ impl ConnectFailure {
         )
     }
 
+    /// Whether the relay refused a label for good: a relay without labels,
+    /// or one that calls the request malformed. Any other refusal may pass,
+    /// and a lost or failed answer leaves open whether it took the label.
+    fn refuses_label(&self) -> bool {
+        matches!(
+            self,
+            Self::Relay(
+                ConnectError::RelayTooOld
+                    | ConnectError::Api {
+                        status: BAD_REQUEST,
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// Whether the relay surely did not act on the request: it answered
+    /// with a client error, or predates it.
+    fn left_untouched(&self) -> bool {
+        matches!(
+            self,
+            Self::Relay(
+                ConnectError::RelayTooOld
+                    | ConnectError::Api {
+                        status: BAD_REQUEST..FIRST_SERVER_ERROR,
+                        ..
+                    }
+            )
+        )
+    }
+
     fn registration_refused(&self) -> bool {
         matches!(
             self,
@@ -198,6 +250,12 @@ pub(crate) enum ConnectRefusal {
     Unavailable,
     #[error("{0}")]
     Suspended(Suspension),
+    #[error("{ROTATION_OFF}")]
+    Off,
+    #[error("{ROTATION_WITHOUT_ADDRESS}")]
+    NoAddress,
+    #[error("{CONNECT_BUSY}")]
+    Busy,
     #[error("{0}")]
     Failed(#[from] ConnectFailure),
 }
@@ -205,7 +263,9 @@ pub(crate) enum ConnectRefusal {
 impl ConnectRefusal {
     fn status(&self) -> StatusCode {
         match self {
-            Self::Stale | Self::Suspended(_) => StatusCode::CONFLICT,
+            Self::Stale | Self::Suspended(_) | Self::Off | Self::NoAddress | Self::Busy => {
+                StatusCode::CONFLICT
+            }
             Self::OwnLocation => StatusCode::BAD_REQUEST,
             Self::Unavailable => StatusCode::CONFLICT,
             Self::Failed(_) => StatusCode::BAD_GATEWAY,
@@ -262,6 +322,14 @@ pub(crate) struct ConnectStatus {
     /// empty until a later device poll sends it again.
     #[serde(default)]
     pub label_pending: bool,
+    /// Why the address a rotation asked for waits while `host` keeps
+    /// working, until the relay accepts the new label.
+    #[serde(default)]
+    pub rotation_pending: Option<String>,
+    /// Why the relay refused the address the last rotation asked for, kept
+    /// until another rotation or forgetting the device.
+    #[serde(default)]
+    pub rotation_refused: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -487,49 +555,138 @@ struct Session {
     client: RelayClient,
     key: Arc<DeviceKey>,
     device: StoredDevice,
-    /// The label this server answers at once the relay holds its hash.
+    labels: Mutex<Labels>,
+    /// Set while a rotation failed in a way a retry soon may fix.
+    rotation_retry: AtomicBool,
+    /// Wakes the maintenance loop once a rotation outside it failed so.
+    rotation_wake: Notify,
+}
+
+/// The labels of a session, which change together.
+struct Labels {
+    /// The label this server answers at once the relay holds its hash,
+    /// replaced only by a rotation the relay accepted.
     label: Label,
     /// The label hash the relay holds for the device, as far as connect knows.
-    accepted: Mutex<Option<LabelHash>>,
+    accepted: Option<LabelHash>,
+    /// The pending label a rotation sent the relay, from just before it sent
+    /// it until a definitive answer. Its address is admitted beside the
+    /// label's meanwhile, since the relay routes it as soon as it takes its
+    /// hash, even when its answer is lost.
+    sent: Option<Label>,
+    /// A pending label the relay took, or got with no answer that rules out
+    /// taking it, so a refusal later says nothing of what it holds.
+    maybe_held: Option<Label>,
 }
 
 impl Session {
-    fn new(client: RelayClient, key: Arc<DeviceKey>, device: StoredDevice, label: Label) -> Self {
-        let accepted = Mutex::new(device.label_hash.clone());
+    /// A session for `device`, with `next` the label a rotation that an
+    /// earlier run started waits on, sent or not as far as this one knows.
+    fn new(
+        client: RelayClient,
+        key: Arc<DeviceKey>,
+        device: StoredDevice,
+        label: Label,
+        next: Option<Label>,
+    ) -> Self {
+        let rotating = next.is_some();
+        let labels = Labels {
+            label,
+            accepted: device.label_hash.clone(),
+            sent: next.clone(),
+            maybe_held: next,
+        };
         Self {
             client,
             key,
             device,
-            label,
-            accepted,
+            labels: Mutex::new(labels),
+            rotation_retry: AtomicBool::new(rotating),
+            rotation_wake: Notify::new(),
         }
     }
 
+    fn labels(&self) -> MutexGuard<'_, Labels> {
+        self.labels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn label(&self) -> Label {
+        self.labels().label.clone()
+    }
+
     fn accepted(&self) -> Option<LabelHash> {
-        self.accepted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.labels().accepted.clone()
     }
 
     /// Records the label hash the relay holds, and answers whether it changed.
     fn accept(&self, label_hash: Option<LabelHash>) -> bool {
-        let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
-        let changed = *accepted != label_hash;
-        *accepted = label_hash;
+        let mut labels = self.labels();
+        let changed = labels.accepted != label_hash;
+        labels.accepted = label_hash;
         changed
+    }
+
+    /// Admits the address of `sent` beside the label's, or stops admitting
+    /// one.
+    fn admit(&self, sent: Option<Label>) {
+        self.labels().sent = sent;
+    }
+
+    /// Notes the pending label the relay may hold, or that it surely holds
+    /// none.
+    fn may_hold(&self, next: Option<&Label>) {
+        self.labels().maybe_held = next.cloned();
+    }
+
+    fn maybe_holds(&self, next: &Label) -> bool {
+        self.labels().maybe_held.as_ref() == Some(next)
+    }
+
+    /// Whether it is unclear if the relay holds a pending label.
+    fn unsure(&self) -> bool {
+        self.labels().maybe_held.is_some()
+    }
+
+    /// Answers at `label` from now on, whose hash the relay accepted.
+    fn rotate(&self, label: Label) {
+        let mut labels = self.labels();
+        labels.accepted = Some(label.hash());
+        labels.label = label;
+        labels.sent = None;
+        labels.maybe_held = None;
     }
 
     /// `<label>.<device host>`, the only address the relay passes on, once
     /// the relay holds the label's hash. Nothing publishes another address.
     fn address(&self) -> Option<String> {
-        (self.accepted() == Some(self.label.hash())).then(|| self.label.address(&self.device.host))
+        let labels = self.labels();
+        (labels.accepted == Some(labels.label.hash()))
+            .then(|| labels.label.address(&self.device.host))
+    }
+
+    /// The address of the label a rotation sent and has no definitive
+    /// answer for, if any.
+    fn sent_address(&self) -> Option<String> {
+        self.labels()
+            .sent
+            .as_ref()
+            .map(|sent| sent.address(&self.device.host))
     }
 
     /// [`Session::address`] as the URL linked nodes dial.
     fn link_address(&self) -> Option<Url> {
         self.address()
             .and_then(|address| Url::parse(&format!("{HTTPS_SCHEME}{address}")).ok())
+    }
+
+    /// Records whether the last rotation attempt failed in a way a retry
+    /// soon may fix.
+    fn retry_rotation(&self, soon: bool) {
+        self.rotation_retry.store(soon, Ordering::Relaxed);
+    }
+
+    fn retries_rotation(&self) -> bool {
+        self.rotation_retry.load(Ordering::Relaxed)
     }
 }
 
@@ -547,6 +704,8 @@ pub(crate) struct Connect {
     links: Option<Arc<LinkHub>>,
     serving: OnceLock<Serving>,
     running: Mutex<Option<Arc<RunningConnect>>>,
+    /// The running connect's session once the relay registered the device.
+    session: Mutex<Option<Arc<Session>>>,
     /// Held by enabling, disabling, and forgetting, one at a time.
     control: Arc<AsyncMutex<()>>,
     writes: Arc<Mutex<()>>,
@@ -617,6 +776,8 @@ impl Connect {
             suspended: None,
             client_networks_capped_until: None,
             label_pending: false,
+            rotation_pending: None,
+            rotation_refused: None,
         };
         if let Some(config) = &config {
             status.suspended = store.suspension();
@@ -635,6 +796,10 @@ impl Connect {
                         if !status.move_required {
                             status.location = location_status(&device, &locations);
                         }
+                        status.rotation_pending = store
+                            .settle_rotation(device.label_hash.as_ref())?
+                            .map(|_| ROTATION_WAITING.to_owned());
+                        status.rotation_refused = store.rotation_refusal()?;
                         let label = store.saved_label()?;
                         let accepted = label
                             .as_ref()
@@ -693,6 +858,7 @@ impl Connect {
             links,
             serving: OnceLock::new(),
             running: Mutex::default(),
+            session: Mutex::default(),
             control: Arc::new(AsyncMutex::new(())),
             writes: Arc::default(),
             retirement_wake: Notify::new(),
@@ -730,23 +896,36 @@ impl Connect {
         status.client_networks_capped_until = status
             .client_networks_capped_until
             .filter(|until| *until > milliseconds(now()));
+        if !status.is_active() {
+            status.rotation_pending = None;
+        }
         status
     }
 
     /// Whether a Host field names the host browsers reach this server under
-    /// while connect is on, with no port or the HTTPS one.
+    /// while connect is on, or the one a rotation waits for, with no port or
+    /// the HTTPS one.
     pub(crate) fn admits_host(&self, field: &str) -> bool {
         let name = match field.rsplit_once(':') {
             Some((name, port)) if port.parse() == Ok(HTTPS_PORT) => name,
             Some(_) => return false,
             None => field,
         };
-        let status = self.status.borrow();
-        status.is_active()
-            && status
-                .host
-                .as_deref()
-                .is_some_and(|host| host.eq_ignore_ascii_case(name))
+        let names = |host: &str| host.eq_ignore_ascii_case(name);
+        let (active, published) = {
+            let status = self.status.borrow();
+            (
+                status.is_active(),
+                status.host.as_deref().is_some_and(names),
+            )
+        };
+        active
+            && (published
+                || self
+                    .session()
+                    .as_ref()
+                    .and_then(|session| session.sent_address())
+                    .is_some_and(|next| names(&next)))
     }
 
     pub(crate) fn admits_sign_in(&self, ip: IpAddr) -> Option<Instant> {
@@ -947,10 +1126,232 @@ impl Connect {
             status.certificate_error = None;
             status.suspended = None;
             status.client_networks_capped_until = None;
+            status.rotation_pending = None;
+            status.rotation_refused = None;
         });
         let mut status = self.status();
         status.retirement_queued = retired;
         Ok(status)
+    }
+
+    /// Gives the device a new secret label, kept pending beside the current
+    /// one until the relay holds its hash, then made the label, with its
+    /// address published and handed to linked nodes. The current address
+    /// keeps working until then, through a relay at its daily limit of label
+    /// changes as well, and a later device poll sends the pending label again.
+    pub(crate) async fn rotate(&self) -> Result<ConnectStatus, ConnectRefusal> {
+        if self.config.is_none() {
+            return Err(ConnectRefusal::Unavailable);
+        }
+        let control = time::timeout(ROTATE_CONTROL_WAIT, Arc::clone(&self.control).lock_owned())
+            .await
+            .map_err(|_| ConnectRefusal::Busy)?;
+        let session = self.rotatable()?;
+        let device_id = session.device.id.clone();
+        let (control, made) = self
+            .store_work(control, move |store| {
+                if store.device()?.is_none_or(|kept| kept.id != device_id) {
+                    return Ok(None);
+                }
+                let made = store.saved_next_label()?.is_none();
+                store.next_label()?;
+                store.save_rotation_refusal(None)?;
+                Ok(Some(made))
+            })
+            .await?;
+        let Some(made) = made else {
+            return Err(ConnectRefusal::Off);
+        };
+        let pending = self.while_current(&session, || {
+            self.status.send_modify(|status| {
+                status
+                    .rotation_pending
+                    .get_or_insert_with(|| ROTATION_WAITING.to_owned());
+                status.rotation_refused = None;
+            });
+        });
+        if !pending {
+            if made {
+                self.store_work(control, |store| store.drop_next_label())
+                    .await?;
+            }
+            return Err(ConnectRefusal::Off);
+        }
+        match self.advance_rotation(control, &session).await {
+            Ok(()) => Ok(self.status()),
+            Err(error) if error.is_suspension() => {
+                let stop = self.running().as_ref().map(|running| running.stop.clone());
+                if let Some(stop) = stop {
+                    self.suspend(error, &stop).await;
+                }
+                Err(ConnectRefusal::Suspended(
+                    self.status().suspended.unwrap_or_else(Suspension::unknown),
+                ))
+            }
+            Err(error) => {
+                if session.retries_rotation() {
+                    session.rotation_wake.notify_one();
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// The running session, which has an address a rotation replaces, or
+    /// why there is none.
+    fn rotatable(&self) -> Result<Arc<Session>, ConnectRefusal> {
+        if let Some(suspension) = self.status().suspended {
+            return Err(ConnectRefusal::Suspended(suspension));
+        }
+        if !self
+            .running()
+            .as_ref()
+            .is_some_and(|running| !running.stop.is_cancelled())
+        {
+            return Err(ConnectRefusal::Off);
+        }
+        self.session()
+            .clone()
+            .filter(|session| session.address().is_some())
+            .ok_or(ConnectRefusal::NoAddress)
+    }
+
+    /// Runs `work` while `session` is the running one and nothing stopped it,
+    /// and answers whether it ran. A stop that withdraws the address waits
+    /// for `work` to end, so `work` never publishes after it.
+    fn while_current(&self, session: &Session, work: impl FnOnce()) -> bool {
+        let running = self.running();
+        let current = running
+            .as_ref()
+            .is_some_and(|running| !running.stop.is_cancelled())
+            && self
+                .session()
+                .as_deref()
+                .is_some_and(|live| ptr::eq(live, session));
+        if current {
+            work();
+        }
+        current
+    }
+
+    /// Advances the pending rotation, keeping its failure in the status, and
+    /// retrying soon while the rotation waits and the relay may hold its
+    /// label. Only a rotation's first failure is a warning.
+    async fn advance_rotation(
+        &self,
+        control: OwnedMutexGuard<()>,
+        session: &Session,
+    ) -> Result<(), ConnectFailure> {
+        let advanced = self.send_rotation(control, session).await;
+        let mut still_pending = false;
+        if let Err(error) = &advanced
+            && !error.is_suspension()
+        {
+            let mut first = false;
+            self.status.send_if_modified(|status| {
+                still_pending = status.rotation_pending.is_some();
+                first = matches!(
+                    status.rotation_pending.as_deref(),
+                    None | Some(ROTATION_WAITING | ROTATION_LIMIT)
+                );
+                if still_pending {
+                    status.rotation_pending = Some(error.to_string());
+                }
+                still_pending
+            });
+            if first {
+                tracing::warn!(%error, "could not send the rotated connect label to the relay");
+            } else {
+                tracing::debug!(%error, "still could not send the rotated connect label to the relay");
+            }
+        }
+        session.retry_rotation(still_pending && session.unsure());
+        advanced
+    }
+
+    /// Sends the pending label's hash, and once the relay holds it, makes the
+    /// pending label the label and publishes its address while the session
+    /// still runs. A relay at its daily limit keeps the current label, which
+    /// then keeps working, and the pending one for a later attempt. Its answer
+    /// settles no earlier attempt still on its way, so a pending address that
+    /// an earlier attempt may have left at the relay stays admitted. A relay
+    /// that refuses the label for good ends the rotation, unless an earlier
+    /// attempt may have left the relay holding it, a taken label that this
+    /// server then failed to save included.
+    async fn send_rotation(
+        &self,
+        control: OwnedMutexGuard<()>,
+        session: &Session,
+    ) -> Result<(), ConnectFailure> {
+        let (control, (next, kept)) = self
+            .store_work(control, |store| {
+                Ok((store.saved_next_label()?, store.device()?))
+            })
+            .await?;
+        let (Some(next), Some(mut kept)) = (next, kept.filter(|kept| kept.id == session.device.id))
+        else {
+            session.admit(None);
+            self.status
+                .send_modify(|status| status.rotation_pending = None);
+            return Ok(());
+        };
+        let next_hash = next.hash();
+        if kept.label_hash.as_ref() != Some(&next_hash) {
+            session.admit(Some(next.clone()));
+            match session.client.set_label(&next_hash).await {
+                Ok(()) => {
+                    session.may_hold(Some(&next));
+                    kept.label_hash = Some(next_hash);
+                }
+                Err(ConnectError::Api {
+                    code: ErrorCode::LabelChangeLimit,
+                    ..
+                }) => {
+                    if !session.maybe_holds(&next) {
+                        session.admit(None);
+                    }
+                    tracing::debug!(name = %kept.name, "the relay takes no connect label change today; the rotation waits");
+                    self.status.send_modify(|status| {
+                        status.rotation_pending = Some(ROTATION_LIMIT.to_owned());
+                    });
+                    return Ok(());
+                }
+                Err(error) => {
+                    let error = ConnectFailure::from(error);
+                    if !error.left_untouched() {
+                        session.may_hold(Some(&next));
+                    }
+                    if error.refuses_label() && !session.maybe_holds(&next) {
+                        session.admit(None);
+                        let refused = format!("{ROTATION_REFUSED}{error}. {ROTATE_AGAIN}");
+                        let saved = refused.clone();
+                        self.store_work(control, move |store| {
+                            store.drop_next_label()?;
+                            store.save_rotation_refusal(Some(&saved))
+                        })
+                        .await?;
+                        self.status.send_modify(|status| {
+                            status.rotation_pending = None;
+                            status.rotation_refused = Some(refused);
+                        });
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let finished = next.clone();
+        let (_control, ()) = self
+            .store_work(control, move |store| {
+                store.save_device(&kept)?;
+                store.finish_rotation(&finished)
+            })
+            .await?;
+        session.rotate(next);
+        let published = self.while_current(session, || self.publish_address(session));
+        self.status
+            .send_modify(|status| status.rotation_pending = None);
+        tracing::info!(name = %session.device.name, published, "connect rotated this device's address");
+        Ok(())
     }
 
     async fn store_work<T: Send + 'static>(
@@ -1055,10 +1456,13 @@ impl Connect {
         else {
             return;
         };
+        let session = Arc::new(session);
+        *self.session() = Some(Arc::clone(&session));
         let result = tokio::try_join!(
             self.maintain_certificate(&session, &stop),
             tunnel::run(&self, &session, &stop),
         );
+        self.session().take();
         if let Err(error) = result {
             self.suspend(error, &stop).await;
         }
@@ -1194,6 +1598,14 @@ impl Connect {
             Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
             Err(error) => tracing::warn!(%error, "could not read connect device status"),
         }
+        if self.status.borrow().rotation_pending.is_some() {
+            let control = Arc::clone(&self.control).lock_owned().await;
+            if let Err(error) = self.advance_rotation(control, session).await
+                && error.is_suspension()
+            {
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -1207,11 +1619,11 @@ impl Connect {
         session: &Session,
         relay_has_label: bool,
     ) -> Result<(), ConnectFailure> {
-        let label_hash = session.label.hash();
-        if relay_has_label && session.accepted().as_ref() == Some(&label_hash) {
+        if relay_has_label && session.accepted() == Some(session.label().hash()) {
             return Ok(());
         }
         let control = Arc::clone(&self.control).lock_owned().await;
+        let label_hash = session.label().hash();
         let (mut control, kept) = self.store_work(control, |store| store.device()).await?;
         let Some(mut kept) = kept.filter(|kept| kept.id == session.device.id) else {
             return Ok(());
@@ -1270,7 +1682,8 @@ impl Connect {
                 code: ErrorCode::LabelChangeLimit,
                 ..
             }) => {
-                if self.status.borrow().label_pending {
+                let status = self.status.borrow();
+                if status.label_pending || status.rotation_pending.is_some() {
                     tracing::debug!(name = %device.name, "the relay still takes no connect label change");
                 } else {
                     tracing::warn!(name = %device.name,
@@ -1354,11 +1767,18 @@ impl Connect {
                 status.move_required = false;
                 status.location = choice_status(choice, &self.locations);
                 status.certificate_valid_until = None;
+                status.rotation_pending = None;
+                status.rotation_refused = None;
             });
             kept = None;
         }
-        let (next_control, (key, label)) = self
-            .store_work(control, |store| Ok((store.device_key()?, store.label()?)))
+        let accepted = kept.as_ref().and_then(|device| device.label_hash.clone());
+        let (next_control, (key, next, label)) = self
+            .store_work(control, move |store| {
+                let key = store.device_key()?;
+                let next = store.settle_rotation(accepted.as_ref())?;
+                Ok((key, next, store.label()?))
+            })
             .await?;
         control = next_control;
         let key = Arc::new(key);
@@ -1445,12 +1865,19 @@ impl Connect {
             })
             .await?;
         self.certificates.install_self_signed(&made)?;
-        let session = Session::new(client, key, device, label);
+        let rotating = next.is_some();
+        let session = Session::new(client, key, device, label, next);
         let address = session.address();
         let device = &session.device;
         self.status.send_modify(|status| {
             status.label_pending = address.is_none();
             status.host = address;
+            status.rotation_pending = rotating.then(|| {
+                status
+                    .rotation_pending
+                    .take()
+                    .unwrap_or_else(|| ROTATION_WAITING.to_owned())
+            });
             status.device_host = Some(device.host.clone());
             status.device_id = Some(device.id.clone());
             status.device_location = device.location.clone();
@@ -1663,6 +2090,7 @@ impl Connect {
             host: &session.device.host,
         };
         let mut waits = CertificateWaits::default();
+        let mut rotation_retry = Backoff::new(POLL_FIRST, POLL_LAST);
         loop {
             let result = tokio::select! {
                 () = stop.cancelled() => return Ok(()),
@@ -1678,11 +2106,16 @@ impl Connect {
             if let Err(error) = &result {
                 tracing::warn!(%error, "connect certificate failed; retrying");
             }
-            let wait = waits.after(&result, now());
+            let mut wait = waits.after(&result, now());
+            if session.retries_rotation() {
+                wait = wait.min(rotation_retry.next());
+            } else {
+                rotation_retry.reset();
+            }
             let valid_until = self.certificates.valid_until().map(milliseconds);
             self.status
                 .send_if_modified(|status| status.certificate_progress(valid_until, error));
-            if stopped(wait, stop).await {
+            if paused(session, wait, &mut rotation_retry, stop).await {
                 return Ok(());
             }
         }
@@ -1715,6 +2148,10 @@ impl Connect {
 
     fn running(&self) -> MutexGuard<'_, Option<Arc<RunningConnect>>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn session(&self) -> MutexGuard<'_, Option<Arc<Session>>> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1817,6 +2254,26 @@ async fn stopped(wait: Duration, stop: &CancellationToken) -> bool {
     }
 }
 
+/// Waits `wait`, or less once a rotation outside the maintenance loop failed
+/// in a way a retry soon may fix, and answers whether `stop` ended the wait.
+async fn paused(
+    session: &Session,
+    wait: Duration,
+    retry: &mut Backoff,
+    stop: &CancellationToken,
+) -> bool {
+    let mut deadline = time::Instant::now() + wait;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return true,
+            () = time::sleep_until(deadline) => return false,
+            () = session.rotation_wake.notified() => {
+                deadline = deadline.min(time::Instant::now() + retry.next());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -1862,13 +2319,18 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APPEAL, CERTIFICATE_RETRY_FIRST, CONTACT_LABEL, CORRUPT_SUSPENSION, CertificateWaits,
-        Connect, ConnectFailure, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus,
-        ENABLE_WAIT, GONE, MISMATCH_RETRY, NOT_FOUND, PendingRegistration, REGISTRATION_BANNED,
-        REGISTRATION_CLOSED, RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, RelayNetwork,
-        RunningConnect, Serving, Session, Suspension, WRONG_DEVICE_HOST, adopt_location,
-        device_fits, milliseconds, now,
-        store::{CONNECT_DIRECTORY, Store, StoredDevice, private_state},
+        APPEAL, Backoff, CERTIFICATE_RETRY_FIRST, CONNECT_BUSY, CONTACT_LABEL, CORRUPT_SUSPENSION,
+        CertificateWaits, Connect, ConnectFailure, ConnectLink, ConnectRefusal, ConnectState,
+        ConnectStatus, ENABLE_WAIT, GONE, MISMATCH_RETRY, NOT_FOUND, POLL_FIRST, POLL_LAST,
+        PendingRegistration, RECHECK_AT_MOST, REGISTRATION_BANNED, REGISTRATION_CLOSED,
+        RETIREMENT_RETRY_FIRST, RETIREMENT_RETRY_LAST, ROTATE_AGAIN, ROTATE_CONTROL_WAIT,
+        ROTATION_LIMIT, ROTATION_REFUSED, ROTATION_WAITING, RelayNetwork, RunningConnect, Serving,
+        Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits, milliseconds, now,
+        paused,
+        store::{
+            CONNECT_DIRECTORY, DEVICE_FILE, LABEL_FILE, NEXT_LABEL_FILE, SAVE_FAILED, Store,
+            StoredDevice, private_state,
+        },
     };
     use url::Url;
 
@@ -2411,7 +2873,7 @@ mod tests {
                 device.relay.clone(),
                 Arc::clone(&key),
             );
-            let session = Session::new(client, key, device, connect.store.label().unwrap());
+            let session = Session::new(client, key, device, connect.store.label().unwrap(), None);
             connect.poll_device(&session).await.unwrap();
             assert_eq!(
                 connect.status().client_networks_capped_until,
@@ -2426,7 +2888,7 @@ mod tests {
     /// A connect with linked nodes, keeping a device on the relay at `listener`'s address whose
     /// stored label hash is the one given, or else that of connect's own label.
     struct LabelledConnect {
-        _directory: TempDir,
+        directory: TempDir,
         links: Arc<LinkHub>,
         connect: Connect,
         device: StoredDevice,
@@ -2452,24 +2914,63 @@ mod tests {
             };
             store.save_device(&device).unwrap();
             let links = Arc::new(link_hub(directory.path()));
-            let connect = Connect::new(
-                Some(ConnectConfig {
-                    enabled: true,
-                    relay: RelayChoice::Own(relay.clone()),
-                    device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
-                }),
-                RelayNetwork::default(),
-                directory.path(),
-                Some(Arc::clone(&links)),
-            );
+            let connect = Self::open(directory.path(), &relay, &links);
             Self {
-                _directory: directory,
+                directory,
                 links,
                 connect,
                 device,
                 relay,
                 address: label.address(HOST),
             }
+        }
+
+        fn open(state: &Path, relay: &Url, links: &Arc<LinkHub>) -> Connect {
+            Connect::new(
+                Some(ConnectConfig {
+                    enabled: true,
+                    relay: RelayChoice::Own(relay.clone()),
+                    device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
+                }),
+                RelayNetwork::default(),
+                state,
+                Some(Arc::clone(links)),
+            )
+        }
+
+        /// Connect as the server starts it again over the same state.
+        fn restart(&mut self) {
+            self.connect = Self::open(self.directory.path(), &self.relay, &self.links);
+        }
+
+        /// The device registered and its session running, with its address
+        /// published.
+        async fn running(&self) -> Arc<Session> {
+            let session = Arc::new(
+                self.connect
+                    .register(&RelayChoice::Own(self.relay.clone()))
+                    .await
+                    .unwrap(),
+            );
+            self.connect.publish_address(&session);
+            *self.connect.session() = Some(Arc::clone(&session));
+            *self.connect.running() = Some(Arc::new(RunningConnect {
+                stop: CancellationToken::new(),
+                finished: async {}.boxed().shared(),
+            }));
+            session
+        }
+
+        /// The host in the status, what Host fields connect admits, and the
+        /// connect address linked nodes are told of, for `address`.
+        fn serves(&self, address: &str) -> (Option<String>, bool, bool) {
+            (
+                self.connect.status().host,
+                self.connect.admits_host(address),
+                self.links
+                    .connect_address()
+                    .is_some_and(|url| url.contains(address)),
+            )
         }
 
         fn reply(&self, label_set: bool) -> Vec<u8> {
@@ -2526,13 +3027,7 @@ mod tests {
             let listener = TcpListener::bind(LOOPBACK).await.unwrap();
             let held = Label::generate().unwrap().hash();
             let labelled = LabelledConnect::new(&listener, Some(held.clone()));
-            let limit = serde_json::to_vec(&ErrorBody {
-                code: ErrorCode::LabelChangeLimit,
-                reason: None,
-                contact: None,
-                message: LABEL_CHANGE_LIMIT.into(),
-            })
-            .unwrap();
+            let limit = label_change_limit();
             let answered = answer(
                 listener,
                 vec![
@@ -2562,7 +3057,7 @@ mod tests {
                 labelled.published(),
                 (Some(labelled.address.clone()), false, true, true)
             );
-            assert_eq!(labelled.stored_hash(), Some(session.label.hash()));
+            assert_eq!(labelled.stored_hash(), Some(session.label().hash()));
             answered.await.unwrap();
         })
         .await
@@ -2609,11 +3104,807 @@ mod tests {
                 labelled.published(),
                 (Some(labelled.address.clone()), false, true, true)
             );
-            assert_eq!(labelled.stored_hash(), Some(session.label.hash()));
+            assert_eq!(labelled.stored_hash(), Some(session.label().hash()));
             answered.await.unwrap();
         })
         .await
         .unwrap();
+    }
+
+    fn label_change_limit() -> Vec<u8> {
+        serde_json::to_vec(&ErrorBody {
+            code: ErrorCode::LabelChangeLimit,
+            reason: None,
+            contact: None,
+            message: LABEL_CHANGE_LIMIT.into(),
+        })
+        .unwrap()
+    }
+
+    /// The relay takes the new label, so the new address replaces the old one in the status,
+    /// in the Host fields connect admits, and in what linked nodes are told, and the pending
+    /// label becomes the label.
+    #[tokio::test]
+    async fn a_rotation_the_relay_takes_publishes_the_new_address_everywhere() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(listener, vec![("PUT ", StatusCode::NO_CONTENT, Vec::new())]);
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+
+            let status = connect.rotate().await.unwrap();
+
+            let rotated = session.label();
+            let address = rotated.address(HOST);
+            assert_ne!(address, labelled.address);
+            assert_eq!(status.rotation_pending, None);
+            assert_eq!(
+                labelled.serves(&address),
+                (Some(address.clone()), true, true)
+            );
+            assert!(!connect.admits_host(&labelled.address));
+            assert_eq!(labelled.stored_hash(), Some(rotated.hash()));
+            assert_eq!(connect.store.saved_label().unwrap(), Some(rotated));
+            assert_eq!(connect.store.saved_next_label().unwrap(), None);
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A relay at its daily limit keeps routing the old label, so the old address stays
+    /// published while the status says why the new one waits. A later device poll sends the
+    /// pending label again and publishes its address once the relay takes it.
+    #[tokio::test]
+    async fn a_rotation_past_the_daily_limit_keeps_the_old_address_until_a_later_poll() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![
+                    ("PUT ", StatusCode::TOO_MANY_REQUESTS, label_change_limit()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+            let old = labelled.address.clone();
+
+            let status = connect.rotate().await.unwrap();
+
+            assert_eq!(status.rotation_pending.as_deref(), Some(ROTATION_LIMIT));
+            assert_eq!(labelled.serves(&old), (Some(old.clone()), true, true));
+            let pending = connect.store.saved_next_label().unwrap().unwrap();
+            assert_eq!(
+                labelled.stored_hash(),
+                connect
+                    .store
+                    .saved_label()
+                    .unwrap()
+                    .map(|label| label.hash())
+            );
+
+            connect.poll_device(&session).await.unwrap();
+
+            let address = pending.address(HOST);
+            assert_eq!(
+                labelled.serves(&address),
+                (Some(address.clone()), true, true)
+            );
+            assert_eq!(connect.status().rotation_pending, None);
+            assert_eq!(connect.store.saved_label().unwrap(), Some(pending));
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    enum Crash {
+        BeforeThePut,
+        AfterThePut,
+        AfterTheDeviceRecord,
+    }
+
+    /// A rotation interrupted by a crash leaves the pending label beside the label. At the next
+    /// start, a device record that holds the pending hash finishes the rotation at once.
+    /// Otherwise the old address stays published, the new one is admitted beside it since the
+    /// relay may route it already, the status says the rotation waits once connect runs, and
+    /// the first device poll sends the pending label again: a relay that took it before the
+    /// crash takes it again, and one at its daily limit leaves the old label in place, with
+    /// the new address still admitted, since a request sent before the crash may yet reach it.
+    #[test_case(Crash::BeforeThePut, Some(StatusCode::TOO_MANY_REQUESTS), false ; "before_the_put")]
+    #[test_case(Crash::AfterThePut, Some(StatusCode::NO_CONTENT), true ; "after_the_put")]
+    #[test_case(Crash::AfterTheDeviceRecord, None, true ; "after_the_device_record")]
+    #[tokio::test]
+    async fn a_rotation_interrupted_by_a_crash_moves_only_to_a_label_the_relay_took(
+        crash: Crash,
+        put: Option<StatusCode>,
+        rotated: bool,
+    ) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let mut labelled = LabelledConnect::new(&listener, None);
+            let pending = labelled.connect.store.next_label().unwrap();
+            if let Crash::AfterTheDeviceRecord = crash {
+                let mut device = labelled.device.clone();
+                device.label_hash = Some(pending.hash());
+                labelled.connect.store.save_device(&device).unwrap();
+            }
+            let mut answers = vec![("GET ", StatusCode::OK, labelled.reply(true))];
+            answers.extend(put.map(|status| {
+                let body = if status == StatusCode::TOO_MANY_REQUESTS {
+                    label_change_limit()
+                } else {
+                    Vec::new()
+                };
+                ("PUT ", status, body)
+            }));
+            let answered = answer(listener, answers);
+            let old = labelled.address.clone();
+            let new = pending.address(HOST);
+
+            labelled.restart();
+
+            let settled = matches!(crash, Crash::AfterTheDeviceRecord);
+            assert_eq!(labelled.connect.status().rotation_pending, None);
+            let session = labelled.running().await;
+            let started = labelled.connect.status();
+            assert_eq!(
+                started.host,
+                Some(if settled { &new } else { &old }).cloned()
+            );
+            assert_eq!(
+                started.rotation_pending.as_deref(),
+                (!settled).then_some(ROTATION_WAITING)
+            );
+            assert_eq!(
+                (
+                    labelled.connect.admits_host(&old),
+                    labelled.connect.admits_host(&new)
+                ),
+                (!settled, true)
+            );
+            assert_eq!(session.unsure(), !settled);
+            labelled.connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(session.unsure(), !rotated);
+            assert_eq!(
+                (
+                    labelled.connect.admits_host(&old),
+                    labelled.connect.admits_host(&new)
+                ),
+                (!rotated, true)
+            );
+            let (address, label, waiting) = if rotated {
+                (new, pending, None)
+            } else {
+                (
+                    old,
+                    labelled.connect.store.saved_label().unwrap().unwrap(),
+                    Some(pending),
+                )
+            };
+            assert_eq!(
+                labelled.serves(&address),
+                (Some(address.clone()), true, true)
+            );
+            assert_eq!(labelled.connect.store.saved_label().unwrap(), Some(label));
+            assert_eq!(labelled.connect.store.saved_next_label().unwrap(), waiting);
+            assert_eq!(
+                labelled.connect.status().rotation_pending.is_some(),
+                !rotated
+            );
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    enum RotationState {
+        Unavailable,
+        Off,
+        Registering,
+        Suspended,
+    }
+
+    /// Rotation needs connect on, a device the relay registered with an address, and no
+    /// suspension, and refuses before it makes a pending label.
+    #[test_case(RotationState::Unavailable ; "experiment_off")]
+    #[test_case(RotationState::Off ; "connect_off")]
+    #[test_case(RotationState::Registering ; "unregistered")]
+    #[test_case(RotationState::Suspended ; "suspended")]
+    #[tokio::test]
+    async fn rotation_refuses_without_an_address_to_replace(state: RotationState) {
+        let (directory, connect) = connect(ConnectState::Off);
+        let connect = match state {
+            RotationState::Unavailable => {
+                Connect::new(None, RelayNetwork::default(), directory.path(), None)
+            }
+            _ => connect,
+        };
+        match state {
+            RotationState::Registering => {
+                *connect.running() = Some(Arc::new(RunningConnect {
+                    stop: CancellationToken::new(),
+                    finished: async {}.boxed().shared(),
+                }));
+            }
+            RotationState::Suspended => connect.status.send_modify(|status| {
+                status.suspended = Some(Suspension {
+                    reason: SuspensionReason::Report,
+                    contact: ABUSE_CONTACT.into(),
+                    message: ABUSE_MESSAGE.into(),
+                    time: NOW,
+                });
+            }),
+            RotationState::Unavailable | RotationState::Off => {}
+        }
+
+        let refusal = connect.rotate().await.unwrap_err();
+
+        assert!(
+            matches!(
+                (&state, &refusal),
+                (RotationState::Unavailable, ConnectRefusal::Unavailable)
+                    | (RotationState::Off, ConnectRefusal::Off)
+                    | (RotationState::Registering, ConnectRefusal::NoAddress)
+                    | (RotationState::Suspended, ConnectRefusal::Suspended(_))
+            ),
+            "{refusal}"
+        );
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        assert_eq!(connect.store.saved_next_label().unwrap(), None);
+    }
+
+    enum Change {
+        Disable,
+        Forget,
+    }
+
+    impl Change {
+        async fn run(&self, connect: &Connect) -> Result<ConnectStatus, ConnectRefusal> {
+            match self {
+                Self::Disable => connect.disable().await,
+                Self::Forget => connect.forget().await,
+            }
+        }
+    }
+
+    /// A rotation that waits its turn behind a change that stops connect refuses as connect
+    /// being off once it gets the turn, leaves no pending label, and publishes nothing.
+    #[test_case(Change::Disable ; "disable")]
+    #[test_case(Change::Forget ; "forget")]
+    #[tokio::test]
+    async fn a_rotation_queued_behind_a_stop_refuses_and_leaves_no_pending_label(change: Change) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let connect = &labelled.connect;
+            labelled.running().await;
+            let control = Arc::clone(&connect.control).lock_owned().await;
+            let mut rotating = pin!(connect.rotate());
+            assert!(poll!(rotating.as_mut()).is_pending());
+            let mut changing = pin!(change.run(connect));
+            assert!(poll!(changing.as_mut()).is_pending());
+            connect.session().take();
+
+            drop(control);
+
+            let refusal = rotating.await.unwrap_err();
+            assert!(matches!(refusal, ConnectRefusal::Off), "{refusal}");
+            changing.await.unwrap();
+            assert_eq!(connect.store.saved_next_label().unwrap(), None);
+            assert!(!connect.admits_host(&labelled.address));
+            assert_eq!(labelled.links.connect_address(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A stop while the relay works on the new label withdraws the address for good: the
+    /// rotation that ends afterwards keeps what the relay took, publishes nothing, and answers
+    /// with connect off. Forgetting, which waits for the rotation, then removes the device.
+    #[test_case(Change::Disable ; "disable")]
+    #[test_case(Change::Forget ; "forget")]
+    #[tokio::test]
+    async fn a_rotation_that_ends_after_a_stop_never_publishes_again(change: Change) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let (received, put_received) = oneshot::channel();
+            let (reply, replying) = oneshot::channel::<()>();
+            let relay = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(request(&mut stream).await.0.starts_with("PUT "));
+                received.send(()).unwrap();
+                replying.await.unwrap();
+                respond(&mut stream, StatusCode::NO_CONTENT, &[]).await;
+            });
+            let connect = &labelled.connect;
+            labelled.running().await;
+            let mut rotating = pin!(connect.rotate());
+            tokio::select! {
+                rotated = rotating.as_mut() => panic!("rotated before the relay answered: {rotated:?}"),
+                received = put_received => received.unwrap(),
+            }
+            let next = connect.store.saved_next_label().unwrap().unwrap();
+            let new = next.address(HOST);
+            let mut changing = pin!(change.run(connect));
+            assert!(poll!(changing.as_mut()).is_pending());
+            connect.session().take();
+
+            reply.send(()).unwrap();
+
+            let status = rotating.await.unwrap();
+            assert_eq!(status.state, ConnectState::Off);
+            assert_ne!(status.host, Some(new.clone()));
+            changing.await.unwrap();
+            relay.await.unwrap();
+            assert_eq!(connect.store.saved_next_label().unwrap(), None);
+            assert_eq!(labelled.links.connect_address(), None);
+            assert!(!connect.admits_host(&labelled.address));
+            assert!(!connect.admits_host(&new));
+            if let Change::Disable = change {
+                assert_eq!(connect.store.saved_label().unwrap(), Some(next));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The relay suspending the device in answer to the new label stops connect and answers
+    /// with the suspension.
+    #[tokio::test]
+    async fn a_rotation_the_relay_answers_with_a_suspension_stops_connect() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![("PUT ", StatusCode::GONE, suspension_body())],
+            );
+            let connect = &labelled.connect;
+            labelled.running().await;
+
+            let refusal = connect.rotate().await.unwrap_err();
+
+            let ConnectRefusal::Suspended(suspension) = &refusal else {
+                panic!("{refusal}");
+            };
+            assert_eq!(suspension.contact, ABUSE_CONTACT);
+            assert_eq!(refusal.status(), StatusCode::CONFLICT);
+            assert_eq!(connect.status().suspended.as_ref(), Some(suspension));
+            assert!(connect.running().as_ref().unwrap().stop.is_cancelled());
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The relay took the new label, but writing it here failed, at the label or at the
+    /// pending label it replaces. The new address is admitted at once, since the relay routes
+    /// only it, the rotation stays pending with the failure, and the next device poll finishes
+    /// it without asking the relay again.
+    #[test_case(LABEL_FILE ; "writing_the_label")]
+    #[test_case(NEXT_LABEL_FILE ; "dropping_the_pending_label")]
+    #[tokio::test]
+    async fn a_rotation_the_relay_took_but_this_server_could_not_save_retries(file: &'static str) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                ],
+            );
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+            let next = connect.store.next_label().unwrap();
+            let new = next.address(HOST);
+            connect.store.fail_saving(file, true);
+
+            let refusal = connect.rotate().await.unwrap_err();
+
+            assert!(refusal.to_string().contains(SAVE_FAILED), "{refusal}");
+            assert_eq!(
+                connect.store.saved_next_label().unwrap(),
+                Some(next.clone())
+            );
+            assert!(connect.admits_host(&new));
+            assert!(
+                connect
+                    .status()
+                    .rotation_pending
+                    .is_some_and(|pending| pending.contains(SAVE_FAILED))
+            );
+            assert!(session.retries_rotation());
+
+            connect.store.fail_saving(file, false);
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.serves(&new), (Some(new.clone()), true, true));
+            assert!(!connect.admits_host(&labelled.address));
+            assert_eq!(connect.status().rotation_pending, None);
+            assert_eq!(connect.store.saved_label().unwrap(), Some(next));
+            assert_eq!(connect.store.saved_next_label().unwrap(), None);
+            assert!(!session.retries_rotation());
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The relay took the new label, but saving that here failed, so the retry sends it
+    /// again. A refusal of that retry says nothing of what the relay holds and ends nothing:
+    /// the pending label stays admitted, and the next answer that takes it completes the swap.
+    #[tokio::test]
+    async fn a_refusal_after_a_taken_label_this_server_could_not_save_keeps_the_rotation() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", StatusCode::BAD_REQUEST, Vec::new()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+            let next = connect.store.next_label().unwrap();
+            let new = next.address(HOST);
+            connect.store.fail_saving(DEVICE_FILE, true);
+            assert!(connect.rotate().await.is_err());
+            connect.store.fail_saving(DEVICE_FILE, false);
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(
+                connect.store.saved_next_label().unwrap().as_ref(),
+                Some(&next)
+            );
+            assert!(connect.admits_host(&new));
+            assert_eq!(connect.status().rotation_refused, None);
+            assert!(session.retries_rotation());
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.serves(&new), (Some(new.clone()), true, true));
+            assert_eq!(connect.store.saved_label().unwrap(), Some(next));
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The relay took the new label, but its answer never arrived. The new address is
+    /// admitted at once beside the old one, and the next device poll sends the label again and
+    /// finishes the rotation.
+    #[tokio::test]
+    async fn a_rotation_whose_answer_was_lost_serves_the_new_address_at_once() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let device = labelled.reply(true);
+            let relay = tokio::spawn(async move {
+                let (mut lost, _) = listener.accept().await.unwrap();
+                assert!(request(&mut lost).await.0.starts_with("PUT "));
+                drop(lost);
+                for (method, status, body) in [
+                    ("GET ", StatusCode::OK, device),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(request(&mut stream).await.0.starts_with(method));
+                    respond(&mut stream, status, &body).await;
+                }
+            });
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+
+            assert!(connect.rotate().await.is_err());
+
+            let next = connect.store.saved_next_label().unwrap().unwrap();
+            let new = next.address(HOST);
+            assert!(connect.admits_host(&new));
+            assert!(connect.admits_host(&labelled.address));
+            assert!(session.retries_rotation());
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.serves(&new), (Some(new.clone()), true, true));
+            assert!(!connect.admits_host(&labelled.address));
+            assert_eq!(connect.store.saved_label().unwrap(), Some(next));
+            relay.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    enum LabelAnswer {
+        DailyLimit,
+        Malformed,
+        Unauthorized,
+        Failed,
+    }
+
+    impl LabelAnswer {
+        fn reply(&self) -> (StatusCode, Vec<u8>) {
+            match self {
+                Self::DailyLimit => (StatusCode::TOO_MANY_REQUESTS, label_change_limit()),
+                Self::Malformed => (StatusCode::BAD_REQUEST, Vec::new()),
+                Self::Unauthorized => (StatusCode::UNAUTHORIZED, Vec::new()),
+                Self::Failed => (StatusCode::BAD_GATEWAY, Vec::new()),
+            }
+        }
+    }
+
+    /// The new address is admitted only while the relay may hold its label: from just before
+    /// each attempt until a definitive answer. A relay at its daily limit keeps the pending
+    /// label for the next attempt, which admits the address again before it asks; a relay
+    /// that calls the request malformed ends the rotation and the status says so; and any
+    /// other refusal or failed answer keeps admitting it and retries soon until one settles it.
+    #[test_case(LabelAnswer::DailyLimit, false, true ; "daily_limit")]
+    #[test_case(LabelAnswer::Malformed, false, false ; "malformed")]
+    #[test_case(LabelAnswer::Unauthorized, true, true ; "unauthorized")]
+    #[test_case(LabelAnswer::Failed, true, true ; "failed")]
+    #[tokio::test]
+    async fn a_rotation_admits_the_new_address_only_while_the_relay_may_hold_it(
+        answer: LabelAnswer,
+        admitted: bool,
+        kept: bool,
+    ) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let device = labelled.reply(true);
+            let (received, retry_received) = oneshot::channel();
+            let (release, released) = oneshot::channel::<()>();
+            let (status, body) = answer.reply();
+            let relay = tokio::spawn(async move {
+                for (method, status, body) in [("PUT ", status, body), ("GET ", StatusCode::OK, device)]
+                {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(request(&mut stream).await.0.starts_with(method));
+                    respond(&mut stream, status, &body).await;
+                }
+                if kept {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert!(request(&mut stream).await.0.starts_with("PUT "));
+                    received.send(()).unwrap();
+                    released.await.unwrap();
+                    respond(&mut stream, StatusCode::NO_CONTENT, &[]).await;
+                }
+            });
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+            let next = connect.store.next_label().unwrap();
+            let new = next.address(HOST);
+
+            let rotated = connect.rotate().await;
+
+            assert_eq!(rotated.is_ok(), matches!(answer, LabelAnswer::DailyLimit));
+            assert_eq!(connect.admits_host(&new), admitted);
+            assert!(connect.admits_host(&labelled.address));
+            assert_eq!(
+                connect.store.saved_next_label().unwrap(),
+                kept.then(|| next.clone())
+            );
+            assert_eq!(connect.status().rotation_pending.is_some(), kept);
+            assert_eq!(connect.status().rotation_refused.is_some(), !kept);
+            assert_eq!(
+                connect.store.rotation_refusal().unwrap(),
+                connect.status().rotation_refused
+            );
+            assert_eq!(
+                session.retries_rotation(),
+                matches!(answer, LabelAnswer::Failed)
+            );
+
+            let mut polling = pin!(connect.poll_device(&session));
+            if kept {
+                tokio::select! {
+                    polled = polling.as_mut() => panic!("polled before the relay answered: {polled:?}"),
+                    received = retry_received => received.unwrap(),
+                }
+                assert!(connect.admits_host(&new));
+                release.send(()).unwrap();
+            }
+            polling.await.unwrap();
+
+            assert_eq!(connect.admits_host(&new), kept);
+            assert_eq!(connect.admits_host(&labelled.address), !kept);
+            assert_eq!(connect.status().rotation_pending, None);
+            assert_eq!(connect.store.saved_next_label().unwrap(), None);
+            relay.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A rotation the relay refused for good says so in the status across a restart, until
+    /// the next rotation clears it.
+    #[tokio::test]
+    async fn a_refused_rotation_stays_in_the_status_until_the_next_rotation() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let mut labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![
+                    ("PUT ", StatusCode::BAD_REQUEST, Vec::new()),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            labelled.running().await;
+            assert!(labelled.connect.rotate().await.is_err());
+            let refused = labelled.connect.status().rotation_refused.unwrap();
+            assert!(refused.starts_with(ROTATION_REFUSED), "{refused}");
+            assert!(refused.ends_with(ROTATE_AGAIN), "{refused}");
+
+            labelled.restart();
+
+            assert_eq!(labelled.connect.status().rotation_refused, Some(refused));
+            labelled.running().await;
+            labelled.connect.rotate().await.unwrap();
+            assert_eq!(labelled.connect.status().rotation_refused, None);
+            assert_eq!(labelled.connect.store.rotation_refusal().unwrap(), None);
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A failed answer leaves open whether the relay took the new label, so no refusal after
+    /// it ends the rotation, not even one that would end it otherwise: the pending label stays,
+    /// its address stays admitted, the retry stays short, and a later answer that takes the
+    /// label completes the swap.
+    #[test_case(StatusCode::UNAUTHORIZED ; "unauthorized")]
+    #[test_case(StatusCode::BAD_REQUEST ; "malformed")]
+    #[tokio::test]
+    async fn a_refusal_after_a_failed_answer_keeps_the_rotation(refusal: StatusCode) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let answered = answer(
+                listener,
+                vec![
+                    ("PUT ", StatusCode::BAD_GATEWAY, Vec::new()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", refusal, Vec::new()),
+                    ("GET ", StatusCode::OK, labelled.reply(true)),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+            assert!(connect.rotate().await.is_err());
+            let next = connect.store.saved_next_label().unwrap().unwrap();
+            let new = next.address(HOST);
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(
+                connect.store.saved_next_label().unwrap().as_ref(),
+                Some(&next)
+            );
+            assert!(connect.admits_host(&new));
+            assert!(session.retries_rotation());
+            assert_eq!(connect.status().rotation_refused, None);
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.serves(&new), (Some(new.clone()), true, true));
+            assert!(!connect.admits_host(&labelled.address));
+            assert_eq!(connect.store.saved_label().unwrap(), Some(next));
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A restart after the relay took the new label, but before this server saved it, admits
+    /// the new address from the start and retries soon, so a device poll whose read fails
+    /// still sends the label, and a failed send waits only the short retry.
+    #[tokio::test]
+    async fn a_restart_mid_rotation_admits_the_new_address_and_retries_soon() {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let mut labelled = LabelledConnect::new(&listener, None);
+            let next = labelled.connect.store.next_label().unwrap();
+            let new = next.address(HOST);
+            let answered = answer(
+                listener,
+                vec![
+                    ("GET ", StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+                    ("PUT ", StatusCode::BAD_GATEWAY, Vec::new()),
+                    ("GET ", StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+                    ("PUT ", StatusCode::NO_CONTENT, Vec::new()),
+                ],
+            );
+            labelled.restart();
+            let session = labelled.running().await;
+            let connect = &labelled.connect;
+
+            assert!(connect.admits_host(&new));
+            assert!(connect.admits_host(&labelled.address));
+            assert!(session.retries_rotation());
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert!(connect.admits_host(&new));
+            assert!(session.retries_rotation());
+
+            connect.poll_device(&session).await.unwrap();
+
+            assert_eq!(labelled.serves(&new), (Some(new.clone()), true, true));
+            assert!(!connect.admits_host(&labelled.address));
+            assert_eq!(connect.store.saved_label().unwrap(), Some(next));
+            assert!(!session.retries_rotation());
+            answered.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A rotation that failed outside the maintenance loop cuts its long wait short, to a
+    /// retry that grows with each such failure, and without one the loop waits in full.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_rotation_brings_the_next_device_poll_forward() {
+        let (_state, connect) = connect(ConnectState::Online);
+        let relay = Url::parse(RELAY).unwrap();
+        let key = Arc::new(connect.store.device_key().unwrap());
+        let client = RelayClient::new(
+            connect.http_client(&relay, false).await.unwrap(),
+            relay.clone(),
+            Arc::clone(&key),
+        );
+        let device = StoredDevice {
+            id: key.device_id(),
+            name: DEVICE_NAME.into(),
+            host: HOST.into(),
+            relay,
+            location: None,
+            label_hash: None,
+        };
+        let session = Session::new(client, key, device, connect.store.label().unwrap(), None);
+        let stop = CancellationToken::new();
+        let mut retry = Backoff::new(POLL_FIRST, POLL_LAST);
+
+        for expected in [POLL_FIRST, POLL_FIRST * 2] {
+            let started = TokioInstant::now();
+            session.rotation_wake.notify_one();
+            assert!(!paused(&session, RECHECK_AT_MOST, &mut retry, &stop).await);
+            assert_eq!(started.elapsed(), expected);
+        }
+        let started = TokioInstant::now();
+        assert!(!paused(&session, POLL_LAST, &mut retry, &stop).await);
+        assert_eq!(started.elapsed(), POLL_LAST);
+    }
+
+    /// A rotation behind another connect change that outlasts its wait says connect is busy
+    /// rather than starting late, and makes no pending label.
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_behind_a_long_change_says_connect_is_busy() {
+        let (_state, connect) = connect(ConnectState::Online);
+        let _control = Arc::clone(&connect.control).lock_owned().await;
+        let started = TokioInstant::now();
+
+        let refusal = connect.rotate().await.unwrap_err();
+
+        assert!(matches!(refusal, ConnectRefusal::Busy), "{refusal}");
+        assert_eq!(refusal.to_string(), CONNECT_BUSY);
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        assert_eq!(started.elapsed(), ROTATE_CONTROL_WAIT);
+        assert_eq!(connect.store.saved_next_label().unwrap(), None);
     }
 
     fn link_hub(state: &Path) -> LinkHub {

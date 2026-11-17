@@ -163,7 +163,7 @@ pub struct ZoneArgs {
     /// The zone, a registered domain.
     #[arg(long, env = "CAUDRA_DNS_ZONE", default_value = DEFAULT_DNS_ZONE)]
     zone: String,
-    /// The zone under which each device gets the address `<name>.<zone>`.
+    /// The zone under which each device gets the address `<label>.<name>.<zone>`.
     #[arg(long, env = "CAUDRA_DNS_DEVICE_ZONE", default_value = DEFAULT_DEVICE_ZONE)]
     device_zone: String,
     /// The relay's own host. Defaults to `relay.<zone>`.
@@ -186,7 +186,7 @@ pub struct ZoneArgs {
     )]
     relay_ipv6: Option<Ipv6Addr>,
     /// A relay of its own for a location, as `<id>=<ipv4>,<ipv6>`, at `<id>.<relay host>` for
-    /// the device names `<name>.<id>.<device zone>`. Repeat it per location, or separate them
+    /// the device addresses `<label>.<name>.<id>.<device zone>`. Repeat it per location, or separate them
     /// with spaces in the environment variable. Replaces --relay-ipv4 and --relay-ipv6.
     #[arg(
         long = "location",

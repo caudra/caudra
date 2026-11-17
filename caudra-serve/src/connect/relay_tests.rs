@@ -19,9 +19,10 @@ use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay, Topology};
 use caudra_relay::{Limits, RelayConfig};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
-    AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION,
+    AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY, SEC_WEBSOCKET_KEY,
+    SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
 };
-use http::{Method, Request, StatusCode, Version};
+use http::{HeaderValue, Method, Request, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper::ext::Protocol;
@@ -40,13 +41,17 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
 
+use super::api::Rotated;
 use super::limits::PER_NETWORK;
 use super::store::{CONNECT_DIRECTORY, LABEL_FILE, private_state};
-use super::{CONNECT_PATH, Connect, ConnectState, ConnectStatus, HTTPS_SCHEME, RelayNetwork};
+use super::{
+    CONNECT_PATH, CONNECT_ROTATE_PATH, Connect, ConnectState, ConnectStatus, HTTPS_SCHEME,
+    RelayNetwork,
+};
 use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
-use crate::auth::{FOREIGN_ORIGIN, TOO_MANY_SIGN_INS, UNKNOWN_HOST};
-use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
+use crate::auth::{FOREIGN_ORIGIN, LOGIN_FRAGMENT, TOO_MANY_SIGN_INS, UNKNOWN_HOST};
+use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH, NO_REFERRER};
 use crate::terminal::TERMINAL_PROTOCOL;
 use crate::test_server::{PAGE_PATH, Reply, TestServer, own_acp_path};
 use crate::websocket::WEBSOCKET;
@@ -80,6 +85,7 @@ const JSON: &str = "application/json";
 const TICKET_FIELD: &str = "ticket";
 pub(crate) const WEBSOCKET_VERSION: &str = "13";
 const OLDER_WEBSOCKET_VERSION: &str = "8";
+const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const ECHOES: usize = 2;
 pub(crate) const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -458,6 +464,181 @@ fn a_lost_label_is_replaced_and_only_the_new_address_reaches_the_server() {
     );
 }
 
+/// Once the relay accepts the rotated label, the new address serves and the old one closes
+/// before it reaches the server.
+#[test]
+fn a_rotated_address_serves_and_the_old_one_is_refused() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let old = relay.certified(&hub);
+    let secret = hub.server.secret().expose().to_owned();
+
+    let reply = hub.send_without_origin(Method::POST, CONNECT_ROTATE_PATH, |request| {
+        request.bearer_auth(secret)
+    });
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let Rotated {
+        status: rotated,
+        sign_in_url,
+    } = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(sign_in_url, None);
+    assert_eq!(rotated.rotation_pending, None);
+    let new = rotated.host.unwrap();
+    assert_ne!(new, old);
+    assert_eq!(relay.status(&hub).host, Some(new.clone()));
+    let label = fs::read_to_string(
+        hub.state_dir
+            .persistent_path()
+            .join(CONNECT_DIRECTORY)
+            .join(LABEL_FILE),
+    )
+    .unwrap();
+    assert!(new.starts_with(&label), "{new}");
+    let served = relay
+        .browse(relay.browser(&new).get(https_url(&new, PAGE_PATH)))
+        .unwrap();
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let refused = relay.browse(relay.browser(&old).get(https_url(&old, PAGE_PATH)));
+    assert!(
+        refused.is_err(),
+        "{:?}",
+        refused.ok().map(|reply| reply.status)
+    );
+}
+
+/// A browser that rotates through the old address can no longer reach the server there, so
+/// the answer carries a one-time sign-in link at the new address, which signs it in.
+#[test]
+fn a_browser_that_rotates_through_the_old_address_signs_in_at_the_new_one() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let old = relay.certified(&hub);
+    let origin = OWN_ORIGIN.replace(HOST_PLACEHOLDER, &old);
+    let signed_in = sign_in(&relay, &old, &origin, &hub.login_code());
+    let token: Value = serde_json::from_str(&signed_in.body).unwrap();
+
+    let reply = relay
+        .browse(
+            relay
+                .browser(&old)
+                .post(https_url(&old, CONNECT_ROTATE_PATH))
+                .header(ORIGIN, origin)
+                .bearer_auth(token[TOKEN_FIELD].as_str().unwrap()),
+        )
+        .unwrap();
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rotated: Rotated = serde_json::from_str(&reply.body).unwrap();
+    let new = rotated.status.host.unwrap();
+    let sign_in_url = rotated.sign_in_url.unwrap();
+    let (address, code) = sign_in_url.split_once(LOGIN_FRAGMENT).unwrap();
+    assert_eq!(address, https_url(&new, ""));
+    let signed_in = sign_in(
+        &relay,
+        &new,
+        &OWN_ORIGIN.replace(HOST_PLACEHOLDER, &new),
+        code,
+    );
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+}
+
+/// A connection a browser opened before a rotation stays open, since the relay keeps the
+/// tunnel, but once the new address replaced the old one, every request on it for the old
+/// host is refused, a socket opening included.
+#[test_case(H2 ; "h2")]
+#[test_case(HTTP_1_1 ; "http_1_1")]
+fn a_connection_opened_before_a_rotation_reaches_the_old_host_no_more(alpn: &[u8]) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let old = relay.certified(&hub);
+    let mut held = relay.hold(&old, alpn);
+    let page = relay.send_held(&mut held, page_request(&old, alpn));
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let secret = hub.server.secret().expose().to_owned();
+
+    let rotated = hub.send_without_origin(Method::POST, CONNECT_ROTATE_PATH, |request| {
+        request.bearer_auth(secret)
+    });
+
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    for request in [page_request(&old, alpn), socket_request(&old, alpn)] {
+        let refused = relay.send_held(&mut held, request);
+        assert_eq!(refused.status, StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(refused.body, UNKNOWN_HOST);
+    }
+}
+
+/// A connection to the server held open across requests.
+enum Held {
+    Http1(http1::SendRequest<Body>),
+    Http2(http2::SendRequest<Body>),
+}
+
+impl LocalRelay {
+    /// A connection to `host` speaking the HTTP version `alpn` names.
+    fn hold(&self, host: &str, alpn: &[u8]) -> Held {
+        if alpn == H2 {
+            return Held::Http2(self.http2(host));
+        }
+        self.runtime.block_on(async {
+            let tls = TokioIo::new(self.tls(host, alpn, LOOPBACK).await.unwrap());
+            let (sender, connection) = http1::handshake(tls).await.unwrap();
+            tokio::spawn(connection.with_upgrades());
+            Held::Http1(sender)
+        })
+    }
+
+    fn send_held(&self, held: &mut Held, request: Request<Body>) -> Reply {
+        let response = self.runtime.block_on(async {
+            match held {
+                Held::Http1(sender) => {
+                    sender.ready().await.unwrap();
+                    sender.send_request(request).await
+                }
+                Held::Http2(sender) => sender.send_request(request).await,
+            }
+            .unwrap()
+        });
+        self.reply(response)
+    }
+}
+
+/// A page request for `host`, which HTTP/1.1 names in its Host field.
+fn page_request(host: &str, alpn: &[u8]) -> Request<Body> {
+    if alpn == H2 {
+        return get(host, PAGE_PATH);
+    }
+    Request::get(PAGE_PATH)
+        .header(HOST, host)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// A WebSocket opening at `host`: an extended CONNECT over HTTP/2, an upgrade over HTTP/1.1.
+fn socket_request(host: &str, alpn: &[u8]) -> Request<Body> {
+    let extended = opening(
+        host,
+        &own_acp_path(),
+        ACP_PROTOCOL,
+        WRONG_TICKET,
+        WEBSOCKET_VERSION,
+    );
+    if alpn == H2 {
+        return extended;
+    }
+    let (parts, body) = extended.into_parts();
+    let mut upgrade = Request::get(parts.uri.path())
+        .header(HOST, host)
+        .header(CONNECTION, UPGRADE.as_str())
+        .header(UPGRADE, WEBSOCKET)
+        .header(SEC_WEBSOCKET_KEY, WEBSOCKET_KEY)
+        .body(body)
+        .unwrap();
+    upgrade.headers_mut().extend(parts.headers);
+    upgrade
+}
+
 #[test_case(OWN_ORIGIN, StatusCode::OK ; "its_own_https_origin")]
 #[test_case(PLAIN_ORIGIN, StatusCode::FORBIDDEN ; "its_host_over_plain_http")]
 #[test_case(FOREIGN_SITE, StatusCode::FORBIDDEN ; "another_site")]
@@ -558,6 +739,52 @@ fn the_tunnel_speaks_the_http_version_alpn_chose(alpn: &[u8], version: Version) 
 
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(page.version(), version);
+}
+
+/// Every answer through the tunnel, a refusal included, tells browsers to send no referrer,
+/// so a page never hands its secret address to a site it links to.
+#[test_case(H2, None, StatusCode::OK ; "h2_page")]
+#[test_case(H2, Some(LOCALHOST), StatusCode::MISDIRECTED_REQUEST ; "h2_refusal")]
+#[test_case(HTTP_1_1, None, StatusCode::OK ; "http_1_1_page")]
+#[test_case(HTTP_1_1, Some(LOCALHOST), StatusCode::MISDIRECTED_REQUEST ; "http_1_1_refusal")]
+fn every_answer_through_the_tunnel_sends_no_referrer(
+    alpn: &[u8],
+    field: Option<&str>,
+    expected: StatusCode,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+
+    let answer = relay.runtime.block_on(async {
+        let tls = TokioIo::new(relay.tls(&host, alpn, LOOPBACK).await.unwrap());
+        let mut request = if alpn == H2 {
+            get(&host, PAGE_PATH)
+        } else {
+            Request::get(PAGE_PATH)
+                .header(HOST, &host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        if let Some(field) = field {
+            request
+                .headers_mut()
+                .insert(HOST, HeaderValue::from_str(field).unwrap());
+        }
+        if alpn == H2 {
+            let (mut sender, connection) =
+                http2::handshake(TokioExecutor::new(), tls).await.unwrap();
+            tokio::spawn(connection);
+            sender.send_request(request).await.unwrap()
+        } else {
+            let (mut sender, connection) = http1::handshake(tls).await.unwrap();
+            tokio::spawn(connection);
+            sender.send_request(request).await.unwrap()
+        }
+    });
+
+    assert_eq!(answer.status(), expected);
+    assert_eq!(answer.headers()[REFERRER_POLICY], NO_REFERRER);
 }
 
 /// A tab's pages, requests and socket share one HTTP/2 connection, which

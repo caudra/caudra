@@ -5,6 +5,7 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const CONNECT_PATH = "/api/connect"
 export const CONNECT_DISABLE_PATH = `${CONNECT_PATH}/disable`
+export const CONNECT_ROTATE_PATH = `${CONNECT_PATH}/rotate`
 export const SUSPENDED_LABEL = "Suspended"
 export const CONTACT_LABEL = "Contact"
 export const APPEAL = "to appeal"
@@ -13,6 +14,14 @@ export const CAP_NOTICE = "New client networks are refused until"
 export const KNOWN_NETWORKS = "Networks already seen keep working."
 export const LABEL_PENDING = "Waiting for the relay to accept a new address. The relay limits how often a server changes its address, and this server tries again later."
 export const LABEL_PENDING_STATUS = "Waiting for address"
+export const ROTATE_CONNECT = "Rotating gives this server a new secret address. The current address stops working once the relay accepts the new one. Its bookmarks and QR codes stop working, and browsers sign in again at the new address. Linked nodes get the new address automatically while they are linked, including nodes that reach this server only through connect."
+export const ROTATE_HERE = "This page uses the current address, so this browser then opens the new address and signs in there."
+export const ROTATION_PENDING_HERE = "This browser uses the current address. Once the relay accepts the new one, this browser can no longer reach this server here. To sign in again, open a sign-in link from another signed-in device or from caudra serve pair."
+export const ROTATED_AWAY = "This browser can no longer reach this server at its old address. To sign in again, open a sign-in link from another signed-in device or from caudra serve pair."
+export const MAYBE_ROTATED_AWAY = "The rotation failed and this server no longer answers here, so it may have moved to a new address that this browser cannot reach. To sign in again, open a sign-in link from another signed-in device or from caudra serve pair."
+export const ROTATION_PENDING_LABEL = "Address rotation pending:"
+export const ROTATE_LABEL = "Rotate address"
+export const ROTATING_LABEL = "Rotating…"
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -39,10 +48,15 @@ export const connectStatusSchema = z.object({
   }).nullable().default(null),
   client_networks_capped_until: z.number().int().nonnegative().nullable().default(null),
   label_pending: z.boolean().default(false),
+  rotation_pending: z.string().nullable().default(null),
+  rotation_refused: z.string().nullable().default(null),
+  /** Only in a rotation's answer to a browser that asked through the old
+   * address: a one-time link that signs it in at the new one. */
+  sign_in_url: z.string().optional(),
 })
 
 export type ConnectStatus = z.infer<typeof connectStatusSchema>
-export type ConnectAction = "enable" | "disable" | "forget"
+export type ConnectAction = "enable" | "disable" | "forget" | "rotate"
 
 export function connectApi(fetch: Fetch, storage: TokenStorage) {
   const send = signedIn(fetch, storage)
@@ -53,7 +67,7 @@ export function connectApi(fetch: Fetch, storage: TokenStorage) {
   return {
     status: () => call(CONNECT_PATH, "GET"),
     change: (action: ConnectAction, location?: LocationChoice, expectedDeviceId?: string | null) => call(
-      action === "disable" ? CONNECT_DISABLE_PATH : CONNECT_PATH,
+      action === "disable" ? CONNECT_DISABLE_PATH : action === "rotate" ? CONNECT_ROTATE_PATH : CONNECT_PATH,
       action === "forget" ? "DELETE" : "POST",
       location, expectedDeviceId
     ),

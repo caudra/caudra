@@ -62,6 +62,7 @@ The Enable and Disable buttons in Devices save the same setting. The tunnel uses
 | `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, and any tunnel or certificate error. Exits with code 1 when no server runs |
 | `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
 | `caudra connect forget` | Forget this device locally and queue revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
+| `caudra connect rotate` | Give the server a new secret label, and with it a new address. See [Rotate the address](#rotate-the-address) |
 
 The server keeps its keys and certificates in `connect/` in the [state directory](/docs/configuration/#directory-layout), in files only your user can read.
 
@@ -144,7 +145,23 @@ The label is not a password. Each TLS handshake and DNS lookup sends it unencryp
 
 A server that registered before secret labels makes one at its next start and orders a new certificate. Its address changes to the labelled form, and the address without the label stops working. Nodes that also reach this server over LAN or a tailnet learn the new address the next time they link. A node that reaches it only through connect needs a new invitation. Browsers must open the new address and sign in again. A relay that predates secret labels cannot store one. `caudra connect status` then says that its operator must upgrade it, and the server has no connect address until then. A relay with secret labels refuses to register a new server from a Caudra version without them.
 
-A server changes its label only when it lost the saved one. The relay takes 4 label changes per server in 24 hours. Past that, the relay keeps the label it has and the server sends the new label again later. Until the relay accepts it, the server shows no connect address and gives none to browsers or linked nodes. `caudra connect status` and the caudra connect section of the web UI say that it is waiting for the relay to accept a new address.
+A server changes its label when you [rotate the address](#rotate-the-address), or when it lost the saved one. The relay takes 4 label changes per server in 24 hours. Past that, the relay keeps the label it has and the server sends the new label again later. A server that lost its label shows no connect address until the relay accepts the new one, and gives none to browsers or linked nodes. `caudra connect status` and the caudra connect section of the web UI say that it is waiting for the relay to accept a new address.
+
+## Rotate the address
+
+Rotate the address when it reached someone who should not have it, such as through a shared screenshot or a forwarded link. The server keeps its name and certificate and makes a new secret label, so only the label part of the address changes. Run:
+
+```bash
+caudra connect rotate
+```
+
+The command shows the current address and asks for confirmation. Without a terminal, pass `--yes`. In the web UI, open Devices and choose **Rotate address** in the caudra connect section. Connect must be on, and the relay must hold the server's current label. Otherwise the command says why and changes nothing. While connect is busy with another change, such as turning off, the command says so. Try again in a moment.
+
+The server sends the hash of the new label to the relay and keeps the current label until the relay accepts it. Once the relay accepts it, the old address stops working. The relay refuses new connections to it, and the server refuses new requests for it on connections that are already open. Sockets that are already open, such as a signed-in browser's live updates or a terminal, stay open until they close. The tunnel stays open. Bookmarks, sign-in links, and QR codes for the old address stop working. A browser that rotated through the old address and is still signed in when the relay accepts opens the new address and signs in there. Other browsers sign in again at the new address. Linked nodes keep their link and get the new address over it, including nodes that reach the server only through connect, so they need no new invitation. A node that reaches the server only through connect and was not linked during the rotation needs a new invitation.
+
+Rotations count against the relay's limit of 4 label changes per server in 24 hours. Past that limit, the current address keeps working, and `caudra connect status` and the web UI say that the rotation is waiting and why. The server sends the new label again at least once an hour until the relay accepts it. A server that stops before the relay answers keeps the new label pending. At its next start, it moves to the new label at once if it saved that the relay accepted it. Otherwise it keeps the current label and sends the new one again. From just before the server sends the new label until the relay answers for certain, the server also answers at the new address, after a restart as well, so a relay that took the new label before its answer was lost never leaves the server unreachable. A relay that predates labels, or that calls the request malformed, ends the rotation, unless the relay may already hold the new label from an earlier attempt. The current address keeps working, and `caudra connect status` and the web UI say that the relay refused the new address until you rotate again or forget the device. While it is unclear whether the relay took the new label, such as after a network failure, the server tries again after 2 seconds, then waits longer after each failure, at most a minute. After any other refusal, it tries again at its next device check. While connect is off, `caudra connect status` and the web UI say nothing of a pending rotation, and it resumes at the next start. When a browser on the current address starts a rotation that waits, the caudra connect section warns that this browser loses the address once the relay accepts the new one. A browser on the current address whose rotation finishes without a sign-in link for the new address gets a warning that it can no longer reach the server at the old address. When the rotation fails and the server then no longer answers at the old address, the warning says that the address may have changed. Either way, it then needs a sign-in link from another signed-in device or from `caudra serve pair`.
+
+Rotation protects the address, not credentials. It signs no browser out and unpairs no node. Anyone with the new address still needs to sign in. For a lost or compromised device, [sign it out](/docs/serve/#devices) in Devices, [revoke](/docs/serve/#linked-processes-experimental) any linked node it held, and then rotate the address.
 
 ## Sign-ins from the internet
 
@@ -162,7 +179,7 @@ The default relay orders from Let's Encrypt, which limits how many new certifica
 
 ## Abuse and limits
 
-Connect is for reaching your own server, not for serving the public. The relay counts the distinct client networks that connect to each device in a rolling 24-hour window. One IPv4 address or one IPv6 /48 counts as a network. Connections without the device's secret label close before they count, so scanners that read public certificate logs do not use up this limit. A device that reaches 32 networks is flagged for review and keeps accepting new networks. Beyond 256 networks, the relay refuses new networks until one of the counted networks has not connected for 24 hours. Networks already counted keep working. `caudra connect status` and Devices show when new networks can connect again.
+Connect is for reaching your own server, not for serving the public. The relay counts the distinct client networks that connect to each device in a rolling 24-hour window. One IPv4 address or one IPv6 /48 counts as a network. Connections without the device's secret label close before they count, so scanners that read public certificate logs do not use up this limit. A device that reaches 32 networks is flagged for review. Beyond 32 networks, the relay refuses new networks until one of the counted networks has not connected for 24 hours. Networks already counted keep working. `caudra connect status` and Devices show when new networks can connect again.
 
 Registration requires proof of work. Your server solves it locally, which takes a few seconds once per new device. Status stays at Registering while it works. A relay can also ban a network from registering devices or close a location to new registrations. Existing devices keep working when registration is closed. Caudra shows the refusal and retries with backoff.
 
@@ -191,7 +208,7 @@ Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse 
 | Connections to the relay from one network | 256 | `--connections-per-ip` |
 | Connections to the relay in total | 16384 | `--max-connections` |
 | Client networks of one server at which the relay flags it for review, counted as in [Abuse and limits](#abuse-and-limits) | 32 a day | `--client-networks-review-at` |
-| Client networks of one server before the relay refuses new ones | 256 a day | `--client-networks-per-device` |
+| Client networks of one server before the relay refuses new ones | 32 a day | `--client-networks-per-device` |
 | Bandwidth per server, both directions together | 2 MiB a second | `--bandwidth-per-device`, in bytes |
 | Time a connection may carry nothing before it closes | 10 minutes | `--idle-secs` |
 | Time without contact before the relay retires a server's name | 90 days | `--inactive-days` |

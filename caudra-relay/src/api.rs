@@ -635,8 +635,9 @@ where
         tunnel,
         &shared.config.limits,
     );
-    // Every kick follows the mirror change it acts on, so a kick that ran before this insert
-    // left a change this second look sees, and one after it finds this tunnel.
+    // Every kick and relabel follows the mirror change it acts on, so one that ran before this
+    // insert left a change this second look sees, a new label included, and one after it finds
+    // this tunnel.
     let changed_meanwhile = !matches!(
         shared.registry.mirrored(id).await,
         Ok(DeviceState::Bound(mirrored)) if mirrored == binding

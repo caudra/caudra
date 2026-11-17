@@ -117,7 +117,8 @@ pub use browser::over_socket_reach;
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
 pub use connect::{
     CONNECT_INTERFACE, ConnectPreview, RelayNetwork, STALE_CONNECT, connect_disable,
-    connect_enable, connect_forget, connect_location_change, connect_status,
+    connect_enable, connect_forget, connect_location_change, connect_rotate,
+    connect_rotation_preview, connect_status,
 };
 pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};

@@ -11,10 +11,11 @@ use jiff::Timestamp;
 use tokio::runtime::Builder;
 use url::Url;
 
-use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectChange};
+use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange};
 use super::{
     Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
-    RelayNetwork, UNAVAILABLE,
+    HTTPS_SCHEME, ROTATE_ANSWER_WITHIN, ROTATION_OFF, ROTATION_WITHOUT_ADDRESS, RelayNetwork,
+    UNAVAILABLE,
 };
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
@@ -33,6 +34,9 @@ const MOVE_CONSEQUENCES: &str = "The relay assigns the new name after registrati
 const AUTO_DESTINATION: &str = "<closest-location>";
 const CAP_NOTICE: &str = "New client networks are refused until";
 const KNOWN_NETWORKS: &str = "Networks already seen keep working.";
+const ROTATION_CONSEQUENCES: &str = "The current address stops working once the relay accepts the new one. Its bookmarks and QR codes stop working, and browsers sign in again at the new address. Linked nodes get the new address automatically while they are linked, including nodes that reach this server only through connect.";
+const ROTATED_LINE: &str = "caudra connect moved this server to a new address.";
+const ROTATION_PENDING_LABEL: &str = "Address rotation pending:";
 
 /// Turns connect on in the running server, and answers its status, a link
 /// that signs a browser in once the browser address has its certificate,
@@ -163,10 +167,10 @@ pub fn connect_location_change(
         } else {
             effective
         };
-        format!("https://<new-name>.{location}.{zone}")
+        format!("https://<new-label>.<new-name>.{location}.{zone}")
     } else {
         format!(
-            "https://<new-name>.{zone} through {}",
+            "https://<new-label>.<new-name>.{zone} through {}",
             own.map_or_else(
                 || status.relay.unwrap_or_default(),
                 |relay| relay.to_string()
@@ -204,6 +208,51 @@ pub fn connect_disable(running: &Running) -> Result<String, ServeError> {
             }
         })
         .map_err(refused)
+}
+
+/// What `caudra connect rotate` asks before it changes the address, or why
+/// the running server cannot rotate it.
+pub fn connect_rotation_preview(running: &Running) -> Result<String, ServeError> {
+    let status = Client::new()?
+        .connect(&running.record, Method::GET, CONNECT_PATH, REQUEST_TIMEOUT)
+        .map_err(refused)?;
+    let reason = match (&status.suspended, status.state, &status.host) {
+        (Some(_), _, _) => status_lines(&status),
+        (None, ConnectState::Unavailable, _) => UNAVAILABLE.trim_end().to_owned(),
+        (None, ConnectState::Off, _) => ROTATION_OFF.to_owned(),
+        (None, _, None) => ROTATION_WITHOUT_ADDRESS.to_owned(),
+        (None, _, Some(host)) => {
+            return Ok(format!(
+                "Move {HTTPS_SCHEME}{host} to a new secret address?\n{ROTATION_CONSEQUENCES}"
+            ));
+        }
+    };
+    Err(ServeError::ConnectRefused { reason })
+}
+
+/// Gives the running server's device a new secret address, and answers its
+/// status, which says when the new address still waits for the relay.
+pub fn connect_rotate(running: &Running) -> Result<String, ServeError> {
+    Client::new()?
+        .connect(
+            &running.record,
+            Method::POST,
+            CONNECT_ROTATE_PATH,
+            ROTATE_ANSWER_WITHIN,
+        )
+        .map(|status| rotation_lines(&status))
+        .map_err(refused)
+}
+
+/// What a rotation answers: that the server moved only when connect still
+/// runs at the new address, since one that ended after a stop moved nothing.
+fn rotation_lines(status: &ConnectStatus) -> String {
+    let lines = status_lines(status);
+    if status.is_active() && status.rotation_pending.is_none() {
+        format!("{ROTATED_LINE}\n{lines}")
+    } else {
+        lines
+    }
 }
 
 /// Retires the device through the server, or locally with one revocation attempt.
@@ -307,6 +356,16 @@ fn status_lines(status: &ConnectStatus) -> String {
     if status.label_pending && status.is_active() {
         lines.push_str(&format!("\n{}", label_pending_line()));
     }
+    if let Some(reason) = status
+        .rotation_pending
+        .as_ref()
+        .filter(|_| status.is_active())
+    {
+        lines.push_str(&format!("\n{ROTATION_PENDING_LABEL} {reason}"));
+    }
+    if let Some(refused) = &status.rotation_refused {
+        lines.push_str(&format!("\n{refused}"));
+    }
     if let Some(location) = &status.location {
         let selected = if status.location_auto {
             " (chosen automatically)"
@@ -384,12 +443,13 @@ mod tests {
 
     use super::{
         AUTO_DESTINATION, CAP_NOTICE, Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE,
-        KNOWN_NETWORKS, MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, RelayNetwork,
-        connect_forget, connect_location_change, label_pending_line, refused, status_lines,
+        KNOWN_NETWORKS, MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE,
+        ROTATION_PENDING_LABEL, RelayNetwork, connect_forget, connect_location_change,
+        label_pending_line, refused, rotation_lines, status_lines,
     };
     use crate::ServeError;
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
-    use crate::connect::{SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension};
+    use crate::connect::{ROTATION_LIMIT, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
@@ -405,6 +465,8 @@ mod tests {
     const CONTACT: &str = "abuse@caudra.ai";
     const SUSPENSION_MESSAGE: &str = "This device was reported for phishing.";
     const CAP_DURATION: u64 = 60_000;
+    const REFUSED_ROTATION: &str =
+        "The relay refused the new address: relay too old. Rotate again.";
 
     #[test_case((); "suspension_conflict")]
     fn a_suspension_conflict_is_a_cli_error_not_a_success_status(_: ()) {
@@ -605,6 +667,8 @@ mod tests {
             suspended: None,
             client_networks_capped_until: None,
             label_pending: false,
+            rotation_pending: None,
+            rotation_refused: None,
         }
     }
 
@@ -623,6 +687,69 @@ mod tests {
             lines.lines().take(2).collect::<Vec<_>>(),
             [said.to_owned(), label_pending_line()]
         );
+    }
+
+    #[test_case((); "relay_at_its_daily_limit")]
+    fn a_waiting_rotation_keeps_the_current_address_and_says_why(_: ()) {
+        let waiting = ConnectStatus {
+            rotation_pending: Some(ROTATION_LIMIT.to_owned()),
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        let lines = status_lines(&waiting);
+
+        assert_eq!(
+            lines.lines().take(2).collect::<Vec<_>>(),
+            [
+                format!("caudra connect is online at https://{HOST}."),
+                format!("{ROTATION_PENDING_LABEL} {ROTATION_LIMIT}")
+            ]
+        );
+    }
+
+    /// A rotation waits only while connect runs, so connect off says nothing of it.
+    #[test_case((); "connect_off")]
+    fn connect_off_says_nothing_of_a_waiting_rotation(_: ()) {
+        let off = ConnectStatus {
+            rotation_pending: Some(ROTATION_LIMIT.to_owned()),
+            ..status(ConnectState::Off, Some(VALID_UNTIL))
+        };
+
+        assert!(!status_lines(&off).contains(ROTATION_PENDING_LABEL));
+    }
+
+    /// A rotation the relay refused stays in the status, connect on or off,
+    /// until another rotation or forgetting the device clears it.
+    #[test_case(ConnectState::Online ; "online")]
+    #[test_case(ConnectState::Off ; "off")]
+    fn a_refused_rotation_stays_in_the_status(state: ConnectState) {
+        let refused = ConnectStatus {
+            rotation_refused: Some(REFUSED_ROTATION.to_owned()),
+            ..status(state, Some(VALID_UNTIL))
+        };
+
+        assert!(
+            status_lines(&refused)
+                .lines()
+                .any(|line| line == REFUSED_ROTATION)
+        );
+    }
+
+    /// Only a rotation connect still runs after says the server moved.
+    #[test_case(ConnectState::Online, None, true ; "moved")]
+    #[test_case(ConnectState::Online, Some(ROTATION_LIMIT), false ; "waiting_for_the_relay")]
+    #[test_case(ConnectState::Off, None, false ; "ended_after_a_stop")]
+    fn a_rotation_says_it_moved_the_server_only_while_connect_runs(
+        state: ConnectState,
+        pending: Option<&str>,
+        moved: bool,
+    ) {
+        let answered = ConnectStatus {
+            rotation_pending: pending.map(str::to_owned),
+            ..status(state, Some(VALID_UNTIL))
+        };
+
+        assert_eq!(rotation_lines(&answered).starts_with(ROTATED_LINE), moved);
     }
 
     #[test_case(ConnectState::Online, Some(VALID_UNTIL), "online at https://quiet-otter-7f3k.d.caudra.net.", CERTIFICATE_LINE ; "online_with_a_certificate")]

@@ -165,7 +165,7 @@ impl FromStr for IssuerTarget {
 
 #[derive(Args)]
 struct RelayArgs {
-    /// The zone under which each device gets the address `<name>.<zone>`. A relay for one
+    /// The zone under which each device gets the address `<label>.<name>.<zone>`. A relay for one
     /// location of a remote issuer serves `<location>.<issuer's device zone>`.
     #[arg(long, env = "CAUDRA_RELAY_DEVICE_ZONE", default_value = DEFAULT_DEVICE_ZONE)]
     device_zone: String,
@@ -345,8 +345,8 @@ struct IssuerArgs {
     listen: SocketAddr,
     /// The relays the issuer admits, as `<location>=<sha256>` entries separated by commas, each
     /// the SHA-256 of a relay's certificate DER in 64 hexadecimal characters. A relay serves
-    /// the devices at `<name>.<location>.<device zone>`. One bare `<sha256>` admits a single
-    /// relay for `<name>.<device zone>`. An all-zero pin admits no relay.
+    /// the devices at `<label>.<name>.<location>.<device zone>`. One bare `<sha256>` admits a
+    /// single relay for `<label>.<name>.<device zone>`. An all-zero pin admits no relay.
     #[arg(long, env = "CAUDRA_ISSUER_RELAYS")]
     relays: RelayPins,
     /// The issuer's identity toward the relays: a self-signed certificate and its key in one
@@ -356,8 +356,8 @@ struct IssuerArgs {
     /// The SQLite registry of devices, names, certificates and quotas.
     #[arg(long, env = "CAUDRA_ISSUER_DB")]
     db: PathBuf,
-    /// The zone under which each device gets the address `<name>.<location>.<zone>`, or
-    /// `<name>.<zone>` for a relay without a location.
+    /// The zone under which each device gets the address `<label>.<name>.<location>.<zone>`,
+    /// or `<label>.<name>.<zone>` for a relay without a location.
     #[arg(long, env = "CAUDRA_ISSUER_DEVICE_ZONE", default_value = DEFAULT_DEVICE_ZONE)]
     device_zone: String,
     /// The ACME directory URL of the certificate authority.
@@ -986,7 +986,8 @@ mod tests {
     #[test_case(&[], 32, true ; "defaults")]
     #[test_case(&["--client-networks-per-device", "16"], 16, true ; "default_review_follows_a_lower_cap")]
     #[test_case(&["--client-networks-review-at", "300", "--client-networks-per-device", "300"], 300, true ; "review_at_a_raised_cap")]
-    #[test_case(&["--client-networks-review-at", "257"], 257, false ; "explicit_review_above_the_cap")]
+    #[test_case(&["--client-networks-review-at", "32"], 32, true ; "explicit_review_at_the_cap")]
+    #[test_case(&["--client-networks-review-at", "33"], 33, false ; "explicit_review_above_the_cap")]
     fn the_review_threshold_defaults_to_at_most_the_client_network_cap(
         flags: &[&str],
         review_at: u32,

@@ -28,7 +28,7 @@ const DEFAULT_STREAMS_PER_CLIENT: usize = MAX_RELAY_STREAMS / 2;
 const DEFAULT_BANDWIDTH_PER_DEVICE: u64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_CLIENT_NETWORKS_REVIEW_AT: u32 = 32;
-const DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY: u32 = 256;
+const DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY: u32 = 32;
 const MAX_DNS_NAME: usize = 253;
 const APEX_PAIR_REQUIRED: &str = "--apex-host and --apex-redirect must be set together";
 const APEX_HOST_INVALID: &str = "--apex-host must be a DNS name that is neither the relay host nor the device zone, nor below either";
@@ -126,7 +126,7 @@ impl Default for Limits {
 pub struct RelayConfig {
     /// The relay's own host, which it terminates TLS for.
     pub relay_host: String,
-    /// Devices live at `<name>.<device_zone>`.
+    /// Devices answer at `<label>.<name>.<device_zone>`.
     pub device_zone: String,
     apex: Option<(String, HeaderValue)>,
     /// The address the apex host's `/.well-known/security.txt` names.
@@ -343,9 +343,9 @@ mod tests {
     }
 
     #[test_case(DEFAULT_CLIENT_NETWORKS_REVIEW_AT, DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY, None ; "defaults")]
-    #[test_case(256, 256, None ; "review_at_the_cap")]
-    #[test_case(257, 256, Some(LimitsError::ReviewAboveCap) ; "review_above_the_cap")]
-    #[test_case(0, 256, Some(LimitsError::ClientNetworksZero) ; "review_at_zero")]
+    #[test_case(16, 32, None ; "review_below_the_cap")]
+    #[test_case(33, 32, Some(LimitsError::ReviewAboveCap) ; "review_above_the_cap")]
+    #[test_case(0, 32, Some(LimitsError::ClientNetworksZero) ; "review_at_zero")]
     #[test_case(0, 0, Some(LimitsError::ClientNetworksZero) ; "both_zero")]
     #[test_case(1, 0, Some(LimitsError::ClientNetworksZero) ; "cap_at_zero")]
     fn client_network_thresholds_are_positive_and_review_comes_first(

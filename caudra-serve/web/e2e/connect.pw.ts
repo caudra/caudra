@@ -3,17 +3,18 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus } from "../src/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus } from "../src/connect/api"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
+const ROTATED_HOST = "q3v7xk2mnd4rw5tbj6hc2pegaa.device.eu.d.example.test"
 const QR = { size: 21, path: "M0 0h7v1h-7z" }
 const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null }
 const CONTACT = "abuse@caudra.ai"
 const SUSPENSION_MESSAGE = "This device was reported for phishing."
 const BANNED = "This client network is banned from registering devices. Contact abuse@caudra.ai to appeal. Registration will retry later."
@@ -271,4 +272,51 @@ test("a stale confirmation refreshes the device and asks again", async ({ page }
   await page.getByTestId("confirm-move-connect").click()
   await expect(section.getByTestId("connect-status")).toHaveText("Waiting for certificate")
   expect(changes).toEqual([{ expected_device_id: "old" }, { expected_device_id: "changed" }])
+})
+
+test("Connect rotates its address after confirmation", async ({ page }) => {
+  let status: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: Date.now() + 60_000 }
+  const changes: string[] = []
+  await page.route("**/api/connect{,/rotate}", async (route) => {
+    const method = route.request().method()
+    if (method !== "GET") changes.push(`${method} ${new URL(route.request().url()).pathname}`)
+    if (route.request().url().endsWith("/rotate")) status = { ...status, host: ROTATED_HOST }
+    await route.fulfill({ json: status })
+  })
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  await expect(section.getByTestId("connect-url")).toHaveText(`https://${HOST}`)
+  await section.getByRole("button", { name: ROTATE_LABEL, exact: true }).click()
+  const confirm = page.getByRole("alertdialog")
+  await expect(confirm).toContainText(`https://${HOST}`)
+  await expect(confirm).toContainText(ROTATE_CONNECT)
+  await confirm.getByRole("button", { name: "Cancel" }).click()
+  await expect(confirm).toHaveCount(0)
+  expect(changes).toEqual([])
+  await section.getByRole("button", { name: ROTATE_LABEL, exact: true }).click()
+  await page.getByTestId("confirm-rotate-connect").click()
+  await expect(section.getByTestId("connect-url")).toHaveText(`https://${ROTATED_HOST}`)
+  await expect(section.getByTestId("connect-status")).toHaveText("Online")
+  expect(changes).toEqual(["POST /api/connect/rotate"])
+})
+
+test("a page on the rotated address opens the sign-in link at the new one", async ({ page }) => {
+  await signIn(page)
+  const here = new URL(page.url())
+  const signInUrl = `https://${ROTATED_HOST}/#code=fresh`
+  let status: ConnectStatus = { ...OFF, state: "online", host: here.host, certificate_valid_until: Date.now() + 60_000 }
+  await page.route("**/api/connect{,/rotate}", async (route) => {
+    const rotated = route.request().url().endsWith("/rotate")
+    if (rotated) status = { ...status, host: ROTATED_HOST }
+    await route.fulfill({ json: rotated ? { ...status, sign_in_url: signInUrl } : status })
+  })
+  await page.route(`https://${ROTATED_HOST}/**`, (route) => route.fulfill({ contentType: "text/html", body: "" }))
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  await page.getByTestId("connect-section").getByRole("button", { name: ROTATE_LABEL, exact: true }).click()
+  await expect(page.getByRole("alertdialog")).toContainText(ROTATE_HERE)
+  await page.getByTestId("confirm-rotate-connect").click()
+  await page.waitForURL(signInUrl)
 })

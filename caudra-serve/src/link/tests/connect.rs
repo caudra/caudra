@@ -30,7 +30,9 @@ use super::{NEVER_ECHOED, echoes};
 use crate::connect::relay_tests::{
     LocalRelay, WEBSOCKET_VERSION, WRONG_TICKET, https_url, opening,
 };
-use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH, ConnectState, ConnectStatus};
+use crate::connect::{
+    CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectState, ConnectStatus,
+};
 use crate::link::LINK_PATH;
 use crate::link::api::INVITATIONS_PATH;
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
@@ -48,6 +50,8 @@ const NO_CONNECT_INVITATION: &str = "the invitation offered no connect URL";
 const SELF_SIGNED_TRUSTED: &str = "a browser trusted the self-signed certificate";
 const NO_CONNECT_ADDRESS: &str = "the node never kept the hub's connect address";
 const CONNECT_ADDRESS_KEPT: &str = "the node kept the connect address the hub withdrew";
+const NEVER_TOLD: &str = "the node never heard the rotated address alone";
+const NEVER_FOLLOWED: &str = "the node never linked through the rotated address";
 
 type Linking = JoinHandle<Result<HubEnd, LinkError>>;
 
@@ -180,6 +184,52 @@ fn a_node_falls_back_to_the_relay_once_the_direct_address_is_dead() {
     let linked = kept();
     assert_eq!(linked.url, connect_link(&host));
     assert_eq!(linked.url_kind, AddressKind::Connect);
+}
+
+/// A node that reaches the hub only through connect keeps its link across a
+/// rotation, hears the new address over it, and links through that address
+/// once the hub comes back.
+#[test]
+fn a_node_paired_through_the_relay_follows_a_rotated_address() {
+    let relay = LocalRelay::start();
+    let rig = Rig::around(TestServer::start_with_access(relay.access()));
+    let old = relay.online(&rig.hub);
+    resolve(&old, relay.addr());
+    let invitation = invitations(&rig)
+        .into_iter()
+        .find(|invitation| *invitation.kind() == AddressKind::Connect)
+        .expect(NO_CONNECT_INVITATION);
+    let (node, state, stop) = (node_runtime(), private_dir(), CancellationToken::new());
+    let (pin, dialer, linking) = pair_and_link(&node, state.path(), &invitation, &stop);
+    let id = node_id(dialer.store.identity().public());
+    let kept = || dialer.store.pin(&pin.id).unwrap().unwrap();
+    rig.until_online(&id, true);
+
+    let reply = rig.send(Method::POST, CONNECT_ROTATE_PATH, None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let new = serde_json::from_str::<ConnectStatus>(&reply.body)
+        .unwrap()
+        .host
+        .unwrap();
+    resolve(&new, relay.addr());
+
+    let followed = connect_link(&new);
+    eventually(NEVER_TOLD, || {
+        let connect: Vec<_> = kept()
+            .addresses
+            .into_iter()
+            .filter(|address| address.kind == AddressKind::Connect)
+            .map(|address| address.url)
+            .collect();
+        connect == [followed.clone()]
+    });
+    rig.until_online(&id, true);
+    let Rig { hub, .. } = rig;
+    let rig = Rig::around(hub.restart_with_access(relay.access()));
+    rig.until_online(&id, true);
+    eventually(NEVER_FOLLOWED, || kept().url == followed);
+    stop.cancel();
+    assert_eq!(node.block_on(linking).unwrap().unwrap(), HubEnd::Stopped);
 }
 
 /// A node linked with a hub that `relay` certified, and the hub's host.

@@ -247,6 +247,12 @@ impl Held {
             self.unsaved_sign_outs.remove(id);
         }
     }
+
+    fn signed_in(&self, id: &DeviceId, now: Timestamp) -> bool {
+        self.devices
+            .values()
+            .any(|device| device.record.id == *id && now < device.record.expires_at)
+    }
 }
 
 /// What tests observe of the file's writes, and how they make one fail.
@@ -390,16 +396,32 @@ impl Devices {
         })
     }
 
-    /// Signs in the device that holds the token `fingerprint` digests once
-    /// the file keeps it, so a device that would not survive a restart never
-    /// signs in. A full list makes room by signing out the device unused
-    /// longest.
+    #[cfg(test)]
     pub(crate) fn add(
         &self,
         fingerprint: Fingerprint,
         label: String,
         now: Timestamp,
     ) -> Result<DeviceId, ServeError> {
+        self.add_by(fingerprint, label, now, None)
+            .map(|id| id.expect("no minter to sign out"))
+    }
+
+    /// Signs in the device that holds the token `fingerprint` digests once
+    /// the file keeps it, so a device that would not survive a restart never
+    /// signs in. A full list makes room by signing out the device unused
+    /// longest. `minter` is the browser that handed out the code, `None`
+    /// for the command line, and `Ok(None)` once it is signed out. No
+    /// sign-out can slip past: one during the write leaves the file written
+    /// again without this device before any other write.
+    pub(crate) fn add_by(
+        &self,
+        fingerprint: Fingerprint,
+        label: String,
+        now: Timestamp,
+        minter: Option<&DeviceId>,
+    ) -> Result<Option<DeviceId>, ServeError> {
+        let signed_in = |held: &Held| minter.is_none_or(|minter| held.signed_in(minter, now));
         let id = DeviceId::generate()?;
         let record = DeviceRecord {
             id: id.clone(),
@@ -412,6 +434,9 @@ impl Devices {
         let _saving = self.saving();
         let (unused, kept, sign_outs) = {
             let held = self.held();
+            if !signed_in(&held) {
+                return Ok(None);
+            }
             let unused = (held.devices.len() >= MAX_DEVICES)
                 .then(|| {
                     held.devices
@@ -431,6 +456,11 @@ impl Devices {
         self.write(kept.iter().chain([&record]))?;
         let mut held = self.held();
         held.saved(&sign_outs);
+        if !signed_in(&held) {
+            drop(held);
+            self.save_in_turn()?;
+            return Ok(None);
+        }
         if let Some(evicted) = unused.and_then(|unused| held.devices.remove(&unused)) {
             tracing::info!(max = MAX_DEVICES, "signed out the device unused longest");
             evicted.signed_out.cancel();
@@ -443,7 +473,7 @@ impl Devices {
             },
         );
         self.signed_in.notify_one();
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// [`Devices::check`], with the file written on a blocking thread, so
@@ -505,6 +535,21 @@ impl Devices {
                 .find(|device| device.record.id == *id && now < device.record.expires_at)
                 .map(|device| device.signed_out.clone()),
         }
+    }
+
+    /// Runs `work` while device `id` is signed in at `now`, and holds off
+    /// signing it out until `work` ends. `None` for a device that was signed
+    /// out or has expired.
+    pub(crate) fn while_signed_in<T>(
+        &self,
+        id: &DeviceId,
+        now: Timestamp,
+        work: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let held = self.held();
+        let done = held.signed_in(id, now).then(work);
+        drop(held);
+        done
     }
 
     /// The label device `id` signed in under, while it is signed in.
@@ -995,6 +1040,43 @@ mod tests {
             .add(fingerprint(TOKEN), LABEL.to_owned(), now())
             .unwrap();
         (devices, id)
+    }
+
+    /// A browser signed out while the device its code signs in is written gets that device
+    /// no token: the add answers none and writes the file again at once, so the file keeps
+    /// neither the new device nor the browser that signed out.
+    #[test]
+    fn a_minter_signed_out_during_the_write_signs_nobody_in() {
+        let dir = TempDir::new().unwrap();
+        let (devices, minter) = signed_in(&dir);
+        let writes = devices.probe.writes();
+        let disk = devices.probe.disk.lock().unwrap();
+
+        let (added, signed_out) = thread::scope(|scope| {
+            let adding = scope.spawn(|| {
+                devices.add_by(
+                    fingerprint(OTHER_TOKEN),
+                    LABEL.to_owned(),
+                    now(),
+                    Some(&minter),
+                )
+            });
+            assert!(devices.probe.started(writes + 1, WAIT), "{NOT_WRITTEN}");
+            let signing_out = scope.spawn(|| devices.sign_out(&minter));
+            let deadline = Instant::now() + WAIT;
+            while devices.label(&minter).is_some() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(devices.label(&minter).is_none(), "{STILL_SIGNED_IN}");
+            drop(disk);
+            (adding.join().unwrap(), signing_out.join().unwrap())
+        });
+
+        assert_eq!(added.unwrap(), None);
+        assert!(signed_out.unwrap());
+        assert_eq!(devices.probe.writes(), writes + 3);
+        let kept = read_devices(&directory(&dir).join(DEVICES_FILE)).unwrap();
+        assert!(kept.devices.is_empty(), "{STILL_SIGNED_IN}");
     }
 
     fn fail_writes(devices: &Devices, failing: bool) {

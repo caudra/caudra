@@ -14,7 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -45,6 +45,8 @@ export function ConnectSection() {
   const busy = useApp((state) => state.connectBusy)
   const refresh = useApp((state) => state.refreshConnect)
   const change = useApp((state) => state.changeConnect)
+  const pageHost = useApp((state) => state.connectPageHost)
+  const movedAway = useApp((state) => state.connectMovedAway)
   const [pending, setPending] = useState<{ location?: LocationChoice; deviceId: string | null } | null>(null)
   const enable = async (location?: LocationChoice, deviceId?: string | null) => {
     const changed = await change("enable", location, deviceId)
@@ -57,6 +59,7 @@ export function ConnectSection() {
   }, [refresh])
   const available = status && status.state !== "unavailable"
   const active = available && status.state !== "off"
+  const here = status?.host === pageHost
   return (
     <section className="flex flex-col gap-2 border-b pb-4" aria-label={CONNECT_INTERFACE} data-testid="connect-section">
       <div className="flex items-center justify-between gap-2">
@@ -68,6 +71,10 @@ export function ConnectSection() {
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
       {status?.host && !status.suspended && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
       {active && status.label_pending && !status.suspended && <p className="text-xs text-muted-foreground" data-testid="connect-label-pending">{LABEL_PENDING}</p>}
+      {active && status.rotation_pending && !status.suspended && <p className="text-xs text-muted-foreground" data-testid="connect-rotation-pending">{ROTATION_PENDING_LABEL} {status.rotation_pending}</p>}
+      {active && status.rotation_pending && !status.suspended && here && <p role="alert" className="text-xs text-destructive" data-testid="connect-rotation-here">{ROTATION_PENDING_HERE}</p>}
+      {movedAway && <p role="alert" className="text-xs text-destructive" data-testid="connect-rotated-away">{movedAway === "moved" ? ROTATED_AWAY : MAYBE_ROTATED_AWAY}</p>}
+      {status?.rotation_refused && <p role="alert" className="text-xs text-destructive" data-testid="connect-rotation-refused">{status.rotation_refused}</p>}
       {status?.suspended && <p role="alert" className="text-xs text-destructive" data-testid="connect-suspension">
         {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message && <>{status.suspended.message} </>}{status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact} {APPEAL}. </>}{SUSPENDED_CONNECT}
       </p>}
@@ -120,6 +127,23 @@ export function ConnectSection() {
           }}>
             {active ? "Disable" : "Enable"}
           </Button>
+          {active && status.host && !status.suspended && (
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button size="sm" variant="outline" disabled={busy !== null}>{busy === "rotate" ? ROTATING_LABEL : ROTATE_LABEL}</Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Rotate the caudra connect address?</AlertDialogTitle>
+                  <AlertDialogDescription>Current address: https://{status.host}. {ROTATE_CONNECT}{here && <> {ROTATE_HERE}</>}</AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction onClick={() => void change("rotate")} data-testid="confirm-rotate-connect">Rotate</AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )}
           {(status.host || status.suspended || status.tunnel_error || status.certificate_error) && (
             <AlertDialog>
               <AlertDialogTrigger asChild>

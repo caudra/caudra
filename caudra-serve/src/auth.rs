@@ -260,7 +260,8 @@ impl<T> Codes<T> {
 
 /// The codes in flight, each kept with whoever a ticket opens a socket for.
 struct SignIn {
-    login_codes: Codes,
+    /// Each with the browser that minted it, `None` for the command line.
+    login_codes: Codes<Option<DeviceId>>,
     tickets: Codes<Principal>,
     terminal_tickets: Codes<(TerminalId, Principal)>,
     workbench_tickets: Codes<(String, Principal)>,
@@ -339,27 +340,54 @@ impl Auth {
         &self.devices
     }
 
+    /// A login code for the command line, which only signing out every
+    /// device spends.
     pub(crate) fn mint_login_code(&self, now: Instant) -> Result<LoginCode, ServeError> {
-        self.sign_in().login_codes.mint(now, ()).map(LoginCode)
+        self.sign_in().login_codes.mint(now, None).map(LoginCode)
+    }
+
+    /// A login code `minter` asks for. A browser's is bound to it: minted
+    /// only while it is signed in, and redeemed only while it still is.
+    /// Neither its sign-out nor signing out every device can come between
+    /// the check and the mint, and signing out every device after it spends
+    /// the code. `None` for a browser that was signed out.
+    pub(crate) fn mint_login_code_by(
+        &self,
+        minter: &Principal,
+        now: Instant,
+    ) -> Result<Option<LoginCode>, ServeError> {
+        let Principal::Device(device) = minter else {
+            return self.mint_login_code(now).map(Some);
+        };
+        let _signing = self.signing();
+        self.devices
+            .while_signed_in(device, Timestamp::now(), || {
+                self.sign_in()
+                    .login_codes
+                    .mint(now, Some(device.clone()))
+                    .map(LoginCode)
+            })
+            .transpose()
     }
 
     /// Signs in the browser `label` names, which keeps the token it gets
     /// until it goes unused, grows too old, or is signed out. Signing out
     /// every device cannot miss it: one that finishes after this spent its
-    /// code refuses it, and one that starts after waits for its save.
+    /// code refuses it, and one that starts after waits for its save. A code
+    /// a browser minted signs nobody in once that browser is signed out.
     pub(crate) fn redeem(
         &self,
         code: &str,
         label: String,
         now: Instant,
     ) -> Result<DeviceToken, LoginRefusal> {
-        let signed_out_all = {
+        let (minter, signed_out_all) = {
             let mut sign_in = self.sign_in();
-            if sign_in.login_codes.redeem(code, now).is_none() {
+            let Some(minter) = sign_in.login_codes.redeem(code, now) else {
                 tracing::debug!("refused an unknown or expired login code");
                 return Err(LoginRefusal::Unknown);
-            }
-            sign_in.signed_out_all
+            };
+            (minter, sign_in.signed_out_all)
         };
         let _signing = self.signing();
         if self.sign_in().signed_out_all != signed_out_all {
@@ -374,10 +402,22 @@ impl Auth {
             }
         };
         let token = random_token().map_err(refusal)?;
-        self.devices
-            .add(fingerprint(&token), label, Timestamp::now())
-            .map_err(refusal)?;
-        Ok(DeviceToken(token))
+        match self
+            .devices
+            .add_by(
+                fingerprint(&token),
+                label,
+                Timestamp::now(),
+                minter.as_ref(),
+            )
+            .map_err(refusal)?
+        {
+            Some(_) => Ok(DeviceToken(token)),
+            None => {
+                tracing::debug!("refused a login code whose browser was signed out");
+                Err(LoginRefusal::Unknown)
+            }
+        }
     }
 
     /// Signs out every device, and spends every login code and ticket not
@@ -855,7 +895,7 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, SET_COOKIE};
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
@@ -1083,7 +1123,7 @@ mod tests {
         }
     }
 
-    fn auth() -> (TempDir, Auth) {
+    pub(crate) fn auth() -> (TempDir, Auth) {
         let dir = TempDir::new().unwrap();
         let devices = Devices::load(
             &dir.path().join(SERVE_DIRECTORY),
@@ -1095,7 +1135,7 @@ mod tests {
     }
 
     /// A browser signed in to `auth`, as the device it became.
-    fn signed_in(auth: &Auth, now: Instant) -> Principal {
+    pub(crate) fn signed_in(auth: &Auth, now: Instant) -> Principal {
         let code = auth.mint_login_code(now).unwrap();
         let token = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
         Principal::Device(
@@ -1103,6 +1143,16 @@ mod tests {
                 .admit_saving_later(fingerprint(&token.0), Timestamp::now())
                 .unwrap(),
         )
+    }
+
+    /// How many login codes `auth` would still redeem at `now`.
+    pub(crate) fn redeemable_codes(auth: &Auth, now: Instant) -> usize {
+        auth.sign_in()
+            .login_codes
+            .expiries
+            .values()
+            .filter(|(expiry, _)| now < *expiry)
+            .count()
     }
 
     fn status_with(server: &TestServer, token: &str) -> StatusCode {
@@ -1415,6 +1465,55 @@ mod tests {
             auth.admit_playback_ticket(&playback.0, SCOPE, now)
                 .is_none()
         );
+    }
+
+    enum Minter {
+        TheCommandLine,
+        TheSignedOutBrowser,
+        AnotherBrowser,
+    }
+
+    /// A sign-in code a browser minted signs nobody in once that browser is
+    /// signed out, while one the command line or another browser minted
+    /// still does.
+    #[test_case(Minter::TheCommandLine, true ; "command_line")]
+    #[test_case(Minter::TheSignedOutBrowser, false ; "signed_out_browser")]
+    #[test_case(Minter::AnotherBrowser, true ; "another_browser")]
+    fn a_browser_code_dies_with_its_browser(minter: Minter, redeemed: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let leaving = signed_in(&auth, now);
+        let staying = signed_in(&auth, now);
+        let minter = match minter {
+            Minter::TheCommandLine => Principal::Cli,
+            Minter::TheSignedOutBrowser => leaving.clone(),
+            Minter::AnotherBrowser => staying,
+        };
+        let code = auth.mint_login_code_by(&minter, now).unwrap().unwrap();
+        let Principal::Device(leaving) = leaving else {
+            unreachable!("a sign-in makes a device")
+        };
+
+        assert!(auth.devices().sign_out(&leaving).unwrap());
+
+        assert_eq!(
+            auth.redeem(&code.0, LABEL.to_owned(), now).is_ok(),
+            redeemed
+        );
+    }
+
+    #[test]
+    fn a_signed_out_browser_mints_no_code() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let leaving = signed_in(&auth, now);
+        let Principal::Device(id) = &leaving else {
+            unreachable!("a sign-in makes a device")
+        };
+        assert!(auth.devices().sign_out(id).unwrap());
+
+        assert!(auth.mint_login_code_by(&leaving, now).unwrap().is_none());
+        assert_eq!(redeemable_codes(&auth, now), 0);
     }
 
     #[test_case(Duration::ZERO, true ; "fresh")]
