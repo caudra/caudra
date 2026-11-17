@@ -31,8 +31,9 @@ use url::form_urlencoded;
 
 use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
 use crate::auth::Auth;
-use crate::lifetime::Lifetime;
+use crate::lifetime::{Hold, Lifetime};
 use crate::node::{AcpClient, Caller, Node};
+use crate::websocket;
 
 /// What starts every header only the hub sets on a request for a node, and
 /// so strips from what a browser sent.
@@ -43,12 +44,14 @@ pub(crate) const CONTROLLER_HEADER: &str = "caudra-controller";
 /// Present when the request came from a page the hub served.
 pub(crate) const SAME_ORIGIN_HEADER: &str = "caudra-same-origin";
 pub(crate) const SAME_ORIGIN: &str = "true";
+/// The `:protocol` of an HTTP/2 extended `CONNECT` the hub sends a node as
+/// an HTTP/1.1 upgrade, which the node turns back into that `CONNECT`.
+pub(crate) const PROTOCOL_HEADER: &str = "caudra-protocol";
 /// Who an open channel names when the request came without a credential.
 pub(crate) const ANONYMOUS: &str = "anonymous";
 const LINK_LOST: &str = "The link to this node was lost; try again once it is back\n";
 const NODE_REFUSED: &str = "The node refused this request\n";
 const NODE_FAILED: &str = "The node did not answer this request\n";
-const WEBSOCKET: &str = "websocket";
 
 /// A link as the hub holds it, with the code the hub closed it with. The
 /// node's end of a closed link just drops, so a channel that was opening as
@@ -120,13 +123,14 @@ impl Node for LinkedNode {
             .and_then(|caller| caller.principal.as_ref())
             .map(|principal| self.auth.attribution(principal));
         attribute(&mut request, controller.as_deref(), caller.as_ref());
+        let socket_held = websocket::held(&request);
         let lifetime = request.extensions_mut().remove::<Lifetime>();
         let link = self.link.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
             let controller = controller.unwrap_or_else(|| ANONYMOUS.to_owned());
             match open(&link.link, ChannelKind::Http, controller).await {
-                Ok(channel) => exchange(channel, request, link).await,
+                Ok(channel) => exchange(channel, request, link, socket_held).await,
                 Err(error) => refused(&link.ended(error.close_code())),
             }
         }
@@ -157,12 +161,27 @@ async fn open(link: &Link, kind: ChannelKind, controller: String) -> Result<Chan
 }
 
 /// Sends `request` over `channel` as the one request of its HTTP connection,
-/// and relays the upgraded socket once the node switched protocols.
-async fn exchange(channel: Channel, mut request: Request, link: HubLink) -> Response {
-    let websocket = request
-        .headers()
-        .get(UPGRADE)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(WEBSOCKET.as_bytes()));
+/// and relays the upgraded socket once the node switched protocols, holding
+/// the browser's connection open with `held` while an HTTP/2 one carries it.
+/// The link carries HTTP/1.1, so an HTTP/2 opening crosses it as an upgrade.
+async fn exchange(
+    channel: Channel,
+    mut request: Request,
+    link: HubLink,
+    held: Option<Hold>,
+) -> Response {
+    let over_http2 = match websocket::as_upgrade(&mut request) {
+        Ok(rewritten) => rewritten,
+        Err(error) => {
+            tracing::error!(%error, "no key for a socket to a node");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let websocket = request.headers().get(UPGRADE).is_some_and(|value| {
+        value
+            .as_bytes()
+            .eq_ignore_ascii_case(websocket::WEBSOCKET.as_bytes())
+    });
     let browser = request.extensions_mut().remove::<OnUpgrade>();
     let response = match send(channel, request).await {
         Ok(response) => response,
@@ -176,7 +195,10 @@ async fn exchange(channel: Channel, mut request: Request, link: HubLink) -> Resp
         && let Some(browser) = browser
     {
         let node = hyper::upgrade::on(&mut response);
-        tokio::spawn(relay_upgraded(browser, node, websocket, link));
+        if over_http2 {
+            websocket::as_opened(&mut response);
+        }
+        tokio::spawn(relay_upgraded(browser, node, websocket, link, held));
     }
     response
 }
@@ -192,7 +214,13 @@ async fn send(channel: Channel, request: Request) -> hyper::Result<http::Respons
     sender.send_request(request).await
 }
 
-async fn relay_upgraded(browser: OnUpgrade, node: OnUpgrade, websocket: bool, link: HubLink) {
+async fn relay_upgraded(
+    browser: OnUpgrade,
+    node: OnUpgrade,
+    websocket: bool,
+    link: HubLink,
+    _held: Option<Hold>,
+) {
     let (browser, node) = match tokio::try_join!(browser, node) {
         Ok(upgraded) => upgraded,
         Err(error) => {

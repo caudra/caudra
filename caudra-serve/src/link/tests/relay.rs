@@ -120,6 +120,7 @@ impl Process {
         tokio::spawn(Arc::clone(hub).serve(hub_session));
         let instance = random_id().unwrap();
         let options = LinkOptions {
+            addresses: Vec::new(),
             hello: hello(identity.public(), instance.clone(), ProcessKind::Headless),
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),

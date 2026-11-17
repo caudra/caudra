@@ -274,6 +274,7 @@ fn a_stalled_disk_never_holds_the_nodes_runtime(call: NodeCall) {
             .set(Box::new(move || {
                 held.fetch_or(thread::current().id() == worker, Ordering::SeqCst);
                 stalled.stall();
+                Ok(())
             }))
             .is_ok()
     );
@@ -332,6 +333,7 @@ async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> Hub
     )
     .unwrap();
     let options = LinkOptions {
+        addresses: Vec::new(),
         hello: hub.hello.clone(),
         link_epoch: Counter(FIRST_EPOCH),
         authorize: Arc::new(|_| Ok(())),

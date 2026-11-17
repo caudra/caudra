@@ -12,10 +12,11 @@ use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use hyper::ext::Protocol;
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -25,9 +26,11 @@ use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, require_cli,
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, request_host, require_cli,
     require_credential, require_known_host, require_same_origin,
 };
+use crate::compression::compressed;
+use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
@@ -41,7 +44,8 @@ use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::remote_media;
-use crate::{Peer, SIGNED_IN_LINE, print_line};
+use crate::websocket;
+use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
@@ -49,7 +53,7 @@ pub(crate) const LOGIN_CODE_PATH: &str = "/api/login-code";
 pub const LOGIN_PATH: &str = "/auth/login";
 /// The field of a login request that carries the code.
 pub const LOGIN_CODE_FIELD: &str = "code";
-const NO_STORE: &str = "no-store";
+pub(crate) const NO_STORE: &str = "no-store";
 pub(crate) const ONLY_OWN_RESOURCES: &str =
     "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 pub(crate) const NO_SNIFF: &str = "nosniff";
@@ -96,6 +100,9 @@ pub(crate) struct LoginCodeReply {
     /// only, as it did.
     #[serde(default)]
     pub listens_beyond_loopback: bool,
+    /// The browser address while `caudra connect` is on.
+    #[serde(default)]
+    pub connect: Option<ConnectLink>,
 }
 
 pub(crate) struct AppState {
@@ -112,6 +119,7 @@ pub(crate) struct AppState {
     /// Where a device signs in, the likeliest first and loopback last.
     pub pair_interfaces: Vec<PairInterface>,
     pub listens_beyond_loopback: bool,
+    pub connect: Arc<Connect>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -130,11 +138,12 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
         .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
-        .merge(docs::routes())
+        .merge(compressed_api())
         .merge(detect_language::routes())
         .merge(integrations::routes())
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
+        .merge(connect::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -145,7 +154,7 @@ pub(crate) fn router(state: AppState) -> Router {
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
-        .route(ACP_PATH, get(acp_socket::upgrade))
+        .route(ACP_PATH, websocket::route(acp_socket::upgrade))
         .merge(remote_media::media_routes())
         .merge(api)
         .with_state(Arc::clone(&state))
@@ -155,11 +164,18 @@ pub(crate) fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route(NODE_ROUTE, any(forward))
-        .route(link::LINK_PATH, get(link::upgrade))
+        .route(link::LINK_PATH, websocket::route(link::upgrade))
         .with_state(Arc::clone(&state))
         .merge(same_origin)
         .layer(middleware::from_fn_with_state(state, require_known_host))
         .layer(middleware::from_fn(harden_responses))
+}
+
+/// The hub's large reads, [`compressed`]: the docs and what the web UI reads
+/// of the connected services. Sign-in, tickets, invitations, devices,
+/// connections, nodes, sockets and every change stay out.
+fn compressed_api() -> Router<Arc<AppState>> {
+    compressed(docs::routes().merge(integrations::reads()))
 }
 
 /// Hands a request under `/api/n/<node>/` to that node.
@@ -172,10 +188,11 @@ async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Respon
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
-/// its path made relative to the node's prefix, `caller` attached in place
-/// of everything else the hub's stack put on it but the connection's
-/// lifetime and the upgrade, and none of the browser's credentials or of
-/// the headers only the hub may set.
+/// its path made relative to the node's prefix, the host it named kept in
+/// its Host field, as the relative path drops HTTP/2's `:authority`,
+/// `caller` attached in place of everything else the hub's stack put on it
+/// but the connection's lifetime, the upgrade and its protocol, and none of the browser's
+/// credentials or of the headers only the hub may set.
 async fn addressed(
     nodes: &Nodes,
     caller: Caller,
@@ -224,6 +241,11 @@ async fn addressed(
         .parse::<Uri>()
         .map_err(|_| Box::new((StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response()))?;
     let (mut parts, body) = request.into_parts();
+    if let Some(host) =
+        request_host(&parts.uri, &parts.headers).and_then(|host| HeaderValue::from_str(host).ok())
+    {
+        parts.headers.insert(HOST, host);
+    }
     let mut extensions = Extensions::new();
     extensions.insert(caller);
     if let Some(lifetime) = parts.extensions.remove::<Lifetime>() {
@@ -231,6 +253,9 @@ async fn addressed(
     }
     if let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() {
         extensions.insert(upgrade);
+    }
+    if let Some(protocol) = parts.extensions.remove::<Protocol>() {
+        extensions.insert(protocol);
     }
     strip_credentials(&mut parts.headers);
     parts.uri = uri;
@@ -303,14 +328,27 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
 
 /// The one route without a credential: it trades a login code for a device
 /// token. Each sign-in shows on the server's terminal, so a code that leaked
-/// does not go unnoticed.
+/// does not go unnoticed. Through the `caudra connect` tunnel, sign-ins are
+/// limited by failures per network.
 async fn login(
     State(state): State<Arc<AppState>>,
     Extension(peer): Extension<Peer>,
+    Extension(ingress): Extension<Ingress>,
     Extension(lifetime): Extension<Lifetime>,
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginReply>, LoginRefusal> {
+    let reservation = if ingress == Ingress::Connect
+        && let Peer::Network(addr) = &peer
+    {
+        let Some(window) = state.connect.admits_sign_in(addr.ip()) else {
+            tracing::warn!(%peer, "refused a sign-in through caudra connect past its limit");
+            return Err(LoginRefusal::TooMany);
+        };
+        Some((addr.ip(), window))
+    } else {
+        None
+    };
     let label = device_label(&headers);
     let now = Instant::now();
     let auth = Arc::clone(&state.auth);
@@ -322,7 +360,11 @@ async fn login(
     .unwrap_or_else(|error| {
         tracing::error!(%error, "a sign-in did not finish");
         Err(LoginRefusal::NotSaved)
-    })?;
+    });
+    let token = token?;
+    if let Some((ip, window)) = reservation {
+        state.connect.successful_sign_in(ip, window);
+    }
     print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
     Ok(Json(LoginReply { token }))
 }
@@ -336,6 +378,7 @@ async fn login_code(
             code,
             interfaces: state.pair_interfaces.clone(),
             listens_beyond_loopback: state.listens_beyond_loopback,
+            connect: state.connect.link(),
         })),
         Err(error) => {
             tracing::error!(%error, "no login code");
@@ -369,7 +412,7 @@ mod tests {
     use caudra_link::CloseCode;
     use tokio::sync::oneshot;
 
-    use crate::acp_socket::{BEARER_SCHEME, WEBSOCKET};
+    use crate::acp_socket::BEARER_SCHEME;
     use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
     use crate::media::PREFIX;
     use crate::node::{AcpClient, SELF_PREFIX};
@@ -397,6 +440,8 @@ mod tests {
     const SPOOFED_CONTROLLER: &str = "caudra-controller";
     const KEPT_HEADER: &str = "x-kept";
     const SOME_VALUE: &str = "someone";
+    const FOREIGN_HOST: &str = "elsewhere.example";
+    const UNKNOWN_API_PATH: &str = "/api/no-such-route";
 
     /// Loopback is always the last link, and the advice for a server no
     /// other device reaches tells a wildcard with no other address from a
@@ -447,6 +492,22 @@ mod tests {
         assert_hardened(INFO_PATH);
     }
 
+    /// Refusals tell browsers to send no referrer as well, so no page hands
+    /// its address to a site it links to, whatever it answered.
+    #[test_case(Some(FOREIGN_HOST), INFO_PATH, StatusCode::MISDIRECTED_REQUEST ; "unknown_host")]
+    #[test_case(None, UNKNOWN_API_PATH, StatusCode::NOT_FOUND ; "unknown_route")]
+    fn refusals_send_no_referrer(host: Option<&str>, path: &str, expected: StatusCode) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| match host {
+            Some(host) => request.header(HOST, host),
+            None => request.bearer_auth(server.server.secret().expose()),
+        });
+
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+    }
+
     #[cfg(not(feature = "web-ui"))]
     #[test_case(PAGE_PATH ; "page")]
     #[test_case(SCRIPT_PATH ; "script")]
@@ -481,7 +542,7 @@ mod tests {
 
         for ticket in tickets {
             let query = format!("?{TICKET_FIELD}={ticket}");
-            let devtools_socket = || vec![(ORIGIN, OPAQUE_ORIGIN), (UPGRADE, WEBSOCKET)];
+            let devtools_socket = || vec![(ORIGIN, OPAQUE_ORIGIN), (UPGRADE, websocket::WEBSOCKET)];
             for (method, path, headers) in [
                 (Method::GET, format!("{frame}{query}"), vec![]),
                 (

@@ -31,11 +31,12 @@ type PairLink = DevicePairing["links"][number]
 
 function LinkCode({ link }: { link: PairLink }) {
   const copied = useCopied()
-  const host = new URL(link.url).host
+  const address = new URL(link.url)
+  const host = address.host
   return (
     <figure className="flex flex-col items-center gap-2" data-testid="pair-link">
       <QrCode qr={link.qr} label={`QR code for ${host}`} />
-      <figcaption className="font-mono text-xs">{host}</figcaption>
+      <figcaption className="break-all font-mono text-xs">{address.protocol === "https:" ? address.origin : host}</figcaption>
       <Button
         size="sm"
         variant="outline"
@@ -76,6 +77,11 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
         <Alert data-testid="pair-advice">
           <AlertDescription>{invitation.advice}</AlertDescription>
         </Alert>
+      )}
+      {invitation.connect_waiting && (
+        <p role="status" className="text-sm text-muted-foreground" data-testid="connect-waiting">
+          {invitation.connect_waiting}
+        </p>
       )}
       <InterfacePicker choices={invitation.links} chosen={chosen} onChoose={choose} />
       <LinkCode key={link.url} link={link} />

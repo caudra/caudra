@@ -6,12 +6,9 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_storage::id::SessionId;
 use futures_lite::io::{
@@ -19,19 +16,13 @@ use futures_lite::io::{
 };
 use futures_util::future::BoxFuture;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use http::header::{
-    CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
-    SEC_WEBSOCKET_VERSION, UPGRADE, WWW_AUTHENTICATE,
-};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use hyper::upgrade::{OnUpgrade, Upgraded};
-use hyper_util::rt::TokioIo;
+use http::header::{SEC_WEBSOCKET_PROTOCOL, WWW_AUTHENTICATE};
+use http::{HeaderMap, HeaderName, StatusCode};
 use serde::Serialize;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
@@ -42,6 +33,7 @@ use crate::link::Selection;
 use crate::node::{AcpClient, Node};
 use crate::routes::{AppState, reach};
 use crate::sessions::HostSessions;
+use crate::websocket::{self, Socket, Upgrading};
 
 pub(crate) const ACP_PATH: &str = "/api/acp";
 pub(crate) const TICKET_PATH: &str = "/api/acp/ticket";
@@ -53,15 +45,7 @@ pub(crate) const ACP_PROTOCOL: &str = "caudra.acp";
 /// The page offers its ticket as a second subprotocol, so the ticket rides in
 /// no URL, history entry, or request line.
 pub(crate) const TICKET_PROTOCOL_PREFIX: &str = "caudra.ticket.";
-pub(crate) const WEBSOCKET: &str = "websocket";
-const WEBSOCKET_VERSION: &str = "13";
-pub(crate) const CONNECTION_UPGRADE: &str = "upgrade";
 const PROTOCOL_SEPARATOR: char = ',';
-const NOT_A_WEBSOCKET: &str = "This route takes only a WebSocket upgrade\n";
-const BAD_KEY: &str = "Send one Sec-WebSocket-Key: 16 random bytes in base64\n";
-const OTHER_VERSION: &str = "This server speaks WebSocket version 13 only\n";
-/// RFC 6455: the key is a random 16-byte value.
-const KEY_BYTES: usize = 16;
 const NO_ACP_PROTOCOL: &str = "Ask for the caudra.acp subprotocol\n";
 const TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/acp/ticket, offered as a caudra.ticket.<ticket> subprotocol\n";
 pub(crate) const TOO_MANY_SOCKETS: &str = "Too many sockets are open; close a tab and try again\n";
@@ -217,28 +201,6 @@ impl Sockets {
     }
 }
 
-/// Why a request is not a WebSocket opening handshake this server takes.
-pub(crate) enum Refusal {
-    NotAWebSocket,
-    BadKey,
-    OtherVersion,
-}
-
-impl IntoResponse for Refusal {
-    fn into_response(self) -> Response {
-        match self {
-            Self::NotAWebSocket => (StatusCode::BAD_REQUEST, NOT_A_WEBSOCKET).into_response(),
-            Self::BadKey => (StatusCode::BAD_REQUEST, BAD_KEY).into_response(),
-            Self::OtherVersion => (
-                StatusCode::UPGRADE_REQUIRED,
-                [(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION)],
-                OTHER_VERSION,
-            )
-                .into_response(),
-        }
-    }
-}
-
 #[derive(Serialize)]
 pub(crate) struct TicketReply {
     pub ticket: Ticket,
@@ -276,7 +238,7 @@ const ACP_HANDSHAKE: Handshake = Handshake {
 /// answer that switches protocols, and what closes the socket: the server's
 /// stop, or its device's sign-out.
 pub(crate) struct Accepted {
-    pub upgrading: OnUpgrade,
+    pub upgrading: Upgrading,
     pub response: Response,
     pub closed: CancellationToken,
 }
@@ -311,10 +273,10 @@ pub(crate) async fn upgrade(
     let limits = sockets.limits();
     let closed = accepted.closed;
     tokio::spawn(async move {
-        match accepted.upgrading.await {
-            Ok(upgraded) => {
+        match accepted.upgrading.opened().await {
+            Ok(socket) => {
                 let controller = controller.unwrap_or_default();
-                serve(upgraded, node.as_ref(), controller, &limits, closed).await;
+                serve(socket, node.as_ref(), controller, &limits, closed).await;
             }
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
@@ -331,9 +293,9 @@ pub(crate) fn accept(
     handshake: &Handshake,
     redeem: impl FnOnce(&str) -> Option<CancellationToken>,
 ) -> Result<Accepted, Box<Response>> {
+    let opening =
+        websocket::opening(request).map_err(|refusal| Box::new(refusal.into_response()))?;
     let headers = request.headers();
-    let key = handshake_key(headers).map_err(|refusal| Box::new(refusal.into_response()))?;
-    let accept = derive_accept_key(key.as_bytes());
     if !offered_protocols(headers).any(|protocol| protocol == handshake.protocol) {
         return Err(Box::new(
             (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
@@ -350,50 +312,12 @@ pub(crate) fn accept(
                 .into_response(),
         ));
     };
-    let Ok(accept) = HeaderValue::from_str(&accept) else {
-        tracing::error!("unusable accept key");
-        return Err(Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()));
-    };
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-    let headers = response.headers_mut();
-    headers.insert(UPGRADE, HeaderValue::from_static(WEBSOCKET));
-    headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
-    headers.insert(
-        SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(handshake.protocol),
-    );
-    headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
+    let (response, upgrading) = opening.accept(request, Some(handshake.protocol));
     Ok(Accepted {
-        upgrading: hyper::upgrade::on(request),
+        upgrading,
         response,
         closed,
     })
-}
-
-/// The client's key, when the request is a WebSocket opening handshake of
-/// the version this server speaks, with one key of the size RFC 6455 sets.
-pub(crate) fn handshake_key(headers: &HeaderMap) -> Result<&str, Refusal> {
-    let has_token = |name, token: &str| {
-        headers.get_all(name).iter().any(|value| {
-            value.to_str().is_ok_and(|value| {
-                value
-                    .split(PROTOCOL_SEPARATOR)
-                    .any(|part| part.trim().eq_ignore_ascii_case(token))
-            })
-        })
-    };
-    if !(has_token(CONNECTION, CONNECTION_UPGRADE) && has_token(UPGRADE, WEBSOCKET)) {
-        return Err(Refusal::NotAWebSocket);
-    }
-    if single(headers, SEC_WEBSOCKET_VERSION) != Some(WEBSOCKET_VERSION) {
-        return Err(Refusal::OtherVersion);
-    }
-    let key = single(headers, SEC_WEBSOCKET_KEY).ok_or(Refusal::BadKey)?;
-    match STANDARD.decode(key) {
-        Ok(nonce) if nonce.len() == KEY_BYTES => Ok(key),
-        _ => Err(Refusal::BadKey),
-    }
 }
 
 /// The one value of a field the request sends once.
@@ -417,18 +341,13 @@ fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn serve(
-    upgraded: Upgraded,
+    socket: Socket,
     node: &dyn Node,
     controller: String,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
-    let socket = WebSocketStream::from_raw_socket(
-        TokioIo::new(upgraded),
-        Role::Server,
-        Some(config(limits)),
-    )
-    .await;
+    let socket = WebSocketStream::from_raw_socket(socket, Role::Server, Some(config(limits))).await;
     bridge(socket, node, controller, limits, stop).await;
 }
 
@@ -1283,40 +1202,17 @@ mod tests {
         assert_eq!(close_code(&runtime, &mut client), Some(CloseCode::Away));
     }
 
-    #[test_case("" ; "no_key")]
-    #[test_case("sec-websocket-key: \r\n" ; "empty_key")]
-    #[test_case("sec-websocket-key: not a key at all!!!!!==\r\n" ; "not_base64")]
-    #[test_case("sec-websocket-key: AAAAAAAAAAAAAAAAAAAA\r\n" ; "fifteen_bytes")]
-    #[test_case("sec-websocket-key: AAAAAAAAAAAAAAAAAAAAAAA=\r\n" ; "seventeen_bytes")]
-    #[test_case("sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ\r\n" ; "unpadded")]
-    #[test_case("sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ; "two_keys")]
-    fn handshake_without_one_sixteen_byte_key_is_refused_and_keeps_its_ticket(key: &str) {
+    /// Each refusal of `crate::websocket` comes before the ticket is spent,
+    /// on every route that takes one.
+    #[test_case(VERSION_FIELD, BAD_REQUEST_LINE ; "bad_key")]
+    #[test_case(KEY_FIELD, UPGRADE_REQUIRED_LINE ; "no_version")]
+    fn refused_handshake_keeps_its_ticket(fields: &str, status_line: &str) {
         let (rig, _) = echo_rig(SERVE_LIMITS);
         let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}", rig.ticket());
 
-        let answer = raw_handshake(&rig, &protocols, &format!("{VERSION_FIELD}{key}"));
+        let answer = raw_handshake(&rig, &protocols, fields);
 
-        assert!(answer.starts_with(BAD_REQUEST_LINE), "{answer}");
-        assert!(answer.ends_with(BAD_KEY), "{answer}");
-        let (mut client, _) = rig.open(&protocols).unwrap();
-        rig.round_trip(&mut client);
-    }
-
-    #[test_case("" ; "no_version")]
-    #[test_case("sec-websocket-version: 8\r\n" ; "older_version")]
-    #[test_case("sec-websocket-version: 13\r\nsec-websocket-version: 13\r\n" ; "two_versions")]
-    fn handshake_of_another_version_names_the_one_spoken(version: &str) {
-        let (rig, _) = echo_rig(SERVE_LIMITS);
-        let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}", rig.ticket());
-
-        let answer = raw_handshake(&rig, &protocols, &format!("{version}{KEY_FIELD}"));
-
-        assert!(answer.starts_with(UPGRADE_REQUIRED_LINE), "{answer}");
-        assert!(
-            answer.to_ascii_lowercase().contains(VERSION_FIELD),
-            "{answer}"
-        );
-        assert!(answer.ends_with(OTHER_VERSION), "{answer}");
+        assert!(answer.starts_with(status_line), "{answer}");
         let (mut client, _) = rig.open(&protocols).unwrap();
         rig.round_trip(&mut client);
     }

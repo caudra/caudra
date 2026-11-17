@@ -11,13 +11,13 @@ use axum::{Extension, Json};
 use caudra_browser::dom::{Capability, ResourceError};
 use caudra_browser::wire::{DomFrameTicketReply, DomFrameTicketRequest};
 use http::header::{
-    ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
+    ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
 };
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use serde::Deserialize;
 
 use super::{ANY_ORIGIN, ApiError, known};
-use crate::auth::{Principal, random_token};
+use crate::auth::{Principal, random_token, request_host};
 use crate::node::NodeState;
 
 pub(super) const FRAME_TICKET_PATH: &str = "/browser/{project}/dom/frame-ticket";
@@ -116,6 +116,7 @@ pub(super) async fn frame(
     State(state): State<Arc<NodeState>>,
     Path((project, id)): Path<(String, String)>,
     Query(query): Query<FrameQuery>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     state
@@ -127,10 +128,7 @@ pub(super) async fn frame(
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
     capability(&state, &project, &id).ok_or(StatusCode::NOT_FOUND)?;
-    let host = headers
-        .get(HOST)
-        .and_then(|host| host.to_str().ok())
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let host = request_host(&uri, &headers).ok_or(StatusCode::BAD_REQUEST)?;
     let nonce = random_token().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let policy = HeaderValue::from_str(&frame_policy(
         host,

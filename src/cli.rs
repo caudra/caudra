@@ -19,6 +19,7 @@ use caudra_agent::tools::all_builtin_tool_names;
 use caudra_automation::args::ArgsError;
 use caudra_automation::meta::{INVALID_NAME, is_valid_name};
 use caudra_automation::request::ProfileArming;
+use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
 use caudra_config::{Feature, FeatureDisabled, FeatureFlags, is_disableable_tool};
@@ -375,6 +376,9 @@ impl Cli {
             .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
+            .mut_subcommand("connect", |command| {
+                command.hide(off(Feature::Serve) || off(Feature::Connect))
+            })
             .mut_subcommand("auth", |auth| {
                 auth.mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
                     .mut_subcommand("workcell", |command| command.hide(direct_off))
@@ -713,6 +717,19 @@ pub enum Command {
         /// What caudra link list calls the hub, its address by default
         #[arg(long, requires = "url")]
         label: Option<String>,
+    },
+    /// Reach this machine's Caudra server from anywhere through a relay, or
+    /// show, turn off, or forget that
+    #[command(args_conflicts_with_subcommands = true)]
+    Connect {
+        #[command(subcommand)]
+        action: Option<ConnectAction>,
+        /// Relay location. Auto chooses the fastest relay when registering
+        #[arg(long, value_parser = PossibleValuesParser::new(LOCATION_CHOICES).try_map(|value| value.parse::<LocationChoice>()))]
+        location: Option<LocationChoice>,
+        /// Confirm an address change without prompting
+        #[arg(long)]
+        yes: bool,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt {
@@ -1111,6 +1128,25 @@ pub enum LinkAction {
     Remove {
         /// The hub's id or label, as caudra link list prints it
         hub: String,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ConnectAction {
+    /// Show whether the running server is online through the relay, its
+    /// address, and its certificate
+    Status,
+    /// Close the tunnel. The device keeps its name and certificate for
+    /// caudra connect to turn it on again
+    Disable,
+    /// Revoke this device at the relay and delete its keys and certificates
+    Forget,
+    /// Give this device a new secret address. The current one stops working
+    /// once the relay accepts the new one
+    Rotate {
+        /// Confirm the address change without prompting
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1960,6 +1996,46 @@ mod tests {
                 ..
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "connect"], None ; "enable")]
+    #[test_case(&["caudra", "connect", "--yes"], None ; "enable_without_prompting")]
+    #[test_case(&["caudra", "connect", "status"], Some(ConnectAction::Status) ; "status")]
+    #[test_case(&["caudra", "connect", "disable"], Some(ConnectAction::Disable) ; "disable")]
+    #[test_case(&["caudra", "connect", "forget"], Some(ConnectAction::Forget) ; "forget")]
+    #[test_case(&["caudra", "connect", "rotate"], Some(ConnectAction::Rotate { yes: false }) ; "rotate")]
+    #[test_case(&["caudra", "connect", "rotate", "--yes"], Some(ConnectAction::Rotate { yes: true }) ; "rotate_without_prompting")]
+    fn connect_actions_parse(args: &[&str], expected: Option<ConnectAction>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Connect { action, .. }) if action == expected
+        ));
+    }
+
+    #[test_case("auto"; "automatic")]
+    #[test_case("eu"; "europe")]
+    #[test_case("us"; "united_states")]
+    fn connect_accepts_location_and_confirmation(choice: &str) {
+        let cli =
+            Cli::try_parse_from(["caudra", "connect", "--location", choice, "--yes"]).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Connect { location: Some(location), yes: true, action: None }) if location.as_str() == choice)
+        );
+    }
+
+    #[test_case(&["caudra", "connect", "--location", "asia"]; "unknown_location")]
+    #[test_case(&["caudra", "connect", "status", "--location", "eu"]; "status_with_location")]
+    fn connect_refuses_invalid_location_arguments(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn connect_takes_no_unknown_action() {
+        let error = Cli::try_parse_from(["caudra", "connect", "enable"])
+            .err()
+            .expect("an unknown connect action is refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
     }
 
     #[test]

@@ -87,6 +87,7 @@ fn node_parts(
         browser,
         code_intel,
         link,
+        connect: _,
         forks: _,
     } = served;
     let roots = match (roots.is_empty(), link.roots.is_empty()) {

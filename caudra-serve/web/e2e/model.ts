@@ -125,6 +125,11 @@ export const W8D_SHELL_REPLY = "The shell command ran."
 export const DRAFT_PROMPT = "Write the shell command a part at a time."
 export const DRAFT_REPLY = "The command written a part at a time ran."
 export const DRAFT_COMMAND = 'echo "alpha" && echo "beta gamma"'
+export const THINK_PROMPT = "Think it through before reading the fixture."
+export const THINK_REPLY = "The thought ended before this reply."
+/** More lines than an open thought's window shows, so it has an end to keep in view. */
+export const THINK_LINES = 40
+export const THINK_TEXT = Array.from({ length: THINK_LINES }, (_, line) => `Step ${line + 1} of weighing the fixture.`).join("\n")
 /** Where the model splits `DRAFT_COMMAND`'s arguments as it streams them: the
  * first two parts end on the `\` of an escaped quote, the fourth starts with one. */
 const DRAFT_CUTS = [18, 25, 35, 45]
@@ -228,6 +233,7 @@ export const WEB_ASK_NOTE_PROMPT = "From the browser, ask the region and take a 
 export const WEB_ASK_LATER_PROMPT = "From the browser, ask the region and go on while it waits."
 export const WEB_ASK_ABOUT_PROMPT = "From the browser, ask the region and explain it on the side."
 export const WEB_ASK_LONG_PROMPT = "From the browser, ask a long region question."
+export const WEB_ASK_MANY_PROMPT = "From the browser, ask the region and the release name in one form."
 export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
@@ -308,7 +314,7 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },
     { tool: { name: "file_read", arguments: { filePath: "timeline.ts" } } },
     { tool: { name: "file_grep", arguments: { pattern: "answer", include: "timeline.ts" } } },
-    { tool: { name: "shell", arguments: { command: "printf 'timeline shell output\\n'; printf 'timeline diagnostic\\n' >&2" } } },
+    { tool: { name: "shell", arguments: { command: "sh <<'SH'\nprintf 'timeline shell output\\n'; printf 'timeline diagnostic\\n' >&2\nSH" } } },
     { tool: { name: "todo_write", arguments: { todos: [{ content: "Verify the structured timeline", status: "completed", priority: "high" }] } } },
     { tool: { name: "task", arguments: { description: "Check timeline child", prompt: CHILD_PROMPT, background: false, model: "scripted/scripted" } } },
     { text: TIMELINE_REPLY },
@@ -320,6 +326,7 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
   { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
+  { prompt: THINK_PROMPT, turns: [{ thinking: THINK_TEXT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: THINK_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
@@ -376,6 +383,7 @@ export const SCENARIOS: Scenario[] = [{
     turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: WEB_ASK_REPLY }],
   })),
   { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
+  { prompt: WEB_ASK_MANY_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION, ASK_RELEASE] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },

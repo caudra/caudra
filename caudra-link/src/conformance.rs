@@ -7,6 +7,7 @@ use futures::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::AtomicWaker,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -30,9 +31,10 @@ use tokio_util::codec::Decoder;
 use url::Url;
 
 use crate::{
-    Acceptor, Channel, ChannelKind, CloseCode, HubAuthenticator, HubPin, HubTrust, Invitation,
-    Link, LinkError, LinkOptions, MAX_HANDSHAKE, MAX_PLAINTEXT, MAX_RECORD, NodeIdentity,
-    OpenHeader, PIPE_CAPACITY, PublicIdentity, Result, Session, TrustState, WIRE_VERSION,
+    Acceptor, AddressKind, Channel, ChannelKind, CloseCode, HubAddress, HubAuthenticator, HubPin,
+    HubTrust, Invitation, Link, LinkError, LinkOptions, MAX_HANDSHAKE, MAX_PLAINTEXT, MAX_RECORD,
+    NodeIdentity, OpenHeader, PIPE_CAPACITY, PublicIdentity, Result, Session, TrustState,
+    WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
         Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
@@ -84,6 +86,20 @@ const SAVED_SESSION: &str = "session";
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
 const NEVER_WOKEN: &str = "a read awaiting a close advisory outlived its link";
+
+#[derive(Deserialize)]
+struct LegacyHubPin {
+    url: String,
+    #[serde(flatten)]
+    identity: PublicIdentity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyHubRegistry {
+    version: u32,
+    hubs: Vec<LegacyHubPin>,
+}
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -293,6 +309,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
 
 fn options(identity: &PublicIdentity) -> LinkOptions {
     LinkOptions {
+        addresses: Vec::new(),
         hello: hello(identity),
         link_epoch: Counter(42),
         authorize: Arc::new(|header| {
@@ -591,6 +608,9 @@ async fn a_hub_answering_http_instead_of_linking_is_refused_with_what_it_said() 
 
 #[test_case(LinkError::Storage(PrivateFileError::DirectoryPermissions { path: STATE_PARENT.into(), mode: GROUP_WRITABLE_MODE }), true; "a_group_writable_directory")]
 #[test_case(LinkError::CorruptStore("link/hubs.json"), true; "a_corrupt_store")]
+#[test_case(LinkError::StoreVersion { file: "link/hubs.json", version: 2 }, true; "a_newer_store_version")]
+#[test_case(LinkError::Storage(PrivateFileError::Io(io::ErrorKind::Interrupted)), false; "transient_io")]
+#[test_case(LinkError::Storage(PrivateFileError::DurabilityUnknown), false; "uncertain_durability")]
 #[test_case(LinkError::Storage(PrivateFileError::Busy), false; "another_writer_holding_the_lock")]
 #[test_case(LinkError::Closed(CloseCode::LinkLost), false; "a_lost_link")]
 #[test_case(LinkError::Authentication, false; "a_hub_that_refused_the_keys")]
@@ -1045,6 +1065,11 @@ fn hub_pin(id: &str) -> HubPin {
     HubPin {
         id: id.into(),
         url: TEST_ADDRESS.into(),
+        url_kind: AddressKind::Direct,
+        addresses: vec![HubAddress {
+            url: TEST_ADDRESS.into(),
+            kind: AddressKind::Direct,
+        }],
         label: String::new(),
         identity: NodeIdentity::generate().unwrap().public().clone(),
         state: TrustState::Active,
@@ -1052,6 +1077,98 @@ fn hub_pin(id: &str) -> HubPin {
         expires_at: None,
         revoked_at: None,
     }
+}
+
+#[test_case(""; "direct")]
+#[test_case("&via=connect"; "connect")]
+fn invitation_address_kind_round_trips(via: &str) {
+    let identity = NodeIdentity::generate().unwrap();
+    let invitation = Invitation::generate(
+        Url::parse(TEST_ADDRESS).unwrap(),
+        identity.public().fingerprint(),
+    )
+    .unwrap();
+    let text = format!("{}{via}", invitation.pairing_url());
+    let parsed = Invitation::parse(&text).unwrap();
+    assert_eq!(parsed.pairing_url(), text);
+    assert_eq!(
+        parsed.kind(),
+        if via.is_empty() {
+            &AddressKind::Direct
+        } else {
+            &AddressKind::Connect
+        }
+    );
+    assert_eq!(parsed.dial_address().scheme(), "wss");
+    assert_eq!(parsed.dial_address().path(), "/api/link");
+}
+
+#[test_case("&other=connect"; "unknown_key")]
+#[test_case("&via=other"; "unknown_kind")]
+#[test_case("&via=connect&via=connect"; "duplicate_kind")]
+fn invitation_refuses_unknown_address_hints(hint: &str) {
+    let identity = NodeIdentity::generate().unwrap();
+    let invitation = Invitation::generate(
+        Url::parse(TEST_ADDRESS).unwrap(),
+        identity.public().fingerprint(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Invitation::parse(&format!("{}{hint}", invitation.pairing_url())),
+        Err(LinkError::Invitation)
+    ));
+}
+
+#[test_case(false, AddressKind::Direct; "missing_addresses")]
+#[test_case(true, AddressKind::Direct; "empty_addresses")]
+#[test_case(true, AddressKind::Connect; "withdrawn_connect_address")]
+fn old_hub_pin_loads_one_direct_address_and_keeps_url(empty: bool, kind: AddressKind) {
+    let directory = private_tempdir().unwrap();
+    let mut pin = hub_pin(CONTROLLER);
+    pin.url_kind = kind.clone();
+    pin.addresses[0].kind = kind;
+    let trust = HubTrust::open(directory.path()).unwrap();
+    trust.save(&pin).unwrap();
+    let mut encoded = serde_json::to_value(&pin).unwrap();
+    if empty {
+        encoded["addresses"] = json!([]);
+    } else {
+        encoded.as_object_mut().unwrap().remove("addresses");
+    }
+    let path = directory.path().join("link/hubs.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({"version": 1, "hubs": [encoded]})).unwrap(),
+    )
+    .unwrap();
+    let loaded = trust.list().unwrap().pop().unwrap();
+    assert_eq!(loaded.addresses, pin.addresses);
+    assert_eq!(loaded.url_kind, pin.url_kind);
+    trust.save(&loaded).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["hubs"][0]["url"], TEST_ADDRESS);
+    let legacy: LegacyHubRegistry = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(legacy.version, crate::trust::HUBS_VERSION);
+    assert_eq!(legacy.hubs[0].url, TEST_ADDRESS);
+    assert_eq!(legacy.hubs[0].identity, pin.identity);
+    assert_eq!(
+        saved["hubs"][0]["addresses"],
+        serde_json::to_value(pin.addresses).unwrap()
+    );
+}
+
+#[test_case(false; "old_hello_ack")]
+#[test_case(true; "empty_addresses")]
+fn hello_ack_accepts_old_shape(empty: bool) {
+    let mut value = json!({"type": "hello_ack", "link_version": WIRE_VERSION, "features": [], "link_epoch": "1"});
+    if empty {
+        value["addresses"] = json!([]);
+    }
+    let Message::HelloAck(ack) = serde_json::from_value(value).unwrap() else {
+        panic!()
+    };
+    assert!(ack.addresses.is_empty());
+    assert_eq!(ack.link_epoch, Counter(1));
 }
 
 /// Runs `write` until no other writer holds the hubs file's lock.
@@ -1171,6 +1288,11 @@ fn persisted_identity_and_hubs_are_private_and_versioned() {
     let pin = HubPin {
         id: "hub".into(),
         url: TEST_ADDRESS.into(),
+        url_kind: AddressKind::Direct,
+        addresses: vec![HubAddress {
+            url: TEST_ADDRESS.into(),
+            kind: AddressKind::Direct,
+        }],
         label: "test hub".into(),
         identity: identity.public().clone(),
         state: TrustState::Pending,

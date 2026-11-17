@@ -2,6 +2,8 @@
  * turn or a find hit. */
 export const LIST_TOP_PX = 16
 export const AT_END_PX = 2
+/** How long after the reader's input a scroll still counts as theirs. */
+export const SCROLL_INPUT_MS = 250
 /** What takes a released view back to the end. */
 export const JUMP_TO_LATEST = "Jump to latest"
 

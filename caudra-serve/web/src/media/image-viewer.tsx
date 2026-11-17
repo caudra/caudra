@@ -4,15 +4,15 @@ import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-re
 import { useCoarsePointer } from "@/hooks/use-mobile"
 import { copiedImage } from "@/lib/clipboard"
 import { useSwipePager } from "@/lib/swipe-pager"
-import { downloadBlob, imageBlob, mediaError } from "./client"
-import { useMediaTarget, useMediaWorktree } from "./context"
+import { downloadBlob, LOADING_IMAGE, mediaError } from "./client"
+import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { drawImage, imageCache, type DecodedImage, type ImageCache } from "./image-cache"
+import { imageKey, images as shared, readImage } from "./image-store"
 import { mediaKey, type ImageMedia } from "./model"
 
 const MIN_ZOOM = 1
 const MAX_ZOOM = 8
 const SWIPE_DISTANCE = 60
-export const LOADING_IMAGE = "Loading image…"
 const NOOP = () => undefined
 type Point = { x: number; y: number }
 type Read = (signal: AbortSignal) => Promise<Blob>
@@ -39,6 +39,8 @@ export default function ImageViewer({
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
   const { node, instance } = useMediaTarget()
+  const session = useMediaSession()
+  const treeKey = useMediaWorktreeKey()
   const coarse = useCoarsePointer()
   const [own] = useState(imageCache)
   const cache = images ?? own
@@ -51,7 +53,8 @@ export default function ImageViewer({
   const start = useRef<Point | null>(null)
   const shown = useRef({ item, neighbours })
   shown.current = { item, neighbours }
-  const read = (image: ImageMedia): Read => (signal) => imageBlob(image.source, signal, worktree(), node, instance)
+  const read = (image: ImageMedia): Read => (signal) =>
+    readImage(image.source, { tree: worktree(), treeKey, node, instance, session }, signal)
   const pager = useSwipePager({
     previous: !!neighbours,
     next: !!neighbours,
@@ -60,22 +63,28 @@ export default function ImageViewer({
   })
   const previousKey = neighbours && mediaKey(neighbours.previous)
   const nextKey = neighbours && mediaKey(neighbours.next)
+  const storeKey = imageKey(item.source, { treeKey, node })
+  /** Draws `image` while it is still the one kept for `key`, never one a newer read replaced. */
+  const paint = (image: DecodedImage) => {
+    if (!canvas.current || cache.known(key) !== image) return
+    drawImage(canvas.current, image.bitmap)
+    setBlob(image.blob)
+    setStatus("")
+  }
   useEffect(() => own.forget, [own])
   useLayoutEffect(() => {
     let live = true
     setTransform({ zoom: 1, x: 0, y: 0 })
     setCopyStatus("")
     const show = (image: DecodedImage) => {
-      if (!live || !canvas.current) return
-      drawImage(canvas.current, image.bitmap)
-      setBlob(image.blob)
-      setStatus("")
+      if (live) paint(image)
     }
     const known = cache.known(key)
     if (known) show(known)
     else {
-      setBlob(null)
-      setStatus(LOADING_IMAGE)
+      const kept = shared.peek(storeKey) ?? null
+      setBlob(kept)
+      setStatus(kept ? "" : LOADING_IMAGE)
       cache.decoded(key, read(shown.current.item)).then(show, (error) => {
         if (live) setStatus(mediaError(error))
       })
@@ -84,14 +93,28 @@ export default function ImageViewer({
       live = false
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, cache, worktree, node, instance])
+  }, [key, cache, worktree, treeKey, node, instance, session])
+  useEffect(() => {
+    let live = true
+    const unsubscribe = shared.subscribe(storeKey, () => {
+      const swapped = shared.peek(storeKey)
+      if (swapped)
+        cache.replace(key, swapped).then((image) => {
+          if (live) paint(image)
+        }, NOOP)
+    })
+    return () => {
+      live = false
+      unsubscribe()
+    }
+  }, [storeKey, key, cache])
   useEffect(() => {
     cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
     const beside = shown.current.neighbours
     if (beside && coarse)
       for (const image of [beside.previous, beside.next])
         cache.decoded(mediaKey(image), read(image)).catch(NOOP)
-  }, [key, previousKey, nextKey, coarse, cache, worktree, node, instance])
+  }, [key, previousKey, nextKey, coarse, cache, worktree, treeKey, node, instance, session])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
   return (

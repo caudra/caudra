@@ -1,10 +1,43 @@
 import type { CreateElicitationResponse, RequestPermissionResponse } from "@agentclientprotocol/sdk"
+import { z } from "zod"
 
 import type { AskAnswer } from "@/acp/connection"
 import { QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY, QUESTION_DEFERRED_REPLY, QUESTION_DISMISSED_REPLY, type NativeAnswer } from "@/acp/controls"
+import type { ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { secretQuestion } from "@/chat/question"
 import type { Ask } from "@/chat/types"
+
+type AnswersOutput = Extract<ToolOutput, { Answers: unknown }>["Answers"]
+
+/** The questions a `question` call asked, as its input holds them. */
+const askedInputSchema = z.looseObject({
+  questions: z.array(
+    z.looseObject({
+      question: z.string().catch(""),
+      header: z.string().catch(""),
+      options: z.array(z.looseObject({ label: z.string(), description: z.string().catch("") })).catch([]),
+    })
+  ),
+})
+
+/** One option a question offered, and whether the answer took it. */
+export interface OfferedOption {
+  label: string
+  description: string
+  picked: boolean
+}
+
+/** A question as it was answered: what it asked, the options it offered, and
+ * what was typed rather than picked, which is every pick where the options
+ * are not known. */
+export interface AnsweredQuestion {
+  header: string
+  question: string
+  options: OfferedOption[]
+  typed: string[]
+  autopilot: boolean
+}
 
 export const ANSWERED = "Answered"
 export const DISMISSED = "Dismissed"
@@ -54,4 +87,25 @@ export function answerSummary(ask: Ask, answer: AskAnswer): string {
   const labels = pickedLabels(reply)
   if (labels === null) return DISMISSED
   return labels?.length ? brief(labels.join(", ")) : ANSWERED
+}
+
+/** A `question` call's answers beside the questions in its `input`, as the
+ * TUI draws them. The output holds the picks alone; an input whose questions
+ * no longer line up with them leaves each answer its header and picks. */
+export function answerSheet(output: AnswersOutput, input: unknown): { questions: AnsweredQuestion[]; note: string } {
+  const answers = Array.isArray(output) ? output : output.answers
+  const parsed = askedInputSchema.safeParse(input)
+  const asked = parsed.success && parsed.data.questions.length === answers.length ? parsed.data.questions : []
+  const questions = answers.map((answer, index): AnsweredQuestion => {
+    const offered = asked.at(index)
+    const options = (offered?.options ?? []).map((option) => ({ label: option.label, description: option.description, picked: answer.labels.includes(option.label) }))
+    return {
+      header: answer.header || offered?.header || `Q${index + 1}`,
+      question: offered?.question ?? "",
+      options,
+      typed: answer.labels.filter((label) => !options.some((option) => option.label === label)),
+      autopilot: answer.by === "autopilot",
+    }
+  })
+  return { questions, note: Array.isArray(output) ? "" : output.note }
 }

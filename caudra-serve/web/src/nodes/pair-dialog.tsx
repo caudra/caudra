@@ -15,7 +15,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog"
-import { linkCommand, type Invitation } from "@/nodes/api"
+import { invitationChoices, linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
 import { countdown, useNow } from "@/lib/countdown"
 import type { Qr } from "@/lib/qr"
@@ -54,7 +54,8 @@ function CopyCommand({ url, qr }: { url: string; qr: Qr | undefined }) {
 
 function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void }) {
   const remaining = invitation.expires_at - useNow()
-  const [chosen, choose] = useChosenInterface(invitation.interfaces)
+  const choices = invitationChoices(invitation)
+  const [chosen, choose] = useChosenInterface(choices)
   if (remaining <= 0) {
     return (
       <>
@@ -71,12 +72,12 @@ function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void
       </>
     )
   }
-  const url = invitation.urls[chosen]
+  const { url, qr } = choices[chosen]
   return (
     <DialogBody className="flex min-w-0 flex-col gap-3">
-      <InterfacePicker choices={invitation.interfaces} chosen={chosen} onChoose={choose} />
+      <InterfacePicker choices={choices} chosen={chosen} onChoose={choose} />
       <ul className="flex flex-col gap-2">
-        <CopyCommand key={url} url={url} qr={invitation.qr_codes[chosen]} />
+        <CopyCommand key={url} url={url} qr={qr} />
       </ul>
       <p className="text-sm" data-testid="invitation-expiry">
         Expires in {countdown(remaining)}

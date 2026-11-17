@@ -1,16 +1,26 @@
-import { useContext, useLayoutEffect, useState, type KeyboardEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react"
+import { useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react"
 
-import { AT_END_PX } from "@/chat/follow"
+import { AT_END_PX, SCROLL_INPUT_MS } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 
 /** Keys that scroll a focused window toward what it showed earlier, which stop it following. */
 const EARLIER_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "PageUp", "Home"])
+const SPACE = " "
+/** Keys that scroll it toward its end, where it follows again. */
+const LATER_KEYS: ReadonlySet<string> = new Set(["ArrowDown", "PageDown", "End", SPACE])
 /** Set on a window while it takes the wheel and the keys, which the timeline then leaves to it. */
 const CAPTURED = "data-captured"
+/** A pointer pressed in the window, as on its scrollbar, makes its scrolls the reader's until it lets go. */
+const UNTIL_RELEASED = Infinity
+const POINTER_RELEASES = ["pointerup", "pointercancel"] as const
 
 /** Whether `target` sits in a window the reader is scrolling, whose keys are not the timeline's. */
 export function inCapturedWindow(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(`[${CAPTURED}]`) !== null
+}
+
+function atEnd(node: HTMLElement): boolean {
+  return node.scrollHeight - node.scrollTop - node.clientHeight <= AT_END_PX
 }
 
 interface FollowingWindow<T> {
@@ -25,9 +35,10 @@ interface FollowingWindow<T> {
     onPointerDown: () => void
     onFocus: () => void
     onBlur: () => void
-    onWheel: (event: WheelEvent) => void
-    onTouchMove: (event: TouchEvent) => void
-    onKeyDown: (event: KeyboardEvent) => void
+    onWheel: (event: WheelEvent<HTMLElement>) => void
+    onTouchStart: (event: TouchEvent<HTMLElement>) => void
+    onTouchMove: (event: TouchEvent<HTMLElement>) => void
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => void
     onScroll: (event: UIEvent<HTMLElement>) => void
   }
 }
@@ -35,12 +46,16 @@ interface FollowingWindow<T> {
 /** A box over `content` that keeps its end in view while `live`. The wheel,
  * a touch drag and the keys scroll it only once the reader clicked or focused inside it, so
  * until then they scroll the timeline. Scrolling it back pauses it on what it
- * showed then, until the reader resumes. Each change tells the timeline, which
- * follows its own end through `FollowOutput`. */
+ * showed then, until the reader resumes or scrolls it to its end again. Only
+ * the reader's own input resumes it, never a scroll the window made itself.
+ * Each change tells the timeline, which follows its own end through `FollowOutput`. */
 export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindow<T> {
   const [element, setElement] = useState<HTMLElement | null>(null)
   const [captured, setCaptured] = useState(false)
   const [held, setHeld] = useState<{ value: T } | null>(null)
+  /** Until when a scroll is the reader's way back to the end. */
+  const towardEnd = useRef(0)
+  const touchY = useRef<number | null>(null)
   const follow = useContext(FollowOutput)
   const paused = live && held !== null
   const shown = paused ? held.value : content
@@ -48,32 +63,63 @@ export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindo
     if (element && live && !paused) element.scrollTop = element.scrollHeight
     follow()
   })
+  const capturing = live && captured
   const pause = () => setHeld((previous) => previous ?? { value: content })
+  const resume = () => setHeld(null)
+  const earlier = () => {
+    towardEnd.current = 0
+    pause()
+  }
+  const later = (node: HTMLElement) => {
+    if (paused && atEnd(node)) resume()
+    else if (towardEnd.current !== UNTIL_RELEASED) towardEnd.current = performance.now() + SCROLL_INPUT_MS
+  }
   return {
     shown,
     paused,
-    resume: () => setHeld(null),
+    resume,
     props: {
       ref: setElement,
       tabIndex: 0,
-      [CAPTURED]: (live && captured) || undefined,
-      onPointerDown: () => setCaptured(true),
+      [CAPTURED]: capturing || undefined,
+      onPointerDown: () => {
+        setCaptured(true)
+        towardEnd.current = UNTIL_RELEASED
+        const released = new AbortController()
+        const letGo = () => {
+          if (towardEnd.current === UNTIL_RELEASED) towardEnd.current = 0
+          released.abort()
+        }
+        for (const release of POINTER_RELEASES) window.addEventListener(release, letGo, { signal: released.signal })
+      },
       onFocus: () => setCaptured(true),
       onBlur: () => setCaptured(false),
       onWheel: (event) => {
-        if (!live || !captured) return
+        if (!capturing) return
         event.stopPropagation()
-        if (event.deltaY < 0) pause()
+        if (event.deltaY < 0) earlier()
+        else if (event.deltaY > 0) later(event.currentTarget)
+      },
+      onTouchStart: (event) => {
+        touchY.current = event.touches[0]?.clientY ?? null
       },
       onTouchMove: (event) => {
-        if (live && captured) event.stopPropagation()
+        if (!capturing) return
+        event.stopPropagation()
+        const y = event.touches[0]?.clientY ?? null
+        if (y !== null && touchY.current !== null && y < touchY.current) later(event.currentTarget)
+        touchY.current = y
       },
       onKeyDown: (event) => {
-        if (live && captured && EARLIER_KEYS.has(event.key)) pause()
+        if (!capturing) return
+        if (EARLIER_KEYS.has(event.key) || (event.key === SPACE && event.shiftKey)) earlier()
+        else if (LATER_KEYS.has(event.key)) later(event.currentTarget)
       },
       onScroll: (event) => {
         const node = event.currentTarget
-        if (live && captured && node.scrollHeight - node.scrollTop - node.clientHeight > AT_END_PX) pause()
+        if (!capturing) return
+        if (!paused && !atEnd(node)) pause()
+        else if (paused && performance.now() <= towardEnd.current) later(node)
       },
     },
   }

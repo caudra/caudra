@@ -57,6 +57,52 @@ const REFUSED: &str = "401";
 const SIGNED_IN_FROM: &str = " from ";
 /// The ready line and the login link.
 const STARTED_LINES: usize = 2;
+const LEGACY_CONNECT_DEVICE: &str = r#"{"id":"legacy-device","name":"legacy-device","host":"legacy-device.d.caudra.net","relay":"https://relay.caudra.net"}"#;
+const CONNECT_CONFIRMATION: &str = "Run with --yes to confirm without a terminal.";
+
+#[test_case(false; "offline")]
+#[test_case(true; "running")]
+fn plain_connect_requires_confirmation_before_moving_a_legacy_device(running: bool) {
+    let home = Home::new();
+    let config_path = home
+        .0
+        .path()
+        .join(CONFIG_HOME)
+        .join(NAMESPACE)
+        .join(CONFIG_FILE);
+    let config = format!(
+        "version = {CONFIG_VERSION}\n[experimental]\nserve = true\nconnect = true\n[connect]\nenabled = false\n"
+    );
+    fs::write(&config_path, &config).unwrap();
+    let directory = home.state().join("connect");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(
+        home.0.path().join(STATE_HOME),
+        fs::Permissions::from_mode(OWNER_ONLY),
+    )
+    .unwrap();
+    fs::set_permissions(home.state(), fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+    let device = directory.join("device.json");
+    fs::write(&device, LEGACY_CONNECT_DEVICE).unwrap();
+    fs::set_permissions(&device, fs::Permissions::from_mode(0o600)).unwrap();
+    let _server = running.then(|| {
+        let server = home.start();
+        for _ in 0..STARTED_LINES {
+            server.next_line();
+        }
+        server
+    });
+    let mut command = home.caudra(&["connect"]);
+    command.stdin(Stdio::null());
+    let output = Home::output(command);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(CONNECT_CONFIRMATION), "{error}");
+    assert!(error.contains("legacy-device.d.caudra.net"), "{error}");
+    assert_eq!(fs::read_to_string(config_path).unwrap(), config);
+    assert_eq!(fs::read_to_string(device).unwrap(), LEGACY_CONNECT_DEVICE);
+}
 
 struct Home(TempDir);
 

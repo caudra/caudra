@@ -42,7 +42,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::diffs::StructureKey;
-use super::files::{bytes_response, not_modified, preview_type};
+use super::files::{WEAK_PREFIX, bytes_response, not_modified, preview_type};
 use super::{Access, ApiError, run};
 use crate::lifetime::Lifetime;
 use crate::media;
@@ -762,7 +762,7 @@ pub(super) async fn diff(
 
 /// Names one reply: both sides, the paths, the structure's wire version, and
 /// the engine revision, any of which can change between two servers a browser
-/// talks to.
+/// talks to. Weak, as the gzipped and the plain reply share it.
 fn etag(query: &DiffQuery, sides: &Sides) -> String {
     let identity = [
         sides.old_hash.as_str(),
@@ -772,7 +772,7 @@ fn etag(query: &DiffQuery, sides: &Sides) -> String {
     ]
     .join("\0");
     format!(
-        "\"{VERSION}.{ENGINE_REVISION}-{}\"",
+        "{WEAK_PREFIX}\"{VERSION}.{ENGINE_REVISION}-{}\"",
         content_hash(identity.as_bytes())
     )
 }

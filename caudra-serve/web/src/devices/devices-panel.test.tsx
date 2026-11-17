@@ -23,7 +23,7 @@ import {
 } from "@/devices/devices-panel"
 import { LINK_EXPIRED, LINK_SECRET, PairDeviceDialog } from "@/devices/pair-device-dialog"
 import { EVENTS_PATH } from "@/events/stream"
-import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
+import { CONNECT_INTERFACE, PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"
 
 const TOKEN = "this-browser"
@@ -65,6 +65,8 @@ const TAILSCALE_LINK = {
 const LAN_LINK = { interface: "wlan0", address: "192.168.1.20:22837", url: "http://192.168.1.20:22837/#code=Vb2", qr: OTHER_QR }
 const LOOPBACK_LINK = { interface: "lo", address: "127.0.0.1:22837", url: "http://127.0.0.1:22837/#code=Vb2", qr: LOOPBACK_QR }
 const PAIR_LINKS = [TAILSCALE_LINK, LAN_LINK, LOOPBACK_LINK]
+const CONNECT_LINK = { interface: CONNECT_INTERFACE, address: "device.example.test:443", url: "https://device.example.test/#code=Vb2", qr: QR }
+const CONNECT_WAITING = "caudra connect waits for its certificate. The other links work now."
 const LOOPBACK_ONLY =
   "The Caudra server listens on loopback only, so no other device can reach it. Restart it on an address other devices reach."
 const NO_CODE = "The server could not mint a sign-in code; see the server's log"
@@ -101,7 +103,7 @@ const LIST_REMOVED_CHANGE: Refusal = { status: INTERNAL_SERVER_ERROR, body: LIST
  * `refusal` while one is set, and what each request asked. As the server
  * does, a sign-out it cannot save still signs out, and stays listed until a
  * save, which saves every one of them. */
-function fakeServer(devices: Device[], refusal: Refusal | null = null, links = PAIR_LINKS, advice?: string) {
+function fakeServer(devices: Device[], refusal: Refusal | null = null, links = PAIR_LINKS, advice?: string, connect_waiting?: string) {
   const signedIn = new Map(devices.map((device) => [device.id, device]))
   const unsaved = new Map<string, Device>()
   const signOff = (signedOff: Device[]) => {
@@ -143,7 +145,7 @@ function fakeServer(devices: Device[], refusal: Refusal | null = null, links = P
       return Response.json([...unsaved.values(), ...[...signedIn.values()].map(current)])
     }
     if (path === DEVICE_INVITATIONS_PATH && method === "POST") {
-      const pairing: DevicePairing = { links, expires_at: Date.now() + CODE_LIFETIME_MS, advice }
+      const pairing: DevicePairing = { links, expires_at: Date.now() + CODE_LIFETIME_MS, advice, connect_waiting }
       return Response.json(pairing)
     }
     if (path === DEVICES_PATH && method === "DELETE") {
@@ -436,4 +438,37 @@ test("a refused pairing shows why", async () => {
 
   expect(document.querySelector('[data-testid="pair-error"]')?.textContent).toBe(NO_CODE)
   expect(document.querySelector(PAIR_LINK)).toBeNull()
+})
+
+test("connect is the first device choice, with its HTTPS link and QR, without overriding a remembered interface", async () => {
+  const copied: string[] = []
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => void copied.push(text) },
+  })
+  const { store } = signedInStore(fakeServer([THIS], null, [CONNECT_LINK, ...PAIR_LINKS]).fetch)
+  mount(store, <PairDeviceDialog />)
+  await openPairing()
+  expect(document.querySelector(`${PAIR_INTERFACE} option`)?.textContent).toBe("caudra connect · device.example.test")
+  expect(shownLink()).toEqual({ host: "https://device.example.test", qr: QR.path })
+  await click(document.querySelector('[data-testid="copy-pair-link"]'))
+  expect(copied).toEqual([CONNECT_LINK.url])
+
+  pickInterface(2)
+  await closePairing()
+  await openPairing()
+  expect(shownLink()).toEqual({ host: "192.168.1.20:22837", qr: OTHER_QR.path })
+
+  pickInterface(0)
+  await closePairing()
+  await openPairing()
+  expect(shownLink()).toEqual({ host: "https://device.example.test", qr: QR.path })
+})
+
+test("pairing shows connect's certificate wait while direct links remain usable", async () => {
+  const { store } = signedInStore(fakeServer([THIS], null, PAIR_LINKS, undefined, CONNECT_WAITING).fetch)
+  mount(store, <PairDeviceDialog />)
+  await openPairing()
+  expect(document.querySelector('[data-testid="connect-waiting"]')?.textContent).toBe(CONNECT_WAITING)
+  expect(shownLink()).toEqual({ host: "[fd7a:115c:a1e0::2]:22837", qr: QR.path })
 })

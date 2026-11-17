@@ -1,6 +1,7 @@
 mod accounts;
 mod acp;
 mod config;
+mod connect;
 mod decisions;
 mod images;
 mod link;
@@ -510,6 +511,9 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
             features.require(Feature::Serve)
         }
+        Some(Command::Connect { .. }) => features
+            .require(Feature::Serve)
+            .and_then(|()| features.require(Feature::Connect)),
         _ => Ok(()),
     }
 }
@@ -727,6 +731,11 @@ pub fn dispatch(
         Some(Command::Link { action, url, label }) => {
             return link::run(action, url, label.as_deref()).map(Finish::Exit);
         }
+        Some(Command::Connect {
+            action,
+            location,
+            yes,
+        }) => return connect::run(action, location, yes, &cli).map(Finish::Exit),
         Some(Command::Tools {
             enabled_only,
             json,

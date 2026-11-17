@@ -2,7 +2,7 @@ import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { pairInterfaceSchema } from "@/lib/pair-interface"
+import { CONNECT_INTERFACE, pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -49,11 +49,11 @@ export const nodeSchema = z.object({
 })
 
 export const invitationSchema = z.object({
-  /** A URL at each address the node may dial, the likeliest first and
-   * loopback last, all for the same single use. */
+  /** Direct URLs followed by connect, all for the same single use. */
   urls: z.array(z.string()).min(1),
-  /** The interface and QR code of each URL, in the same order. */
+  /** Interfaces for direct URLs only, in the same order. */
   interfaces: z.array(pairInterfaceSchema),
+  /** One QR code for every URL, including connect. */
   qr_codes: z.array(qrSchema),
   expires_at: millis,
 })
@@ -62,6 +62,19 @@ export type LinkedNode = z.infer<typeof nodeSchema>
 export type NodeInstance = LinkedNode["instances"][number]
 export type NodePolicy = z.infer<typeof policySchema>
 export type Invitation = z.infer<typeof invitationSchema>
+
+export function invitationChoices(invitation: Invitation) {
+  return invitation.urls.map((url, index) => {
+    const address = new URL(url)
+    const connect = new URLSearchParams(address.hash.slice(1)).get("via") === "connect"
+    return {
+      interface: connect ? CONNECT_INTERFACE : invitation.interfaces[index].interface,
+      address: connect ? `${address.hostname}:${address.port || "443"}` : invitation.interfaces[index].address,
+      url,
+      qr: invitation.qr_codes[index],
+    }
+  }).sort((left, right) => Number(right.interface === CONNECT_INTERFACE) - Number(left.interface === CONNECT_INTERFACE))
+}
 
 /** The server cannot link processes now, and `message` says why and how to fix it. */
 export class LinkingUnavailable extends Error {}

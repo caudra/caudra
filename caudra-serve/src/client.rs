@@ -26,6 +26,8 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
 use crate::auth::LOCALHOST;
+use crate::connect::ConnectStatus;
+use crate::connect::api::{CONNECT_PATH, ConnectChange};
 use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
 use crate::node::SELF_PREFIX;
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
@@ -137,6 +139,42 @@ impl Client {
             timeout,
         )
         .map(drop)
+    }
+
+    /// Reads or changes the server's `caudra connect` with `method` on `path`.
+    pub(crate) fn connect(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<ConnectStatus, ServeError> {
+        let reply = self.send(
+            record,
+            method,
+            path,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub(crate) fn connect_change(
+        &self,
+        record: &ServeRecord,
+        change: &ConnectChange,
+        timeout: Duration,
+    ) -> Result<ConnectStatus, ServeError> {
+        let body = serde_json::to_vec(change).map_err(failed(record))?;
+        let reply = self.post(
+            record,
+            CONNECT_PATH,
+            Body::from(body),
+            MAX_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
     }
 
     /// Asks the server to stop. It answers before it winds down, so wait for

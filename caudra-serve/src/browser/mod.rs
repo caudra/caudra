@@ -30,19 +30,20 @@ use caudra_browser::wire::{
 };
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, HOST,
+    CONTENT_TYPE,
 };
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::task;
 
 use crate::acp_socket::TicketReply;
-use crate::auth::Principal;
+use crate::auth::{Principal, request_host};
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::project_id;
+use crate::websocket;
 
 pub use reach::over_socket_reach;
 pub(crate) use service::{BrowserState, Browsers};
@@ -139,7 +140,7 @@ pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
 
 /// The viewer socket: a page this server served offers a ticket for it.
 pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
-    Router::new().route(VIEWER_PATH, get(sockets::viewer))
+    Router::new().route(VIEWER_PATH, websocket::route(sockets::viewer))
 }
 
 /// What sandboxed frames reach from an origin no Origin check admits: DevTools' files and its
@@ -147,7 +148,7 @@ pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
 /// single-use ticket, and resources, through the capability in their path.
 pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route(DEVTOOLS_PATH, get(sockets::devtools))
+        .route(DEVTOOLS_PATH, websocket::route(sockets::devtools))
         .route(DEVTOOLS_UI_PATH, get(devtools_asset))
         .route(dom::FRAME_PATH, get(dom::frame))
         .route(dom::RESOURCE_PATH, get(dom::resource))
@@ -344,10 +345,8 @@ async fn download(
 }
 
 /// The ports this user listens on, but the one the page reached this server at.
-async fn listening(headers: HeaderMap) -> Json<Vec<ListeningPort>> {
-    let own = headers
-        .get(HOST)
-        .and_then(|host| host.to_str().ok())
+async fn listening(uri: Uri, headers: HeaderMap) -> Json<Vec<ListeningPort>> {
+    let own = request_host(&uri, &headers)
         .and_then(|host| host.rsplit_once(':'))
         .and_then(|(_, port)| port.parse().ok());
     Json(ports::scan(&own.into_iter().collect::<Vec<u16>>()).await)

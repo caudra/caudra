@@ -41,6 +41,7 @@ export const devicePairingSchema = z.object({
   /** Why no other device reaches the server, and how to rebind it, when
    * every link is on loopback. */
   advice: z.string().optional(),
+  connect_waiting: z.string().optional(),
 })
 
 export type DevicePairing = z.infer<typeof devicePairingSchema>

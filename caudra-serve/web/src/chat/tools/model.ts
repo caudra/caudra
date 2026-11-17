@@ -149,7 +149,7 @@ export function resultHolds(annotation: string | null, resultTokens: number | nu
 
 /** States worth a word beside the target; a running or settled call says it with its verb. */
 const STATE_QUALIFIED: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval", "cancelling", "cancelled", "unknown"])
-const CARD_OUTPUTS: ReadonlySet<string> = new Set(["Diff", "Patch", "WriteCode", "Image", "SavedImage", "HtmlRender"])
+const CARD_OUTPUTS: ReadonlySet<string> = new Set(["Diff", "Patch", "WriteCode", "Image", "SavedImage", "HtmlRender", "Answers"])
 const REPORT_FAMILY = "report_to_parent"
 /** What a search that found nothing answers with, as `caudra-agent` spells it. */
 const NO_FILES_FOUND = "No files found"
@@ -359,9 +359,21 @@ export function isTodo(call: Pick<ToolCallState, "toolName" | "structured">): bo
   return call.toolName === TODO_TOOL || call.structured?.card?.family === TODO_TOOL
 }
 
+/** A call that ended with the answers to the agent's questions. */
+export function holdsAnswers(call: Pick<ToolCallState, "structured">): boolean {
+  const output = call.structured?.output
+  return output !== undefined && "Answers" in output
+}
+
+/** A call whose card is a record that stays open until the finished work
+ * around it folds: a todo list, or the answers to the agent's questions. */
+export function foldsWithWork(call: Pick<ToolCallState, "toolName" | "structured">): boolean {
+  return isTodo(call) || holdsAnswers(call)
+}
+
 /** The tier a call takes: a running call the server draws in a window
  * follows there; failures, calls whose arguments changed after they
- * started, todo lists, writes, diffs, images and reports show their body,
+ * started, todo lists, writes, diffs, images, answers and reports show their body,
  * unless the server keeps the call to a row; everything else is a line that
  * opens on request. The reader's own choice, held by the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {

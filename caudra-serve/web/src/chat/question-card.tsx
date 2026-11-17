@@ -1,4 +1,5 @@
-import { useId, useState, type FormEvent } from "react"
+import { CircleCheckIcon, CircleDashedIcon } from "lucide-react"
+import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react"
 
 import type { AskAnswer } from "@/acp/connection"
 import {
@@ -11,25 +12,38 @@ import {
 } from "@/acp/controls"
 import { AskFooter, NoteBox, type AskSeat, type FooterAction, type FooterNote } from "@/chat/ask-actions"
 import {
+  ANSWERED_MARK,
+  answeredCountText,
+  BACK,
   DISMISS,
   DISMISS_HINT,
   LATER,
   LATER_HINT,
   NEXT,
   NEXT_HINT,
+  NO_ANSWER,
+  nextUnansweredText,
   PUT_ASIDE,
   PUT_ASIDE_HINT,
+  REVIEW_LABEL,
+  SEND,
+  SEND_ANYWAY,
   TIP_DISMISS,
   TIP_LATER,
   TIP_NEXT,
+  TIP_NEXT_UNANSWERED,
   TIP_PUT_ASIDE,
+  TIP_SEND_ANYWAY,
+  UNANSWERED_MARK,
 } from "@/chat/ask-words"
 import { brief } from "@/chat/budget"
 import {
   askDraftKey,
+  draftLabels,
   freshAskDraft,
   isDeferred,
   isTyped,
+  nextUnanswered,
   openableUrl,
   pick,
   questionAnswers,
@@ -43,13 +57,15 @@ import {
 import { BoundedText } from "@/chat/show-more"
 import type { RequestId } from "@/chat/types"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { cn } from "@/lib/utils"
 import { useApp } from "@/store"
 
 type Answer = (requestId: RequestId, answer: AskAnswer) => void
 
-const SUBMIT = "Answer"
+export const SUBMIT = "Answer"
 const DECLINE = "Decline"
 const SAVE = "Save"
 const DONE = "Done"
@@ -58,28 +74,46 @@ const OTHER = "Other"
 const KEEP_EVERYWHERE = "Keep it for all sessions"
 const AGENT_ASKS = "The agent asks"
 const SUBAGENT_ASKS = "A subagent asks"
+const LABEL_SEPARATOR = ", "
 
 function title(ask: QuestionAsk): string {
   if (ask.source !== null) return ask.source.message
   return ask.subagentId === null ? AGENT_ASKS : SUBAGENT_ASKS
 }
 
+function AnsweredMark({ answered }: { answered: boolean }) {
+  const Icon = answered ? CircleCheckIcon : CircleDashedIcon
+  return (
+    <Icon
+      role="img"
+      aria-label={answered ? ANSWERED_MARK : UNANSWERED_MARK}
+      className={cn("size-3.5 shrink-0", answered ? "text-(--git-added)" : "text-muted-foreground")}
+    />
+  )
+}
+
+/** One question of the form; `answered` marks it where the form asks several. */
 function QuestionField({
   question,
   draft,
+  answered,
   error,
   onChange,
 }: {
   question: AskedQuestion
   draft: QuestionDraft
+  answered: boolean | null
   error: boolean
   onChange: (draft: QuestionDraft) => void
 }) {
   const typed = isTyped(question)
   const number = question.answer?.kind === "number"
   return (
-    <fieldset className="flex flex-col gap-1 text-sm" data-question={question.header}>
-      <legend className="mb-1 font-medium">{brief(question.header)}</legend>
+    <fieldset className="flex flex-col gap-1 text-sm" data-question={question.header} data-answered={answered ?? undefined}>
+      <legend className="mb-1 flex items-center gap-1.5 font-medium">
+        {answered !== null && <AnsweredMark answered={answered} />}
+        {brief(question.header)}
+      </legend>
       <BoundedText text={question.question} className="font-sans whitespace-pre-wrap" />
       {question.options.map((option) => (
         <label key={option.label} className="flex items-start gap-2">
@@ -193,6 +227,28 @@ function dismissAction(ask: QuestionAsk, answer: Answer, seat: AskSeat, note: st
   return { label: DISMISS, tip: TIP_DISMISS, hint: DISMISS_HINT, run: () => answer(ask.requestId, questionReply(null, note)) }
 }
 
+/** What the form would send, question by question, before it goes with some unanswered. */
+function Review({ questions, labels }: { questions: AskedQuestion[]; labels: string[][] }) {
+  return (
+    <dl className="flex max-h-32 flex-col gap-0.5 overflow-auto text-xs" aria-label={REVIEW_LABEL} data-testid="ask-review">
+      {questions.map((question, index) => (
+        <div key={index} className="flex min-w-0 gap-2">
+          <dt className="shrink-0 font-medium">{brief(question.header)}</dt>
+          {labels[index].length === 0 ? (
+            <dd className="text-(--tool-warning)">{NO_ANSWER}</dd>
+          ) : (
+            <dd className="min-w-0 truncate">{brief(labels[index].join(LABEL_SEPARATOR))}</dd>
+          )}
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/** The agent's questions, or a server's, as one form. Where it asks several,
+ * it counts the answered ones, and its main button goes to the next
+ * unanswered one until none is left; Enter in a field does the same. Send
+ * anyway shows what would go before it sends. */
 function FormCard({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer; seat: AskSeat }) {
   const key = askDraftKey(ask)
   const editAsk = useApp((state) => state.editAsk)
@@ -202,20 +258,64 @@ function FormCard({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer; sea
   const noteId = useId()
   const note: FooterNote | null = takesNote(ask) ? { id: noteId, draft, edit } : null
   const noteText = note === null ? "" : draft.note
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
+  const form = useRef<HTMLFormElement>(null)
+  const several = ask.questions.length > 1
+  const labels = draftLabels(ask.questions, draft.answers)
+  const answered = labels.map((picked) => picked.length > 0)
+  const left = several ? answered.filter((each) => !each).length : 0
+  const reviewing = draft.reviewing && left > 0
+  const fields = () => [...(form.current?.querySelectorAll<HTMLElement>("fieldset") ?? [])]
+  const reveal = (index: number) => {
+    const field = fields()[index]
+    if (field === undefined) return
+    field.scrollIntoView({ block: "nearest" })
+    moveKeyboardTo(field.querySelector<HTMLElement>("input"))
+  }
+  const leaveReview = (index: number) => {
+    edit({ reviewing: false })
+    reveal(index)
+  }
+  const back = () => leaveReview(nextUnanswered(answered))
+  const send = () => {
     if (ask.replaced) return
     const checked = questionAnswers(ask.questions, draft.answers)
-    if ("missing" in checked) setMissing(checked.missing)
-    else answer(ask.requestId, questionReply(checked.answers, noteText))
+    if (!("missing" in checked)) {
+      answer(ask.requestId, questionReply(checked.answers, noteText))
+      return
+    }
+    setMissing(checked.missing)
+    if (several) leaveReview(checked.missing[0])
+  }
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    if (left > 0 && !reviewing) reveal(nextUnanswered(answered))
+    else send()
+  }
+  const keyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    const target = event.target
+    if (reviewing && event.key === "Escape" && !(target instanceof HTMLTextAreaElement)) {
+      event.preventDefault()
+      event.stopPropagation()
+      back()
+      return
+    }
+    if (!several || event.key !== "Enter" || event.nativeEvent.isComposing || !(target instanceof HTMLInputElement)) return
+    event.preventDefault()
+    if (left === 0) send()
+    else reveal(nextUnanswered(answered, fields().findIndex((field) => field.contains(target))))
   }
   return (
     <Card size="sm" className="attention-card" data-testid="question-card">
-      <form onSubmit={submit} noValidate className="contents">
+      <form ref={form} onSubmit={submit} onKeyDown={keyDown} noValidate className="contents">
         <CardHeader>
           <CardTitle>
             <BoundedText text={title(ask)} className="font-sans whitespace-pre-wrap" />
           </CardTitle>
+          {several && (
+            <CardAction className="text-xs whitespace-nowrap text-muted-foreground tabular-nums" data-testid="ask-progress">
+              {answeredCountText(answered.length - left, answered.length)}
+            </CardAction>
+          )}
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {ask.questions.map((question, index) => (
@@ -223,18 +323,45 @@ function FormCard({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer; sea
               key={index}
               question={question}
               draft={draft.answers[index]}
+              answered={several ? answered[index] : null}
               error={missing.includes(index)}
-              onChange={(changed) => edit({ answers: draft.answers.map((each, at) => (at === index ? changed : each)) })}
+              onChange={(changed) => edit({ answers: draft.answers.map((each, at) => (at === index ? changed : each)), reviewing: false })}
             />
           ))}
           <NoteBox note={note} />
         </CardContent>
-        <AskFooter ask={ask} seat={seat} later={laterAction(ask, answer, seat)} dismiss={dismissAction(ask, answer, seat, noteText)} note={note}>
-          {!ask.replaced && (
-            <Button type="submit" size="sm">
-              {SUBMIT}
-            </Button>
-          )}
+        <AskFooter
+          ask={ask}
+          seat={seat}
+          later={laterAction(ask, answer, seat)}
+          dismiss={dismissAction(ask, answer, seat, noteText)}
+          note={note}
+          above={reviewing && <Review questions={ask.questions} labels={labels} />}
+        >
+          {!ask.replaced &&
+            (reviewing ? (
+              <>
+                <Button type="submit" size="sm" autoFocus data-testid="ask-send">
+                  {SEND}
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={back}>
+                  {BACK}
+                </Button>
+              </>
+            ) : left > 0 ? (
+              <>
+                <Button type="submit" size="sm" title={TIP_NEXT_UNANSWERED} data-testid="ask-next-unanswered">
+                  {nextUnansweredText(left)}
+                </Button>
+                <Button type="button" size="sm" variant="ghost" title={TIP_SEND_ANYWAY} onClick={() => edit({ reviewing: true })} data-testid="ask-send-anyway">
+                  {SEND_ANYWAY}
+                </Button>
+              </>
+            ) : (
+              <Button type="submit" size="sm">
+                {SUBMIT}
+              </Button>
+            ))}
           {ask.source !== null && (
             <Button type="button" size="sm" variant="outline" onClick={() => answer(ask.requestId, { reply: QUESTION_DECLINED_REPLY })}>
               {DECLINE}

@@ -8,6 +8,7 @@ import { ChatPane } from "@/chat/chat-pane"
 import { setDensity, type Density } from "@/chat/density"
 import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "@/chat/message-list"
+import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
 import { TODO_TOOL } from "@/chat/todos/model"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
 import { ALL_ABANDONED } from "@/chat/tools/summary"
@@ -247,6 +248,18 @@ describe("what a change to the transcript draws again", () => {
     expect(notice?.closest('[role="alert"]')).toBeNull()
   })
 
+  test("a thought in the session's running turn says it is thinking, past a notice, until the turn ends", () => {
+    const started: ChatEvent[] = [{ type: "turn-started", promptId: "p1" }, says({ sessionUpdate: "agent_thought_chunk", messageId: "t1:thought:0", content: { type: "text", text: "Weighing it" } })]
+    const { store, container } = shown(reduce(working(), started))
+    const title = () => container.querySelector(".thought-title")?.textContent
+
+    publish(store, [{ type: "notice", text: TURN_ERROR }])
+    expect(title()).toBe(THINKING_LABEL)
+
+    publish(store, [{ type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }])
+    expect(title()).toBe(THOUGHT_LABEL)
+  })
+
   test("a new row draws the list once, and commits no row that was already there but the one whose footer it took", () => {
     const { store } = shown(working())
 
@@ -265,10 +278,12 @@ describe("folding finished work", () => {
   const TODO_CARD = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Updated todos", family: TODO_TOOL }
   const todo = (id: string): ChatEvent =>
     says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: TODO_TOOL, card: TODO_CARD, output: { TodoList: [{ content: "Fold the list", status: "in_progress", priority: "medium" }] } } } })
+  const answered = (id: string): ChatEvent =>
+    says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "question", output: { Answers: [{ header: "Region", labels: ["eu"] }] } } } })
   const failed = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed" })
   const turnEnded: ChatEvent = { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }
   const nextPrompt: ChatEvent = { type: "prompt-sent", promptId: "p2", messageId: "u2", text: "Next." }
-  /** Each row's `data-open`: two runs of reads, a command that ran in a window, one that exited non-zero, one cancelled, one left behind, a write, a todo list, and a failed read. */
+  /** Each row's `data-open`: two runs of reads, a command that ran in a window, one that exited non-zero, one cancelled, one left behind, a write, a todo list, answered questions, and a failed read. */
   const ROWS = {
     firstRun: '[data-row-key="work:tool:r1"] [data-testid="work-group"]',
     openedByHand: '[data-row-key="work:tool:r3"] [data-testid="work-group"]',
@@ -278,10 +293,11 @@ describe("folding finished work", () => {
     leftBehindInWindow: `[data-row-key="work:tool:x4"] ${TOOL_CARD}`,
     wrote: `[data-row-key="tool:w1"] ${TOOL_CARD}`,
     todoList: `[data-row-key="tool:t1"] ${TOOL_CARD}`,
+    answers: `[data-row-key="tool:q1"] ${TOOL_CARD}`,
     failedRead: `[data-row-key="work:tool:f1"] ${TOOL_CARD}`,
   }
-  const OPEN = { firstRun: "true", openedByHand: "true", ranInWindow: "true", exitedNonZero: "true", cancelledInWindow: "true", leftBehindInWindow: "true", wrote: "true", todoList: "true", failedRead: "true" }
-  const FOLDED = { ...OPEN, firstRun: "false", ranInWindow: "false", todoList: "false" }
+  const OPEN = { firstRun: "true", openedByHand: "true", ranInWindow: "true", exitedNonZero: "true", cancelledInWindow: "true", leftBehindInWindow: "true", wrote: "true", todoList: "true", answers: "true", failedRead: "true" }
+  const FOLDED = { ...OPEN, firstRun: "false", ranInWindow: "false", todoList: "false", answers: "false" }
   let session = 0
 
   const running = (): ChatSession =>
@@ -296,9 +312,10 @@ describe("folding finished work", () => {
       shell("x4"), reply("a7", "Left one."),
       write("w1"), reply("a5", "Wrote one."),
       todo("t1"), reply("a8", "Listed the steps."),
+      answered("q1"), reply("a9", "Got the answer."),
       read("f1"),
     ])
-  const settled: ChatEvent[] = [...["r1", "r2", "r3", "r4", "x1", "w1", "t1"].map(done), exited("x2"), cancelled("x3"), abandoned("x4", "failed", false), failed("f1"), turnEnded]
+  const settled: ChatEvent[] = [...["r1", "r2", "r3", "r4", "x1", "w1", "t1", "q1"].map(done), exited("x2"), cancelled("x3"), abandoned("x4", "failed", false), failed("f1"), turnEnded]
 
   function shown(source: TranscriptSource, density: Density): HTMLElement {
     const id = `folded-${++session}`
@@ -330,7 +347,7 @@ describe("folding finished work", () => {
     ["auto", OPEN, FOLDED],
     ["compact", FOLDED, FOLDED],
     ["expanded", OPEN, OPEN],
-  ])("under %s, work open only because it ran, and a todo list, fold, while a run opened by hand, a non-zero exit, a cancelled call, one left behind, a write and a failure stay open", (density, atTurnEnd, atNextPrompt) => {
+  ])("under %s, work open only because it ran, a todo list and answered questions fold, while a run opened by hand, a non-zero exit, a cancelled call, one left behind, a write and a failure stay open", (density, atTurnEnd, atNextPrompt) => {
     const live = liveTranscript(running())
     const container = shown(live.source, density)
     openByHand(container)

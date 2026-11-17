@@ -260,29 +260,63 @@ struct RepositorySearchQuery {
     cursor: Option<String>,
 }
 
-pub(crate) fn routes() -> Router<Arc<AppState>> {
+/// What the web UI reads of the connected services: change requests, their
+/// files and threads, issues and repositories. Each is user content and
+/// carries no secret the server issues, so the hub gzips them under the
+/// rule of [`compressed`](crate::compression::compressed).
+pub(crate) fn reads() -> Router<Arc<AppState>> {
     Router::new()
-        .route(INTEGRATIONS_PATH, get(overview))
-        .route(CONNECTIONS_PATH, post(connect))
-        .route(CONNECTION_PATH, delete(disconnect))
-        .route(CONNECTION_PROBE_PATH, post(probe))
         .route(REPOSITORY_PATH, get(repository))
-        .route(
-            CHANGE_REQUESTS_PATH,
-            get(list)
-                .post(create)
-                .layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
-        )
-        .route(
-            CHANGE_REQUEST_PATH,
-            get(detail)
-                .patch(edit)
-                .layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
-        )
+        .route(CHANGE_REQUESTS_PATH, get(list))
+        .route(CHANGE_REQUEST_PATH, get(detail))
         .route(CHECKS_PATH, get(checks))
         .route(FILES_PATH, get(files))
         .route(FILE_PATH, get(file))
         .route(THREADS_PATH, get(threads))
+        .route(ISSUES_PATH, get(issues))
+        .route(ISSUE_PATH, get(issue))
+        .route(REVIEWER_CANDIDATES_PATH, get(reviewer_candidates))
+        .route(LABELS_PATH, get(label_candidates))
+        .route(VIEWED_PATH, get(viewed))
+        .route(CHECKOUT_SOURCE_PATH, get(checkout_source))
+        .route(REFERENCES_PATH, get(references))
+        .route(MENTIONS_PATH, get(mentions))
+        .route(REPOSITORIES_PATH, get(repositories))
+        .route(OWNERS_PATH, get(owners))
+}
+
+/// The connections, which hold credentials, every change to a service, and
+/// the searches a page posts.
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            CHANGE_REQUESTS_PATH,
+            post(create).layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
+        )
+        .route(
+            CHANGE_REQUEST_PATH,
+            patch(edit).layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
+        )
+        .route(
+            VIEWED_PATH,
+            put(set_viewed).layer(DefaultBodyLimit::max(REVIEW_BODY_LIMIT)),
+        )
+        .route(
+            CHANGE_REQUEST_SEARCH_PATH,
+            post(search).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            CHANGE_REQUEST_STATS_PATH,
+            post(stats).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(
+            REPOSITORIES_PATH,
+            post(create_repository).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
+        )
+        .route(INTEGRATIONS_PATH, get(overview))
+        .route(CONNECTIONS_PATH, post(connect))
+        .route(CONNECTION_PATH, delete(disconnect))
+        .route(CONNECTION_PROBE_PATH, post(probe))
         .route(
             COMMENTS_PATH,
             post(comment).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
@@ -307,8 +341,6 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             STATE_PATH,
             put(set_state).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
-        .route(ISSUES_PATH, get(issues))
-        .route(ISSUE_PATH, get(issue))
         .route(
             COMMENT_PATH,
             patch(edit_comment)
@@ -319,12 +351,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             REACTIONS_PATH,
             put(react).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
-        .route(REVIEWER_CANDIDATES_PATH, get(reviewer_candidates))
         .route(
             REVIEWERS_PATH,
             post(set_reviewers).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
-        .route(LABELS_PATH, get(label_candidates))
         .route(
             CHANGE_LABELS_PATH,
             post(set_labels).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
@@ -343,30 +373,6 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             APPROVE_WORKFLOWS_PATH,
             post(approve_workflows).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
-        .route(
-            VIEWED_PATH,
-            get(viewed)
-                .put(set_viewed)
-                .layer(DefaultBodyLimit::max(REVIEW_BODY_LIMIT)),
-        )
-        .route(CHECKOUT_SOURCE_PATH, get(checkout_source))
-        .route(
-            CHANGE_REQUEST_SEARCH_PATH,
-            post(search).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(
-            CHANGE_REQUEST_STATS_PATH,
-            post(stats).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(REFERENCES_PATH, get(references))
-        .route(MENTIONS_PATH, get(mentions))
-        .route(
-            REPOSITORIES_PATH,
-            get(repositories)
-                .post(create_repository)
-                .layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
-        )
-        .route(OWNERS_PATH, get(owners))
 }
 
 /// What can be connected, what is, and whether the request came over
@@ -1236,7 +1242,7 @@ mod tests {
     use caudra_integrations::transport::{Request, Response, Transport, TransportError};
     use caudra_storage::integrations::{connections_path, credential_path};
     #[cfg(debug_assertions)]
-    use http::header::CONTENT_TYPE;
+    use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -1251,6 +1257,8 @@ mod tests {
     use super::{MENTIONS_PATH, REFERENCES_PATH};
     #[cfg(debug_assertions)]
     use crate::remote_media::TICKETS_PATH;
+    #[cfg(debug_assertions)]
+    use crate::test_server::gunzip;
     use crate::test_server::{Reply, TestServer};
 
     const TOKEN: &str = "ghp_canary4711";
@@ -1281,6 +1289,8 @@ mod tests {
     /// `CAUDRA_INTEGRATIONS_FIXTURES` at.
     #[cfg(debug_assertions)]
     const E2E_FIXTURES: &str = "web/e2e/fixtures/integrations";
+    #[cfg(debug_assertions)]
+    const GZIP: &str = "gzip";
     #[cfg(debug_assertions)]
     const E2E_HEAD: &str = "c0ffee0000000000000000000000000000000007";
     #[cfg(debug_assertions)]
@@ -2808,6 +2818,25 @@ mod tests {
             saved.contains(JIRA_EMAIL) && !saved.contains(TOKEN),
             "{saved}"
         );
+    }
+
+    /// A change request is long, so the hub gzips it for a browser that
+    /// accepts gzip.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn change_requests_are_gzipped() {
+        let (server, token) = fixture_server();
+        assert_eq!(connect(&server, &token, TOKEN).status, StatusCode::CREATED);
+        let path = change_path("");
+
+        let reply = server.send_raw(Some(server.origin()), Method::GET, &path, |request| {
+            request.bearer_auth(&token).header(ACCEPT_ENCODING, GZIP)
+        });
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers[CONTENT_ENCODING], GZIP);
+        let inflated: Value = serde_json::from_slice(&gunzip(&reply.body)).unwrap();
+        assert_eq!(inflated, read(&server, &token, &path));
     }
 
     #[cfg(debug_assertions)]

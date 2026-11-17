@@ -23,8 +23,8 @@ use caudra_config::websearch::{WebsearchBackendName, WebsearchConfig};
 use caudra_config::workcell::WORKCELL_FORMAT;
 use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
-    DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES, DecisionsConfig,
-    Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
+    ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
+    DecisionsConfig, Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
     NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig,
     SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
     ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
@@ -201,6 +201,10 @@ fn experiment_scope(feature: Feature) -> &'static str {
             "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
              A TUI shares live controls and session status with linked hubs, and hands sessions over \
              only while this is on."
+        }
+        Feature::Connect => {
+            "`caudra connect`: reach the web server from anywhere through a relay, set up in \
+             [`[connect]`](#connect). Needs `serve` too."
         }
     }
 }
@@ -640,6 +644,24 @@ fn write_link_section(out: &mut String) {
          roots = [\"/home/me/projects\"]\n\
          max_permission_mode = \"ask\"\n\
          services = [\"workbench\", \"terminal\"]\n\
+         ```\n\n",
+    );
+}
+
+fn write_connect_section(out: &mut String) {
+    write_section(out, "[connect]", ConnectConfig::FIELDS);
+    out.push_str(
+        "`caudra connect` makes a running `caudra serve` reachable from anywhere through a \
+         relay that sees only encrypted traffic. It is experimental and needs `connect = true` \
+         under [`[experimental]`](#experimental-features). `caudra connect` sets `enabled` and \
+         `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. \
+         Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a \
+         repository cannot put your server on the internet. The server reads it when it \
+         starts.\n\n\
+         ```toml\n\
+         [connect]\n\
+         enabled = true\n\
+         relay = \"https://relay.example.net\"\n\
          ```\n\n",
     );
 }
@@ -1486,6 +1508,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_web_section(&mut out);
     write_serve_section(&mut out);
     write_link_section(&mut out);
+    write_connect_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(
