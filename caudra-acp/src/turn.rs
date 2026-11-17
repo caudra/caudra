@@ -652,7 +652,7 @@ fn steered(stop: StopReason, identity: &PromptIdentity, turn: &str) -> PromptRes
     )]))
 }
 
-fn refused(reason: QueueRefusal) -> AcpError {
+pub(crate) fn refused(reason: QueueRefusal) -> AcpError {
     let detail = match reason {
         QueueRefusal::PlanChoice => return plan_choice_needed(),
         QueueRefusal::Closed => return session_ended(),

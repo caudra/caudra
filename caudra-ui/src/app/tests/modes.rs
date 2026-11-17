@@ -1047,10 +1047,10 @@ fn a_press_leaves_the_plan_form_standing() {
 
 fn implement_msg(app: &App, remote: bool, parallel: bool) -> String {
     let header = if remote {
-        format!("{IMPLEMENT_VERB} {}.", plan::SESSION_PLAN_LABEL)
+        format!("{} {}.", plan::IMPLEMENT_VERB, plan::SESSION_PLAN_LABEL)
     } else {
         let path = Path::new(&app.state.session.cwd).join(HANDOFF_PLAN_FILE);
-        format!("{IMPLEMENT_MSG_PREFIX} from `{}`.", path.display())
+        format!("{} from `{}`.", plan::IMPLEMENT_PLAN_PREFIX, path.display())
     };
     let hint = if parallel {
         format!(" {IMPLEMENT_PARALLEL_HINT}")
@@ -2053,7 +2053,7 @@ fn associated_composed_text_over_a_model_reset_key_edits_the_filter() {
     assert!(app.input_box.is_empty());
 }
 
-#[test_case(Status::Idle, true, PaneState::Blocked(Some(BlockKind::Question)); "ready_plan")]
+#[test_case(Status::Idle, true, PaneState::Blocked(Some(BlockKind::Plan)); "ready_plan")]
 #[test_case(Status::Streaming, true, PaneState::Working; "plan_still_running")]
 #[test_case(Status::Idle, false, PaneState::Idle; "hidden_plan")]
 fn pane_status_plan_decision(status: Status, visible: bool, expected: PaneState) {

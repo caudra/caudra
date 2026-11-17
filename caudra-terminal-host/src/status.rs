@@ -20,6 +20,8 @@ pub enum BlockKind {
     Permission,
     Question,
     Auth,
+    /// A finished plan waits for the user to implement or refine it.
+    Plan,
 }
 
 impl PaneState {

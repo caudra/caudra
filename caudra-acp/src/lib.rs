@@ -17,6 +17,7 @@ mod e2e;
 pub mod elicitation;
 mod errors;
 mod fork;
+mod implement;
 mod lifecycle;
 mod listing;
 mod mcp_resources;

@@ -1515,7 +1515,7 @@ impl Server {
 
     /// How the host resolves the intents of `state`'s controllers across a link, from what it
     /// runs the session with.
-    fn node_intents(&self, state: &SessionState) -> NodeIntents {
+    pub(crate) fn node_intents(&self, state: &SessionState) -> NodeIntents {
         NodeIntents::from(NodeSession {
             privacy: Privacy::of(state, self.events.clone()),
             models: ModelChoice::new(Arc::clone(&self.params.model_policy), self.params.timeouts),

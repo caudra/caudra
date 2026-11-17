@@ -61,6 +61,7 @@ pub(crate) fn state_words(state: Option<PaneState>) -> Option<&'static str> {
         PaneState::Blocked(Some(BlockKind::Permission)) => "Waiting for permission",
         PaneState::Blocked(Some(BlockKind::Question)) => "Waiting for an answer",
         PaneState::Blocked(Some(BlockKind::Auth)) => "Needs sign-in",
+        PaneState::Blocked(Some(BlockKind::Plan)) => "Plan ready",
         PaneState::Done => "Done",
         PaneState::Error => "Failed",
     })

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::compose::COMPOSE_FEATURE;
+use crate::implement::IMPLEMENT_PLAN_FEATURE;
 use crate::session::SessionState;
 use crate::task_queue::TASK_QUEUE_FEATURE;
 use crate::translate::META_NAMESPACE;
@@ -129,6 +130,7 @@ fn session_features(
         .chain(SESSION_CONTROLS)
         .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
         .chain(task_queue.then_some(TASK_QUEUE_FEATURE))
+        .chain(task_queue.then_some(IMPLEMENT_PLAN_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
                 "queue" | "queue/messageId" | "queue/lanes" | "queue/details" => {
@@ -162,6 +164,7 @@ fn session_features(
                 | BTW_NEW_THREAD_FEATURE
                 | BTW_CLARIFY_FEATURE => &[UnsupportedControl::AsideThreads],
                 PLAN_CHOICE_FEATURE => &[UnsupportedControl::PlanChoice],
+                IMPLEMENT_PLAN_FEATURE => &[UnsupportedControl::Queue],
                 "task/transcript" | "task/transcript/tail" | TASK_BACKGROUND_FEATURE
                     if state.owner.background().is_none() =>
                 {

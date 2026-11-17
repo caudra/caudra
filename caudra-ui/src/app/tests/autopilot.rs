@@ -902,7 +902,7 @@ fn the_chip_counts_continuations_and_says_when_autopilot_waits(escalated: bool) 
 #[test_case(deciding_question, None ; "question_while_deciding")]
 #[test_case(escalated_question, Some((DecisionKind::Question, BlockKind::Question)) ; "question_once_escalated")]
 #[test_case(deciding_plan, None ; "plan_while_deciding")]
-#[test_case(escalated_plan, Some((DecisionKind::Plan, BlockKind::Question)) ; "plan_once_escalated")]
+#[test_case(escalated_plan, Some((DecisionKind::Plan, BlockKind::Plan)) ; "plan_once_escalated")]
 fn a_card_waits_on_the_user_only_once_autopilot_left_it(
     card: fn(&mut App),
     wait: Option<(DecisionKind, BlockKind)>,

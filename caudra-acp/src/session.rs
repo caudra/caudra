@@ -36,8 +36,8 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
-    Abandonment, AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, CompactOutcome, HOST_EVENT_RUN_ID,
-    LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, ToolDoneEvent, ToolStartEvent,
+    Abandonment, AgentEvent, Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, CompactOutcome,
+    HOST_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, ToolDoneEvent, ToolStartEvent,
     WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
@@ -990,6 +990,8 @@ impl EventPump {
         // prompt, and their end, should it ever come, answers nothing.
         let mut answerless: HashSet<u64> = HashSet::new();
         let mut shown_questions: HashSet<String> = HashSet::new();
+        // Runs in a planning mode, whose plan the user is to implement or refine once they end.
+        let mut planning_runs: HashSet<u64> = HashSet::new();
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
@@ -1053,6 +1055,12 @@ impl EventPump {
             for run in started.into_iter().chain(source.waiting()) {
                 locked(&pending).announced_run = Some(run.run_id);
                 outbound.run_started(run.run_id);
+                if run.mode.is_planning() {
+                    planning_runs.insert(run.run_id);
+                }
+                if !run.automatic || !run.mode.is_planning() {
+                    outbound.plan_settled();
+                }
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
                 }
@@ -1096,6 +1104,8 @@ impl EventPump {
                     }
                     outbound.boundary(&sid, &snapshot);
                     outbound.runs_ended_before(snapshot.first_run_id);
+                    outbound.plan_settled();
+                    planning_runs.clear();
                     first_run_id = snapshot.first_run_id;
                     locked(&pending)
                         .turns
@@ -1186,6 +1196,13 @@ impl EventPump {
             }
             if let AgentEvent::SessionState(change) = &event {
                 if let SessionStateChange::Selection(SessionSelection {
+                    mode: Some(mode), ..
+                }) = &**change
+                    && selected_mode_id(mode) != methods::MODE_PLAN
+                {
+                    outbound.plan_settled();
+                }
+                if let SessionStateChange::Selection(SessionSelection {
                     mode: Some(mode),
                     in_force: reported,
                     ..
@@ -1213,6 +1230,11 @@ impl EventPump {
             }
             if let AgentEvent::AsideStep(_) = &event {
                 continue;
+            }
+            if let AgentEvent::Autopilot(AutopilotEvent::ImplementPlan { .. }) = &event
+                && subagent.is_none()
+            {
+                outbound.plan_settled();
             }
             if (source.tab || source.native_questions) && !(subagent.is_some() && child.sessions())
             {
@@ -1464,6 +1486,11 @@ impl EventPump {
                 }
                 AgentEvent::ToolDone(event) => {
                     calls.finished(&event);
+                    if planning_runs.contains(&run_id)
+                        && let Some(written) = event.written_plan()
+                    {
+                        outbound.plan_ready(written);
+                    }
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
@@ -1532,6 +1559,7 @@ impl EventPump {
                 } if updates.notices => translate::retry_notice(attempt, message, delay_ms),
                 AgentEvent::Done { reason, .. } => {
                     reply = None;
+                    planning_runs.remove(&run_id);
                     outbound.runs_ended_before(run_id.saturating_add(1));
                     if let Some(id) = compaction.take() {
                         let status = translate::compaction_outcome(&reason);
@@ -1561,6 +1589,7 @@ impl EventPump {
                 }
                 AgentEvent::Error { message } => {
                     reply = None;
+                    planning_runs.remove(&run_id);
                     outbound.runs_ended_before(run_id.saturating_add(1));
                     if let Some(id) = compaction.take() {
                         let failed = translate::compaction_update(
