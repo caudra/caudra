@@ -1,8 +1,9 @@
-import { useContext, useEffect, useState } from "react"
+import { useContext, useEffect, useState, type FormEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { ChatPlacement } from "@/center/model"
 import { Button } from "@/components/ui/button"
+import { DialogBody, DialogFooter, DialogForm } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
@@ -26,11 +27,14 @@ export default function NewSession({
   onBusyChange,
   placement,
   place,
+  dialog = false,
 }: {
   complete?: (id: string) => void
   onBusyChange?: (busy: boolean) => void
   placement?: ChatPlacement
   place?: { node?: NodeId; instance?: string; cwd?: string }
+  /** Lays the form out as a dialog's scrolling body and pinned footer. */
+  dialog?: boolean
 }) {
   const store = useContext(StoreContext)!
   const remotes = useApp(useShallow(remoteMachines))
@@ -144,15 +148,12 @@ export default function NewSession({
       onBusyChange?.(false)
     }
   }
-  return (
-    <form
-      data-testid="new-session-flow"
-      className="flex min-h-0 flex-col gap-4"
-      onSubmit={(event) => {
-        event.preventDefault()
-        void submit()
-      }}
-    >
+  const onSubmit = (event: FormEvent) => {
+    event.preventDefault()
+    void submit()
+  }
+  const fields = (
+    <>
       <fieldset disabled={busy} className="grid min-w-0 gap-4">
         {remotes.length > 0 && (
           <label className="grid min-w-0 gap-1.5 text-sm">
@@ -330,13 +331,26 @@ export default function NewSession({
           {error}
         </p>
       )}
-      <Button
-        type="submit"
-        disabled={busy || refusal !== null || needsInstance || (advanced ? !cwd.trim() : !project && root === null)}
-        data-testid="new-session"
-      >
-        {busy ? "Starting…" : "New session"}
-      </Button>
+    </>
+  )
+  const start = (
+    <Button
+      type="submit"
+      disabled={busy || refusal !== null || needsInstance || (advanced ? !cwd.trim() : !project && root === null)}
+      data-testid="new-session"
+    >
+      {busy ? "Starting…" : "New session"}
+    </Button>
+  )
+  return dialog ? (
+    <DialogForm data-testid="new-session-flow" onSubmit={onSubmit}>
+      <DialogBody className="flex flex-col gap-4">{fields}</DialogBody>
+      <DialogFooter>{start}</DialogFooter>
+    </DialogForm>
+  ) : (
+    <form data-testid="new-session-flow" className="flex min-h-0 flex-col gap-4" onSubmit={onSubmit}>
+      {fields}
+      {start}
     </form>
   )
 }

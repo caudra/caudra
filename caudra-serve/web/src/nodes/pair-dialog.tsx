@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { useCopied } from "@/hooks/use-copied"
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -56,19 +57,23 @@ function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void
   const [chosen, choose] = useChosenInterface(invitation.interfaces)
   if (remaining <= 0) {
     return (
-      <div className="flex flex-col items-start gap-2">
-        <p role="status" data-testid="invitation-expired">
-          {EXPIRED}
-        </p>
-        <Button size="sm" onClick={mint} data-testid="mint-again">
-          New invitation
-        </Button>
-      </div>
+      <>
+        <DialogBody>
+          <p role="status" data-testid="invitation-expired">
+            {EXPIRED}
+          </p>
+        </DialogBody>
+        <DialogFooter>
+          <Button onClick={mint} data-testid="mint-again">
+            New invitation
+          </Button>
+        </DialogFooter>
+      </>
     )
   }
   const url = invitation.urls[chosen]
   return (
-    <div className="flex min-w-0 flex-col gap-3">
+    <DialogBody className="flex min-w-0 flex-col gap-3">
       <InterfacePicker choices={invitation.interfaces} chosen={chosen} onChoose={choose} />
       <ul className="flex flex-col gap-2">
         <CopyCommand key={url} url={url} qr={invitation.qr_codes[chosen]} />
@@ -77,7 +82,7 @@ function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void
         Expires in {countdown(remaining)}
       </p>
       <p className="text-xs text-muted-foreground">{SHELL_HISTORY}</p>
-    </div>
+    </DialogBody>
   )
 }
 
@@ -115,25 +120,31 @@ export function PairDialog() {
           Pair a node
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Pair a node</DialogTitle>
           <DialogDescription>{PAIR_DETAIL}</DialogDescription>
         </DialogHeader>
-        {pairing?.kind === "minting" && <p role="status">{MINTING}</p>}
+        {pairing?.kind === "minting" && (
+          <DialogBody>
+            <p role="status">{MINTING}</p>
+          </DialogBody>
+        )}
         {pairing?.kind === "refused" && (
-          <p role="alert" className="text-sm text-destructive" data-testid="pair-error">
-            {pairing.reason}
-          </p>
+          <>
+            <DialogBody>
+              <p role="alert" className="text-sm text-destructive" data-testid="pair-error">
+                {pairing.reason}
+              </p>
+            </DialogBody>
+            <DialogFooter>
+              <Button variant="outline" onClick={mint}>
+                Try again
+              </Button>
+            </DialogFooter>
+          </>
         )}
         {pairing?.kind === "minted" && <Minted invitation={pairing.invitation} mint={mint} />}
-        {pairing?.kind === "refused" && (
-          <DialogFooter>
-            <Button variant="outline" onClick={mint}>
-              Try again
-            </Button>
-          </DialogFooter>
-        )}
       </DialogContent>
     </Dialog>
   )

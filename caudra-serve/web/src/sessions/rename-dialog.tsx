@@ -43,7 +43,7 @@ export function RenameSessionDialog({ session }: { session: ListedSession }) {
         </DialogHeader>
         {open && (
           <Suspense fallback={null}>
-            <RenameSession session={session} close={close} />
+            <RenameSession dialog session={session} close={close} />
           </Suspense>
         )}
       </DialogContent>

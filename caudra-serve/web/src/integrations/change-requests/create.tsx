@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { CHANGE_REQUEST_COMPOSE_FEATURE } from "@/acp/meta"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { MarkdownTextarea } from "../markdown-textarea"
 import { IntegrationContentProvider } from "../content"
@@ -136,31 +136,35 @@ export function CreateRequestForm({ host, repo, branch, context, defaultBranch, 
     } finally { pending.current = false; setBusy(false) }
   }
   return <IntegrationContentProvider host={host} repo={repo} capabilities={capabilities}><Dialog open onOpenChange={value => { if (!value && !busy) close() }}>
-    <DialogContent showCloseButton={!busy} className="max-h-[90dvh] overflow-auto sm:max-w-xl">
+    <DialogContent showCloseButton={!busy} className="sm:max-w-xl">
       <DialogHeader><DialogTitle>Create {noun}</DialogTitle><DialogDescription>Propose the commits on {branch} for review.</DialogDescription></DialogHeader>
-      <form className="space-y-3" onSubmit={event => { void submit(event) }}>
-        <fieldset disabled={busy} className="space-y-3">
-          <label className="block space-y-1">Base branch<Input value={base} disabled={generating} onChange={event => { setGenerated(null); setBase(event.target.value) }} required /></label>
-          <label className="block space-y-1">Title<Input value={title} onChange={event => { edited.current.title = true; setTitle(event.target.value) }} required /></label>
-          {templates.length > 1 && <label className="grid gap-1 text-sm">Template<select className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11" value={template} disabled={generating} onChange={event => {
-            const selected = templates.find(item => item.path === event.target.value)
-            setTemplate(event.target.value)
-            if (selected) { setBody(selected.body); original.current.body = selected.body; edited.current.body = true }
-          }}>{templates.map(item => <option key={item.path} value={item.path}>{item.name}</option>)}</select></label>}
-          <label className="block space-y-1">Description<MarkdownTextarea aria-label="Description" value={body} onValueChange={body => { edited.current.body = true; setBody(body) }} rows={6} /></label>
-          <div className="flex items-center gap-2">
-            <span title={!session ? "Open a session in this worktree to generate text" : !supported ? "This session does not support generating text" : undefined}><Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={!session || !supported || !base || loading || generating} onClick={() => { void generate() }}>{generating ? "Generating…" : "Generate"}</Button></span>
-            {generating && <Button type="button" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => { generation.current?.abort(); generation.current = null; setGenerating(false) }}>Cancel</Button>}
-          </div>
-          {generated && <div className="flex flex-wrap items-center gap-2 text-sm"><span>Replace the title and description you wrote?</span><Button type="button" variant="outline" className="pointer-coarse:min-h-11" ref={replace.ref} onClick={replace.onClick} onBlur={replace.onBlur}>{replace.armed ? "Confirm replace?" : "Replace"}</Button><Button type="button" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => setGenerated(null)}>Keep mine</Button></div>}
-          <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={draft} onChange={event => setDraft(event.target.checked)} />Draft</label>
-        </fieldset>
-        {loading && <p role="status" className="text-xs text-muted-foreground">Reading branch commits…</p>}
-        {push && <p className="text-sm">{context.refs?.upstream?.tip ? unpushedCommits(noun) : unpublishedBranch(noun)}</p>}
-        {error !== null && <IntegrationFailure error={error} />}
-        {existing && <Button type="button" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { open({ host, repo, number: existing.number }); refresh(); close() }}>Open existing {noun} {sigil}{existing.number}</Button>}
-        <Button type="submit" className="pointer-coarse:min-h-11" disabled={busy || loading || generating || !!context.git.running || !title.trim() || !base.trim()}>{busy ? "Creating…" : push ? "Push and create" : `Create ${noun}`}</Button>
-      </form>
+      <DialogForm onSubmit={event => { void submit(event) }}>
+        <DialogBody className="space-y-3">
+          <fieldset disabled={busy} className="space-y-3">
+            <label className="block space-y-1">Base branch<Input value={base} disabled={generating} onChange={event => { setGenerated(null); setBase(event.target.value) }} required /></label>
+            <label className="block space-y-1">Title<Input value={title} onChange={event => { edited.current.title = true; setTitle(event.target.value) }} required /></label>
+            {templates.length > 1 && <label className="grid gap-1 text-sm">Template<select className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11" value={template} disabled={generating} onChange={event => {
+              const selected = templates.find(item => item.path === event.target.value)
+              setTemplate(event.target.value)
+              if (selected) { setBody(selected.body); original.current.body = selected.body; edited.current.body = true }
+            }}>{templates.map(item => <option key={item.path} value={item.path}>{item.name}</option>)}</select></label>}
+            <label className="block space-y-1">Description<MarkdownTextarea aria-label="Description" value={body} onValueChange={body => { edited.current.body = true; setBody(body) }} rows={6} /></label>
+            <div className="flex items-center gap-2">
+              <span title={!session ? "Open a session in this worktree to generate text" : !supported ? "This session does not support generating text" : undefined}><Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={!session || !supported || !base || loading || generating} onClick={() => { void generate() }}>{generating ? "Generating…" : "Generate"}</Button></span>
+              {generating && <Button type="button" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => { generation.current?.abort(); generation.current = null; setGenerating(false) }}>Cancel</Button>}
+            </div>
+            {generated && <div className="flex flex-wrap items-center gap-2 text-sm"><span>Replace the title and description you wrote?</span><Button type="button" variant="outline" className="pointer-coarse:min-h-11" ref={replace.ref} onClick={replace.onClick} onBlur={replace.onBlur}>{replace.armed ? "Confirm replace?" : "Replace"}</Button><Button type="button" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => setGenerated(null)}>Keep mine</Button></div>}
+            <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={draft} onChange={event => setDraft(event.target.checked)} />Draft</label>
+          </fieldset>
+          {loading && <p role="status" className="text-xs text-muted-foreground">Reading branch commits…</p>}
+          {push && <p className="text-sm">{context.refs?.upstream?.tip ? unpushedCommits(noun) : unpublishedBranch(noun)}</p>}
+          {error !== null && <IntegrationFailure error={error} />}
+        </DialogBody>
+        <DialogFooter>
+          {existing && <Button type="button" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { open({ host, repo, number: existing.number }); refresh(); close() }}>Open existing {noun} {sigil}{existing.number}</Button>}
+          <Button type="submit" className="pointer-coarse:min-h-11" disabled={busy || loading || generating || !!context.git.running || !title.trim() || !base.trim()}>{busy ? "Creating…" : push ? "Push and create" : `Create ${noun}`}</Button>
+        </DialogFooter>
+      </DialogForm>
     </DialogContent>
   </Dialog></IntegrationContentProvider>
 }

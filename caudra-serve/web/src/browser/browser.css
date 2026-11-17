@@ -368,10 +368,6 @@
   gap: 1rem;
   min-height: 2rem;
 }
-.browser-port-list {
-  max-height: 50dvh;
-  overflow: auto;
-}
 .browser-port {
   display: flex;
   flex-direction: column;

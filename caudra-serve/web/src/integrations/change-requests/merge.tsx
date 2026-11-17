@@ -1,7 +1,7 @@
 import { useId, useState } from "react"
 import { ChevronDownIcon } from "lucide-react"
 import { toast } from "sonner"
-import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
+import { AlertDialog, AlertDialogBody, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
@@ -69,11 +69,13 @@ export function MergeControls({ request, detail, capabilities, write }: { reques
       <AlertDialog open={confirmation !== null} onOpenChange={open => { if (!open) setConfirmation(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader><AlertDialogTitle>Merge {noun}?</AlertDialogTitle><AlertDialogDescription>{mergeWarning(noun)}</AlertDialogDescription></AlertDialogHeader>
-          {write.error != null && <IntegrationFailure error={write.error} />}
-          {confirmation && confirmation.method !== "rebase" && <>
-            <label htmlFor={`${id}-title`}>Commit title</label><Input id={`${id}-title`} value={confirmation.title ?? ""} disabled={write.busy} onChange={event => setConfirmation({ ...confirmation, title: event.target.value })} />
-            <label htmlFor={`${id}-message`}>Commit message</label><Textarea id={`${id}-message`} value={confirmation.message ?? ""} disabled={write.busy} onChange={event => setConfirmation({ ...confirmation, message: event.target.value })} />
-          </>}
+          {(write.error != null || (confirmation && confirmation.method !== "rebase")) && <AlertDialogBody className="flex flex-col gap-2">
+            {write.error != null && <IntegrationFailure error={write.error} />}
+            {confirmation && confirmation.method !== "rebase" && <>
+              <label htmlFor={`${id}-title`}>Commit title</label><Input id={`${id}-title`} value={confirmation.title ?? ""} disabled={write.busy} onChange={event => setConfirmation({ ...confirmation, title: event.target.value })} />
+              <label htmlFor={`${id}-message`}>Commit message</label><Textarea id={`${id}-message`} value={confirmation.message ?? ""} disabled={write.busy} onChange={event => setConfirmation({ ...confirmation, message: event.target.value })} />
+            </>}
+          </AlertDialogBody>}
           <AlertDialogFooter><AlertDialogCancel disabled={write.busy}>Cancel</AlertDialogCancel><ConfirmButton label="Merge" confirmation="Confirm merge?" disabled={write.busy || !canMerge || detail.merge_queue || !confirmation || !methods.includes(confirmation.method)} action={() => { void merge() }} /></AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

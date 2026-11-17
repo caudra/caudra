@@ -15,7 +15,7 @@ import {
 import { Annotator } from "@/annotate/annotator"
 import { chatTabId, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { useOpenSession } from "@/router"
 import { useApp } from "@/store"
@@ -467,9 +467,11 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           }}
         >
           <DialogContent className="browser-dialog">
-            <DialogTitle>Open a local dev server</DialogTitle>
-            <DialogDescription>HTTP servers on the machine running Caudra.</DialogDescription>
-            <div className="browser-port-list">
+            <DialogHeader>
+              <DialogTitle>Open a local dev server</DialogTitle>
+              <DialogDescription>HTTP servers on the machine running Caudra.</DialogDescription>
+            </DialogHeader>
+            <DialogBody>
               {ports.length ? (
                 ports.map((port) => (
                   <button
@@ -490,7 +492,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               ) : (
                 <p>No local HTTP servers found.</p>
               )}
-            </div>
+            </DialogBody>
           </DialogContent>
         </Dialog>
       )}
@@ -509,9 +511,11 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           }}
         >
           <DialogContent className="browser-dialog">
-            <DialogTitle>Choose an option</DialogTitle>
-            <DialogDescription>Options from the browser page.</DialogDescription>
-            <div className="browser-port-list">
+            <DialogHeader>
+              <DialogTitle>Choose an option</DialogTitle>
+              <DialogDescription>Options from the browser page.</DialogDescription>
+            </DialogHeader>
+            <DialogBody>
               {browser.picker.picker.options.map((option, index) => (
                 <Control
                   key={index}
@@ -527,7 +531,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                   {option.label}
                 </Control>
               ))}
-            </div>
+            </DialogBody>
           </DialogContent>
         </Dialog>
       )}
@@ -567,51 +571,57 @@ function PageDialog({ tab, browser }: { tab: Tab; browser: BrowserSession }) {
       }}
     >
       <DialogContent showCloseButton={false}>
-        <DialogTitle>
-          {dialog.kind === "beforeunload"
-            ? "Leave this page?"
-            : dialog.kind === "prompt"
-              ? "Page prompt"
-              : dialog.kind === "confirm"
-                ? "Page confirmation"
-                : "Page alert"}
-        </DialogTitle>
-        <DialogDescription className="break-words whitespace-pre-wrap">
-          {dialog.message || "The page is waiting for your answer."}
-        </DialogDescription>
-        {dialog.kind === "prompt" && (
-          <input
-            className="browser-prompt"
-            aria-label="Prompt answer"
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-          />
-        )}
-        {controlled ? (
-          <button
-            className="browser-button border"
-            onClick={() => browser.send({ type: "takeControl" })}
-          >
-            Take over to answer
-          </button>
-        ) : (
-          <div className="flex justify-end gap-2">
-            {dialog.kind !== "alert" && (
-              <button
-                className="browser-button border"
-                onClick={() => browser.send({ type: "dialog", accept: false })}
-              >
-                Cancel
-              </button>
-            )}
+        <DialogHeader>
+          <DialogTitle>
+            {dialog.kind === "beforeunload"
+              ? "Leave this page?"
+              : dialog.kind === "prompt"
+                ? "Page prompt"
+                : dialog.kind === "confirm"
+                  ? "Page confirmation"
+                  : "Page alert"}
+          </DialogTitle>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
+          <DialogDescription className="break-words whitespace-pre-wrap">
+            {dialog.message || "The page is waiting for your answer."}
+          </DialogDescription>
+          {dialog.kind === "prompt" && (
+            <input
+              className="browser-prompt"
+              aria-label="Prompt answer"
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+            />
+          )}
+        </DialogBody>
+        <DialogFooter>
+          {controlled ? (
             <button
               className="browser-button border"
-              onClick={() => browser.send({ type: "dialog", accept: true, text })}
+              onClick={() => browser.send({ type: "takeControl" })}
             >
-              {dialog.kind === "beforeunload" ? "Leave page" : "OK"}
+              Take over to answer
             </button>
-          </div>
-        )}
+          ) : (
+            <>
+              {dialog.kind !== "alert" && (
+                <button
+                  className="browser-button border"
+                  onClick={() => browser.send({ type: "dialog", accept: false })}
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                className="browser-button border"
+                onClick={() => browser.send({ type: "dialog", accept: true, text })}
+              >
+                {dialog.kind === "beforeunload" ? "Leave page" : "OK"}
+              </button>
+            </>
+          )}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )

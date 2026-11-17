@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 import {
   AlertDialog,
   AlertDialogAction,
+  AlertDialogBody,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -161,10 +162,14 @@ export function RemoveProjectDialog({ project, close }: { project: Project; clos
           <AlertDialogTitle>Remove {project.name}?</AlertDialogTitle>
           <AlertDialogDescription>{REMOVAL_EFFECT}</AlertDialogDescription>
         </AlertDialogHeader>
-        {groups.map((group) => (
-          <Group key={group.label} group={group} onJump={close} />
-        ))}
-        {working && <p className="text-sm text-destructive">{WORKING_REFUSES}</p>}
+        {groups.length > 0 && (
+          <AlertDialogBody className="flex flex-col gap-4">
+            {groups.map((group) => (
+              <Group key={group.label} group={group} onJump={close} />
+            ))}
+            {working && <p className="text-sm text-destructive">{WORKING_REFUSES}</p>}
+          </AlertDialogBody>
+        )}
         <AlertDialogFooter>
           <AlertDialogCancel>{CANCEL}</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={() => void remove()} data-testid="confirm-remove-project">

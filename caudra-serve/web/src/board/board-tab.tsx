@@ -4,7 +4,7 @@ import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon,
 import { UNTITLED } from "@/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
@@ -274,21 +274,23 @@ function DeleteLaneDialog({ lane, lanes, cards, api, apply, close }: DeleteLaneP
   }
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent onCloseAutoFocus={returnFocus}>
-      <form className="space-y-4" onSubmit={event => { event.preventDefault(); remove() }}>
+      <DialogForm onSubmit={event => { event.preventDefault(); remove() }}>
         <DialogHeader>
           <DialogTitle>Delete lane {lane.name}?</DialogTitle>
           <DialogDescription>It holds {cards === 1 ? "1 card" : `${cards} cards`}. Choose the lane they move to.</DialogDescription>
         </DialogHeader>
-        <Select value={destination} disabled={busy} onValueChange={setDestination}>
-          <SelectTrigger aria-label="Move cards to" className="w-full"><SelectValue /></SelectTrigger>
-          <SelectContent>{others.map(other => <SelectItem key={other.id} value={other.id}>{other.name}</SelectItem>)}</SelectContent>
-        </Select>
-        {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
+        <DialogBody className="space-y-4">
+          <Select value={destination} disabled={busy} onValueChange={setDestination}>
+            <SelectTrigger aria-label="Move cards to" className="w-full"><SelectValue /></SelectTrigger>
+            <SelectContent>{others.map(other => <SelectItem key={other.id} value={other.id}>{other.name}</SelectItem>)}</SelectContent>
+          </Select>
+          {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
+        </DialogBody>
         <DialogFooter>
           <Button type="button" variant="outline" className="min-h-11 sm:min-h-9" disabled={busy} onClick={close}>Cancel</Button>
           <Button type="submit" variant="destructive" className="min-h-11 sm:min-h-9" disabled={busy || !destination}>{busy ? "Deleting…" : "Delete Lane"}</Button>
         </DialogFooter>
-      </form>
+      </DialogForm>
     </DialogContent>
   </Dialog>
 }

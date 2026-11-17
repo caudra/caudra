@@ -7,7 +7,7 @@ import { lastPrompt } from "@/chat/turns"
 import { RESTORE_MODES } from "@/controls/model"
 import { SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { chatOpenFor, sessionFeatures, useApp, withheld, type AppState } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
@@ -60,12 +60,14 @@ export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: 
           if (pending) event.preventDefault()
         }}
       >
-        <DialogTitle>Edit this prompt?</DialogTitle>
-        <DialogDescription>
-          This removes the prompt and everything after it from the conversation in every tab. It replaces your
-          current draft. Files are not reverted.
-        </DialogDescription>
-        <div className="flex justify-end gap-2">
+        <DialogHeader>
+          <DialogTitle>Edit this prompt?</DialogTitle>
+          <DialogDescription>
+            This removes the prompt and everything after it from the conversation in every tab. It replaces your
+            current draft. Files are not reverted.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
           <Button variant="outline" className="min-h-11" disabled={pending} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
@@ -89,7 +91,7 @@ export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: 
           >
             Edit prompt
           </Button>
-        </div>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )
@@ -112,20 +114,24 @@ export function RevertPromptDialog({ sessionId, messageKey, open, onOpenChange }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
-        <DialogTitle>Revert to before this prompt?</DialogTitle>
-        <DialogDescription>
-          This restores the conversation, the files, or both to how they were before this prompt, in every tab. Controls
-          can undo it.
-        </DialogDescription>
-        <select className={SELECT_STYLE} aria-label="Restore" value={mode} onChange={(event) => setMode(event.target.value as RestoreMode)}>
-          {Object.entries(RESTORE_MODES).map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-        <SaidLine said={said} />
-        <div className="flex justify-end gap-2">
+        <DialogHeader>
+          <DialogTitle>Revert to before this prompt?</DialogTitle>
+          <DialogDescription>
+            This restores the conversation, the files, or both to how they were before this prompt, in every tab. Controls
+            can undo it.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
+          <select className={SELECT_STYLE} aria-label="Restore" value={mode} onChange={(event) => setMode(event.target.value as RestoreMode)}>
+            {Object.entries(RESTORE_MODES).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <SaidLine said={said} />
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" className="min-h-11" disabled={pending} onClick={() => onOpenChange(false)}>
             Close
           </Button>
@@ -136,7 +142,7 @@ export function RevertPromptDialog({ sessionId, messageKey, open, onOpenChange }
           >
             Revert
           </Button>
-        </div>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )

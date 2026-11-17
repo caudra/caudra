@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useShell } from "@/components/shell"
 import { useApp } from "@/store"
 import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
@@ -46,10 +46,12 @@ export default function IssuesDialog({ close, onCloseAutoFocus }: { close: () =>
   const { data, error } = useIntegrationRead(load, worktree !== null)
   const [busy, setBusy] = useState(false)
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
-    <DialogContent showCloseButton={!busy} className="max-h-[90dvh] overflow-auto sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}>
+    <DialogContent showCloseButton={!busy} className="sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}>
       <DialogHeader><DialogTitle>Find an issue</DialogTitle><DialogDescription>Search connected services and bring an issue into a session.</DialogDescription></DialogHeader>
-      {error !== null && <IntegrationFailure error={error} />}
-      <IssuePicker remote={data?.remote ?? null} close={close} busy={busy} onBusyChange={setBusy} />
+      <DialogBody className="space-y-4">
+        {error !== null && <IntegrationFailure error={error} />}
+        <IssuePicker remote={data?.remote ?? null} close={close} busy={busy} onBusyChange={setBusy} />
+      </DialogBody>
     </DialogContent>
   </Dialog>
 }
