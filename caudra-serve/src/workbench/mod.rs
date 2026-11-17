@@ -5,6 +5,7 @@ mod diffs;
 mod files;
 mod git;
 pub(crate) mod intel;
+mod overview;
 mod replace;
 mod streams;
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
 pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
+pub(crate) const OVERVIEW_PATH: &str = "/overview";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const ID_SEGMENT: &str = "{id}";
@@ -237,6 +239,7 @@ async fn run<T: Send + 'static>(
 
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .route(OVERVIEW_PATH, get(overview::overview))
         .route("/worktrees/{id}/intel/status", get(intel::status))
         .route("/worktrees/{id}/intel/file", get(intel::file))
         .route("/worktrees/{id}/intel/document-symbols", get(intel::query))

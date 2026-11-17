@@ -833,7 +833,7 @@ mod tests {
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
     };
     use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
-    use crate::workbench::{PUBLISH_PATH, TEMPLATES_PATH};
+    use crate::workbench::{OVERVIEW_PATH, PUBLISH_PATH, TEMPLATES_PATH};
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const SEARCHED_WORD: &str = "deploy";
@@ -921,7 +921,7 @@ mod tests {
         (Method::POST, TICKETS_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 24] = [
+    const NODE_ROUTES: [(Method, &str); 25] = [
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),
@@ -936,6 +936,7 @@ mod tests {
         (Method::GET, projects::FOLDERS_PATH),
         (Method::POST, PUBLISH_PATH),
         (Method::GET, TEMPLATES_PATH),
+        (Method::GET, OVERVIEW_PATH),
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),
