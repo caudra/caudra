@@ -52,7 +52,7 @@ export interface Annotation {
 }
 export type Attachment = { id: string; name: string; size: number } & (
   | { kind: "image"; mimeType: string; data: string; elements?: ShotElement[]; marks?: Annotation }
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; inline?: true }
   | { kind: "context"; text: string; source?: ContextSource }
   | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
 )
@@ -149,7 +149,7 @@ export function promptBlocks(draft: Draft): ContentBlock[] {
         case "context":
           return [textResource(contextUri(attachment), attachment.text)]
         case "text":
-          return [textResource(attachmentUri(attachment.id, attachment.name), attachment.text)]
+          return attachment.inline ? [{ type: "text", text: attachment.text }] : [textResource(attachmentUri(attachment.id, attachment.name), attachment.text)]
         case "image": {
           const marks = marksText(attachment)
           return [
@@ -191,7 +191,7 @@ export function promptLabel(draft: Draft): string {
     draft.text,
     ...draft.attachments.map(
       (item) =>
-        `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}${item.kind === "image" && item.marks?.list.length ? WITH_MARKS : ""}]`
+        item.kind === "text" && item.inline ? item.text : `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}${item.kind === "image" && item.marks?.list.length ? WITH_MARKS : ""}]`
     )
   ]
     .filter(Boolean)
@@ -313,6 +313,6 @@ function resourceName(uri: string): string {
   }
 }
 
-export function textAttachment(text: string): Attachment {
+export function textAttachment(text: string): Extract<Attachment, { kind: "text" }> {
   return { id: randomId(), kind: "text", name: "Pasted text.txt", size: byteLength(text), text }
 }

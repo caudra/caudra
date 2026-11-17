@@ -12,8 +12,12 @@ import { cite } from "@/chat/cite"
 import { CITE_KEYS, CITE_LABEL, CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import { PlaceLink } from "@/chat/file-link"
 import { RowDetails } from "@/chat/row-details"
+import { REVIEW_PASSAGES } from "@/chat/review"
+import { ReviewPanel } from "@/chat/review-panel"
+import { reviewSources } from "@/chat/review-sources"
+import { splitChildSession } from "@/chat/children/session"
 import { placeOf } from "@/chat/tools/bodies/registry"
-import { shownCommand } from "@/chat/tools/model"
+import { copyValue, shownCommand, toolOutputText } from "@/chat/tools/model"
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { turnFacts } from "@/chat/turn/facts"
 import { lastPrompt } from "@/chat/turns"
@@ -33,12 +37,12 @@ const NESTED_NOTE = "Fork and revert work from the main chat."
 const ACTION_LABELS = {
   copy: "Copy", copyCommand: "Copy command", copyInput: "Copy input", copyOutput: "Copy output",
   cite: CITE_LABEL, edit: "Edit", retry: "Retry", forkBefore: "Fork before this prompt", fork: "Fork here",
-  revert: "Revert…", undo: UNDO_REVERT_LABEL,
+  revert: "Revert…", undo: UNDO_REVERT_LABEL, review: REVIEW_PASSAGES,
 } as const
 const COPY_NOUNS = { user: "Prompt", agent: "Response", thought: "Thinking" } as const
 
 type RowItem = MessageItem | ToolItem
-type Dialog = "edit" | "revert" | null
+type Dialog = "edit" | "revert" | "review" | null
 type RowAction = keyof typeof ACTION_LABELS
 type CopyAction = Extract<RowAction, "copy" | "copyCommand" | "copyInput" | "copyOutput">
 
@@ -66,10 +70,6 @@ function rowActions(item: RowItem, options: { features: readonly string[]; ready
   return actions
 }
 
-export function copyValue(value: unknown): string {
-  return typeof value === "string" ? value : value == null ? "" : JSON.stringify(value, null, 2)
-}
-
 export function CopyMenuItem({ text, kind = "copy", noun }: { text: string; kind?: CopyAction; noun: string }) {
   return text === "" ? null : <DropdownMenuItem onSelect={() => void copy(text, noun, true)}><CopyIcon />{ACTION_LABELS[kind]}</DropdownMenuItem>
 }
@@ -78,12 +78,9 @@ function CopyItems({ item }: { item: RowItem }) {
   if (item.type === "message") return <CopyMenuItem text={item.text} noun={COPY_NOUNS[item.role]} />
   const { call } = item
   const command = call.toolName === "shell" ? shownCommand(call) : null
-  const structured = call.structured?.output
-  const content = call.content.flatMap((part) => part.type === "content" && part.content.type === "text" ? [part.content.text] : []).join("\n")
-  const output = call.rawOutput ?? (content || (structured && !("deferred" in structured) ? structured : call.tail))
   return <>
     <CopyMenuItem kind={command !== null ? "copyCommand" : "copyInput"} noun={command !== null ? "Command" : "Input"} text={copyValue(command ?? call.rawInput)} />
-    <CopyMenuItem kind="copyOutput" noun="Output" text={copyValue(output)} />
+    <CopyMenuItem kind="copyOutput" noun="Output" text={toolOutputText(call)} />
   </>
 }
 
@@ -125,6 +122,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const forkAt = anchor && (features.includes(REVERT_AT_FEATURE) ? anchor : "messageId" in anchor ? anchor.messageId : null)
   return <>
     <CopyItems item={item} />
+    <DropdownMenuItem onSelect={() => dialog("review")}><TextQuoteIcon />{ACTION_LABELS.review}</DropdownMenuItem>
     {actions.includes("cite") && item.type === "message" && (
       <DropdownMenuItem onSelect={() => cite(addContext, sessionId, { label: prompt ? CITE_PROMPT : CITE_REPLY, text: item.text, source: { kind: "selection" } })}>
         <TextQuoteIcon />{ACTION_LABELS.cite}<DropdownMenuShortcut>{CITE_KEYS}</DropdownMenuShortcut>
@@ -151,7 +149,7 @@ function RowContents({ rowKey, nested, dialog }: { rowKey: string; nested: boole
 }
 
 export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps<typeof RowDetails> & { rowKey: string; nested?: boolean }) {
-  const { sessionId, childConversation } = useContext(ServicesContext)
+  const { sessionId, rootSessionId, childConversation } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const store = useContext(StoreContext)
   const [dialog, setDialog] = useState<Dialog>(null)
@@ -166,5 +164,6 @@ export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps
     <RowDetails {...props} label={label} restoreFocus={dialog === null} facts={facts} notes={child ? [...(props.notes ?? []), NESTED_NOTE] : props.notes}><RowContents rowKey={rowKey} nested={child} dialog={setDialog} /></RowDetails>
     {store && sessionId && !child && dialog === "edit" && <EditPromptDialog sessionId={sessionId} messageKey={rowKey} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && !child && at && dialog === "revert" && <RevertRowDialog sessionId={sessionId} at={at} open onOpenChange={(open) => !open && setDialog(null)} />}
+    {store && sessionId && dialog === "review" && (item?.type === "message" || item?.type === "tool") && <ReviewPanel sessionId={rootSessionId ?? splitChildSession(sessionId)?.parent ?? sessionId} sources={reviewSources(item, sessionId)} close={() => setDialog(null)} />}
   </>
 }

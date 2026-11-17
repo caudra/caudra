@@ -456,6 +456,9 @@ export function createChatRuntime(
       case "SetRevertPending":
         get().patchControls(effect.sessionId, { pendingRevert: effect.pending })
         return
+      case "DiscardReview":
+        get().discardReview(effect.sessionId)
+        return
       case "EndRun":
         get().patchControls(effect.sessionId, ({ runtime }) => ({ runId: null, runtime: { ...runtime, retry: null } }))
         return

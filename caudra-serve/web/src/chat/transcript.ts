@@ -19,6 +19,7 @@ export interface TranscriptSource {
  * session or what it may do changes, never as its transcript does. */
 export interface ChatServices {
   sessionId?: string
+  rootSessionId?: string
   childConversation?: boolean
   outputPage?: (id: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild?: (id: string, kind: "subagent" | "task") => Promise<void>

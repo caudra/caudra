@@ -13,6 +13,8 @@ import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
+import { reviewParts } from "@/chat/review"
+import { ReviewCard } from "@/chat/review-card"
 import { messageDetails } from "@/chat/message-details"
 import { useRowDetailsKey } from "@/chat/row-details"
 import { ChatRowMenu } from "@/chat/row-menu"
@@ -60,7 +62,11 @@ function messageOf(transcript: Transcript, id: string): MessageItem | undefined 
 
 /** The one reader of a message's text, so a chunk of it redraws nothing else. */
 const MessageText = memo(function MessageText({ id }: { id: string }) {
-  return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
+  const text = useMessageText(id)
+  const streaming = useStreaming(id)
+  const role = useTranscript((shown) => messageOf(shown, id)?.role)
+  if (role !== "user") return <Markdown text={text} streaming={streaming} />
+  return reviewParts(text).map((part, index) => part.notes ? <ReviewCard key={index} notes={part.notes} /> : <Markdown key={index} text={part.text} streaming={streaming} />)
 })
 
 /** A prompt on a quiet ground, or an answer as flat prose. */
