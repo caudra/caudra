@@ -21,8 +21,10 @@ import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
+import { btwAboutOpen } from "@/store/btw"
 
 const NEAR_END_PX = 80
+export const ASK_ABOUT_FORM = "Ask about the question waiting for you"
 
 function Step({ step, stepKey }: { step: BtwStep; stepKey: string }) {
   if (step.type === "thinking")
@@ -98,6 +100,7 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
  * and a click outside closes it. The thread stays in the store. */
 export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const open = useApp((state) => state.btwOpen === sessionId)
+  const about = useApp((state) => btwAboutOpen(state, sessionId))
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const thread = useApp((state) => state.btwThreads[sessionId] ?? EMPTY_THREAD)
   const askBtw = useApp((state) => state.askBtw)
@@ -145,7 +148,8 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     if (!ready || running || !text) return
     setQuestion("")
     following.current = true
-    void askBtw(sessionId, text, native ? followed?.taskId : undefined)
+    if (about !== undefined) void askBtw(sessionId, text, about.taskId, about.context)
+    else void askBtw(sessionId, text, native ? followed?.taskId : undefined)
   }
 
   return (
@@ -227,7 +231,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               ask()
             }
           }}
-          placeholder="Ask about this conversation"
+          placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
           aria-label="Side question"
           className="max-h-40 text-base md:text-sm"
           data-testid="btw-input"

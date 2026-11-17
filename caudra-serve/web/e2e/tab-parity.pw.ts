@@ -2,11 +2,31 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page, type TestInfo } from "@playwright/test"
 
-import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
+import {
+  AFTER_COMPACT_PROMPT,
+  AFTER_COMPACT_REPLY,
+  ASK_ANSWER_PROMPT,
+  ASK_ANSWER_REPLY,
+  ASK_KEYS_PROMPT,
+  ASK_LATER_PROMPT,
+  ASK_LATER_REPLY,
+  ASK_REGION,
+  ASK_RELEASE,
+  HOLD_DONE,
+  HOLD_PROMPT,
+  HOLD_STATUS,
+  IMAGE_PROMPT,
+  IMAGE_REPLY,
+  QUEUE_PROMPT,
+  QUEUE_REPLY,
+  STEER_PROMPT,
+  STEER_REPLY,
+} from "./model"
 import { trayRows } from "./queue"
-import { heldBy, startTui, watchLinkStatuses } from "./tui"
+import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
+import { asideText, DEFERRED_QUESTION, EDIT_NOTE, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../src/chat/ask-words"
 import { ACTION_LABELS, ROW_MENU_LABEL } from "../src/composer/lanes"
 
 const exec = promisify(execFile)
@@ -15,9 +35,61 @@ const QUEUED_EDIT = "Edit this prompt the browser queued."
 const BROWSER_COMPACTED = "Context compacted"
 const SESSION_PROMPT = "session/prompt"
 const TUI_COMPACTED = "Context compacted - the turns above were replaced by the summary below."
+const ASK_NOTE = "Deploy to the canary hosts first."
+const STOP_NOTE = "Hold the deploy until the freeze ends."
 
 /** `text` as a terminal draws it, where moving the cursor stands in for spaces. */
 const drawn = (text: string) => text.replace(/\s/g, "")
+
+interface ModelRequest {
+  turn: { text?: string }
+  userMessages: unknown[]
+  toolResults?: string[]
+}
+
+/** Each request the scripted model was sent, oldest first. */
+async function modelRequests(): Promise<ModelRequest[]> {
+  return (await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8"))
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+}
+
+/** What every tool call the scripted model was told of returned. */
+async function toolResults(): Promise<string[]> {
+  return (await modelRequests()).flatMap((request) => request.toolResults ?? [])
+}
+
+/** What the calls returned in the request of the conversation that `prompt`
+ * started where the scripted model said `reply`. */
+async function toolResultsAt(prompt: string, reply: string): Promise<string[] | undefined> {
+  return (await modelRequests()).findLast((request) => request.turn.text === reply && JSON.stringify(request.userMessages).includes(prompt))?.toolResults
+}
+
+/** Signs in, starts a TUI tab named `name` on `prompt`, and opens its session. */
+async function openHeld(page: Page, info: TestInfo, name: string, prompt: string): Promise<Tui> {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await watchLinkStatuses(page)
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  const tui = await startTui(
+    runtime,
+    join(runtime.project, `${name}-tui-${info.project.name}`),
+    join(process.env.E2E_ARTIFACTS!, `${name}-tui-config-${info.project.name}`),
+    ["--prompt", prompt],
+  )
+  try {
+    await expect.poll(tui.stderr, { timeout: TUI_TIMEOUT }).toMatch(/PTY_PID=\d+/)
+    const pid = Number(tui.stderr().match(/PTY_PID=(\d+)/)![1])
+    await expect.poll(() => heldBy(page, pid), { timeout: TUI_TIMEOUT }).toMatchObject({ holder: "terminal", held_by: { pid, kind: "tui" } })
+    await page.goto(`/sessions/${(await heldBy(page, pid))!.session}`)
+  } catch (error) {
+    await tui.stop()
+    throw error
+  }
+  return tui
+}
 
 test("a TUI tab and the browser agree on a steer, a queue edit and a compaction", async ({ page }, info) => {
   test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
@@ -162,5 +234,107 @@ test("a browser guide joins the turn a TUI tab leads", async ({ page }, info) =>
     await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
     await tui.stop()
     await info.attach("turn-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("a note written on a TUI tab's question reaches the agent with the answer", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.setTimeout(120_000)
+  const tui = await openHeld(page, info, "ask-note", ASK_ANSWER_PROMPT)
+  try {
+    const seat = page.getByTestId("attention-seat")
+    await expect(seat.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
+    await seat.getByRole("radio").first().check()
+    await seat.getByTestId("ask-note-toggle").click()
+    await seat.getByTestId("ask-note").fill(ASK_NOTE)
+    await seat.getByRole("button", { name: "Answer", exact: true }).click()
+
+    await expect(page.getByText(ASK_ANSWER_REPLY, { exact: true })).toBeVisible()
+    await expect.poll(async () => (await toolResults()).some((result) => result.includes(ASK_NOTE) && result.includes(ASK_REGION.options[0].label))).toBe(true)
+  } finally {
+    await tui.stop()
+    await info.attach("ask-note-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("Later puts a TUI tab's question off, keeping its pick, and Next and Put aside move between the questions put off", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.setTimeout(120_000)
+  const tui = await openHeld(page, info, "ask-later", ASK_LATER_PROMPT)
+  try {
+    const seat = page.getByTestId("attention-seat")
+    const shown = seat.locator("[data-shown=true]")
+    const aside = page.getByTestId("asks-aside")
+    await expect(seat.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
+    await seat.getByRole("radio").nth(1).check()
+    await seat.getByTestId("ask-later").click()
+    await expect(page.getByText(ASK_LATER_REPLY, { exact: true })).toBeVisible()
+    await expect(shown.getByText(ASK_RELEASE.question, { exact: true })).toBeVisible()
+    await expect(seat.getByText(DEFERRED_QUESTION, { exact: true })).toBeVisible()
+    await expect(aside).toContainText(asideText(1))
+
+    await shown.getByRole("button", { name: NEXT, exact: true }).click()
+    await expect(shown.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
+    await expect(shown.getByRole("radio").nth(1)).toBeChecked()
+    await expect(aside).toHaveCount(0)
+    await shown.getByRole("button", { name: NEXT, exact: true }).click()
+    await expect(shown.getByText(ASK_RELEASE.question, { exact: true })).toBeVisible()
+
+    await shown.getByRole("button", { name: PUT_ASIDE, exact: true }).click()
+    await expect(aside).toContainText(asideText(2))
+    await expect(seat).toHaveCount(0)
+    await aside.getByRole("button", { name: SHOW_ASIDE, exact: true }).click()
+    await expect(shown.getByText(ASK_RELEASE.question, { exact: true })).toBeVisible()
+  } finally {
+    await tui.stop()
+    await info.attach("ask-later-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("an ask's keys put it off from the composer, put it aside, write a note, and stop the agent with the note kept", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.skip(info.project.name === "phone", "A phone has no keyboard for the ask's keys")
+  test.setTimeout(120_000)
+  const tui = await openHeld(page, info, "ask-keys", ASK_KEYS_PROMPT)
+  try {
+    const seat = page.getByTestId("attention-seat")
+    const shown = seat.locator("[data-shown=true]")
+    const aside = page.getByTestId("asks-aside")
+    const input = page.getByTestId("prompt")
+    await expect(seat.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
+    await input.focus()
+    await page.keyboard.press("F4")
+    await expect(aside).toContainText(asideText(1))
+    await expect(shown.getByText(ASK_RELEASE.question, { exact: true })).toBeVisible()
+
+    await aside.getByRole("button", { name: SHOW_ASIDE, exact: true }).click()
+    await expect(shown.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
+    await shown.getByRole("radio").first().focus()
+    await page.keyboard.press("Escape")
+    await expect(aside).toContainText(asideText(1))
+    await expect(shown.getByText(ASK_RELEASE.question, { exact: true })).toBeVisible()
+
+    await shown.getByRole("radio").first().check()
+    await page.keyboard.press("Alt+N")
+    await expect(shown.getByTestId("ask-note")).toBeFocused()
+    await page.keyboard.type(STOP_NOTE)
+    await page.keyboard.press("Escape")
+    await expect(shown.getByTestId("ask-note")).toHaveCount(0)
+    await expect(shown.getByTestId("ask-note-toggle")).toHaveText(EDIT_NOTE)
+    await expect(shown.getByTestId("ask-note-toggle")).toBeFocused()
+    await page.keyboard.press("Alt+S")
+    await expect(input).toHaveValue(STOP_NOTE)
+    await expect(seat.getByText(ASK_RELEASE.question, { exact: true })).toHaveCount(0)
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+
+    await input.fill(AFTER_COMPACT_PROMPT)
+    await input.press("Enter")
+    await expect(page.getByText(AFTER_COMPACT_REPLY, { exact: true })).toBeVisible()
+    const told = await toolResultsAt(ASK_KEYS_PROMPT, AFTER_COMPACT_REPLY)
+    expect(told).toHaveLength(2)
+    expect(told!.filter((result) => result.includes(STOP_NOTE))).toEqual([])
+  } finally {
+    await tui.stop()
+    await info.attach("ask-keys-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
   }
 })

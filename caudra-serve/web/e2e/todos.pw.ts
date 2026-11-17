@@ -1,0 +1,113 @@
+import { expect, test, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { readFile } from "node:fs/promises"
+import { promisify } from "node:util"
+
+import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
+import { delegationCard, openConversation, shoot } from "./timeline"
+import { HIDE_TODOS, TODOS } from "../src/chat/todos/model"
+
+const SHOTS = "g3-todos"
+const TOGGLE = "Alt+t"
+/** The list's progress once the model wrote its first item, and once it wrote all of them. */
+const DRAFTED = "1/1"
+const WRITTEN = "1/3"
+const CHILD_PROGRESS = "0/2"
+const WORKING = TODO_ITEMS[1].content
+/** The reply, and the same reply again after Caudra reminds the model that items are still open. */
+const TODOS_REPLIES = 2
+
+async function openSession(page: Page): Promise<{ modelOrigin: string }> {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  return runtime
+}
+
+async function send(page: Page, prompt: string) {
+  await page.getByTestId("prompt").fill(prompt)
+  await page.getByTestId("send").click()
+}
+
+test("the strip's chip follows the list as the model writes it, and only the reader opens the list", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const phone = info.project.use.isMobile === true
+  const runtime = await openSession(page)
+  const chip = page.getByTestId("status-strip").getByTestId("todo-chip")
+  const panel = page.getByRole("region", { name: `${TODOS} · ${WRITTEN}`, exact: true })
+  await expect(chip).toHaveCount(0)
+  await page.keyboard.press(TOGGLE)
+
+  await send(page, TODOS_PROMPT)
+  await expect(chip).toContainText(DRAFTED, { timeout: 15_000 })
+  await page.request.post(`${runtime.modelOrigin}/release`)
+  await expect(page.getByText(TODOS_REPLY, { exact: true })).toHaveCount(TODOS_REPLIES, { timeout: 15_000 })
+  await expect(chip).toContainText(WRITTEN)
+  await expect(chip).toHaveAttribute("aria-expanded", "false")
+  await expect(chip).toHaveAttribute("title", new RegExp(`^${WORKING}`))
+  await expect(page.getByTestId("todo-panel")).toHaveCount(0)
+  await expect(page.getByTestId("todo-sheet")).toHaveCount(0)
+  await expect(page.getByText(`todos · ${WRITTEN}`, { exact: true })).toBeVisible()
+
+  if (phone) {
+    await chip.click()
+    const sheet = page.getByTestId("todo-sheet")
+    await expect(sheet).toBeVisible()
+    await expect(sheet.getByRole("listitem")).toHaveText(TODO_ITEMS.map((todo) => todo.content))
+    await shoot(page, info, SHOTS, "01-sheet")
+    await page.keyboard.press("Escape")
+    await expect(sheet).toHaveCount(0)
+    await page.keyboard.press(TOGGLE)
+    await expect(sheet).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(sheet).toHaveCount(0)
+    await expect(page.getByTestId("todo-panel")).toHaveCount(0)
+  } else {
+    await shoot(page, info, SHOTS, "01-chip")
+    await chip.click()
+    await expect(panel).toBeVisible()
+    await expect(chip).toHaveAttribute("aria-expanded", "true")
+    await expect(chip).toHaveAttribute("aria-controls", (await panel.getAttribute("id"))!)
+    await expect(panel.getByRole("listitem")).toHaveText(TODO_ITEMS.map((todo) => todo.content))
+    await shoot(page, info, SHOTS, "02-panel")
+    await page.keyboard.press(TOGGLE)
+    await expect(panel).toHaveCount(0)
+    await page.keyboard.press(TOGGLE)
+    await expect(panel).toBeVisible()
+  }
+
+  await page.reload()
+  await expect(chip).toContainText(WRITTEN, { timeout: 15_000 })
+  await expect(page.getByText(TODOS_REPLY, { exact: true })).toHaveCount(TODOS_REPLIES)
+  if (phone) return
+  await expect(panel).toBeVisible()
+  await panel.getByRole("button", { name: HIDE_TODOS, exact: true }).click()
+  await expect(panel).toHaveCount(0)
+  await expect(chip).toBeFocused()
+  await page.reload()
+  await expect(chip).toContainText(WRITTEN, { timeout: 15_000 })
+  await expect(page.getByTestId("todo-panel")).toHaveCount(0)
+})
+
+test("a child's conversation shows its own list, named for its task", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const phone = info.project.use.isMobile === true
+  await openSession(page)
+  await send(page, TODOS_PARENT_PROMPT)
+  await expect(page.getByText(TODOS_PARENT_REPLY, { exact: true })).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId("status-strip").getByTestId("todo-chip")).toHaveCount(0)
+
+  const view = await openConversation(delegationCard(page, { label: TODOS_CHILD_LABEL }))
+  const chip = view.getByTestId("todo-chip")
+  await expect(chip).toContainText(CHILD_PROGRESS)
+  await expect(chip).toHaveAttribute("title", new RegExp(`^Task: ${TODOS_CHILD_LABEL}\n${TODOS_CHILD_ITEMS[0].content}`))
+  await chip.click()
+  const list = phone ? page.getByTestId("todo-sheet") : view.getByRole("region", { name: `${TODOS} · Task: ${TODOS_CHILD_LABEL} · ${CHILD_PROGRESS}`, exact: true })
+  await expect(list).toBeVisible()
+  await expect(list.getByRole("listitem")).toHaveText(TODOS_CHILD_ITEMS.map((todo) => todo.content))
+  await shoot(page, info, SHOTS, "03-child")
+})

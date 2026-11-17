@@ -6,8 +6,11 @@ import { activeTab, shownSessions } from "@/center/model"
 import { NEW_FILE } from "@/center/new-tab-items"
 import { NEW_PICKER_TITLE, NewTabPicker } from "@/center/new-tab-picker"
 import { useChatActions, useTabBindings } from "@/center/tab-menu"
+import { ASK_KEYS } from "@/chat/attention"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
+import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
+import { showTodoSheet, todoSource, useTodoPanel } from "@/chat/todos/panel-setting"
 import { useDocumentTitle } from "@/components/document-title"
 import { settingsActions } from "@/components/settings-menu"
 import { ShellContext, type Shell } from "@/components/shell"
@@ -23,8 +26,10 @@ import { DevicesPanel } from "@/devices/devices-panel"
 import { requestDocsSearch } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
 import { useFocusReturn } from "@/hooks/use-focus-return"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import {
-  altNewContext,
+  altLetterContext,
+  CHAT_KEYS,
   dispatchKey,
   EDITOR_KEYS,
   editorContext,
@@ -44,7 +49,8 @@ import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "@/lib/toast"
 import { recordVisit } from "@/palette/ranking"
 import { shownOrder, stepped } from "@/sessions/organization"
-import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { RENAME_KEY } from "@/sessions/rename-form"
+import { ARCHIVE_KEY } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
 import { useIntegrations } from "@/integrations/use-integrations"
@@ -67,7 +73,7 @@ const NewSession = lazy(() => import("@/sessions/new-session"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
-/** What the keyboard does in a text field or on a focused sidebar row, beside the shell's keys. */
+/** What the keyboard does in a text field, on a focused sidebar row, or on a question, beside the shell's keys. */
 const FIELD_KEYS = [
   ["Delete the word before the cursor", DELETE_WORD_KEY],
   ["Move between sessions", "↑ / ↓ / home / end"],
@@ -75,6 +81,11 @@ const FIELD_KEYS = [
   ["Archive focused session", ARCHIVE_KEY],
   ["Select sessions to archive together", "shift or mod click"],
   ["Reorder focused pin", "alt+shift+↑ / ↓"],
+  ["Ask a side question about the shown question", ASK_KEYS.about.label.toLowerCase()],
+  ["Answer a question later, or show the next deferred one", ASK_KEYS.later.label.toLowerCase()],
+  ["Write a note on the focused question", ASK_KEYS.note.label.toLowerCase()],
+  ["Stop the agent that asked the focused question", ASK_KEYS.stop.label.toLowerCase()],
+  ["Dismiss the focused question, or put deferred ones aside", ASK_KEYS.dismiss.label.toLowerCase()],
 ]
 
 /** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
@@ -128,6 +139,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const tabBindings = useTabBindings()
   const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
+  const [todoPanel, setTodoPanel] = useTodoPanel()
+  const shownChild = useApp((state) => (active === null ? null : (state.openChildren[active] ?? null)))
+  const todosShown = useApp((state) => active !== null && hasTodos(state.sessions[active], shownChild))
+  const phone = usePhoneLayout()
   useDocumentTitle(organized.needs.length)
   useLeaveGuard()
   useEffect(() => {
@@ -159,7 +174,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       id: "new-tab-alt",
       keys: NEW_TAB_KEYS.alt,
       label: `${NEW_TAB_LABEL} in a browser tab`,
-      when: (context) => altNewContext(context, mac),
+      when: (context) => altLetterContext(context, mac),
       run: () => setNewTab(true),
     },
     {
@@ -257,6 +272,13 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       label: "Toggle word wrap",
       when: editorContext,
       run: () => setWordWrap(!wordWrap),
+    },
+    {
+      id: "todos",
+      keys: CHAT_KEYS.todos,
+      label: TOGGLE_TODOS,
+      when: (context) => todosShown && altLetterContext(context, mac),
+      run: () => (phone ? showTodoSheet(todoSource(active!, shownChild)) : setTodoPanel(!todoPanel)),
     },
     {
       id: "cite",

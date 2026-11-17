@@ -670,8 +670,8 @@ test("the list names a session by its first prompt, keeps its title, and pages w
   const first = await store.getState().listSessions()
   const next = await store.getState().listSessions(first.nextCursor!)
 
-  expect(first).toEqual({ sessions: [{ id: SESSION, cwd: DIR, title: LISTED_TITLE, name: FIRST_PROMPT }], nextCursor: "1" })
-  expect(next).toEqual({ sessions: [{ id: HELD_SESSION, cwd: DIR, title: null, name: HELD_SESSION }], nextCursor: null })
+  expect(first).toEqual({ sessions: [{ id: SESSION, cwd: DIR, title: LISTED_TITLE, name: FIRST_PROMPT, firstPrompt: FIRST_PROMPT, lastPrompt: null }], nextCursor: "1" })
+  expect(next).toEqual({ sessions: [{ id: HELD_SESSION, cwd: DIR, title: null, name: HELD_SESSION, firstPrompt: null, lastPrompt: null }], nextCursor: null })
   expect(agent.requests("session/list")).toEqual([{}, { cursor: "1" }])
 })
 
@@ -686,7 +686,7 @@ test("a linked process's list comes through its socket and places each session t
 
   const page = await store.getState().listSessions(undefined, undefined, { node: LINKED, instance: INSTANCE })
 
-  expect(page.sessions).toEqual([{ id: SESSION, cwd: DIR, title: null, name: SESSION, node: LINKED, instance: INSTANCE }])
+  expect(page.sessions).toEqual([{ id: SESSION, cwd: DIR, title: null, name: SESSION, firstPrompt: null, lastPrompt: null, node: LINKED, instance: INSTANCE }])
   expect(own.requests("session/list")).toEqual([])
 })
 

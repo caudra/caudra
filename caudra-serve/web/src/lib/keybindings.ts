@@ -48,14 +48,18 @@ export const TAB_KEYS = {
 export const EDITOR_KEYS = {
   wordWrap: "alt+z",
 } as const
+/** Ctrl+T opens a browser tab before the page sees it, so the todo list takes Alt+T. */
+export const CHAT_KEYS = {
+  todos: "alt+t",
+} as const
 export const RESERVED_KEYS = [
   { id: "quick-open", keys: "mod+p", label: "Quick open" },
   { id: "find", keys: "mod+f", label: "Find in conversation" },
 ] as const
 
-/** Where Alt+N opens the New picker: anywhere but a terminal or a dialog. On a
- * Mac, Option+N starts a letter such as ñ, so only outside text fields. */
-export function altNewContext(context: KeyContext, mac: boolean) {
+/** Where an Alt+letter key works: anywhere but a terminal or a dialog. On a
+ * Mac, Option+letter types a character such as ñ, so only outside text fields. */
+export function altLetterContext(context: KeyContext, mac: boolean) {
   return !context.terminal && !context.dialog && (!mac || !context.typing)
 }
 

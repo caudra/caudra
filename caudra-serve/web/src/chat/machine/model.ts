@@ -3,6 +3,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import type { QueuedDelivery } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
+import type { AskDraft } from "@/chat/question"
 import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
 import type { ModelCatalog } from "@/composer/catalog"
@@ -47,6 +48,8 @@ export interface ChatView {
   openChildren: Record<string, string>
   /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
   planChoices: Record<string, HeldPrompt[]>
+  /** What the person holds on each session's open asks, by `askDraftKey`. */
+  askDrafts: Record<string, Record<string, AskDraft>>
 }
 
 /** A prompt as this page sent it, which a Plan choice sends again. */
@@ -193,6 +196,7 @@ export function initialView(): ChatView {
     taskTranscriptSaves: {},
     openChildren: {},
     planChoices: {},
+    askDrafts: {},
   }
 }
 
@@ -232,6 +236,7 @@ export function viewOf(state: ChatView): ChatView {
     taskTranscriptSaves: state.taskTranscriptSaves,
     openChildren: state.openChildren,
     planChoices: state.planChoices,
+    askDrafts: state.askDrafts,
   }
 }
 
@@ -250,6 +255,7 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
   note("taskTranscriptSaves")
   note("openChildren")
   note("planChoices")
+  note("askDrafts")
   return changed
 }
 

@@ -3,6 +3,7 @@ import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { caudraMeta } from "@/acp/meta"
 import { structuredTool, type StructuredTool } from "@/acp/structured"
 import { advance, clears, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
+import { projected } from "@/chat/children/vendor/ids"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
 import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolCallState, ToolItem } from "@/chat/types"
 
@@ -46,12 +47,17 @@ function ownEntities(draft: Draft) {
   draft.owned.entities = true
 }
 
-/** Stores `item`: a new prompt starts a turn, any other new item joins the last one. */
-export function put(draft: Draft, item: ChatItem) {
-  const known = item.key in draft.entities
+/** Stores `item` apart from the turns. */
+function keep(draft: Draft, item: ChatItem) {
   ownEntities(draft)
   draft.entities[item.key] = item
   draft.session.revision++
+}
+
+/** Stores `item`: a new prompt starts a turn, any other new item joins the last one. */
+export function put(draft: Draft, item: ChatItem) {
+  const known = item.key in draft.entities
+  keep(draft, item)
   if (known) draft.turns.touch(item.key)
   else if (item.type === "message" && item.role === "user") draft.turns.begin(item.key, draft.session.turn === null ? "finished" : "running", draft.now)
   else draft.turns.append(item.key)
@@ -116,6 +122,40 @@ function leftOutKept(structured: StructuredTool, previous: StructuredTool | unde
   return leftOut.length === 0 ? structured : { ...structured, output: { Batch: { ...output.Batch, entries: [...output.Batch.entries, ...leftOut] } } }
 }
 
+type Preview = StructuredTool["preview"]
+
+/** A preview frame says only what changed: the body it adds to what came
+ * before, and null for each field it left as it was. A frame too large to
+ * send inline cannot be added to what came before, which stays. */
+function mergedPreview(before: Preview, after: Preview): Preview {
+  if (before === undefined) return after
+  if (after === undefined || "deferred" in after) return before
+  if ("deferred" in before) return after
+  return {
+    preview: after.preview ?? before.preview,
+    size: after.size ?? before.size,
+    body: after.body === null ? before.body : (before.body ?? "") + after.body,
+    roster: after.roster ?? before.roster,
+    todos: after.todos ?? before.todos,
+    patch: after.patch ?? before.patch,
+    delegations: after.delegations,
+    complete: after.complete,
+  }
+}
+
+function merged(before: StructuredTool | undefined, after: StructuredTool): StructuredTool {
+  const preview = mergedPreview(before?.preview, after.preview)
+  return { ...before, ...after, ...(preview && { preview }) }
+}
+
+/** `held` without the preview of a call the model writes anew, whose frames
+ * say each field again only once it changes. */
+function withoutPreview<T extends { structured?: StructuredTool }>(held: T): T {
+  if (held.structured?.preview === undefined) return held
+  const { preview: _preview, ...structured } = held.structured
+  return { ...held, structured }
+}
+
 function nextAttempt(call: ToolCallState): number {
   return (call.attempt ?? 0) + 1
 }
@@ -130,20 +170,23 @@ export function tool(draft: Draft, id: string): ToolItem | undefined {
   return item?.type === "tool" ? item : undefined
 }
 
-/** Stores a call, and keeps the lists of open calls and of each subagent's calls with it. */
+/** Stores a call, and keeps the lists of open calls and of each Vendor
+ * child's calls with it. A Vendor child's call belongs to its child's card,
+ * not to the parent's turns. */
 function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
-  put(draft, item)
+  const child = projected(item) ? item.call.subagentId : null
+  if (child === null) put(draft, item)
+  else keep(draft, item)
   const open = isOpen(item.call.execution)
   if (open !== (previous !== undefined && isOpen(previous.call.execution))) {
     draft.openCalls = open ? [...draft.openCalls, item.key] : draft.openCalls.filter((key) => key !== item.key)
   }
-  const { subagentId } = item.call
-  if (subagentId !== null && previous?.call.subagentId !== subagentId) {
+  if (child !== null && previous?.call.subagentId !== child) {
     if (!draft.owned.children) {
       draft.children = { ...draft.children }
       draft.owned.children = true
     }
-    draft.children[subagentId] = [...(draft.children[subagentId] ?? []), item.key]
+    draft.children[child] = [...(draft.children[child] ?? []), item.key]
   }
 }
 
@@ -159,23 +202,25 @@ function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
  */
 export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>, announces: boolean, said: Said = {}) {
   const key = toolKey(id)
-  const item = tool(draft, id)
-  if (item === undefined) {
+  const found = tool(draft, id)
+  if (found === undefined) {
     putTool(draft, { type: "tool", key, id, early: announces ? null : detail, call: { ...UNANNOUNCED, ...detail, ...advance(UNANNOUNCED_RUN, said, draft.now) } }, undefined)
     return
   }
   if (clears(said)) {
-    const { output: _output, annotation: _annotation, resultTokens: _resultTokens, documents: _documents, ...kept } = item.call.structured ?? {}
+    const { output: _output, annotation: _annotation, resultTokens: _resultTokens, documents: _documents, preview: _preview, ...kept } = found.call.structured ?? {}
     const structured = { ...kept, ...detail.structured }
-    const { title, toolName, kind, subagentId } = item.call
-    const early = announces || item.early === null ? null : detail
-    putTool(draft, { ...item, early, call: { ...UNANNOUNCED, title, toolName, kind, subagentId, ...detail, structured, attempt: nextAttempt(item.call), ...advance(UNANNOUNCED_RUN, said, draft.now) } }, item)
+    const { title, toolName, kind, subagentId } = found.call
+    const early = announces || found.early === null ? null : detail
+    putTool(draft, { ...found, early, call: { ...UNANNOUNCED, title, toolName, kind, subagentId, ...detail, structured, attempt: nextAttempt(found.call), ...advance(UNANNOUNCED_RUN, said, draft.now) } }, found)
     return
   }
-  if (detail.structured) detail = { ...detail, structured: leftOutKept({ ...item.call.structured, ...detail.structured }, item.call.structured) }
-  if (announces && item.early === null && item.call.wire.outcome === "cancelled") {
+  const writtenAnew = announces && found.call.wire.outcome === "cancelled"
+  const item = writtenAnew ? { ...found, call: withoutPreview(found.call), early: found.early && withoutPreview(found.early) } : found
+  if (detail.structured) detail = { ...detail, structured: leftOutKept(merged(item.call.structured, detail.structured), item.call.structured) }
+  if (writtenAnew && item.early === null) {
     const { wire: _wire, execution: _execution, provenance: _provenance, revised: _revised, abandoned: _abandoned, outcome: _outcome, durationMs: _durationMs, startedAt: _startedAt, ...shown } = item.call
-    putTool(draft, { ...item, call: { ...shown, ...detail, attempt: nextAttempt(item.call), ...advance(UNANNOUNCED_RUN, said, draft.now) } }, item)
+    putTool(draft, { ...item, call: { ...shown, ...detail, attempt: nextAttempt(item.call), ...advance(UNANNOUNCED_RUN, said, draft.now) } }, found)
     return
   }
   const run = advance(runOf(item.call), said, draft.now)
@@ -184,7 +229,7 @@ export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>,
     announces && item.early !== null
       ? { ...item, early: null, call: { ...UNANNOUNCED, ...detail, ...item.early, structured: detail.structured ?? item.early.structured, ...run } }
       : { ...item, early: item.early === null ? null : { ...item.early, ...detail }, call: { ...item.call, ...detail, ...run } },
-    item
+    found
   )
 }
 

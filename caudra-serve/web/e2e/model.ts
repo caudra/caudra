@@ -1,10 +1,14 @@
+/** A call whose arguments stream in two halves, or as `parts` of their JSON,
+ * each sent only once the spec releases it. */
+type ScriptedCall = { name: string } & ({ arguments: Record<string, unknown> } | { parts: string[] })
+
 export interface ScriptedTurn {
   hold?: boolean
   text?: string
   thinking?: string
-  tool?: { name: string; arguments: Record<string, unknown> }
+  tool?: ScriptedCall
   /** Calls made together in one response, in place of `tool`. */
-  tools?: { name: string; arguments: Record<string, unknown> }[]
+  tools?: ScriptedCall[]
 }
 
 export interface Scenario {
@@ -51,6 +55,8 @@ export const ORCHESTRATION_PAGE_MESSAGES = 50
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
+/** Tall enough that a short window scrolls the parent's timeline above the first child. */
+const CHILDREN_PLAN = ["Starting both children.", ...Array.from({ length: 16 }, (_, step) => `${step + 1}. Check the fixture's part ${step + 1}.`)].join("\n")
 export const CHILD_A_PROMPT = "Find the callers for the browser child-session check."
 export const CHILD_A_LABEL = "Find the callers"
 export const CHILD_A_STARTED = "The first child read the fixture."
@@ -116,8 +122,39 @@ export const W8D_REPLY = "Both changed files are written."
 export const W8D_FILES = { "w8d/notes/first.md": "# First\n\nWritten by the scripted turn.\n", "w8d/second.ts": "export const second = 2\n" }
 export const W8D_SHELL_PROMPT = "Run the shell command for the may-miss check."
 export const W8D_SHELL_REPLY = "The shell command ran."
+export const DRAFT_PROMPT = "Write the shell command a part at a time."
+export const DRAFT_REPLY = "The command written a part at a time ran."
+export const DRAFT_COMMAND = 'echo "alpha" && echo "beta gamma"'
+/** Where the model splits `DRAFT_COMMAND`'s arguments as it streams them: the
+ * first two parts end on the `\` of an escaped quote, the fourth starts with one. */
+const DRAFT_CUTS = [18, 25, 35, 45]
+const DRAFT_ARGUMENTS = JSON.stringify({ command: DRAFT_COMMAND })
+const DRAFT_PARTS = [0, ...DRAFT_CUTS].map((from, at) => DRAFT_ARGUMENTS.slice(from, DRAFT_CUTS[at]))
+export const TODOS_PROMPT = "Keep a todo list for the browser todo check."
+export const TODOS_REPLY = "The todo list for the browser check is written."
+export const TODO_ITEMS = [
+  { content: "Read the parser", status: "completed", priority: "high" },
+  { content: "Fix the bug", status: "in_progress", priority: "high" },
+  { content: "Run the tests", status: "pending", priority: "medium" },
+] as const
+const TODOS_ARGUMENTS = JSON.stringify({ todos: TODO_ITEMS })
+/** Where the model pauses while it writes the list: after its first item. */
+const TODOS_CUT = TODOS_ARGUMENTS.indexOf("}") + 1
+export const TODOS_PARENT_PROMPT = "Start a child that keeps its own todo list."
+export const TODOS_PARENT_REPLY = "The child kept its own todo list."
+export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
+export const TODOS_CHILD_LABEL = "Plan the fix"
+const TODOS_CHILD_REPLY = "The child's todo list is written."
+export const TODOS_CHILD_ITEMS = [
+  { content: "Find the callers", status: "in_progress", priority: "high" },
+  { content: "Map the callees", status: "pending", priority: "medium" },
+] as const
+/** What the card shows of the command once each of its parts arrived. */
+export const DRAFT_SHOWN = ["echo ", 'echo "alpha', 'echo "alpha" && echo ', 'echo "alpha" && echo "beta gam', DRAFT_COMMAND]
 export const BTW_QUESTION = "Which files did the scripted turn write?"
-export const BTW_THINKING = "The conversation names the two files."
+export const BTW_THOUGHT_TITLE = "Reading the conversation"
+export const BTW_THOUGHT_BODY = "The conversation names the two files."
+export const BTW_THINKING = `**${BTW_THOUGHT_TITLE}**\n\n${BTW_THOUGHT_BODY}`
 export const BTW_ANSWER = "It wrote the notes file and the second module."
 export const BTW_FOLLOWUP = "And which one is TypeScript?"
 export const BTW_FOLLOWUP_ANSWER = "The second module is the TypeScript one."
@@ -165,6 +202,33 @@ export const TASK_QUEUE_AGENT_REPLY = "The slow reader has the agent's guidance.
 /** Where a spec posts `{ [slot]: value }`, which tool arguments then carry in place of `slot`; null clears it. */
 export const SLOTS_PATH = "/slots"
 export const TASK_ID_SLOT = "{{taskId}}"
+export const ASK_REGION = {
+  question: "Which region should the deploy use?",
+  header: "Region",
+  options: [{ label: "eu", description: "Europe" }, { label: "us", description: "United States" }],
+}
+export const ASK_RELEASE = {
+  question: "What should the release be called?",
+  header: "Release",
+  options: [{ label: "Aurora", description: "" }, { label: "Borealis", description: "" }],
+}
+export const ASK_LONG = {
+  ...ASK_REGION,
+  question: Array.from({ length: 60 }, (_, line) => `Deploy note ${line + 1}: the region decides where the canary runs.`).join("\n"),
+  options: Array.from({ length: 12 }, (_, index) => ({ label: `region-${index + 1}`, description: "A region of its own" })),
+}
+export const ASK_ANSWER_PROMPT = "Ask which region to deploy to, then wait for the answer."
+export const ASK_ANSWER_REPLY = "The deploy region is settled."
+export const ASK_LATER_PROMPT = "Ask which region to deploy to, and carry on if it waits."
+export const ASK_LATER_REPLY = "The deploy goes on while the region question waits."
+export const ASK_KEYS_PROMPT = "Ask which region and which release name, one after the other."
+export const WEB_ASK_NOTE_PROMPT = "From the browser, ask the region and take a note with it."
+export const WEB_ASK_LATER_PROMPT = "From the browser, ask the region and go on while it waits."
+export const WEB_ASK_ABOUT_PROMPT = "From the browser, ask the region and explain it on the side."
+export const WEB_ASK_LONG_PROMPT = "From the browser, ask a long region question."
+export const WEB_ASK_REPLY = "The browser's region question is handled."
+export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
+export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -192,7 +256,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: ORCHESTRATION_REPLACE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
   ] },
   { prompt: CHILDREN_PROMPT, turns: [
-    { text: "Starting both children.", tools: [childTask(CHILD_A_LABEL, CHILD_A_PROMPT), childTask(CHILD_B_LABEL, CHILD_B_PROMPT)] },
+    { text: CHILDREN_PLAN, tools: [childTask(CHILD_A_LABEL, CHILD_A_PROMPT), childTask(CHILD_B_LABEL, CHILD_B_PROMPT)] },
     { text: CHILDREN_REPLY },
   ] },
   { prompt: CHILD_A_PROMPT, turns: [
@@ -249,9 +313,14 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: W8D_PROMPT, turns: [
     ...Object.entries(W8D_FILES).map(([filePath, content]) => ({ tool: { name: "file_write", arguments: { filePath, content } } })),
+    { tool: { name: "shell", arguments: { command: "printf 'w8d mixed turn\\n'" } } },
     { text: W8D_REPLY },
   ] },
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
+  { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
+  { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
+  { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
+  { prompt: TODOS_CHILD_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_CHILD_ITEMS } } }, { text: TODOS_CHILD_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
   { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
@@ -288,6 +357,23 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "task_control", arguments: { action: "guide", task_id: TASK_ID_SLOT, message: TASK_QUEUE_AGENT_GUIDANCE } } },
     { text: TASK_QUEUE_AGENT_REPLY },
   ] },
+  { prompt: ASK_ANSWER_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: ASK_ANSWER_REPLY }] },
+  { prompt: ASK_LATER_PROMPT, turns: [
+    { tool: { name: "question", arguments: { questions: [ASK_REGION] } } },
+    { tool: { name: "question", arguments: { questions: [ASK_RELEASE], background: true } } },
+    { text: ASK_LATER_REPLY },
+  ] },
+  { prompt: ASK_KEYS_PROMPT, turns: [
+    { tool: { name: "question", arguments: { questions: [ASK_REGION] } } },
+    { tool: { name: "question", arguments: { questions: [ASK_RELEASE] } } },
+    { text: ASK_LATER_REPLY },
+  ] },
+  ...[WEB_ASK_NOTE_PROMPT, WEB_ASK_LATER_PROMPT, WEB_ASK_ABOUT_PROMPT].map((prompt) => ({
+    prompt,
+    turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: WEB_ASK_REPLY }],
+  })),
+  { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
+  { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [
@@ -344,7 +430,15 @@ export function scriptedModel(record: (entry: unknown) => void) {
         turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }
         retried.add(prompt)
       }
-      record({ path: url.pathname, promptIndex, completedTools, turn, streamed: body.stream, userMessages: body.messages.filter((message) => message.role === "user") })
+      record({
+        path: url.pathname,
+        promptIndex,
+        completedTools,
+        turn,
+        streamed: body.stream,
+        userMessages: body.messages.filter((message) => message.role === "user"),
+        toolResults: body.messages.filter((message) => message.role === "tool").map(text),
+      })
       if (!body.stream) return Response.json({ id: "scripted", object: "chat.completion", model: "scripted", choices: [{ index: 0, message: { role: "assistant", content: turn.text ?? "" }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
       const encoder = new TextEncoder()
       const stream = new ReadableStream<Uint8Array>({
@@ -353,15 +447,23 @@ export function scriptedModel(record: (entry: unknown) => void) {
           send({ role: "assistant" })
           if (turn.thinking) send({ reasoning_content: turn.thinking })
           for (const word of turn.text?.match(/\S+\s*/g) ?? []) send({ content: word })
-          if (turn.hold) await new Promise<void>((resolve) => {
+          const released = () => new Promise<void>((resolve) => {
             const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }
             held.add(release)
             request.signal.addEventListener("abort", release, { once: true })
           })
+          if (turn.hold) await released()
           const calls = turn.tools ?? (turn.tool ? [turn.tool] : [])
           const order = ++requests
           for (const [index, call] of calls.entries()) {
             send({ tool_calls: [{ index, id: `fixture-${order}-${index}`, type: "function", function: { name: call.name, arguments: "" } }] })
+            if ("parts" in call) {
+              for (const [at, part] of call.parts.entries()) {
+                if (at > 0) await released()
+                send({ tool_calls: [{ index, function: { arguments: part } }] })
+              }
+              continue
+            }
             const args = [...slots].reduce((filled, [slot, value]) => filled.replaceAll(slot, value), JSON.stringify(call.arguments))
             const middle = Math.floor(args.length / 2)
             for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index, function: { arguments: part } }] })

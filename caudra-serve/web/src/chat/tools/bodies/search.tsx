@@ -3,7 +3,6 @@ import { useMemo, type ReactNode } from "react"
 import { CodeBlock } from "@/chat/code-block"
 import { FileLink, LineLink } from "@/chat/file-link"
 import { Entries, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
-import { Badge } from "@/components/ui/badge"
 
 /** The inline flag a Rust pattern turns case off with, which JavaScript takes as a flag instead. */
 const IGNORE_CASE = "(?i)"
@@ -122,7 +121,7 @@ export function GraphBody({ value }: BodyProps<OutputOf<"SourceCodeGraph">>) {
             <FileLink path={row.path} line={row.line_start}>
               {row.name}
             </FileLink>{" "}
-            <Badge variant="secondary">{row.kind}</Badge>
+            <span className="text-muted-foreground">{row.kind}</span>
             <p className="text-muted-foreground">
               {row.path}:{row.line_start}–{row.line_end}
               {row.inbound !== undefined && ` · ${plural(row.inbound, "caller", "callers")}`}

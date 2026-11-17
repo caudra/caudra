@@ -51,6 +51,9 @@ pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
 /// A side question may start a new thread. A session's owner that keeps its
 /// own threads never offers it.
 const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
+/// A side question may be about the question form waiting on an answer, with `clarify`. Only a
+/// session that asks its clients as `_caudra/question`, whose form they show, offers it.
+pub(crate) const BTW_CLARIFY_FEATURE: &str = "btw/clarify";
 /// A client that announced `caudra/planChoice` has a prompt needing a Plan choice refused until
 /// it carries `_meta.caudra.planChoice`.
 pub(crate) const PLAN_CHOICE_FEATURE: &str = "prompt/planChoice";
@@ -124,7 +127,7 @@ fn session_features(
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
-        .chain([BTW_NEW_THREAD_FEATURE])
+        .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
         .chain(task_queue.then_some(TASK_QUEUE_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
@@ -152,9 +155,12 @@ fn session_features(
                 "session/retryNow" => &[UnsupportedControl::RetryNow],
                 "session/compact" => &[UnsupportedControl::Compact],
                 "session/cancel" => &[UnsupportedControl::CancelAll],
-                "btw" | "btw/shared" | "btw/tasks" | BTW_NEW_THREAD_FEATURE => {
-                    &[UnsupportedControl::AsideThreads]
-                }
+                BTW_CLARIFY_FEATURE if !state.asks_natively() => return false,
+                "btw"
+                | "btw/shared"
+                | "btw/tasks"
+                | BTW_NEW_THREAD_FEATURE
+                | BTW_CLARIFY_FEATURE => &[UnsupportedControl::AsideThreads],
                 PLAN_CHOICE_FEATURE => &[UnsupportedControl::PlanChoice],
                 "task/transcript" | "task/transcript/tail" | TASK_BACKGROUND_FEATURE
                     if state.owner.background().is_none() =>
@@ -480,6 +486,25 @@ mod tests {
         features.contains(&TASK_QUEUE_FEATURE)
     }
 
+    #[test_case(false, false, true => false ; "a_session_asking_through_client_forms")]
+    #[test_case(true, false, true => true ; "a_tabs_session")]
+    #[test_case(false, true, true => true ; "a_session_whose_client_answers_native_questions")]
+    #[test_case(false, true, false => false ; "an_owner_without_side_threads")]
+    fn btw_clarify_is_listed_only_where_the_session_asks_natively(
+        tab: bool,
+        native_questions: bool,
+        aside_threads: bool,
+    ) -> bool {
+        let mut test = TestServer::with_session();
+        test.session_mut().tab = tab;
+        test.session_mut().native_questions = native_questions;
+        let capabilities = ControlCapabilities::matching(|capability| {
+            aside_threads || *capability != UnsupportedControl::AsideThreads
+        });
+
+        session_features(test.session(), &capabilities, false).contains(&BTW_CLARIFY_FEATURE)
+    }
+
     #[test]
     fn headless_session_features_exclude_controls_its_gate_refuses() {
         let test = TestServer::with_session();
@@ -512,6 +537,7 @@ mod tests {
             "btw/shared",
             "btw/tasks",
             BTW_NEW_THREAD_FEATURE,
+            BTW_CLARIFY_FEATURE,
             "workflow",
             "automation",
         ] {

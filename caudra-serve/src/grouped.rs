@@ -10,6 +10,7 @@ use axum::Json;
 use axum::extract::{self, RawQuery, State};
 use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::{ListingKey, SessionArrangement, SessionDatabase, SessionPreview};
+use jiff::Timestamp;
 use serde::Serialize;
 use url::form_urlencoded;
 
@@ -33,13 +34,21 @@ pub(crate) struct SessionPage {
 }
 
 /// A session as the sidebar lists it, named by its first prompt, where it
-/// was saved working, and where the user placed it.
+/// was saved working, when, with which model, its first and last prompts,
+/// and where the user placed it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct GroupedSession {
     pub id: String,
     pub cwd: String,
     pub title: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub first_prompt: Option<String>,
+    pub last_prompt: Option<String>,
     #[serde(flatten)]
     pub arrangement: Arrangement,
 }
@@ -147,8 +156,17 @@ fn listed(database: &SessionDatabase, row: Arranged) -> GroupedSession {
     GroupedSession {
         id: SessionRef::from(session.id).to_string(),
         cwd: session.cwd,
-        name: preview.first_prompt.unwrap_or_else(|| title.clone()),
+        name: preview
+            .first_prompt
+            .clone()
+            .unwrap_or_else(|| title.clone()),
         title,
+        updated_at: i64::try_from(session.updated_at)
+            .ok()
+            .and_then(|seconds| Timestamp::from_second(seconds).ok()),
+        model: preview.model,
+        first_prompt: preview.first_prompt,
+        last_prompt: preview.last_prompt,
         arrangement: arrangement.into(),
     }
 }

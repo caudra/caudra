@@ -28,6 +28,8 @@ const UNPIN = '[data-testid="unpin-tab"]'
 const MIDDLE = 1
 const CHAT = '[data-testid="chat"]'
 const PANEL_TOGGLE = '[aria-label="Open right panel"]'
+const LONG_TITLE = "Find why the nightly release job uploads its artifacts twice and stop the second upload"
+const TITLE_INPUT = 'input[aria-label="Session title"]'
 const TAB_ACTIONS = "Tab actions"
 const NEW_TAB = "New tab"
 
@@ -204,6 +206,30 @@ test("the chat tab counts the attachments waiting in the open chat while another
 
   await act(async () => chat().click())
   expect(chat().getAttribute("aria-label")).toBeNull()
+})
+
+test("a chat tab names its whole title and directory in its tooltip, and its session's rename dialog opens once the store names it", async () => {
+  const store = signedOutStore()
+  store.setState({
+    connection: "online",
+    refreshTerminals: async () => undefined,
+    refresh: async () => undefined,
+    reached: () => undefined,
+    sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: LONG_TITLE, readiness: "ready" as const } },
+  })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().focusCenterTab(chatTabId(SESSION))
+  await mount(store)
+  const tab = document.querySelector<HTMLElement>(`[data-tab-id="${chatTabId(SESSION)}"] ${TAB}`)!
+  expect(tab.title).toBe(`${LONG_TITLE}\n${DIR}`)
+  expect(document.querySelector(TITLE_INPUT)).toBeNull()
+
+  await act(async () => {
+    await import("@/sessions/rename-form")
+    store.getState().setRenaming(SESSION)
+  })
+
+  expect(document.querySelector<HTMLInputElement>(TITLE_INPUT)!.value).toBe(LONG_TITLE)
 })
 
 test("pinned tabs lead the bar, and their pin button unpins them", async () => {

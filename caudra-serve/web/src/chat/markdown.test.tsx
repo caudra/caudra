@@ -5,6 +5,7 @@ import { prerender } from "react-dom/static"
 
 import { SHOWN_CHARS } from "@/chat/budget"
 import { linkable, Markdown, markdownBlocks } from "@/chat/markdown"
+import { thoughtHeader } from "@/chat/reasoning-summary"
 import { MessageList } from "@/chat/message-list"
 import { sourceOf } from "@/test/transcript"
 import { ToolContent } from "@/chat/tool-content"
@@ -226,11 +227,12 @@ describe("Markdown from the agent", () => {
   })
 
   test("huge reasoning stays collapsed with a bounded title", () => {
-    const markup = said("thought", "r".repeat(HUGE_BYTES))
+    const huge = "r".repeat(HUGE_BYTES)
+    const markup = said("thought", `**${huge}**\n\n${huge}`)
 
     expect(markup.length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
     expect(markup).toContain('aria-expanded="false"')
-    expect(markup).toContain("Thought about")
+    expect(markup).toContain(thoughtHeader(huge, false))
   })
 })
 

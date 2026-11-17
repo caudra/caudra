@@ -1,7 +1,6 @@
 import { Markdown } from "@/chat/markdown"
 import { FileLink } from "@/chat/file-link"
 import { Details, Entries, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
-import { Badge } from "@/components/ui/badge"
 
 export function PlainBody({ value }: BodyProps<OutputOf<"Plain" | "ReadDir">>) {
   return <Text text={value.text} />
@@ -42,7 +41,7 @@ export function AnswersBody({ value }: BodyProps<OutputOf<"Answers">>) {
             <dt className="font-medium">{answer.header}</dt>
             <dd>
               {answer.labels.join(", ")}
-              {answer.by === "autopilot" && <Badge variant="secondary">Autopilot</Badge>}
+              {answer.by === "autopilot" && <span className="text-muted-foreground"> · Autopilot</span>}
             </dd>
           </div>
         )}

@@ -1,7 +1,10 @@
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
 
 import { Clock } from "@/chat/clock-leaf"
 import { NO_PREFILL } from "@/chat/prefill"
+import type { Todo } from "@/chat/todos/model"
+import { TodoChip } from "@/chat/todos/panel"
+import { todoSource } from "@/chat/todos/panel-setting"
 import { formatCost, formatTokens } from "@/chat/turn/facts"
 import { lastTurn, type UsageTotals } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
@@ -75,8 +78,8 @@ function ActivityText({ sessionId, activity }: { sessionId: string; activity: Ac
 
 /** One line over the composer that never changes height: what the turn is
  * doing and for how long, how full the context is, and what the session
- * spent, with the counts behind those a click away. */
-export const StatusStrip = memo(function StatusStrip({ session }: { session: ChatSession }) {
+ * spent, with the counts behind those a click away, then the chat's `actions`. */
+export const StatusStrip = memo(function StatusStrip({ session, todoPanel, todos, actions }: { session: ChatSession; todoPanel: string; todos: readonly Todo[]; actions?: ReactNode }) {
   const activity = activityOf(session)
   const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
   const { usage, totals } = session
@@ -89,6 +92,7 @@ export const StatusStrip = memo(function StatusStrip({ session }: { session: Cha
           <ActivityText sessionId={session.id} activity={activity} />
           {startedAt !== null && <Clock since={startedAt} className="status-clock" />}
         </span>
+        <TodoChip panel={todoPanel} source={todoSource(session.id, null)} items={todos} task={null} />
         {reported && (
           <Popover>
             <PopoverTrigger className="status-usage" aria-label={USAGE_DETAILS}>
@@ -102,6 +106,7 @@ export const StatusStrip = memo(function StatusStrip({ session }: { session: Cha
             </PopoverContent>
           </Popover>
         )}
+        {actions}
       </div>
     </div>
   )

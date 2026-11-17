@@ -163,7 +163,20 @@ test("manage conversations, search messages, fork and finish a background turn",
   await sidebar()
   await pickProject()
   await expect(row(first)).toBeVisible()
+  await expect(row(first).getByTestId("session-snippet")).toHaveText(IMAGE_PROMPT)
+  const card = page.getByTestId("rail-card")
+  if (!phone) {
+    await row(first).hover()
+    await expect(card.getByTestId("card-first-prompt")).toContainText(SMOKE_PROMPT)
+    await expect(card.getByTestId("card-last-prompt")).toContainText(IMAGE_PROMPT)
+    await row(second).hover()
+    await expect(card.getByTestId("card-first-prompt")).toContainText(IMAGE_PROMPT)
+    await expect(card.getByTestId("card-last-prompt")).toHaveCount(0)
+    await row(second).click()
+    await expect(card).not.toBeVisible()
+  }
   await action(first, "Rename")
+  await expect(card).not.toBeVisible()
   const title = `Research ${info.project.name}`
   await page.getByRole("textbox", { name: "Session title", exact: true }).fill(title)
   await page.getByRole("button", { name: "Save", exact: true }).click()
@@ -204,11 +217,11 @@ test("manage conversations, search messages, fork and finish a background turn",
   await action(first, "Unarchive")
   await expect(pins.filter({ hasText: title })).toBeVisible()
   const list = page.locator('[data-sidebar="content"]').filter({ visible: true })
-  const heading = page.locator('[data-section="pinned"] h3')
+  const heading = page.locator('[data-section="pinned"] summary')
   const box = async (locator: Locator) => (await locator.boundingBox())!
   await list.evaluate((element) => {
     element.style.flex = "none"
-    element.style.height = "80px"
+    element.style.height = "140px"
     element.scrollTop = 20
   })
   expect((await box(heading)).y).toBeCloseTo((await box(list)).y, 0)
@@ -315,6 +328,9 @@ test("manage conversations, search messages, fork and finish a background turn",
   await flow.getByTestId("new-session").click()
   await expect(flow).not.toBeVisible()
   await expect.poll(routed).not.toBe(beforeWorktree)
-  await expect(chatOf(routed()).getByTestId("session-cwd")).not.toHaveText(root)
+  const tab = page.locator(`[data-testid="chat-tab"][data-session-id="${routed()}"]`).first()
+  const cwdOf = async () => (await tab.getAttribute("title"))?.split("\n").at(-1) ?? ""
+  await expect.poll(cwdOf).toMatch(/^\//)
+  expect(await cwdOf()).not.toBe(root)
   expect(errors).toEqual([])
 })

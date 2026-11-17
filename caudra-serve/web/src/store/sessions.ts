@@ -77,6 +77,9 @@ export interface SessionsState {
   archiveSessions: (rows: ListedSession[]) => Promise<void>
   reorderPin: (id: string, before: string | null) => Promise<void>
   sessionRenamed: (id: string, title: string) => void
+  /** The session whose rename dialog is open, which its chat tab's menus and its Session menu open. */
+  renaming: string | null
+  setRenaming: (id: string | null) => void
   /** The project or worktree row the sidebar lists, or every project while
    * none is picked. */
   group: SessionGroup | null
@@ -122,11 +125,18 @@ function byId(rows: ListedSession[]): Record<string, ListedSession> {
   return Object.fromEntries(rows.map((row) => [row.id, row]))
 }
 
-/** `row` as learned, keeping the title and name `known` gave it where the
- * row has none of its own. */
+/** `row` as learned, keeping the title, name, prompts, and model `known`
+ * gave it where the row has none of its own. */
 function learned(row: ListedSession, known: ListedSession | undefined): ListedSession {
   if (!known) return row
-  return { ...row, title: row.title ?? known.title, name: row.name === row.id ? known.name : row.name }
+  return {
+    ...row,
+    title: row.title ?? known.title,
+    name: row.name === row.id ? known.name : row.name,
+    firstPrompt: row.firstPrompt ?? known.firstPrompt,
+    lastPrompt: row.lastPrompt ?? known.lastPrompt,
+    model: row.model ?? known.model,
+  }
 }
 
 /** The linked process that holds a session, as `status` tells it, or
@@ -398,6 +408,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     }
 
     return {
+      renaming: null,
+      setRenaming: (renaming) => set({ renaming }),
       archived: null,
       archivedCursor: null,
       archiveLoading: false,

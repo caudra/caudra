@@ -19,6 +19,7 @@ const REFUSED_PERMISSION = "Saving a permission rule needs a higher link cap"
 const SCHEMAS: Record<string, ZodType> = {
   "btw-ask.json": btwAskSchema,
   "btw-asked.json": btwAskedSchema,
+  "btw-clarify.json": btwAskSchema,
   "btw-update.json": btwUpdateSchema.array(),
   "btw-ended.json": btwEndedSchema.array(),
   "btw-started.json": btwStartedSchema,

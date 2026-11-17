@@ -1,6 +1,8 @@
 import { childReads, reduceChildren } from "@/chat/children/session"
+import { cardKind, placeVendorCards } from "@/chat/children/vendor/links"
 import { reduce } from "@/chat/reducer"
-import type { ChatEvent, ChatSession } from "@/chat/types"
+import { askDraftKey, isDeferred, type AskDraft } from "@/chat/question"
+import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
 import type { Effect } from "@/chat/machine/effects"
 import type { Failure } from "@/chat/machine/messages"
 import { NO_NODE_CHAT, type ChatConnection, type ChatModel, type EventList, type NodeChat, type World } from "@/chat/machine/model"
@@ -100,8 +102,36 @@ export function supports(ctx: Ctx, sessionId: string, feature: string): boolean 
   return sessionFeatures({ serverFeatures, sessionControls, nodeChats: ctx.m.nodeChats, sessions: ctx.m.sessions }, sessionId).includes(feature)
 }
 
+export function putDraft(ctx: Ctx, sessionId: string, key: string, draft: AskDraft | null) {
+  const drafts = ctx.m.askDrafts[sessionId] ?? {}
+  ctx.m.askDrafts = { ...ctx.m.askDrafts, [sessionId]: draft === null ? without(drafts, key) : { ...drafts, [key]: draft } }
+}
+
+/** The asks still open in `sessionId`, oldest first. */
+export function openAsks(m: Pick<ChatModel, "pendingAsks">, sessionId: string): Ask[] {
+  return Object.values(m.pendingAsks).flatMap((open) => (open.sessionId === sessionId ? [open.ask] : []))
+}
+
+/** Drops the drafts no open ask holds. At a turn's end, as in the terminal,
+ * the oldest question put off comes back from aside where none shows, since
+ * the agent may now wait on its answer. */
+function tidyDrafts(ctx: Ctx, sessionId: string, turnEnded: boolean) {
+  const drafts = ctx.m.askDrafts[sessionId]
+  if (drafts === undefined) return
+  const open = openAsks(ctx.m, sessionId)
+  const held = new Set(open.map(askDraftKey))
+  const kept = Object.fromEntries(Object.entries(drafts).filter(([key]) => held.has(key)))
+  if (Object.keys(kept).length !== Object.keys(drafts).length) ctx.m.askDrafts = { ...ctx.m.askDrafts, [sessionId]: kept }
+  const deferred = open.filter(isDeferred)
+  const aside = (ask: Ask) => kept[askDraftKey(ask)]?.aside === true
+  if (!turnEnded || deferred.length === 0 || !deferred.every(aside)) return
+  const oldest = askDraftKey(deferred[0]!)
+  putDraft(ctx, sessionId, oldest, { ...kept[oldest]!, aside: false })
+}
+
 export function enqueue(ctx: Ctx, sessionId: string, event: ChatEvent) {
   if (event.type === "turn-ended") ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
+  if (event.type === "turn-ended" || event.type === "reset") tidyDrafts(ctx, sessionId, event.type === "turn-ended")
   ctx.m.queued = { sessionId, event, next: ctx.m.queued }
   ctx.urgent ||= URGENT.has(event.type)
 }
@@ -188,6 +218,16 @@ function releasesChild(after: ChatSession, events: readonly ChatEvent[]): boolea
   })
 }
 
+/** Whether a `spawned` among `events` announced a Vendor child no call is
+ * known to have started: only the task list names the call that started it. */
+function strandsChild(after: ChatSession, events: readonly ChatEvent[]): boolean {
+  const linked = new Set(Object.values(after.delegations))
+  return events.some((event) => {
+    if (event.type !== "subagent" || event.report.label === undefined || linked.has(event.report.subagentId)) return false
+    return cardKind(after.subagents.find((row) => row.id === event.report.subagentId)) === "vendor"
+  })
+}
+
 /** Reads the session's task list over its open socket, where the server lists tasks. */
 function listTasks(ctx: Ctx, sessionId: string) {
   const key = sessionKey(ctx.m, sessionId)
@@ -213,9 +253,9 @@ export function flush(ctx: Ctx) {
     const session = sessions[sessionId]
     if (!session) continue
     const events = reversed.reverse()
-    const next = readChildren(ctx, reduceChildren(reduce(session, events, ctx.now), events, ctx.now, session.readiness === "ready"))
+    const next = readChildren(ctx, placeVendorCards(reduceChildren(reduce(session, events, ctx.now), events, ctx.now, session.readiness === "ready")))
     sessions[sessionId] = next
-    if (session.readiness === "ready" && (endsChild(session, next, events) || releasesChild(next, events))) listTasks(ctx, sessionId)
+    if (session.readiness === "ready" && (endsChild(session, next, events) || releasesChild(next, events) || strandsChild(next, events))) listTasks(ctx, sessionId)
     for (const event of events) {
       const saved = transcriptSave(event)
       if (!saved) continue

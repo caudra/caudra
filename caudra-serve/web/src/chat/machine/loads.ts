@@ -428,6 +428,7 @@ function removeSession(ctx: Ctx, sessionId: string) {
   ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   ctx.m.sessions = without(ctx.m.sessions, sessionId)
   ctx.m.openChildren = without(ctx.m.openChildren, sessionId)
+  ctx.m.askDrafts = without(ctx.m.askDrafts, sessionId)
   if (ctx.m.activeSessionId === sessionId) ctx.m.activeSessionId = null
 }
 

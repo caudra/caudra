@@ -123,7 +123,7 @@ const permission = (childSessionId?: string): Ask => ({
   options: [],
   ...(childSessionId === undefined ? {} : { childSessionId }),
 })
-const steps = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(':scope > ol > [data-testid="delegation-step"]')]
+const steps = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(':scope > .delegation-body > ol > [data-testid="delegation-step"]')]
 
 describe("a delegation card", () => {
   test("a running child says what it was delegated, its state, a clock, its model, thinking, calls and tokens, and a row per call naming what it worked on", () => {

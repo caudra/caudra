@@ -57,6 +57,7 @@ use crate::outbound::{
 use crate::ownership::SessionOwnership;
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
+use crate::structured;
 use crate::translate::META_NAMESPACE;
 use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
@@ -111,6 +112,7 @@ pub(crate) const PDF_NAME: &str = "Q3 report.pdf";
 pub(crate) const PDF_URI: &str = "attachment:0c1d/Q3%20report.pdf";
 pub(crate) const PDF_QUESTION: &str = "What does the report conclude?";
 pub(crate) const ZIP_MIME: &str = "application/zip";
+pub(crate) const THOUGHT_CHUNK: &str = "agent_thought_chunk";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Wire {
@@ -187,6 +189,27 @@ pub(crate) fn guidance_input(text: &str) -> AgentInput {
 /// A prompt block carrying `data` as `mime`, as the web composer sends a PDF.
 pub(crate) fn blob_block(data: &str, mime: Option<&str>) -> Value {
     json!({"type": "resource", "resource": {"uri": PDF_URI, "blob": data, "mimeType": mime}})
+}
+
+/// What `frames` tell of thinking, in order: the message id of each thought
+/// chunk, and the type of each notice saying how long a thought took.
+pub(crate) fn thought_timeline(frames: &[Value]) -> Vec<Value> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let event = &frame["params"]["event"];
+            let update = &frame["params"]["update"];
+            if frame["method"] == structured::EVENT_METHOD
+                && event["type"] == structured::THINKING_DURATION
+            {
+                Some(event["type"].clone())
+            } else if update["sessionUpdate"] == THOUGHT_CHUNK {
+                Some(update["messageId"].clone())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// What `settling` comes to, which `what` names, failing the test once
@@ -834,6 +857,7 @@ impl TestServer {
             mcp: Live::default(),
             shares_mcp: false,
             tab: false,
+            native_questions: false,
             published: false,
             private: false,
             stop_fence: None,

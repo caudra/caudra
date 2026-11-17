@@ -1,0 +1,177 @@
+[
+  {
+    "name": "leading_title_block",
+    "text": "**Continuing Quality Review**\n\nDetails.\n\n**Next section**\n\nMore.",
+    "title": "Continuing Quality Review",
+    "body": "Details.\n\n**Next section**\n\nMore.",
+    "streaming": { "title": "Continuing Quality Review", "body": "Details.\n\n**Next section**\n\nMore." }
+  },
+  {
+    "name": "title_only",
+    "text": "**Continuing Quality Review**",
+    "title": "Continuing Quality Review",
+    "body": "",
+    "streaming": { "title": "Continuing Quality Review", "body": "" }
+  },
+  {
+    "name": "inline_bold_is_body",
+    "text": "**Important:** keep this in the body.",
+    "title": null,
+    "body": "**Important:** keep this in the body.",
+    "streaming": { "title": null, "body": "**Important:** keep this in the body." }
+  },
+  {
+    "name": "plain_body_anthropic_style",
+    "text": "I will read the local fixture.\nThen I will search it.",
+    "title": null,
+    "body": "I will read the local fixture.\nThen I will search it.",
+    "streaming": { "title": null, "body": "I will read the local fixture.\nThen I will search it." }
+  },
+  {
+    "name": "crlf_paragraph_break",
+    "text": "**Weighing it up**\r\n\r\nBoth read the same file.",
+    "title": "Weighing it up",
+    "body": "Both read the same file.",
+    "streaming": { "title": "Weighing it up", "body": "Both read the same file." }
+  },
+  {
+    "name": "one_newline_is_not_a_paragraph_break",
+    "text": "**Weighing it up**\nBoth read the same file.",
+    "title": null,
+    "body": "**Weighing it up**\nBoth read the same file.",
+    "streaming": { "title": null, "body": "**Weighing it up**\nBoth read the same file." }
+  },
+  {
+    "name": "stars_inside_the_title",
+    "text": "**a**b**\n\nbody",
+    "title": null,
+    "body": "**a**b**\n\nbody",
+    "streaming": { "title": null, "body": "**a**b**\n\nbody" }
+  },
+  {
+    "name": "empty_title",
+    "text": "****\n\nbody",
+    "title": null,
+    "body": "****\n\nbody",
+    "streaming": { "title": null, "body": "****\n\nbody" }
+  },
+  {
+    "name": "unclosed_fence",
+    "text": "**Weighing it",
+    "title": null,
+    "body": "**Weighing it",
+    "streaming": { "title": null, "body": "" }
+  },
+  {
+    "name": "half_closed_fence",
+    "text": "**Weighing it up*",
+    "title": null,
+    "body": "**Weighing it up*",
+    "streaming": { "title": null, "body": "" }
+  },
+  {
+    "name": "lone_star",
+    "text": "*",
+    "title": null,
+    "body": "*",
+    "streaming": { "title": null, "body": "" }
+  },
+  {
+    "name": "half_paragraph_break",
+    "text": "**Weighing it up**\n",
+    "title": "Weighing it up",
+    "body": "",
+    "streaming": { "title": "Weighing it up", "body": "" }
+  },
+  {
+    "name": "heading_style_is_untitled",
+    "text": "# Foo\n\nBody",
+    "title": null,
+    "body": "# Foo\n\nBody",
+    "streaming": { "title": null, "body": "# Foo\n\nBody" }
+  },
+  {
+    "name": "surrounding_whitespace_is_trimmed",
+    "text": "\n  **Weighing it up**\n\nBoth read the same file.  \n",
+    "title": "Weighing it up",
+    "body": "Both read the same file.",
+    "streaming": { "title": "Weighing it up", "body": "Both read the same file." }
+  },
+  {
+    "name": "newline_inside_the_fence",
+    "text": "**a\nb**\n\nc",
+    "title": null,
+    "body": "**a\nb**\n\nc",
+    "streaming": { "title": null, "body": "**a\nb**\n\nc" }
+  },
+  {
+    "name": "half_crlf_paragraph_break",
+    "text": "**T**\r\n",
+    "title": "T",
+    "body": "",
+    "streaming": { "title": "T", "body": "" }
+  },
+  {
+    "name": "most_of_a_crlf_paragraph_break",
+    "text": "**T**\r\n\r",
+    "title": "T",
+    "body": "",
+    "streaming": { "title": "T", "body": "" }
+  },
+  {
+    "name": "broken_crlf",
+    "text": "**T**\n\r",
+    "title": "T",
+    "body": "",
+    "streaming": { "title": null, "body": "**T**" }
+  },
+  {
+    "name": "lone_fence",
+    "text": "**",
+    "title": null,
+    "body": "**",
+    "streaming": { "title": null, "body": "" }
+  },
+  {
+    "name": "stray_star_before_the_fence_closes",
+    "text": "**T*x",
+    "title": null,
+    "body": "**T*x",
+    "streaming": { "title": null, "body": "**T*x" }
+  },
+  {
+    "name": "spaces_inside_the_fence",
+    "text": "**  T  **\n\nB",
+    "title": "T",
+    "body": "B",
+    "streaming": { "title": "T", "body": "B" }
+  },
+  {
+    "name": "non_ascii_title",
+    "text": "**Café 🚀**\n\nB",
+    "title": "Café 🚀",
+    "body": "B",
+    "streaming": { "title": "Café 🚀", "body": "B" }
+  },
+  {
+    "name": "next_line_is_whitespace",
+    "text": "\u0085**T**\n\nB\u0085",
+    "title": "T",
+    "body": "B",
+    "streaming": { "title": "T", "body": "B" }
+  },
+  {
+    "name": "byte_order_mark_is_not_whitespace",
+    "text": "\ufeff**T**\n\nB",
+    "title": null,
+    "body": "\ufeff**T**\n\nB",
+    "streaming": { "title": null, "body": "\ufeff**T**\n\nB" }
+  },
+  {
+    "name": "nothing_yet",
+    "text": "",
+    "title": null,
+    "body": "",
+    "streaming": { "title": null, "body": "" }
+  }
+]

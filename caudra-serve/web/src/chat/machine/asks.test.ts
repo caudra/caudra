@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { answeredText, questionReply } from "@/acp/controls"
+import { answeredText, DEFERRED_ANSWER, questionReply, type QuestionDelivery } from "@/acp/controls"
 import { PermissionCard } from "@/chat/ask-card"
+import type { AskDraft } from "@/chat/question"
 import { itemsOf, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
 import { scopedRequestId } from "@/chat/machine/asks"
@@ -33,6 +34,12 @@ import {
 } from "@/chat/machine/fixtures"
 
 const NATIVE = "native-1"
+const ASKED_AGAIN = "asked-again"
+const CALL = "call-question"
+const OTHER_CALL = "call-other"
+const CHILD = "reviewer"
+const NOTE = "check staging first"
+const DOCKED: QuestionDelivery = { kind: "deferred", task_id: "task-1", docked: true }
 const SAID_FIRST = "Let me check the build."
 const PICKED = questionReply([["Yes"]])
 const REFUSED = "That question is no longer open."
@@ -48,6 +55,11 @@ const REJECTS = [
 
 function question(requestId: string = ASKED, nativeId: string = NATIVE): Ask {
   return { kind: "question", requestId, nativeId, message: "Ship it?", questions: [], source: null, subagentId: null }
+}
+
+/** The question the call `CALL` asks under `requestId`, the agent waiting on it as `delivery` says. */
+function deferrable(requestId: string, delivery: QuestionDelivery): Ask {
+  return { ...(question(requestId, requestId) as Extract<Ask, { kind: "question" }>), callId: CALL, delivery }
 }
 
 type Permission = Extract<Ask, { kind: "permission" }>
@@ -294,6 +306,140 @@ test("a permission answered as its session was released is shown when the reopen
     message({ type: "FlushDue" }),
     model((current) => expect(current.sessions[SESSION]!.asks.map((ask) => ask.requestId)).toEqual([ASKED]))
   )
+})
+
+describe("what the person holds on a question", () => {
+  const drafted = (check: (draft: AskDraft | undefined) => void) => model((current) => check(current.askDrafts[SESSION]?.[CALL]))
+  const noted = message({ type: "EditedAsk", sessionId: SESSION, key: CALL, change: { note: NOTE, noting: true } })
+  const turnEnds = [message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: null, stopReason: "end_turn", error: null }), effects.ignore("EndRun", "ScheduleFlush")]
+  const asides = (expected: Record<string, boolean>) =>
+    model((current) => expect(Object.fromEntries(Object.entries(current.askDrafts[SESSION] ?? {}).map(([key, draft]) => [key, draft.aside]))).toEqual(expected))
+  const putOff = (requestId: string, callId: string, docked: boolean): Ask => ({ ...deferrable(requestId, { ...DOCKED, docked }), callId } as Ask)
+
+  test("survives putting the question off, comes back with it, and ends with its answer", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED, { kind: "deferrable" }) }),
+      noted,
+      message({ type: "AnsweredAsk", requestId: ASKED, answer: DEFERRED_ANSWER }),
+      effects.expect("AnswerAsk", { requestId: ASKED, answer: DEFERRED_ANSWER }),
+      effects.ignore("ScheduleFlush"),
+      drafted((draft) => expect(draft?.note).toBe(NOTE)),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED_AGAIN, DOCKED) }),
+      drafted((draft) => expect(draft).toMatchObject({ note: NOTE, noting: true, aside: false })),
+      message({ type: "AnsweredAsk", requestId: ASKED_AGAIN, answer: questionReply(null, NOTE) }),
+      effects.expect("AnswerAsk", { requestId: ASKED_AGAIN, answer: questionReply(null, NOTE) }),
+      effects.ignore("ScheduleFlush"),
+      model((current) => expect(current.askDrafts[SESSION]).toEqual({}))
+    )
+  })
+
+  test("of a question put off where nothing shows it at once waits aside, and showing it keeps what was picked", () => {
+    const picked = { answers: [], note: NOTE, noting: false, aside: true }
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED, { ...DOCKED, docked: false }) }),
+      drafted((draft) => expect(draft?.aside).toBe(true)),
+      message({ type: "EditedAsk", sessionId: SESSION, key: CALL, change: { note: NOTE } }),
+      message({ type: "EditedAsk", sessionId: SESSION, key: CALL, change: { aside: false } }),
+      drafted((draft) => expect(draft).toEqual({ ...picked, aside: false })),
+      effects.ignore("ScheduleFlush")
+    )
+  })
+
+  test("is never held for a question the session does not show", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      noted,
+      effects.none(),
+      model((current) => expect(current.askDrafts).toEqual({}))
+    )
+  })
+
+  test("a turn's end drops drafts no open question holds, and keeps the rest", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED, { kind: "deferrable" }) }),
+      noted,
+      message({ type: "AnsweredAsk", requestId: ASKED, answer: DEFERRED_ANSWER }),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: putOff(ASKED_AGAIN, OTHER_CALL, true) }),
+      effects.ignore(),
+      model((current) => expect(Object.keys(current.askDrafts[SESSION]!).sort()).toEqual([CALL, OTHER_CALL].sort())),
+      ...turnEnds,
+      model((current) => expect(Object.keys(current.askDrafts[SESSION]!)).toEqual([OTHER_CALL]))
+    )
+  })
+
+  test("at a turn's end, the oldest question put off comes back from aside where none shows, as in the terminal", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: putOff(ASKED, CALL, false) }),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: putOff(ASKED_AGAIN, OTHER_CALL, false) }),
+      effects.ignore("ScheduleFlush"),
+      asides({ [CALL]: true, [OTHER_CALL]: true }),
+      ...turnEnds,
+      asides({ [CALL]: false, [OTHER_CALL]: true }),
+      ...turnEnds,
+      asides({ [CALL]: false, [OTHER_CALL]: true })
+    )
+  })
+
+  test("goes when the question is withdrawn", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED, { kind: "deferrable" }) }),
+      noted,
+      message({ type: "RequestResolved", key: SELF, channel: 1, requestId: ASKED }),
+      effects.ignore(),
+      drafted((draft) => expect(draft).toBeUndefined())
+    )
+  })
+
+  test("a stop from the question stops the run and puts its note in the composer, never in an answer", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED, { kind: "deferrable" }) }),
+      noted,
+      message({ type: "StoppedFromAsk", sessionId: SESSION, requestId: ASKED, asker: null }),
+      effects.expect("CancelTurn", { key: SELF, channel: 1, sessionId: SESSION }),
+      effects.expect("ReturnDraft", { sessionId: SESSION, draft: { text: NOTE, attachments: [] } }),
+      effects.expectNo("AnswerAsk"),
+      effects.ignore("ScheduleFlush"),
+      drafted((draft) => expect(draft).toMatchObject({ note: "", noting: false }))
+    )
+  })
+
+  test("a stop from a child's question leaves the session's run going, and still puts the note in the composer", () => {
+    const asked = { ...(deferrable(ASKED, { kind: "deferrable" }) as Extract<Ask, { kind: "question" }>), subagentId: CHILD }
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: asked }),
+      noted,
+      message({ type: "StoppedFromAsk", sessionId: SESSION, requestId: ASKED, asker: CHILD }),
+      effects.expectExact([{ type: "ReturnDraft", sessionId: SESSION, draft: { text: NOTE, attachments: [] } }]),
+      drafted((draft) => expect(draft).toMatchObject({ note: "", noting: false }))
+    )
+  })
+
+  test("a stop from a question with no note only stops the run", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: deferrable(ASKED, { kind: "deferrable" }) }),
+      message({ type: "StoppedFromAsk", sessionId: SESSION, requestId: ASKED, asker: null }),
+      effects.expect("CancelTurn", { sessionId: SESSION }),
+      effects.expectNo("ReturnDraft"),
+      effects.ignore("ScheduleFlush")
+    )
+  })
 })
 
 test("a question is shown the moment it arrives, after everything said before it, without waiting for a frame", () => {

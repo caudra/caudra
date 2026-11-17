@@ -46,6 +46,9 @@ use crate::{elicitation, locked, permissions};
 pub(crate) const CLIENT_QUESTIONS_VIA_PERMISSION: &str = "caudra/questionsViaPermission";
 /// The client `_meta` flag that has a prompt needing a Plan choice refused until it carries one.
 pub(crate) const CLIENT_PLAN_CHOICE: &str = "caudra/planChoice";
+/// The structured client flag that has a session it starts keep the agent's own `question` and
+/// `request_secret` tools, whose questions it answers as `_caudra/question`.
+pub(crate) const CLIENT_NATIVE_QUESTIONS: &str = "caudra/nativeQuestions";
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
@@ -85,6 +88,9 @@ pub(crate) struct ClientProfile {
     /// Whether the structured client announced `caudra/taskQueue`: it reads and changes the
     /// guidance waiting for a session's tasks, and takes back what a task ends without reading.
     pub(crate) task_queue: bool,
+    /// Whether the structured client announced `caudra/nativeQuestions`: a session it starts
+    /// asks the agent's own questions as `_caudra/question`, as a tab's does.
+    pub(crate) native_questions: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -144,6 +150,7 @@ impl ClientProfile {
             terminal_auth: capabilities.auth.terminal,
             plan_choice: flag(CLIENT_PLAN_CHOICE),
             task_queue: structured && flag(CLIENT_TASK_QUEUE),
+            native_questions: structured && flag(CLIENT_NATIVE_QUESTIONS),
         }
     }
 
@@ -154,11 +161,17 @@ impl ClientProfile {
     ///
     /// `request_secret` needs a masked field, which only a form has, so a
     /// client without one gets the refusal a session without a front end does.
+    ///
+    /// A client that answers `_caudra/question` keeps both native tools, so
+    /// its questions can be put off and carry a note as a tab's do.
     pub(crate) fn question_tools(
         &self,
         outbound: &Outbound,
         pending: &PendingState,
     ) -> (Vec<&'static str>, LocalTools) {
+        if self.native_questions {
+            return (Vec::new(), LocalTools::default());
+        }
         let secret = match self.elicits_form {
             true => secret_tool(outbound.clone(), Arc::clone(pending)),
             false => typed_local_tool(ToolEffect::Isolated, |_, _| {
@@ -1474,6 +1487,32 @@ mod tests {
     fn only_a_structured_client_keeps_task_queues(capabilities: Value) -> bool {
         let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
         ClientProfile::from_initialize(&serde_json::from_value(request).unwrap()).task_queue
+    }
+
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_NATIVE_QUESTIONS: true}}) => true ; "a_structured_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_NATIVE_QUESTIONS: true}}) => false ; "a_plain_client_that_announced_it")]
+    #[test_case(json!({"_meta": {STRUCTURED_OUTPUT: 1}}) => false ; "a_structured_client_that_never_did")]
+    fn only_a_structured_client_answers_native_questions(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap()).native_questions
+    }
+
+    /// A flagged client's session keeps the agent's own question tools, and its MCP servers
+    /// still ask through the client's forms.
+    #[test]
+    fn a_flagged_client_keeps_the_agents_own_question_tools() {
+        let client = ClientProfile {
+            elicits_form: true,
+            native_questions: true,
+            ..ClientProfile::default()
+        };
+        let (outbound, pending) = (Outbound::channel().0, PendingState::default());
+
+        let (excluded, tools) = client.question_tools(&outbound, &pending);
+
+        assert!(excluded.is_empty());
+        assert!(tools.is_empty());
+        assert!(client.mcp_elicitors(&outbound, &pending).is_some());
     }
 
     const SECRET_NAME: &str = "GH_TOKEN";

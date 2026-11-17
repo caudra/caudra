@@ -3,12 +3,18 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { AskAnswer } from "@/acp/connection"
-import { askAbout, attend } from "@/chat/attention"
+import { BTW_FEATURE } from "@/acp/btw"
+import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE, DEFERRED_ANSWER, questionReply, type AskedQuestion, type QuestionDelivery } from "@/acp/controls"
+import { ADD_NOTE, ASK_ABOUT, asideText, DEFERRED_QUESTION, DISMISS, LATER, PUT_ASIDE, SHOW_ASIDE, SKIP, STOP_AGENT } from "@/chat/ask-words"
+import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "@/chat/attention"
+import { clarification } from "@/chat/clarify"
 import { SHOWN_LINES } from "@/chat/budget"
 import { askedBy } from "@/chat/attention"
 import { askPosition, AttentionSeat, NEXT_ASK } from "@/chat/attention-seat"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
-import type { Ask, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
+import type { QuestionAsk } from "@/chat/question"
+import type { Ask, ChatSession, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
+import { quietStore, SEAT_SESSION, seated, seatSession } from "@/test/seat"
 import { runAt, sessionOf } from "@/test/transcript"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -34,6 +40,30 @@ const CHILD_SESSION = `parent/${SUBAGENT.id}`
 const STREAMING_SUBAGENT = { ...SUBAGENT, childSessionId: CHILD_SESSION } as Subagent
 const NESTED_CHILD = "grandchild"
 
+const NOTE = "staging only"
+const REGION: AskedQuestion = { question: "Which region?", header: "Region", options: [{ label: "eu", description: "" }], multiple: false, optional: true, default: [] }
+const DEFERRABLE: QuestionDelivery = { kind: "deferrable" }
+
+function docked(): QuestionDelivery {
+  return { kind: "deferred", task_id: "task-1", docked: true }
+}
+
+/** The agent's own question, asked by the call `callId`. */
+function native(requestId: number, delivery?: QuestionDelivery, callId = "call-a"): QuestionAsk {
+  return { kind: "question", requestId, nativeId: `q-${requestId}`, message: "", questions: [REGION], source: null, subagentId: null, callId, ...(delivery && { delivery }) }
+}
+
+function type(field: HTMLTextAreaElement | HTMLInputElement, text: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+function keyed(target: Element, code: string, altKey = false) {
+  act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { code, key: code, altKey, bubbles: true, cancelable: true })))
+}
+
 /** A permission about a call the page never showed, which only its own copy of the call ties to the child `subagentId`. */
 function lateAsk(subagentId: string): Ask {
   return { kind: "permission", requestId: 5, toolCall: { toolCallId: "elsewhere", title: "Run rm", _meta: { caudra: { subagentId } } }, options: [ALLOW, REJECT] }
@@ -55,11 +85,13 @@ function seat(asks: Ask[], items: Transcript["entities"] = {}, subagents: Subage
   document.body.append(composer, container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<AttentionSeat asks={asks} subagents={subagents} items={items} answer={(id, answer) => void answers.push([id, answer])} openChild={(id) => void opened.push(id)} shownChild={shownChild} />))
+  const store = quietStore()
+  store.setState({ sessions: { [SEAT_SESSION]: seatSession(asks) } })
+  act(() => root.render(seated(<AttentionSeat sessionId={SEAT_SESSION} asks={asks} subagents={subagents} items={items} answer={(id, answer) => void answers.push([id, answer])} openChild={(id) => void opened.push(id)} shownChild={shownChild} />, store)))
   const shown = () => container.querySelector<HTMLElement>("[data-shown=true]")!
   const press = (target: Element, key: string) => act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
   const openLink = () => [...container.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent === OPEN_CONVERSATION)
-  return { container, composer, answers, opened, shown, press, openLink }
+  return { container, composer, answers, opened, shown, press, openLink, store }
 }
 
 describe("the attention seat", () => {
@@ -195,5 +227,186 @@ describe("the attention seat", () => {
 
     expect(container.textContent).toContain(askedBy(SUBAGENT.label))
     expect(openLink()).toBeUndefined()
+  })
+})
+
+describe("a key press on an ask", () => {
+  const press = (code: string, change: Partial<KeyboardEventInit> = {}, target: Element = document.createElement("button")) => {
+    const event = new KeyboardEvent("keydown", { code, ...change })
+    Object.defineProperty(event, "target", { value: target })
+    return event
+  }
+  const field = () => document.createElement("input")
+
+  test.each<[string, KeyboardEvent, boolean, boolean, AskAction | null]>([
+    ["Alt+N on a button", press("KeyN", { altKey: true }), true, true, "note"],
+    ["Alt+N in a text field off a Mac", press("KeyN", { altKey: true }, field()), true, false, "note"],
+    ["Option+N in a text field on a Mac, which types a letter", press("KeyN", { altKey: true }, field()), true, true, null],
+    ["Option+S in a text field on a Mac", press("KeyS", { altKey: true }, field()), true, true, null],
+    ["Alt+N outside the seat", press("KeyN", { altKey: true }), false, false, null],
+    ["F4 outside the seat", press("F4"), false, false, "later"],
+    ["F2 outside the seat", press("F2"), false, false, "about"],
+    ["F2 in a text field", press("F2", {}, field()), true, false, "about"],
+    ["a held F4", press("F4", { repeat: true }), false, false, null],
+    ["Shift+F4", press("F4", { shiftKey: true }), false, false, null],
+    ["Alt+N while an input method composes", press("KeyN", { altKey: true, isComposing: true }), true, false, null],
+    ["Esc in a text field", press("Escape", {}, field()), true, false, null],
+  ])("%s", (_name, event, inside, mac, action) => {
+    expect(askAction(event, inside, mac)).toBe(action)
+  })
+})
+
+describe("a question's footer", () => {
+  const button = (root: ParentNode, action: string) => root.querySelector<HTMLElement>(`[data-ask-action="${action}"]`)
+  const stop = (root: ParentNode) => root.querySelector<HTMLElement>('[data-testid="ask-stop"]')
+  const labels = (root: ParentNode) => [...root.querySelectorAll("button")].map((each) => each.textContent)
+
+  test.each<[string, Ask, string[]]>([
+    ["the agent's question it may put off", native(1, DEFERRABLE), ["Answer", LATER, DISMISS, ADD_NOTE]],
+    ["the agent's question it waits on", native(1), ["Answer", DISMISS, ADD_NOTE]],
+    ["a question put off, alone", native(1, docked()), ["Answer", PUT_ASIDE, ADD_NOTE]],
+    ["a server's form", { ...native(1, DEFERRABLE), source: { source: "mcp", server: "shell", message: "Pick" } }, ["Answer", "Decline", DISMISS]],
+    ["a secret", { ...native(1), questions: [{ ...REGION, options: [], answer: { kind: "secret", name: "TOKEN" } }] }, ["Save", "Decline"]],
+    ["an MCP form", form, ["Answer", SKIP, DISMISS]],
+  ])("of %s offers only its own actions", (_name, ask, offered) => {
+    const { shown } = seat([ask])
+
+    expect(labels(shown())).toEqual(offered)
+  })
+
+  test.each<[string, string[], Ask, boolean]>([
+    ["the agent's question where the session takes a side question about it", [BTW_CLARIFY_FEATURE], native(1), true],
+    ["an MCP form where the session takes a side question about it", [BTW_CLARIFY_FEATURE], form, true],
+    ["the agent's question where the session takes none", [BTW_FEATURE], native(1), false],
+    ["a secret", [BTW_CLARIFY_FEATURE], { ...native(1), questions: [{ ...REGION, options: [], answer: { kind: "secret", name: "TOKEN" } }] }, false],
+  ])("%s offers Ask about this: %p", (_name, features, ask, offered) => {
+    const { shown, store } = seat([ask])
+    act(() => store.getState().patchControls(SEAT_SESSION, { features }))
+
+    expect(labels(shown()).includes(ASK_ABOUT)).toBe(offered)
+    expect(shown().querySelector('[data-testid="ask-keys"]')?.textContent?.includes(ASK_KEYS.about.label) ?? false).toBe(offered)
+  })
+
+  test.each<[string, QuestionAsk, string[], string | undefined]>([
+    ["the main agent's question, over the conversation", native(1), [BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE], undefined],
+    ["a subagent's question, over its task", { ...native(1), subagentId: SUBAGENT.id }, [BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE], SUBAGENT.id],
+    ["a subagent's question where the session asks no task", { ...native(1), subagentId: SUBAGENT.id }, [BTW_CLARIFY_FEATURE], undefined],
+  ])("F2 from anywhere on the page opens the side question about %s", (_name, ask, features, taskId) => {
+    const { composer, store } = seat([ask])
+    act(() => {
+      store.getState().patchControls(SEAT_SESSION, { features })
+      store.setState({ activeSessionId: SEAT_SESSION })
+    })
+
+    keyed(composer, "F2")
+
+    expect(store.getState().btwOpen).toBe(SEAT_SESSION)
+    expect(store.getState().btwAbout).toEqual({ requestId: ask.requestId, context: clarification(ask)!, ...(taskId !== undefined && { taskId }) })
+  })
+
+  test("offers Stop agent only while the run goes on", () => {
+    const { shown, store } = seat([native(1)])
+    expect(stop(shown())).toBeNull()
+
+    act(() => store.setState({ sessions: { [SEAT_SESSION]: seatSession([native(1)], [{ type: "turn-started", promptId: "p1" }]) } }))
+
+    expect(stop(shown())?.textContent).toBe(STOP_AGENT)
+  })
+
+  test("a child's question offers Stop agent while that child works, whatever the session's run, and stops that child", () => {
+    const asked = { ...native(1), subagentId: SUBAGENT.id }
+    const stops: [string, RequestId, string | null][] = []
+    const { shown, store } = seat([asked])
+    act(() => store.setState({ stopFromAsk: (...args) => void stops.push(args) }))
+    expect(stop(shown())).toBeNull()
+
+    const working = { ...seatSession([asked]), readiness: "ready", subagents: [{ ...SUBAGENT, state: "working" }] } as ChatSession
+    act(() => store.setState({ sessions: { [SEAT_SESSION]: working } }))
+    act(() => stop(shown())!.click())
+
+    expect(stops).toEqual([[SEAT_SESSION, asked.requestId, SUBAGENT.id]])
+  })
+
+  test("Esc dismisses a server's form only from inside it, never from the seat's own controls, and Skip refuses it", () => {
+    const { container, shown, answers } = seat([form, permission])
+
+    keyed(container.querySelector(`[aria-label="${NEXT_ASK}"]`)!, "Escape")
+    expect(answers).toEqual([])
+    keyed(shown().querySelector("button")!, "Escape")
+    act(() => [...shown().querySelectorAll("button")].find((each) => each.textContent === SKIP)!.click())
+
+    expect(answers).toEqual([
+      [form.requestId, { action: "cancel" }],
+      [form.requestId, { action: "decline" }],
+    ])
+  })
+
+  test("Later puts the question off, and Dismiss sends the note with the dismissal", () => {
+    const { shown, answers } = seat([native(1, DEFERRABLE)])
+
+    act(() => button(shown(), "later")!.click())
+    act(() => button(shown(), "note")!.click())
+    type(shown().querySelector("textarea")!, NOTE)
+    act(() => button(shown(), "dismiss")!.click())
+
+    expect(answers).toEqual([
+      [1, DEFERRED_ANSWER],
+      [1, questionReply(null, NOTE)],
+    ])
+  })
+
+  test("Next steps through the questions put off, and Put aside hides them, picks kept, until shown", () => {
+    const { container, shown } = seat([native(1, docked()), native(2, docked(), "call-b")])
+    const region = () => shown().querySelector<HTMLInputElement>('input[type="radio"]')!
+
+    expect(container.textContent).toContain(DEFERRED_QUESTION)
+    act(() => region().click())
+    act(() => button(shown(), "later")!.click())
+    expect(region().checked).toBe(false)
+    act(() => button(shown(), "later")!.click())
+    expect(region().checked).toBe(true)
+
+    act(() => button(shown(), "dismiss")!.click())
+    expect(container.querySelector('[data-testid="question-card"]')).toBeNull()
+    expect(container.textContent).toContain(asideText(2))
+    act(() => [...container.querySelectorAll("button")].find((each) => each.textContent === SHOW_ASIDE)!.click())
+
+    expect(region().checked).toBe(true)
+  })
+
+  test("a question's Answer in the transcript brings it back from aside", () => {
+    const ask = native(1, docked())
+    const { container, store } = seat([ask])
+    act(() => store.getState().editAsk(SEAT_SESSION, "call-a", { answers: [{ picked: [], typed: "" }], note: "", noting: false, aside: true }))
+    expect(container.querySelector('[data-testid="question-card"]')).toBeNull()
+
+    act(() => attend(ask.requestId))
+
+    expect(container.querySelector('[data-testid="question-card"]')).not.toBeNull()
+  })
+
+  test("F4 puts the question off from anywhere on the page, the rest of the keys only from inside the seat", () => {
+    const { composer, shown, answers, store } = seat([native(1, DEFERRABLE)])
+    act(() => store.setState({ activeSessionId: SEAT_SESSION }))
+
+    keyed(composer, "KeyN", true)
+    keyed(composer, "Escape")
+    expect(shown().querySelector("textarea")).toBeNull()
+    expect(answers).toEqual([])
+
+    keyed(shown().querySelector("button")!, "KeyN", true)
+    const note = shown().querySelector("textarea")!
+    keyed(note, "Escape")
+    expect(shown().querySelector("textarea")).toBeNull()
+    keyed(shown().querySelector('input[type="text"]')!, "Escape")
+    expect(answers).toEqual([])
+
+    keyed(composer, "F4")
+    expect(answers).toEqual([[1, DEFERRED_ANSWER]])
+    keyed(shown().querySelector("button")!, "Escape")
+    expect(answers).toEqual([
+      [1, DEFERRED_ANSWER],
+      [1, questionReply(null)],
+    ])
   })
 })

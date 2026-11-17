@@ -176,8 +176,9 @@ export interface AcpChannel {
   control: (sessionId: string, method: string, params: Record<string, unknown>) => Promise<unknown>
   /** Cancels run `runId`, or the current run without one. */
   cancelRun: (sessionId: string, runId: number | null) => Promise<CancelOutcome | null>
-  /** Asks a side question about the conversation, or about task `taskId`. */
-  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string) => Promise<BtwAsked>
+  /** Asks a side question about the conversation, about task `taskId`, or
+   * about the question form `clarify` describes. */
+  btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string, clarify?: string) => Promise<BtwAsked>
   btwCancel: (sessionId: string, runId?: number) => Promise<boolean>
   composeChangeRequest: (request: ComposeRequest, signal: AbortSignal) => Promise<{ title: string; body: string }>
   sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
@@ -328,6 +329,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
           source: question.source ?? null,
           subagentId: subagentId ?? null,
           replaced: isReplaced(_meta),
+          ...(question.call_id === undefined ? {} : { callId: question.call_id }),
+          ...(question.delivery === undefined ? {} : { delivery: question.delivery }),
         },
         signal
       )
@@ -412,8 +415,16 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     control: (sessionId, method, params) => agent.request(method, { sessionId, ...params }),
     cancelRun: async (sessionId, runId) =>
       cancelOutcome(await agent.request(SESSION_CANCEL, { sessionId, ...(runId === null ? {} : { _meta: { caudra: { runId } } }) })),
-    btwAsk: async (sessionId, question, newThread, taskId) =>
-      btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}), ...(taskId === undefined ? {} : { taskId }) })),
+    btwAsk: async (sessionId, question, newThread, taskId, clarify) =>
+      btwAskedSchema.parse(
+        await agent.request(BTW_ASK, {
+          sessionId,
+          question,
+          ...(newThread ? { newThread } : {}),
+          ...(taskId === undefined ? {} : { taskId }),
+          ...(clarify === undefined ? {} : { clarify: { context: clarify } }),
+        }),
+      ),
     btwCancel: async (sessionId, runId) =>
       btwCancelledSchema.parse(await agent.request(BTW_CANCEL, { sessionId, ...(runId === undefined ? {} : { runId }) })).cancelled,
     composeChangeRequest: async (request, signal) => z.object({ title: z.string(), body: z.string() }).parse(await agent.request("_caudra/changeRequest/compose", request, { cancellationSignal: signal })),

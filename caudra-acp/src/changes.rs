@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
+use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId, ToolKind};
 #[cfg(not(test))]
 use caudra_agent::diff::diff;
 #[cfg(test)]
@@ -24,6 +24,8 @@ use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::{BatchToolStatus, ToolOutput};
 use caudra_providers::{HistoryItem, HistoryItemKind, UserOrigin};
 use caudra_storage::id::MessageId;
+use caudra_storage::tool_calls::ToolCallRecord;
+use caudra_storage::tool_ledger::ToolOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
@@ -33,6 +35,7 @@ use crate::errors::{invalid_params, invalid_target, parse_params};
 use crate::outbound::Caller;
 use crate::restore::read_history_from;
 use crate::server::Server;
+use crate::translate::tool_kind;
 
 pub(crate) const SESSION_CHANGES: &str = "_caudra/session/changes";
 pub(crate) const SESSION_CHANGES_DIFF: &str = "_caudra/session/changes/diff";
@@ -103,6 +106,14 @@ struct TurnChanges {
     omitted_files: usize,
     /// A call ran in this turn that may have written files it never named.
     may_miss_edits: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unreported_by: Option<Vec<UnreportedTool>>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct UnreportedTool {
+    tool: String,
+    count: usize,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -151,6 +162,13 @@ struct Edit<'a> {
     body: Body<'a>,
 }
 
+#[derive(Default)]
+struct TurnEdits<'a> {
+    edits: Vec<Edit<'a>>,
+    may_miss_edits: bool,
+    unreported_by: Vec<UnreportedTool>,
+}
+
 enum Body<'a> {
     Texts { before: &'a str, after: &'a str },
     Written(&'a [String]),
@@ -167,11 +185,14 @@ struct Call<'a> {
     id: &'a str,
     name: &'a str,
     input: &'a Value,
+    refused: bool,
+    is_error: bool,
 }
 
 /// What a session stored, read for its turns' changes.
 struct Transcript<'a> {
     outputs: &'a HashMap<String, Arc<ToolOutput>>,
+    records: &'a HashMap<String, ToolCallRecord>,
     registry: &'a ToolRegistry,
     cwd: &'a Path,
 }
@@ -180,6 +201,18 @@ struct Transcript<'a> {
 /// message id a client saw it with. A reminder or notice injected mid-turn
 /// opens none. Calls before the first belong to none.
 fn turns(items: &[HistoryItem]) -> Vec<Turn<'_>> {
+    let results: HashMap<_, _> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::ToolResult {
+                call_id,
+                refused_calls,
+                is_error,
+                ..
+            } => Some((call_id.as_str(), (refused_calls.as_slice(), *is_error))),
+            _ => None,
+        })
+        .collect();
     let mut turns: Vec<Turn<'_>> = Vec::new();
     for item in items {
         match &item.kind {
@@ -206,6 +239,13 @@ fn turns(items: &[HistoryItem]) -> Vec<Turn<'_>> {
                         id: call_id,
                         name,
                         input,
+                        // [0] means the plain call itself was refused, or a batch's first child.
+                        refused: results
+                            .get(call_id.as_str())
+                            .is_some_and(|(calls, _)| *calls == [0]),
+                        is_error: results
+                            .get(call_id.as_str())
+                            .is_some_and(|(_, is_error)| *is_error),
                     });
                 }
             }
@@ -237,14 +277,39 @@ impl<'a> Transcript<'a> {
 
     /// The edits `turn`'s calls reported, in order, and whether one of its
     /// calls may have written without reporting it.
-    fn edits(&self, turn: &Turn<'_>) -> (Vec<Edit<'a>>, bool) {
-        let mut edits = Vec::new();
-        let mut may_miss = false;
+    fn edits(&self, turn: &Turn<'_>) -> TurnEdits<'a> {
+        let mut found = TurnEdits::default();
         for call in &turn.calls {
             let output = self.outputs.get(call.id).map(Arc::as_ref);
-            may_miss |= self.scan(self.effect(call), output, &mut edits);
+            let outcome = self.records.get(call.id).and_then(|record| record.outcome);
+            let batch =
+                matches!(output, Some(ToolOutput::Batch { entries, .. }) if !entries.is_empty());
+            let failed_edit =
+                call.is_error && tool_kind(self.registry, call.name) == ToolKind::Edit;
+            // Cancellation records do not distinguish a stopped run from an
+            // approval prompt cancelled before it ran. A batch retains its
+            // finished children even when the parent was cancelled.
+            let counted = batch
+                || (!failed_edit
+                    && !call.refused
+                    && !matches!(
+                        outcome,
+                        Some(
+                            ToolOutcome::Denied
+                                | ToolOutcome::Cancelled
+                                | ToolOutcome::InvalidInput
+                                | ToolOutcome::NotFound
+                        )
+                    ));
+            found.may_miss_edits |= self.scan(
+                call.name,
+                self.effect(call),
+                output,
+                &mut found.edits,
+                counted.then_some(&mut found.unreported_by),
+            );
         }
-        (edits, may_miss)
+        found
     }
 
     /// Adds what `output` reports to `edits`; true when a call of `effect`
@@ -252,9 +317,11 @@ impl<'a> Transcript<'a> {
     /// and a patch that says it did not land made none.
     fn scan(
         &self,
+        tool: &str,
         effect: ToolEffect,
         output: Option<&'a ToolOutput>,
         edits: &mut Vec<Edit<'a>>,
+        mut unreported: Option<&mut Vec<UnreportedTool>>,
     ) -> bool {
         if let Some(ToolOutput::Batch { entries, .. }) = output
             && !entries.is_empty()
@@ -264,7 +331,13 @@ impl<'a> Transcript<'a> {
                 .iter()
                 .filter(|entry| entry.status == BatchToolStatus::Success)
             {
-                may_miss |= self.scan(entry.effect, entry.output.as_ref(), edits);
+                may_miss |= self.scan(
+                    &entry.tool,
+                    entry.effect,
+                    entry.output.as_ref(),
+                    edits,
+                    unreported.as_deref_mut(),
+                );
             }
             return may_miss;
         }
@@ -279,7 +352,20 @@ impl<'a> Transcript<'a> {
         if let Some(output) = output {
             self.reported(output, edits);
         }
-        edits.len() == before && may_write(effect)
+        let may_miss = edits.len() == before && may_write(effect);
+        if may_miss
+            && output.is_some()
+            && let Some(unreported) = unreported
+        {
+            match unreported.iter_mut().find(|entry| entry.tool == tool) {
+                Some(entry) => entry.count += 1,
+                None => unreported.push(UnreportedTool {
+                    tool: tool.to_owned(),
+                    count: 1,
+                }),
+            }
+        }
+        may_miss
     }
 
     fn reported(&self, output: &'a ToolOutput, edits: &mut Vec<Edit<'a>>) {
@@ -329,7 +415,11 @@ impl<'a> Transcript<'a> {
     }
 
     fn changes(&self, turn: &Turn<'_>) -> TurnChanges {
-        let (edits, may_miss_edits) = self.edits(turn);
+        let TurnEdits {
+            edits,
+            may_miss_edits,
+            unreported_by,
+        } = self.edits(turn);
         let mut files: Vec<FileChange> = Vec::new();
         for edit in edits {
             match files.iter_mut().find(|file| file.path == edit.path) {
@@ -353,6 +443,7 @@ impl<'a> Transcript<'a> {
             files,
             omitted_files,
             may_miss_edits,
+            unreported_by: may_miss_edits.then_some(unreported_by),
         }
     }
 
@@ -383,8 +474,12 @@ impl<'a> Transcript<'a> {
     }
 
     fn diff(&self, turn: &Turn<'_>, path: &str) -> Option<FileDiff> {
-        let (edits, _) = self.edits(turn);
-        let edits: Vec<Edit<'_>> = edits.into_iter().filter(|edit| edit.path == path).collect();
+        let edits: Vec<Edit<'_>> = self
+            .edits(turn)
+            .edits
+            .into_iter()
+            .filter(|edit| edit.path == path)
+            .collect();
         let kind = edits.iter().map(|edit| edit.kind).reduce(merged)?;
         let mut left = MAX_DIFF_BYTES;
         let shown = edits
@@ -592,6 +687,7 @@ impl Server {
                 let stored = read_history_from(&storage, session)?;
                 let transcript = Transcript {
                     outputs: &stored.outputs,
+                    records: &stored.records,
                     registry: &registry,
                     cwd: &cwd,
                 };
@@ -606,9 +702,12 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use caudra_agent::tools::ToolAudience;
     use caudra_agent::tools::test_support::NamedMock;
     use caudra_providers::{ContentBlock, Message, Role};
+    use caudra_workcell::register_presentation;
     use serde_json::json;
     use test_case::test_case;
 
@@ -621,8 +720,17 @@ mod tests {
     const REMOVED: &str = "src/old.rs";
     const SHELL: &str = "shell";
     const EDIT: &str = "file_edit";
+    const WRITE: &str = "file_write";
+    const PATCH: &str = "file_apply_patch";
     const READ: &str = "file_read";
     const BATCH: &str = "batch";
+    const CODE: &str = "code";
+    const TASK: &str = "task";
+    const MCP: &str = "server.update";
+    const RESULT: &str = "done";
+    const CALL_ID: &str = "call";
+    const UNREPORTED_BY: &str = "unreportedBy";
+    static EMPTY_RECORDS: LazyLock<HashMap<String, ToolCallRecord>> = LazyLock::new(HashMap::new);
     const DELETION: &str = "--- a/src/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
     const SHOWN: &str = "an edit within the bound must be shown";
     const BOUNDED: &str = "an edit past the reply's bound must be left out, and the rest shown";
@@ -635,11 +743,11 @@ mod tests {
 
     fn registry() -> ToolRegistry {
         let registry = ToolRegistry::new();
+        register_presentation(&registry).unwrap();
         for (name, effect) in [
-            (READ, ToolEffect::ReadOnly),
-            (EDIT, ToolEffect::Mutating),
-            (SHELL, ToolEffect::Mutating),
             (BATCH, ToolEffect::Orchestrator),
+            (CODE, ToolEffect::Orchestrator),
+            (TASK, ToolEffect::Orchestrator),
         ] {
             registry
                 .register_audited(
@@ -702,6 +810,7 @@ mod tests {
         ]);
         let outputs = HashMap::from([
             ("e1".into(), Arc::new(edit("a\nb\n", "a\nc\n"))),
+            ("s1".into(), Arc::new(ToolOutput::Plain(RESULT.into()))),
             ("b1".into(), Arc::new(batch())),
         ]);
         (items, outputs)
@@ -713,6 +822,7 @@ mod tests {
     ) -> Transcript<'a> {
         Transcript {
             outputs,
+            records: &EMPTY_RECORDS,
             registry,
             cwd: Path::new(CWD),
         }
@@ -725,6 +835,212 @@ mod tests {
             additions,
             deletions,
         }
+    }
+
+    #[test_case(SHELL, true, None, false, false, 1 ; "shell_with_output")]
+    #[test_case(SHELL, false, None, false, false, 0 ; "absent_output")]
+    #[test_case(SHELL, true, Some(ToolOutcome::Denied), false, true, 0 ; "denied_record")]
+    #[test_case(SHELL, true, None, true, true, 0 ; "denied_history")]
+    #[test_case(SHELL, true, Some(ToolOutcome::Cancelled), false, true, 0 ; "cancelled_before_running")]
+    #[test_case(SHELL, true, Some(ToolOutcome::InvalidInput), false, true, 0 ; "invalid_input")]
+    #[test_case(SHELL, true, Some(ToolOutcome::Timeout), false, true, 1 ; "timed_out_with_output")]
+    #[test_case(READ, true, None, false, false, 0 ; "read_only_tool")]
+    #[test_case(CODE, true, None, false, false, 1 ; "code")]
+    #[test_case(TASK, true, None, false, false, 1 ; "task")]
+    #[test_case(MCP, true, None, false, false, 1 ; "unclassified_mcp")]
+    #[test_case(EDIT, true, None, false, true, 0 ; "failed_edit")]
+    #[test_case(WRITE, true, None, false, true, 0 ; "failed_write")]
+    #[test_case(PATCH, true, None, false, true, 0 ; "failed_patch")]
+    #[test_case(SHELL, true, Some(ToolOutcome::Other), false, true, 1 ; "errored_shell")]
+    #[test_case(TASK, true, Some(ToolOutcome::Other), false, true, 1 ; "errored_task")]
+    #[test_case(CODE, true, Some(ToolOutcome::Other), false, true, 1 ; "errored_code")]
+    fn unreported_counts_only_calls_with_results(
+        tool: &str,
+        has_output: bool,
+        outcome: Option<ToolOutcome>,
+        refused: bool,
+        is_error: bool,
+        count: usize,
+    ) {
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL_ID.into(),
+                content: RESULT.into(),
+                is_error,
+                output_ref: None,
+            }],
+            refused_tool_calls: if refused {
+                [(CALL_ID.into(), vec![0])].into()
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        };
+        let items = history_items(&[
+            Message::user(RESULT.into()),
+            calls(&[(CALL_ID, tool)]),
+            result,
+        ]);
+        let outputs = if has_output {
+            HashMap::from([(CALL_ID.into(), Arc::new(ToolOutput::Plain(RESULT.into())))])
+        } else {
+            HashMap::new()
+        };
+        let records = HashMap::from([(
+            CALL_ID.into(),
+            ToolCallRecord {
+                outcome,
+                ..Default::default()
+            },
+        )]);
+        let registry = registry();
+        let transcript = Transcript {
+            records: &records,
+            ..transcript(&outputs, &registry)
+        };
+
+        let changes = transcript.changes(&turns(&items)[0]);
+
+        let expected = if count == 0 {
+            Vec::new()
+        } else {
+            vec![UnreportedTool {
+                tool: tool.into(),
+                count,
+            }]
+        };
+        assert_eq!(
+            changes.unreported_by.as_deref().unwrap_or_default(),
+            expected
+        );
+        assert_eq!(
+            json!(changes).get(UNREPORTED_BY),
+            changes.may_miss_edits.then(|| json!(expected)).as_ref()
+        );
+    }
+
+    #[test_case(ToolEffect::ReadOnly, BatchToolStatus::Success, true, 0 ; "read_only_shell")]
+    #[test_case(ToolEffect::Mutating, BatchToolStatus::Success, true, 2 ; "shell_commands")]
+    #[test_case(ToolEffect::Unknown, BatchToolStatus::Success, true, 2 ; "legacy_shell_effect")]
+    #[test_case(ToolEffect::Mutating, BatchToolStatus::Error, true, 0 ; "failed_or_cancelled_child")]
+    #[test_case(ToolEffect::Mutating, BatchToolStatus::Pending, false, 0 ; "pending_child")]
+    #[test_case(ToolEffect::Mutating, BatchToolStatus::Success, false, 0 ; "missing_child_output")]
+    fn batch_counts_children_by_their_stored_effect(
+        effect: ToolEffect,
+        status: BatchToolStatus,
+        has_output: bool,
+        count: usize,
+    ) {
+        let output = has_output.then(|| ToolOutput::Plain(RESULT.into()));
+        let entry = json!({ "tool": SHELL, "summary": RESULT, "effect": effect, "status": status, "output": output });
+        let batch = serde_json::from_value(
+            json!({ "Batch": { "entries": [entry, entry], "text": RESULT } }),
+        )
+        .unwrap();
+        let outputs = HashMap::from([(CALL_ID.into(), Arc::new(batch))]);
+        let items = history_items(&[Message::user(RESULT.into()), calls(&[(CALL_ID, BATCH)])]);
+        let registry = registry();
+
+        let changes = transcript(&outputs, &registry).changes(&turns(&items)[0]);
+
+        let expected = if count == 0 {
+            Vec::new()
+        } else {
+            vec![UnreportedTool {
+                tool: SHELL.into(),
+                count,
+            }]
+        };
+        assert_eq!(
+            changes.unreported_by.as_deref().unwrap_or_default(),
+            expected
+        );
+    }
+
+    #[test_case(ToolOutput::Batch { entries: Vec::new(), text: RESULT.into() }, BATCH, 1 ; "legacy_batch")]
+    #[test_case(edit("a\n", "b\n"), EDIT, 0 ; "reported_edit")]
+    #[test_case(batch(), BATCH, 0 ; "reported_batch_edits")]
+    fn reported_edits_are_not_counted_as_unreported(output: ToolOutput, tool: &str, count: usize) {
+        let outputs = HashMap::from([(CALL_ID.into(), Arc::new(output))]);
+        let items = history_items(&[Message::user(RESULT.into()), calls(&[(CALL_ID, tool)])]);
+        let registry = registry();
+
+        let changes = transcript(&outputs, &registry).changes(&turns(&items)[0]);
+
+        assert_eq!(
+            changes
+                .unreported_by
+                .iter()
+                .flatten()
+                .map(|entry| entry.count)
+                .sum::<usize>(),
+            count
+        );
+    }
+
+    #[test_case(None ; "finished_batch")]
+    #[test_case(Some(ToolOutcome::Cancelled) ; "cancelled_batch_keeps_finished_children")]
+    fn a_batch_counts_its_finished_children_regardless_of_parent_outcome(
+        outcome: Option<ToolOutcome>,
+    ) {
+        let output = ToolOutput::Plain(RESULT.into());
+        let batch = serde_json::from_value(json!({"Batch": {"text": RESULT, "entries": [
+            {"tool": SHELL, "summary": RESULT, "effect": ToolEffect::Mutating, "status": "Success", "output": output},
+            {"tool": SHELL, "summary": RESULT, "effect": ToolEffect::Mutating, "status": "Error", "output": output},
+            {"tool": EDIT, "summary": RESULT, "effect": ToolEffect::Mutating, "status": "Success", "output": edit("a\n", "b\n")}
+        ]}})).unwrap();
+        let outputs = HashMap::from([(CALL_ID.into(), Arc::new(batch))]);
+        let records = HashMap::from([(
+            CALL_ID.into(),
+            ToolCallRecord {
+                outcome,
+                ..Default::default()
+            },
+        )]);
+        let items = history_items(&[Message::user(RESULT.into()), calls(&[(CALL_ID, BATCH)])]);
+        let registry = registry();
+        let transcript = Transcript {
+            records: &records,
+            ..transcript(&outputs, &registry)
+        };
+
+        let changes = transcript.changes(&turns(&items)[0]);
+
+        assert_eq!(
+            changes.unreported_by,
+            Some(vec![UnreportedTool {
+                tool: SHELL.into(),
+                count: 1
+            }])
+        );
+        assert_eq!(changes.files, [change(EDITED, Kind::Modified, 1, 1)]);
+    }
+
+    #[test_case([(CALL_ID, SHELL), ("task", TASK), ("second_shell", SHELL)] ; "first_seen_order")]
+    fn unreported_calls_group_by_tool_in_first_seen_order(called: [(&str, &str); 3]) {
+        let items = history_items(&[Message::user(RESULT.into()), calls(&called)]);
+        let outputs = called
+            .iter()
+            .map(|(id, _)| ((*id).into(), Arc::new(ToolOutput::Plain(RESULT.into()))))
+            .collect();
+        let registry = registry();
+
+        let changes = transcript(&outputs, &registry).changes(&turns(&items)[0]);
+
+        assert_eq!(
+            changes.unreported_by,
+            Some(vec![
+                UnreportedTool {
+                    tool: SHELL.into(),
+                    count: 2
+                },
+                UnreportedTool {
+                    tool: TASK.into(),
+                    count: 1
+                },
+            ])
+        );
     }
 
     #[test]

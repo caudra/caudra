@@ -3,8 +3,10 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { modeInForce, omittedCount } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
+import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
+import { isDeferred } from "@/chat/question"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
@@ -81,25 +83,20 @@ export function itemsOf(transcript: Pick<Transcript, "entities" | "turns">): Cha
   return transcriptKeys(transcript.turns).map((key) => transcript.entities[key])
 }
 
-/** The session as it was before the prompt `key` and all that followed it. */
+/** The session as it was before the prompt `key` and all that followed it.
+ * A Vendor child's calls belong to no turn, so they stay. */
 export function sessionBefore(session: ChatSession, key: string): ChatSession | null {
   const turns = turnsBefore(session.turns, key)
   if (turns === null) return null
   const entities: Record<string, ChatItem> = {}
-  const children: Record<string, string[]> = {}
-  const openCalls: string[] = []
   let totals = NO_USAGE
   for (const id of turns.order) {
     totals = addUsage(totals, turnUsage(turns.byId[id]))
-    for (const kept of turnKeys(turns.byId[id])) {
-      const item = session.entities[kept]
-      entities[kept] = item
-      if (item.type !== "tool") continue
-      if (item.call.subagentId !== null) (children[item.call.subagentId] ??= []).push(kept)
-      if (isOpen(item.call.execution)) openCalls.push(kept)
-    }
+    for (const kept of turnKeys(turns.byId[id])) entities[kept] = session.entities[kept]
   }
-  return { ...session, entities, turns, children, openCalls, totals, revision: session.revision + 1 }
+  for (const calls of Object.values(session.children)) for (const call of calls) entities[call] = session.entities[call]
+  const openCalls = session.openCalls.filter((key) => key in entities)
+  return { ...session, entities, turns, openCalls, totals, revision: session.revision + 1 }
 }
 
 /** The session without the prompt `key` this page showed for `promptId`,
@@ -232,9 +229,11 @@ function structured(draft: Draft, notification: StructuredNotification) {
       draft.session.totals = addUsage(draft.session.totals, delta)
       return
     }
-    case "thinkingDuration":
-      for (const item of thoughtsOf(draft, event.messageId)) put(draft, { ...item, durationMs: event.durationMs })
+    case "thinkingDuration": {
+      const ended = thoughtsOf(draft, event.messageId).at(-1)
+      if (ended !== undefined) put(draft, { ...ended, durationMs: event.durationMs })
       return
+    }
     case "compacting":
     case "compaction_done":
       put(draft, { type: "compaction", key: `compaction:${turnKey}`, complete: event.type === "compaction_done" })
@@ -342,7 +341,6 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
         }
         case "plan":
           session.plan = update.entries
-          put(draft, { type: "plan", key: `plan:${session.turn?.promptId ?? "session"}`, entries: update.entries })
           return
         case "config_option_update":
           session.configOptions = update.configOptions
@@ -399,9 +397,9 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.turn = null
       for (const ask of session.asks) {
         const item = draft.entities[`ask:${ask.requestId}`]
-        if (item?.type === "ask") put(draft, { ...item, settled: true })
+        if (item?.type === "ask" && !isDeferred(ask)) put(draft, { ...item, settled: true })
       }
-      session.asks = []
+      session.asks = session.asks.filter(isDeferred)
       const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
       unsettle(draft, (subagentId) => subagentId === null || !working.has(subagentId))
       if (event.error !== null) notice(draft, event.error, "error")
@@ -455,7 +453,11 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.subagents = known
         ? session.subagents.map((existing) => (existing === known ? row : existing))
         : [...session.subagents, row]
-      if (row.childSessionId === undefined) put(draft, { type: "subagent", key: `subagent:${row.id}`, subagent: row })
+      if (row.childSessionId === undefined) {
+        const key = vendorCardKey(row.id)
+        const card = draft.entities[key]
+        put(draft, card?.type === "subagent" ? { ...card, subagent: row } : { type: "subagent", key, subagent: row })
+      }
       if (row.state !== "working") {
         unsettle(draft, (subagentId) => subagentId === row.id)
       }

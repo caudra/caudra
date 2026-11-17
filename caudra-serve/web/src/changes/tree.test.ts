@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { FileChange } from "@/acp/changes"
-import { changeTotals, changeTree, type ChangeNode } from "@/changes/tree"
+import { changeTotals, changeTree, unreportedEditsExplanation, type ChangeNode } from "@/changes/tree"
 
 const change = (path: string, additions = 1, deletions = 0): FileChange => ({
   path,
@@ -15,6 +15,20 @@ function shape(nodes: ChangeNode[]): unknown[] {
     node.kind === "file" ? node.name : { [node.name]: shape(node.children) }
   )
 }
+
+test.each([
+  ["shell", "shell command", "shell commands"],
+  ["task", "subagent", "subagents"],
+  ["code", "code snippet", "code snippets"],
+  ["workflow", "workflow call", "workflow calls"],
+  ["memory", "memory operation", "memory operations"],
+  ["plan", "plan operation", "plan operations"],
+  ["batch", "batch", "batches"],
+  ["server.update", "call to the server.update tool", "calls to the server.update tool"]
+])("unreported %s calls have plain singular and plural labels", (tool, singular, plural) => {
+  expect(unreportedEditsExplanation([{ tool, count: 1 }])).toContain(`1 ${singular} ran this turn`)
+  expect(unreportedEditsExplanation([{ tool, count: 2 }])).toContain(`2 ${plural} ran this turn`)
+})
 
 describe("changed file tree", () => {
   test.each<[string, string[], unknown[]]>([

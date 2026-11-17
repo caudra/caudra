@@ -6,7 +6,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Markdown } from "@/chat/markdown"
 import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { mathDelimiters } from "@/chat/math-syntax"
-import { LIVE_REASONING, thinkingTitle, Thinking } from "@/chat/thinking"
+import { thoughtHeader } from "@/chat/reasoning-summary"
+import { LIVE_REASONING, Thinking } from "@/chat/thinking"
 import { FOLLOWING, PAUSED, RESUME } from "@/chat/tools/window"
 import { TranscriptContext, fixedTranscript } from "@/chat/transcript"
 import { sessionOf } from "@/test/transcript"
@@ -106,20 +107,9 @@ describe("safe streaming boundaries", () => {
 })
 
 describe("thinking summary", () => {
-  test.each([
-    ["Partial sentence", true, ""],
-    ["First sentence. More", true, "First sentence."],
-    ["# First heading\nReason\n## New hea", true, "First heading"],
-    ["# First heading\nReason\n## New heading\n", true, "New heading"],
-    ["**Checking the race**\nMore", true, "Checking the race"],
-    ["**Checking the race**", true, ""],
-    ["**Checking the race**", false, "Checking the race"],
-    ["# Heading with `code`\n", true, "Heading with code"],
-  ])("%s (live %s)", (text, live, title) => expect(thinkingTitle(text, live)).toBe(title))
-
   test("settled reasoning is collapsed with the server's duration", () => {
-    const markup = renderToStaticMarkup(<Thinking item={{ type: "message", key: "thought", role: "thought", text: "# Cancellation boundaries\nDetails", durationMs: 3200 }} />)
-    expect(markup).toContain("Thought about Cancellation boundaries")
+    const markup = renderToStaticMarkup(<Thinking item={{ type: "message", key: "thought", role: "thought", text: "**Cancellation boundaries**\n\nDetails", durationMs: 3200 }} />)
+    expect(markup).toContain(thoughtHeader("Cancellation boundaries", false))
     expect(markup).toContain("3.2s")
     expect(markup).toContain('aria-expanded="false"')
     expect(markup).not.toContain("Details")

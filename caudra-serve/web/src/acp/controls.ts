@@ -25,6 +25,7 @@ export const QUEUE_REPLACE_FEATURE = "queue/replace"
 export const QUEUE_CONTENT_FEATURE = "queue/content"
 export const BTW_TASKS_FEATURE = "btw/tasks"
 export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
+export const BTW_CLARIFY_FEATURE = "btw/clarify"
 /** Listed only to a client that announced `caudra/taskQueue`, so never an initialize feature. */
 export const TASK_QUEUE_FEATURE = "task/queue"
 
@@ -71,6 +72,7 @@ export const TUI_CONTROLLER = "TUI"
 export const QUESTION_DISMISSED_REPLY = "dismissed"
 export const QUESTION_DECLINED_REPLY = "declined"
 export const QUESTION_ACCEPTED_REPLY = "accepted"
+export const QUESTION_DEFERRED_REPLY = "deferred"
 const SECRET_REPLY_KEY = "request_secret"
 
 type Json = Record<string, unknown>
@@ -348,18 +350,29 @@ const questionSourceSchema = z.looseObject({
   message: z.string(),
   url: z.string().optional(),
 })
+/** Whether the agent waits for a form: always, unless the user puts it off
+ * (`deferrable`), or not at all because it was put off (`deferred`), where
+ * `docked` says whether it shows at once. Absent means blocking. */
+const questionDeliverySchema = z.discriminatedUnion("kind", [
+  z.looseObject({ kind: z.literal("blocking") }),
+  z.looseObject({ kind: z.literal("deferrable") }),
+  z.looseObject({ kind: z.literal("deferred"), task_id: z.string(), docked: z.boolean() }),
+])
 export const nativeQuestionSchema = z.object({
   sessionId: z.string(),
   question: z.looseObject({
     request_id: z.string().default(""),
     questions: z.array(askedQuestionSchema),
     source: questionSourceSchema.optional(),
+    call_id: z.string().optional().catch(undefined),
+    delivery: questionDeliverySchema.optional().catch(undefined),
   }),
   subagentId: z.string().nullable().optional(),
   _meta: z.unknown().optional(),
 })
 export type AskedQuestion = z.infer<typeof askedQuestionSchema>
 export type QuestionSource = z.infer<typeof questionSourceSchema>
+export type QuestionDelivery = z.infer<typeof questionDeliverySchema>
 export type NativeAnswer = { reply: string }
 
 const answererSchema = z.union([
@@ -389,10 +402,17 @@ export function answeredText(by: Answerer | null, what: "question" | "permission
   return `${subject} answered from ${by.controller.label}.`
 }
 
-/** The reply to a question form: one label list per question, or the dismissal. */
-export function questionReply(answers: string[][] | null): NativeAnswer {
+/** The reply to a question form, as `QuestionReply::encode` in
+ * caudra-agent/src/types.rs writes it: one label list per question, or the
+ * dismissal, and with a note both go in one `{ answers, note }` object. */
+export function questionReply(answers: string[][] | null, note = ""): NativeAnswer {
+  const noted = note.trim()
+  if (noted !== "") return { reply: JSON.stringify({ answers, note: noted }) }
   return { reply: answers === null ? QUESTION_DISMISSED_REPLY : JSON.stringify(answers) }
 }
+
+/** The reply that puts a form off: the agent carries on, and the form comes back deferred. */
+export const DEFERRED_ANSWER: NativeAnswer = { reply: QUESTION_DEFERRED_REPLY }
 
 /** The reply to a masked field: its value for the vault, or the decline. */
 export function secretReply(value: string | null, everySession: boolean): NativeAnswer {

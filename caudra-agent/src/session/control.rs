@@ -623,10 +623,12 @@ pub enum AsidePrompt {
     /// A catch-up, as [`AsideAsk::catch_up`] asks it, which needs a prompt in
     /// the conversation to catch up on.
     CatchUp(AsideAsk),
-    /// A question about the question form waiting on an answer, asked in a
-    /// thread of its own with `context`, the form as it stands. Only a front
-    /// end that shows the form asks one: the session's own, or a native
-    /// client across a link, which mirrors it.
+    /// A question about the question form waiting on an answer, with
+    /// `context`, the form as it stands. It continues the clarifying thread
+    /// its conversation keeps apart from the plain one, and never starts a new
+    /// one. Only a front end that shows the form asks one: the session's own,
+    /// a native client across a link, or an ACP client shown the form as
+    /// `_caudra/question`.
     Clarify {
         ask: AsideAsk,
         context: String,

@@ -1,6 +1,10 @@
 :root {
   --tool-warning: oklch(0.53 0.12 70);
   --tool-attention: oklch(0.52 0.15 55);
+  /* Where a row's rail runs: under its chevron, or its state icon where it has none. */
+  --rail-indent: 0.8125rem;
+  /* Where what a row opens to starts: under its state icon. */
+  --body-indent: 1.75rem;
 }
 .dark {
   --tool-warning: oklch(0.82 0.13 80);
@@ -123,7 +127,7 @@
   padding: 0 0.375rem;
   border-radius: 9999px;
   background: var(--muted);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   line-height: 1.125rem;
   color: var(--muted-foreground);
 }
@@ -190,14 +194,12 @@
   color: var(--tool-attention);
 }
 
-.tool[data-tier="card"],
-.tool[data-tier="window"] {
+.tool:is([data-frame="card"], [data-frame="window"]) {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--card);
 }
-.tool[data-tier="card"] > .tool-header,
-.tool[data-tier="window"] > .tool-header {
+.tool:is([data-frame="card"], [data-frame="window"]) > .tool-header {
   padding: 0.125rem;
 }
 .tool-body {
@@ -207,7 +209,7 @@
   gap: 0.5rem;
   padding: 0.25rem 0.5rem 0.5rem 2.75rem;
 }
-.tool:is([data-tier="card"], [data-tier="window"]) > .tool-body {
+.tool:is([data-frame="card"], [data-frame="window"]) > .tool-body {
   padding: 0.5rem 0.75rem 0.75rem;
   border-top: 1px solid var(--border);
 }
@@ -259,7 +261,7 @@
   overflow-wrap: anywhere;
 }
 .tool-caption {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 500;
   color: var(--muted-foreground);
 }
@@ -297,7 +299,7 @@
   gap: 0.5rem;
 }
 .tool-change-state {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 500;
   font-style: italic;
   color: var(--muted-foreground);
@@ -333,6 +335,9 @@
   color: var(--foreground);
 }
 
+/* Only a row on the timeline draws a box. A row under another one hangs on
+ * its parent's one rail, and what it opens to sits on a tint, aligned under
+ * its state icon. A level inside a tint draws no tint of its own. */
 .tool-nested {
   display: flex;
   min-width: 0;
@@ -341,8 +346,66 @@
   padding-left: 0.5rem;
   border-left: 1px solid var(--border);
 }
-.tool[data-nested] > .tool-body {
-  padding-left: 1.5rem;
+.tool[data-nested] > .tool-body,
+.tool-details-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0.125rem 0 0.25rem var(--body-indent);
+  padding: 0.5rem;
+  border-radius: var(--radius-md);
+  background: color-mix(in oklab, var(--muted) 30%, transparent);
+}
+:is(.tool[data-nested] > .tool-body, .tool-details-body) :is(.tool[data-nested] > .tool-body, .tool-details-body) {
+  background: none;
+}
+@media (pointer: fine) {
+  .tool[data-nested] > .tool-header .tool-toggle {
+    min-height: 1.5rem;
+  }
+}
+.tool-child {
+  padding: 0 0 0.25rem var(--body-indent);
+}
+.tool:is([data-frame="card"], [data-frame="window"]) > .tool-child {
+  padding: 0.25rem 0.75rem 0.5rem;
+}
+
+.tool-details {
+  min-width: 0;
+}
+.tool-details > summary {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 1.5rem;
+  align-items: center;
+  gap: 0.5rem;
+  padding-inline: 0.375rem;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.tool-details > summary::-webkit-details-marker {
+  display: none;
+}
+.tool-details > summary:hover {
+  background: color-mix(in oklab, var(--muted) 80%, transparent);
+  color: var(--foreground);
+}
+.tool-details[open] > summary .tool-chevron {
+  transform: rotate(90deg);
+}
+/* One line of summary text centred in its 44px touch target. */
+@media (max-width: 767px), (pointer: coarse) {
+  .tool-details > summary,
+  .timeline-row summary {
+    min-height: 44px;
+    padding-block: calc((44px - 1lh) / 2);
+  }
 }
 /* A batch reports no time for its calls, so their rows need no clock column. */
 .tool-nested:not(:has(.tool-clock:not(:empty))) .tool-clock {
@@ -376,7 +439,7 @@
   overflow: visible;
 }
 .tool-window-control {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--muted-foreground);
 }
 
@@ -452,9 +515,12 @@
   .work-group-calls {
     padding-left: 0.25rem;
   }
-  .tool-body,
-  .tool[data-nested] > .tool-body {
+  .tool-body {
     padding-left: 0.5rem;
+  }
+  .tool,
+  .tool-details {
+    --body-indent: 0.75rem;
   }
 }
 @media (pointer: coarse) {

@@ -38,6 +38,7 @@ pub(crate) const OUTPUT_METHOD: &str = "_caudra/tool/output";
 pub(crate) const EVENT_METHOD: &str = "_caudra/event";
 pub(crate) const TOOL_PENDING: &str = "tool_pending";
 pub(crate) const STREAM_RESET: &str = "stream_reset";
+pub(crate) const THINKING_DURATION: &str = "thinkingDuration";
 pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -857,7 +858,7 @@ impl Stream {
             | AgentEvent::Done { .. } => {
                 if let Some(start) = self.thinking.take() {
                     return Some(
-                        json!({ "type": "thinkingDuration", "messageId": self.message, "durationMs": start.elapsed().as_millis() }),
+                        json!({ "type": THINKING_DURATION, "messageId": self.message, "durationMs": start.elapsed().as_millis() }),
                     );
                 }
             }

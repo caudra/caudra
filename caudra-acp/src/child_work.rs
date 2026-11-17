@@ -557,15 +557,19 @@ impl Tracked {
     }
 
     fn open_call(&mut self, id: &str, name: &str) -> bool {
-        if let Some(reply) = &mut self.reply {
-            reply.interrupt();
-        }
+        interrupt_reply(&mut self.reply);
         self.open.insert(id.to_owned(), Arc::from(name)).is_none()
     }
 
     fn streamed(&mut self) -> &mut MessageCursor {
         self.reply
             .get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
+    }
+}
+
+fn interrupt_reply(reply: &mut Option<MessageCursor>) {
+    if let Some(reply) = reply {
+        reply.interrupt();
     }
 }
 
@@ -713,9 +717,8 @@ impl ChildWork {
                             preview: Some(_),
                             ..
                         }
-                ) && let Some(reply) = &mut child.reply
-                {
-                    reply.interrupt();
+                ) {
+                    interrupt_reply(&mut child.reply);
                 }
                 child.open.clone_from(&session.calls.announced);
                 child.open.extend(session.calls.drafts.clone());
@@ -771,6 +774,7 @@ impl ChildWork {
             AgentEvent::ThinkingDelta { text } if standard => {
                 route.child_update(ctx, info, child.streamed().thought(&text));
             }
+            AgentEvent::ThinkingBoundary if standard => interrupt_reply(&mut child.reply),
             AgentEvent::ToolInputDelta {
                 id,
                 name,
@@ -1402,7 +1406,9 @@ mod tests {
     use crate::server::Server;
     use crate::test_support::{
         CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
+        thought_timeline,
     };
+    use crate::translate::tests::{FIRST_PART, SECOND_PART};
 
     const PARENT: &str = "parent-session";
     const SUBAGENT: &str = "tsk_explore-1";
@@ -1576,6 +1582,80 @@ mod tests {
         assert_eq!(
             conversation[2]["params"]["update"]["messageId"],
             new.to_string()
+        );
+    }
+
+    /// A child's reasoning parts are thoughts of their own on its session,
+    /// as the parent's are.
+    #[test_case(false, &[0, 0] ; "one_part_stays_one_thought")]
+    #[test_case(true, &[0, 1] ; "a_boundary_starts_the_next_thought")]
+    fn a_childs_thinking_boundary_starts_the_next_thought(boundary: bool, runs: &[usize]) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        let id = MessageId::generate();
+        let thinking = || AgentEvent::ThinkingDelta {
+            text: OUTPUT.into(),
+        };
+        let mut events = vec![
+            AgentEvent::MessageStarted {
+                id,
+                model: MODEL.into(),
+                thinking: None,
+            },
+            thinking(),
+        ];
+        if boundary {
+            events.push(AgentEvent::ThinkingBoundary);
+        }
+        events.push(thinking());
+        for event in events {
+            h.feed(event, Duration::ZERO);
+        }
+        let ids: Vec<Value> = h
+            .sent()
+            .iter()
+            .filter(|frame| frame["params"]["sessionId"] == child_sid())
+            .map(|frame| frame["params"]["update"]["messageId"].clone())
+            .collect();
+        let expected: Vec<Value> = runs
+            .iter()
+            .map(|run| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX)))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// A structured client hears how long each of a child's thoughts took
+    /// right after its last chunk, before the next thought begins.
+    #[test]
+    fn each_of_a_childs_thought_durations_follows_its_own_chunks() {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        let id = MessageId::generate();
+        let events = [
+            AgentEvent::MessageStarted {
+                id,
+                model: MODEL.into(),
+                thinking: None,
+            },
+            AgentEvent::ThinkingDelta {
+                text: FIRST_PART.into(),
+            },
+            AgentEvent::ThinkingBoundary,
+            AgentEvent::ThinkingDelta {
+                text: SECOND_PART.into(),
+            },
+            AgentEvent::TextDelta {
+                text: OUTPUT.into(),
+            },
+        ];
+        for event in events {
+            h.feed(event, Duration::ZERO);
+        }
+
+        let thought = |run: usize| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX));
+        let took = json!(structured::THINKING_DURATION);
+        assert_eq!(
+            thought_timeline(&h.sent()),
+            [thought(0), took.clone(), thought(1), took]
         );
     }
 

@@ -87,7 +87,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
             </span>
           </SidebarMenuButton>
         </HoverCardTrigger>
-        <HoverCardContent side="right" align="start" className="w-64 data-closed:animate-none">
+        <HoverCardContent side="right" align="start" className="w-72 data-closed:animate-none">
           <RailCard session={session} pill={pill} />
         </HoverCardContent>
       </HoverCard>

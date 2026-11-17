@@ -9,7 +9,7 @@ import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, RESULT_NOT_BILLED, RESULT_TOKENS, STATE_LABELS } from "../src/chat/tools/model"
 import { ABANDON_REASONS, ABANDONED_EFFECTS, ADOPTED_NOTE, REVISED_NOTE } from "../src/chat/tools/provenance"
 import { ALL_ABANDONED } from "../src/chat/tools/summary"
-import { BILLED_LABELS, BILLED_TOKENS } from "../src/chat/turn/facts"
+import { TURN_DETAILS, TURN_LABELS } from "../src/chat/turn/facts"
 
 /** The recorded wire of one early turn, as `caudra-acp` sent it to a structured client: live, then on reload. */
 const RECORDED = new URL("./fixtures/early/", import.meta.url)
@@ -31,7 +31,8 @@ const REPLAY_FLAG = "chat-early-replay"
 const SHELL_CARD = JSON.parse(LIVE[FIRST_EARLY_START - 1]).params.update._meta.caudra.card
 
 const REPLAYED_COST = "$0.75"
-const REPLAYED_TOKENS = "140 in, 142 out"
+const REPLAYED_INPUT = "140"
+const REPLAYED_DURATION = "1.2s"
 const REPLAYED_PROMPT = "run the checks"
 const SHOTS = "early"
 /** A command long enough that no row has room for all of it. */
@@ -189,22 +190,29 @@ test("an early call shows its chip, then reads as adopted, revised or abandoned,
 
   await page.evaluate((flag) => sessionStorage.setItem(flag, "1"), REPLAY_FLAG)
   await page.reload()
-  const footer = page.getByTestId("turn-usage").filter({ hasText: REPLAYED_COST })
-  await expect(footer).toContainText(REPLAYED_TOKENS)
-  const [tokens, cost] = await Promise.all([footer.getByTestId("turn-tokens"), footer.getByText(REPLAYED_COST, { exact: true })].map(textMiddle))
-  expect(Math.abs(tokens - cost)).toBeLessThanOrEqual(LINE_SLACK_PX)
-  if (info.project.use.hasTouch === true) expect(await touchReach(footer.getByTestId("turn-tokens"))).toEqual({ width: true, height: true, pressable: true })
-  const count = footer.getByTestId("turn-tokens")
-  const billed = page.getByTestId("turn-tokens-details")
+  const footer = page.getByTestId("turn-usage").filter({ hasText: REPLAYED_DURATION })
+  const count = footer.getByTestId("turn-facts")
+  await expect(count).toHaveText(REPLAYED_DURATION)
+  if (info.project.use.hasTouch === true) expect(await touchReach(count)).toEqual({ width: true, height: true, pressable: true })
+  const billed = page.getByTestId("turn-facts-details")
   await count.click()
-  await expect(billed).toContainText(BILLED_TOKENS)
-  await expect(billed.locator("dt")).toHaveText([BILLED_LABELS.input, BILLED_LABELS.cacheRead, BILLED_LABELS.cacheWrite, BILLED_LABELS.output, BILLED_LABELS.cost])
+  await expect(billed).toContainText(TURN_DETAILS)
+  await expect(billed.locator("dt")).toHaveText([TURN_LABELS.model, TURN_LABELS.input, TURN_LABELS.cacheRead, TURN_LABELS.cacheWrite, TURN_LABELS.output, TURN_LABELS.cost])
+  await expect(billed.locator("dd").nth(1)).toHaveText(REPLAYED_INPUT)
+  await expect(billed.locator("dd").last()).toHaveText(REPLAYED_COST)
   await count.click()
   await expect(billed).toHaveCount(0)
   await count.click()
   await expect(billed).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(billed).toHaveCount(0)
+  if (info.project.use.hasTouch !== true) {
+    await count.focus()
+    await page.keyboard.press("Enter")
+    await expect(billed).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(billed).toHaveCount(0)
+  }
   const revisedInFold = callRow(page, "cargo test")
   await expect(revisedInFold.locator(".tool-qualifier")).toHaveText(ARGUMENTS_CHANGED)
   await opened(page.getByTestId("work-group").filter({ has: revisedInFold }))
@@ -231,16 +239,6 @@ function touchReach(count: Locator): Promise<{ width: boolean; height: boolean; 
       pressable: presses.every(([pressX, pressY]) => node.contains(document.elementFromPoint(pressX, pressY))),
     }
   }, MIN_TOUCH_TARGET)
-}
-
-/** Where the middle of `element`'s text sits down the page, whatever box holds it. */
-function textMiddle(element: Locator): Promise<number> {
-  return element.evaluate((node) => {
-    const range = document.createRange()
-    range.selectNodeContents(node)
-    const box = range.getBoundingClientRect()
-    return box.y + box.height / 2
-  })
 }
 
 /** Closes a row or a work group, so a shot shows it as it rests. */
@@ -527,22 +525,11 @@ test("early rows, for a person to look at", async ({ page }, info) => {
 
   await page.evaluate((flag) => sessionStorage.setItem(flag, "1"), REPLAY_FLAG)
   await page.reload()
-  const footer = page.getByTestId("turn-usage").filter({ hasText: REPLAYED_COST })
+  const footer = page.getByTestId("turn-usage").filter({ hasText: REPLAYED_DURATION })
   await expect(footer).toBeVisible()
-  const wraps = await footer.locator(".turn-facts").evaluate((facts) => {
-    const left = facts.getBoundingClientRect().left
-    const spans = [...facts.children].map((span) => span.getBoundingClientRect())
-    return {
-      clipped: getComputedStyle(facts).clipPath !== "none",
-      starts: spans.filter((span, index) => index > 0 && span.top > spans[index - 1].top).map((span) => span.left - left),
-    }
-  })
-  expect(wraps.clipped).toBe(true)
-  if (!wide) expect(wraps.starts.length).toBeGreaterThan(0)
-  for (const start of wraps.starts) expect(Math.abs(start)).toBeLessThanOrEqual(LINE_SLACK_PX)
   await shoot("14-reloaded-footer", footer)
-  await footer.getByTestId("turn-tokens").click()
-  await expect(page.getByTestId("turn-tokens-details")).toBeVisible()
+  await footer.getByTestId("turn-facts").click()
+  await expect(page.getByTestId("turn-facts-details")).toBeVisible()
   await shoot("15-billed-tokens", footer)
   await stop(page)
 })
