@@ -29,7 +29,9 @@ const NOT_FOUND = 404
 /** Which session is open, kept across reloads and shared with other tabs. */
 export interface SessionRoute {
   read: () => string | null
-  write: (sessionId: string) => void
+  /** Names `sessionId` in the address. `takesOver` replaces an address that
+   * names no session, which the tab the session takes over showed. */
+  write: (sessionId: string, takesOver?: boolean) => void
 }
 
 export interface ChatDeps {
@@ -469,7 +471,7 @@ export function createChatRuntime(
         return
       case "ShowSession": {
         if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
-        deps.route.write(effect.sessionId)
+        deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement)
         const shown = get().sessions[effect.sessionId]
         get().placeChat(chatTab(effect.sessionId, nodeOf(shown), shown?.instance), effect.placement)
         return
