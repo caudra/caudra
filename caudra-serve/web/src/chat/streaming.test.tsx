@@ -108,11 +108,13 @@ describe("safe streaming boundaries", () => {
 
 describe("thinking summary", () => {
   test("settled reasoning is collapsed with the server's duration", () => {
-    const markup = renderToStaticMarkup(<Thinking item={{ type: "message", key: "thought", role: "thought", text: "**Cancellation boundaries**\n\nDetails", durationMs: 3200 }} />)
-    expect(markup).toContain(thoughtHeader("Cancellation boundaries", false))
-    expect(markup).toContain("3.2s")
-    expect(markup).toContain('aria-expanded="false"')
-    expect(markup).not.toContain("Details")
+    const host = document.createElement("div")
+    host.innerHTML = renderToStaticMarkup(<Thinking item={{ type: "message", key: "thought", role: "thought", text: "**Cancellation boundaries**\n\nThe reasoning", durationMs: 3200 }} />)
+    const line = host.querySelector(".thought-line")!
+    expect(line.textContent).toBe(`${thoughtHeader("Cancellation boundaries", false)}· 3.2s`)
+    expect(line.getAttribute("aria-expanded")).toBe("false")
+    expect(host.querySelector(".thought-body")).toBeNull()
+    expect(host.textContent).not.toContain("The reasoning")
   })
 
   test("the live window captures wheel only after focus, pauses its tail, and resumes", () => {
