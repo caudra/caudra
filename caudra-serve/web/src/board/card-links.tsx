@@ -4,7 +4,7 @@ import { GitCommitHorizontalIcon, GitBranchIcon, GitPullRequestIcon, LinkIcon, P
 import { UNTITLED } from "@/browser/target"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useOpenChangeRequest } from "@/integrations/change-requests/open"
 import { projectGroup, worktreeGroup, worktreeName, type Worktree } from "@/projects/api"
@@ -202,8 +202,9 @@ function LinkSession({ tree, linked, disabled, link }: { tree: Worktree; linked:
   const items = sessions?.filter(({ session }) => !linked.some(link => link.session === session.id)).map(({ session, checkout }) => ({ id: session.id, label: sessionLabel(session, null), detail: checkout }))
   return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild><Button type="button" size="xs" variant="outline" disabled={disabled}><LinkIcon />Link session…</Button></PopoverTrigger>
-    <PopoverContent align="end" className="w-80">
-      <PickList label="Sessions" items={items ?? null} empty="No other sessions in this repository" pick={session => { setOpen(false); link(session) }} />
+    <PopoverContent align="end" className="w-80" showCloseButton>
+      <PopoverHeader><PopoverTitle>Sessions</PopoverTitle></PopoverHeader>
+      <PickList popover label="Sessions" items={items ?? null} empty="No other sessions in this repository" pick={session => { setOpen(false); link(session) }} />
     </PopoverContent>
   </Popover>
 }

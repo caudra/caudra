@@ -180,7 +180,7 @@ function Sidebar({
             <SheetTitle>Sidebar</SheetTitle>
             <SheetDescription>Displays the mobile sidebar.</SheetDescription>
           </SheetHeader>
-          <div {...drag.surface} data-testid="sidebar-sheet" className="flex h-full w-full touch-pan-y touch-pinch-zoom flex-col [&_[data-slot=sidebar-content]]:touch-pan-y [&_[data-slot=sidebar-content]]:touch-pinch-zoom">{children}</div>
+          <div {...drag.surface} data-testid="sidebar-sheet" className="flex min-h-0 w-full flex-1 touch-pan-y touch-pinch-zoom flex-col [&_[data-slot=sidebar-content]]:touch-pan-y [&_[data-slot=sidebar-content]]:touch-pinch-zoom">{children}</div>
         </SheetContent>
       </Sheet>
     )
@@ -301,7 +301,7 @@ function SidebarHeader({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="sidebar-header"
       data-sidebar="header"
-      className={cn("flex flex-col gap-2 p-2", className)}
+      className={cn("flex shrink-0 flex-col gap-2 p-2", className)}
       {...props}
     />
   )
@@ -312,7 +312,7 @@ function SidebarFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="sidebar-footer"
       data-sidebar="footer"
-      className={cn("flex flex-col gap-2 p-2", className)}
+      className={cn("flex shrink-0 flex-col gap-2 p-2", className)}
       {...props}
     />
   )

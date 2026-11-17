@@ -2019,17 +2019,16 @@ impl Projects {
         &self.storage
     }
 
-    /// Every session a project's own row groups: those in its main checkout,
-    /// below it too, and those in none of its checkouts.
+    /// Every session a project's own row groups: those in each of its
+    /// checkouts, below them too, and those in none of them.
     pub(crate) fn project_sessions(&self, id: &str) -> Result<Vec<ProjectSession>, ProjectError> {
         let project = self.project(id)?;
-        let main = project
+        let checkouts = project
             .worktrees
             .into_iter()
             .flatten()
-            .filter(|worktree| worktree.main)
             .flat_map(|worktree| worktree.sessions);
-        Ok(project.sessions.into_iter().chain(main).collect())
+        Ok(project.sessions.into_iter().chain(checkouts).collect())
     }
 
     /// Every session a linked worktree's row groups, below its root too.
@@ -5417,7 +5416,7 @@ mod tests {
 
     /// A worktree's row lists every session working in it: at its root, in a
     /// directory below, and saved through a link into it, as written; the
-    /// project's row lists its main checkout's and none of the worktree's.
+    /// project's row lists those and its main checkout's too.
     #[cfg(unix)]
     #[test]
     fn a_row_lists_its_sessions_below_its_root_and_through_a_link_over_the_api() {
@@ -5476,7 +5475,8 @@ mod tests {
         let project_row = listed(&PROJECT_SESSIONS_PATH.replace("{id}", &path_id(&main)));
 
         assert_eq!(worktree_row, expected(&in_linked), "{UNGROUPED}");
-        assert_eq!(project_row, expected(&in_main), "{UNGROUPED}");
+        let every_checkout: Vec<_> = in_linked.iter().chain(&in_main).cloned().collect();
+        assert_eq!(project_row, expected(&every_checkout), "{UNGROUPED}");
     }
 
     /// A row lists its pinned sessions first and its archived ones only on

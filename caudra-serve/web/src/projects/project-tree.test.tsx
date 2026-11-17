@@ -605,7 +605,7 @@ test("a refusal links the sessions, changed files and listed terminals it names"
   const { store, container } = await shown([APP], () => Response.json(BLOCKED, { status: CONFLICT }), router)
   act(() => {
     store.getState().hearTerminals(SELF_NODE, [{ id: TERMINAL_ID, cwd: LINKED, command: COMMAND, exited: false }])
-    store.getState().pickProject(APP_GROUP)
+    store.getState().pickProject(worktreeGroup(APP.worktrees![0]!))
   })
 
   click(container, '[data-testid="remove-worktree"]')
@@ -740,7 +740,7 @@ test("a machine's refusal shows on its own row, never on the server's row of the
   expect(container.querySelector(`${MACHINE_GROUP}[data-node="${SELF_NODE}"] ${REFUSAL}`)).toBeNull()
 })
 
-test("a project and a worktree each mark what their own sessions do, how many share it, and what they run", async () => {
+test("a project marks what the sessions of all its checkouts do, a worktree what its own do, how many share it, and what they run", async () => {
   const { store, container } = await shown([APP, NOT_GIT])
   const listed = (id: string, cwd: string) => ({ id, cwd, title: null, name: id })
   const status = (session: string, state: SessionStatus["state"], more = 0, shells?: number): SessionStatus => ({
@@ -776,11 +776,11 @@ test("a project and a worktree each mark what their own sessions do, how many sh
   expect([...container.querySelectorAll(PROJECT_ROW)].map(marked)).toEqual([
     {
       testid: "activity",
-      attention: "working",
-      count: "2",
-      subagents: String(SUBAGENTS),
+      attention: "approval",
+      count: "1",
+      subagents: String(2 * SUBAGENTS),
       shells: String(SHELLS),
-      said: `Working, 2 sessions, ${subagentsLabel(SUBAGENTS)}, ${shellsLabel(SHELLS)}`,
+      said: `Approval, ${subagentsLabel(2 * SUBAGENTS)}, ${shellsLabel(SHELLS)}`,
     },
     null,
   ])

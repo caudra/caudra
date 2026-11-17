@@ -16,6 +16,7 @@ import { settingsActions } from "@/components/settings-menu"
 import { ShellContext, type Shell } from "@/components/shell"
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -347,7 +348,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
-          className="max-h-[90dvh] overflow-auto sm:max-w-lg"
+          className="sm:max-w-lg"
           onCloseAutoFocus={returnFromHelp}
         >
           <DialogHeader>
@@ -358,31 +359,33 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               before the page sees the key, so it deletes words only where Caudra is installed as an app.
             </DialogDescription>
           </DialogHeader>
-          <dl className="space-y-3 text-sm">
-            {bindings.map((binding) => (
-              <div key={binding.id} className="flex items-center justify-between gap-4">
-                <dt>
-                  {binding.label}
-                  {!binding.run && (
-                    <span className="ml-2 text-xs text-muted-foreground">Reserved</span>
-                  )}
-                </dt>
-                <dd>
-                  <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">
-                    {binding.keys}
-                  </kbd>
-                </dd>
-              </div>
-            ))}
-            {FIELD_KEYS.map(([label, keys]) => (
-              <div key={label} className="flex items-center justify-between gap-4">
-                <dt>{label}</dt>
-                <dd>
-                  <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">{keys}</kbd>
-                </dd>
-              </div>
-            ))}
-          </dl>
+          <DialogBody>
+            <dl className="space-y-3 text-sm">
+              {bindings.map((binding) => (
+                <div key={binding.id} className="flex items-center justify-between gap-4">
+                  <dt>
+                    {binding.label}
+                    {!binding.run && (
+                      <span className="ml-2 text-xs text-muted-foreground">Reserved</span>
+                    )}
+                  </dt>
+                  <dd>
+                    <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">
+                      {binding.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              ))}
+              {FIELD_KEYS.map(([label, keys]) => (
+                <div key={label} className="flex items-center justify-between gap-4">
+                  <dt>{label}</dt>
+                  <dd>
+                    <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">{keys}</kbd>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </DialogBody>
         </DialogContent>
       </Dialog>
       <Dialog
@@ -394,7 +397,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         <DialogContent
           showCloseButton={!starting}
           onCloseAutoFocus={returnFromCreating}
-          className="max-h-[90dvh] overflow-auto sm:max-w-lg"
+          className="sm:max-w-lg"
         >
           <DialogHeader>
             <DialogTitle>New session</DialogTitle>
@@ -403,6 +406,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
           {creating && (
             <Suspense fallback={<p role="status">Loading session options…</p>}>
               <NewSession
+                dialog
                 onBusyChange={setStarting}
                 complete={(id) => {
                   setCreating(false)

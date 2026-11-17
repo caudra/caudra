@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { SidebarMenu } from "@/components/ui/sidebar"
 import { TaskControls } from "@/controls/task-controls"
+import { HoverCardsContext, useHoverCards } from "@/hooks/use-hover-cards"
 import { saveLayout } from "@/lib/layout"
 import { usePanel } from "@/router"
 import { shownOrder } from "@/sessions/organization"
@@ -486,24 +487,28 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
 /** The sidebar's first sessions, each opening on this panel to inspect its tasks. */
 function NoSession() {
   const sessions = shownOrder(useOrganized()).slice(0, LISTED_SESSIONS)
+  const hover = useHoverCards()
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
-      data-testid="tasks-no-session"
-      onClickCapture={(event) => {
-        const id = (event.target as Element).closest(SESSION_ROW)?.getAttribute("data-session-id")
-        if (id) saveLayout(localStorage, id, { panel: TASKS_PANEL })
-      }}
-    >
-      <p className="px-2 pt-2 text-sm text-muted-foreground">{OPEN_SESSION}</p>
-      {sessions.length > 0 && (
-        <SidebarMenu className="rounded-md bg-sidebar p-1 text-sidebar-foreground">
-          {sessions.map((session) => (
-            <SessionRow key={session.id} session={session} />
-          ))}
-        </SidebarMenu>
-      )}
-    </div>
+    <HoverCardsContext.Provider value={hover.cards}>
+      <div
+        className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
+        data-testid="tasks-no-session"
+        {...hover.list}
+        onClickCapture={(event) => {
+          const id = (event.target as Element).closest(SESSION_ROW)?.getAttribute("data-session-id")
+          if (id) saveLayout(localStorage, id, { panel: TASKS_PANEL })
+        }}
+      >
+        <p className="px-2 pt-2 text-sm text-muted-foreground">{OPEN_SESSION}</p>
+        {sessions.length > 0 && (
+          <SidebarMenu className="rounded-md bg-sidebar p-1 text-sidebar-foreground">
+            {sessions.map((session) => (
+              <SessionRow key={session.id} session={session} />
+            ))}
+          </SidebarMenu>
+        )}
+      </div>
+    </HoverCardsContext.Provider>
   )
 }
 

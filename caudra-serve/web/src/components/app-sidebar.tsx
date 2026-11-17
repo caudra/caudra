@@ -1,9 +1,12 @@
 import { useEffect, type ComponentProps } from "react"
 import { cn } from "cn"
+import { XIcon } from "lucide-react"
 
 import { Brand } from "@/components/brand"
+import { Button } from "@/components/ui/button"
 import { SettingsMenu } from "@/components/settings-menu"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
+import { HoverCardsContext, useHoverCards } from "@/hooks/use-hover-cards"
 import {
   Sidebar,
   SidebarContent,
@@ -49,13 +52,20 @@ function useListedSessions() {
  * as a folder, and under them a mark for each session that needs the user, is pinned, works or
  * finished unseen. The list stays mounted behind the rail, so it comes back as it was. */
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
-  const { open, isMobile } = useSidebar()
+  const { open, isMobile, setOpenMobile } = useSidebar()
   const railed = !open && !isMobile
   const tip = railed ? "right" : "bottom"
+  const hover = useHoverCards()
   useListedSessions()
   return (
     <Sidebar {...props}>
       <SidebarHeader className="gap-0 p-0">
+        {isMobile && (
+          <div className="flex shrink-0 items-center justify-between px-3 pt-2">
+            <Brand />
+            <Button variant="ghost" size="icon" aria-label="Close sidebar" onPointerDown={(event) => event.stopPropagation()} onClick={() => setOpenMobile(false)}><XIcon /></Button>
+          </div>
+        )}
         {!isMobile && (
           <div className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5")} data-testid="sidebar-buttons">
             <SidebarToggle tip={tip} />
@@ -74,12 +84,14 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           </div>
         )}
       </SidebarHeader>
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        <SidebarContent className={cn(railed && "invisible")}>
-          <SessionList />
-        </SidebarContent>
-        {railed && <SessionRail />}
-      </div>
+      <HoverCardsContext.Provider value={hover.cards}>
+        <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
+          <SidebarContent className={cn(railed && "invisible")}>
+            <SessionList />
+          </SidebarContent>
+          {railed && <SessionRail />}
+        </div>
+      </HoverCardsContext.Provider>
       <SidebarFooter className={railed ? "items-center px-0 py-1" : "border-t p-0"}>
         <SettingsMenu iconOnly={railed} />
       </SidebarFooter>

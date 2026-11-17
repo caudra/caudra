@@ -1,5 +1,4 @@
 import {
-  ArchiveIcon,
   BotIcon,
   CircleAlertIcon,
   CircleIcon,
@@ -12,6 +11,7 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { cn } from "cn"
+import { DropdownMenu } from "radix-ui"
 import {
   createContext,
   lazy,
@@ -30,9 +30,10 @@ import { endDrag, startSessionDrag } from "@/center/dnd"
 import { modelsOf } from "@/chat/machine/selectors"
 import { Button } from "@/components/ui/button"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
+import { useHoverCard } from "@/hooks/use-hover-cards"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import type { ModelCatalog } from "@/composer/catalog"
-import { useTouchTargets } from "@/hooks/use-mobile"
+import { useCoarsePointer, useTouchTargets } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { nodeOf } from "@/lib/node"
@@ -40,12 +41,13 @@ import { scrollerOf } from "@/lib/scroller"
 import { placeLabel, placeOf } from "@/projects/api"
 import { promptSnippet, sessionLabel, type ListedSession } from "@/sessions/api"
 import { RailCard } from "@/sessions/rail-card"
-import { RENAME_KEY } from "@/sessions/rename-form"
+import RenameSession, { RENAME_KEY } from "@/sessions/rename-form"
 import {
   age,
   ATTENTION_LABELS,
   PLACE_HUES,
   placeHue,
+  pinOrder,
   sessionAttention,
   type Attention,
 } from "@/sessions/organization"
@@ -61,9 +63,9 @@ import {
 } from "@/status/session-status"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
-const SessionActions = lazy(() => import("@/sessions/session-actions"))
+const SessionMenu = lazy(() => import("@/sessions/session-actions"))
 /** How long a pointer rests on a row before its card opens. */
-const ROW_CARD_DELAY_MS = 600
+export const ROW_CARD_DELAY_MS = 600
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
 const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
@@ -107,12 +109,13 @@ export const TONES: Record<Attention, string> = {
   working: "text-violet-600 dark:text-violet-400",
   unseen: "text-emerald-700 dark:text-emerald-400",
 }
-/** Leaves room for the row's buttons, and hides the word they cover once a
- * pointer or the keyboard shows them. */
+/** Leaves room for the row's actions button, and hides the word it covers
+ * once a pointer or the keyboard shows it. */
 const UNDER_ACTIONS =
-  "min-w-14 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
+  "min-w-8 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
+/** Over the end of the row's title line, opaque so the title never shows through. */
 const OVER_ROW =
-  "absolute top-1/2 size-7 -translate-y-1/2 opacity-0 group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100"
+  "absolute top-0.5 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
 
 /** Opens `session` in a tab of its own on a middle click, where a click opens it in the focused one. */
 export function middleClickOpens(open: (session: ListedSession, where: "tab") => void, session: ListedSession) {
@@ -160,7 +163,7 @@ export function ActionsTrigger({ title, ...props }: ComponentProps<typeof Button
       size="icon"
       aria-label={`Actions for ${title}`}
       {...props}
-      className={touch ? "size-11 shrink-0" : cn(OVER_ROW, "right-1 aria-expanded:opacity-100")}
+      className={touch ? "size-11 shrink-0" : OVER_ROW}
     >
       <MoreHorizontalIcon />
     </Button>
@@ -182,30 +185,6 @@ function focusNeighbour(row: HTMLElement) {
   const rows = [...(row.closest(SESSION_LIST)?.querySelectorAll<HTMLElement>(SESSION_ROW) ?? [])]
   const at = rows.indexOf(row)
   ;(rows[at + 1] ?? rows[at - 1])?.focus()
-}
-
-/** Archives a listed session in one click, where a pointer or the keyboard
- * reaches its row. A touch screen archives from the row's actions. */
-export function ArchiveButton({ session }: { session: ListedSession }) {
-  const archive = useArchive(session)
-  const touch = useTouchTargets()
-  const label = useSessionLabel(session)
-  if (touch || archive === null) {
-    return null
-  }
-  return (
-    <Button
-      variant="ghost"
-      size="icon"
-      title={ARCHIVE}
-      aria-label={`${ARCHIVE} ${label}`}
-      className={cn(OVER_ROW, "right-8")}
-      onClick={archive}
-      data-testid="archive-session"
-    >
-      <ArchiveIcon />
-    </Button>
-  )
 }
 
 /** `count` as an icon and a number, in words for a tooltip and a screen
@@ -244,6 +223,20 @@ export function useRevealedWhileActive(element: RefObject<HTMLElement | null>, a
     if (box.top < shown.top) list.scrollTop -= shown.top - box.top
     else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
   }, [active, element])
+}
+
+/** Moves pinned `session` a place up or down among the pins, and whether it is the first or the last. */
+export function usePinMove(session: ListedSession) {
+  const reorder = useApp((state) => state.reorderPin)
+  const listed = useApp((state) => state.listed)
+  const pins = session.pinned ? (listed ?? []).filter((row) => row.pinned).sort(pinOrder) : []
+  const index = pins.findIndex((row) => row.id === session.id)
+  const move = (direction: -1 | 1) => {
+    const target = index + direction
+    if (target < 0 || target >= pins.length) return
+    void reorder(session.id, pins[direction < 0 ? target : target + 1]?.id ?? null).catch(actionFailed)
+  }
+  return { move, first: index <= 0, last: index === pins.length - 1 }
 }
 
 /** What the sidebar calls `session`, as {@link sessionLabel} names it. */
@@ -289,18 +282,24 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
-  const [card, setCard] = useState(false)
+  const [card, setCard] = useHoverCard(session.id)
   const dismissed = useRef(false)
   const dismissCard = () => {
     dismissed.current = true
     setCard(false)
   }
-  const showMenu = () => {
-    dismissCard()
-    setActivated(true)
-    setMenu(true)
+  const showMenu = (shown: boolean) => {
+    if (shown) {
+      dismissCard()
+      setActivated(true)
+    }
+    setMenu(shown)
   }
-  const press = useLongPress(showMenu)
+  const press = useLongPress(() => showMenu(true))
+  const coarse = useCoarsePointer()
+  const reorder = useApp((state) => state.reorderPin)
+  const blocked = useApp((state) => state.sessionActionBusy || !machineReachable(state, nodeOf(session), session.id))
+  const { move } = usePinMove(session)
   const title = useSessionLabel(session)
   const snippet = promptSnippet(session, title)
   const hints = useContext(RowHintsContext)
@@ -433,35 +432,60 @@ export function SessionRow({ session }: { session: ListedSession }) {
       >
         {content}
       </HoverCardTrigger>
-      <HoverCardContent side="right" align="start" className="w-72 data-closed:animate-none">
+      <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
         <RailCard session={session} pill={pill} />
       </HoverCardContent>
     </HoverCard>
   )
-  const plain = (
-    <SidebarMenuItem
-      {...press}
-      className={HOLD_FOR_MENU}
-      onContextMenu={(event) => {
-        event.preventDefault()
-        showMenu()
-      }}
-    >
-      <div className="flex min-w-0 items-center">
-        {row}
-        <ArchiveButton session={session} />
-        <ActionsTrigger title={title} onClick={showMenu} />
-      </div>
-      <OpenSubagents id={session.id} />
-    </SidebarMenuItem>
-  )
-  return activated || renaming || session.pinned ? (
-    <Suspense fallback={plain}>
-      <SessionActions session={session} menu={menu} setMenu={setMenu} renaming={renaming} setRenaming={setRenaming}>
-        {row}
-      </SessionActions>
-    </Suspense>
-  ) : (
-    plain
+  return (
+    <DropdownMenu.Root open={menu} onOpenChange={showMenu}>
+      <SidebarMenuItem
+        {...press}
+        className={HOLD_FOR_MENU}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          showMenu(true)
+        }}
+        draggable={session.pinned && !renaming && !blocked && !coarse}
+        onDragStart={(event) => {
+          event.dataTransfer.setData(PIN_DRAG_TYPE, session.id)
+          event.dataTransfer.effectAllowed = "move"
+        }}
+        onDragOver={(event) => {
+          if (session.pinned && event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+        }}
+        onDrop={(event) => {
+          const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+          if (id && session.pinned) {
+            event.preventDefault()
+            event.stopPropagation()
+            void reorder(id, session.id).catch(actionFailed)
+          }
+        }}
+        onKeyDown={(event) => {
+          if (session.pinned && event.altKey && event.shiftKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+            event.preventDefault()
+            move(event.key === "ArrowUp" ? -1 : 1)
+          }
+        }}
+      >
+        {renaming ? (
+          <RenameSession session={session} close={() => setRenaming(false)} />
+        ) : (
+          <div className="flex min-w-0 items-center">
+            {row}
+            <DropdownMenu.Trigger asChild>
+              <ActionsTrigger title={title} />
+            </DropdownMenu.Trigger>
+          </div>
+        )}
+        <OpenSubagents id={session.id} />
+        {activated && (
+          <Suspense fallback={null}>
+            <SessionMenu session={session} renaming={renaming} setRenaming={setRenaming} />
+          </Suspense>
+        )}
+      </SidebarMenuItem>
+    </DropdownMenu.Root>
   )
 }

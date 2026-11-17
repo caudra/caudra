@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { errorMessage } from "./model"
 
@@ -33,17 +33,19 @@ export function WorkbenchDialog({ action, close }: { action: ActionDialog; close
   }
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench" showCloseButton={!busy}>
-      <form onSubmit={event => { event.preventDefault(); perform(() => action.run(value, note)) }} className="space-y-4">
+      <DialogForm onSubmit={event => { event.preventDefault(); perform(() => action.run(value, note)) }}>
         <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription className="break-words">{action.description}</DialogDescription></DialogHeader>
-        {action.initial !== undefined && <Input autoFocus aria-label={action.label ?? "Path relative to worktree"} value={value} onChange={event => setValue(event.target.value)} required disabled={busy} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />}
-        {action.note !== undefined && <Input aria-label={action.note} placeholder={action.note} value={note} onChange={event => setNote(event.target.value)} disabled={busy} />}
-        {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
+        {(action.initial !== undefined || action.note !== undefined || error) && <DialogBody className="space-y-4">
+          {action.initial !== undefined && <Input autoFocus aria-label={action.label ?? "Path relative to worktree"} value={value} onChange={event => setValue(event.target.value)} required disabled={busy} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />}
+          {action.note !== undefined && <Input aria-label={action.note} placeholder={action.note} value={note} onChange={event => setNote(event.target.value)} disabled={busy} />}
+          {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
+        </DialogBody>}
         <DialogFooter>
           <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={close}>Cancel</Button>
           {secondary && <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={() => perform(secondary.run)}>{secondary.action}</Button>}
           <Button className="min-h-11" variant={action.destructive ? "destructive" : "default"} type="submit" disabled={busy}>{busy ? "Working…" : action.action}</Button>
         </DialogFooter>
-      </form>
+      </DialogForm>
     </DialogContent>
   </Dialog>
 }

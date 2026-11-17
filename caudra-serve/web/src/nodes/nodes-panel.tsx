@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   Sheet,
+  SheetBody,
   SheetClose,
   SheetContent,
   SheetDescription,
@@ -204,7 +205,7 @@ export function NodeList() {
   const listing = useApp((state) => state.nodeListing)
   const error = useApp((state) => state.nodesError)
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4">
+    <SheetBody className="flex flex-col gap-3">
       {listing?.kind === "unavailable" && (
         <div role="alert" className="flex flex-col gap-1 text-sm" data-testid="nodes-unavailable">
           <p className="font-medium">{UNAVAILABLE}</p>
@@ -224,7 +225,7 @@ export function NodeList() {
           ))}
         </ul>
       )}
-    </div>
+    </SheetBody>
   )
 }
 

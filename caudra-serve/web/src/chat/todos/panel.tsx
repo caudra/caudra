@@ -5,7 +5,7 @@ import { firstShown, focusIndex, HIDE_TODOS, MAX_VISIBLE_TODOS, panelTitle, prog
 import { useTodoPanel, useTodoSheet } from "@/chat/todos/panel-setting"
 import { TodoRow } from "@/chat/todos/row"
 import { Button } from "@/components/ui/button"
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { CHAT_KEYS } from "@/lib/keybindings"
 
@@ -96,7 +96,7 @@ export function TodoChip({ panel, source, items, task }: { panel: string; source
       {phone && (
         <Sheet open={sheet} onOpenChange={setSheet}>
           <SheetContent id={panel} side="bottom" aria-describedby={undefined} className="todo-sheet" data-testid="todo-sheet">
-            <SheetTitle className="todo-panel-title">{panelTitle(items, task)}</SheetTitle>
+            <SheetHeader><SheetTitle className="todo-panel-title">{panelTitle(items, task)}</SheetTitle></SheetHeader>
             <TodoList items={items} />
           </SheetContent>
         </Sheet>

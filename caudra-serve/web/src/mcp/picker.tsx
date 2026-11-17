@@ -27,7 +27,7 @@ export default function McpPicker({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="max-h-[85dvh] grid-rows-[auto_auto_minmax(0,1fr)]"
+        className="grid max-h-[85dvh] grid-rows-[auto_auto_minmax(0,1fr)]"
         data-testid="mcp-picker"
       >
         <DialogHeader>

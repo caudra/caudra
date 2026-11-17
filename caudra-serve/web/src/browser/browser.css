@@ -7,6 +7,7 @@
   font-size: 0.8125rem;
   container-type: inline-size;
 }
+.browser-dialog { --close-reserve: 2.5rem; }
 .browser-dialog [data-slot="dialog-close"] {
   display: flex;
   align-items: center;
@@ -366,10 +367,6 @@
   justify-content: space-between;
   gap: 1rem;
   min-height: 2rem;
-}
-.browser-port-list {
-  max-height: 50dvh;
-  overflow: auto;
 }
 .browser-port {
   display: flex;

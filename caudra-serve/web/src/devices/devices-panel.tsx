@@ -15,6 +15,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Sheet,
+  SheetBody,
   SheetClose,
   SheetContent,
   SheetDescription,
@@ -130,7 +131,7 @@ export function DeviceList() {
   const error = useApp((state) => state.devicesError)
   const notSaved = devices?.find((device) => device.unsaved_sign_out !== null)?.unsaved_sign_out
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
+    <SheetBody className="flex flex-col">
       {notSaved && (
         <p role="alert" className="text-xs text-amber-600 dark:text-amber-400" data-testid="devices-warning">
           {UNSAVED_SIGN_OUTS[notSaved]}
@@ -149,7 +150,7 @@ export function DeviceList() {
           ))}
         </ul>
       )}
-    </div>
+    </SheetBody>
   )
 }
 

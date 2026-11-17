@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { baseName } from "@/lib/paths"
 import type { Worktree } from "@/projects/api"
@@ -76,15 +76,17 @@ function PublishForm({ tree, destination: { connection, descriptor }, close }: {
   }
   return <Dialog open onOpenChange={value => { if (!value && !busy) close() }}><DialogContent showCloseButton={!busy}>
     <DialogHeader><DialogTitle>Publish to {descriptor.name}</DialogTitle><DialogDescription>Create a repository on {connection.host} and push this checkout.</DialogDescription></DialogHeader>
-    <form className="space-y-3" onSubmit={event => { event.preventDefault(); void publish() }}>
-      <fieldset disabled={busy || created !== null} className="space-y-3">
-        <label className="grid gap-1 text-sm">Owner<select className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11" value={owner} onChange={event => setOwner(event.target.value)}>{owners.map(owner => <option key={owner.id} value={owner.id}>{owner.login}</option>)}</select></label>
-        <label className="grid gap-1 text-sm">Repository name<Input value={name} onChange={event => setName(event.target.value)} required /></label>
-        <label className="grid gap-1 text-sm">Description (optional)<Input value={description} onChange={event => setDescription(event.target.value)} /></label>
-        <label className="flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={privateRepo} onChange={event => setPrivate(event.target.checked)} />Private</label>
-      </fieldset>
-      {error !== null && <IntegrationFailure error={error} />}
-      <Button className="pointer-coarse:min-h-11" disabled={busy || !owner || !name.trim()}>{busy ? "Publishing…" : created?.added ? "Retry push" : created ? "Retry publish" : "Publish"}</Button>
-    </form>
+    <DialogForm onSubmit={event => { event.preventDefault(); void publish() }}>
+      <DialogBody className="space-y-3">
+        <fieldset disabled={busy || created !== null} className="space-y-3">
+          <label className="grid gap-1 text-sm">Owner<select className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11" value={owner} onChange={event => setOwner(event.target.value)}>{owners.map(owner => <option key={owner.id} value={owner.id}>{owner.login}</option>)}</select></label>
+          <label className="grid gap-1 text-sm">Repository name<Input value={name} onChange={event => setName(event.target.value)} required /></label>
+          <label className="grid gap-1 text-sm">Description (optional)<Input value={description} onChange={event => setDescription(event.target.value)} /></label>
+          <label className="flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={privateRepo} onChange={event => setPrivate(event.target.checked)} />Private</label>
+        </fieldset>
+        {error !== null && <IntegrationFailure error={error} />}
+      </DialogBody>
+      <DialogFooter><Button className="pointer-coarse:min-h-11" disabled={busy || !owner || !name.trim()}>{busy ? "Publishing…" : created?.added ? "Retry push" : created ? "Retry publish" : "Publish"}</Button></DialogFooter>
+    </DialogForm>
   </DialogContent></Dialog>
 }

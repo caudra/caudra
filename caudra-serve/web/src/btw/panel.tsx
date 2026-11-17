@@ -1,5 +1,4 @@
-import { XIcon } from "lucide-react"
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
@@ -14,11 +13,11 @@ import {
 } from "@/btw/reducer"
 import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
+import { SidePanel, SidePanelBody, SidePanelFooter } from "@/components/side-panel"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { useClickOutside } from "@/hooks/use-click-outside"
-import { usePhoneLayout } from "@/hooks/use-mobile"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 import { btwAboutOpen } from "@/store/btw"
@@ -113,8 +112,6 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
   )
-  const phone = usePhoneLayout()
-  const titleId = useId()
   const [question, setQuestion] = useState("")
   const panel = useRef<HTMLElement>(null)
   const log = useRef<HTMLDivElement>(null)
@@ -153,47 +150,17 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   }
 
   return (
-    <aside
+    <SidePanel
       ref={panel}
-      role="dialog"
-      aria-modal="false"
-      aria-labelledby={titleId}
       data-testid="btw-panel"
-      className={`fixed z-40 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
-        phone
-          ? "bottom-sheet inset-x-0 rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
-          : "inset-y-0 right-0 w-full max-w-lg border-l slide-in-from-right-10"
-      }`}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation()
-          close()
-        }
-      }}
+      title="Side question"
+      description="Answered beside the conversation, with read-only tools. It never adds to the conversation."
+      closeLabel="Close side question"
+      onClose={close}
     >
-      <header className="flex shrink-0 items-start gap-2 p-4">
-        <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="font-medium">
-            Side question
-          </h2>
-          <p className="text-xs text-muted-foreground">
-            Answered beside the conversation, with read-only tools. It never adds to the
-            conversation.
-          </p>
-        </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-11 shrink-0"
-          aria-label="Close side question"
-          onClick={close}
-        >
-          <XIcon />
-        </Button>
-      </header>
-      <div
+      <SidePanelBody
         ref={log}
-        className="flex min-h-24 flex-1 flex-col gap-4 overflow-y-auto px-4"
+        className="flex flex-col gap-4 px-4"
         role="log"
         aria-label="Side questions"
         onScroll={(event) => {
@@ -213,73 +180,75 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
             />
           )
         })}
-      </div>
-      <form
-        className="flex flex-col gap-2 border-t p-4"
-        onSubmit={(event) => {
-          event.preventDefault()
-          ask()
-        }}
-      >
-        <Textarea
-          ref={input}
-          value={question}
-          onChange={(event) => setQuestion(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault()
-              ask()
-            }
+      </SidePanelBody>
+      <SidePanelFooter>
+        <form
+          className="flex flex-col gap-2 border-t p-4"
+          onSubmit={(event) => {
+            event.preventDefault()
+            ask()
           }}
-          placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
-          aria-label="Side question"
-          className="max-h-40 text-base md:text-sm"
-          data-testid="btw-input"
-        />
-        {running && question.trim() && (
-          <p className="text-xs text-muted-foreground" role="status" data-testid="btw-busy">
-            {BTW_STILL_ANSWERING}
-          </p>
-        )}
-        <div className="flex flex-wrap justify-end gap-2">
-          {newThreads && (
-            <Button
-              type="button"
-              variant="ghost"
-              className="min-h-11"
-              disabled={running || thread.exchanges.length === 0}
-              onClick={() => receiveBtw(sessionId, { type: "new-thread" })}
-            >
-              New thread
-            </Button>
+        >
+          <Textarea
+            ref={input}
+            value={question}
+            onChange={(event) => setQuestion(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                ask()
+              }
+            }}
+            placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
+            aria-label="Side question"
+            className="max-h-40 text-base md:text-sm"
+            data-testid="btw-input"
+          />
+          {running && question.trim() && (
+            <p className="text-xs text-muted-foreground" role="status" data-testid="btw-busy">
+              {BTW_STILL_ANSWERING}
+            </p>
           )}
-          {running && (
+          <div className="flex flex-wrap justify-end gap-2">
+            {newThreads && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="min-h-11"
+                disabled={running || thread.exchanges.length === 0}
+                onClick={() => receiveBtw(sessionId, { type: "new-thread" })}
+              >
+                New thread
+              </Button>
+            )}
+            {running && (
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-11"
+                data-keeps-keyboard
+                onClick={() =>
+                  void stopBtw(sessionId).catch((error: unknown) =>
+                    toast.error(
+                      error instanceof Error ? error.message : "Could not stop the side question."
+                    )
+                  )
+                }
+              >
+                Stop
+              </Button>
+            )}
             <Button
-              type="button"
-              variant="outline"
+              type="submit"
               className="min-h-11"
               data-keeps-keyboard
-              onClick={() =>
-                void stopBtw(sessionId).catch((error: unknown) =>
-                  toast.error(
-                    error instanceof Error ? error.message : "Could not stop the side question."
-                  )
-                )
-              }
+              disabled={!ready || running || !question.trim()}
             >
-              Stop
+              Ask
             </Button>
-          )}
-          <Button
-            type="submit"
-            className="min-h-11"
-            data-keeps-keyboard
-            disabled={!ready || running || !question.trim()}
-          >
-            Ask
-          </Button>
-        </div>
-      </form>
-    </aside>
+          </div>
+        </form>
+      </SidePanelFooter>
+    </SidePanel>
   )
 }

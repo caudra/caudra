@@ -298,7 +298,7 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
       expanded: trigger.getAttribute("aria-expanded"),
       title: details?.querySelector("p")?.textContent,
       facts: [...(details?.querySelectorAll("dt, dd") ?? [])].map((cell) => cell.textContent),
-      notes: [...(details?.querySelectorAll(":scope > p") ?? [])].slice(1).map((note) => note.textContent),
+      notes: [...(details?.querySelectorAll('[data-slot="popover-body"] > p') ?? [])].map((note) => note.textContent),
     }
     act(() => root.unmount())
     container.remove()

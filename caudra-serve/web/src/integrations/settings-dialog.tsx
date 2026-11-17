@@ -2,7 +2,7 @@ import { useId, useState, type FormEvent } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog"
 import { useApp } from "@/store"
 import { ExternalLink, IntegrationFailure } from "./parts"
@@ -131,9 +131,9 @@ function IntegrationsSettings() {
 
 export default function IntegrationsDialog({ open, onOpenChange, onCloseAutoFocus }: { open: boolean; onOpenChange: (open: boolean) => void; onCloseAutoFocus: (event: Event) => void }) {
   return <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent className="max-h-[90dvh] overflow-auto sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
+    <DialogContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
       <DialogHeader><DialogTitle>Integrations</DialogTitle><DialogDescription>Connect services on the machine running this server. Credentials stay on that machine.</DialogDescription></DialogHeader>
-      {open && <IntegrationsSettings />}
+      <DialogBody>{open && <IntegrationsSettings />}</DialogBody>
     </DialogContent>
   </Dialog>
 }

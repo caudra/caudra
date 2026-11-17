@@ -35,7 +35,7 @@ import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "@/projects/jump"
 import { FolderPicker } from "@/projects/folder-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "@/projects/remove-project"
-import { usePlaceActivity } from "@/projects/use-place-activity"
+import { usePlaceActivity, useProjectActivity } from "@/projects/use-place-activity"
 import { useLeaveSession } from "@/router"
 import { ActivityMark } from "@/sessions/activity-mark"
 import { Note } from "@/sessions/session-list"
@@ -314,6 +314,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const [removing, setRemoving] = useState(false)
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
   const main = project.worktrees?.find(worktree => worktree.main)
+  const activity = useProjectActivity(project)
   const forming = creating && reachable
   const newChat = () => void chatIn(projectGroup(project))
   return (
@@ -341,7 +342,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
         >
           <FolderIcon />
           <span className="truncate">{project.name}</span>
-          <RowActivity row={project} />
+          <ActivityMark activity={activity} />
         </SidebarMenuButton>
         {project.worktrees !== null && (
           <RowAction

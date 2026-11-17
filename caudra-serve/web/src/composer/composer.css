@@ -354,9 +354,6 @@
   }
 }
 
-.composer-dialog {
-  overflow-y: auto;
-}
 .composer-editing {
   display: flex;
   align-items: flex-start;

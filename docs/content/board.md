@@ -63,9 +63,9 @@ A chat's header shows the cards linked to its session. Clicking one opens the bo
 A card's **Commits** section has two lists:
 
 - **Made in linked sessions** lists the commits that a linked session made. Caudra knows them from the commits it records for each session, as the [graph](/docs/serve/#files-and-changes-experimental) shows them.
-- **Pinned** lists commits linked by hand. To pin one, open the commit and choose **Link to card…**.
+- **Pinned** lists commits linked by hand. To pin one, open the commit, or select it in the graph tab, and choose **Link to card…**.
 
-A commit's page shows the cards that pin it or whose sessions made it.
+A commit's page, its details in the graph tab, and its hover card in the Source Control graph show the cards that pin it or whose sessions made it. Click a card to open it on the board.
 
 Under **Branches and change requests**, a card can also link branch names and pull requests. Pull requests from a connected service open in their own tab.
 
