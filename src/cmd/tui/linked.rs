@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use caudra_acp::native::{self, OperationIds};
 use caudra_acp::{AcpHost, AcpParams, TabParams};
+use caudra_agent::peers::PeerHost;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
 use caudra_config::{Config, Feature, FeatureDisabled};
@@ -124,13 +125,15 @@ pub(super) struct Embedded {
 }
 
 /// Builds the host, then links it when `[experimental] serve` is on and the
-/// link storage opens. Linking that fails leaves the host running unlinked.
+/// link storage opens, with `peer_host`'s sessions sending mail through the
+/// hub that holds it. Linking that fails leaves the host running unlinked.
 pub(super) fn start(
     config: &Config,
     model: &Model,
     storage: &StateDir,
     hubs: &[String],
     state: &LinkState,
+    peer_host: Option<&PeerHost>,
     warnings: &mut Vec<String>,
 ) -> Embedded {
     let handoff = TabHandoff::default();
@@ -167,7 +170,8 @@ pub(super) fn start(
     let changed = handoff.link_updates();
     let tabs = handoff.attach(host.publisher());
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
-    let process = match connect(config, storage, hubs, &host, store, policy, status) {
+    let linking = (store, policy);
+    let process = match connect(config, storage, hubs, &host, linking, status, peer_host) {
         Ok(process) => process,
         Err(error) => {
             warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
@@ -253,9 +257,9 @@ fn connect(
     storage: &StateDir,
     hubs: &[String],
     host: &Arc<SharedHost>,
-    store: LinkStore,
-    policy: LiveNodePolicy,
+    (store, policy): (LinkStore, LiveNodePolicy),
     status: StatusFeed,
+    peer_host: Option<&PeerHost>,
 ) -> Result<LinkedProcess> {
     let projects = Projects::new(
         storage.clone(),
@@ -283,6 +287,8 @@ fn connect(
             },
             auto_local: config.link.auto_local,
             label: None,
+            peer_host: peer_host.cloned(),
+            mail_hub: config.link.mail_hub.clone(),
         },
     )?)
 }
@@ -436,6 +442,7 @@ mod tests {
             &storage,
             &[],
             &super::LinkState::default(),
+            None,
             &mut warnings,
         );
 
@@ -483,6 +490,7 @@ mod tests {
             &storage,
             &[HUB.to_owned()],
             &LinkState::default(),
+            None,
             &mut warnings,
         );
 

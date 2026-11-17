@@ -305,6 +305,9 @@ pub(super) struct Served {
     /// The relay `caudra serve` connects through, while the experiment is on.
     pub connect: Option<ConnectConfig>,
     pub forks: HostForks,
+    /// What the sessions message through, while that experiment is on and it
+    /// started.
+    pub peer_host: Option<Arc<PeerHost>>,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -396,6 +399,7 @@ pub(super) fn prepare(
     let stored_tools = stored_tools(cli.startup.features)?;
     let accounts = accounts(model_arg, &config.provider, &storage);
     let forks = HostForks::default();
+    let peer_host = headless::messaging_host(config.agent.features, &config.agent.messaging);
     Ok(Served {
         params: AcpParams {
             model,
@@ -414,10 +418,7 @@ pub(super) fn prepare(
                 cli.no_jit,
                 cli.no_snapshots,
                 HostReach {
-                    peer_host: headless::messaging_host(
-                        config.agent.features,
-                        &config.agent.messaging,
-                    ),
+                    peer_host: peer_host.clone(),
                     forks: Arc::clone(&forks),
                 },
             ),
@@ -438,6 +439,7 @@ pub(super) fn prepare(
             .enabled(Feature::Connect)
             .then_some(config.connect),
         forks,
+        peer_host,
     })
 }
 

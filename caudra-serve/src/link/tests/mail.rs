@@ -1,0 +1,324 @@
+//! Mail between the messaging sessions of linked processes. A process opens
+//! one `mail` channel to the hub that holds its machine's mail, which routes
+//! it as the node the link authenticated, with the server's own sessions as
+//! one more endpoint. Mail to an alias whose process is not linked waits at
+//! the hub until it links again.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use caudra_agent::AgentMode;
+use caudra_agent::peers::hub::{MailStore, QUEUED_AT_HUB, SqliteMailStore};
+use caudra_agent::peers::mail::{MailFrame, read_frame, write_frame};
+use caudra_agent::peers::{
+    HELD_REMOTE, NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, STATUS_HELD,
+    STATUS_QUEUED, handle_address,
+};
+use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
+use caudra_link::control::Policy;
+use caudra_link::identity::random_id;
+use caudra_link::{Channel, ChannelKind, CloseCode, LinkError, OpenHeader};
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
+use futures_lite::future::block_on;
+use tempfile::TempDir;
+use test_case::test_case;
+use tokio::time;
+
+use super::headless::{parts, state_dir};
+use super::relay::{Process, ended, refusal};
+use super::{HUB_LABEL, Rig, WAIT, eventually, link_hub};
+use crate::link::LinkHub;
+use crate::link::dial::LinkStore;
+use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
+use crate::link::registry::node_id;
+use crate::test_server::{TestServer, private_dir};
+use crate::{Access, Messaging};
+
+const CONTROLLER: &str = "controller";
+/// A host token as a [`PeerHost`] says it in its hello.
+const HOST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const SESSION_NAME: &str = "reviewer";
+const ALIAS: &str = "builder";
+const TEXT: &str = "the nightly build failed";
+const REQUEST: &str = "nightly-failure";
+const NEVER_ANSWERED: &str = "the hub never answered the mail channel";
+const NEVER_WELCOMED: &str = "the hub never welcomed the mail channel";
+const NEVER_LISTED: &str = "the hub never listed the recipient";
+const STILL_LISTED: &str = "the hub still lists the unlinked recipient";
+const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
+const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
+
+fn mail_policy(services: &[LinkService]) -> Policy {
+    Policy {
+        services: services
+            .iter()
+            .map(|service| service.name().to_owned())
+            .collect(),
+        ..Policy::default()
+    }
+}
+
+/// A hub that routes mail when `routes` says so.
+fn mail_hub(routes: bool) -> (Arc<LinkHub>, TempDir) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
+    if routes {
+        hub.route_mail();
+    }
+    (hub, state)
+}
+
+async fn open_mail(process: &Process) -> Result<Channel, LinkError> {
+    let header = OpenHeader::new(
+        ChannelKind::Mail,
+        random_id().unwrap().to_string(),
+        CONTROLLER.to_owned(),
+    );
+    time::timeout(WAIT, process.link.open(header))
+        .await
+        .expect(NEVER_ANSWERED)
+}
+
+/// Says hello on `channel`, and answers the node the hub's welcome names.
+async fn welcomed(channel: &mut Channel) -> String {
+    write_frame(channel, &hello()).await.unwrap();
+    match time::timeout(WAIT, read_frame(channel))
+        .await
+        .expect(NEVER_WELCOMED)
+        .unwrap()
+    {
+        Some(MailFrame::Welcome { node, .. }) => node,
+        other => panic!("{NEVER_WELCOMED}: {other:?}"),
+    }
+}
+
+fn hello() -> MailFrame {
+    MailFrame::Hello {
+        host: HOST_TOKEN.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_opens_one_mail_channel_welcomed_as_its_node() {
+    let (hub, _state) = mail_hub(true);
+    let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+
+    let mut first = open_mail(&process).await.unwrap();
+    let second = open_mail(&process).await;
+
+    assert_eq!(welcomed(&mut first).await, process.key);
+    assert_eq!(refusal(second), CloseCode::PolicyDenied);
+}
+
+#[test_case(true, &[]; "process_lacks_the_mail_service")]
+#[test_case(false, &[LinkService::Mail]; "hub_routes_no_mail")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mail_channel_needs_the_service_and_a_routing_hub(
+    routes: bool,
+    services: &[LinkService],
+) {
+    let (hub, _state) = mail_hub(routes);
+    let process = Process::link_under(&hub, mail_policy(services)).await;
+
+    assert_eq!(refusal(open_mail(&process).await), CloseCode::PolicyDenied);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_that_breaks_the_protocol_closes_the_mail_channel() {
+    let (hub, _state) = mail_hub(true);
+    let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let mut channel = open_mail(&process).await.unwrap();
+    welcomed(&mut channel).await;
+
+    write_frame(&mut channel, &hello()).await.unwrap();
+
+    assert_eq!(ended(&mut channel).await, Some(CloseCode::ProtocolError));
+}
+
+/// A machine paired with a hub, whose TUI links there with messaging of
+/// its own.
+struct Machine {
+    id: String,
+    host: PeerHost,
+    linked: Option<LinkedProcess>,
+    state: TempDir,
+    peers: TempDir,
+}
+
+impl Machine {
+    fn linked(rig: &Rig) -> Self {
+        let state = private_dir();
+        let store = LinkStore::open(state.path()).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        let peers = private_dir();
+        let host =
+            PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
+        let mut machine = Self {
+            id: node_id(store.identity().public()),
+            host,
+            linked: None,
+            state,
+            peers,
+        };
+        machine.link(rig);
+        machine
+    }
+
+    fn link(&mut self, rig: &Rig) {
+        let parts = parts(
+            &state_dir(&self.state),
+            self.state.path(),
+            LinkService::ALL.into(),
+            false,
+        );
+        let store = LinkStore::open(self.state.path()).unwrap();
+        let process = LinkedProcess::tui(
+            store,
+            NodeParts {
+                peer_host: Some(self.host.clone()),
+                ..parts
+            },
+        )
+        .unwrap();
+        self.linked = Some(process);
+        rig.until_online(&self.id, true);
+    }
+
+    fn unlink(&mut self, rig: &Rig) {
+        self.linked.take().unwrap().disconnect().unwrap();
+        rig.until_online(&self.id, false);
+    }
+
+    fn register(&self, alias: Option<&str>) -> PeerSession {
+        register(&self.host, self.peers.path(), alias)
+    }
+}
+
+fn register(host: &PeerHost, cwd: &Path, alias: Option<&str>) -> PeerSession {
+    let descriptor = PeerDescriptor {
+        session_id: SessionId::generate(),
+        name: SESSION_NAME.to_owned(),
+        cwd: cwd.canonicalize().unwrap(),
+        mode: AgentMode::Build,
+        permission_mode: PermissionMode::Ask,
+        inbound: InboundPolicy::Auto,
+        blocked: false,
+        busy: false,
+    };
+    let controls = StoredPeerControls {
+        handle: alias.map(str::to_owned),
+        ..StoredPeerControls::default()
+    };
+    let session = host
+        .register_with_controls(descriptor, &MessagingConfig::default(), Some(controls))
+        .unwrap();
+    session.claim_handle().unwrap();
+    session
+}
+
+/// `wanted` as the hub lists it to `session`, once it does.
+fn listed(session: &PeerSession, wanted: SessionId) -> PeerInfo {
+    let mut found = None;
+    eventually(NEVER_LISTED, || {
+        found = listing(session, wanted);
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+fn listing(session: &PeerSession, wanted: SessionId) -> Option<PeerInfo> {
+    block_on(session.list())
+        .ok()?
+        .into_iter()
+        .find(|peer| peer.session_id == wanted)
+}
+
+/// The node of the agent the hub pinned `alias` to, once it did.
+fn pinned(rig: &Rig, alias: &str) -> String {
+    let mut node = None;
+    eventually(NEVER_PINNED, || {
+        node = SqliteMailStore::open(&rig.hub.state_dir)
+            .ok()
+            .and_then(|mut store| store.pin(alias).ok().flatten())
+            .map(|pin| pin.node);
+        node.is_some()
+    });
+    node.unwrap()
+}
+
+fn held_reasons(session: &PeerSession) -> Vec<String> {
+    session.held().into_iter().map(|held| held.reason).collect()
+}
+
+fn routing_mail(host: Option<PeerHost>) -> Rig {
+    Rig::around(TestServer::start_with_access(Access {
+        messaging: Some(Messaging { host }),
+        ..Access::default()
+    }))
+}
+
+#[test]
+fn sessions_on_linked_machines_message_each_other_through_their_hub() {
+    let rig = routing_mail(None);
+    let sender = Machine::linked(&rig);
+    let recipient = Machine::linked(&rig);
+    let from = sender.register(None);
+    let to = recipient.register(None);
+    let target = listed(&from, to.session_id()).target;
+
+    let receipt = block_on(from.send(&target, TEXT, None, REQUEST)).unwrap();
+
+    assert_eq!(receipt.status, STATUS_HELD);
+    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+}
+
+#[test]
+fn the_servers_own_sessions_take_mail_from_linked_machines() {
+    let peers = private_dir();
+    let own = PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
+    let rig = routing_mail(Some(own.clone()));
+    let sender = Machine::linked(&rig);
+    let from = sender.register(None);
+    let to = register(&own, peers.path(), None);
+    let target = listed(&from, to.session_id()).target;
+
+    let receipt = block_on(from.send(&target, TEXT, None, REQUEST)).unwrap();
+
+    assert_eq!(receipt.status, STATUS_HELD);
+    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+}
+
+#[test]
+fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
+    let rig = routing_mail(None);
+    let sender = Machine::linked(&rig);
+    let mut recipient = Machine::linked(&rig);
+    let from = sender.register(None);
+    let to = recipient.register(Some(ALIAS));
+    eventually(NEVER_LISTED, || {
+        listing(&from, to.session_id()).is_some_and(|peer| peer.handle.as_deref() == Some(ALIAS))
+    });
+    assert_eq!(pinned(&rig, ALIAS), recipient.id);
+    recipient.unlink(&rig);
+    eventually(STILL_LISTED, || listing(&from, to.session_id()).is_none());
+
+    let receipt = block_on(from.send_named(&handle_address(ALIAS), TEXT, None, REQUEST)).unwrap();
+    recipient.link(&rig);
+
+    assert_eq!(
+        (receipt.status.as_str(), receipt.reason.as_deref()),
+        (STATUS_QUEUED, Some(QUEUED_AT_HUB))
+    );
+    eventually(NEVER_DELIVERED, || !to.held().is_empty());
+    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+}
+
+#[test]
+fn a_machine_whose_hub_routes_no_mail_has_no_hub() {
+    let rig = Rig::start();
+    let machine = Machine::linked(&rig);
+    let session = machine.register(None);
+
+    assert_eq!(block_on(session.list()).unwrap_err(), NO_HUB);
+}

@@ -1,0 +1,387 @@
+//! Mail between the messaging sessions of linked processes. The hub routes
+//! each `mail` channel a node opens through its [`MailRouter`], with the
+//! server's own sessions as one more endpoint, and a node opens one channel
+//! to the hub that holds its mail, through which its [`PeerHost`] sends.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use caudra_agent::peers::PeerHost;
+use caudra_agent::peers::hub::{self, MailRouter, RouterOptions, SqliteMailStore};
+use caudra_agent::peers::mail::{
+    MAIL_BACKLOG, MailClient, MailError, MailFrame, SenderNode, read_frame, write_frame,
+};
+use caudra_config::LinkService;
+use caudra_link::control::{Control, Message};
+use caudra_link::identity::{Locator, random_id};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
+use caudra_storage::StateDir;
+use futures_lite::future;
+use futures_lite::io::{AsyncRead, AsyncWrite, split};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+
+use super::dial::Hub;
+use super::headless::host_label;
+use super::registry::node_id;
+use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
+
+/// Frames of one channel whose work runs at once, past which the hub reads
+/// no more of its frames until some of that work ends.
+const MAX_MAIL_TASKS: usize = 256;
+const MAIL_OFF: &str = "cross-session messaging is off on this server";
+const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
+const MAIL_NOT_SERVED: &str = "the process does not list the mail service";
+const MAIL_OPEN_ALREADY: &str = "the link has a mail channel already";
+const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
+pub(crate) const MAIL_HUB_AMBIGUOUS: &str = "This machine links to several hubs, so messaging needs `mail_hub` under [link] to name the one that holds its mail";
+pub(crate) const MAIL_HUB_UNKNOWN: &str =
+    "`mail_hub` under [link] names no hub this machine links to, so messaging has no hub";
+
+/// Where the hub keeps the aliases it pinned and the mail it holds for them.
+type HubMailStore = SqliteMailStore;
+
+pub(super) type HubRouter = MailRouter<HubMailStore>;
+
+fn open_store(state: &StateDir) -> Result<HubMailStore, String> {
+    HubMailStore::open(state)
+}
+
+impl LinkHub {
+    /// Routes mail between the messaging sessions of linked processes, as
+    /// the server does while cross-session messaging is on. A store that
+    /// does not open leaves every mail channel refused, and the rest of the
+    /// server unaffected.
+    pub(crate) fn route_mail(&self) {
+        let routed = open_store(&self.store)
+            .map(|store| MailRouter::new(store, self.own_mail_node(), RouterOptions::default()))
+            .inspect_err(|error| tracing::warn!(%error, "the server routes no mail"));
+        if self.mail.set(routed).is_err() {
+            tracing::warn!("the server's link hub was asked to route mail twice");
+        }
+    }
+
+    /// Takes `host`, the server's own sessions, into the mail it routes, as
+    /// this machine.
+    pub(crate) fn host_mail(&self, host: &PeerHost) {
+        let Some(Ok(router)) = self.mail.get() else {
+            return;
+        };
+        if let Err(error) = hub::attach_local(router, host) {
+            tracing::warn!(%error, "the server's own sessions take no mail");
+        }
+    }
+
+    /// Serves a `mail` channel process `instance` of node `id` opened, unless
+    /// the server routes no mail, the process does not list the service, or
+    /// its link has one already: `opened` says so.
+    pub(super) async fn open_mail(
+        self: Arc<Self>,
+        id: String,
+        kind: NodeKind,
+        instance: Locator,
+        responder: Responder,
+        control: Control,
+        opened: Arc<AtomicBool>,
+    ) {
+        let router = match self.admit_mail(&id, &instance, &opened) {
+            Ok(router) => router,
+            Err(reason) => {
+                tracing::debug!(node = %id, reason, "refused a mail channel");
+                let _ = responder.refuse(CloseCode::PolicyDenied);
+                return;
+            }
+        };
+        let node = self.mail_node(&id, kind).await;
+        match responder.accept().await {
+            Ok(channel) => serve_mail(router, node, channel, control).await,
+            Err(error) => tracing::debug!(node = %id, %error, "a mail channel did not open"),
+        }
+    }
+
+    fn admit_mail(
+        &self,
+        id: &str,
+        instance: &Locator,
+        opened: &AtomicBool,
+    ) -> Result<HubRouter, &'static str> {
+        let router = match self.mail.get() {
+            Some(Ok(router)) => router.clone(),
+            Some(Err(_)) => return Err(MAIL_STORE_CLOSED),
+            None => return Err(MAIL_OFF),
+        };
+        let serves = self
+            .linked()
+            .get(id)
+            .and_then(|node| {
+                node.instances
+                    .iter()
+                    .find(|attached| attached.instance == *instance)
+            })
+            .is_some_and(|attached| attached.policy.services.contains(LinkService::Mail.name()));
+        if !serves {
+            return Err(MAIL_NOT_SERVED);
+        }
+        if opened.swap(true, Ordering::SeqCst) {
+            return Err(MAIL_OPEN_ALREADY);
+        }
+        Ok(router)
+    }
+
+    /// Node `id` as its mail names it: a process sharing the server's state
+    /// is this machine, and a paired node goes by the name the hub has for
+    /// it.
+    async fn mail_node(&self, id: &str, kind: NodeKind) -> SenderNode {
+        if kind == NodeKind::Local {
+            return self.own_mail_node();
+        }
+        let (pairing, wanted) = (Arc::clone(&self.pairing), id.to_owned());
+        let label = blocking(move || {
+            pairing.registry.list().ok().and_then(|records| {
+                records
+                    .into_iter()
+                    .find(|record| record.id == wanted)
+                    .map(|record| record.label().to_owned())
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| id.to_owned());
+        SenderNode {
+            id: id.to_owned(),
+            label,
+        }
+    }
+
+    fn own_mail_node(&self) -> SenderNode {
+        SenderNode {
+            id: node_id(self.acceptor.identity()),
+            label: host_label()
+                .map_or_else(|| LOCAL_LABEL.to_owned(), |label| label.as_str().to_owned()),
+        }
+    }
+}
+
+/// Routes the frames of `channel`, the mail channel of `node`, until it ends.
+/// A frame that breaks the protocol closes it, told on `control`.
+async fn serve_mail(router: HubRouter, node: SenderNode, channel: Channel, control: Control) {
+    let id = channel.id();
+    let (connection, frames) = router.connect(node);
+    let (mut reader, mut writer) = split(channel);
+    let working = Arc::new(Semaphore::new(MAX_MAIL_TASKS));
+    let reading = async {
+        while let Some(frame) = read_frame(&mut reader).await? {
+            let Some(task) = connection.receive(frame)? else {
+                continue;
+            };
+            let Ok(permit) = Arc::clone(&working).acquire_owned().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                task.await;
+                drop(permit);
+            });
+        }
+        Ok::<_, MailError>(())
+    };
+    let writing = async {
+        while let Ok(frame) = frames.recv_async().await {
+            write_frame(&mut writer, &frame).await?;
+        }
+        Ok(())
+    };
+    match future::or(reading, writing).await {
+        Ok(()) => {}
+        Err(MailError::Io(error)) => tracing::debug!(%error, "a mail channel ended"),
+        Err(error) => {
+            tracing::warn!(%error, "closed a mail channel that broke its protocol");
+            let _ = control.send(Message::ChannelClosed {
+                channel: id.to_string(),
+                code: CloseCode::ProtocolError,
+            });
+        }
+    }
+}
+
+/// A process's way to the hub that holds its machine's mail: the hub
+/// `[link] mail_hub` names, else the server of this machine while it links
+/// there, else the only hub it links to.
+pub(crate) struct NodeMail {
+    host: PeerHost,
+    named: Option<String>,
+    hub: Mutex<Option<Hub>>,
+}
+
+impl NodeMail {
+    pub(crate) fn new(host: PeerHost, named: Option<String>) -> Self {
+        Self {
+            host,
+            named,
+            hub: Mutex::default(),
+        }
+    }
+
+    /// Picks the hub of `hubs`, every hub the process links to now, that
+    /// holds its mail, logging which key to set when none fits.
+    pub(crate) fn choose(&self, hubs: &[Hub]) {
+        let chosen = mail_hub(hubs, self.named.as_deref());
+        if let Err(reason) = &chosen {
+            tracing::warn!(named = ?self.named, reason, "messaging has no hub");
+        }
+        *self.hub.lock().unwrap_or_else(PoisonError::into_inner) = chosen.ok().flatten().cloned();
+    }
+
+    /// Opens the mail channel over `link`, a link to `hub` just made, when
+    /// `hub` holds this machine's mail. The channel's host sends through it
+    /// until the task ends with it.
+    pub(crate) fn open(
+        &self,
+        hub: &Hub,
+        link: &Link,
+        controller: String,
+    ) -> Option<JoinHandle<()>> {
+        let holds = self
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            == Some(hub);
+        holds.then(|| tokio::spawn(link_mail(link.clone(), self.host.clone(), controller)))
+    }
+}
+
+/// The hub of `hubs` that holds the mail, `None` for none at all, or why
+/// none fits.
+fn mail_hub<'a>(hubs: &'a [Hub], named: Option<&str>) -> Result<Option<&'a Hub>, &'static str> {
+    if let Some(name) = named {
+        return hubs
+            .iter()
+            .find(|hub| matches!(hub, Hub::Paired { id, label } if id == name || label == name))
+            .map(Some)
+            .ok_or(MAIL_HUB_UNKNOWN);
+    }
+    if let Some(local) = hubs.iter().find(|hub| !matches!(hub, Hub::Paired { .. })) {
+        return Ok(Some(local));
+    }
+    match hubs {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        _ => Err(MAIL_HUB_AMBIGUOUS),
+    }
+}
+
+/// Opens a `mail` channel over `link` as controller `controller`, says
+/// `host`'s hello, and once welcomed sends `host`'s mail through it until
+/// it ends, which detaches the host again.
+async fn link_mail(link: Link, host: PeerHost, controller: String) {
+    let opened = match random_id() {
+        Ok(request) => {
+            let header = OpenHeader::new(ChannelKind::Mail, request.to_string(), controller);
+            link.open(header).await
+        }
+        Err(error) => Err(error),
+    };
+    let channel = match opened {
+        Ok(channel) => channel,
+        Err(error) => {
+            tracing::warn!(%error, "the hub took no mail channel from this machine");
+            return;
+        }
+    };
+    let (mut reader, mut writer) = split(channel);
+    let node = match welcomed(&mut reader, &mut writer, &host).await {
+        Ok(node) => node,
+        Err(error) => {
+            tracing::warn!(%error, "the mail channel closed before the hub welcomed it");
+            return;
+        }
+    };
+    let (outbound, to_hub) = flume::bounded(MAIL_BACKLOG);
+    let (from_hub, inbound) = flume::bounded(MAIL_BACKLOG);
+    MailClient::attach(&host, node, outbound, inbound, None);
+    let reading = async {
+        while let Some(frame) = read_frame(&mut reader).await? {
+            if from_hub.send_async(frame).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, MailError>(())
+    };
+    let writing = async {
+        while let Ok(frame) = to_hub.recv_async().await {
+            write_frame(&mut writer, &frame).await?;
+        }
+        Ok::<_, MailError>(())
+    };
+    if let Err(error) = future::or(reading, writing).await {
+        tracing::debug!(%error, "the mail channel to the hub ended");
+    }
+}
+
+/// Says `host`'s hello and answers the machine the hub's welcome names.
+async fn welcomed(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    host: &PeerHost,
+) -> Result<SenderNode, MailError> {
+    write_frame(writer, &host.mail_hello()).await?;
+    match read_frame(reader).await? {
+        Some(MailFrame::Welcome { node, label }) => Ok(SenderNode { id: node, label }),
+        _ => Err(MailError::Protocol(NO_WELCOME)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::{MAIL_HUB_AMBIGUOUS, MAIL_HUB_UNKNOWN, mail_hub};
+    use crate::link::dial::Hub;
+
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    const UNKNOWN: &str = "unknown";
+    const LOCAL_SOCKET: &str = "socket";
+
+    fn id_of(name: &str) -> String {
+        format!("{name}-id")
+    }
+
+    fn paired(name: &str) -> Hub {
+        Hub::Paired {
+            id: id_of(name),
+            label: name.to_owned(),
+        }
+    }
+
+    #[test_case(&[], None, Ok(None); "no_hub")]
+    #[test_case(&[FIRST], None, Ok(Some(FIRST)); "the_only_hub")]
+    #[test_case(&[FIRST, SECOND], None, Err(MAIL_HUB_AMBIGUOUS); "several_hubs")]
+    #[test_case(&[FIRST, SECOND], Some(SECOND), Ok(Some(SECOND)); "the_named_hub")]
+    #[test_case(&[FIRST], Some(UNKNOWN), Err(MAIL_HUB_UNKNOWN); "an_unknown_name")]
+    fn mail_goes_to_the_named_or_only_hub(
+        hubs: &[&str],
+        named: Option<&str>,
+        expected: Result<Option<&str>, &str>,
+    ) {
+        let hubs: Vec<Hub> = hubs.iter().map(|name| paired(name)).collect();
+        let expected = expected.map(|hub| hub.map(paired));
+        assert_eq!(mail_hub(&hubs, named).map(|hub| hub.cloned()), expected);
+    }
+
+    #[test]
+    fn a_hub_is_named_by_its_id_too() {
+        let hubs = [paired(FIRST), paired(SECOND)];
+        assert_eq!(mail_hub(&hubs, Some(&id_of(SECOND))), Ok(Some(&hubs[1])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_server_of_this_machine_holds_the_mail_unless_named() {
+        let local = Hub::Local(LOCAL_SOCKET.into());
+        let hubs = [paired(FIRST), local.clone()];
+        assert_eq!(mail_hub(&hubs, None), Ok(Some(&local)));
+        assert_eq!(mail_hub(&hubs, Some(FIRST)), Ok(Some(&hubs[0])));
+    }
+}

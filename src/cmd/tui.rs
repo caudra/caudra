@@ -1949,6 +1949,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             &storage,
             &cli.link,
             &link_state,
+            peer_host.as_deref(),
             &mut warnings,
         );
         let opener: caudra_ui::TabOpener = {

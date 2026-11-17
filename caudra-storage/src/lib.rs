@@ -36,6 +36,7 @@ pub mod integrations;
 pub mod learning;
 pub mod local_documents;
 pub mod log;
+pub mod mail;
 pub mod mcp_trust;
 pub mod media;
 pub mod memory_journal;

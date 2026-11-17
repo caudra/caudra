@@ -444,7 +444,7 @@ impl RunningNode {
     }
 }
 
-fn state_dir(state: &TempDir) -> StateDir {
+pub(super) fn state_dir(state: &TempDir) -> StateDir {
     StateDir::from_path(state.path().canonicalize().unwrap())
 }
 
@@ -462,7 +462,7 @@ fn tree(state: &Path) -> PathBuf {
     root
 }
 
-fn parts(
+pub(super) fn parts(
     state_dir: &StateDir,
     root: &Path,
     services: BTreeSet<LinkService>,
@@ -483,6 +483,8 @@ fn parts(
         hubs: Vec::new(),
         auto_local,
         label: None,
+        peer_host: None,
+        mail_hub: None,
     }
 }
 

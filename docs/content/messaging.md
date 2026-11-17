@@ -1,29 +1,40 @@
 ---
 title: "Cross-session messaging"
-description: "Let live sessions and scripts on one machine message each other (experimental)."
+description: "Let live sessions on your machines, and scripts, message each other through your hub (experimental)."
 ---
 
-Experimental cross-session messaging lets live main sessions on the same Unix host exchange text, including sessions in separate terminals or TUI tabs. It supports the TUI, an active one-shot `--print` run, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and scripts can send with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
+Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI, an active one-shot `--print` run, `caudra node`, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and a script can send to the sessions on its own machine with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 
-Messaging is off by default. Enable it in the **global** `caudra.toml` and restart each participating Caudra process:
+Messaging is off by default. It needs the `serve` switch too. Enable both in the **global** `caudra.toml` of each machine and restart each participating Caudra process:
 
 ```toml
 [experimental]
 cross_session_messaging = true
+serve = true
 
 [agent.messaging]
 inbound = "auto"
 ```
 
-A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+With `cross_session_messaging` on and `serve` off, a TUI starts without messaging and warns that it needs `serve = true`. A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+
+## The hub
+
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+
+A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
+
+The hub names the machine each message comes from by the keys of its link, never by what the sender claims. Under the `auto` inbound policy, a message from another machine waits for your approval. See [inbound policy and trust](/docs/permissions/#cross-session-messages).
+
+A message to a [messaging name](#messaging-names) whose session is not linked right now waits at the hub, which delivers it once the session links again. The sender gets `queued`. The hub keeps such messages for 7 days, at most 1,000 for one name and 10,000 in total, in its `caudra.db`. A name belongs to the first machine that used it, so a session on another machine cannot take it over. A message to a word target, a topic, or a broadcast needs a live recipient.
 
 On Linux and macOS, a TUI with this switch or the experimental `serve` switch on lists its sessions on a local socket, so the [web server](/docs/serve/#session-status) can show what each one does. A session on a remote workspace is not listed. A sandboxed session is listed, because its TUI runs on this machine. A title longer than 256 bytes is cut to that length in the list, and a session whose directory path is longer than 4096 bytes is not listed.
 
 Any Caudra process of your user on this machine can read that list: each session's id, title, and directory, whether it is working, idle, or waiting on a permission request or a question, and the names of the subagents it runs. The list holds no conversation text. Only your user may enter the socket's directory, and each side checks that the process on the other end runs as your user before it reads or sends anything. A TUI holds a lock on what it leaves in that directory while it runs, and a TUI that starts removes what a TUI killed or crashed left there, once no TUI holds it and nothing listens on its socket. A TUI that does not answer within 2 seconds, such as one suspended with Ctrl-Z, is left out of the list until it answers again.
 
-Discovery can read every running TUI, up to 128 of them. A TUI with the switch off does not use up the room messaging has for finding the others. A TUI that answers the list with an error, or runs another version of Caudra, can still use it up. The list shows at most 128 sessions, and of one TUI's sessions only as many as fit its 64 KiB reply, always chosen in the same order. With the switch off, a TUI refuses every message sent to that socket.
+The list reads every running TUI, up to 128 of them. A TUI that answers with an error, or runs another version of Caudra, still takes up one of those places. The list shows at most 128 sessions, and of one TUI's sessions only as many as fit its 64 KiB reply, always chosen in the same order. With the switch off, a TUI refuses every message sent to that socket.
 
 ## Find peers and review messages
 

@@ -56,6 +56,13 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+#[cfg(test)]
+macro_rules! mail_downgrade {
+    () => {
+        "DROP TABLE mail_queue; DROP TABLE mail_agents;"
+    };
+}
+
 /// Schema 56 changes data, not the table layout.
 #[cfg(test)]
 macro_rules! prefixed_ids_downgrade {
@@ -89,12 +96,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 56 to 52, for the tests here and in the modules below that
+/// Undoes schemas 57 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            mail_downgrade!(),
             prefixed_ids_downgrade!(),
             board_downgrade!(),
             commit_origins_downgrade!(),
@@ -159,7 +167,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = prefixed_ids::VERSION;
+const SCHEMA_VERSION: i64 = 57;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1128,6 +1136,11 @@ const MIGRATIONS: &[Migration] = &[
         to: prefixed_ids::VERSION,
         sql: "",
     },
+    Migration {
+        from: prefixed_ids::VERSION,
+        to: 57,
+        sql: crate::mail::TABLES,
+    },
 ];
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
@@ -1429,7 +1442,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1458,7 +1471,8 @@ fn full_schema() -> String {
         crate::script_runs::STORE_COLUMNS,
         crate::script_runs::REPORTS_TABLE,
         crate::commit_origins::TABLE,
-        crate::board::TABLES
+        crate::board::TABLES,
+        crate::mail::TABLES
     )
 }
 
@@ -8533,11 +8547,18 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const BOARD_DOWNGRADE: &str = board_downgrade!();
+    const MAIL_DOWNGRADE: &str = mail_downgrade!();
+    const MAIL_PREVIOUS_SCHEMA: i64 = 56;
+    const BOARD_DOWNGRADE: &str = concat!(mail_downgrade!(), board_downgrade!());
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
-    const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(board_downgrade!(), commit_origins_downgrade!());
+    const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        mail_downgrade!(),
+        board_downgrade!(),
+        commit_origins_downgrade!()
+    );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        mail_downgrade!(),
         board_downgrade!(),
         commit_origins_downgrade!(),
         tool_call_record_downgrade!()
@@ -16386,6 +16407,44 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn mail_migration_adds_the_tables_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.connection.execute_batch(MAIL_DOWNGRADE).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MAIL_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(
+            state
+                .path()
+                .join(BACKUPS_DIR)
+                .join(format!("{SESSIONS_DB_FILE}.v{MAIL_PREVIOUS_SCHEMA}.bak")),
+        )
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            MAIL_PREVIOUS_SCHEMA
+        );
+        for query in ["SELECT 1 FROM mail_agents", "SELECT 1 FROM mail_queue"] {
+            assert!(backup.prepare(query).is_err(), "{BACKUP_KEEPS_ORIGIN}");
+        }
+    }
+
     fn turn_request(cost_usd: Option<f64>) -> TurnTotals {
         TurnTotals {
             input_tokens: 10,
@@ -17397,6 +17456,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::mail::TABLES, "")
                     .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")
@@ -17522,6 +17582,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::mail::TABLES, "")
                     .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")

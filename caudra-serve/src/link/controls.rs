@@ -336,6 +336,9 @@ impl LinkedControl {
         if self.dialer.stop.is_cancelled() {
             return;
         }
+        if let Some(mail) = &self.dialer.mail {
+            mail.choose(&hubs);
+        }
         for hub in hubs {
             if tasks
                 .iter()

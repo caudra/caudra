@@ -89,6 +89,7 @@ fn node_parts(
         link,
         connect: _,
         forks: _,
+        peer_host,
     } = served;
     let roots = match (roots.is_empty(), link.roots.is_empty()) {
         (false, _) => roots,
@@ -125,6 +126,8 @@ fn node_parts(
         hubs: if hubs.is_empty() { link.hubs } else { hubs },
         auto_local: link.auto_local,
         label: name,
+        peer_host: peer_host.as_deref().cloned(),
+        mail_hub: link.mail_hub,
     };
     Ok((parts, guards))
 }

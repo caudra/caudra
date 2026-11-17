@@ -4,9 +4,10 @@
 //! any other, header and bytes unchanged, to the process that announced it,
 //! whose node admits it again under its own policy. A session no process
 //! announced, as a private one never is, is refused before any node hears
-//! of it.
+//! of it. A `mail` channel goes to the hub's mail router instead.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use caudra_link::control::{Control, Message};
 use caudra_link::identity::Locator;
@@ -21,10 +22,14 @@ use super::registry::{TUI_GRANT, node_id};
 use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::node::Node;
 
-/// Admits only `native` channels from a linked process. [`LinkHub`] then
-/// checks the grant and the address of each.
-pub(super) fn native_only(header: &OpenHeader) -> Result<(), LinkError> {
-    if header.kind == ChannelKind::Native.as_str() {
+/// Admits only `native` and `mail` channels from a linked process.
+/// [`LinkHub`] then checks the grant and the address of a native one, and the
+/// service a mail one needs.
+pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
+    if [ChannelKind::Native, ChannelKind::Mail]
+        .iter()
+        .any(|kind| header.kind == kind.as_str())
+    {
         Ok(())
     } else {
         Err(LinkError::Closed(CloseCode::PolicyDenied))
@@ -55,6 +60,7 @@ impl LinkHub {
         link: &HubLink,
     ) {
         let mut channels = JoinSet::new();
+        let mail = Arc::new(AtomicBool::new(false));
         loop {
             let opened = tokio::select! {
                 opened = link.link.accept() => opened,
@@ -63,6 +69,17 @@ impl LinkHub {
             let Ok((header, responder)) = opened else {
                 return;
             };
+            if header.kind == ChannelKind::Mail.as_str() {
+                channels.spawn(Arc::clone(self).open_mail(
+                    id.to_owned(),
+                    kind,
+                    instance.clone(),
+                    responder,
+                    link.link.control(),
+                    Arc::clone(&mail),
+                ));
+                continue;
+            }
             channels.spawn(Arc::clone(self).open_channel(
                 id.to_owned(),
                 kind,

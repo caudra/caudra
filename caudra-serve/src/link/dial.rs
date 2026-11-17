@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
+use caudra_config::LinkService;
 use caudra_link::control::{Counter, Hello, Message, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::transport::WebSocketTransport;
@@ -31,6 +32,7 @@ use url::Url;
 
 use super::channels::{Served, serve_link};
 use super::controls::{LinkActivity, LinkPhase};
+use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
 use super::{blocking, now_ms};
 use crate::print_line;
@@ -229,6 +231,8 @@ pub(crate) struct Dialer {
     pub activity: LinkActivity,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
+    /// How its messaging sessions reach the hub that holds their mail.
+    pub mail: Option<NodeMail>,
     pub stop: CancellationToken,
 }
 
@@ -430,6 +434,17 @@ impl Dialer {
         };
         let mut driven = tokio::spawn(driver);
         let _opened = self.activity.linked(hub, link.clone());
+        let mailing = self
+            .mail
+            .as_ref()
+            .filter(|_| {
+                self.policy
+                    .snapshot()
+                    .policy
+                    .services
+                    .contains(&LinkService::Mail)
+            })
+            .and_then(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
         let served = (self.served)();
         let mut serving = tokio::spawn({
             let link = link.clone();
@@ -474,6 +489,9 @@ impl Dialer {
             let _ = driven.await;
         }
         serving.abort();
+        if let Some(mailing) = mailing {
+            mailing.abort();
+        }
         end
     }
 

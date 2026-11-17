@@ -17,6 +17,8 @@ use caudra_storage::id::AgentId;
 use futures_lite::future;
 use tracing::warn;
 
+pub use super::hub_store::SqliteMailStore;
+
 use super::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, MailFuture, SenderNode, fit_peers,
 };

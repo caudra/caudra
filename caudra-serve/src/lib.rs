@@ -65,6 +65,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
+use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::ConnectConfig;
 use caudra_docs::DocsLibrary;
@@ -496,13 +497,22 @@ pub struct Server {
 /// more names a browser may reach it under, the origins of pages besides
 /// its own that may send it requests that change something, and the
 /// `caudra connect` relay, `None` while the experiment is off, and how to
-/// reach it, from the environment when `None`.
+/// reach it, from the environment when `None`. With `messaging`, it routes
+/// mail between linked processes too.
 #[derive(Default)]
 pub struct Access {
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
     pub connect: Option<ConnectConfig>,
     pub connect_network: Option<RelayNetwork>,
+    pub messaging: Option<Messaging>,
+}
+
+/// Cross-session messaging, while that experiment is on: the server routes
+/// mail between the messaging sessions of the processes linked to it, its
+/// own `host`'s among them once that started.
+pub struct Messaging {
+    pub host: Option<PeerHost>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -574,6 +584,12 @@ impl Server {
                 tracing::warn!(reason = %unavailable, "the server starts without linking");
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
+        if let (Ok(links), Some(messaging)) = (&links, &access.messaging) {
+            links.route_mail();
+            if let Some(host) = &messaging.host {
+                links.host_mail(host);
+            }
+        }
         let links_at_stop = links.as_ref().ok().cloned();
         let connect = Arc::new(Connect::new(
             access.connect,

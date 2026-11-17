@@ -9,7 +9,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_link::control::{Counter, Holder, InventorySession, Message, ProcessKind};
+use caudra_link::control::{
+    Counter, Hello, Holder, InventorySession, Message, Policy, ProcessKind,
+};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::testing::awaiting_close_advisory;
 #[cfg(unix)]
@@ -75,6 +77,11 @@ pub(super) struct Process {
 impl Process {
     /// Pairs a new node with `hub`, and links a process of it.
     pub(super) async fn link(hub: &Arc<LinkHub>) -> Self {
+        Self::link_under(hub, Policy::default()).await
+    }
+
+    /// [`Self::link`] for a process whose hello tells `policy`.
+    pub(super) async fn link_under(hub: &Arc<LinkHub>, policy: Policy) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = NodeIdentity::load_or_create(&root).unwrap();
@@ -88,7 +95,15 @@ impl Process {
             hub.accept(hub_frames),
         )
         .unwrap();
-        Self::started(hub, &identity, node_session, hub_session, Some(state)).await
+        Self::started(
+            hub,
+            &identity,
+            node_session,
+            hub_session,
+            Some(state),
+            policy,
+        )
+        .await
     }
 
     /// Links a process that shares the hub's state at `root`, and so its key, over the
@@ -107,7 +122,15 @@ impl Process {
             hub.accept_local(hub_frames),
         )
         .unwrap();
-        Self::started(hub, &identity, node_session, hub_session, None).await
+        Self::started(
+            hub,
+            &identity,
+            node_session,
+            hub_session,
+            None,
+            Policy::default(),
+        )
+        .await
     }
 
     async fn started(
@@ -116,12 +139,16 @@ impl Process {
         node_session: Session,
         hub_session: Session,
         state: Option<TempDir>,
+        policy: Policy,
     ) -> Self {
         tokio::spawn(Arc::clone(hub).serve(hub_session));
         let instance = random_id().unwrap();
         let options = LinkOptions {
             addresses: Vec::new(),
-            hello: hello(identity.public(), instance.clone(), ProcessKind::Headless),
+            hello: Hello {
+                policy,
+                ..hello(identity.public(), instance.clone(), ProcessKind::Headless)
+            },
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
         };
@@ -224,7 +251,7 @@ fn pattern(seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn refusal(opened: Result<Channel, LinkError>) -> CloseCode {
+pub(super) fn refusal(opened: Result<Channel, LinkError>) -> CloseCode {
     match opened {
         Ok(_) => panic!("{OPENED_REFUSED}"),
         Err(error) => error.close_code(),
@@ -257,7 +284,7 @@ async fn exchange(channel: Channel, said: &[u8]) -> Vec<u8> {
 }
 
 /// Why `channel` ended, once its far side did.
-async fn ended(channel: &mut Channel) -> Option<CloseCode> {
+pub(super) async fn ended(channel: &mut Channel) -> Option<CloseCode> {
     let mut rest = Vec::new();
     let read = time::timeout(WAIT, channel.read_to_end(&mut rest))
         .await

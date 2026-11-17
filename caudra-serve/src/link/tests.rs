@@ -1869,6 +1869,7 @@ fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer
             projects: Arc::clone(&projects),
             node_key: node_key.clone(),
         }),
+        mail: None,
         stop,
     })
 }
@@ -1927,6 +1928,8 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 mod connect;
 mod directory;
 mod headless;
+#[cfg(unix)]
+mod mail;
 mod native;
 mod relay;
 mod stalled_disk;

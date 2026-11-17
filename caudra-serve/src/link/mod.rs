@@ -13,6 +13,7 @@ mod directory;
 mod headless;
 mod linked;
 mod lists;
+mod mail;
 mod policy;
 mod registry;
 mod relay;
@@ -83,6 +84,7 @@ pub use headless::{
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
+use mail::HubRouter;
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;
@@ -264,6 +266,8 @@ pub(crate) struct LinkHub {
     fetches: AtomicU64,
     /// The server's own host, which joins native channels to its sessions.
     own: OnceLock<NativeHost>,
+    /// What routes mail while cross-session messaging is on, or why it cannot.
+    mail: OnceLock<Result<HubRouter, String>>,
     /// Where the server's own sessions, and those of the processes sharing its state, are
     /// saved.
     store: StateDir,
@@ -303,6 +307,7 @@ impl LinkHub {
             seen_at_stop: Mutex::default(),
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
+            mail: OnceLock::new(),
             store: StateDir::from_path(root),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
@@ -451,7 +456,7 @@ impl LinkHub {
             addresses: advertised_addresses(&addresses.borrow_and_update(), kind),
             hello: self.hello.clone(),
             link_epoch: Counter(epoch),
-            authorize: Arc::new(relay::native_only),
+            authorize: Arc::new(relay::admit_kind),
         };
         let (link, driver) = match self.start_link(session, options) {
             Ok(started) => started,

@@ -68,6 +68,7 @@ pub use command::{PeerAnswer, PeerCommand};
 
 mod command;
 pub mod hub;
+mod hub_store;
 pub mod mail;
 // Nothing opens a history where peer messaging is unavailable.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -124,6 +125,8 @@ const HELD_BLOCKED: &str = "Receiver is blocked; local input must resume it";
 const HELD_EXTERNAL: &str = "Automatic delivery admits only sessions; a script's message needs approval or the inbound policy accept";
 pub const HELD_REMOTE: &str = "Automatic delivery admits only sessions on this machine; a message from another machine needs approval or the inbound policy accept";
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
+pub const NEEDS_SERVE: &str =
+    "Messaging needs the experimental serve switch too: set `serve = true` under [experimental]";
 #[cfg(unix)]
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 #[cfg(unix)]
@@ -1747,7 +1750,8 @@ fn inbound_policy(policy: &StoredInboundPolicy) -> InboundPolicy {
 
 impl PeerHost {
     /// Starts messaging when the experiment is on. Fails when the message
-    /// history cannot open, since nothing may be sent unrecorded.
+    /// history cannot open, since nothing may be sent unrecorded, or when the
+    /// web server experiment, which runs the hub, is off.
     pub fn start(
         features: FeatureFlags,
         messaging: &MessagingConfig,
@@ -1755,7 +1759,7 @@ impl PeerHost {
         if !features.enabled(Feature::CrossSessionMessaging) {
             return Ok(None);
         }
-        Self::start_messaging(messaging).map(Some)
+        Self::start_messaging(features, messaging).map(Some)
     }
 
     /// Starts messaging when that experiment is on, and otherwise, with the
@@ -1768,7 +1772,7 @@ impl PeerHost {
         messaging: &MessagingConfig,
     ) -> Result<Option<Self>, String> {
         if features.enabled(Feature::CrossSessionMessaging) {
-            return Self::start_messaging(messaging).map(Some);
+            return Self::start_messaging(features, messaging).map(Some);
         }
         if !features.enabled(Feature::Serve) {
             return Ok(None);
@@ -1786,7 +1790,13 @@ impl PeerHost {
         Ok(None)
     }
 
-    fn start_messaging(messaging: &MessagingConfig) -> Result<Self, String> {
+    fn start_messaging(
+        features: FeatureFlags,
+        messaging: &MessagingConfig,
+    ) -> Result<Self, String> {
+        if !features.enabled(Feature::Serve) {
+            return Err(NEEDS_SERVE.into());
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Self::bind(
@@ -1838,14 +1848,21 @@ impl PeerHost {
     /// links them to one in-memory hub as one machine's hosts would be.
     #[cfg(all(debug_assertions, unix))]
     pub fn start_in(directory: PathBuf, bytes: Arc<AtomicUsize>) -> Result<Self, String> {
+        let hub = hub::loopback(&directory);
+        let host = Self::unlinked_in(directory, bytes)?;
+        hub::attach_local(&hub, &host)?;
+        Ok(host)
+    }
+
+    /// [`Self::start_in`] without the in-memory hub, so it messages only once
+    /// a hub links to it.
+    #[cfg(all(debug_assertions, unix))]
+    pub fn unlinked_in(directory: PathBuf, bytes: Arc<AtomicUsize>) -> Result<Self, String> {
         let history = MessageHistory::open_in(
             &directory.join(TEST_HISTORY_DIRECTORY),
             &MessagingConfig::default(),
         )?;
-        let hub = hub::loopback(&directory);
-        let host = Self::bind(directory, history, bytes, true)?;
-        hub::attach_local(&hub, &host)?;
-        Ok(host)
+        Self::bind(directory, history, bytes, true)
     }
 
     /// A host in `directory` that lists its sessions and takes no message,
@@ -4321,8 +4338,8 @@ mod tests {
 
     use caudra_automation::meta::INVALID_NAME;
     use caudra_config::{
-        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, FeatureFlags, InboundPolicy,
-        MessagingConfig,
+        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, Feature, FeatureFlags,
+        InboundPolicy, MessagingConfig,
     };
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::id::SessionId;
@@ -4346,9 +4363,9 @@ mod tests {
         INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
         MAX_HISTORY_PAGE, MAX_LABEL_BYTES, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES,
         MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel,
-        MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NO_HUB, NOT_HELD,
-        NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing,
-        PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
+        MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB,
+        NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender,
+        Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
         PeerDecisionResult, PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus,
         PeerSummary, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, RETRY_FULL,
         RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED, STALE_REVIEW,
@@ -4926,6 +4943,20 @@ mod tests {
             PeerHost::start(FeatureFlags::NONE, &MessagingConfig::default())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test_case(PeerHost::start; "start")]
+    #[test_case(PeerHost::start_listed; "listed")]
+    fn messaging_needs_the_serve_experiment(
+        start: fn(FeatureFlags, &MessagingConfig) -> Result<Option<PeerHost>, String>,
+    ) {
+        let features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+        assert_eq!(
+            start(features, &MessagingConfig::default())
+                .err()
+                .as_deref(),
+            Some(NEEDS_SERVE)
         );
     }
 

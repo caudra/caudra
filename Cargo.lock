@@ -1713,6 +1713,7 @@ dependencies = [
  "caudra-storage",
  "caudra-terminal-host",
  "flate2",
+ "flume",
  "futures-lite",
  "futures-util",
  "getrandom 0.4.3",

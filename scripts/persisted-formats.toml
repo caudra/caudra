@@ -35,6 +35,13 @@ const = "WIRE_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "mail-frames"
+path = "caudra-agent/src/peers/mail.rs"
+const = "MAIL_VERSION"
+# Frames on a link's mail channel; an unknown version closes the channel.
+kind = "protocol"
+
+[[tracked]]
 name = "native-protocol"
 path = "caudra-agent/src/native/frame.rs"
 const = "NATIVE_PROTOCOL_VERSION"

@@ -14,14 +14,15 @@ use caudra_acp::{
 };
 use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
+use caudra_config::Feature;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
-    LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
-    RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
-    TerminalSessions, VERSION, find_interface, grant_tui, invite_node, no_interface_line,
-    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node,
-    sessions_may_run,
+    LiveNodePolicy, Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice,
+    Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility,
+    StatusFeed, TerminalSessions, VERSION, find_interface, grant_tui, invite_node,
+    no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line,
+    revoke_node, sessions_may_run,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -428,6 +429,7 @@ pub fn run(
         link: _,
         connect,
         forks,
+        peer_host,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
@@ -449,6 +451,13 @@ pub fn run(
         allowed_origins: serve.allowed_origins,
         connect,
         connect_network: None,
+        messaging: cli
+            .startup
+            .features
+            .enabled(Feature::CrossSessionMessaging)
+            .then(|| Messaging {
+                host: peer_host.as_deref().cloned(),
+            }),
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),
