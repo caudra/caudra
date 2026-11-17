@@ -210,11 +210,14 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `{action: "stop"}` | `{engaged, goal}`, where `goal` is a goal-admission result or `null` |
 | `_caudra/session/revert` | `itemId`, `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert. A refusal is `{status: "refused", reason, detail}`, as [Revert and unrevert](#revert-and-unrevert) describes |
 | `_caudra/session/unrevert` | None | The same status shape as revert |
+| `_caudra/session/implementPlan` | `clearContext?` | Implements the plan the session finished in Plan, as the TUI's **Plan complete** form does, and switches the session to Build. Without `clearContext`, the plan runs in this session, and the answer is `{}` once the run is queued. With `clearContext: true`, the plan starts in a new session, and the answer is `{sessionId, warning?}`, where `warning` says what of the plan did not reach the new session. With no plan waiting, it fails with `invalid_request` and `data.kind: "noPlan"` |
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation. A running task takes the change at its next request, and a stopped task keeps it for its next continuation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
 | `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, `{status: "notIssued"}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner has handed out but not started yet is answered `cancelled`, and that run starts cancelled. An id the owner has not handed out is answered `notIssued` and cancels nothing, so it never stops the run that takes that id later |
 | `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId?` | `{cancelled}`. With `runId`, it stops only that run, so a late stop cannot cancel its replacement. Without it, it stops the last side question a client asked in the session |
+
+A plan waits from the end of the run that wrote it in Plan until the next prompt, a switch out of Plan, its implementation, or a revert. ACP sends no update for the wait. `caudra serve` reports it as the `{"blocked": "plan"}` [session status](/docs/serve/#session-status). A restart of the host forgets it.
 
 Every connection attached to a native session gets the same `_caudra/btw/started`, `_caudra/btw/update`, and `_caudra/btw/ended` notifications as above for every side question the owner runs. That includes questions asked in the TUI or by another connection. `controller` is left out when the question was asked in the TUI, and the notifications can also carry:
 
@@ -469,6 +472,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `task/transcript` | `_caudra/task/transcript` |
 | `task/background` | `_caudra/task/background`. Only sessions with background tasks list it |
 | `prompt/planChoice` | `_meta.caudra.planChoice` on `session/prompt`, for a client that sets `caudra/planChoice` |
+| `session/implementPlan` | `_caudra/session/implementPlan`, for a client that sets `caudra/taskQueue` |
 | `prompt/pdf` | PDFs in prompts, as `application/pdf` blob resources |
 | `task/transcript/tail` | `from: "end"`, `prevCursor`, and `total` on `_caudra/task/transcript`, and the `task_transcript_saved` event |
 | `btw` | [Side questions](#side-questions-experimental): `_caudra/btw/*` |
