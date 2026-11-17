@@ -4,7 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { Tipped } from "@/components/shell"
 import { Button } from "@/components/ui/button"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Popover, PopoverBody, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { PickedContext } from "@/projects/jump"
@@ -90,12 +90,16 @@ export function ScopePicker({ iconOnly = false }: { iconOnly?: boolean }) {
       <PopoverContent
         align="start"
         side={iconOnly ? "right" : "bottom"}
-        className="max-h-(--radix-popover-content-available-height) w-80 max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto bg-sidebar p-0 text-sidebar-foreground"
+        showCloseButton
+        className="w-80 max-w-[calc(100vw-1rem)] gap-0 bg-sidebar p-0 text-sidebar-foreground"
         data-testid="scope-projects"
       >
-        <PickedContext.Provider value={() => setOpen(false)}>
-          <ProjectTree />
-        </PickedContext.Provider>
+        <PopoverHeader className="m-2.5"><PopoverTitle>Projects</PopoverTitle></PopoverHeader>
+        <PopoverBody className="m-0 p-0">
+          <PickedContext.Provider value={() => setOpen(false)}>
+            <ProjectTree />
+          </PickedContext.Provider>
+        </PopoverBody>
       </PopoverContent>
     </Popover>
   )

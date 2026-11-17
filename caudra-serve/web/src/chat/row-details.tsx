@@ -4,7 +4,7 @@ import { useId, useRef, useState, type KeyboardEvent, type MouseEvent } from "re
 import { EDGE_PX, FactList } from "@/chat/count-details"
 import type { RowFacts } from "@/chat/count-facts"
 import { Button } from "@/components/ui/button"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Popover, PopoverBody, PopoverContent, PopoverHeader, PopoverTrigger } from "@/components/ui/popover"
 import "@/chat/row-details.css"
 
 export const DETAILS_TITLE = "Details"
@@ -73,15 +73,19 @@ export function RowDetails({
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" collisionPadding={EDGE_PX} className="w-60 p-3 text-xs" data-testid="row-details-panel" aria-labelledby={title}>
-        <p id={title} className="font-medium">
-          {DETAILS_TITLE}
-        </p>
-        {facts.length > 0 && <FactList facts={facts} />}
-        {notes.map((note) => (
-          <p key={note} className="text-muted-foreground">
-            {note}
+        <PopoverHeader className="text-xs">
+          <p id={title} className="font-medium">
+            {DETAILS_TITLE}
           </p>
-        ))}
+        </PopoverHeader>
+        <PopoverBody className="-mx-3 space-y-2.5 px-3">
+          {facts.length > 0 && <FactList facts={facts} />}
+          {notes.map((note) => (
+            <p key={note} className="text-muted-foreground">
+              {note}
+            </p>
+          ))}
+        </PopoverBody>
       </PopoverContent>
     </Popover>
   )

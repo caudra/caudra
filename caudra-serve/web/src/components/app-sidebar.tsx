@@ -1,7 +1,9 @@
 import { useEffect, type ComponentProps } from "react"
 import { cn } from "cn"
+import { XIcon } from "lucide-react"
 
 import { Brand } from "@/components/brand"
+import { Button } from "@/components/ui/button"
 import { SettingsMenu } from "@/components/settings-menu"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
 import {
@@ -49,13 +51,19 @@ function useListedSessions() {
  * as a folder, and under them a mark for each session that needs the user, is pinned, works or
  * finished unseen. The list stays mounted behind the rail, so it comes back as it was. */
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
-  const { open, isMobile } = useSidebar()
+  const { open, isMobile, setOpenMobile } = useSidebar()
   const railed = !open && !isMobile
   const tip = railed ? "right" : "bottom"
   useListedSessions()
   return (
     <Sidebar {...props}>
       <SidebarHeader className="gap-0 p-0">
+        {isMobile && (
+          <div className="flex shrink-0 items-center justify-between px-3 pt-2">
+            <Brand />
+            <Button variant="ghost" size="icon" aria-label="Close sidebar" onPointerDown={(event) => event.stopPropagation()} onClick={() => setOpenMobile(false)}><XIcon /></Button>
+          </div>
+        )}
         {!isMobile && (
           <div className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5")} data-testid="sidebar-buttons">
             <SidebarToggle tip={tip} />

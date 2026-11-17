@@ -81,7 +81,7 @@ function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="popover-header"
       className={cn(
-        "flex shrink-0 flex-col gap-0.5 text-sm group-data-[close]/popover:min-h-7 group-data-[close]/popover:justify-center group-data-[close]/popover:pe-[calc(var(--close-reserve)-0.25rem)]",
+        "flex shrink-0 flex-col gap-0.5 text-sm group-data-[close]/popover:min-h-[calc(var(--close-reserve)-0.25rem)] group-data-[close]/popover:justify-center group-data-[close]/popover:pe-[calc(var(--close-reserve)-0.25rem)]",
         className
       )}
       {...props}

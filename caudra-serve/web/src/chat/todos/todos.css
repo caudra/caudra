@@ -74,8 +74,12 @@
 }
 .todo-sheet {
   gap: 0.5rem;
-  padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom));
+  max-height: calc(0.85 * var(--viewport-height, 100dvh));
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom));
 }
 .todo-sheet .todo-list {
-  max-height: 60dvh;
+  min-height: 0;
+  flex: 1 1 auto;
+  max-height: calc(0.6 * var(--viewport-height, 100dvh));
+  margin-inline: 1rem;
 }

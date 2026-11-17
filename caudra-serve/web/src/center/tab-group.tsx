@@ -537,7 +537,7 @@ function TabSwitcher({ tabs, pinnedCount, shown, group }: { tabs: TabId[]; pinne
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent
           side="bottom"
-          className="max-h-[80dvh] gap-0 pb-[env(safe-area-inset-bottom)]"
+          className="max-h-[calc(0.8*var(--viewport-height,100dvh))] gap-0 pb-[env(safe-area-inset-bottom)]"
           onCloseAutoFocus={(event) => {
             if (chose.current) event.preventDefault()
             chose.current = false
@@ -547,10 +547,10 @@ function TabSwitcher({ tabs, pinnedCount, shown, group }: { tabs: TabId[]; pinne
             <SheetTitle>{ALL_TABS}</SheetTitle>
             <SheetDescription className="sr-only">Choose a tab to show, or open a new one.</SheetDescription>
           </SheetHeader>
-          <div className="flex flex-col px-4 pb-3">
+          <div className="flex shrink-0 flex-col px-4 pb-3">
             <NewTabMenu group={group} wide opened={choose} />
           </div>
-          <div role="tablist" aria-label={ALL_TABS} aria-orientation="vertical" onKeyDown={moveTabFocus} className="min-h-0 overflow-y-auto border-t">
+          <div role="tablist" aria-label={ALL_TABS} aria-orientation="vertical" onKeyDown={moveTabFocus} className="min-h-0 flex-1 overflow-y-auto border-t">
             {tabs.map((id, position) => (
               <div key={id} className={cn(position === pinnedCount - 1 && pinnedCount < tabs.length && "border-b-2")}>
                 <TabButton id={id} group={group} shown={id === shown} layout="row" chosen={choose} />

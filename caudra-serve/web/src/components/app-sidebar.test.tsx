@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -17,6 +17,7 @@ import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
 import { NO_SESSIONS } from "@/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { drag } from "@/test/touch"
 
 const APP = "/work/app"
 const LISTED: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the build" }
@@ -32,6 +33,8 @@ const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
 const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
 const TOGGLE_SIDEBAR = "Toggle Sidebar"
+const CLOSE_SIDEBAR = '[aria-label="Close sidebar"]'
+const MOBILE_SIDEBAR = '[data-slot="sidebar"][data-mobile="true"]'
 const DOCS = "/work/docs"
 const MAIN = "main"
 const PROJECT: Project = {
@@ -109,14 +112,14 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function sidebar(store: AppStore, open = true, beside: ReactNode = null): ReactNode {
+function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): ReactNode {
   return (
     <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
       <StoreContext.Provider value={store}>
         <TooltipProvider>
           <SidebarProvider open={open}>
             <ShellContext.Provider value={SHELL}>
-              <AppSidebar collapsible="none" />
+              <AppSidebar collapsible={mobileSheet ? "offcanvas" : "none"} />
               {beside}
             </ShellContext.Provider>
           </SidebarProvider>
@@ -128,12 +131,12 @@ function sidebar(store: AppStore, open = true, beside: ReactNode = null): ReactN
 
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
-function mountSidebar(store: AppStore, open = true, beside: ReactNode = null): HTMLElement {
+function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(sidebar(store, open, beside)))
+  act(() => root.render(sidebar(store, open, beside, mobileSheet)))
   void store.getState().refreshSessions()
   return container
 }
@@ -209,6 +212,35 @@ test("the sidebar says there are no sessions only once an empty list arrives", (
 
 const buttonNames = (container: HTMLElement, within: string) =>
   [...container.querySelectorAll(`${within} button`)].map((button) => button.getAttribute("aria-label") ?? button.textContent)
+
+test("the phone sidebar keeps its brand and close button outside the list, and the button does not drag", async () => {
+  const media = spyOn(window, "matchMedia").mockImplementation(query => ({ matches: true, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
+  try {
+    const store = onlineStore()
+    store.setState({ listSessions: paged([LISTED]) })
+    const container = mountSidebar(store, true, <DrawerToggle />, true)
+    await settle()
+    click(container, DRAWER_TOGGLE)
+    await settle()
+
+    const sheet = document.querySelector<HTMLElement>(MOBILE_SIDEBAR)!
+    const close = sheet.querySelector<HTMLElement>(CLOSE_SIDEBAR)!
+    const header = sheet.querySelector('[data-sidebar="header"]')!
+    const content = sheet.querySelector('[data-sidebar="content"]')!
+    expect(header.querySelector("h1")?.textContent).toBe("Caudra")
+    expect(header.contains(close)).toBe(true)
+    expect(content.contains(header)).toBe(false)
+    expect(content.querySelector(SESSION_ROW)).not.toBeNull()
+
+    await drag([[250, 40], [239, 40], [180, 40], [100, 40]], { target: close })
+    expect(sheet.style.transform).toBe("")
+    click(sheet, CLOSE_SIDEBAR)
+    await settle()
+    expect(document.querySelector(MOBILE_SIDEBAR)).toBeNull()
+  } finally {
+    media.mockRestore()
+  }
+})
 
 test.each([
   ["open", true],

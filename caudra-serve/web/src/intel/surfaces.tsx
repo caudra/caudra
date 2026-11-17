@@ -26,7 +26,7 @@ export default function IntelSurfaces({ panel, phone }: { panel: IntelPanel; pho
     }
   }, [phone])
   const body = panel.kind === "problems" ? <ProblemsDrawer worktree={panel.worktree} revealed={() => { if (phone) setPanel(null) }} /> : <ReferencesPeek request={panel} revealed={() => { if (phone) setPanel(null) }} />
-  if (phone) return <Sheet open onOpenChange={open => { if (!open) close() }}><SheetContent side="bottom" className="h-[80dvh]! gap-0 pb-[env(safe-area-inset-bottom)]" onCloseAutoFocus={returnFocus}>
+  if (phone) return <Sheet open onOpenChange={open => { if (!open) close() }}><SheetContent side="bottom" className="h-[calc(0.8*var(--viewport-height,100dvh))]! gap-0 pb-[env(safe-area-inset-bottom)]" onCloseAutoFocus={returnFocus}>
     <SheetHeader><SheetTitle>{title}</SheetTitle><SheetDescription>Syntax checks and approximate navigation</SheetDescription></SheetHeader>{body}
   </SheetContent></Sheet>
   return <div ref={region} role="region" aria-label={title} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none!" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close() } }}>

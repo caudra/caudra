@@ -1,5 +1,4 @@
-import { XIcon } from "lucide-react"
-import { useCallback, useEffect, useId, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import {
   AUTOMATION_FEATURE,
@@ -18,6 +17,7 @@ import {
   type WorkflowRun,
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "@/chat/density"
+import { SidePanel, SidePanelBody } from "@/components/side-panel"
 import { mergedRuns, runActions } from "@/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Badge } from "@/components/ui/badge"
@@ -25,7 +25,6 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { useClickOutside } from "@/hooks/use-click-outside"
-import { usePhoneLayout } from "@/hooks/use-mobile"
 import { hideKeyboard } from "@/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
@@ -314,43 +313,20 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
-  const phone = usePhoneLayout()
-  const titleId = useId()
   const panel = useRef<HTMLElement>(null)
   useClickOutside(panel, close)
   useEffect(hideKeyboard, [])
   const has = (feature: string) => features.includes(feature)
   return (
-    <aside
+    <SidePanel
       ref={panel}
-      role="dialog"
-      aria-modal="false"
-      aria-labelledby={titleId}
       data-testid="controls-panel"
-      className={`fixed z-40 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
-        phone
-          ? "bottom-sheet inset-x-0 rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
-          : "inset-y-0 right-0 w-full max-w-lg border-l slide-in-from-right-10"
-      }`}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation()
-          close()
-        }
-      }}
+      title="Session controls"
+      description="Shows how this browser draws the session, and the controls the session supports."
+      closeLabel="Close session controls"
+      onClose={close}
     >
-      <header className="flex shrink-0 items-start gap-2 p-4">
-        <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="font-medium">
-            Session controls
-          </h2>
-          <p className="text-xs text-muted-foreground">Shows how this browser draws the session, and the controls the session supports.</p>
-        </div>
-        <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label="Close session controls" onClick={close}>
-          <XIcon />
-        </Button>
-      </header>
-      <div className="min-h-0 flex-1 overflow-y-auto" data-testid="controls-body">
+      <SidePanelBody data-testid="controls-body">
         <DensityControl sessionId={sessionId} />
         {(has(GOAL_FEATURE) || has(AUTOPILOT_FEATURE)) && (
           <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} />
@@ -368,7 +344,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
           </ControlSection>
         )}
         {has(UNREVERT_FEATURE) && <Unrevert sessionId={sessionId} ready={ready} />}
-      </div>
-    </aside>
+      </SidePanelBody>
+    </SidePanel>
   )
 }
