@@ -106,11 +106,14 @@ function TurnJump({ id, index, go }: { id: string; index: number; go: () => void
 export const MessageList = memo(function MessageList({
   transcript,
   sessionId = "",
+  rootSessionId = sessionId,
   running = false,
   turnFooter
 }: {
   transcript: TranscriptSource
   sessionId?: string
+  /** The saved session whose history holds this conversation, when it is a subagent's. */
+  rootSessionId?: string
   running?: boolean
   /** What shows under the last row of the turn the prompt `messageId` started. */
   turnFooter?: (messageId: string) => ReactNode
@@ -299,7 +302,7 @@ export const MessageList = memo(function MessageList({
   const unseen = unseenLabel(state)
   const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} media={media} sessionId={sessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
+    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} media={media} sessionId={sessionId} rootSessionId={rootSessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
       <div
         ref={root}
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"

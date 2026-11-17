@@ -5,6 +5,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { BUNDLE_VERSION } from "@/lib/version"
 import { updateToast } from "@/lib/toast"
+import { images } from "@/media/image-store"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
@@ -100,6 +101,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
+      images.clear()
       store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })
     }
   })

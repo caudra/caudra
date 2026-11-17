@@ -263,7 +263,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
         </div>
       )}
       <ServicesContext value={services}>
-        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} running={working} />
+        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} rootSessionId={sessionId} running={working} />
       </ServicesContext>
       <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}

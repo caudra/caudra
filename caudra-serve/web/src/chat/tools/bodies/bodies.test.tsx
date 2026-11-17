@@ -255,6 +255,30 @@ describe("bodies", () => {
     expect(container.querySelector('[data-testid="nested-call"] .tool-body') !== null).toBe(open)
   })
 
+  test("a viewed image is captioned with its name, size and note, the full path and tool text in its title", () => {
+    const path = "/tmp/test results/shot.png"
+    const text = `[image: ${path} 66KB 1440x420, downscaled from 2880x840]`
+    const output: ToolOutput = { Image: { source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" }, text } }
+    const caption = mount(<OutputBody output={output} scope="caption" input={{ path }} />).querySelector("figcaption")!
+
+    expect(caption.className).toBe("tool-caption")
+    expect(caption.textContent).toBe("shot.png · 1440×420 · 66 KB, downscaled from 2880×840")
+    expect(caption.querySelector("[title]")?.getAttribute("title")).toBe(`${path}\n${text}`)
+  })
+
+  test("a saved image keeps the tool's text in its caption's title and shows its notes beneath", () => {
+    const path = "out/art.png"
+    const note = "Not honoured: size 4096x4096."
+    const text = `Generated image saved to out/art.png. ${note} Call view_image on it to see the result.`
+    const output: ToolOutput = { SavedImage: { path, text, media: { sha256: "a".repeat(64), bytes: 2 * 1024 * 1024, width: 1024, height: 768 } } }
+    const caption = mount(<OutputBody output={output} scope="saved-caption" />).querySelector("figcaption")!
+    const line = caption.querySelector("[title]")!
+
+    expect(line.textContent).toBe("art.png · 1024×768 · 2.0 MB")
+    expect(line.getAttribute("title")).toBe(`${path}\n${text}`)
+    expect(caption.lastElementChild?.textContent).toBe(note)
+  })
+
   test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {
     const read = body("batch").querySelector('[data-testid="nested-call"][data-tool="file_read"]')
 

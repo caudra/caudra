@@ -14,24 +14,30 @@ export function imageCache() {
     entry?.controller.abort()
     entry?.known?.bitmap.close()
   }
+  /** The image `key` names, read with `read` and decoded the first time. */
+  const decoded = (key: string, read: (signal: AbortSignal) => Promise<Blob>): Promise<DecodedImage> => {
+    const kept = entries.get(key)
+    if (kept) return kept.decoded
+    const controller = new AbortController()
+    const entry: Entry = { controller, decoded: read(controller.signal).then(decode) }
+    entry.decoded.then(
+      (image) => {
+        if (entries.get(key) === entry) entry.known = image
+        else image.bitmap.close()
+      },
+      () => { if (entries.get(key) === entry) entries.delete(key) }
+    )
+    entries.set(key, entry)
+    return entry.decoded
+  }
   return {
-    /** The image `key` names, read with `read` and decoded the first time. */
-    decoded(key: string, read: (signal: AbortSignal) => Promise<Blob>): Promise<DecodedImage> {
-      const kept = entries.get(key)
-      if (kept) return kept.decoded
-      const controller = new AbortController()
-      const entry: Entry = { controller, decoded: read(controller.signal).then(decode) }
-      entry.decoded.then(
-        (image) => {
-          if (entries.get(key) === entry) entry.known = image
-          else image.bitmap.close()
-        },
-        () => { if (entries.get(key) === entry) entries.delete(key) }
-      )
-      entries.set(key, entry)
-      return entry.decoded
-    },
+    decoded,
     known: (key: string): DecodedImage | undefined => entries.get(key)?.known,
+    /** Decodes `blob` as `key`'s image in place of the one kept, as when its file changed. */
+    replace(key: string, blob: Blob): Promise<DecodedImage> {
+      drop(key)
+      return decoded(key, async () => blob)
+    },
     /** Drops every image but the ones `keys` name: the one shown and those beside it. */
     keep(keys: string[]) {
       for (const key of [...entries.keys()]) if (!keys.includes(key)) drop(key)
