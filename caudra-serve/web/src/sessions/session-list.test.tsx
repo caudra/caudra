@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, mock, test } from "bun:test"
-import { act, type ReactNode } from "react"
+import { act, StrictMode, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
@@ -75,10 +75,10 @@ const OTHER_INSTANCE = "tui-1"
 const MIDDLE = 1
 const MAIN_GROUP = "main"
 const MENU_ITEM = '[role="menuitem"]'
+const MENU = '[role="menu"]'
 const AT: At = [60, 40]
-/** The trigger Radix gives a row once its actions loaded; the row drawn before them has none. */
-const ACTIONS_MENU_TRIGGER = '[aria-haspopup="menu"]'
 const UNLOADED_ACTIONS = "unloaded-actions"
+const ACTIONS_BUTTON = '[aria-label^="Actions for "]'
 const HELD_TITLE = "Fix the flaky test"
 const KNOWN_TITLE = "Rename foo to bar"
 const OPEN_TITLE = "Port the parser"
@@ -1021,24 +1021,36 @@ function press(element: HTMLElement, key: string) {
   })
 }
 
+/** What a mouse sends pressing and releasing its main button over `target`. */
+async function mouseClick(target: HTMLElement) {
+  const init = { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", isPrimary: true, detail: 1 }
+  await act(async () => {
+    target.dispatchEvent(new PointerEvent("pointerdown", init))
+    target.dispatchEvent(new MouseEvent("mousedown", init))
+    target.dispatchEvent(new PointerEvent("pointerup", init))
+    target.dispatchEvent(new MouseEvent("mouseup", init))
+    target.dispatchEvent(new MouseEvent("click", init))
+  })
+}
+
 function clickWith(element: HTMLElement, keys: MouseEventInit) {
   act(() => {
     element.dispatchEvent(new MouseEvent("click", { bubbles: true, ...keys }))
   })
 }
 
-test("the button on a row archives its session at once, and the change can be undone", async () => {
-  const { container, changes, row } = await listedRows()
+test.each([
+  ["an unpinned row", false],
+  ["a pinned row", true],
+])("a pointer pressing the actions button of %s opens its menu, also under StrictMode", async (_, pinned) => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST.map((row) => ({ ...row, pinned: pinned && row.id === "s2" }))))
+  await store.getState().refreshSessions()
+  const container = mount(store, <StrictMode><SessionList /></StrictMode>)
+  const trigger = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="s2"]`)!.closest("li")!.querySelector<HTMLElement>(ACTIONS_BUTTON)!
 
-  click(row("s2").closest("li")!.querySelector('[data-testid="archive-session"]'))
-  await landed()
+  await mouseClick(trigger)
 
-  expect(rowIds(container)).toEqual(["s3", "s1"])
-  expect(changes).toEqual([["s2", { archived: true }]])
-
-  await act(() => undoHistory.undo())
-
-  expect(rowIds(container)).toContain("s2")
+  expect((await loaded(document.body, MENU))?.textContent ?? "").toContain(ARCHIVE)
 })
 
 test("arrow keys, Home and End move the focus between the rows, and stop at the ends", async () => {
@@ -1053,7 +1065,7 @@ test("arrow keys, Home and End move the focus between the rows, and stop at the 
   expect(focused).toEqual(["s3", "s2", "s1", "s1", "s3"])
 })
 
-test("the archive key archives the focused row and moves the focus on, and the rename key opens its title", async () => {
+test("the archive key archives the focused row, moves the focus on, and can be undone, and the rename key opens its title", async () => {
   const { container, changes, row } = await listedRows()
   row("s3").focus()
 
@@ -1070,6 +1082,10 @@ test("the archive key archives the focused row and moves the focus on, and the r
   press(titleInput, "Escape")
 
   expect(document.activeElement).toBe(row("s2"))
+
+  await act(() => undoHistory.undo())
+
+  expect(rowIds(container)).toContain("s3")
 })
 
 test("F2 renames the focused row and does nothing in its title, even while a question waits for a side question about it", async () => {
@@ -1182,23 +1198,20 @@ test.each<[string, At[], boolean]>([
   }
 })
 
-test("a finger resting on a pinned row while its actions still load opens them once they arrive", async () => {
+test("a finger resting on a row before its actions loaded opens them once they arrive", async () => {
   jest.useFakeTimers()
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
   // A module of its own, so its lazy actions have not loaded yet, as on a phone whose sidebar first opens.
   const { SessionRow } = await import(`@/sessions/session-row?${UNLOADED_ACTIONS}`)
-  const container = mount(store, <SessionRow session={{ ...listedIn("s2", APP), pinned: true }} />)
-  const row = container.querySelector<HTMLElement>(SESSION_ROW)!
-  expect(container.querySelector(ACTIONS_MENU_TRIGGER)).toBeNull()
+  const container = mount(store, <SessionRow session={listedIn("s2", APP)} />)
+  const finger = { target: container.querySelector<HTMLElement>(SESSION_ROW)! }
 
-  const finger = { target: row }
   await hold([AT], finger)
-  expect(await loaded(container, ACTIONS_MENU_TRIGGER)).not.toBeNull()
   await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
   await lift(AT, finger)
-  await act(async () => jest.runOnlyPendingTimers())
+  jest.useRealTimers()
 
-  expect(document.body.querySelector('[role="menu"]')?.textContent ?? "").toContain(ARCHIVE)
+  expect((await loaded(document.body, MENU))?.textContent ?? "").toContain(ARCHIVE)
 })
 
 function Title() {

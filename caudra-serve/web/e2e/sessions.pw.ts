@@ -174,6 +174,8 @@ test("manage conversations, search messages, fork and finish a background turn",
     await expect(card.getByTestId("card-last-prompt")).toHaveCount(0)
     await row(second).click()
     await expect(card).not.toBeVisible()
+    await row(first).hover()
+    await expect(card.getByTestId("card-first-prompt")).toContainText(SMOKE_PROMPT)
   }
   await action(first, "Rename")
   await expect(card).not.toBeVisible()
@@ -205,11 +207,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
   await sidebar()
   await expect(row(first)).toBeVisible()
-  if (phone) await action(first, "Archive")
-  else {
-    await row(first).hover()
-    await row(first).locator("..").getByTestId("archive-session").click()
-  }
+  await action(first, "Archive")
   await expect(row(first)).toHaveCount(0)
   await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Session archived" })).toHaveCount(0)
   await page.getByText("Archived", { exact: true }).click()
