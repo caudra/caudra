@@ -3,10 +3,11 @@ import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
 
-export type Attention = "approval" | "input" | "failed" | "working" | "unseen"
+export type Attention = "approval" | "input" | "plan" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
   approval: "Approval",
   input: "Input",
+  plan: "Plan",
   failed: "Failed",
   working: "Working",
   unseen: "Done",
@@ -29,6 +30,7 @@ export function attention(
     session?.asks.some((ask) => ask.kind !== "permission")
   )
     return "input"
+  if (blocked === "plan") return "plan"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
   return unseen ? "unseen" : null
@@ -45,11 +47,11 @@ export function sessionAttention(state: Pick<AppState, "statuses" | "sessions" |
 
 /** Whether a session waits on the user rather than works or rests. */
 export function needsUser(pill: Attention | null): boolean {
-  return pill === "approval" || pill === "input" || pill === "failed"
+  return pill === "approval" || pill === "input" || pill === "plan" || pill === "failed"
 }
 
 /** Every attention, what waits on the user before what only informs. */
-export const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
+export const ROLL_UP: Attention[] = ["approval", "input", "plan", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */

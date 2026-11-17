@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { emptySession } from "@/chat/reducer"
+import type { Ask } from "@/chat/types"
 import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
 import { listedSession, type ListedSession } from "@/sessions/api"
 import {
@@ -39,6 +40,7 @@ const status = (state: SessionStatus["state"]): SessionStatus => ({
 test.each([
   [{ blocked: "permission" }, "approval"],
   [{ blocked: "question" }, "input"],
+  [{ blocked: "plan" }, "plan"],
   ["working", "working"],
   ["error", "failed"],
   ["idle", "unseen"],
@@ -59,6 +61,14 @@ test("approval wins over working, failure and unseen completion, and an unfinish
   expect(attention(status("idle"), { ...session, failure: null }, false)).toBeNull()
 })
 
+const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
+
+test("a finished plan waits behind an open ask and before failure", () => {
+  const asking = { ...emptySession(ROW.id, ROW.cwd), failure: "failed" }
+  expect(attention(status({ blocked: "plan" }), asking, true)).toBe("plan")
+  expect(attention(status({ blocked: "plan" }), { ...asking, asks: [PERMISSION] }, true)).toBe("approval")
+})
+
 test("a holder that went offline says nothing of what its session does", () => {
   expect(attention({ ...status({ blocked: "permission" }), offline: true })).toBeNull()
 })
@@ -66,6 +76,7 @@ test("a holder that went offline says nothing of what its session does", () => {
 test.each<[Partial<ListedSession>, Attention | null, Section]>([
   [{ pinned: true }, "approval", "needs"],
   [{ pinned: true }, "input", "needs"],
+  [{ pinned: true }, "plan", "needs"],
   [{ pinned: true }, "failed", "needs"],
   [{ pinned: true }, "working", "pinned"],
   [{ pinned: true }, "unseen", "pinned"],
@@ -147,7 +158,8 @@ test("ACP arrangements accept the discovery contract and tolerate old servers", 
 
 test.each<[(Attention | null)[], Attention | null]>([
   [["working", "unseen", "failed", "input", "approval"], "approval"],
-  [["working", "unseen", "failed", "input"], "input"],
+  [["working", "unseen", "failed", "input", "plan"], "input"],
+  [["working", "unseen", "failed", "plan"], "plan"],
   [["working", "unseen", "failed"], "failed"],
   [["working", null, "unseen"], "unseen"],
   [[null, "working"], "working"],
