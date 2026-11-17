@@ -31,7 +31,7 @@ kind = "record"
 name = "link-wire"
 path = "caudra-link/src/lib.rs"
 const = "WIRE_VERSION"
-# v3 requires Hello.pid; process IDs are display information, not identity.
+# v5 adds the mail channel; peers must use the same wire version.
 kind = "protocol"
 
 [[tracked]]
@@ -349,6 +349,11 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_CHANGED_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_MAIL_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]

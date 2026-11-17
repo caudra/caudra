@@ -1396,14 +1396,22 @@ version = 6
 # max_permission_mode = "auto"
 
 # What a hub reaches besides sessions: `workbench` for files, changes, and
-# search, `terminal`, and `browser`. A hub asking for one left out gets 403.
+# search, `terminal`, `browser`, and `mail` for experimental agent messaging.
+# Services left out are refused.
 # Type: string[].
-# services = ["workbench", "terminal", "browser"]
+# services = ["workbench", "terminal", "browser", "mail"]
 
 # Links `caudra node` and the TUI to a `caudra serve` of the same state on this
 # machine, through that server's socket.
 # Type: bool.
 # auto_local = true
+
+# The paired hub that holds this machine's experimental agent messaging mail,
+# by id or label. With `auto_local` off and several hubs selected, set this to
+# choose one.
+# Type: string. Default: the local server when `auto_local` is on, otherwise
+# the only selected paired hub.
+# mail_hub = <string>
 
 [connect]
 # Whether `caudra serve` keeps a tunnel to a relay open, so browsers and linked

@@ -39,6 +39,7 @@ pub enum ChannelKind {
     Acp,
     Http,
     Native,
+    Mail,
 }
 
 impl ChannelKind {
@@ -48,6 +49,7 @@ impl ChannelKind {
             Self::Acp => "acp",
             Self::Http => "http",
             Self::Native => "native",
+            Self::Mail => "mail",
         }
     }
 }
@@ -85,7 +87,7 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
-            "acp" | "http" => Ok(()),
+            "acp" | "http" | "mail" => Ok(()),
             "native"
                 if self.native_version.is_some()
                     && self.native_version == negotiated.native_version =>

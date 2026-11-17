@@ -751,7 +751,7 @@ It asks the running server for an invitation and prints a `caudra link` command 
 
 A node dials `GET /api/link`, as a WebSocket on the server's port, or on the server's socket as an HTTP upgrade to `caudra-link/1`. The route takes no bearer token. The Noise handshake that follows proves the node's keys, and a link over the socket also needs your user ID. The server keeps each paired node's public keys in `serve/nodes.json` in the state directory, which only you can read, so a node stays paired when the server restarts. The server's own key is in `link/node-key.json`. At most 32 links are open at once, and at most 8 handshakes run at a time.
 
-The Hello that follows carries the instance's PID and required policy snapshot. The hub registers the instance and its policy together, before exposing it as online or routing requests to it. Later policy messages update that snapshot. Both peers must use link wire version 4. A v3 peer is refused with `version_mismatch`.
+The Hello that follows carries the instance's PID and required policy snapshot. The hub registers the instance and its policy together, before exposing it as online or routing requests to it. Later policy messages update that snapshot. Both peers must use link wire version 5. A v4 peer is refused with `version_mismatch`.
 
 The hub tells each node every address it answers at. With [`caudra connect`](/docs/connect/) on, the list includes an address through a relay, which a node falls back to away from the hub's network. See [Address fallback](/docs/connect/#address-fallback).
 

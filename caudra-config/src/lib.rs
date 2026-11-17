@@ -5456,6 +5456,7 @@ mod tests {
 
     #[test_case(""; "empty_table")]
     #[test_case("auto_local = false"; "auto_local")]
+    #[test_case("mail_hub = 'home'"; "mail_hub")]
     fn project_layers_cannot_hold_link(options: &str) {
         let mut raw = RawConfig::default();
         raw.merge(toml::from_str(&format!("[link]\n{options}")).unwrap());

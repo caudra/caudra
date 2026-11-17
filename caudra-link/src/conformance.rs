@@ -71,6 +71,10 @@ const GROUP_WRITABLE_MODE: u32 = 0o775;
 const STATE_PARENT: &str = "/home/user/.local/state";
 const PRE_PID_WIRE_VERSION: u16 = 2;
 const PRE_CHANGED_WIRE_VERSION: u16 = 3;
+const PRE_MAIL_WIRE_VERSION: u16 = 4;
+const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
+const REFUSED_RESPONSE: &str = "refused";
+const PROTOCOL_ERROR: &str = "protocol_error";
 const LABEL_FIELD: &str = "label";
 const MISSING_FEATURE: &str = "missing";
 const PROJECT_ID_BYTES: usize = 64;
@@ -358,14 +362,19 @@ async fn running_with_clock(node: Session, hub: Session, clock: Box<dyn Clock>) 
 }
 
 async fn channel_pair(node: &Link, hub: &Link) -> (Channel, Channel) {
+    channel_pair_kind(node, hub, ChannelKind::Acp).await
+}
+
+async fn channel_pair_kind(node: &Link, hub: &Link, kind: ChannelKind) -> (Channel, Channel) {
     futures::try_join!(
         node.open(OpenHeader::new(
-            ChannelKind::Acp,
+            kind.clone(),
             REQUEST.into(),
             CONTROLLER.into()
         )),
         async {
             let (header, responder) = hub.accept().await?;
+            assert_eq!(header.kind, kind.as_str());
             assert_eq!(header.controller, CONTROLLER);
             responder.accept().await
         }
@@ -387,7 +396,8 @@ async fn conformance(transport: TransportCase) {
         assert_eq!(node.records.next().await.unwrap().unwrap(), payload);
     }
     let running = running(node, hub).await;
-    let (mut node_channel, mut hub_channel) = channel_pair(&running.node, &running.hub).await;
+    let (mut node_channel, mut hub_channel) =
+        channel_pair_kind(&running.node, &running.hub, ChannelKind::Mail).await;
     node_channel.write_all(PAYLOAD).await.unwrap();
     node_channel.close().await.unwrap();
     let mut received = Vec::new();
@@ -427,13 +437,13 @@ async fn conformance(transport: TransportCase) {
 
     let mut unknown = running.node.raw_stream().await.unwrap();
     let mut header = OpenHeader::new(ChannelKind::Acp, REQUEST.into(), CONTROLLER.into());
-    header.kind = "unknown-kind".into();
+    header.kind = UNKNOWN_CHANNEL_KIND.into();
     write_json(&mut unknown, &header, MAX_HANDSHAKE)
         .await
         .unwrap();
     let response: serde_json::Value = read_json(&mut unknown, MAX_HANDSHAKE).await.unwrap();
-    assert_eq!(response["type"], "refused");
-    assert_eq!(response["code"], "protocol_error");
+    assert_eq!(response["type"], REFUSED_RESPONSE);
+    assert_eq!(response["code"], PROTOCOL_ERROR);
     assert!(matches!(
         running.node.control().recv().await.unwrap(),
         Message::ChannelClosed {
@@ -748,6 +758,7 @@ fn framing_rejects_before_allocating(length: usize) {
 #[test_case(PRE_PID_WIRE_VERSION, POLICY_FIELD, CloseCode::VersionMismatch; "v2_hello_without_policy")]
 #[test_case(WIRE_VERSION, POLICY_FIELD, CloseCode::ProtocolError; "current_requires_policy")]
 #[test_case(PRE_CHANGED_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v3_hello")]
+#[test_case(PRE_MAIL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v4_hello")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -1458,12 +1469,13 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 3] = [
+        let mismatches: [fn(&mut Hello); 4] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
             |hello| hello.native_version = Some(NATIVE_PROTOCOL + 1),
             |hello| hello.link_versions = BTreeSet::from([PRE_CHANGED_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_MAIL_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();
@@ -1721,24 +1733,22 @@ fn memory_link_runs_without_a_tokio_runtime() {
     });
 }
 
+#[test_case(ChannelKind::Acp; "acp")]
+#[test_case(ChannelKind::Mail; "mail")]
 #[tokio::test]
-async fn stream_limit_keeps_control_available_and_revocation_wakes_readers() {
+async fn stream_limit_keeps_control_available_and_revocation_wakes_readers(kind: ChannelKind) {
     timeout(DEADLINE, async {
         let fixture = Fixture::new();
         let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
         let mut running = running(node, hub).await;
         let mut streams = Vec::new();
         for _ in 0..crate::MAX_DATA_STREAMS {
-            streams.push(channel_pair(&running.node, &running.hub).await);
+            streams.push(channel_pair_kind(&running.node, &running.hub, kind.clone()).await);
         }
         assert!(matches!(
             running
                 .node
-                .open(OpenHeader::new(
-                    ChannelKind::Acp,
-                    REQUEST.into(),
-                    CONTROLLER.into()
-                ))
+                .open(OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into()))
                 .await,
             Err(LinkError::Closed(CloseCode::SlowConsumer))
         ));
