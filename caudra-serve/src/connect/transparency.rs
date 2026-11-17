@@ -43,7 +43,6 @@ const DEDUPLICATE: &str = "deduplicate";
 const YES: &str = "Y";
 const DOWNLOAD: &str = "d";
 const ENTRY: &str = "id";
-const PEM_START: &[u8] = b"-----BEGIN";
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
@@ -60,6 +59,9 @@ const EXPIRED_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How far before its issuance a certificate authority may date a
 /// certificate's start.
 const BACKDATE_SLACK: Duration = Duration::from_secs(60 * 60);
+/// How long after its stated start the device's certificate may be missing
+/// from the search before a check stops counting as clean.
+const LISTING_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const CHECK_JITTER: Duration = Duration::from_secs(60 * 60);
 const RETRY_FIRST: Duration = Duration::from_secs(10 * 60);
@@ -80,6 +82,14 @@ enum WatchError {
         "this device lost track of some of its TLS keys, so it cannot tell whether some certificates logged for its names are its own"
     )]
     KeysLost,
+    #[error(
+        "the certificate transparency search has not listed this device's certificate yet, most likely because it lags behind the logs, so it may also miss other certificates for the device's names"
+    )]
+    Unlisted,
+    #[error(
+        "the certificate this device keeps does not parse, so the watch cannot tell whether the certificate transparency search lists it"
+    )]
+    OwnCertificate,
     #[error(transparent)]
     State(#[from] ConnectFailure),
 }
@@ -275,6 +285,11 @@ pub(crate) struct Watched {
     /// The entries dropped from `held` past [`MAX_ENTRIES`], which keep the
     /// state unknown until they expired.
     held_dropped: Option<Dropped>,
+    /// The entries read that carry one of the device's keys. A state kept
+    /// before the watch recorded them has none, so its entries are read
+    /// again.
+    #[serde(default)]
+    own: Option<BTreeMap<u64, Issued>>,
     checked_at: Option<u64>,
     error: Option<String>,
     overflow: Option<usize>,
@@ -313,6 +328,23 @@ impl Watched {
             count_dropped(&mut self.held_dropped, expires);
         }
         true
+    }
+
+    /// Whether `current`, the device's certificate, is in force at `now`
+    /// and stated its start more than [`LISTING_GRACE`] before, yet no entry
+    /// read is it or its precertificate.
+    fn misses(&self, current: &Logged, now: u64) -> bool {
+        let now = milliseconds(now);
+        current.not_after > now
+            && current
+                .not_before
+                .saturating_add(milliseconds(LISTING_GRACE.as_secs()))
+                <= now
+            && !self
+                .own
+                .iter()
+                .flat_map(BTreeMap::values)
+                .any(|issued| issued.key == current.key && issued.serial == current.serial)
     }
 
     /// Whether an entry held back, kept or dropped, may still be in force.
@@ -394,6 +426,15 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// What a check shows, and whether to check again sooner than usual.
+struct Checked {
+    status: TransparencyStatus,
+    /// Whether a check soon may succeed where this one failed. A search that
+    /// lags behind the logs takes days to catch up, so missing the device's
+    /// certificate is no reason to ask again early.
+    retry: bool,
+}
+
 /// Checks the log for the names of the device at `host`, keeping what it
 /// reads in `connect`'s store.
 struct Watch<'a, L> {
@@ -407,21 +448,34 @@ impl<L: TransparencyLog> Watch<'_, L> {
     /// `<host>` that no earlier check read, and answers what the status
     /// shows. What a failed check read is kept, so the next one goes on from
     /// there.
-    async fn check(&self, now: u64) -> TransparencyStatus {
+    async fn check(&self, now: u64) -> Checked {
         let host = self.host.to_owned();
         let mut watched = match self.files(move |store| kept(&store, &host)).await {
             Ok(watched) => watched,
-            Err(error) => return unknown(&error),
+            Err(error) => {
+                return Checked {
+                    status: unknown(&error),
+                    retry: true,
+                };
+            }
         };
         let scanned = self.scan(&mut watched, now).await;
+        let lagging = matches!(scanned, Err(WatchError::Unlisted));
         watched.error = scanned.err().map(|error| error.to_string());
         if watched.error.is_none() && watched.overflow.is_none() {
             watched.checked_at = Some(milliseconds(now));
         }
-        if let Err(error) = self.save(&watched).await {
-            watched.error = Some(error.to_string());
+        let retry = match self.save(&watched).await {
+            Ok(()) => watched.error.is_some() && !lagging,
+            Err(error) => {
+                watched.error = Some(error.to_string());
+                true
+            }
+        };
+        Checked {
+            status: watched.status(),
+            retry,
         }
-        watched.status()
     }
 
     /// Reads the newest [`MAX_ENTRIES`] entries not read before, newest
@@ -431,9 +485,11 @@ impl<L: TransparencyLog> Watch<'_, L> {
     /// stated start is at or before the key history last lost keys may be
     /// the device's own: it is held, unread, until it expired or a check
     /// finds its key, even when the log stops listing it, and while any is
-    /// held the check fails. Each new
-    /// warning is kept before it is logged, so the status never loses or
-    /// repeats it, though a stop during the save can drop the log line.
+    /// held the check fails. It fails too when the entries read miss the
+    /// device's certificate a day after its start, since a search that lags
+    /// that far may miss foreign ones as well. Each new warning is kept
+    /// before it is logged, so the status never loses or repeats it, though
+    /// a stop during the save can drop the log line.
     async fn scan(&self, watched: &mut Watched, now: u64) -> Result<(), WatchError> {
         let mut listed = BTreeSet::new();
         for query in queries(self.host) {
@@ -441,7 +497,14 @@ impl<L: TransparencyLog> Watch<'_, L> {
         }
         let overflow = (listed.len() > MAX_ENTRIES).then_some(listed.len());
         let newest: BTreeSet<u64> = listed.into_iter().rev().take(MAX_ENTRIES).collect();
+        if watched.own.is_none() {
+            watched.checked.clear();
+        }
         watched.checked.retain(|id| newest.contains(id));
+        watched
+            .own
+            .get_or_insert_default()
+            .retain(|id, _| newest.contains(id));
         watched.prune(now);
         let flooded = overflow.filter(|_| watched.overflow.is_none());
         watched.overflow = overflow;
@@ -454,11 +517,14 @@ impl<L: TransparencyLog> Watch<'_, L> {
             );
             saved?;
         }
-        let (keys, lost_at) = self
+        let (keys, lost_at, current) = self
             .files(move |store| {
                 set_aside_unreadable_key_history(&store, now)?;
                 let keys = known_keys(&store)?;
-                Ok((keys, keys_lost_at(&store, now)?))
+                let current = store
+                    .certificate()?
+                    .map(|kept| Logged::parse(kept.chain_pem.as_bytes()));
+                Ok((keys, keys_lost_at(&store, now)?, current))
             })
             .await?;
         let keys: HashSet<String> = keys.into_iter().collect();
@@ -474,7 +540,14 @@ impl<L: TransparencyLog> Watch<'_, L> {
                 unreadable.get_or_insert(WatchError::Entry(id));
                 continue;
             };
-            let own = !logged.names_below(self.host) || keys.contains(&logged.key);
+            let known = keys.contains(&logged.key);
+            if known {
+                watched
+                    .own
+                    .get_or_insert_default()
+                    .insert(id, logged.issued());
+            }
+            let own = known || !logged.names_below(self.host);
             let foreign = logged.foreign(self.log.link(id));
             if !own
                 && foreign.current(now)
@@ -509,7 +582,14 @@ impl<L: TransparencyLog> Watch<'_, L> {
             saved?;
         }
         let held = watched.holding().then_some(WatchError::KeysLost);
-        unreadable.or(held).map_or(Ok(()), Err)
+        let unlisted = match current {
+            None => None,
+            Some(None) => Some(WatchError::OwnCertificate),
+            Some(Some(current)) => watched
+                .misses(&current, now)
+                .then_some(WatchError::Unlisted),
+        };
+        unreadable.or(held).or(unlisted).map_or(Ok(()), Err)
     }
 
     async fn save(&self, watched: &Watched) -> Result<(), ConnectFailure> {
@@ -529,6 +609,14 @@ impl<L: TransparencyLog> Watch<'_, L> {
     }
 }
 
+/// A certificate as the log tells it apart: its key and serial, which a
+/// precertificate shares with the certificate issued from it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Issued {
+    key: String,
+    serial: String,
+}
+
 /// What the watch reads of a logged certificate.
 struct Logged {
     key: String,
@@ -540,15 +628,16 @@ struct Logged {
 }
 
 impl Logged {
-    /// Reads a certificate in DER or PEM.
+    /// Reads a certificate in DER, or the first of a PEM chain, as the TLS
+    /// acceptor does.
     fn parse(body: &[u8]) -> Option<Self> {
-        let pem;
-        let der = if body.starts_with(PEM_START) {
-            pem = CertificateDer::from_pem_slice(body).ok()?;
-            pem.as_ref()
-        } else {
-            body
-        };
+        match CertificateDer::pem_slice_iter(body).next() {
+            Some(pem) => Self::from_der(&pem.ok()?),
+            None => Self::from_der(body),
+        }
+    }
+
+    fn from_der(der: &[u8]) -> Option<Self> {
         let (_, certificate) = parse_x509_certificate(der).ok()?;
         let mut names: Vec<String> = certificate
             .subject_alternative_name()
@@ -591,6 +680,13 @@ impl Logged {
             name.strip_suffix(host)
                 .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
         })
+    }
+
+    fn issued(&self) -> Issued {
+        Issued {
+            key: self.key.clone(),
+            serial: self.serial.clone(),
+        }
     }
 
     fn foreign(self, link: String) -> ForeignCertificate {
@@ -637,15 +733,15 @@ pub(super) async fn run(
                 () = stop.cancelled() => return Ok(()),
                 checked = watch.check(now()) => checked,
             };
-            let wait = if checked.error.is_none() {
+            let wait = if checked.retry {
+                retry.next()
+            } else {
                 retry.reset();
                 jittered(CHECK_EVERY)
-            } else {
-                retry.next()
             };
             connect.status.send_if_modified(|status| {
-                let changed = status.transparency != checked;
-                status.transparency = checked;
+                let changed = status.transparency != checked.status;
+                status.transparency = checked.status;
                 changed
             });
             wait
@@ -706,6 +802,7 @@ pub(super) async fn check_log(
     }
     .check(now)
     .await
+    .status
 }
 
 /// What the status says while the watch holds back a certificate that may
@@ -729,8 +826,8 @@ mod tests {
     use caudra_config::connect::RelayChoice;
     use caudra_connect::api::DEFAULT_DEVICE_ZONE;
     use rcgen::{
-        BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKeyData, SerialNumber,
-        date_time_ymd,
+        BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair, PublicKeyData,
+        SerialNumber, date_time_ymd,
     };
     use tempfile::TempDir;
     use test_case::test_case;
@@ -738,9 +835,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        BoundedBody, CRT_SH, DOWNLOAD, ENTRY, EXPIRED_KEPT, ForeignCertificate, MAX_ENTRIES,
-        MAX_FIELD_CHARS, MAX_FOREIGN, TransparencyLog, TransparencyStatus, Watch, WatchError,
-        Watched, clipped, keys_lost, listing_url, queries, spki_hash, with_query,
+        BoundedBody, CRT_SH, Checked, DOWNLOAD, ENTRY, EXPIRED_KEPT, ForeignCertificate,
+        MAX_ENTRIES, MAX_FIELD_CHARS, MAX_FOREIGN, TransparencyLog, TransparencyStatus, Watch,
+        WatchError, Watched, clipped, keys_lost, listing_url, queries, spki_hash, with_query,
     };
     use crate::connect::certificate::{MAX_KEYS, record_keys};
     use crate::connect::store::{
@@ -776,6 +873,8 @@ mod tests {
     const OLD_ID: u64 = 3;
     const PRECERTIFICATE_ID: u64 = 4;
     const UNREADABLE_ID: u64 = 5;
+    const HELD_ID: u64 = 6;
+    const OWN_FIELD: &str = "own";
     const OWN_SERIAL: u64 = 10;
     const FOREIGN_SERIAL: u64 = 20;
     const OLD_SERIAL: u64 = 30;
@@ -784,6 +883,15 @@ mod tests {
     const BROKEN_PEM: &[u8] =
         b"-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n";
     const KEYS_SET_ASIDE: &str = "keys.corrupt";
+    /// The expiry [`Authority`] gives, and one before [`NOW`].
+    const VALID_UNTIL: (i32, u8, u8) = (2027, 4, 1);
+    const EXPIRED_BEFORE_NOW: (i32, u8, u8) = (2027, 1, 2);
+    /// An hour after [`NOT_BEFORE`], in unix seconds.
+    const WITHIN_GRACE: u64 = 1_798_761_600 + 60 * 60;
+    /// The certificate transparency poison extension, which marks a
+    /// precertificate, and its content, an ASN.1 NULL.
+    const POISON: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 4, 3];
+    const NULL: &[u8] = &[0x05, 0x00];
     /// An hour and a second before [`NOT_BEFORE`], in unix seconds.
     const LOST_BEFORE_ISSUANCE: u64 = 1_798_761_600 - 60 * 60 - 1;
     const WIDE_CHARACTER: char = '\u{e9}';
@@ -813,10 +921,28 @@ mod tests {
         }
 
         fn issue(&self, key: &KeyPair, name: &str, serial: u64) -> Vec<u8> {
+            self.sign(key, name, serial, Vec::new(), VALID_UNTIL)
+        }
+
+        fn precertificate(&self, key: &KeyPair, name: &str, serial: u64) -> Vec<u8> {
+            let mut poison = CustomExtension::from_oid_content(POISON, NULL.to_vec());
+            poison.set_criticality(true);
+            self.sign(key, name, serial, vec![poison], VALID_UNTIL)
+        }
+
+        fn sign(
+            &self,
+            key: &KeyPair,
+            name: &str,
+            serial: u64,
+            extensions: Vec<CustomExtension>,
+            (year, month, day): (i32, u8, u8),
+        ) -> Vec<u8> {
             let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
             params.serial_number = Some(SerialNumber::from(serial));
+            params.custom_extensions = extensions;
             params.not_before = date_time_ymd(2027, 1, 1);
-            params.not_after = date_time_ymd(2027, 4, 1);
+            params.not_after = date_time_ymd(year, month, day);
             params.signed_by(key, &self.issuer).unwrap().der().to_vec()
         }
     }
@@ -878,7 +1004,8 @@ mod tests {
         }
     }
 
-    /// A device whose kept certificate holds `own`.
+    /// A device whose kept certificate holds `own` and expired before
+    /// [`NOW`], until [`Fixture::keep_chain`] keeps another.
     struct Fixture {
         state: TempDir,
         connect: Connect,
@@ -890,24 +1017,21 @@ mod tests {
         fn new() -> Self {
             let state = private_state();
             let connect = Connect::new(None, RelayNetwork::default(), state.path(), None);
-            let own = KeyPair::generate().unwrap();
-            connect
-                .store
-                .save_certificate(Some(&StoredCertificate {
-                    key_pem: own.serialize_pem(),
-                    chain_pem: String::new(),
-                    cert_id: None,
-                    not_before: NOW,
-                    not_after: NOW,
-                    renewal: None,
-                }))
-                .unwrap();
-            Self {
+            let fixture = Self {
                 state,
                 connect,
                 authority: Authority::new(),
-                own,
-            }
+                own: KeyPair::generate().unwrap(),
+            };
+            let expired = fixture.authority.sign(
+                &fixture.own,
+                WILDCARD,
+                OWN_SERIAL,
+                Vec::new(),
+                EXPIRED_BEFORE_NOW,
+            );
+            fixture.keep_chain(pem_text(&expired));
+            fixture
         }
 
         fn store(&self) -> &Store {
@@ -922,12 +1046,35 @@ mod tests {
             self.authority.issue(&self.own, WILDCARD, OWN_SERIAL)
         }
 
+        /// Keeps [`Fixture::own_certificate`] as the device's certificate.
+        fn keep_own_certificate(&self) {
+            self.keep_chain(pem_text(&self.own_certificate()));
+        }
+
+        /// Keeps `chain_pem` as the device's certificate for `own`.
+        fn keep_chain(&self, chain_pem: String) {
+            self.store()
+                .save_certificate(Some(&StoredCertificate {
+                    key_pem: self.own.serialize_pem(),
+                    chain_pem,
+                    cert_id: None,
+                    not_before: NOT_BEFORE / 1000,
+                    not_after: NOT_AFTER / 1000,
+                    renewal: None,
+                }))
+                .unwrap();
+        }
+
         fn foreign_certificate(&self, name: &str) -> Vec<u8> {
             self.authority
                 .issue(&KeyPair::generate().unwrap(), name, FOREIGN_SERIAL)
         }
 
         async fn check(&self, log: &FakeLog, now: u64) -> TransparencyStatus {
+            self.checked(log, now).await.status
+        }
+
+        async fn checked(&self, log: &FakeLog, now: u64) -> Checked {
             Watch {
                 log,
                 connect: &self.connect,
@@ -969,11 +1116,14 @@ mod tests {
     }
 
     fn pem(der: &[u8]) -> Vec<u8> {
+        pem_text(der).into_bytes()
+    }
+
+    fn pem_text(der: &[u8]) -> String {
         format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             STANDARD.encode(der)
         )
-        .into_bytes()
     }
 
     #[test_case(true, WILDCARD, false, false ; "own_key")]
@@ -1583,5 +1733,174 @@ mod tests {
 
         assert_eq!(status.foreign.len(), 1);
         assert_eq!(log.fetched().len(), 2);
+    }
+
+    /// A check counts as clean only once the search lists the device's
+    /// certificate or its precertificate, from a day after its start until
+    /// it expired. Another certificate with the same key does not count.
+    #[test_case(Some(false), NOW, false ; "listed")]
+    #[test_case(Some(true), NOW, false ; "listed_as_precertificate")]
+    #[test_case(None, WITHIN_GRACE, false ; "missing_within_the_grace")]
+    #[test_case(None, NOW, true ; "missing_past_the_grace")]
+    #[test_case(None, LONG_EXPIRED, false ; "missing_after_it_expired")]
+    #[tokio::test]
+    async fn a_check_is_clean_only_once_the_devices_certificate_is_listed(
+        precertificate: Option<bool>,
+        now: u64,
+        unlisted: bool,
+    ) {
+        let fixture = Fixture::new();
+        fixture.keep_own_certificate();
+        let older = fixture.authority.issue(&fixture.own, WILDCARD, OLD_SERIAL);
+        let mut log = FakeLog::default().with(OLD_ID, false, Some(older));
+        if let Some(precertificate) = precertificate {
+            let own = if precertificate {
+                fixture
+                    .authority
+                    .precertificate(&fixture.own, WILDCARD, OWN_SERIAL)
+            } else {
+                fixture.own_certificate()
+            };
+            log = log.with(OWN_ID, false, Some(own));
+        }
+        let error = unlisted.then(|| WatchError::Unlisted.to_string());
+
+        let status = fixture.check(&log, now).await;
+        let again = fixture.check(&log, now).await;
+
+        assert_eq!(status.error, error);
+        assert_eq!(status.checked_at.is_none(), unlisted);
+        assert_eq!(again.error, error);
+        assert_eq!(fixture.restarted().error, error);
+        assert_eq!(log.fetched().len(), log.certificates.len());
+    }
+
+    /// A foreign certificate raises its alert while the search still misses
+    /// the device's certificate, and both stay across a restart.
+    #[tokio::test]
+    async fn a_foreign_certificate_alerts_while_the_devices_certificate_is_unlisted() {
+        let fixture = Fixture::new();
+        fixture.keep_own_certificate();
+        let log = FakeLog::default().with(
+            FOREIGN_ID,
+            false,
+            Some(fixture.foreign_certificate(WILDCARD)),
+        );
+        let unlisted = Some(WatchError::Unlisted.to_string());
+
+        let status = fixture.check(&log, NOW).await;
+        let restarted = fixture.restarted();
+
+        assert_eq!(status.foreign.len(), 1);
+        assert_eq!(status.error, unlisted);
+        assert_eq!(restarted.foreign, status.foreign);
+        assert_eq!(restarted.error, unlisted);
+    }
+
+    /// When the log lists more entries than a check reads, the device's
+    /// certificate counts only among the newest.
+    #[test_case(1, true ; "older_than_the_entries_read")]
+    #[test_case(MAX_ENTRIES as u64 + 1, false ; "among_the_entries_read")]
+    #[tokio::test]
+    async fn a_flooded_log_counts_the_devices_certificate_only_among_the_newest(
+        own_id: u64,
+        unlisted: bool,
+    ) {
+        let fixture = Fixture::new();
+        fixture.keep_own_certificate();
+        let older = fixture.authority.issue(&fixture.own, WILDCARD, OLD_SERIAL);
+        let log = (1..=MAX_ENTRIES as u64 + 1).fold(FakeLog::default(), |log, id| {
+            let logged = if id == own_id {
+                fixture.own_certificate()
+            } else {
+                older.clone()
+            };
+            log.with(id, false, Some(logged))
+        });
+
+        let status = fixture.check(&log, NOW).await;
+
+        assert_eq!(
+            status.error,
+            unlisted.then(|| WatchError::Unlisted.to_string())
+        );
+        assert_eq!(status.overflow, Some(MAX_ENTRIES + 1));
+    }
+
+    /// A state kept before the watch recorded the device's own entries keeps
+    /// its findings, and the next check reads every entry again to find the
+    /// device's certificate.
+    #[tokio::test]
+    async fn a_state_from_before_the_own_entries_keeps_its_findings() {
+        let fixture = Fixture::new();
+        fixture.keep_own_certificate();
+        let mut watched = Watched::new(HOST);
+        watched.keep_foreign(ForeignCertificate {
+            serial: FOREIGN_SERIAL.to_string(),
+            issuer: String::new(),
+            not_before: NOT_BEFORE,
+            not_after: NOT_AFTER,
+            link: format!("{LINK}{FOREIGN_ID}"),
+        });
+        watched.hold(HELD_ID, NOT_AFTER);
+        watched.checked.extend([OWN_ID, FOREIGN_ID]);
+        watched.checked_at = Some(milliseconds(NOW));
+        let mut kept = serde_json::to_value(&watched).unwrap();
+        kept.as_object_mut().unwrap().remove(OWN_FIELD);
+        fixture.store().save_transparency(&watched).unwrap();
+        fs::write(fixture.path(TRANSPARENCY_FILE), kept.to_string()).unwrap();
+        let log = FakeLog::default().with(OWN_ID, false, Some(fixture.own_certificate()));
+
+        let status = fixture.check(&log, LATER).await;
+
+        assert_eq!(status.foreign, watched.foreign);
+        assert_eq!(status.checked_at, watched.checked_at);
+        assert_eq!(status.error, Some(keys_lost()));
+        assert_eq!(log.fetched(), [OWN_ID]);
+        let own = fixture.store().transparency().unwrap().unwrap().own;
+        assert!(own.unwrap().contains_key(&OWN_ID));
+    }
+
+    /// The watch reads the kept chain as the TLS acceptor does, and a kept
+    /// chain that does not parse leaves the state unknown.
+    #[test_case(true, WatchError::Unlisted ; "after_a_leading_newline")]
+    #[test_case(false, WatchError::OwnCertificate ; "that_does_not_parse")]
+    #[tokio::test]
+    async fn the_kept_chain_reads_as_the_acceptor_reads_it(parses: bool, error: WatchError) {
+        let fixture = Fixture::new();
+        let chain = if parses {
+            format!("\n{}", pem_text(&fixture.own_certificate()))
+        } else {
+            String::from_utf8(BROKEN_PEM.to_vec()).unwrap()
+        };
+        fixture.keep_chain(chain);
+
+        let status = fixture.check(&FakeLog::default(), NOW).await;
+
+        assert_eq!(status.error, Some(error.to_string()));
+    }
+
+    /// A search that fails is tried again soon, but one that has not listed
+    /// the device's certificate yet waits for the usual interval, since it
+    /// takes days to catch up.
+    #[test_case(true, WatchError::Status(BAD_GATEWAY), true ; "failed")]
+    #[test_case(false, WatchError::Unlisted, false ; "unlisted")]
+    #[tokio::test]
+    async fn only_a_failed_search_is_tried_again_soon(
+        listing_fails: bool,
+        error: WatchError,
+        retry: bool,
+    ) {
+        let fixture = Fixture::new();
+        fixture.keep_own_certificate();
+        let log = FakeLog {
+            listing_fails,
+            ..FakeLog::default()
+        };
+
+        let checked = fixture.checked(&log, NOW).await;
+
+        assert_eq!(checked.retry, retry);
+        assert_eq!(checked.status.error, Some(error.to_string()));
     }
 }
