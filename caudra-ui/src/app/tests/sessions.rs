@@ -1493,6 +1493,7 @@ fn a_resumed_waiting_goal_owes_its_checkin_once_its_wait_is_over(until_ms: u64, 
             until_ms,
         }),
         kickoff_pending: false,
+        stalled: false,
     }));
     let model = app.state.model.clone();
     let mut resumed = test_app();
@@ -1566,6 +1567,7 @@ fn a_resumed_active_goal_keeps_its_spend_evaluations_and_clock() {
         last_reason: Some(GOAL_REASON.into()),
         wait: None,
         kickoff_pending: false,
+        stalled: false,
     }));
 
     let model = app.state.model.clone();
@@ -1682,15 +1684,18 @@ fn new_session_clears_goal_and_restores_the_default_continuation_limit() {
     assert!(app.state.session.meta.active_goal.is_none());
 }
 
-#[test]
-fn completed_goal_round_trips_through_session_metadata() {
+#[test_case(false; "retained")]
+#[test_case(true; "dismissed")]
+fn completed_goal_round_trips_through_session_metadata(clear: bool) {
+    const CONDITION: &str = "persist result";
+    const REASON: &str = "verified";
     let mut app = test_app();
     app.state.goal.restore_finished(GoalResult {
         goal: 1,
         set_at_ms: 0,
-        condition: Arc::from("persist result"),
+        condition: Arc::from(CONDITION),
         verdict: GoalVerdict::Met,
-        reason: Arc::from("verified"),
+        reason: Arc::from(REASON),
         evaluations: 3,
         duration: Duration::from_secs(42),
         usage: TokenUsage {
@@ -1703,6 +1708,10 @@ fn completed_goal_round_trips_through_session_metadata() {
     });
     app.checkpoint_with(Duration::ZERO);
     assert!(app.state.session.meta.goal_result.is_some());
+    if clear {
+        app.clear_goal_state(|_, cleared| assert_eq!(cleared.unwrap().as_deref(), Some(CONDITION)));
+        assert!(app.state.session.meta.goal_result.is_none());
+    }
 
     let model = app.state.model.clone();
     let state = SessionState::from_session(
@@ -1712,11 +1721,15 @@ fn completed_goal_round_trips_through_session_metadata() {
         &app.model_policy,
         Mode::Plan,
     );
+    if clear {
+        assert!(state.goal.status().is_none());
+        return;
+    }
     let Some(GoalStatus::Finished(result)) = state.goal.status() else {
         panic!("completed goal was not restored");
     };
-    assert_eq!(result.condition.as_ref(), "persist result");
-    assert_eq!(result.reason.as_ref(), "verified");
+    assert_eq!(result.condition.as_ref(), CONDITION);
+    assert_eq!(result.reason.as_ref(), REASON);
     assert_eq!(result.cost, Some(0.25));
 }
 
@@ -2945,6 +2958,7 @@ fn fork_copies_execution_settings_but_resets_conversation_state() {
         last_reason: None,
         wait: None,
         kickoff_pending: false,
+        stalled: false,
     }));
     let items = crate::history_items(&[Message::user("prompt".into())]);
     let source = DisplaySource::User(items[0].id);

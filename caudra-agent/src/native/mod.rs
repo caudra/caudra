@@ -126,7 +126,8 @@ pub use frame::{
     WireFrame, check_version, read_frame, write_frame,
 };
 pub use goal::{
-    GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections, WireGoalState,
+    GoalChanges, GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections,
+    WireGoalState,
 };
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireHostSections, WireInterruptedJob, WireModelRoute,

@@ -21,12 +21,20 @@ export function deliverOwn(ctx: Ctx, key: string, sessionId: string, event: Chat
   else deliverFrom(ctx, key, child.parent, { type: "child", subagentId: child.subagentId, event })
 }
 
+/** Whether the session's own owner said it, over the channel open to it now. */
+function fromOwner(ctx: Ctx, { key, channel, sessionId }: { key: string; channel: number; sessionId: string }): boolean {
+  return live(ctx.m, key, channel) && sessionKey(ctx.m, sessionId) === key
+}
+
 export function handleInbound(ctx: Ctx, msg: Msg): boolean {
   switch (msg.type) {
     case "RevertPending":
-      if (live(ctx.m, msg.key, msg.channel) && sessionKey(ctx.m, msg.sessionId) === msg.key && (ctx.world.sessionControls[msg.sessionId]?.pendingRevert ?? false) !== msg.pending) {
+      if (fromOwner(ctx, msg) && (ctx.world.sessionControls[msg.sessionId]?.pendingRevert ?? false) !== msg.pending) {
         emit(ctx, { type: "SetRevertPending", sessionId: msg.sessionId, pending: msg.pending })
       }
+      return true
+    case "GoalStateChanged":
+      if (fromOwner(ctx, msg)) emit(ctx, { type: "SetGoalState", sessionId: msg.sessionId, state: msg.state })
       return true
     case "ReceivedUpdate": {
       const { update, sessionId } = msg
@@ -72,6 +80,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       return true
     case "SessionClosed":
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "closed", worktree: msg.worktree })
+      if (fromOwner(ctx, msg) && ctx.world.sessionControls[msg.sessionId]?.goalState) emit(ctx, { type: "SetGoalState", sessionId: msg.sessionId, state: null })
       return true
     case "Unshown":
       deliverOwn(ctx, msg.key, msg.sessionId, { type: "notice", text: UNSHOWN_TEXT })

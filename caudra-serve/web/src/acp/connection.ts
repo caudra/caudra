@@ -67,6 +67,8 @@ import {
   SESSION_BOUNDARY,
   REVERT_PENDING,
   revertPendingSchema,
+  GOAL_STATE,
+  goalStateChangedSchema,
   SESSION_CANCEL,
   STOP_FAILED_KIND,
   TASK_QUEUE_CHANGED,
@@ -87,6 +89,7 @@ import {
   taskQueueMutationSchema,
   type Boundary,
   type CancelOutcome,
+  type GoalStateChanged,
   type NativeAnswer,
   type OwnerQueue,
   type OwnerQueueChange,
@@ -116,6 +119,7 @@ export type DeliveryNotice = z.infer<typeof deliveryNoticeSchema>
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
   revertPending?: (sessionId: string, pending: boolean) => void
+  goalState?: (changed: GoalStateChanged) => void
   delivery?: (notice: DeliveryNotice) => void
   rewound?: (sessionId: string, messageId: string) => void
   features?: (features: string[]) => void
@@ -353,6 +357,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     .onNotification(REVERT_PENDING, identity, ({ params }) => {
       const parsed = revertPendingSchema.safeParse(params)
       if (parsed.success) events.revertPending?.(parsed.data.sessionId, parsed.data.pending)
+    })
+    .onNotification(GOAL_STATE, identity, ({ params }) => {
+      const parsed = goalStateChangedSchema.safeParse(params)
+      if (parsed.success) events.goalState?.(parsed.data)
     })
     .onNotification(QUEUE_CHANGED, identity, ({ params }) => {
       const parsed = ownerQueueChangedSchema.safeParse(params)

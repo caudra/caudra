@@ -31,7 +31,7 @@ export const FEATURES = [
   "session/fork", "session/rewind", "session/retry", "session/rename", "session/revertAt",
   "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript", "prompt/pdf",
   "task/transcript/tail", "btw", "btw/shared", "session/changes", "mcp/resources", "session/new/model", "diff",
-  "changeRequestCompose", "prompt/planChoice", "task/background",
+  "changeRequestCompose", "prompt/planChoice", "task/background", "goal/state",
 ] as const
 export type Feature = (typeof FEATURES)[number]
 

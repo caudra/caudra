@@ -2,6 +2,7 @@ import { RequestError } from "@agentclientprotocol/sdk"
 import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
+import { STALE_GOAL_REVISION } from "@/acp/controls"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab } from "@/center/model"
@@ -219,6 +220,7 @@ export function createChatRuntime(
       interruptionEnded: (sessionId) => dispatch({ type: "InterruptionEnded", ...over, sessionId }),
       runSeen: (sessionId, runId) => dispatch({ type: "RunSeen", ...over, sessionId, runId }),
       revertPending: (sessionId, pending) => dispatch({ type: "RevertPending", ...over, sessionId, pending }),
+      goalState: ({ sessionId, ...state }) => dispatch({ type: "GoalStateChanged", ...over, sessionId, state }),
       runtime: (sessionId, event) => get().receiveRuntime(sessionId, event),
       ownerQueue: (sessionId, queue) => get().receiveOwnerQueue(sessionId, queue),
       taskQueue: (changed) => get().receiveTaskQueue(changed),
@@ -457,6 +459,12 @@ export function createChatRuntime(
         return
       case "SetRevertPending":
         get().patchControls(effect.sessionId, { pendingRevert: effect.pending })
+        return
+      case "SetGoalState":
+        get().receiveGoalState(effect.sessionId, effect.state)
+        return
+      case "StaleGoalState":
+        get().patchControls(effect.sessionId, ({ goalState }) => ({ goalState: goalState && { ...goalState, revision: STALE_GOAL_REVISION } }))
         return
       case "DiscardReview":
         get().discardReview(effect.sessionId)

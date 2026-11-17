@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::asks::ClientProfile;
 use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::compose::COMPOSE_FEATURE;
+use crate::goal_state::{GOAL_STATE_FEATURE, GoalState, META_GOAL_STATE};
 use crate::implement::IMPLEMENT_PLAN_FEATURE;
 use crate::session::SessionState;
 use crate::task_queue::TASK_QUEUE_FEATURE;
@@ -129,6 +130,11 @@ pub(crate) fn session_meta(
     if features.contains(&REVERT_AT_FEATURE) {
         caudra[META_PENDING_REVERT] = json!(state.owner.handle().revert_pending().get());
     }
+    if features.contains(&GOAL_STATE_FEATURE) {
+        state.goal_changes();
+        let handle = state.owner.handle();
+        caudra[META_GOAL_STATE] = json!(GoalState::read(&handle.goal, handle.autopilot.as_ref()));
+    }
     caudra[META_FEATURES] = json!(features);
     meta
 }
@@ -146,6 +152,7 @@ fn session_features(
         .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
         .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
+        .chain(client.structured.then_some(GOAL_STATE_FEATURE))
         .chain(client.task_queue.then_some(IMPLEMENT_PLAN_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
@@ -166,6 +173,7 @@ fn session_features(
                     UnsupportedControl::GoalState,
                     UnsupportedControl::GoalAdmission,
                 ],
+                GOAL_STATE_FEATURE => &[UnsupportedControl::GoalState],
                 "autopilot" => &[UnsupportedControl::Autopilot],
                 "session/revert" | REVERT_AT_FEATURE => &[UnsupportedControl::Revert],
                 "session/unrevert" => &[UnsupportedControl::Unrevert],
@@ -544,6 +552,55 @@ mod tests {
         let meta = session_meta(test.session(), None, &client);
 
         meta[META_NAMESPACE].get(META_PENDING_REVERT).cloned()
+    }
+
+    #[test_case(true, true => true; "structured_owner")]
+    #[test_case(false, true => false; "plain_client")]
+    #[test_case(true, false => false; "unsupported_owner")]
+    fn goal_state_feature_requires_a_structured_client_and_goal_reads(
+        structured: bool,
+        goal: bool,
+    ) -> bool {
+        let test = TestServer::with_session();
+        let capabilities = ControlCapabilities::matching(|capability| {
+            goal || *capability != UnsupportedControl::GoalState
+        });
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+        session_features(test.session(), &capabilities, &client).contains(&GOAL_STATE_FEATURE)
+    }
+
+    #[test_case(false; "plain_meta_unchanged")]
+    #[test_case(true; "structured_meta_seeded")]
+    fn goal_state_metadata_reads_the_owners_current_goal(structured: bool) {
+        const CONDITION: &str = "all parser tests pass";
+        let test = TestServer::with_session();
+        let handle = test.session().owner.handle();
+        let goal = handle.goal.set_pending_kickoff(CONDITION).unwrap();
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+        let meta = session_meta(test.session(), None, &client);
+        let actual = meta[META_NAMESPACE].get(META_GOAL_STATE);
+        if structured {
+            assert_eq!(
+                actual,
+                Some(&json!({
+                    "revision": handle.goal.revision(),
+                    "goal": {
+                        "number": goal.goal, "condition": CONDITION, "phase": "waiting",
+                        "evaluations": 0, "lastVerdict": null, "lastReason": null,
+                        "kickoffPending": true, "setAtMs": goal.set_at_ms
+                    },
+                    "autopilot": {"engaged": false, "ownsGoal": false}
+                }))
+            );
+        } else {
+            assert_eq!(actual, None);
+        }
     }
 
     #[test_case(false, false, true => false ; "a_session_asking_through_client_forms")]

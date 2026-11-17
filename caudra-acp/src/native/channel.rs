@@ -320,6 +320,7 @@ impl NativeLink {
             let mut subscription = events.subscribe_remote(LINK_EVENT_BUDGET, encoder.clone());
             let mut snapshot = Some(subscription.snapshot.clone());
             let mut watch = GoalWatch::default();
+            let goal_changes = goals.reads().changes();
             let mut task_wakes = tasks.wakes();
             let queue_wakes = listings.wakes();
             loop {
@@ -362,7 +363,13 @@ impl NativeLink {
                         Downstream::Peer
                     };
                     match future::or(
-                        async { Downstream::Event(subscription.recv_async().await) },
+                        future::or(
+                            async { Downstream::Event(subscription.recv_async().await) },
+                            async {
+                                goal_changes.next().await;
+                                Downstream::Goals
+                            },
+                        ),
                         future::or(
                             async { Downstream::Reply(answered.recv_async().await) },
                             future::or(
@@ -423,6 +430,7 @@ impl NativeLink {
                             Ok(Vec::new())
                         }
                         Downstream::Automations
+                        | Downstream::Goals
                         | Downstream::Queue
                         | Downstream::Buffers
                         | Downstream::Mcp
@@ -459,6 +467,7 @@ impl NativeLink {
 }
 
 enum Downstream<E, R> {
+    Goals,
     Event(E),
     Reply(R),
     Reports(Vec<WireTabReportFrame>),

@@ -853,6 +853,7 @@ impl TestServer {
             answers,
         ));
         let state = SessionState {
+            goal_changes: Default::default(),
             owner: crate::owner::Owner::sharing(handle),
             mcp: Live::default(),
             shares_mcp: false,

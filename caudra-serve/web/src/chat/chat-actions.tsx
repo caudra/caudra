@@ -1,16 +1,18 @@
-import { EllipsisVerticalIcon, MessageSquareIcon, PencilIcon, SlidersHorizontalIcon, SquareTerminalIcon } from "lucide-react"
+import { BotIcon, EllipsisVerticalIcon, MessageSquareIcon, PencilIcon, SlidersHorizontalIcon, SquareTerminalIcon, TargetIcon } from "lucide-react"
 import { Fragment } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { BTW_FEATURE } from "@/acp/btw"
+import { GOAL_STATE_FEATURE } from "@/acp/controls"
 import { SessionCards } from "@/board/named-cards"
 import { SESSION_CONTROLS } from "@/controls/button"
+import { AUTOPILOT_ON, goalSummary, pursuedGoal } from "@/controls/model"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { RENAME_SESSION, SESSION_MENU } from "@/lib/menu-labels"
 import type { NodeId } from "@/lib/node"
 import { machineLine, MachineChip, REACH_ICONS } from "@/nodes/machine"
-import { machineOf, sessionFeatures, terminalRefusal, useApp, type AppState } from "@/store"
+import { controlsOf, machineOf, sessionFeatures, terminalRefusal, useApp, type AppState } from "@/store"
 
 export const SIDE_QUESTION = "Side question"
 export const OPEN_IN_TERMINAL = "Open in terminal"
@@ -33,9 +35,27 @@ function breakablePath(path: string) {
   ))
 }
 
-/** The chat's own buttons at the end of its status strip: side question and
- * controls beside a menu of the rest, which also shows the whole directory.
- * A phone keeps them all in the menu, with the machine the session works on. */
+/** The goal being pursued or autopilot in one short line, which opens the
+ * controls that change them. Nothing for a session without `goal/state`. */
+export function GoalChip({ sessionId, openControls }: { sessionId: string; openControls: () => void }) {
+  const state = useApp((app) => (sessionFeatures(app, sessionId).includes(GOAL_STATE_FEATURE) ? controlsOf(app, sessionId).goalState : null))
+  const summary = state && goalSummary(state)
+  if (!state || !summary) return null
+  const goal = pursuedGoal(state)
+  return (
+    <button type="button" className="status-action goal-chip" aria-label={summary} title={summary} onClick={openControls} data-testid="goal-chip" data-phase={goal?.phase ?? undefined}>
+      {goal && <TargetIcon aria-hidden />}
+      {goal && <span className="goal-chip-text">{goal.condition}</span>}
+      {state.autopilot.engaged && <BotIcon aria-hidden />}
+      {!goal && <span className="goal-chip-text">{AUTOPILOT_ON}</span>}
+    </button>
+  )
+}
+
+/** The chat's own buttons at the end of its status strip: the active goal,
+ * then side question and controls beside a menu of the rest, which also shows
+ * the whole directory. A phone keeps those in the menu, with the machine the
+ * session works on. */
 export function ChatActions({ sessionId, node, cwd, openControls }: { sessionId: string; node: NodeId; cwd: string | null; openControls: () => void }) {
   const phone = usePhoneLayout()
   const sideQuestion = useApp((state) => offersSideQuestion(state, sessionId))
@@ -49,6 +69,7 @@ export function ChatActions({ sessionId, node, cwd, openControls }: { sessionId:
   const setRenaming = useApp((state) => state.setRenaming)
   return (
     <div className="status-actions">
+      <GoalChip sessionId={sessionId} openControls={openControls} />
       <SessionCards sessionId={sessionId} />
       {!phone && <MachineChip node={node} sessionId={sessionId} className="min-w-0 shrink" />}
       {!phone && sideQuestion && (

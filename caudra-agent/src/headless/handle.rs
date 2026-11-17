@@ -47,8 +47,8 @@ use super::{Broadcast, HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, d
 use super::{IdleWatch, PickHold};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{WarmStop, WarmerRef};
-use crate::agent::holds_message;
 use crate::agent::task_runner::WorkflowHostContext;
+use crate::agent::{GoalStatus, holds_message};
 use crate::automation::handle::AutomationHandle;
 use crate::autopilot::AutopilotHandle;
 use crate::background::{BackgroundTasks, GuidanceAttachments, SessionWork, guidance_queued};
@@ -534,15 +534,23 @@ impl InteractiveHandle {
                     reply.send(Ok(self.admit_goal(condition.trim())));
                 }
                 GoalRequest::Clear { reply } => {
+                    let dismissed = self.goal.dismiss();
+                    let finished = matches!(dismissed, Some(GoalStatus::Finished(_)));
+                    let cleared = dismissed.map(|goal| goal.condition().to_owned());
                     if let Some(autopilot) = &self.autopilot {
                         autopilot.drop_goal_ownership();
                     }
-                    let cleared = self.goal.clear().map(|goal| goal.condition.to_string());
                     if cleared.is_some() {
                         announce_goal(&self.host_events, None);
                     }
                     self.write_goal_log();
-                    reply.send(Ok(cleared));
+                    if finished && self.store.strong_count() > 0 {
+                        let saved = self.save_with(|_| {});
+                        smol::spawn(async move { reply.send(saved.await.map(|()| cleared)) })
+                            .detach();
+                    } else {
+                        reply.send(Ok(cleared));
+                    }
                 }
                 GoalRequest::SetContinuationLimit { limit, reply } => {
                     self.goal.set_continuation_limit(limit);
@@ -2860,6 +2868,28 @@ mod tests {
         assert_eq!(autopilot_state.is_engaged(), autopilot);
         assert_eq!(autopilot_state.owns_goal(), autopilot);
         assert!(cancel.is_empty());
+    }
+
+    #[test_case(false; "active_goal")]
+    #[test_case(true; "finished_result")]
+    fn goal_clear_returns_the_condition_it_removed(finished: bool) {
+        let (_temp, handle, _cancel) = control_handle();
+        let goal = handle.goal.set(CONTROL_LABEL).unwrap();
+        if finished {
+            handle.goal.apply_evaluation(
+                goal.generation,
+                GoalVerdict::Met,
+                Arc::from(CONTROL_ANSWER),
+            );
+        }
+        for expected in [Some(CONTROL_LABEL.to_owned()), None] {
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(SessionCommand::Goal(GoalRequest::Clear { reply }).into())
+                .unwrap();
+            assert_eq!(await_control(response).unwrap(), expected);
+            assert!(handle.goal.view().is_none());
+        }
     }
 
     #[test]

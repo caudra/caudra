@@ -229,9 +229,9 @@ use caudra_agent::types::{
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict, ImageSource,
-    McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId, SharedHistory,
-    SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalStatus, GoalVerdict,
+    ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
+    SharedHistory, SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
     project_for_inspection, record_tool_call,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
@@ -7095,12 +7095,13 @@ impl App {
         then: impl FnOnce(&mut App, Result<Option<String>, ControlError>) + Send + 'static,
     ) {
         if self.session_runtime.is_none() {
+            let dismissed = self.state.goal.dismiss();
+            let finished = matches!(dismissed, Some(GoalStatus::Finished(_)));
+            let cleared = dismissed.map(|goal| goal.condition().to_owned());
             self.state.autopilot.drop_goal_ownership();
-            let cleared = self
-                .state
-                .goal
-                .clear()
-                .map(|goal| goal.condition.to_string());
+            if finished {
+                self.checkpoint_now();
+            }
             self.goal_cleared(cleared.as_deref(), false);
             return then(self, Ok(cleared));
         }

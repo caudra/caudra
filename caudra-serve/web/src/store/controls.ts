@@ -23,7 +23,10 @@ import {
   forkOffer,
   goalClearedSchema,
   goalSetSchema,
+  clearedText,
+  goalStateOf,
   goalText,
+  laterGoalState,
   queueOutcomeText,
   restoreOutcomeSchema,
   restoreText,
@@ -33,6 +36,7 @@ import {
   type RestoreStatus,
   taskQueueOutcomeText,
   type ControlResult,
+  type GoalState,
   type OwnerQueue,
   type OwnerQueueChange,
   type OwnerQueueItem,
@@ -100,6 +104,8 @@ export interface SessionControls {
    * are answers that crossed that word on the way. */
   endedTasks: Record<string, true>
   runtime: RuntimeState
+  /** The goal and autopilot as the owner last reported them, for a session with `goal/state`. */
+  goalState: GoalState | null
   /** What the owner warned of when it forked this session off another. */
   forkWarning: string | null
 }
@@ -130,6 +136,7 @@ export const NO_CONTROLS: SessionControls = {
   taskNotice: null,
   endedTasks: {},
   runtime: NO_RUNTIME,
+  goalState: null,
   forkWarning: null,
 }
 
@@ -161,6 +168,8 @@ export interface ControlsState {
   receiveSessionMeta: (sessionId: string, meta: unknown) => void
   receiveOwnerQueue: (sessionId: string, queue: OwnerQueue) => void
   receiveRuntime: (sessionId: string, event: unknown) => void
+  /** Keeps the later of the held goal state and `state`. Null forgets it. */
+  receiveGoalState: (sessionId: string, state: GoalState | null) => void
   attribute: (sessionId: string, messageId: string, label: string) => void
   /** Puts a fork's draft in the child's composer and keeps its warning. */
   receiveFork: (sessionId: string, meta: unknown) => void
@@ -481,7 +490,12 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       attributions: {},
       patchControls: patch,
       receiveSessionMeta: (sessionId, meta) =>
-        patch(sessionId, { features: sessionFeatureList(meta), pendingRevert: pendingRevertOf(meta) }),
+        patch(sessionId, ({ goalState }) => ({
+          features: sessionFeatureList(meta),
+          pendingRevert: pendingRevertOf(meta),
+          goalState: laterGoalState(goalState, goalStateOf(meta)),
+        })),
+      receiveGoalState: (sessionId, state) => patch(sessionId, ({ goalState }) => ({ goalState: laterGoalState(goalState, state) })),
       receiveOwnerQueue: (sessionId, queue) => patch(sessionId, (controls) => newer(controls, queue)),
       receiveRuntime: (sessionId, event) =>
         patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event) })),
@@ -617,8 +631,8 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       setGoal: async (sessionId, condition) =>
         goalText(goalSetSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "set", condition } }))),
       clearGoal: async (sessionId) => {
-        const { cleared } = goalClearedSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "clear" } }))
-        return cleared === null ? "There was no goal to clear." : "Goal cleared."
+        const finished = controlsOf(get(), sessionId).goalState?.goal?.phase === "finished"
+        return clearedText(goalClearedSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "clear" } })), finished)
       },
       engageAutopilot: async (sessionId, goal) => {
         const receipt = autopilotReceiptSchema.parse(

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
@@ -17,6 +17,7 @@ use caudra_agent::code::render::RenderHost;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
+use caudra_agent::native::{GoalChanges, GoalReads};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::changes::RevertPending;
 use caudra_agent::session::choice::Reasoning;
@@ -81,6 +82,7 @@ use crate::errors::{
     AUTH_REQUIRED_DETAILS, STOP_FAILED_KIND, agent_failure, auth_required, invalid_params,
     invalid_target, session_ended,
 };
+use crate::goal_state::GoalWatch;
 use crate::methods::SessionSettings;
 use crate::outbound::{
     Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState, QueueReach,
@@ -151,6 +153,7 @@ impl LiveMode {
 /// One live session: its agent, the MCP servers it started, and the runtime
 /// it was resolved against.
 pub(crate) struct SessionState {
+    pub(crate) goal_changes: OnceLock<GoalChanges>,
     pub(crate) owner: Owner,
     pub(crate) mcp: Live<McpHandle>,
     /// The servers in `mcp` are a native tab's, which its front end shuts down.
@@ -207,6 +210,18 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn goal_changes(&self) -> GoalChanges {
+        self.goal_changes
+            .get_or_init(|| {
+                let handle = self.owner.handle();
+                GoalReads {
+                    goal: &handle.goal,
+                    autopilot: handle.autopilot.as_ref(),
+                }
+                .changes()
+            })
+            .clone()
+    }
     #[cfg(test)]
     pub(crate) fn headless(&self) -> &InteractiveHandle {
         self.owner.handle()
@@ -703,6 +718,18 @@ impl SessionState {
                 changes
             }),
             revert_pending: Arc::clone(self.owner.handle().revert_pending()),
+            goal_watch: self
+                .owner
+                .control()
+                .capabilities()
+                .supports(&UnsupportedControl::GoalState)
+                .then(|| {
+                    GoalWatch::subscribed(
+                        self.owner.handle().goal.clone(),
+                        self.owner.handle().autopilot.clone(),
+                        self.goal_changes(),
+                    )
+                }),
         }
     }
 
@@ -871,6 +898,7 @@ pub(crate) struct EventPump {
     pub(crate) task_queue_changes: Option<Receiver<TaskGuidanceChange>>,
     /// Whether the session stands in a revert, which its structured clients hear move.
     pub(crate) revert_pending: Arc<RevertPending>,
+    pub(crate) goal_watch: Option<GoalWatch>,
 }
 
 /// The session's side of what its pump reads besides its events.
@@ -954,6 +982,7 @@ impl EventPump {
             mut background,
             task_queue_changes,
             revert_pending,
+            goal_watch,
         } = self;
         let render_outbound = outbound.clone();
         let _render_host = sid
@@ -983,6 +1012,8 @@ impl EventPump {
             outbound.clone(),
             sid.clone(),
         ));
+        let _goal_watch =
+            goal_watch.map(|watch| smol::spawn(watch.run(outbound.clone(), sid.clone())));
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
@@ -2561,6 +2592,7 @@ mod tests {
             background: None,
             task_queue_changes: None,
             revert_pending: Arc::default(),
+            goal_watch: None,
             session_id,
         }
     }

@@ -2,7 +2,7 @@ import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentcli
 
 import type { AskAnswer, DeliveryNotice, RequestRefusalKind } from "@/acp/connection"
 import type { ChatPlacement } from "@/center/model"
-import type { CancelOutcome, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
+import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
@@ -97,6 +97,7 @@ export type Inbound = Over &
     | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null }
     | { type: "RunSeen"; sessionId: string; runId: number }
     | { type: "RevertPending"; sessionId: string; pending: boolean }
+    | { type: "GoalStateChanged"; sessionId: string; state: GoalState }
     | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string }
     | { type: "Rewound"; sessionId: string; messageId: string }
     | { type: "SessionClosed"; sessionId: string; worktree: string }
