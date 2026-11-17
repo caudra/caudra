@@ -175,7 +175,11 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
 
   await git("tag", RELEASE)
   await git("tag", PATCH)
-  await sidebarGraph.getByRole("treeitem", { name: TRACKED, exact: true }).getByRole("button", { name: "2 more refs", exact: true }).click()
+  const tracked = sidebarGraph.getByRole("treeitem", { name: TRACKED, exact: true })
+  const moreRefs = tracked.getByRole("button", { name: "2 more refs", exact: true })
+  const [trackedBox, moreRefsBox] = await Promise.all([tracked.boundingBox(), moreRefs.boundingBox()])
+  expect(moreRefsBox!.height).toBeLessThanOrEqual(trackedBox!.height)
+  await moreRefs.click()
   await page.getByRole("menuitem", { name: PATCH, exact: true }).click()
   await page.getByRole("menuitem", { name: "Delete Tag…", exact: true }).click()
   await page.getByRole("dialog", { name: `Delete tag ${PATCH}?`, exact: true }).getByRole("button", { name: "Delete Tag", exact: true }).click()

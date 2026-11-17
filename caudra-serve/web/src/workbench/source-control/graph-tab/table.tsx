@@ -157,7 +157,7 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, s
       case "commit": return <div key={id} role="gridcell" className={cn(CELL, "font-mono text-xs", !current && "text-muted-foreground")}>{commit?.id.slice(0, SHORT_HASH)}</div>
     }
   }
-  const line = <div id={rowId(index)} role="row" aria-rowindex={index + 2} aria-selected={current} aria-label={commit?.summary ?? markerLabel(item)} data-commit={commit?.id}
+  const line = <div id={rowId(index)} role="row" aria-rowindex={index + 2} aria-selected={current} aria-label={commit?.summary ?? markerLabel(item)} data-commit={commit?.id} data-dense
     className={cn(ROW, current ? (focused ? cn(SELECTED, "outline-1 -outline-offset-1 outline-ring") : SELECTED_UNFOCUSED) : "hover:[--row-bg:var(--accent)] data-[state=open]:[--row-bg:var(--accent)]")}
     style={{ top, height: ROW_HEIGHT, gridTemplateColumns: template }}
     onClick={() => select(index)} onDoubleClick={event => activate(index, openIntent(event, false))} onAuxClick={onMiddleClick(intent => activate(index, intent))}>
