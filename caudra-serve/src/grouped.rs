@@ -61,7 +61,7 @@ struct Arranged {
 }
 
 /// `GET /api/n/<node>/projects/{id}/sessions?cursor=`: the sessions of a project's
-/// own row.
+/// own row, in every checkout.
 pub(crate) async fn of_project(
     State(state): State<Arc<NodeState>>,
     extract::Path(id): extract::Path<String>,

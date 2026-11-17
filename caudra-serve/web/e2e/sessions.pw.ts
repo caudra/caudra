@@ -330,5 +330,25 @@ test("manage conversations, search messages, fork and finish a background turn",
   const cwdOf = async () => (await tab.getAttribute("title"))?.split("\n").at(-1) ?? ""
   await expect.poll(cwdOf).toMatch(/^\//)
   expect(await cwdOf()).not.toBe(root)
+  const inWorktree = routed()
+  input = chatOf(inWorktree).getByTestId("prompt")
+  await input.fill(IMAGE_PROMPT)
+  await input.press("Enter")
+  await expect(chatOf(inWorktree).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
+  const branch = `session-flow-${info.project.name}`
+  const projectRow = page.getByTestId("project").filter({ hasText: `sessions-${info.project.name}` })
+  const worktreeRow = page.getByTestId("project-item").filter({ has: projectRow }).getByTestId("worktree").filter({ hasText: branch }).locator("button").first()
+  const pickRow = async (target: Locator) => {
+    await sidebar()
+    await page.getByTestId("scope").filter({ visible: true }).click()
+    await target.click()
+    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+  }
+  await pickRow(projectRow)
+  await expect(row(inWorktree).getByTestId("session-place")).toContainText(branch)
+  await expect(row(first)).toBeVisible()
+  await pickRow(worktreeRow)
+  await expect(row(inWorktree)).toBeVisible()
+  await expect(row(first)).toHaveCount(0)
   expect(errors).toEqual([])
 })
