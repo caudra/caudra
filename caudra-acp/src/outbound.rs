@@ -412,6 +412,9 @@ struct Audience {
     activity: Option<Activity>,
     /// The shell executions the session runs, in a turn or in the background.
     shells: usize,
+    /// The run of the session itself in flight, whether a prompt or the
+    /// agent started it.
+    running: Option<u64>,
     /// The connections told, since the latest turn started or ended, that
     /// they were sent nothing of an update.
     told_unshown: BTreeSet<ConnectionId>,
@@ -503,7 +506,8 @@ impl Audience {
             Ask::Open { rendering, .. } => Some(rendering.block()),
             Ask::Answered => None,
         });
-        let busy = self.turn.is_some() || activity.running() || self.shells > 0;
+        let busy =
+            self.turn.is_some() || self.running.is_some() || activity.running() || self.shells > 0;
         activity.tell(session_state(waiting, busy), self.shells);
     }
 
@@ -1008,6 +1012,23 @@ impl Outbound {
         let mut audience = locked(&self.0);
         audience.shells = shells;
         audience.tell_activity();
+    }
+
+    /// The session started `run`, which replaces any run before it, since
+    /// a session runs one at a time.
+    pub(crate) fn run_started(&self, run: u64) {
+        let mut audience = locked(&self.0);
+        audience.running = Some(run);
+        audience.tell_activity();
+    }
+
+    /// Every run below `next` ended, so the late end of a run leaves a
+    /// newer one running.
+    pub(crate) fn runs_ended_before(&self, next: u64) {
+        let mut audience = locked(&self.0);
+        if audience.running.take_if(|run| *run < next).is_some() {
+            audience.tell_activity();
+        }
     }
 
     pub(crate) fn attached(&self, connection: ConnectionId) -> bool {
@@ -2343,6 +2364,8 @@ mod tests {
     const FINISHED: &str = "finished";
     const SUBAGENT_FIELD: &str = "subagentId";
     const WORKING_SESSION: &str = "working-session";
+    const FIRST_RUN: u64 = 7;
+    const NEXT_RUN: u64 = FIRST_RUN + 1;
     /// All [`WORKING`] does, as a connection that knows it is shown it.
     const WORKING_SHOWN: [&str; 4] = [ANNOUNCED, PROGRESSED, LIVE, FINISHED];
     /// Two subagents' frames in the order they are sent, the first ending.
@@ -3786,6 +3809,26 @@ mod tests {
                 PaneState::Idle,
             ]
         );
+    }
+
+    /// The late end of a run another replaced leaves the newer one working.
+    #[test_case(&[FIRST_RUN], FIRST_RUN + 1, &[PaneState::Idle, PaneState::Working, PaneState::Idle] ; "a_run_ends")]
+    #[test_case(&[FIRST_RUN, NEXT_RUN], FIRST_RUN + 1, &[PaneState::Idle, PaneState::Working] ; "an_older_run_ends_late")]
+    #[test_case(&[FIRST_RUN, NEXT_RUN], NEXT_RUN + 1, &[PaneState::Idle, PaneState::Working, PaneState::Idle] ; "the_newer_run_ends")]
+    fn a_session_works_while_a_run_is_in_flight(
+        started: &[u64],
+        ended_before: u64,
+        expected: &[PaneState],
+    ) {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+
+        for &run in started {
+            session.run_started(run);
+        }
+        session.runs_ended_before(ended_before);
+
+        assert_eq!(states(&told), expected);
     }
 
     #[test]
