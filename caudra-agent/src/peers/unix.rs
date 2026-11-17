@@ -845,7 +845,7 @@ fn hosts(directory: &Directory) -> Result<Vec<String>, String> {
 }
 
 /// Asks the host process `holder` runs to let go of `session`, as
-/// [`super::release_session`] says. Only a host whose socket that process
+/// [`super::release_session_in`] says. Only a host whose socket that process
 /// listens on is asked. No listing is asked for first, so a frozen terminal
 /// is asked too: its answer is waited for until the deadline, past which it
 /// refuses to act once it wakes.

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use caudra_agent::AgentMode;
 use caudra_agent::peers::hub::{MailStore, QUEUED_AT_HUB, SqliteMailStore};
-use caudra_agent::peers::mail::{MailFrame, read_frame, write_frame};
+use caudra_agent::peers::mail::{
+    CommandAnswer, LogChannel, MailCommand, MailFrame, read_frame, write_frame,
+};
 use caudra_agent::peers::{
     HELD_REMOTE, NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, STATUS_HELD,
     STATUS_QUEUED, handle_address,
@@ -49,6 +51,7 @@ const STILL_LISTED: &str = "the hub still lists the unlinked recipient";
 const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
 const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
 const NEVER_QUEUED: &str = "the recipient queued no message to claim";
+const COMMAND_ID: u64 = 1;
 
 fn mail_policy(services: &[LinkService]) -> Policy {
     Policy {
@@ -65,7 +68,7 @@ fn mail_hub(routes: bool) -> (Arc<LinkHub>, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     if routes {
-        hub.route_mail();
+        hub.route_mail(&MessagingConfig::default());
     }
     (hub, state)
 }
@@ -97,6 +100,53 @@ async fn welcomed(channel: &mut Channel) -> String {
 fn hello() -> MailFrame {
     MailFrame::Hello {
         host: HOST_TOKEN.to_owned(),
+    }
+}
+
+#[test_case(true; "publish")]
+#[test_case(false; "read_history")]
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_commands_have_hub_history(publish: bool) {
+    let (hub, _state) = mail_hub(true);
+    let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let mut channel = open_mail(&process).await.unwrap();
+    welcomed(&mut channel).await;
+    let command = if publish {
+        MailCommand::Publish {
+            topic: ALIAS.to_owned(),
+            text: TEXT.to_owned(),
+            from: CONTROLLER.to_owned(),
+        }
+    } else {
+        MailCommand::Log {
+            channel: LogChannel::All,
+            limit: 1,
+        }
+    };
+    write_frame(
+        &mut channel,
+        &MailFrame::Command {
+            id: COMMAND_ID,
+            command: Box::new(command),
+        },
+    )
+    .await
+    .unwrap();
+    let frame = time::timeout(WAIT, read_frame(&mut channel))
+        .await
+        .expect(NEVER_ANSWERED)
+        .unwrap();
+    let Some(MailFrame::Answer { id, answer }) = frame else {
+        panic!("{NEVER_ANSWERED}: {frame:?}");
+    };
+    assert_eq!(id, COMMAND_ID);
+    if publish {
+        assert!(
+            matches!(*answer, CommandAnswer::Receipt { .. }),
+            "{answer:?}"
+        );
+    } else {
+        assert!(matches!(*answer, CommandAnswer::Log { .. }), "{answer:?}");
     }
 }
 
@@ -258,7 +308,10 @@ fn routing_mail(host: Option<PeerHost>) -> Rig {
 
 fn messaging(host: Option<PeerHost>) -> Access {
     Access {
-        messaging: Some(Messaging { host }),
+        messaging: Some(Messaging {
+            host,
+            config: Default::default(),
+        }),
         ..Access::default()
     }
 }

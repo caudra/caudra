@@ -14,6 +14,7 @@ mod headless;
 mod linked;
 mod lists;
 mod mail;
+mod moves;
 mod policy;
 mod registry;
 mod relay;
@@ -212,6 +213,9 @@ struct Attached {
     epoch: u64,
     link: HubLink,
     policy: PolicyView,
+    /// Its link carries only what it holds and Moves, as one a process opens
+    /// while its normal links are off.
+    control_only: bool,
     /// What the process last said of how often the node's lists changed.
     heard: Option<Heard>,
 }
@@ -226,6 +230,8 @@ struct Announced {
     offline: bool,
     /// The node's own store saved it, as the node told.
     saved: bool,
+    /// The holder's tenure of it, which a Move names.
+    epoch: Counter,
 }
 
 /// A node with the processes it has linked, newest last, and the sessions
@@ -268,6 +274,8 @@ pub(crate) struct LinkHub {
     own: OnceLock<NativeHost>,
     /// What routes mail while cross-session messaging is on, or why it cannot.
     mail: OnceLock<Result<HubRouter, String>>,
+    /// The Moves asked of linked processes, by operation, until answered.
+    moves: Mutex<HashMap<Locator, moves::Pending>>,
     /// Where the server's own sessions, and those of the processes sharing its state, are
     /// saved.
     store: StateDir,
@@ -308,6 +316,7 @@ impl LinkHub {
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
             mail: OnceLock::new(),
+            moves: Mutex::default(),
             store: StateDir::from_path(root),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
@@ -470,10 +479,17 @@ impl LinkHub {
         let instance = match link.link.ready().await {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
-                if self.attach(&id, kind, epoch, &negotiated.peer, &link).await {
+                let control_only = negotiated.selected.is_local_control();
+                if control_only && kind != NodeKind::Local {
+                    tracing::warn!(node = %id, "refused a local-control link from another state");
+                    link.close(CloseCode::PolicyDenied);
+                } else if self
+                    .attach(&id, kind, epoch, &negotiated.peer, &link, control_only)
+                    .await
+                {
                     tokio::select! {
                         () = self.listen(&id, &instance, &link) => {}
-                        () = self.open_channels(&id, kind, &instance, &link) => {}
+                        () = self.open_channels(&id, kind, &instance, &link), if !control_only => {}
                         () = async {
                             loop {
                                 if addresses.changed().await.is_err() { return; }
@@ -483,7 +499,7 @@ impl LinkHub {
                                     return;
                                 }
                             }
-                        }, if negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
+                        }, if !control_only && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
                     }
                 }
                 Some(instance)
@@ -552,7 +568,7 @@ impl LinkHub {
         if let Some(node) = self
             .linked()
             .get(id)
-            .filter(|node| !node.instances.is_empty())
+            .filter(|node| node.serving().next().is_some())
         {
             let attached = match node.select(selection) {
                 Ok(attached) => attached,
@@ -640,7 +656,7 @@ impl LinkHub {
         let linked = self.linked();
         let mut views: Vec<NodeView> = linked
             .iter()
-            .filter(|(_, node)| node.kind == NodeKind::Local)
+            .filter(|(_, node)| node.kind == NodeKind::Local && node.serving().next().is_some())
             .map(|(id, node)| local_view(id.clone(), node))
             .collect();
         views.extend(records.into_iter().map(|record| {
@@ -705,8 +721,9 @@ impl LinkHub {
 
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
-    /// has no name yet. Its initial policy is registered with the process.
-    /// False when the node was revoked meanwhile: a revoke that lands after
+    /// has no name yet. Its initial policy is registered with the process,
+    /// and `control_only` says its link carries only what it holds and
+    /// Moves. False when the node was revoked meanwhile: a revoke that lands after
     /// [`Self::admit`] is seen under `linked`, the lock it closes links in.
     async fn attach(
         &self,
@@ -715,6 +732,7 @@ impl LinkHub {
         epoch: u64,
         hello: &Hello,
         link: &HubLink,
+        control_only: bool,
     ) -> bool {
         let admitted = kind == NodeKind::Local || self.admit(id, hello.label.clone()).await;
         let mut linked = self.linked();
@@ -747,6 +765,7 @@ impl LinkHub {
             epoch,
             link: link.clone(),
             policy: hello.policy.clone().into(),
+            control_only,
             heard: None,
         });
         self.note_presence(id, Some(node), false);
@@ -782,6 +801,7 @@ impl LinkHub {
             for announced in node.sessions.values_mut() {
                 announced.offline |= announced.holder.instance == *instance;
             }
+            self.forget_moves(id, instance);
         }
         let fetch = if online && left {
             node.watched.process_left();
@@ -862,6 +882,13 @@ impl LinkHub {
                     link.close(CloseCode::LinkDisabled);
                     return;
                 }
+                Ok(message @ Message::Result { .. }) => message.move_outcome().map(|outcome| {
+                    if let Some(outcome) = outcome
+                        && let Message::Result { op_id, .. } = message
+                    {
+                        self.moved(id, instance, op_id, outcome);
+                    }
+                }),
                 Ok(message) => {
                     tracing::debug!(node = %id, ?message, "ignored a control message");
                     Ok(())
@@ -930,6 +957,7 @@ impl LinkHub {
                     activity,
                     offline: false,
                     saved,
+                    epoch: announced.epoch,
                 },
             );
         }
@@ -966,7 +994,7 @@ impl LinkHub {
     fn note_presence(&self, id: &str, node: Option<&Linked>, revoked: bool) {
         let presence = NodePresence {
             node: id.to_owned(),
-            online: node.is_some_and(|node| !node.instances.is_empty()),
+            online: node.is_some_and(|node| node.serving().next().is_some()),
             revoked,
             instances: instance_views(node),
         };
@@ -1078,8 +1106,7 @@ fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked
 
 fn instance_views(linked: Option<&Linked>) -> Vec<InstanceView> {
     linked.map_or_else(Vec::new, |node| {
-        node.instances
-            .iter()
+        node.serving()
             .map(|attached| InstanceView {
                 instance: attached.instance.to_string(),
                 process_kind: attached.process_kind.clone(),

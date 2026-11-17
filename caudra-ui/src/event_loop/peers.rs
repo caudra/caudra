@@ -2888,7 +2888,7 @@ mod tests {
         /// waits on while the answer is held.
         fn asked(runtime: &SessionRuntime, when: ReleaseWhen) -> (Release, Answer) {
             let (request, answer) =
-                ReleaseRequest::asked(runtime.id(), when, SystemTime::now() + WAIT);
+                ReleaseRequest::new(runtime.id(), when, SystemTime::now() + WAIT);
             (Release::new(request), answer)
         }
 
@@ -3094,7 +3094,7 @@ mod tests {
             asked_at: SystemTime,
         ) -> (Release, Answer, Sender<()>) {
             let (request, answer) =
-                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
+                ReleaseRequest::new(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
             let resume = pause(&ctx.storage_writer);
             let (release, _) =
                 pending(runtime.advance_release_at(Release::new(request), None, false, asked_at));
@@ -4378,7 +4378,7 @@ mod tests {
 
         fn released(runtime: &mut SessionRuntime, _ctx: &SpawnCtx) -> Stored {
             let (request, _answer) =
-                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Idle, SystemTime::now() + WAIT);
+                ReleaseRequest::new(runtime.id(), ReleaseWhen::Idle, SystemTime::now() + WAIT);
             let ReleaseProgress::Pending(release, _) =
                 runtime.advance_release(Release::new(request), None, false)
             else {

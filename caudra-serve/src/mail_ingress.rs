@@ -1,0 +1,962 @@
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
+use caudra_agent::peers::hub::{ExternalSender, MailRouter, SqliteMailStore};
+use caudra_agent::peers::mail::SenderNode;
+use caudra_agent::peers::parse_handle_address;
+use caudra_agent::peers::script::parse_label;
+use caudra_agent::peers::topics::{parse_topic, pattern_matches};
+use caudra_storage::StateDir;
+use caudra_storage::id::MailTokenId;
+use caudra_storage::mail_ingress::{
+    IngressRequest, IngressToken, IngressTokens, Reservation, SecretHash, TokenPolicy,
+};
+use caudra_storage::private_file::PrivateFile;
+use caudra_storage::sessions::SessionError;
+use hmac::{Hmac, KeyInit, Mac};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use http::{HeaderMap, StatusCode};
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::auth::{is_token, require_ingress_origin};
+use crate::routes::AppState;
+
+const TEXT_LIMIT: usize = 32 * 1024;
+pub(crate) const BODY_LIMIT: usize = TEXT_LIMIT + 8 * 1024;
+const SEND_PATH: &str = "/api/mail/send";
+const PUBLISH_PATH: &str = "/api/mail/publish";
+const BEARER_PREFIX: &str = "Bearer ";
+const JSON_CONTENT_TYPE: &str = "application/json";
+const DIGEST_BYTES: usize = 32;
+const MINUTE_SECONDS: u64 = 60;
+const REQUEST_ID_LIMIT: usize = 128;
+const SIGNATURE_HEADER: &str = "x-caudra-signature";
+const SIGNATURE_PREFIX: &str = "sha256=";
+const KEY_DIRECTORY: &str = "serve/mail-keys";
+const KEY_LIMIT: usize = 128;
+const DAY_SECONDS: u64 = 24 * 60 * 60;
+const UNAUTHORIZED: &str = "unauthorized";
+const OUT_OF_SCOPE: &str = "out_of_scope";
+const INVALID_REQUEST: &str = "invalid_request";
+const STALE: &str = "stale_timestamp";
+const MISMATCH: &str = "request_id_conflict";
+const IN_FLIGHT: &str = "request_in_flight";
+const RATE_LIMITED: &str = "rate_limited";
+const DAILY_MESSAGES: &str = "daily_messages";
+const DAILY_BYTES: &str = "daily_bytes";
+const UNAVAILABLE: &str = "mail_unavailable";
+const NOT_FOUND: &str = "token_not_found";
+
+pub(crate) struct MailIngress {
+    state: StateDir,
+    pub(crate) router: MailRouter<SqliteMailStore>,
+    pub(crate) node: SenderNode,
+}
+
+pub(crate) fn service(state: &AppState) -> Result<Arc<MailIngress>, MailError> {
+    state.mail.clone().ok_or_else(MailError::unavailable)
+}
+
+impl MailIngress {
+    pub(crate) fn new(
+        state: StateDir,
+        router: MailRouter<SqliteMailStore>,
+        node: SenderNode,
+    ) -> Self {
+        Self {
+            state,
+            router,
+            node,
+        }
+    }
+
+    pub(crate) async fn database<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut IngressTokens) -> Result<T, SessionError> + Send + 'static,
+    ) -> Result<T, MailError> {
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || action(&mut IngressTokens::open(&state)?))
+            .await
+            .map_err(MailError::internal)?
+            .map_err(MailError::internal)
+    }
+
+    pub(crate) fn key_file(&self, id: &MailTokenId) -> Result<PrivateFile, MailError> {
+        PrivateFile::new(
+            self.state
+                .persistent_path()
+                .join(KEY_DIRECTORY)
+                .join(id.to_string()),
+            KEY_LIMIT,
+        )
+        .map_err(MailError::internal)
+    }
+
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<IngressToken, MailError> {
+        let bearer = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix(BEARER_PREFIX))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(MailError::unauthorized)?;
+        let hash = SecretHash::of(bearer);
+        let token = self
+            .database(move |tokens| tokens.lookup(&hash))
+            .await?
+            .ok_or_else(MailError::unauthorized)?;
+        if token.signed {
+            let file = self.key_file(&token.id)?;
+            let key = tokio::task::spawn_blocking(move || file.load())
+                .await
+                .map_err(MailError::internal)?
+                .map_err(|_| MailError::unauthorized())?
+                .data
+                .ok_or_else(MailError::unauthorized)?;
+            if !str::from_utf8(&key).is_ok_and(is_token) {
+                return Err(MailError::unauthorized());
+            }
+            let signature = headers
+                .get(SIGNATURE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            verify_signature(&key, body, signature)?;
+        }
+        Ok(token)
+    }
+
+    async fn admit(
+        &self,
+        token: IngressToken,
+        body: Bytes,
+        publish: bool,
+    ) -> Result<Response, MailError> {
+        let request: MailRequest =
+            serde_json::from_slice(&body).map_err(|_| MailError::bad(INVALID_REQUEST))?;
+        // Bind a request id to both its raw body and its operation.
+        let mut hash = Sha256::new();
+        hash.update([u8::from(publish)]);
+        hash.update(&body);
+        let reservation = IngressRequest {
+            token: token.id,
+            request_id: request.request_id.clone(),
+            body_sha256: hash.finalize().into(),
+            bytes: request.text.len() as u64,
+        };
+        let now = now_ms();
+        let replay = reservation.clone();
+        if let Some(earlier) = self
+            .database(move |tokens| tokens.replay(&replay, now))
+            .await?
+            && let Some(response) = reservation_response(earlier, now)?
+        {
+            return Ok(response);
+        }
+        let destination = request.destination(publish)?;
+        if !allowed(&token, destination, publish) {
+            return Err(MailError::new(StatusCode::FORBIDDEN, OUT_OF_SCOPE));
+        }
+        let label = request.label.as_deref().unwrap_or(&token.label);
+        parse_label(label).map_err(|_| MailError::bad(INVALID_REQUEST))?;
+        let sender = ExternalSender {
+            label: label.to_owned(),
+            token: Some(token.id),
+            node: self.node.clone(),
+            hold: token.policy != TokenPolicy::Accept,
+        };
+        let timestamp = request.timestamp_ms;
+        let reserved = self
+            .database(move |tokens| tokens.reserve_fresh(&reservation, now, timestamp))
+            .await?;
+        if let Some(response) = reservation_response(reserved, now)? {
+            return Ok(response);
+        }
+        let admitted = if publish {
+            self.router
+                .publish_external(&sender, destination, &request.text)
+                .await
+        } else {
+            self.router
+                .admit_external(&sender, destination, &request.text)
+                .await
+        };
+        let id = token.id;
+        let request_id = request.request_id;
+        match admitted {
+            Ok(receipt) => {
+                let result = serde_json::to_string(&receipt).map_err(MailError::internal)?;
+                let stored = result.clone();
+                self.database(move |tokens| tokens.settle(&id, &request_id, &stored))
+                    .await?;
+                Ok(json_response(result))
+            }
+            Err(_) => {
+                self.database(move |tokens| tokens.release(&id, &request_id))
+                    .await?;
+                Err(MailError::unavailable())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailRequest {
+    alias: Option<String>,
+    topic: Option<String>,
+    text: String,
+    request_id: String,
+    timestamp_ms: u64,
+    label: Option<String>,
+}
+
+impl MailRequest {
+    fn destination(&self, publish: bool) -> Result<&str, MailError> {
+        if self.text.trim().is_empty()
+            || self.text.len() > TEXT_LIMIT
+            || self.request_id.is_empty()
+            || self.request_id.len() > REQUEST_ID_LIMIT
+        {
+            return Err(MailError::bad(INVALID_REQUEST));
+        }
+        match (&self.alias, &self.topic, publish) {
+            (Some(alias), None, false) if parse_handle_address(alias).is_ok() => Ok(alias),
+            (None, Some(topic), true) if parse_topic(topic).is_ok() => Ok(topic),
+            _ => Err(MailError::bad(INVALID_REQUEST)),
+        }
+    }
+}
+
+fn allowed(token: &IngressToken, destination: &str, publish: bool) -> bool {
+    if publish {
+        token
+            .scopes
+            .topics
+            .iter()
+            .any(|pattern| pattern_matches(pattern, destination))
+    } else {
+        token
+            .scopes
+            .aliases
+            .iter()
+            .any(|alias| alias == destination)
+    }
+}
+
+fn verify_signature(key: &[u8], body: &[u8], signature: &str) -> Result<(), MailError> {
+    let hex = signature
+        .strip_prefix(SIGNATURE_PREFIX)
+        .filter(|hex| hex.len() == DIGEST_BYTES * 2)
+        .ok_or_else(MailError::unauthorized)?;
+    let mut digest = [0_u8; DIGEST_BYTES];
+    for (output, pair) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let digit = |byte: u8| {
+            char::from(byte)
+                .to_digit(16)
+                .ok_or_else(MailError::unauthorized)
+        };
+        *output = ((digit(pair[0])? << 4) | digit(pair[1])?) as u8;
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(MailError::internal)?;
+    mac.update(body);
+    mac.verify_slice(&digest)
+        .map_err(|_| MailError::unauthorized())
+}
+
+pub(crate) fn now_ms() -> u64 {
+    Timestamp::now().as_millisecond().max(0) as u64
+}
+
+fn reservation_response(reserved: Reservation, now: u64) -> Result<Option<Response>, MailError> {
+    match reserved {
+        Reservation::Replay(result) => Ok(Some(json_response(result))),
+        Reservation::Charged => Ok(None),
+        Reservation::Revoked => Err(MailError::unauthorized()),
+        Reservation::Stale => Err(MailError::bad(STALE)),
+        Reservation::Mismatch => Err(MailError::new(StatusCode::CONFLICT, MISMATCH)),
+        Reservation::InFlight => Err(MailError::new(StatusCode::CONFLICT, IN_FLIGHT)),
+        Reservation::RateLimited => Err(MailError::limited(RATE_LIMITED, MINUTE_SECONDS)),
+        Reservation::DailyMessages => Err(MailError::limited(
+            DAILY_MESSAGES,
+            DAY_SECONDS - now / 1000 % DAY_SECONDS,
+        )),
+        Reservation::DailyBytes => Err(MailError::limited(
+            DAILY_BYTES,
+            DAY_SECONDS - now / 1000 % DAY_SECONDS,
+        )),
+    }
+}
+
+fn json_response(body: String) -> Response {
+    ([(CONTENT_TYPE, JSON_CONTENT_TYPE)], body).into_response()
+}
+
+#[derive(Debug)]
+pub(crate) struct MailError {
+    status: StatusCode,
+    reason: &'static str,
+    retry_after: Option<u64>,
+}
+
+impl MailError {
+    fn new(status: StatusCode, reason: &'static str) -> Self {
+        Self {
+            status,
+            reason,
+            retry_after: None,
+        }
+    }
+    pub(crate) fn bad(reason: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, reason)
+    }
+    fn unauthorized() -> Self {
+        Self::new(StatusCode::FORBIDDEN, UNAUTHORIZED)
+    }
+    pub(crate) fn unavailable() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+    }
+    pub(crate) fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, NOT_FOUND)
+    }
+    pub(crate) fn internal<E>(_: E) -> Self {
+        Self::unavailable()
+    }
+    fn limited(reason: &'static str, retry_after: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            reason,
+            retry_after: Some(retry_after),
+        }
+    }
+}
+
+impl IntoResponse for MailError {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(json!({"reason": self.reason}))).into_response();
+        if let Some(retry) = self.retry_after {
+            response.headers_mut().insert(RETRY_AFTER, retry.into());
+        }
+        response
+    }
+}
+
+pub(crate) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route(SEND_PATH, post(send))
+        .route(PUBLISH_PATH, post(publish))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authenticate,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            require_ingress_origin,
+        ))
+}
+
+async fn authenticate(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let checked = async {
+        let mail = service(&state)?;
+        let body = to_bytes(body, BODY_LIMIT)
+            .await
+            .map_err(|_| MailError::new(StatusCode::PAYLOAD_TOO_LARGE, INVALID_REQUEST))?;
+        let token = mail.authenticate(&parts.headers, &body).await?;
+        parts.extensions.insert(token);
+        Ok::<_, MailError>(Request::from_parts(parts, Body::from(body)))
+    }
+    .await;
+    match checked {
+        Ok(request) => next.run(request).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn send(
+    State(state): State<Arc<AppState>>,
+    Extension(token): Extension<IngressToken>,
+    body: Bytes,
+) -> Result<Response, MailError> {
+    deliver(service(&state)?, token, body, false).await
+}
+
+async fn publish(
+    State(state): State<Arc<AppState>>,
+    Extension(token): Extension<IngressToken>,
+    body: Bytes,
+) -> Result<Response, MailError> {
+    deliver(service(&state)?, token, body, true).await
+}
+
+async fn deliver(
+    mail: Arc<MailIngress>,
+    token: IngressToken,
+    body: Bytes,
+    publish: bool,
+) -> Result<Response, MailError> {
+    tokio::spawn(async move { mail.admit(token, body, publish).await })
+        .await
+        .map_err(MailError::internal)?
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Arc;
+    #[cfg(unix)]
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use caudra_agent::AgentMode;
+    use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
+    use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
+    use caudra_config::InboundPolicy;
+    use caudra_storage::id::SessionId;
+    use caudra_storage::mail_ingress::TIMESTAMP_WINDOW_MS;
+    use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
+    #[cfg(unix)]
+    use hmac::{Hmac, KeyInit, Mac};
+    use http::header::{COOKIE, HOST, ORIGIN, RETRY_AFTER};
+    use http::{Method, StatusCode};
+    use serde_json::{Value, json};
+    #[cfg(unix)]
+    use sha2::Sha256;
+    use test_case::test_case;
+    #[cfg(unix)]
+    use tracing::Level;
+    #[cfg(unix)]
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::{
+        BODY_LIMIT, DAILY_BYTES, DAILY_MESSAGES, INVALID_REQUEST, MISMATCH, OUT_OF_SCOPE,
+        RATE_LIMITED, STALE, TEXT_LIMIT, UNAUTHORIZED, now_ms,
+    };
+    #[cfg(unix)]
+    use super::{KEY_DIRECTORY, SIGNATURE_HEADER, SIGNATURE_PREFIX};
+    use crate::instance::{read_record, record_path};
+    use crate::mail_tokens::{
+        COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenPolicy,
+    };
+    use crate::sessions::SEARCH_PATH;
+    use crate::test_server::{Reply, TestServer, private_dir, self_path};
+    use crate::{Access, Messaging, ServeClient};
+
+    const LABEL: &str = "build-bot";
+    const ALIAS: &str = "builder";
+    const TOPIC: &str = "ci.completed";
+    const PATTERN: &str = "ci.*";
+    const TEXT: &str = "build completed";
+    const REQUEST: &str = "build-1";
+    const SECOND: &str = "build-2";
+    const SEND_PATH: &str = "/api/mail/send";
+    const PUBLISH_PATH: &str = "/api/mail/publish";
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const FOREIGN: &str = "https://elsewhere.example";
+    #[cfg(unix)]
+    const PRIVATE_TEXT: &str = "private-ingress-body-never-logged";
+    #[cfg(unix)]
+    const PRIVATE_MODE: u32 = 0o600;
+    #[cfg(unix)]
+    const PUBLIC_MODE: u32 = 0o644;
+    #[cfg(unix)]
+    const MODE_MASK: u32 = 0o777;
+    #[cfg(unix)]
+    const MOVED_KEY: &str = "moved-key";
+
+    fn access(host: Option<PeerHost>) -> Access {
+        Access {
+            messaging: Some(Messaging {
+                host,
+                config: Default::default(),
+            }),
+            ..Access::default()
+        }
+    }
+
+    fn specification() -> Value {
+        json!({"label": LABEL, "scopes": {"aliases": [ALIAS], "topics": [PATTERN]}})
+    }
+
+    fn create(server: &TestServer, change: impl FnOnce(&mut Value)) -> CreatedToken {
+        let mut spec = specification();
+        change(&mut spec);
+        let reply = server.send(Method::POST, TOKENS_PATH, |request| {
+            request.bearer_auth(server.device_token()).json(&spec)
+        });
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn payload(publish: bool, destination: &str) -> Value {
+        let mut request = json!({"text": TEXT, "request_id": REQUEST, "timestamp_ms": now_ms()});
+        request[if publish { "topic" } else { "alias" }] = destination.into();
+        request
+    }
+
+    fn send(server: &TestServer, token: &CreatedToken, body: &Value, publish: bool) -> Reply {
+        server.send(
+            Method::POST,
+            if publish { PUBLISH_PATH } else { SEND_PATH },
+            |request| request.bearer_auth(token.secret.expose()).json(body),
+        )
+    }
+
+    fn refused(reply: Reply, status: StatusCode, reason: &str) {
+        assert_eq!(reply.status, status, "{}", reply.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply.body).unwrap()["reason"],
+            reason
+        );
+    }
+
+    #[test_case(false, ALIAS, true; "alias_allowed")]
+    #[test_case(false, "other", false; "alias_denied")]
+    #[test_case(true, TOPIC, true; "topic_allowed")]
+    #[test_case(true, "ci.completed.extra", false; "topic_denied")]
+    fn scopes(publish: bool, destination: &str, permitted: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |_| {});
+        let reply = send(&server, &token, &payload(publish, destination), publish);
+        if permitted {
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        } else {
+            refused(reply, StatusCode::FORBIDDEN, OUT_OF_SCOPE);
+        }
+    }
+
+    #[test_case(false; "bearer")]
+    #[test_case(true; "cookie")]
+    fn credentials_are_separate(cookie: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |_| {});
+        let device = server.device_token();
+        for secret in [&device, server.server.auth.secret().expose()] {
+            let reply = server.send(Method::POST, PUBLISH_PATH, |request| {
+                let request = if cookie {
+                    request.header(COOKIE, format!("token={secret}"))
+                } else {
+                    request.bearer_auth(secret)
+                };
+                request.json(&payload(true, TOPIC))
+            });
+            refused(reply, StatusCode::FORBIDDEN, UNAUTHORIZED);
+        }
+        for path in [
+            self_path(SEARCH_PATH),
+            TOKENS_PATH.to_owned(),
+            COMMAND_PATH.to_owned(),
+        ] {
+            let method = if path == COMMAND_PATH {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            let reply = server.send(method, &path, |request| {
+                request.bearer_auth(token.secret.expose())
+            });
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[cfg(unix)]
+    fn signature(key: &str, body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(body);
+        let hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("{SIGNATURE_PREFIX}{hex}")
+    }
+
+    #[test_case(false; "origin")]
+    #[test_case(true; "host")]
+    fn ingress_keeps_host_and_origin_checks(host: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |_| {});
+        let body = payload(true, TOPIC);
+        let accepted = server.send_without_origin(Method::POST, PUBLISH_PATH, |request| {
+            request.bearer_auth(token.secret.expose()).json(&body)
+        });
+        assert_eq!(accepted.status, StatusCode::OK);
+        let refused = server.send_without_origin(Method::POST, PUBLISH_PATH, |request| {
+            request
+                .bearer_auth(token.secret.expose())
+                .header(if host { HOST } else { ORIGIN }, FOREIGN)
+                .json(&body)
+        });
+        assert_eq!(
+            refused.status,
+            if host {
+                StatusCode::MISDIRECTED_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case((); "captured_tracing")]
+    fn ingress_does_not_log_secrets(_: ()) {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["signed"] = true.into());
+        let mut body = payload(true, TOPIC);
+        body["text"] = PRIVATE_TEXT.into();
+        let body = body.to_string();
+        let key = token.signing_key.as_ref().unwrap().expose();
+        let signature = signature(key, body.as_bytes());
+        let reply = server.send_without_origin(Method::POST, PUBLISH_PATH, |request| {
+            request
+                .bearer_auth(token.secret.expose())
+                .header(SIGNATURE_HEADER, &signature)
+                .body(body)
+        });
+        assert_eq!(reply.status, StatusCode::OK);
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        assert!(!logs.is_empty());
+        for secret in [token.secret.expose(), key, &signature, PRIVATE_TEXT] {
+            assert!(!logs.contains(secret));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test_case("valid", StatusCode::OK; "valid")]
+    #[test_case("missing", StatusCode::FORBIDDEN; "missing")]
+    #[test_case("wrong", StatusCode::FORBIDDEN; "wrong")]
+    #[test_case("malformed", StatusCode::FORBIDDEN; "malformed")]
+    #[test_case("missing_key", StatusCode::FORBIDDEN; "missing_key")]
+    #[test_case("invalid_json", StatusCode::FORBIDDEN; "signature_before_json")]
+    fn signed_ingress(kind: &str, expected: StatusCode) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["signed"] = true.into());
+        let key = token.signing_key.as_ref().unwrap().expose();
+        let body = if kind == "invalid_json" {
+            "{".to_owned()
+        } else {
+            payload(true, TOPIC).to_string()
+        };
+        let signature = match kind {
+            "missing" | "invalid_json" => String::new(),
+            "wrong" => signature(LABEL, body.as_bytes()),
+            "malformed" => format!("{SIGNATURE_PREFIX}{}", "z".repeat(64)),
+            _ => signature(key, body.as_bytes()),
+        };
+        if kind == "missing_key" {
+            fs::remove_file(
+                server
+                    .state_dir
+                    .persistent_path()
+                    .join(KEY_DIRECTORY)
+                    .join(token.token.id.to_string()),
+            )
+            .unwrap();
+        }
+        let reply = server.send(Method::POST, PUBLISH_PATH, |request| {
+            request
+                .bearer_auth(token.secret.expose())
+                .header(SIGNATURE_HEADER, signature)
+                .body(body)
+        });
+        if expected.is_success() {
+            assert_eq!(reply.status, expected, "{}", reply.body);
+        } else {
+            refused(reply, expected, UNAUTHORIZED);
+        }
+        let debug = format!("{token:?}");
+        assert!(!debug.contains(key));
+        assert!(!debug.contains(token.secret.expose()));
+    }
+
+    #[cfg(unix)]
+    #[test_case(false; "symlink")]
+    #[test_case(true; "public_permissions")]
+    fn signing_keys_are_private_regular_files(public: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["signed"] = true.into());
+        let key_path = server
+            .state_dir
+            .persistent_path()
+            .join(KEY_DIRECTORY)
+            .join(token.token.id.to_string());
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & MODE_MASK,
+            PRIVATE_MODE
+        );
+        if public {
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(PUBLIC_MODE)).unwrap();
+        } else {
+            let moved = key_path.with_file_name(MOVED_KEY);
+            fs::rename(&key_path, &moved).unwrap();
+            symlink(moved, key_path).unwrap();
+        }
+        let body = payload(true, TOPIC).to_string();
+        let signature = signature(
+            token.signing_key.as_ref().unwrap().expose(),
+            body.as_bytes(),
+        );
+        let reply = server.send_without_origin(Method::POST, PUBLISH_PATH, |request| {
+            request
+                .bearer_auth(token.secret.expose())
+                .header(SIGNATURE_HEADER, signature)
+                .body(body)
+        });
+        refused(reply, StatusCode::FORBIDDEN, UNAUTHORIZED);
+    }
+
+    #[test_case(false; "past")]
+    #[test_case(true; "future")]
+    fn stale_requests_do_not_charge(future: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["daily_messages"] = 1.into());
+        let mut body = payload(true, TOPIC);
+        body["timestamp_ms"] = if future {
+            now_ms() + TIMESTAMP_WINDOW_MS * 2
+        } else {
+            now_ms() - TIMESTAMP_WINDOW_MS * 2
+        }
+        .into();
+        refused(
+            send(&server, &token, &body, true),
+            StatusCode::BAD_REQUEST,
+            STALE,
+        );
+        body["timestamp_ms"] = now_ms().into();
+        assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
+    }
+
+    #[test_case(false; "same_body")]
+    #[test_case(true; "changed_body")]
+    fn replay_does_not_charge(changed: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["daily_messages"] = 2.into());
+        let mut body = payload(true, TOPIC);
+        let first = send(&server, &token, &body, true);
+        assert_eq!(first.status, StatusCode::OK);
+        if changed {
+            body["text"] = SECOND.into();
+            body["topic"] = SECOND.into();
+        }
+        let replay = send(&server, &token, &body, true);
+        if changed {
+            refused(replay, StatusCode::CONFLICT, MISMATCH);
+        } else {
+            assert_eq!(replay.body, first.body);
+        }
+        body["request_id"] = SECOND.into();
+        body["topic"] = TOPIC.into();
+        assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
+    }
+
+    #[test_case("rate_per_minute", RATE_LIMITED; "rate")]
+    #[test_case("daily_messages", DAILY_MESSAGES; "messages")]
+    #[test_case("daily_bytes", DAILY_BYTES; "bytes")]
+    fn concurrent_budgets(field: &str, reason: &str) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| {
+            spec[field] = if field == "daily_bytes" {
+                TEXT.len() as u64
+            } else {
+                1
+            }
+            .into()
+        });
+        server.block_on(async {
+            let first = payload(true, TOPIC);
+            let mut second = first.clone();
+            second["request_id"] = SECOND.into();
+            let send = |body: Value| {
+                server
+                    .request(Method::POST, PUBLISH_PATH)
+                    .bearer_auth(token.secret.expose())
+                    .json(&body)
+                    .send()
+            };
+            let (first, second) = tokio::join!(send(first), send(second));
+            let mut accepted = 0;
+            for response in [first.unwrap(), second.unwrap()] {
+                if response.status() == StatusCode::OK {
+                    accepted += 1;
+                } else {
+                    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                    assert!(
+                        response.headers()[RETRY_AFTER]
+                            .to_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                            > 0
+                    );
+                    assert_eq!(response.json::<Value>().await.unwrap()["reason"], reason);
+                }
+            }
+            assert_eq!(accepted, 1);
+        });
+    }
+
+    #[test_case(false; "unsigned")]
+    #[cfg_attr(unix, test_case(true; "signed"))]
+    fn owner_crud_never_redisplays_secrets(signed: bool) {
+        let server = TestServer::start_claimed_with_access(access(None));
+        let record = read_record(&record_path(&server.state_dir))
+            .unwrap()
+            .unwrap();
+        let client = ServeClient::new().unwrap();
+        let mut spec = specification();
+        spec["signed"] = signed.into();
+        let spec: CreateToken = serde_json::from_value(spec).unwrap();
+        let token = client.create_mail_token(&record, &spec, TIMEOUT).unwrap();
+        let list = client.mail_tokens(&record, TIMEOUT).unwrap();
+        let listed = serde_json::to_string(&list).unwrap();
+        assert!(!listed.contains(token.secret.expose()));
+        if let Some(key) = &token.signing_key {
+            assert!(!listed.contains(key.expose()));
+        }
+        let changed = client
+            .change_mail_token(
+                &record,
+                &token.token.id,
+                &ChangeToken {
+                    policy: Some(TokenPolicy::Accept),
+                    ..Default::default()
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(changed.policy, TokenPolicy::Accept);
+        assert_eq!(changed.signed, signed);
+        let answer = client
+            .mail_command(
+                &record,
+                &MailCommand::Log {
+                    channel: LogChannel::All,
+                    limit: 10,
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        assert!(matches!(answer, CommandAnswer::Log { .. }));
+        client
+            .revoke_mail_token(&record, &token.token.id, TIMEOUT)
+            .unwrap();
+        refused(
+            send(&server, &token, &payload(true, TOPIC), true),
+            StatusCode::FORBIDDEN,
+            UNAUTHORIZED,
+        );
+        let reply = server.send(
+            Method::PATCH,
+            &TOKEN_PATH.replace("{id}", &token.token.id.to_string()),
+            |request| {
+                request
+                    .bearer_auth(server.device_token())
+                    .json(&json!({"policy": "hold"}))
+            },
+        );
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test_case(false; "held_by_default")]
+    #[test_case(true; "accept")]
+    fn ingress_reaches_local_recipient(accept: bool) {
+        let peers = private_dir();
+        let host = PeerHost::unlinked_in(peers.path().to_owned(), Arc::default()).unwrap();
+        let server = TestServer::start_with_access(access(Some(host.clone())));
+        let descriptor = PeerDescriptor {
+            session_id: SessionId::generate(),
+            name: ALIAS.into(),
+            cwd: peers.path().to_owned(),
+            mode: AgentMode::Build,
+            permission_mode: PermissionMode::Ask,
+            inbound: InboundPolicy::Accept,
+            blocked: false,
+            busy: false,
+        };
+        let recipient = host
+            .register_with_controls(
+                descriptor,
+                &Default::default(),
+                Some(StoredPeerControls {
+                    handle: Some(ALIAS.into()),
+                    inbound: Some(StoredInboundPolicy::Accept),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        recipient.claim_handle().unwrap();
+        let token = create(&server, |spec| {
+            if accept {
+                spec["policy"] = "accept".into();
+            }
+        });
+        let response = send(&server, &token, &payload(false, ALIAS), false);
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let receipt: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            receipt["recipients"][0]["status"],
+            if accept { STATUS_QUEUED } else { STATUS_HELD }
+        );
+        assert_eq!(recipient.held().len(), usize::from(!accept));
+        if !accept {
+            let reply = server.send(
+                Method::DELETE,
+                &TOKEN_PATH.replace("{id}", &token.token.id.to_string()),
+                |request| request.bearer_auth(server.device_token()),
+            );
+            assert_eq!(reply.status, StatusCode::NO_CONTENT);
+            assert_eq!(recipient.held().len(), 1);
+        }
+    }
+
+    #[test_case(false; "text_cap")]
+    #[test_case(true; "body_cap")]
+    fn oversized_requests(whole_body: bool) {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |_| {});
+        let mut body = payload(true, TOPIC);
+        body["text"] = "x"
+            .repeat(if whole_body {
+                BODY_LIMIT
+            } else {
+                TEXT_LIMIT + 1
+            })
+            .into();
+        refused(
+            send(&server, &token, &body, true),
+            if whole_body {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            INVALID_REQUEST,
+        );
+    }
+}

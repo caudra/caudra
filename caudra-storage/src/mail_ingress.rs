@@ -7,7 +7,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -32,7 +32,8 @@ CREATE TABLE mail_tokens (
     daily_bytes     INTEGER NOT NULL CHECK (daily_bytes >= 1),
     created_ms      INTEGER NOT NULL,
     revoked_ms      INTEGER,
-    last_used_ms    INTEGER
+    last_used_ms    INTEGER,
+    signed         INTEGER NOT NULL DEFAULT 0 CHECK (signed IN (0, 1))
 );
 CREATE TABLE mail_token_usage (
     token_id TEXT NOT NULL REFERENCES mail_tokens(token_id) ON DELETE CASCADE,
@@ -56,6 +57,7 @@ CREATE INDEX mail_idempotency_created ON mail_idempotency(token_id, created_ms);
 pub const SECRET_HASH_BYTES: usize = 32;
 /// How long a request id answers a replay with its first result.
 pub const IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+pub const TIMESTAMP_WINDOW_MS: u64 = 5 * 60 * 1000;
 const MINUTE_MS: u64 = 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const SCOPES_FIELD: &str = "mail_tokens.scopes";
@@ -66,7 +68,7 @@ const TIME_FIELD: &str = "mail_tokens time";
 const USAGE_FIELD: &str = "mail_token_usage";
 const BYTES_FIELD: &str = "mail_idempotency.bytes";
 const TOKEN_COLUMNS: &str = "token_id, label, scopes, policy, rate_per_minute, daily_messages, \
-     daily_bytes, created_ms, revoked_ms, last_used_ms";
+     daily_bytes, created_ms, revoked_ms, last_used_ms, signed";
 
 // `accept` delivers under the recipient's inbound policy alone; `hold` holds
 // every message for review, whatever that policy.
@@ -95,6 +97,7 @@ pub struct TokenLimits {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewIngressToken {
+    pub signed: bool,
     pub label: String,
     pub scopes: TokenScopes,
     pub policy: TokenPolicy,
@@ -103,6 +106,7 @@ pub struct NewIngressToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressToken {
+    pub signed: bool,
     pub id: MailTokenId,
     pub label: String,
     pub scopes: TokenScopes,
@@ -142,6 +146,7 @@ pub struct IngressRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reservation {
+    Stale,
     /// Charged to the token; settle it with the result, or release it.
     Charged,
     /// An earlier attempt settled with this result; nothing was charged.
@@ -178,8 +183,8 @@ impl IngressTokens {
         let id = MailTokenId::generate();
         self.database.connection().execute(
             "INSERT INTO mail_tokens (token_id, label, secret_hash, scopes, policy,
-                 rate_per_minute, daily_messages, daily_bytes, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 rate_per_minute, daily_messages, daily_bytes, created_ms, signed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id.to_string(),
                 token.label,
@@ -190,9 +195,11 @@ impl IngressTokens {
                 token.limits.daily_messages,
                 to_i64(token.limits.daily_bytes, LIMIT_FIELD)?,
                 to_i64(now_ms, TIME_FIELD)?,
+                token.signed,
             ],
         )?;
         Ok(IngressToken {
+            signed: token.signed,
             id,
             label: token.label.clone(),
             scopes: token.scopes.clone(),
@@ -202,6 +209,29 @@ impl IngressTokens {
             revoked_ms: None,
             last_used_ms: None,
         })
+    }
+
+    pub fn update(
+        &self,
+        id: &MailTokenId,
+        change: &NewIngressToken,
+    ) -> Result<Option<IngressToken>, SessionError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "UPDATE mail_tokens SET label = ?2, scopes = ?3, policy = ?4,
+                 rate_per_minute = ?5, daily_messages = ?6, daily_bytes = ?7, signed = ?8
+             WHERE token_id = ?1 AND revoked_ms IS NULL RETURNING {TOKEN_COLUMNS}"
+        ))?;
+        let mut rows = statement.query(params![
+            id.to_string(),
+            change.label,
+            serde_json::to_string(&change.scopes).map_err(StorageError::from)?,
+            change.policy.as_str(),
+            change.limits.rate_per_minute,
+            change.limits.daily_messages,
+            to_i64(change.limits.daily_bytes, LIMIT_FIELD)?,
+            change.signed,
+        ])?;
+        rows.next()?.map(token).transpose()
     }
 
     /// Every token, revoked ones included, oldest first.
@@ -242,6 +272,24 @@ impl IngressTokens {
         request: &IngressRequest,
         now_ms: u64,
     ) -> Result<Reservation, SessionError> {
+        self.reserve_fresh(request, now_ms, now_ms)
+    }
+
+    pub fn replay(
+        &self,
+        request: &IngressRequest,
+        now_ms: u64,
+    ) -> Result<Option<Reservation>, SessionError> {
+        replay(self.database.connection(), request, now_ms)
+    }
+
+    /// Replays precede freshness checks, inside the same budget transaction.
+    pub fn reserve_fresh(
+        &mut self,
+        request: &IngressRequest,
+        now_ms: u64,
+        timestamp_ms: u64,
+    ) -> Result<Reservation, SessionError> {
         let token = request.token.to_string();
         let transaction = self
             .database
@@ -272,20 +320,11 @@ impl IngressTokens {
                 to_i64(now_ms.saturating_sub(IDEMPOTENCY_RETENTION_MS), TIME_FIELD)?
             ],
         )?;
-        let earlier = transaction
-            .query_row(
-                "SELECT body_sha256, result FROM mail_idempotency
-                 WHERE token_id = ?1 AND request_id = ?2",
-                params![token, request.request_id],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?;
-        if let Some((body, result)) = earlier {
-            return Ok(match result {
-                _ if body != request.body_sha256 => Reservation::Mismatch,
-                Some(result) => Reservation::Replay(result),
-                None => Reservation::InFlight,
-            });
+        if let Some(earlier) = replay(&transaction, request, now_ms)? {
+            return Ok(earlier);
+        }
+        if now_ms.abs_diff(timestamp_ms) > TIMESTAMP_WINDOW_MS {
+            return Ok(Reservation::Stale);
         }
         let last_minute: i64 = transaction.query_row(
             "SELECT count(*) FROM mail_idempotency WHERE token_id = ?1 AND created_ms > ?2",
@@ -385,6 +424,31 @@ impl IngressTokens {
     }
 }
 
+fn replay(
+    connection: &Connection,
+    request: &IngressRequest,
+    now_ms: u64,
+) -> Result<Option<Reservation>, SessionError> {
+    let earlier = connection
+        .query_row(
+            "SELECT body_sha256, result FROM mail_idempotency
+         WHERE token_id = ?1 AND request_id = ?2 AND created_ms > ?3
+         AND EXISTS (SELECT 1 FROM mail_tokens WHERE token_id = ?1 AND revoked_ms IS NULL)",
+            params![
+                request.token.to_string(),
+                request.request_id,
+                to_i64(now_ms.saturating_sub(IDEMPOTENCY_RETENTION_MS), TIME_FIELD)?
+            ],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    Ok(earlier.map(|(body, result)| match result {
+        _ if body != request.body_sha256 => Reservation::Mismatch,
+        Some(result) => Reservation::Replay(result),
+        None => Reservation::InFlight,
+    }))
+}
+
 fn token(row: &Row<'_>) -> Result<IngressToken, SessionError> {
     let id: String = row.get(0)?;
     let optional_ms = |index| -> Result<Option<u64>, SessionError> {
@@ -393,6 +457,7 @@ fn token(row: &Row<'_>) -> Result<IngressToken, SessionError> {
             .transpose()
     };
     Ok(IngressToken {
+        signed: row.get(10)?,
         id: MailTokenId::from_str(&id).map_err(|error| SessionError::CorruptDatabaseValue {
             field: TOKEN_ID_FIELD,
             reason: error.to_string(),
@@ -420,7 +485,7 @@ mod tests {
 
     use super::{
         IDEMPOTENCY_RETENTION_MS, IngressRequest, IngressTokens, NewIngressToken, Reservation,
-        SecretHash, TokenLimits, TokenPolicy, TokenScopes,
+        SecretHash, TIMESTAMP_WINDOW_MS, TokenLimits, TokenPolicy, TokenScopes,
     };
     use crate::StateDir;
     use crate::id::MailTokenId;
@@ -453,6 +518,7 @@ mod tests {
         let token = tokens
             .create(
                 &NewIngressToken {
+                    signed: false,
                     label: LABEL.into(),
                     scopes: TokenScopes {
                         aliases: vec![ALIAS.into()],
@@ -475,6 +541,67 @@ mod tests {
             body_sha256: [body; 32],
             bytes: BODY_BYTES,
         }
+    }
+
+    #[test_case(false; "live")]
+    #[test_case(true; "revoked")]
+    fn token_updates_preserve_identity_and_persist_signing(revoked: bool) {
+        let (_temp, state, tokens, id) = fixture(limits());
+        if revoked {
+            tokens.revoke(&id, NOW).unwrap();
+        }
+        let change = NewIngressToken {
+            signed: true,
+            label: OTHER_SECRET.into(),
+            scopes: TokenScopes::default(),
+            policy: TokenPolicy::Accept,
+            limits: limits(),
+        };
+        let updated = tokens.update(&id, &change).unwrap();
+        assert_eq!(updated.is_some(), !revoked);
+        let reopened = IngressTokens::open(&state).unwrap();
+        let stored = &reopened.list().unwrap()[0];
+        assert_eq!(stored.signed, !revoked);
+        assert_eq!(stored.id, id);
+        if !revoked {
+            assert_eq!(stored.label, change.label);
+            assert_eq!(reopened.lookup(&SecretHash::of(SECRET)).unwrap(), updated);
+        }
+    }
+
+    #[test_case(false; "past")]
+    #[test_case(true; "future")]
+    fn freshness_does_not_reject_a_settled_replay(future: bool) {
+        let (_temp, _state, mut tokens, id) = fixture(limits());
+        let first = request(id, REQUEST, 1);
+        let stale = if future {
+            NOW + TIMESTAMP_WINDOW_MS * 2
+        } else {
+            NOW - TIMESTAMP_WINDOW_MS * 2
+        };
+        assert_eq!(
+            tokens.reserve_fresh(&first, NOW, stale).unwrap(),
+            Reservation::Stale
+        );
+        assert_eq!(
+            tokens.reserve_fresh(&first, NOW, NOW).unwrap(),
+            Reservation::Charged
+        );
+        tokens.settle(&id, REQUEST, RESULT).unwrap();
+        assert_eq!(
+            tokens.replay(&first, NOW).unwrap(),
+            Some(Reservation::Replay(RESULT.into()))
+        );
+        assert_eq!(
+            tokens.reserve_fresh(&first, NOW, stale).unwrap(),
+            Reservation::Replay(RESULT.into())
+        );
+        assert_eq!(
+            tokens
+                .reserve_fresh(&request(id, REQUEST, 2), NOW, stale)
+                .unwrap(),
+            Reservation::Mismatch
+        );
     }
 
     #[test]

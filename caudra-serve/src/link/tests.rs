@@ -61,6 +61,7 @@ use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
+use super::moves::{Moves, Releases};
 use super::registry::node_id;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
@@ -400,7 +401,7 @@ impl TestNode {
                 terminals: projects.terminals(),
                 state_dir: state_dir.clone(),
                 projects: Arc::clone(&projects),
-                take_overs: TakeOvers::new(feed.terminals()),
+                take_overs: TakeOvers::new(None),
                 prefix,
                 policy: None,
                 diffs: Arc::default(),
@@ -542,6 +543,11 @@ impl TestNode {
             },
             projects: Arc::clone(&self.projects),
             node_key: node_id(self.identity.public()),
+            moves: Moves {
+                instance: self.instance.clone(),
+                tenures: Arc::default(),
+                releases: None,
+            },
         };
         self.runtime
             .spawn(async move { serve_link(link, &hub, served, None, None, None).await });
@@ -1814,6 +1820,7 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
             activity: None,
             offline: false,
             saved: false,
+            epoch: Counter(1),
         };
         hub.linked().insert(
             node.to_owned(),
@@ -1841,9 +1848,26 @@ async fn accepted(listener: &TcpListener) -> Frames {
 /// A headless node of the state in `state` that dials with `store` until
 /// `stop`, serving nothing.
 fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer> {
+    dialer_holding(store, state, stop, Arc::new(NoSessions), None)
+}
+
+/// [`dialer`] holding `sessions`, which hands each Move a hub of its state
+/// asks to `releases`.
+fn dialer_holding(
+    store: LinkStore,
+    state: &Path,
+    stop: CancellationToken,
+    sessions: Arc<dyn SessionSource>,
+    releases: Option<Arc<dyn Releases>>,
+) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
     let node_key = node_id(store.identity().public());
+    let moves = Moves {
+        instance: instance.clone(),
+        tenures: Arc::default(),
+        releases,
+    };
     Arc::new(Dialer {
         activity: Default::default(),
         hello: hello(
@@ -1861,13 +1885,14 @@ fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer
         .into(),
         served: Box::new(move || Served {
             node: Arc::new(Probe::default()),
-            sessions: Arc::new(NoSessions),
+            sessions: Arc::clone(&sessions),
             holder: Holder {
                 instance: instance.clone(),
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
             node_key: node_key.clone(),
+            moves: moves.clone(),
         }),
         mail: None,
         stop,
@@ -1930,6 +1955,8 @@ mod directory;
 mod headless;
 #[cfg(unix)]
 mod mail;
+#[cfg(unix)]
+mod moves;
 mod native;
 mod relay;
 mod stalled_disk;

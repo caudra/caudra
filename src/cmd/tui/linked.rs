@@ -22,7 +22,7 @@ use color_eyre::Result;
 use futures_lite::io::split;
 
 use crate::cmd::acp;
-use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
+use crate::cmd::serve::{SharedHost, told_to};
 
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
@@ -137,7 +137,7 @@ pub(super) fn start(
     warnings: &mut Vec<String>,
 ) -> Embedded {
     let handoff = TabHandoff::default();
-    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let status = StatusFeed::default();
     let host = AcpHost::for_tabs(
         host_params(config, model, storage),
         storage.clone(),

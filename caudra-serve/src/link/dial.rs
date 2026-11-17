@@ -5,6 +5,8 @@
 //! dialed again, however often it fails. A refusal of the node's own link
 //! storage ends every dial at once, since waiting never clears it.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 #[cfg(unix)]
@@ -17,6 +19,8 @@ use std::time::Duration;
 
 use caudra_config::LinkService;
 use caudra_link::control::{Counter, Hello, Message, ProcessKind};
+#[cfg(unix)]
+use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
 use caudra_link::identity::random_id;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
@@ -30,6 +34,8 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[cfg(unix)]
+use super::channels::serve_control;
 use super::channels::{Served, serve_link};
 use super::controls::{LinkActivity, LinkPhase};
 use super::mail::NodeMail;
@@ -177,6 +183,18 @@ pub(crate) enum Hub {
     /// socket at this path.
     #[cfg(unix)]
     Local(PathBuf),
+}
+
+impl Hub {
+    /// Whether it serves the state this process shares, so it may ask Moves
+    /// of the sessions the process holds.
+    fn shares_state(&self) -> bool {
+        match self {
+            Self::Paired { .. } => false,
+            #[cfg(unix)]
+            Self::Local(_) => true,
+        }
+    }
 }
 
 impl fmt::Display for Hub {
@@ -445,7 +463,10 @@ impl Dialer {
                     .contains(&LinkService::Mail)
             })
             .and_then(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
-        let served = (self.served)();
+        let mut served = (self.served)();
+        if !hub.shares_state() {
+            served.moves.releases = None;
+        }
         let mut serving = tokio::spawn({
             let link = link.clone();
             let policy = self.policy.clone();
@@ -526,6 +547,95 @@ impl Dialer {
             Ok(()) => {}
         }
         Ok(HubEnd::Revoked)
+    }
+
+    /// Keeps a local-control link to the server whose socket is at `path`,
+    /// which shares this process's state, while no normal link to it may
+    /// open: always, unless `normal` says the process links to it, and then
+    /// while linking is off. Dials again with backoff while no server
+    /// answers, and never starts one.
+    #[cfg(unix)]
+    pub(crate) async fn control(self: Arc<Self>, path: PathBuf, normal: bool) {
+        let resumed = || async {
+            if normal {
+                self.policy.enabled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut backoff = Backoff::default();
+        let mut epoch = 0;
+        loop {
+            if normal {
+                tokio::select! {
+                    () = self.policy.disabled() => {}
+                    () = self.stop.cancelled() => return,
+                }
+            }
+            epoch += 1;
+            let linked = tokio::select! {
+                linked = self.serve_control(&path, epoch) => linked,
+                () = self.stop.cancelled() => return,
+                () = resumed() => continue,
+            };
+            if linked {
+                backoff = Backoff::default();
+            }
+            tokio::select! {
+                () = time::sleep(backoff.next_wait()) => {}
+                () = self.stop.cancelled() => return,
+                () = resumed() => {}
+            }
+        }
+    }
+
+    /// Links to the server at `path` once over a local-control link, and
+    /// serves it until the link ends. Whether it linked.
+    #[cfg(unix)]
+    async fn serve_control(&self, path: &Path, epoch: u64) -> bool {
+        let session = match socket::dial(path).await {
+            Ok(frames) => Session::local(frames, &self.store.identity, true).await,
+            Err(error) => Err(error),
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::debug!(%error, "no server of this state took a local-control link");
+                return false;
+            }
+        };
+        let options = LinkOptions {
+            addresses: Vec::new(),
+            hello: Hello {
+                policy: Policy {
+                    services: BTreeSet::from([LOCAL_CONTROL_SERVICE.to_owned()]),
+                    ..Policy::default()
+                },
+                ..self.hello.clone()
+            },
+            link_epoch: Counter(epoch),
+            authorize: Arc::new(|_| Ok(())),
+        };
+        let (link, driver) = match Link::start(session, options) {
+            Ok(started) => started,
+            Err(error) => {
+                tracing::warn!(%error, "a local-control link did not start");
+                return false;
+            }
+        };
+        let mut driven = tokio::spawn(driver);
+        let served = (self.served)();
+        tokio::select! {
+            _ = &mut driven => {}
+            error = serve_control(&link, &served) => {
+                tracing::debug!(%error, "stopped serving a local-control link");
+            }
+        }
+        if !driven.is_finished() {
+            link.close(CloseCode::Normal);
+            let _ = driven.await;
+        }
+        true
     }
 }
 

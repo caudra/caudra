@@ -1121,6 +1121,7 @@ fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
             kind: ProcessKind::Tui,
         },
         private: false,
+        epoch: Counter(1),
     };
     let mut inventory = Inventory::default();
     let chunk = Message::Inventory {

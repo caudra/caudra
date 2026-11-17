@@ -185,6 +185,7 @@ impl Process {
                 kind: ProcessKind::Headless,
             },
             private: false,
+            epoch: Counter(1),
         };
         self.link
             .control()

@@ -12,17 +12,15 @@ use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
     IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
-use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_config::Feature;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
-    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
-    LiveNodePolicy, Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice,
-    Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility,
-    StatusFeed, TerminalSessions, VERSION, find_interface, grant_tui, invite_node,
-    no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line,
-    revoke_node, sessions_may_run,
+    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
+    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
+    RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
+    VERSION, find_interface, grant_tui, invite_node, no_interface_line, no_pair_line, node_lines,
+    pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -317,48 +315,6 @@ impl AcpConnector for SharedHost {
     }
 }
 
-/// The sessions the TUIs of this user list through their peer hosts, with
-/// what each does.
-pub(super) struct PeerTerminals;
-
-impl TerminalSessions for PeerTerminals {
-    fn listed(&self) -> Vec<ListedSession> {
-        listed_sessions(smol::block_on(peers::list_sessions()))
-    }
-
-    fn release(
-        &self,
-        session: SessionId,
-        holder: u32,
-        when: ReleaseWhen,
-        within: Duration,
-    ) -> Result<Option<i64>, ReleaseFailure> {
-        smol::block_on(peers::release_session(session, holder, when, within))
-    }
-}
-
-/// The sessions a peer listing found, as the status stream shows them.
-pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<ListedSession> {
-    match listing {
-        Ok(listed) => listed
-            .into_iter()
-            .map(|peer| ListedSession {
-                id: peer.session_id,
-                activity: peer.status.map(|status| {
-                    let mut activity =
-                        StatusActivity::new(status.state, status.subagents, status.shells);
-                    activity.more = activity.more.saturating_add(status.more);
-                    activity
-                }),
-            })
-            .collect(),
-        Err(error) => {
-            tracing::debug!(%error, "no terminal lists its sessions");
-            Vec::new()
-        }
-    }
-}
-
 /// The host `caudra serve` runs, which runs each fork its sessions adopt as a session of its own,
 /// so the client that asked for the fork opens it there.
 fn host_running_forks(
@@ -430,8 +386,9 @@ pub fn run(
         connect,
         forks,
         peer_host,
+        messaging,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
-    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
     let projects = Projects::new(
@@ -457,6 +414,7 @@ pub fn run(
             .enabled(Feature::CrossSessionMessaging)
             .then(|| Messaging {
                 host: peer_host.as_deref().cloned(),
+                config: messaging,
             }),
     };
     let server = instance.serve(
@@ -1158,7 +1116,7 @@ mod tests {
                 Access::default(),
                 host,
                 projects,
-                StatusFeed::new(Arc::new(PeerTerminals)),
+                StatusFeed::default(),
                 docs::library,
             )
             .unwrap();

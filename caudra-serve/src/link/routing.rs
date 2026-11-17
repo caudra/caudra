@@ -168,11 +168,17 @@ impl Selection {
 }
 
 impl Linked {
-    /// The process that announced `session`, while it is linked.
-    pub(super) fn holder(&self, session: SessionId) -> Option<&Attached> {
-        let announced = self.sessions.get(&session).filter(|told| !told.offline)?;
+    /// The processes whose links carry channels.
+    pub(super) fn serving(&self) -> impl Iterator<Item = &Attached> {
         self.instances
             .iter()
+            .filter(|attached| !attached.control_only)
+    }
+
+    /// The process that announced `session`, while its link carries channels.
+    pub(super) fn holder(&self, session: SessionId) -> Option<&Attached> {
+        let announced = self.sessions.get(&session).filter(|told| !told.offline)?;
+        self.serving()
             .find(|attached| attached.instance == announced.holder.instance)
     }
 
@@ -186,16 +192,14 @@ impl Linked {
         if let Some(instance) = &selection.instance {
             let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
             let attached = self
-                .instances
-                .iter()
+                .serving()
                 .find(|attached| attached.instance == instance)
                 .ok_or(RoutingRefusal::UnknownInstance)?;
             return Ok(attached);
         }
         if let Some(owner) = owner {
             let attached = self
-                .instances
-                .iter()
+                .serving()
                 .find(|attached| attached.instance == owner.holder.instance)
                 .filter(|_| !owner.offline)
                 .ok_or(RoutingRefusal::OfflineInstance)?;
@@ -208,7 +212,7 @@ impl Linked {
         }
         let mut admitted = None;
         let mut candidates = Vec::new();
-        for attached in &self.instances {
+        for attached in self.serving() {
             let reason = if selection.session.is_some() && attached.process_kind == ProcessKind::Tui
             {
                 Some(SESSION_NOT_SERVED.to_owned())
@@ -226,8 +230,7 @@ impl Linked {
         }
         let refusal = if let Some(service) = selection.service
             && self
-                .instances
-                .iter()
+                .serving()
                 .all(|attached| !attached.policy.services.contains(service.name()))
         {
             RoutingRefusal::ServiceDenied {

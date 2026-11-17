@@ -5261,7 +5261,7 @@ mod tests {
     ) -> flume::Receiver<Result<Option<i64>, String>> {
         let deadline = SystemTime::now() + REPLY_DEADLINE;
         let id = event_loop.sessions[0].id();
-        let (request, taken) = ReleaseRequest::asked(id, ReleaseWhen::Now, deadline);
+        let (request, taken) = ReleaseRequest::new(id, ReleaseWhen::Now, deadline);
         event_loop.hear_release(request);
         taken
     }

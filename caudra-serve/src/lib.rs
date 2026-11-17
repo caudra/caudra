@@ -20,6 +20,8 @@ mod integrations;
 mod interfaces;
 mod lifetime;
 mod link;
+mod mail_ingress;
+pub mod mail_tokens;
 mod media;
 mod node;
 mod pairing;
@@ -67,12 +69,13 @@ use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
-use caudra_config::ConnectConfig;
+use caudra_config::{ConnectConfig, MessagingConfig};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
 use caudra_storage::{StateDir, StorageError};
+pub use client::Client as ServeClient;
 use http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::Service;
@@ -80,6 +83,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
+use mail_ingress::MailIngress;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -109,7 +113,7 @@ use link::{HostedSessions, LinkHub};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
-use take_over::TakeOvers;
+use take_over::{Releaser, TakeOvers};
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
@@ -121,7 +125,7 @@ pub use connect::{
     connect_enable, connect_forget, connect_location_change, connect_rotate,
     connect_rotation_preview, connect_status,
 };
-pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
+pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
@@ -506,6 +510,10 @@ pub struct Access {
     pub connect: Option<ConnectConfig>,
     pub connect_network: Option<RelayNetwork>,
     pub messaging: Option<Messaging>,
+    /// What asks a session's holder to let go of it for a take-over, in
+    /// place of the server's links.
+    #[cfg(test)]
+    pub(crate) releaser: Option<Arc<dyn Releaser>>,
 }
 
 /// Cross-session messaging, while that experiment is on: the server routes
@@ -513,6 +521,7 @@ pub struct Access {
 /// own `host`'s among them once that started.
 pub struct Messaging {
     pub host: Option<PeerHost>,
+    pub config: MessagingConfig,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -585,7 +594,7 @@ impl Server {
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
         if let (Ok(links), Some(messaging)) = (&links, &access.messaging) {
-            links.route_mail();
+            links.route_mail(&messaging.config);
             if let Some(host) = &messaging.host {
                 links.host_mail(host);
             }
@@ -619,7 +628,13 @@ impl Server {
             .thread_name(THREAD_NAME)
             .enable_all()
             .build()?;
-        let take_overs = TakeOvers::new(status.terminals());
+        let releaser = links
+            .as_ref()
+            .ok()
+            .map(|links| Arc::clone(links) as Arc<dyn Releaser>);
+        #[cfg(test)]
+        let releaser = access.releaser.clone().or(releaser);
+        let take_overs = TakeOvers::new(releaser);
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -674,7 +689,16 @@ impl Server {
             };
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
         }
+        let mail = links.as_ref().ok().and_then(|links| {
+            let router = links.mail_router()?;
+            Some(Arc::new(MailIngress::new(
+                state_dir.clone(),
+                router,
+                links.own_mail_node(),
+            )))
+        });
         let router = routes::router(AppState {
+            mail,
             auth: Arc::clone(&auth),
             info,
             docs,

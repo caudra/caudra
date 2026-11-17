@@ -258,6 +258,9 @@ pub struct InventorySession {
     pub project: String,
     pub holder: Holder,
     pub private: bool,
+    /// The holder's tenure of the session, which a Move names as its
+    /// expected epoch.
+    pub epoch: Counter,
 }
 
 /// A subagent a session runs, as a status tells it.

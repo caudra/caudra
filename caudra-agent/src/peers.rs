@@ -48,9 +48,10 @@ pub use observe::{
 #[cfg(all(debug_assertions, unix))]
 pub use release::release_session_in;
 pub use release::{
-    NOT_LISTED, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_SUPPORTED, RELEASE_TIMED_OUT,
-    RELEASE_UNSAVED_EDITS, RELEASE_UNSUPPORTED, ReleaseFailure, ReleaseRequest, ReleaseStep,
-    ReleaseWhen, TOO_MANY_RELEASES, UNKNOWN_SESSION, release_session,
+    NOT_LISTED, RELEASE_BUSY, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_REOPENED, RELEASE_SUPPORTED,
+    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, RELEASE_UNSUPPORTED, ReleaseAnswer, ReleaseFailure,
+    ReleaseRequest, ReleaseStep, ReleaseWhen, TERMINAL_GONE, TOO_MANY_RELEASES, UNKNOWN_SESSION,
+    deadline_at,
 };
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
@@ -2038,6 +2039,12 @@ impl PeerHost {
         let (requests, releases) = flume::bounded(MAX_RELEASES);
         *lock(&self.0.releases) = Some(requests);
         releases
+    }
+
+    /// Hands `request`, a take-over of a session this host lists, to the
+    /// loop that hears [`Self::take_releases`], or says why it cannot.
+    pub fn hand_release(&self, request: ReleaseRequest) -> Result<(), &'static str> {
+        self.0.hand_release(request)
     }
 
     /// Claims `handle` for `session` before it registers, so a conflict can stop
@@ -4286,13 +4293,27 @@ impl HostInner {
 
     /// Whether this host lists `session`, for messaging or only for what it
     /// does.
-    #[cfg(unix)]
     fn lists(&self, session: SessionId) -> bool {
         lock(&self.presences).contains_key(&session)
             || lock(&self.sessions)
                 .get(&session)
                 .and_then(Weak::upgrade)
                 .is_some_and(|registered| lock(&registered.state).open)
+    }
+
+    /// Hands `request` to the loop that hears [`PeerHost::take_releases`],
+    /// or says why it cannot.
+    fn hand_release(&self, request: ReleaseRequest) -> Result<(), &'static str> {
+        let Some(requests) = lock(&self.releases).clone() else {
+            return Err(NOT_LISTED);
+        };
+        if !self.lists(request.session()) {
+            return Err(UNKNOWN_SESSION);
+        }
+        requests.try_send(request).map_err(|refused| match refused {
+            flume::TrySendError::Full(_) => TOO_MANY_RELEASES,
+            flume::TrySendError::Disconnected(_) => NOT_LISTED,
+        })
     }
 
     /// Hands a take-over of `session` to the loop that hears
@@ -4303,21 +4324,13 @@ impl HostInner {
         let refused = |reason: &str| Response::Error {
             reason: reason.into(),
         };
-        let Some(requests) = lock(&self.releases).clone() else {
-            return refused(NOT_LISTED);
-        };
-        if !self.lists(session) {
-            return refused(UNKNOWN_SESSION);
-        }
         let deadline = release::deadline_at(deadline_ms);
         let Ok(within) = deadline.duration_since(SystemTime::now()) else {
             return refused(RELEASE_EXPIRED);
         };
         let (request, answer) = ReleaseRequest::new(session, when, deadline);
-        match requests.try_send(request) {
-            Ok(()) => {}
-            Err(flume::TrySendError::Full(_)) => return refused(TOO_MANY_RELEASES),
-            Err(flume::TrySendError::Disconnected(_)) => return refused(NOT_LISTED),
+        if let Err(reason) = self.hand_release(request) {
+            return refused(reason);
         }
         let answer = futures_lite::future::or(async { Some(answer.recv_async().await) }, async {
             async_io::Timer::after(within).await;

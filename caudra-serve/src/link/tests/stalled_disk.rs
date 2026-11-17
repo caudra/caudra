@@ -370,7 +370,7 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
     let waker = Waker::from(Arc::clone(&woken));
     let mut context = Context::from_waker(&waker);
     let _entered = runtime.enter();
-    let mut attaching = pin!(hub.attach(&id, NodeKind::Remote, FIRST_EPOCH, &hello, &link));
+    let mut attaching = pin!(hub.attach(&id, NodeKind::Remote, FIRST_EPOCH, &hello, &link, false));
 
     assert!(attaching.as_mut().poll(&mut context).is_pending());
     disk.release();

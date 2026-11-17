@@ -19,7 +19,7 @@ use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
     BrowserConfig, CodeIntelConfig, ConnectConfig, Feature, FeatureFlags, LinkConfig,
-    ProviderConfig, ServeConfig, WorktreesConfig, load_permissions,
+    MessagingConfig, ProviderConfig, ServeConfig, WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
@@ -308,6 +308,7 @@ pub(super) struct Served {
     /// What the sessions message through, while that experiment is on and it
     /// started.
     pub peer_host: Option<Arc<PeerHost>>,
+    pub messaging: MessagingConfig,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -440,6 +441,7 @@ pub(super) fn prepare(
             .then_some(config.connect),
         forks,
         peer_host,
+        messaging: config.agent.messaging,
     })
 }
 

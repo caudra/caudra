@@ -2,9 +2,7 @@
 //! terminal is asked, what it does next with the session, and how the
 //! process taking over asks.
 
-#[cfg(unix)]
-use std::time::UNIX_EPOCH;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_storage::id::SessionId;
 use serde::{Deserialize, Serialize};
@@ -23,8 +21,10 @@ pub const TOO_MANY_RELEASES: &str = "This terminal has too many take-overs waiti
 pub const NOT_LISTED: &str = "The program holding this session does not take take-over requests";
 pub const RELEASE_TIMED_OUT: &str = "The terminal did not let go of the session in time";
 pub const RELEASE_UNSUPPORTED: &str = "Taking over a session is not supported on this platform";
-#[cfg(unix)]
-pub(super) const TERMINAL_GONE: &str = "The terminal closed before it let go of the session";
+pub const RELEASE_BUSY: &str = "The terminal is busy with work it must finish first";
+pub const RELEASE_REOPENED: &str =
+    "The terminal opened the session again after the take-over started. Try again";
+pub const TERMINAL_GONE: &str = "The terminal closed before it let go of the session";
 
 /// When a terminal lets go of a session it is asked to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +68,7 @@ pub enum ReleaseFailure {
 }
 
 /// The write version of the session's last save, or why it stays open.
-pub(super) type ReleaseAnswer = Result<Option<i64>, String>;
+pub type ReleaseAnswer = Result<Option<i64>, String>;
 
 /// Another process of this user asks this one to let go of `session`, and
 /// waits for the answer until `deadline`.
@@ -81,8 +81,9 @@ pub struct ReleaseRequest {
 }
 
 impl ReleaseRequest {
-    #[cfg(unix)]
-    pub(super) fn new(
+    /// A request as a terminal hears it: the answer comes on the receiver,
+    /// and dropping it abandons the request.
+    pub fn new(
         session: SessionId,
         when: ReleaseWhen,
         deadline: SystemTime,
@@ -96,17 +97,6 @@ impl ReleaseRequest {
             reply,
         };
         (request, answer)
-    }
-
-    /// A request as a terminal hears it, asked by no process: the answer
-    /// comes on the receiver, and dropping it abandons the request.
-    #[cfg(all(debug_assertions, unix))]
-    pub fn asked(
-        session: SessionId,
-        when: ReleaseWhen,
-        deadline: SystemTime,
-    ) -> (Self, flume::Receiver<Result<Option<i64>, String>>) {
-        Self::new(session, when, deadline)
     }
 
     pub fn session(&self) -> SessionId {
@@ -152,8 +142,9 @@ impl ReleaseRequest {
     }
 }
 
-#[cfg(unix)]
-pub(super) fn deadline_at(deadline_ms: u64) -> SystemTime {
+/// When a release asked to end by `deadline_ms`, Unix time in milliseconds,
+/// gives up: never later than [`RELEASE_LIMIT`] from now.
+pub fn deadline_at(deadline_ms: u64) -> SystemTime {
     let asked = UNIX_EPOCH + Duration::from_millis(deadline_ms);
     asked.min(SystemTime::now() + RELEASE_LIMIT)
 }
@@ -176,32 +167,9 @@ pub(super) fn answered(answer: Option<Result<ReleaseAnswer, flume::RecvError>>) 
     }
 }
 
-/// Asks the terminal process `holder`, which holds `session`'s lease, to
-/// let go of it as `when` says, waiting up to `within` (at most
-/// [`RELEASE_LIMIT`]) for its answer: the write version of its last save.
-/// Only that process is asked, so no other terminal listing the session
-/// acts on it.
-pub async fn release_session(
-    session: SessionId,
-    holder: u32,
-    when: ReleaseWhen,
-    within: Duration,
-) -> Result<Option<i64>, ReleaseFailure> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let directory = super::unix::runtime_directory()
-            .and_then(super::unix::Directory::open)
-            .map_err(ReleaseFailure::Unavailable)?;
-        super::unix::release(&directory, session, holder, when, within).await
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (session, holder, when, within);
-        Err(ReleaseFailure::Unsupported)
-    }
-}
-
-/// [`release_session`] for the hosts started in `directory`.
+/// Asks the terminal process `holder` of the hosts started in `directory`,
+/// which holds `session`'s lease, to let go of it as `when` says, waiting
+/// up to `within` for its answer: the write version of its last save.
 #[cfg(all(debug_assertions, unix))]
 pub async fn release_session_in(
     directory: std::path::PathBuf,

@@ -4,10 +4,10 @@
 //! the ones a terminal of this user holds, and the projects, terminals,
 //! session list clock and browsers of the server's own node and of each
 //! linked one, then tells only what changed.
-//! The server's own sessions are told by its host as they change; terminals,
-//! leases, whether the store saved each session, and whether the session
-//! list or a board changed are asked once a second, and only while a stream
-//! is open.
+//! The server's own sessions are told by its host as they change, and those
+//! of the processes linked to it as they announce them; leases, whether the
+//! store saved each session, and whether the session list or a board changed
+//! are asked once a second, and only while a stream is open.
 //! The projects, terminals and browsers are listed again as they say they
 //! changed, and only while a stream is open; a linked node's are fetched
 //! again by the link hub as the node says they changed. A stream also tells
@@ -25,7 +25,7 @@ use axum::Extension;
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
+use caudra_agent::peers::bound_label;
 use caudra_link::control::ProcessKind;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
@@ -131,45 +131,16 @@ impl Activity {
     }
 }
 
-/// A session a terminal of this user lists, with what it does where the
-/// terminal says.
-#[derive(Clone, Debug)]
-pub struct ListedSession {
-    pub id: SessionId,
-    pub activity: Option<Activity>,
-}
-
-/// The sessions the terminals of this user list, and how one is asked to
-/// let go of a session the server takes over.
-pub trait TerminalSessions: Send + Sync {
-    /// Blocks. Empty where terminals list nothing, as on Windows.
-    fn listed(&self) -> Vec<ListedSession>;
-
-    /// Asks the terminal process `holder`, which holds `session`, to let go
-    /// of it as `when` says, waiting up to `within`. Answers the write
-    /// version of the terminal's last save of it. Blocks. Where no terminal
-    /// takes such a request, none lists the session for one.
-    fn release(
-        &self,
-        session: SessionId,
-        holder: u32,
-        when: ReleaseWhen,
-        within: Duration,
-    ) -> Result<Option<i64>, ReleaseFailure> {
-        let _ = (session, holder, when, within);
-        Err(ReleaseFailure::NotListed)
-    }
-}
-
-/// Where the event stream learns what each session does: the server's host
-/// tells it, and it asks the terminals.
-#[derive(Clone)]
+/// Where the event stream learns what each session the server hosts does:
+/// its host tells it. What the processes linked to the server hold, they
+/// announce over their links.
+#[derive(Clone, Default)]
 pub struct StatusFeed(Arc<Feed>);
 
+#[derive(Default)]
 struct Feed {
     hosted: Mutex<HashMap<SessionId, Hosted>>,
     changed: Notify,
-    terminals: Arc<dyn TerminalSessions>,
 }
 
 struct Hosted {
@@ -178,14 +149,6 @@ struct Hosted {
 }
 
 impl StatusFeed {
-    pub fn new(terminals: Arc<dyn TerminalSessions>) -> Self {
-        Self(Arc::new(Feed {
-            hosted: Mutex::default(),
-            changed: Notify::new(),
-            terminals,
-        }))
-    }
-
     /// What `session`, which the server hosts, does now. It only hands the
     /// change on, so a host may call it under its own locks.
     pub fn hosted(&self, session: SessionId, activity: Activity) {
@@ -212,10 +175,6 @@ impl StatusFeed {
         self.hosted_sessions()
             .get(&session)
             .map(|hosted| hosted.activity.clone())
-    }
-
-    pub(crate) fn terminals(&self) -> Arc<dyn TerminalSessions> {
-        Arc::clone(&self.0.terminals)
     }
 
     fn hosted_sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Hosted>> {
@@ -531,7 +490,6 @@ struct Seen {
     own: HashSet<SessionId>,
     stopping: HashSet<SessionId>,
     elsewhere: Vec<SessionId>,
-    listed: Vec<ListedSession>,
     /// The sessions open anywhere that the server's own store saved.
     saved: HashSet<SessionId>,
     /// The session list clock.
@@ -741,14 +699,13 @@ impl Sources {
         });
     }
 
-    /// Asks the host, the leases, the terminals and the store, off the hub,
+    /// Asks the host, the leases and the store, off the hub,
     /// and moves the session list clock when the list changed. The sessions
     /// in `saved` were saved when asked before. A remote node's
     /// sessions are never read: they are saved in its own store.
     fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>, saved: HashSet<SessionId>) {
         let host = Arc::clone(&self.host);
         let state_dir = self.state_dir.clone();
-        let terminals = Arc::clone(&self.feed.0.terminals);
         let clock = Arc::clone(&self.clock);
         let sharing = self
             .links
@@ -781,11 +738,6 @@ impl Sources {
                 own,
                 stopping,
                 elsewhere: elsewhere.into_iter().map(|held| held.id).collect(),
-                listed: terminals
-                    .listed()
-                    .into_iter()
-                    .filter(|session| visible.contains(session.id))
-                    .collect(),
                 visible,
                 saved: HashSet::new(),
                 clock,
@@ -795,7 +747,6 @@ impl Sources {
                 .own
                 .iter()
                 .chain(&seen.elsewhere)
-                .chain(seen.listed.iter().map(|session| &session.id))
                 .chain(&sharing)
                 .copied();
             seen.saved = saved_open(&state_dir, open, &saved);
@@ -951,11 +902,6 @@ impl Seen {
             })
             .collect();
         drop(hosted);
-        for listed in &self.listed {
-            statuses.entry(listed.id).or_insert_with(|| {
-                SessionStatus::new(listed.id, Holder::Terminal, listed.activity.clone())
-            });
-        }
         for &session in &self.elsewhere {
             statuses
                 .entry(session)
@@ -1179,7 +1125,6 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as std_mpsc;
     use std::thread;
 
@@ -1202,7 +1147,7 @@ mod tests {
     use super::*;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
     use crate::sessions::tests::{LeaseHolder, Message};
-    use crate::test_server::{Echo, TestServer, no_status, projects_of, self_path};
+    use crate::test_server::{Echo, Hang, TestServer, no_status, projects_of, self_path};
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
 
     /// Far past the 1 s poll, so a change that never comes fails the test,
@@ -1274,7 +1219,7 @@ mod tests {
     #[test_case(true; "linked_owner_arrives_first")]
     fn a_linked_tui_owns_a_shared_state_session_until_it_unlinks(linked_first: bool) {
         let id = SessionId::generate();
-        let feed = StatusFeed::new(Arc::new(Terminals::default()));
+        let feed = StatusFeed::default();
         let owner = SessionStatus::held(
             id,
             HeldBy {
@@ -1287,7 +1232,6 @@ mod tests {
             false,
         );
         let local = Seen {
-            listed: vec![listed(id, working())],
             elsewhere: vec![id],
             ..Seen::default()
         };
@@ -1309,21 +1253,6 @@ mod tests {
         assert_eq!(fallback[&id].holder, Some(Holder::Terminal));
         assert!(fallback[&id].held_by.is_none());
         assert_eq!(local.statuses(&feed, Vec::new()), fallback);
-    }
-
-    #[derive(Default)]
-    struct Terminals(Mutex<Vec<ListedSession>>);
-
-    impl Terminals {
-        fn list(&self, listed: Vec<ListedSession>) {
-            *self.0.lock().unwrap() = listed;
-        }
-    }
-
-    impl TerminalSessions for Terminals {
-        fn listed(&self) -> Vec<ListedSession> {
-            self.0.lock().unwrap().clone()
-        }
     }
 
     fn working() -> Activity {
@@ -1385,55 +1314,21 @@ mod tests {
         String::from_utf8(to_bytes(body, usize::MAX).await.unwrap().to_vec()).unwrap()
     }
 
-    fn listed(id: SessionId, activity: Activity) -> ListedSession {
-        ListedSession {
-            id,
-            activity: Some(activity),
-        }
+    /// A server hosting `own`.
+    fn serve(own: Vec<SessionId>, limits: Limits) -> (TestServer, StatusFeed) {
+        serve_with(own, limits).0
     }
 
-    /// Terminals whose every ask but the first waits until `released`
-    /// ends, as when a host never answers, and says when one started.
-    struct Hanging {
-        asked: AtomicUsize,
-        entered: std_mpsc::Sender<()>,
-        released: Mutex<std_mpsc::Receiver<()>>,
-    }
-
-    impl TerminalSessions for Hanging {
-        fn listed(&self) -> Vec<ListedSession> {
-            if self.asked.fetch_add(1, Ordering::SeqCst) > 0 {
-                let _ = self.entered.send(());
-                let _ = self.released.lock().unwrap().recv();
-            }
-            Vec::new()
-        }
-    }
-
-    /// A server hosting `own`, whose terminals list what the test says.
-    fn serve(own: Vec<SessionId>, limits: Limits) -> (TestServer, StatusFeed, Arc<Terminals>) {
-        let terminals = Arc::new(Terminals::default());
-        let (server, feed) = serve_with(
-            own,
-            limits,
-            Arc::clone(&terminals) as Arc<dyn TerminalSessions>,
-        );
-        (server, feed, terminals)
-    }
-
-    fn serve_with(
-        own: Vec<SessionId>,
-        limits: Limits,
-        terminals: Arc<dyn TerminalSessions>,
-    ) -> (TestServer, StatusFeed) {
-        let feed = StatusFeed::new(terminals);
+    /// [`serve`], and its host.
+    fn serve_with(own: Vec<SessionId>, limits: Limits) -> ((TestServer, StatusFeed), Arc<Echo>) {
+        let feed = StatusFeed::default();
         let open = own
             .into_iter()
             .map(|id| OpenSession { id, cwd: None })
             .collect();
         let (host, _detaches) = Echo::hosting(open);
-        let server = TestServer::start_with_status(limits, host, feed.clone());
-        (server, feed)
+        let server = TestServer::start_with_status(limits, host.clone(), feed.clone());
+        ((server, feed), host)
     }
 
     /// A stream whose client reads until its snapshot begins, then never
@@ -1541,15 +1436,15 @@ mod tests {
     fn a_stream_opens_with_every_session_open_anywhere() {
         let own = SessionId::generate();
         let theirs = SessionId::generate();
-        let (server, feed, terminals) = serve(vec![own], SERVE_LIMITS);
+        let (server, feed) = serve(vec![own], SERVE_LIMITS);
         feed.hosted(own, blocked());
-        terminals.list(vec![listed(theirs, working())]);
+        let _holder = LeaseHolder::spawn(&server.state_dir, theirs);
 
         let snapshot = Events::open(&server).snapshot(&server);
 
         let mut expected = vec![
             SessionStatus::new(own, Holder::Server, Some(blocked())),
-            SessionStatus::new(theirs, Holder::Terminal, Some(working())),
+            SessionStatus::new(theirs, Holder::Terminal, None),
         ];
         expected.sort_by_key(|status| status.session);
         assert_eq!(snapshot, expected);
@@ -1566,12 +1461,11 @@ mod tests {
                 .to_vec(),
         );
         host.show_only([visible]);
-        let terminals = Arc::new(Terminals::default());
-        terminals.list(vec![listed(terminal, working())]);
-        let feed = StatusFeed::new(terminals);
+        let feed = StatusFeed::default();
         feed.hosted(visible, blocked());
         feed.hosted(hidden, working());
         let server = TestServer::start_with_status(SERVE_LIMITS, host.clone(), feed);
+        let _holder = LeaseHolder::spawn(&server.state_dir, terminal);
 
         assert_eq!(
             Events::open(&server).snapshot(&server),
@@ -1584,10 +1478,9 @@ mod tests {
     #[test]
     fn privacy_removes_live_status_as_an_ordinary_close_and_public_restores_it() {
         let id = SessionId::generate();
-        let (server, feed, terminals) = serve(vec![id], SERVE_LIMITS);
+        let (server, feed) = serve(vec![id], SERVE_LIMITS);
         let lease = SessionLease::acquire(&server.state_dir, id).unwrap();
         feed.hosted(id, working());
-        terminals.list(vec![listed(id, blocked())]);
         let mut events = Events::open(&server);
         let [public]: [SessionStatus; 1] = events.snapshot(&server).try_into().unwrap();
         lease.set_private(true).unwrap();
@@ -1602,10 +1495,9 @@ mod tests {
     #[test]
     fn a_session_going_private_moves_the_session_clock() {
         let id = SessionId::generate();
-        let (server, feed, terminals) = serve(vec![id], SERVE_LIMITS);
+        let (server, feed) = serve(vec![id], SERVE_LIMITS);
         let lease = SessionLease::acquire(&server.state_dir, id).unwrap();
         feed.hosted(id, working());
-        terminals.list(vec![listed(id, blocked())]);
         SessionDatabase::open_state(&server.state_dir).unwrap();
         let mut events = Events::open(&server);
         let public = events.next_named(&server, SESSIONS_EVENT);
@@ -1618,15 +1510,13 @@ mod tests {
     #[test]
     fn only_changes_are_sent() {
         let own = SessionId::generate();
-        let theirs = SessionId::generate();
-        let (server, feed, terminals) = serve(vec![own], SERVE_LIMITS);
-        terminals.list(vec![listed(theirs, working())]);
+        let (server, feed) = serve(vec![own], SERVE_LIMITS);
         let mut events = Events::open(&server);
         events.snapshot(&server);
 
         feed.hosted(own, working());
         let first = events.change(&server);
-        terminals.list(vec![listed(theirs, blocked())]);
+        feed.hosted(own, blocked());
         let second = events.change(&server);
 
         assert_eq!(
@@ -1635,15 +1525,15 @@ mod tests {
         );
         assert_eq!(
             second,
-            SessionStatus::new(theirs, Holder::Terminal, Some(blocked()))
+            SessionStatus::new(own, Holder::Server, Some(blocked()))
         );
     }
 
     #[test]
     fn a_session_is_told_again_once_its_holder_first_saves_it() {
         let session = Session::<Message, Value, Value>::new(MODEL, CWD);
-        let (server, _feed, terminals) = serve(Vec::new(), SERVE_LIMITS);
-        terminals.list(vec![listed(session.id, working())]);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let _holder = LeaseHolder::spawn(&server.state_dir, session.id);
         let mut events = Events::open(&server);
         let [unsaved]: [SessionStatus; 1] = events.snapshot(&server).try_into().unwrap();
         assert!(!unsaved.saved);
@@ -1665,7 +1555,7 @@ mod tests {
     #[test]
     fn subagents_past_the_listed_ones_are_counted() {
         let own = SessionId::generate();
-        let (server, feed, _terminals) = serve(vec![own], SERVE_LIMITS);
+        let (server, feed) = serve(vec![own], SERVE_LIMITS);
         let running = (0..=MAX_LISTED_SUBAGENTS)
             .map(|index| PaneSubagent {
                 id: format!("{SUBAGENT_ID}-{index}"),
@@ -1696,7 +1586,7 @@ mod tests {
 
     #[test]
     fn a_holder_that_exits_is_no_longer_in_a_terminal() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let theirs = SessionId::generate();
         let holder = LeaseHolder::spawn(&server.state_dir, theirs);
         let mut events = Events::open(&server);
@@ -1715,7 +1605,7 @@ mod tests {
 
     #[test]
     fn what_the_host_told_of_a_session_it_no_longer_runs_is_forgotten() {
-        let (server, feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, feed) = serve(Vec::new(), SERVE_LIMITS);
         feed.hosted(SessionId::generate(), working());
 
         assert!(Events::open(&server).snapshot(&server).is_empty());
@@ -1724,7 +1614,7 @@ mod tests {
 
     #[test]
     fn what_the_host_told_of_a_session_that_ended_is_forgotten_without_a_stream() {
-        let (_server, feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (_server, feed) = serve(Vec::new(), SERVE_LIMITS);
 
         for _ in 0..CLOSE_CYCLES {
             let session = SessionId::generate();
@@ -1771,12 +1661,11 @@ mod tests {
         let own = SessionId::generate();
         let (entered, started) = std_mpsc::channel();
         let (release, released) = std_mpsc::channel();
-        let terminals = Arc::new(Hanging {
-            asked: AtomicUsize::new(0),
+        let ((server, feed), host) = serve_with(vec![own], SERVE_LIMITS);
+        host.hang(Hang {
             entered,
             released: Mutex::new(released),
         });
-        let (server, feed) = serve_with(vec![own], SERVE_LIMITS, terminals);
         let _release = release;
         let mut events = Events::open(&server);
         events.snapshot(&server);
@@ -1796,12 +1685,11 @@ mod tests {
     fn a_stop_ends_within_its_budget_while_a_poll_never_answers() {
         let (entered, started) = std_mpsc::channel();
         let (_never_released, released) = std_mpsc::channel();
-        let terminals = Arc::new(Hanging {
-            asked: AtomicUsize::new(0),
+        let ((server, _feed), host) = serve_with(vec![SessionId::generate()], SERVE_LIMITS);
+        host.hang(Hang {
             entered,
             released: Mutex::new(released),
         });
-        let (server, _feed) = serve_with(Vec::new(), SERVE_LIMITS, terminals);
         let mut events = Events::open(&server);
         events.snapshot(&server);
         started.recv_timeout(EVENT_BUDGET).expect(NEVER_POLLED);
@@ -1980,7 +1868,7 @@ mod tests {
         let own: Vec<SessionId> = (0..STALLED_SESSIONS)
             .map(|_| SessionId::generate())
             .collect();
-        let (server, feed, _terminals) = serve(own.clone(), SERVE_LIMITS);
+        let (server, feed) = serve(own.clone(), SERVE_LIMITS);
         let named = |index: usize| PaneSubagent {
             id: format!("{SUBAGENT_ID}-{index}"),
             name: SUBAGENT_NAME.repeat(MAX_LABEL_BYTES / SUBAGENT_NAME.len()),
@@ -2076,7 +1964,7 @@ mod tests {
     #[test]
     fn a_stream_opened_again_starts_from_what_is_open_now() {
         let own = SessionId::generate();
-        let (server, feed, _terminals) = serve(vec![own], SERVE_LIMITS);
+        let (server, feed) = serve(vec![own], SERVE_LIMITS);
         let mut first = Events::open(&server);
         first.snapshot(&server);
         drop(first);
@@ -2315,7 +2203,7 @@ mod tests {
 
     #[test]
     fn a_board_changed_in_the_store_is_told_to_an_open_stream() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
         events.next_named(&server, SESSIONS_EVENT);
 
@@ -2332,7 +2220,7 @@ mod tests {
 
     #[test]
     fn a_stream_opens_with_the_lists_of_the_node() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
         let mut opened = Vec::new();
         while opened.len() < LISTED_OPENING_EVENTS {
@@ -2357,7 +2245,7 @@ mod tests {
 
     #[test]
     fn a_project_added_is_told_to_an_open_stream() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
         events.next_named(&server, SESSIONS_EVENT);
         let directory = TempDir::new().unwrap();
@@ -2419,7 +2307,7 @@ mod tests {
     /// on them.
     #[test]
     fn a_worktree_git_adds_or_removes_outside_the_server_is_told_to_an_open_stream() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
         events.next_named(&server, SESSIONS_EVENT);
         let directory = TempDir::new().unwrap();
@@ -2461,7 +2349,7 @@ mod tests {
     /// the session list clock, so open pages list their sessions again.
     #[test]
     fn a_project_removed_is_told_with_its_sessions_archived() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let directory = TempDir::new().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let session = Session::<Message, Value, Value>::new(MODEL, &root.to_string_lossy());
@@ -2505,7 +2393,7 @@ mod tests {
 
     #[test]
     fn streams_past_the_cap_are_refused() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let _open: Vec<Events> = (0..MAX_STREAMS).map(|_| Events::open(&server)).collect();
         let token = server.device_token();
 
@@ -2519,7 +2407,7 @@ mod tests {
 
     #[test]
     fn a_stream_needs_a_credential() {
-        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
 
         let reply = server.send(Method::GET, EVENTS_PATH, |request| request);
 
@@ -2529,7 +2417,7 @@ mod tests {
     #[test]
     fn a_stream_outlives_the_connection_lifetime() {
         let own = SessionId::generate();
-        let (server, feed, _terminals) = serve(
+        let (server, feed) = serve(
             vec![own],
             Limits {
                 lifetime: SHORT_LIFETIME,

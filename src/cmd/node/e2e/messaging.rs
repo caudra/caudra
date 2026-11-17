@@ -88,6 +88,7 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             Access {
                 messaging: Some(Messaging {
                     host: Some(hub_host.clone()),
+                    config: Default::default(),
                 }),
                 ..Access::default()
             },

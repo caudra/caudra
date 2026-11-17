@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_agent::peers::PeerHost;
-use caudra_agent::peers::hub::{self, MailRouter, RouterOptions, SqliteMailStore};
+use caudra_agent::peers::hub::{self, HubHistory, MailRouter, RouterOptions, SqliteMailStore};
 use caudra_agent::peers::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, SenderNode, read_frame, write_frame,
 };
-use caudra_config::LinkService;
+use caudra_config::{LinkService, MessagingConfig};
 use caudra_link::control::{Control, Message};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
@@ -41,7 +41,7 @@ pub(crate) const MAIL_HUB_UNKNOWN: &str =
 /// Where the hub keeps the aliases it pinned and the mail it holds for them.
 type HubMailStore = SqliteMailStore;
 
-pub(super) type HubRouter = MailRouter<HubMailStore>;
+pub(crate) type HubRouter = MailRouter<HubMailStore>;
 
 fn open_store(state: &StateDir) -> Result<HubMailStore, String> {
     HubMailStore::open(state)
@@ -52,9 +52,17 @@ impl LinkHub {
     /// the server does while cross-session messaging is on. A store that
     /// does not open leaves every mail channel refused, and the rest of the
     /// server unaffected.
-    pub(crate) fn route_mail(&self) {
+    pub(crate) fn route_mail(&self, config: &MessagingConfig) {
         let routed = open_store(&self.store)
-            .map(|store| MailRouter::new(store, self.own_mail_node(), RouterOptions::default()))
+            .and_then(|store| {
+                let history = HubHistory::open(&self.store, config)?;
+                Ok(MailRouter::with_history(
+                    store,
+                    self.own_mail_node(),
+                    RouterOptions::default(),
+                    history,
+                ))
+            })
             .inspect_err(|error| tracing::warn!(%error, "the server routes no mail"));
         if self.mail.set(routed).is_err() {
             tracing::warn!("the server's link hub was asked to route mail twice");
@@ -154,12 +162,19 @@ impl LinkHub {
         }
     }
 
-    fn own_mail_node(&self) -> SenderNode {
+    pub(crate) fn own_mail_node(&self) -> SenderNode {
         SenderNode {
             id: node_id(self.acceptor.identity()),
             label: host_label()
                 .map_or_else(|| LOCAL_LABEL.to_owned(), |label| label.as_str().to_owned()),
         }
+    }
+
+    pub(crate) fn mail_router(&self) -> Option<HubRouter> {
+        self.mail
+            .get()
+            .and_then(|router| router.as_ref().ok())
+            .cloned()
     }
 }
 
