@@ -3,7 +3,7 @@ title: "Cross-session messaging"
 description: "Let live sessions on your machines, and scripts, message each other through your hub (experimental)."
 ---
 
-Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI, an active one-shot `--print` run, `caudra node`, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and a script can send to them with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
+Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI and the sessions that `caudra serve` and `caudra node` run, and a script or a [webhook](#webhooks-and-machine-senders) can send to them. A `--print` run, an SDK stream session, and a standalone `caudra acp` link to no hub, so they neither send nor receive messages, as [Headless](/docs/headless/#cross-session-messaging) describes. Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 
@@ -30,11 +30,7 @@ The hub names the machine each message comes from by the keys of its link, never
 
 A message to a [messaging name](#messaging-names) whose session is not linked right now waits at the hub, which delivers it once the session links again. The sender gets `queued`. The hub keeps such messages for 7 days, at most 1,000 for one name and 10,000 in total, in its `caudra.db`. A name belongs to the first machine that used it, so a session on another machine cannot take it over. A message to a word target, a topic, or a broadcast needs a live recipient.
 
-On Linux and macOS, a TUI with this switch or the experimental `serve` switch on lists its sessions on a local socket, so the [web server](/docs/serve/#session-status) can show what each one does. A session on a remote workspace is not listed. A sandboxed session is listed, because its TUI runs on this machine. A title longer than 256 bytes is cut to that length in the list, and a session whose directory path is longer than 4096 bytes is not listed.
-
-Any Caudra process of your user on this machine can read that list: each session's id, title, and directory, whether it is working, idle, or waiting on a permission request or a question, and the names of the subagents it runs. The list holds no conversation text. Only your user may enter the socket's directory, and each side checks that the process on the other end runs as your user before it reads or sends anything. A TUI holds a lock on what it leaves in that directory while it runs, and a TUI that starts removes what a TUI killed or crashed left there, once no TUI holds it and nothing listens on its socket. A TUI that does not answer within 2 seconds, such as one suspended with Ctrl-Z, is left out of the list until it answers again.
-
-The list reads every running TUI, up to 128 of them. A TUI that answers with an error, or runs another version of Caudra, still takes up one of those places. The list shows at most 128 sessions, and of one TUI's sessions only as many as fit its 64 KiB reply, always chosen in the same order. With the switch off, a TUI refuses every message sent to that socket.
+The hub is the only way sessions reach each other, so two sessions on one machine message through it too. Discovery lists the sessions linked to the hub that take messages.
 
 ## Find peers and review messages
 
@@ -84,7 +80,7 @@ A chosen name suits a fixed role. Scripts and other agents keep reaching `@ci-wa
 
 Agents address a session as `@ci-watcher` in `send_message`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
 
-The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session holds the name by then, the resumed session answers to its generated name and shows a warning. This session in the peer manager lists both names. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second generated name in its second copy. `/rename` changes only the title, so renaming a session never changes its name. Forks and new sessions get a generated name of their own.
+The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session of the same Caudra process holds the name by then, the resumed session answers to its generated name and shows a warning. This session in the peer manager lists both names. When a session in another process holds the name, the hub lists the resumed session without a name, under its word-based target, and the resumed session's process logs a warning. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second generated name in its second copy. `/rename` changes only the title, so renaming a session never changes its name. Forks and new sessions get a generated name of their own.
 
 ## Topics and broadcasts
 
@@ -125,13 +121,61 @@ make test 2>&1 | tail -n 50 | caudra message send --to ci-watcher
 caudra message log --topic 'ci.**' -n 5
 ```
 
-The command needs the same global experiment switch and runs on Linux and macOS. It sends each command to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
+The command needs the same global experiment switch. It sends each command to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
 
 The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A script has no messaging name, mode, or reply target. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
 
 The [message history](#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
 The `auto` inbound policy never delivers a script message automatically, because its trust check compares two sessions and a script is not one. It holds the message for review, and `read_topic` counts script messages as withheld. A session that should wake on script events needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`. See [inbound policy and trust](/docs/permissions/#cross-session-messages).
+
+## Webhooks and machine senders
+
+A program that cannot run `caudra`, such as a CI service or a home automation system, can post messages to the hub over HTTP. It needs an ingress token, which [`caudra message tokens`](/docs/cli/#ingress-tokens-from-the-shell) creates on the hub's machine:
+
+```sh
+caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
+```
+
+The token reaches only the messaging names and topic patterns it lists. `POST /api/mail/send` sends to one name, and `POST /api/mail/publish` publishes on one topic:
+
+```sh
+curl http://localhost:22837/api/mail/send \
+  -H "Authorization: Bearer $CAUDRA_MAIL_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"alias\": \"@ci-watcher\", \"text\": \"Build 1042 failed\", \"request_id\": \"build-1042\", \"timestamp_ms\": $(date +%s000)}"
+```
+
+| Field | Meaning |
+|---|---|
+| `alias` | For `send`, the messaging name, with or without its `@` |
+| `topic` | For `publish`, one concrete topic |
+| `text` | The message, UTF-8 within 32 KiB |
+| `request_id` | At most 128 bytes, new for each message the token sends |
+| `timestamp_ms` | When the request was made, in Unix milliseconds, within 5 minutes of the hub's clock |
+| `label` | Optional. The sender name recipients see instead of the token's label, under the same rules as `--from` |
+
+The hub refuses any other field, and a body over 40 KiB. It answers an admitted request with the receipt as JSON: `message_id`, and `recipients` with each one's [delivery status](#delivery-receipts-and-lifetime). A send to a name whose session is not linked waits at the hub, as any other send does. A publication reaches the live sessions subscribed to the topic and queues work for its [consumer groups](#consumer-groups).
+
+A retry with the same `request_id` and the same body within 24 hours gets the first receipt and sends nothing again, even after the hub restarts or the timestamp has gone stale. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits.
+
+Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](/docs/permissions/#cross-session-messages) decides, and `auto` holds it as it holds a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
+
+A refusal is JSON such as `{"reason": "out_of_scope"}`:
+
+| Status | `reason` | Cause |
+|---|---|---|
+| `400` | `invalid_request` | The body is not a valid request |
+| `400` | `stale_timestamp` | `timestamp_ms` is more than 5 minutes from the hub's clock |
+| `403` | `unauthorized` | The token is missing, unknown, or revoked, or the signature does not match |
+| `403` | `out_of_scope` | The token does not list that name or a pattern that matches that topic |
+| `409` | `request_id_conflict` | The token used this `request_id` for another body |
+| `409` | `request_in_flight` | The first request with this `request_id` has not finished |
+| `413` | `invalid_request` | The body is over 40 KiB |
+| `429` | `rate_limited`, `daily_messages`, `daily_bytes` | A limit is spent. `Retry-After` gives the seconds to wait, and the daily limits reset at midnight UTC |
+| `503` | `mail_unavailable` | Messaging is off on the hub, or the hub could not store or route the message |
+
+From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/#abuse-and-limits).
 
 ## Consumer groups
 
@@ -168,7 +212,7 @@ stateDiagram-v2
 
 ### How a member works on an item
 
-A live member looks for work while it idles and holds one item at a time across all its groups. Members are TUI sessions, and [SDK and ACP sessions](/docs/headless/#cross-session-messaging) opened with saved memberships. A member takes only an item whose message its [inbound policy](/docs/permissions/#cross-session-messages) would deliver automatically, so under `auto` it leaves script publications to members with `accept`. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
+A live member looks for work while it idles and holds one item at a time across all its groups. Members are TUI sessions, and [headless and ACP sessions](/docs/headless/#cross-session-messaging) opened with saved memberships. A member takes only an item whose message its [inbound policy](/docs/permissions/#cross-session-messages) would deliver automatically, so under `auto` it leaves script publications to members with `accept`. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
 
 The member holds a 120-second lease on the item and renews it every 20 seconds while its turn runs, including waits for the model, a tool, or your permission review. The agent reports the outcome with the `work_assignment` tool:
 
@@ -211,7 +255,7 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 
 A receipt does not promise a reply or completed work. Do not treat `unknown` as a definite failure and send the same request again under a new identity.
 
-Queued and held messages live only in bounded memory. Closing or replacing the receiving session, exiting, or crashing can discard them. There is no offline inbox or crash-durable delivery guarantee. Messages already recorded in conversation history follow normal session retention. Reloading or rewinding history never sends them again. The [message history](#message-history) keeps a record of every message, and only topic messages return from it, through catch-up.
+Queued and held messages in a session's inbox live only in bounded memory. Closing or replacing the receiving session, exiting, or crashing can discard them. Only a message to a messaging name whose session is not linked waits at the hub, as [The hub](#the-hub) describes. Messages already recorded in conversation history follow normal session retention. Reloading or rewinding history never sends them again. The [message history](#message-history) keeps a record of every message, and only topic messages return from it, through catch-up.
 
 Each body is limited to 32 KiB of UTF-8. The inbox admits at most 50 messages across pending, held, and claimed states, with a 1 MiB session ceiling and an 8 MiB process ceiling. A full inbox rejects new messages rather than evicting older ones.
 

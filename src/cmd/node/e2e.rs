@@ -149,9 +149,9 @@ const ASKED_AGAIN: &str = "the node's agent ran a prompt again after the link ca
 const SERVER_LOG_LINES: usize = 20;
 const SERVER_LOG_FLUSH: Duration = Duration::from_secs(5);
 const RUNTIME_ENV: &str = "XDG_RUNTIME_DIR";
-/// Where a child keeps its peer sockets: `/tmp` rather than the temporary
-/// directory, whose longer path could push a socket past its length limit
-/// and send peers back to the shared default.
+/// Where a child's runtime directory goes: `/tmp` rather than the temporary
+/// directory, whose longer path could push a socket in it past its length
+/// limit.
 const RUNTIME_PARENT: &str = "/tmp";
 
 /// What the hub logged in a process that installs no logging of its own.

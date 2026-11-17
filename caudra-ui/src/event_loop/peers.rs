@@ -682,9 +682,8 @@ impl SessionRuntime {
             .push(DisplayMessage::new(DisplayRole::Notice, text));
     }
 
-    /// Tells the other processes of this user what the session does, under
-    /// its current id: a new id lists anew, so a session left behind is no
-    /// longer listed.
+    /// Tells the peer host what the session does, under its current id: a
+    /// new id lists anew, so a session left behind is no longer listed.
     fn report_presence(&mut self, host: &PeerHost) {
         if self.lease.is_private() || !lists_status(&self.app) {
             self.presence = None;
@@ -715,8 +714,7 @@ impl SessionRuntime {
             shells,
         );
         if let Some(presence) = &mut self.presence {
-            let session = &self.app.state.session;
-            presence.report(&session.title, Path::new(&session.cwd), status);
+            presence.report(status);
         }
     }
 
@@ -2747,18 +2745,14 @@ mod tests {
 
     #[cfg(unix)]
     mod release {
-        use std::fs::{self, Permissions};
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-        use std::process;
+        use std::fs;
         use std::sync::Arc;
         use std::thread;
         use std::time::{Duration, Instant, SystemTime};
 
         use caudra_agent::peers::{
             PeerHost, PeerPresence, PeerStatus, RELEASE_LIMIT, RELEASE_TIMED_OUT,
-            RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseRequest, ReleaseStep, ReleaseWhen,
-            UNKNOWN_SESSION, release_session_in,
+            RELEASE_UNSAVED_EDITS, ReleaseRequest, ReleaseStep, ReleaseWhen, UNKNOWN_SESSION,
         };
         use caudra_agent::session::control::ControlError;
         use caudra_providers::Message;
@@ -2768,8 +2762,7 @@ mod tests {
         use caudra_terminal_host::status::PaneState;
         use caudra_workbench::{Workbench, WorkbenchStyles};
         use flume::{Receiver, Sender, TryRecvError};
-        use smol::Task;
-        use tempfile::{Builder, TempDir};
+        use tempfile::TempDir;
         use test_case::test_case;
 
         use super::super::super::tests::{
@@ -2795,7 +2788,6 @@ mod tests {
         /// About as long as a commit took under disk load when a browser
         /// take-over failed, past the two seconds terminals once allowed.
         const SLOW_SAVE: Duration = Duration::from_secs(4);
-        const PRIVATE: u32 = 0o700;
         const NOT_HEARD: &str = "the terminal never heard the take-over";
         const CLOSE_UNFENCED: &str =
             "a tab closing for a take-over must refuse work as closed before its runtime stops";
@@ -2847,40 +2839,25 @@ mod tests {
         /// as the terminal hears it.
         struct TakeOver {
             request: ReleaseRequest,
-            _asker: Task<Result<Option<i64>, ReleaseFailure>>,
+            _answer: Answer,
             _presence: PeerPresence,
             _host: PeerHost,
-            _directory: TempDir,
         }
 
         fn take_over(runtime: &SessionRuntime, when: ReleaseWhen) -> TakeOver {
-            let directory = Builder::new()
-                .prefix("cr-")
-                .permissions(Permissions::from_mode(PRIVATE))
-                .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
-                .unwrap();
-            let host = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let host = PeerHost::listed().unwrap();
             let mut presence = host.show(runtime.id()).unwrap();
-            presence.report(
-                SAID,
-                directory.path(),
-                PeerStatus::new(PaneState::Idle, Vec::new(), 0),
-            );
+            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
             let releases = host.take_releases();
-            let asker = smol::spawn(release_session_in(
-                directory.path().to_owned(),
-                runtime.id(),
-                process::id(),
-                when,
-                WAIT,
-            ));
+            let (request, answer) =
+                ReleaseRequest::new(runtime.id(), when, SystemTime::now() + WAIT);
+            host.hand_release(request).unwrap();
             let request = releases.recv_timeout(WAIT).expect(NOT_HEARD);
             TakeOver {
                 request,
-                _asker: asker,
+                _answer: answer,
                 _presence: presence,
                 _host: host,
-                _directory: directory,
             }
         }
 

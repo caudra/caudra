@@ -46,7 +46,7 @@ Labels are partial evidence, not a complete evaluation dataset. Tool-search actu
 
 ## caudra message
 
-Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging` and runs on Linux and macOS:
+Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging`:
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"

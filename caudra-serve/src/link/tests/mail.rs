@@ -19,7 +19,9 @@ use caudra_agent::peers::{
 use caudra_config::{InboundPolicy, LinkConfig, LinkService, MessagingConfig};
 use caudra_link::control::Policy;
 use caudra_link::identity::random_id;
-use caudra_link::{Channel, ChannelKind, CloseCode, LinkError, OpenHeader};
+use caudra_link::{
+    AddressKind, Channel, ChannelKind, CloseCode, HubAddress, HubTrust, LinkError, OpenHeader,
+};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
 use futures_lite::future::block_on;
@@ -29,11 +31,11 @@ use tokio::time;
 
 use super::headless::{parts, state_dir};
 use super::relay::{Process, ended, refusal};
-use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, eventually, link_hub};
+use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, WEBSOCKET_SCHEME, eventually, link_hub};
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::registry::node_id;
-use crate::link::{LinkHub, mail_command};
+use crate::link::{LINK_PATH, LinkHub, mail_command};
 use crate::test_server::{TestServer, private_dir};
 use crate::{Access, Messaging};
 
@@ -241,6 +243,22 @@ impl Machine {
         rig.until_online(&self.id, false);
     }
 
+    /// Dials the hub at the address it listens on after a restart.
+    fn follow(&self, rig: &Rig) {
+        let trust = HubTrust::open(&self.state.path().canonicalize().unwrap()).unwrap();
+        let mut pin = trust.list().unwrap().pop().unwrap();
+        pin.url = format!(
+            "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+            rig.hub.server.url().addr()
+        );
+        pin.addresses = vec![HubAddress {
+            url: pin.url.clone(),
+            kind: AddressKind::Direct,
+        }];
+        pin.url_kind = AddressKind::Direct;
+        trust.save(&pin).unwrap();
+    }
+
     fn register(&self, alias: Option<&str>) -> PeerSession {
         register(&self.host, self.peers.path(), alias)
     }
@@ -434,6 +452,33 @@ fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
         (receipt.status.as_str(), receipt.reason.as_deref()),
         (STATUS_QUEUED, Some(QUEUED_AT_HUB))
     );
+    eventually(NEVER_DELIVERED, || !to.held().is_empty());
+    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+}
+
+#[test]
+fn mail_queued_for_an_alias_reaches_it_once_it_links_to_the_restarted_hub() {
+    let rig = routing_mail(None);
+    let sender = Machine::linked(&rig);
+    let mut recipient = Machine::linked(&rig);
+    let from = sender.register(None);
+    let to = recipient.register(Some(ALIAS));
+    assert_eq!(pinned(&rig, ALIAS), recipient.id);
+    recipient.unlink(&rig);
+    eventually(STILL_LISTED, || listing(&from, to.session_id()).is_none());
+    let receipt = block_on(from.send_named(&handle_address(ALIAS), TEXT, None, REQUEST)).unwrap();
+    assert_eq!(
+        (receipt.status.as_str(), receipt.reason.as_deref()),
+        (STATUS_QUEUED, Some(QUEUED_AT_HUB))
+    );
+
+    let rig = Rig {
+        hub: rig.hub.restart_with_access(messaging(None)),
+        token: rig.token,
+    };
+    recipient.follow(&rig);
+    recipient.link(&rig);
+
     eventually(NEVER_DELIVERED, || !to.held().is_empty());
     assert_eq!(held_reasons(&to), [HELD_REMOTE]);
 }

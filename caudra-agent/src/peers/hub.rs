@@ -377,9 +377,8 @@ fn final_receipt(receipt: &SendReceipt, message_id: &str) -> bool {
 
 /// Whether `peer` is one of `host`'s messaging sessions, as a roster may list it.
 fn rosterable(host: &str, peer: &PeerInfo) -> bool {
-    !peer.status_only
-        && Route::parse(&peer.target)
-            .is_ok_and(|route| route.host == host && route.session == peer.session_id)
+    Route::parse(&peer.target)
+        .is_ok_and(|route| route.host == host && route.session == peer.session_id)
         && peer.handle.as_deref().is_none_or(valid_handle)
 }
 
@@ -1300,18 +1299,18 @@ mod tests {
 
     use super::command::NO_HUB_HISTORY;
     use super::{
-        ALIAS_HELD, ExternalSender, HELLO_FIRST, HUB_FULL, HUB_RATE_LIMITED, HubHistory,
-        MAIL_RETENTION, MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection, MailRouter, MailTask,
-        MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB, QueuedMail,
-        RouterOptions,
+        ALIAS_HELD, AgentPin, ExternalSender, HELLO_FIRST, HUB_FULL, HUB_RATE_LIMITED, HUB_STORE,
+        HubHistory, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection, MailCounts,
+        MailRouter, MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail,
+        QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG, RouterOptions,
     };
     use crate::peers::mail::{
-        CommandAnswer, LogChannel, MailCommand, MailError, MailFrame, SenderNode,
+        CommandAnswer, LogChannel, MAIL_BACKLOG, MailCommand, MailError, MailFrame, SenderNode,
     };
     use crate::peers::{
         Delivery, PeerInfo, PublishReceipt, Route, STALE_TARGET, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE,
-        WireMode, handle_address, lock, token, wall_ms,
+        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
+        Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token, wall_ms,
     };
 
     const HUB: &str = "hub";
@@ -1329,14 +1328,15 @@ mod tests {
     const NAME: &str = "peer";
     const FORGED_NODE: &str = "forged";
     const ROUNDS: usize = 3;
+    const DISK_FULL: &str = "database or disk is full";
 
     enum Timeout {
         Never,
         Immediate,
     }
 
-    struct Hub {
-        router: MailRouter<MemoryMailStore>,
+    struct Hub<S: MailStore = MemoryMailStore> {
+        router: MailRouter<S>,
         clock: Arc<AtomicU64>,
     }
 
@@ -1357,6 +1357,26 @@ mod tests {
             max_sends_per_minute: usize,
             history: Option<HubHistory>,
         ) -> Self {
+            Hub::with_store(
+                MemoryMailStore::default(),
+                timeout,
+                max_sends_per_minute,
+                history,
+            )
+        }
+
+        fn default() -> Self {
+            Self::new(Timeout::Never, super::MAX_SENDS_PER_MINUTE)
+        }
+    }
+
+    impl<S: MailStore> Hub<S> {
+        fn with_store(
+            store: S,
+            timeout: Timeout,
+            max_sends_per_minute: usize,
+            history: Option<HubHistory>,
+        ) -> Self {
             let clock = Arc::new(AtomicU64::new(wall_ms()));
             let now = Arc::clone(&clock);
             let options = RouterOptions {
@@ -1370,17 +1390,57 @@ mod tests {
                 max_sends_per_minute,
             };
             Self {
-                router: MailRouter::build(MemoryMailStore::default(), node(HUB), options, history),
+                router: MailRouter::build(store, node(HUB), options, history),
                 clock,
             }
         }
 
-        fn default() -> Self {
-            Self::new(Timeout::Never, super::MAX_SENDS_PER_MINUTE)
-        }
-
         fn advance(&self, by: u64) {
             self.clock.fetch_add(by, Ordering::Relaxed);
+        }
+    }
+
+    /// A store whose disk is full: it reads, and refuses every new row.
+    #[derive(Default)]
+    struct FullDisk(MemoryMailStore);
+
+    impl MailStore for FullDisk {
+        fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String> {
+            self.0.pin(alias)
+        }
+        fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), String> {
+            self.0.insert_pin(pin)
+        }
+        fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String> {
+            self.0.touch(agent, seen_ms)
+        }
+        fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String> {
+            self.0.prune(seen_before_ms)
+        }
+        fn queued_id(
+            &mut self,
+            sender_route: &str,
+            message_id: &str,
+        ) -> Result<Option<i64>, String> {
+            self.0.queued_id(sender_route, message_id)
+        }
+        fn enqueue(&mut self, _: &NewMail) -> Result<i64, String> {
+            Err(DISK_FULL.into())
+        }
+        fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
+            self.0.queued(agent)
+        }
+        fn attempted(&mut self, id: i64) -> Result<(), String> {
+            self.0.attempted(id)
+        }
+        fn delete(&mut self, id: i64) -> Result<(), String> {
+            self.0.delete(id)
+        }
+        fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
+            self.0.expire(now_ms)
+        }
+        fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
+            self.0.counts(agent)
         }
     }
 
@@ -1413,7 +1473,6 @@ mod tests {
             broadcasts: false,
             groups: Vec::new(),
             status: None,
-            status_only: false,
         }
     }
 
@@ -1449,15 +1508,15 @@ mod tests {
     }
 
     /// A linked instance with one session, which answers to `handle`.
-    struct Node {
-        connection: MailConnection<MemoryMailStore>,
+    struct Node<S: MailStore = MemoryMailStore> {
+        connection: MailConnection<S>,
         frames: flume::Receiver<MailFrame>,
         route: Route,
         next_send: u64,
     }
 
-    impl Node {
-        fn link(hub: &Hub, id: &str, handle: Option<&str>) -> Self {
+    impl<S: MailStore> Node<S> {
+        fn link(hub: &Hub<S>, id: &str, handle: Option<&str>) -> Self {
             let (connection, frames) = hub.router.connect(node(id));
             let host = token().unwrap();
             let route = route(&host);
@@ -1954,5 +2013,68 @@ mod tests {
         };
         sender.send(&target, delivery(&sender.route));
         assert_eq!(reason(&sender.sent()), (STATUS_REFUSED, Some(why)));
+    }
+
+    #[test]
+    fn mail_whose_holder_unlinks_mid_forward_stays_queued_for_its_return() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let sent = delivery(&sender.route);
+        sender.send(&handle_address(ALIAS), sent.clone());
+        let (_, forwarded) = holder.delivered();
+        assert_eq!(forwarded.message_id, sent.message_id);
+
+        drop(holder);
+
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        let back = Node::link(&hub, NODE, Some(ALIAS));
+        let (id, received) = back.delivered();
+        assert_eq!(received.message_id, sent.message_id);
+        back.answer(id, &received);
+    }
+
+    /// A store that cannot write says so to the sender, which can try
+    /// again, rather than answering `queued` for mail it never kept.
+    #[test]
+    fn a_store_that_cannot_write_refuses_mail_rather_than_losing_it() {
+        let hub = Hub::with_store(
+            FullDisk::default(),
+            Timeout::Never,
+            super::MAX_SENDS_PER_MINUTE,
+            None,
+        );
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+
+        assert_eq!(
+            reason(&sender.sent()),
+            (STATUS_UNAVAILABLE, Some(HUB_STORE))
+        );
+    }
+
+    /// A machine that stops reading its mail fills only its own bounded
+    /// backlog: mail past it is refused, and mail to others still flows.
+    #[test]
+    fn a_recipient_that_stops_reading_holds_up_no_other_recipient() {
+        let hub = Hub::new(Timeout::Never, usize::MAX);
+        let mut sender = Node::link(&hub, NODE, None);
+        let stalled = Node::link(&hub, OTHER_NODE, None);
+        let reading = Node::link(&hub, THIRD_NODE, None);
+        for _ in 0..=MAIL_BACKLOG {
+            sender.send(&stalled.route.target(), delivery(&sender.route));
+        }
+
+        assert_eq!(
+            reason(&sender.sent()),
+            (STATUS_UNAVAILABLE, Some(RECIPIENT_BACKLOG))
+        );
+        sender.send(&reading.route.target(), delivery(&sender.route));
+        let (id, received) = reading.delivered();
+        reading.answer(id, &received);
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, None));
+        assert_eq!(stalled.frames.len(), MAIL_BACKLOG);
     }
 }

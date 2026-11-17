@@ -439,11 +439,6 @@ pub(super) fn check_memberships(groups: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
-pub(super) fn valid_memberships(groups: &[String]) -> bool {
-    check_memberships(groups).is_ok()
-}
-
 fn check_outcome(outcome: &WorkOutcome) -> Result<(), String> {
     let text = match outcome {
         WorkOutcome::Completed(summary) => summary.as_deref().unwrap_or_default(),

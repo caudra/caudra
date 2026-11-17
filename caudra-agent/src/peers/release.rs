@@ -8,8 +8,7 @@ use caudra_storage::id::SessionId;
 use serde::{Deserialize, Serialize};
 
 /// Whether a terminal can be asked to let go of a session here: only where
-/// its lease names the process holding it and that process can be told
-/// from the socket it answers on.
+/// its lease names the process holding it.
 pub const RELEASE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 /// The longest a take-over waits for a terminal to let go of a session.
 pub const RELEASE_LIMIT: Duration = Duration::from_secs(10);
@@ -149,156 +148,75 @@ pub fn deadline_at(deadline_ms: u64) -> SystemTime {
     asked.min(SystemTime::now() + RELEASE_LIMIT)
 }
 
-#[cfg(unix)]
-pub(super) fn deadline_ms(within: Duration) -> u64 {
-    (SystemTime::now() + within)
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// What became of a release once the terminal's answer came, or none did.
-#[cfg(unix)]
-pub(super) fn answered(answer: Option<Result<ReleaseAnswer, flume::RecvError>>) -> ReleaseAnswer {
-    match answer {
-        Some(Ok(answer)) => answer,
-        Some(Err(flume::RecvError::Disconnected)) => Err(TERMINAL_GONE.into()),
-        None => Err(RELEASE_TIMED_OUT.into()),
-    }
-}
-
-/// Asks the terminal process `holder` of the hosts started in `directory`,
-/// which holds `session`'s lease, to let go of it as `when` says, waiting
-/// up to `within` for its answer: the write version of its last save.
-#[cfg(all(debug_assertions, unix))]
-pub async fn release_session_in(
-    directory: std::path::PathBuf,
-    session: SessionId,
-    holder: u32,
-    when: ReleaseWhen,
-    within: Duration,
-) -> Result<Option<i64>, ReleaseFailure> {
-    let directory = super::unix::Directory::open(directory).map_err(ReleaseFailure::Unavailable)?;
-    super::unix::release(&directory, session, holder, when, within).await
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::process;
-
-    use async_io::Timer;
     use caudra_terminal_host::status::PaneState;
-    use futures_lite::future::{self, poll_once};
     use test_case::test_case;
 
-    use super::super::tests::directory;
     use super::super::{PeerHost, PeerPresence, PeerStatus};
     use super::*;
 
-    const TITLE: &str = "Fix the flaky build";
     const SAVED_AT: i64 = 7;
     const WAIT: Duration = Duration::from_secs(5);
     const SHORT_WAIT: Duration = Duration::from_millis(200);
     const NO_REQUEST: &str = "a take-over reached a terminal that must not hear it";
     const NOT_HEARD: &str = "the terminal never heard the take-over";
     const ANSWERED_EARLY: &str = "the take-over was answered before the terminal let go";
-    const STILL_WAITING: &str = "the terminal still waits on an asker that gave up";
 
-    /// A host in a fresh directory listing one idle session.
-    fn listed() -> (tempfile::TempDir, PeerHost, PeerPresence) {
-        let directory = directory();
-        let host = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+    /// A host listing one idle session.
+    fn listed() -> (PeerHost, PeerPresence) {
+        let host = PeerHost::listed().unwrap();
         let mut presence = host.show(SessionId::generate()).unwrap();
-        presence.report(
-            TITLE,
-            directory.path(),
-            PeerStatus::new(PaneState::Idle, Vec::new(), 0),
-        );
-        (directory, host, presence)
+        presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
+        (host, presence)
     }
 
     /// A terminal: a host that hears take-overs, listing one idle session.
-    fn terminal() -> (
-        tempfile::TempDir,
-        flume::Receiver<ReleaseRequest>,
-        PeerPresence,
-    ) {
-        let (directory, host, presence) = listed();
-        (directory, host.take_releases(), presence)
+    fn terminal() -> (PeerHost, flume::Receiver<ReleaseRequest>, PeerPresence) {
+        let (host, presence) = listed();
+        let releases = host.take_releases();
+        (host, releases, presence)
     }
 
     fn ask(
-        directory: &tempfile::TempDir,
+        host: &PeerHost,
         session: SessionId,
-        holder: u32,
         when: ReleaseWhen,
-        within: Duration,
-    ) -> smol::Task<Result<Option<i64>, ReleaseFailure>> {
-        smol::spawn(release_session_in(
-            directory.path().to_owned(),
-            session,
-            holder,
-            when,
-            within,
-        ))
-    }
-
-    /// The next take-over the terminal hears, which must come within [`WAIT`].
-    async fn heard(releases: &flume::Receiver<ReleaseRequest>) -> ReleaseRequest {
-        future::or(async { releases.recv_async().await.ok() }, async {
-            Timer::after(WAIT).await;
-            None
-        })
-        .await
-        .expect(NOT_HEARD)
+    ) -> Result<flume::Receiver<ReleaseAnswer>, &'static str> {
+        let (request, answer) = ReleaseRequest::new(session, when, SystemTime::now() + WAIT);
+        host.hand_release(request).map(|()| answer)
     }
 
     #[test]
     fn release_waits_for_idle() {
-        smol::block_on(async {
-            let (directory, releases, presence) = terminal();
-            let mut asked = ask(
-                &directory,
-                presence.session_id(),
-                process::id(),
-                ReleaseWhen::Idle,
-                WAIT,
-            );
+        let (host, releases, presence) = terminal();
+        let answer = ask(&host, presence.session_id(), ReleaseWhen::Idle).unwrap();
 
-            let mut request = heard(&releases).await;
+        let mut request = releases.try_recv().expect(NOT_HEARD);
 
-            assert_eq!(request.session(), presence.session_id());
-            assert_eq!(request.when(), ReleaseWhen::Idle);
-            for _ in 0..3 {
-                assert_eq!(request.step(false), ReleaseStep::Wait);
-            }
-            assert!(poll_once(&mut asked).await.is_none(), "{ANSWERED_EARLY}");
-            assert_eq!(request.step(true), ReleaseStep::Close);
-            request.released(Some(SAVED_AT));
-            assert_eq!(asked.await, Ok(Some(SAVED_AT)));
-        });
+        assert_eq!(request.session(), presence.session_id());
+        assert_eq!(request.when(), ReleaseWhen::Idle);
+        for _ in 0..3 {
+            assert_eq!(request.step(false), ReleaseStep::Wait);
+        }
+        assert!(answer.is_empty(), "{ANSWERED_EARLY}");
+        assert_eq!(request.step(true), ReleaseStep::Close);
+        request.released(Some(SAVED_AT));
+        assert_eq!(answer.try_recv(), Ok(Ok(Some(SAVED_AT))));
     }
 
     #[test]
     fn release_now_cancels() {
-        smol::block_on(async {
-            let (directory, releases, presence) = terminal();
-            let asked = ask(
-                &directory,
-                presence.session_id(),
-                process::id(),
-                ReleaseWhen::Now,
-                WAIT,
-            );
+        let (host, releases, presence) = terminal();
+        let answer = ask(&host, presence.session_id(), ReleaseWhen::Now).unwrap();
 
-            let mut request = heard(&releases).await;
+        let mut request = releases.try_recv().expect(NOT_HEARD);
 
-            assert_eq!(request.step(false), ReleaseStep::Cancel);
-            assert_eq!(request.step(false), ReleaseStep::Wait);
-            assert_eq!(request.step(true), ReleaseStep::Close);
-            request.released(None);
-            assert_eq!(asked.await, Ok(None));
-        });
+        assert_eq!(request.step(false), ReleaseStep::Cancel);
+        assert_eq!(request.step(false), ReleaseStep::Wait);
+        assert_eq!(request.step(true), ReleaseStep::Close);
+        request.released(None);
+        assert_eq!(answer.try_recv(), Ok(Ok(None)));
     }
 
     #[test]
@@ -311,45 +229,12 @@ mod tests {
 
     #[test]
     fn release_of_unknown_session_errors() {
-        smol::block_on(async {
-            let (directory, releases, _presence) = terminal();
+        let (host, releases, _presence) = terminal();
 
-            let answered = ask(
-                &directory,
-                SessionId::generate(),
-                process::id(),
-                ReleaseWhen::Now,
-                WAIT,
-            )
-            .await;
+        let answered = ask(&host, SessionId::generate(), ReleaseWhen::Now);
 
-            assert_eq!(
-                answered,
-                Err(ReleaseFailure::Refused(UNKNOWN_SESSION.into()))
-            );
-            assert!(releases.is_empty(), "{NO_REQUEST}");
-        });
-    }
-
-    /// A take-over asks only the process that holds the session, so a
-    /// terminal that lists it but is not that process never hears it.
-    #[test]
-    fn release_asks_only_the_holder() {
-        smol::block_on(async {
-            let (directory, releases, presence) = terminal();
-
-            let answered = ask(
-                &directory,
-                presence.session_id(),
-                process::id().wrapping_add(1),
-                ReleaseWhen::Now,
-                WAIT,
-            )
-            .await;
-
-            assert_eq!(answered, Err(ReleaseFailure::NotListed));
-            assert!(releases.is_empty(), "{NO_REQUEST}");
-        });
+        assert_eq!(answered.err(), Some(UNKNOWN_SESSION));
+        assert!(releases.is_empty(), "{NO_REQUEST}");
     }
 
     /// An asker that stops waiting leaves the request it sent abandoned, so
@@ -357,75 +242,25 @@ mod tests {
     #[test_case(ReleaseWhen::Idle ; "idle")]
     #[test_case(ReleaseWhen::Now ; "now")]
     fn release_whose_asker_gave_up_is_abandoned(when: ReleaseWhen) {
-        smol::block_on(async {
-            let (directory, releases, presence) = terminal();
-            let asked = ask(
-                &directory,
-                presence.session_id(),
-                process::id(),
-                when,
-                RELEASE_LIMIT,
-            );
-            let request = heard(&releases).await;
-            assert!(!request.abandoned());
+        let (host, releases, presence) = terminal();
+        let answer = ask(&host, presence.session_id(), when).unwrap();
+        let request = releases.try_recv().expect(NOT_HEARD);
+        assert!(!request.abandoned());
 
-            drop(asked);
+        drop(answer);
 
-            let gave_up = future::or(
-                async {
-                    while !request.abandoned() {
-                        future::yield_now().await;
-                    }
-                    true
-                },
-                async {
-                    Timer::after(WAIT).await;
-                    false
-                },
-            )
-            .await;
-            assert!(gave_up, "{STILL_WAITING}");
-        });
+        assert!(request.abandoned());
     }
 
     /// A process that never said it lets go of sessions, such as one
     /// running without a terminal, is not asked.
     #[test]
     fn release_of_a_host_that_takes_none_is_not_listed() {
-        smol::block_on(async {
-            let (directory, _host, presence) = listed();
+        let (host, presence) = listed();
 
-            let answered = ask(
-                &directory,
-                presence.session_id(),
-                process::id(),
-                ReleaseWhen::Now,
-                WAIT,
-            )
-            .await;
+        let answered = ask(&host, presence.session_id(), ReleaseWhen::Now);
 
-            assert_eq!(answered, Err(ReleaseFailure::NotListed));
-        });
-    }
-
-    /// A terminal that goes away while asked, as one quitting does, is
-    /// gone rather than refusing: its exit lets go of the session.
-    #[test]
-    fn release_dropped_by_a_terminal_going_away_is_gone() {
-        smol::block_on(async {
-            let (directory, releases, presence) = terminal();
-            let asked = ask(
-                &directory,
-                presence.session_id(),
-                process::id(),
-                ReleaseWhen::Now,
-                WAIT,
-            );
-
-            drop(heard(&releases).await);
-
-            assert_eq!(asked.await, Err(ReleaseFailure::Gone(TERMINAL_GONE.into())));
-        });
+        assert_eq!(answered.err(), Some(NOT_LISTED));
     }
 
     #[test]
@@ -440,21 +275,10 @@ mod tests {
     }
 
     #[test]
-    fn release_whose_asker_hung_up_is_abandoned() {
-        let (request, answer) = ReleaseRequest::new(
-            SessionId::generate(),
-            ReleaseWhen::Idle,
-            SystemTime::now() + WAIT,
-        );
-        drop(answer);
-
-        assert!(request.abandoned());
-    }
-
-    #[test]
     fn a_deadline_past_the_limit_is_cut_to_it() {
-        let asked = deadline_ms(RELEASE_LIMIT.saturating_mul(6));
+        let asked = SystemTime::now() + RELEASE_LIMIT.saturating_mul(6);
+        let asked_ms = asked.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
 
-        assert!(deadline_at(asked) <= SystemTime::now() + RELEASE_LIMIT);
+        assert!(deadline_at(asked_ms) <= SystemTime::now() + RELEASE_LIMIT);
     }
 }

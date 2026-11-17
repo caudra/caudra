@@ -4502,11 +4502,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     mod launch_messaging {
-        use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
         use std::sync::Arc;
 
         use caudra_agent::History;
@@ -4516,7 +4512,7 @@ mod tests {
         use caudra_storage::messages::WorkRefusal;
         use caudra_storage::sessions::StoredPeerControls;
         use caudra_ui::AppSession;
-        use tempfile::{Builder, TempDir};
+        use tempfile::TempDir;
         use test_case::test_case;
 
         use super::super::{add_groups, join_launch_groups, reserve_launch_name, subscribe_launch};
@@ -4528,16 +4524,6 @@ mod tests {
         const LAUNCH_GROUP: &str = "reviewers";
         const STORED_GROUP: &str = "auditors";
         const RESUMED_PROMPT: &str = "Fix the parser";
-        const PRIVATE_MODE: u32 = 0o700;
-        /// Short enough that peer socket paths fit the Unix limit.
-        const PEER_PARENT: &str = "/tmp";
-
-        fn peer_directory() -> TempDir {
-            Builder::new()
-                .permissions(Permissions::from_mode(PRIVATE_MODE))
-                .tempdir_in(Path::new(PEER_PARENT).canonicalize().unwrap())
-                .unwrap()
-        }
 
         fn peer_host(directory: &TempDir) -> PeerHost {
             PeerHost::start_in(directory.path().to_owned(), Arc::default()).unwrap()
@@ -4546,7 +4532,7 @@ mod tests {
         #[test_case(false; "new_session")]
         #[test_case(true; "resumed_session")]
         fn launch_name_is_saved_and_titles_only_a_new_session(resumed: bool) {
-            let directory = peer_directory();
+            let directory = TempDir::new().unwrap();
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             if resumed {
                 session.replace_messages(
@@ -4571,7 +4557,7 @@ mod tests {
 
         #[test]
         fn launch_name_conflict_stops_startup_before_naming_the_session() {
-            let directory = peer_directory();
+            let directory = TempDir::new().unwrap();
             let holder_host = peer_host(&directory);
             let mut holder = AppSession::new(TEST_MODEL, TEST_CWD);
             reserve_launch_name(&holder_host, &mut holder, LAUNCH_NAME).unwrap();
@@ -4649,7 +4635,7 @@ mod tests {
         #[test_case(&[], false; "no_groups_change_nothing")]
         #[test_case(&[LAUNCH_GROUP], true; "unknown_group_stops_startup")]
         fn launch_groups_must_exist_before_the_session_joins(launched: &[&str], refused: bool) {
-            let directory = peer_directory();
+            let directory = TempDir::new().unwrap();
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             let joined = join_launch_groups(&peer_host(&directory), &mut session, &owned(launched));
             assert_eq!(

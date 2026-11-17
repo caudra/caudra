@@ -57,7 +57,6 @@ const WRITE_VERSION: i64 = 17;
 const STALE_EPOCH: Counter = Counter(u64::MAX);
 /// Past this a Move the holder never answers times out.
 const SHORT_DEADLINE: Duration = Duration::from_millis(200);
-const SHOWN_TITLE: &str = "a tab";
 const CONTROLLER: &str = "controller";
 const SESSION_FIELD: &str = "session";
 const HELD_BY_FIELD: &str = "held_by";
@@ -79,7 +78,6 @@ struct Sharing {
     asked: flume::Receiver<ReleaseRequest>,
     _host: PeerHost,
     _presence: PeerPresence,
-    _peers: TempDir,
 }
 
 impl Sharing {
@@ -114,15 +112,10 @@ impl Sharing {
         };
         let (link, driver) = Link::start(node_session, options).unwrap();
         let driven = tokio::spawn(driver);
-        let peers = private_dir();
-        let host = PeerHost::listed_in(peers.path().to_owned()).unwrap();
+        let host = PeerHost::listed().unwrap();
         let mut presence = host.show(session).unwrap();
         if listed {
-            presence.report(
-                SHOWN_TITLE,
-                root,
-                PeerStatus::new(PaneState::Idle, Vec::new(), 0),
-            );
+            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
         }
         let asked = host.take_releases();
         let served = Served {
@@ -153,7 +146,6 @@ impl Sharing {
             asked,
             _host: host,
             _presence: presence,
-            _peers: peers,
         }
     }
 
@@ -440,14 +432,9 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
     let (pin, _) = (pin.unwrap(), accepted_pairing.unwrap());
     let id = node_id(store.identity().public());
     let held = SessionId::generate();
-    let peers = private_dir();
-    let terminal = PeerHost::listed_in(peers.path().to_owned()).unwrap();
+    let terminal = PeerHost::listed().unwrap();
     let mut presence = terminal.show(held).unwrap();
-    presence.report(
-        SHOWN_TITLE,
-        node_state.path(),
-        PeerStatus::new(PaneState::Idle, Vec::new(), 0),
-    );
+    presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
     let asked = terminal.take_releases();
     let stop = CancellationToken::new();
     let dialer = dialer_holding(

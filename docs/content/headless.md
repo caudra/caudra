@@ -64,15 +64,13 @@ The JSON fields, `--output-format` options, and `--verbose` behavior are the sam
 
 ## Cross-session messaging
 
-A local one-shot `--print` run on Unix can participate in [experimental cross-session messaging](/docs/messaging/) while its main agent is active. Enable `experimental.cross_session_messaging = true` in the global `caudra.toml` before starting it. Every participating process needs the opt-in and a restart after changing the switch. The run answers to a [messaging name](/docs/messaging/#messaging-names) generated for its new session.
+Messages travel through a [hub](/docs/messaging/#the-hub), and only a process linked to one takes part. Sessions that `caudra serve` runs and those of [`caudra node`](/docs/serve/#linked-processes-experimental) take part once `experimental.cross_session_messaging = true` is set in the global `caudra.toml`. A one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts link to no hub, so they neither send nor receive messages. A send from one fails with `Messaging needs a running hub`.
 
-Messages enter only at safe boundaries during the active run. Print does not stay alive waiting for peers or start another run after its final result. Held messages have no interactive approval path, and queued or held messages still in memory disappear when the receiving run closes. A `queued` receipt is not a promise that the model will process the message before exit. Use the TUI's `/messages` review when you need interactive approval. A print run never joins a [consumer group](/docs/messaging/#consumer-groups) or takes its work.
-
-A persistent [SDK stream session](#sdk-stream-mode) on Unix takes part under the same opt-in, and so does a local session that [`caudra acp`](/docs/acp/) starts. Its model gets the peer tools, and it answers to a messaging name that `--resume <ID>` keeps, along with its inbound policy. Messages that arrive during a run join it at a safe boundary. A message to an idle session starts an automatic run that reads it, with its own `turn_start` and `result`. A `user` message that is already waiting runs first. Held messages have no approval path here either. `--group` is TUI-only, but a session opened with saved [consumer group](/docs/messaging/#consumer-groups) memberships keeps them and takes their work between runs, as a TUI member does.
+A session that takes part answers to a [messaging name](/docs/messaging/#messaging-names) that resuming keeps, along with its inbound policy. Messages that arrive during a run join it at a safe boundary. A message to an idle session starts an automatic run that reads it. `--group` is TUI-only, but a session opened with saved [consumer group](/docs/messaging/#consumer-groups) memberships keeps them and takes their work between runs, as a TUI member does. A `--print` run never takes work.
 
 To tell running agents about an event from a script or CI job without starting an agent, use [`caudra message`](/docs/cli/#caudra-message).
 
-The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI. Remote Workcell and managed sandbox sessions do not participate. Selecting `--output-format stream-json` alone does not select the SDK path, but `--input-format stream-json` does.
+The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI. Remote Workcell and managed sandbox sessions do not participate.
 
 ## SDK / Stream Mode
 

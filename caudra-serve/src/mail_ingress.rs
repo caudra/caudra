@@ -246,11 +246,14 @@ fn allowed(token: &IngressToken, destination: &str, publish: bool) -> bool {
             .iter()
             .any(|pattern| pattern_matches(pattern, destination))
     } else {
+        let Ok(handle) = parse_handle_address(destination) else {
+            return false;
+        };
         token
             .scopes
             .aliases
             .iter()
-            .any(|alias| alias == destination)
+            .any(|alias| parse_handle_address(alias).is_ok_and(|alias| alias == handle))
     }
 }
 
@@ -461,6 +464,7 @@ mod tests {
 
     const LABEL: &str = "build-bot";
     const ALIAS: &str = "builder";
+    const ALIAS_ADDRESS: &str = "@builder";
     const TOPIC: &str = "ci.completed";
     const PATTERN: &str = "ci.*";
     const TEXT: &str = "build completed";
@@ -528,6 +532,7 @@ mod tests {
     }
 
     #[test_case(false, ALIAS, true; "alias_allowed")]
+    #[test_case(false, ALIAS_ADDRESS, true; "alias_address_allowed")]
     #[test_case(false, "other", false; "alias_denied")]
     #[test_case(true, TOPIC, true; "topic_allowed")]
     #[test_case(true, "ci.completed.extra", false; "topic_denied")]
@@ -774,6 +779,23 @@ mod tests {
         body["request_id"] = SECOND.into();
         body["topic"] = TOPIC.into();
         assert_eq!(send(&server, &token, &body, true).status, StatusCode::OK);
+    }
+
+    /// A sender retrying across a hub restart gets the receipt the first
+    /// attempt stored, and is not charged again.
+    #[test]
+    fn a_request_replayed_after_a_restart_returns_its_first_receipt() {
+        let server = TestServer::start_with_access(access(None));
+        let token = create(&server, |spec| spec["daily_messages"] = 1.into());
+        let body = payload(true, TOPIC);
+        let first = send(&server, &token, &body, true);
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+
+        let server = server.restart_with_access(access(None));
+        let replay = send(&server, &token, &body, true);
+
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+        assert_eq!(replay.body, first.body);
     }
 
     #[test_case("rate_per_minute", RATE_LIMITED; "rate")]

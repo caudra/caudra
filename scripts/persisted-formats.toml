@@ -279,12 +279,6 @@ const = "WORKFLOW_ABI_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "peer-protocol"
-path = "caudra-agent/src/peers.rs"
-const = "PROTOCOL_VERSION"
-kind = "protocol"
-
-[[tracked]]
 name = "session-lease-owner"
 path = "caudra-storage/src/sessions/lease.rs"
 const = "LEASE_OWNER_VERSION"
