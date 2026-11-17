@@ -200,6 +200,8 @@ test("rename an open session over ACP and update both sidebars live", async ({
   await sidebar(second, info)
   await expect(row(page)).toBeVisible()
   await expect(row(second)).toBeVisible()
+  await expect(row(page).getByTestId("status-spinner")).toHaveCount(0)
+  await expect(row(second).getByTestId("status-spinner")).toHaveCount(0)
   await row(page)
     .locator("..")
     .getByRole("button", { name: /^Actions for / })

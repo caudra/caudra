@@ -4,6 +4,7 @@ import { toolOutputSchema } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { CodeBlock } from "@/chat/code-block"
 import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
+import { CopyMenuItem, copyValue } from "@/chat/row-menu"
 import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
 import { ToolHeader } from "@/chat/tools/header"
@@ -70,7 +71,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
   }
   const shown = provenanceParts(parts, call)
   const details = toolDetails({ ...call, toolName: call.tool })
-  const detailsKey = useRowDetailsKey(details)
+  const detailsKey = useRowDetailsKey(details, true)
   return (
     <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
       <ToolHeader
@@ -78,7 +79,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
         icon={entry.icon}
         open={open}
         onToggle={() => setOpen(!open)}
-        details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control} />}
+        details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control}><CopyMenuItem kind={call.tool === "shell" && call.source ? "copyCommand" : "copyInput"} noun={call.tool === "shell" && call.source ? "Command" : "Input"} text={call.source?.code ?? copyValue(call.input)} /><CopyMenuItem kind="copyOutput" noun="Output" text={copyValue(call.output ?? call.error)} /></RowDetails>}
       />
       {open && (
         <Nest>

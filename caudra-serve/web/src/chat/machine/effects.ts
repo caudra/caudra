@@ -53,6 +53,7 @@ export type Effect =
   | { type: "Held"; sessionId: string; count: number }
   | { type: "ReceiveSessionMeta"; sessionId: string; meta: unknown }
   | { type: "SeeRun"; sessionId: string; runId: number | null }
+  | { type: "SetRevertPending"; sessionId: string; pending: boolean }
   | { type: "EndRun"; sessionId: string }
   | { type: "RefreshQueue"; sessionId: string }
   | { type: "RefreshSessions" }

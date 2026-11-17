@@ -216,7 +216,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
   const transcript = useMemo(() => childTranscript(parent, subagentId), [parent, subagentId])
   const services = useMemo<ChatServices>(
-    () => ({ sessionId: childSessionId, outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset) }),
+    () => ({ sessionId: childSessionId, childConversation: true, outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset) }),
     [childSessionId, outputPage]
   )
   const view = useRef<HTMLDivElement>(null)

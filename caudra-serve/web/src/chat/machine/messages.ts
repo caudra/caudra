@@ -96,6 +96,7 @@ export type Inbound = Over &
     | { type: "TurnStarted"; sessionId: string; promptId: string | null }
     | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null }
     | { type: "RunSeen"; sessionId: string; runId: number }
+    | { type: "RevertPending"; sessionId: string; pending: boolean }
     | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string }
     | { type: "Rewound"; sessionId: string; messageId: string }
     | { type: "SessionClosed"; sessionId: string; worktree: string }

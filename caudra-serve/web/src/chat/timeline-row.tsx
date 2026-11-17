@@ -14,7 +14,8 @@ import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
 import { messageDetails } from "@/chat/message-details"
-import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
+import { useRowDetailsKey } from "@/chat/row-details"
+import { ChatRowMenu } from "@/chat/row-menu"
 import { Thinking } from "@/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "@/chat/show-more"
@@ -62,11 +63,7 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
 
-/** A prompt on a quiet ground, or an answer as flat prose; each copies
- * itself from an icon that shows on hover or focus, and always to a finger.
- * The icon comes first, so a finger's text can wrap around it. An answer's
- * ⋮ names the model that wrote it and its thinking level, where known. A
- * prompt draws none, since its actions are in its turn's footer. */
+/** A prompt on a quiet ground, or an answer as flat prose. */
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
@@ -74,7 +71,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
   const details = messageDetails({ model, thinking })
-  const detailsKey = useRowDetailsKey(details)
+  const detailsKey = useRowDetailsKey(details, true)
   const what = prompt ? "Prompt" : "Response"
   const label = `Copy ${what.toLowerCase()}`
   return (
@@ -96,7 +93,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
           <CopyIcon />
         </Button>
       </div>
-      <RowDetails {...details} label={what.toLowerCase()} placement="gutter" {...detailsKey.control} />
+      <ChatRowMenu rowKey={id} {...details} label={what.toLowerCase()} placement="gutter" {...detailsKey.control} />
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}

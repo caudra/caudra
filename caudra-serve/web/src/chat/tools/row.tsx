@@ -9,7 +9,8 @@ import { toolCiteLabel } from "@/chat/cite-source"
 import { foldsAway, standsOut, useDensity } from "@/chat/density"
 import { OpenFull } from "@/chat/file-link"
 import { useFoldOutOfSight } from "@/chat/near"
-import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
+import { useRowDetailsKey } from "@/chat/row-details"
+import { ChatRowMenu } from "@/chat/row-menu"
 import { endsTimeline } from "@/chat/timeline"
 import { CallBody } from "@/chat/tools/bodies/call"
 import { placeOf } from "@/chat/tools/bodies/registry"
@@ -57,7 +58,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const output = call.structured?.output
   const place = open && output && !("deferred" in output) ? placeOf(output) : null
   const details = toolDetails(call, item.id)
-  const detailsKey = useRowDetailsKey(details)
+  const detailsKey = useRowDetailsKey(details, true)
   return (
     <section
       ref={away.ref}
@@ -78,7 +79,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
         icon={entry.icon}
         open={open}
         onToggle={() => setOpen(!open)}
-        details={<RowDetails {...details} label={rowName(parts)} placement={depth === 0 ? "gutter" : "trailing"} {...detailsKey.control} />}
+        details={<ChatRowMenu rowKey={item.key} {...details} label={rowName(parts)} placement={depth === 0 ? "gutter" : "trailing"} {...detailsKey.control} />}
         action={
           call.execution === "awaitingApproval" ? (
             <Button type="button" size="xs" variant="outline" className="tool-action pointer-coarse:min-h-11" onClick={() => {
@@ -119,7 +120,7 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
       {delegated === undefined || vendorChild !== undefined ? (
         <ToolView item={item}>{vendorChild && <VendorCard subagent={vendorChild} underCall />}</ToolView>
       ) : (
-        <DelegationCard subagentId={delegated} />
+        <DelegationCard subagentId={delegated} item={item} />
       )}
       {documentMedia(item.call.structured?.documents).map((document) => (
         <MediaRow key={mediaKey(document)} item={document} />

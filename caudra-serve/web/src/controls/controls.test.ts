@@ -95,12 +95,13 @@ test("a goal the owner refuses says why", async () => {
   expect(agent.requests(GOAL_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "set", condition: "ship it" } }])
 })
 
-test("a revert names the prompt and the restore mode, and a TUI preview says nothing changed", async () => {
+test("a revert sends its anchor and returns the outcome status", async () => {
   const [store, agent] = await adopted()
   agent.answers[SESSION_REVERT] = { status: "preview" }
 
-  expect(await store.getState().revert(SESSION, PROMPT_ID, "files")).toBe("The TUI shows a preview of the revert. Nothing changed yet.")
-  expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, itemId: PROMPT_ID, mode: "files" }])
+  const at = { messageId: PROMPT_ID, role: "user" } as const
+  expect(await store.getState().revert(SESSION, at, "files")).toBe("preview")
+  expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, at, mode: "files" }])
 })
 
 test("a live switch keeps the task it targets", async () => {

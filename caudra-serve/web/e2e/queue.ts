@@ -66,7 +66,7 @@ export function rowNeighbours(row: Locator): Promise<Neighbours> {
  * still closing has gone. */
 export async function trayRows(page: Page, phone: boolean): Promise<Locator> {
   const sheet = page.getByRole("dialog", { name: /^Queue/ })
-  const state = (await sheet.count()) > 0 ? await sheet.getAttribute("data-state") : null
+  const state = await sheet.evaluateAll((sheets) => sheets[0]?.getAttribute("data-state") ?? null)
   if (phone && state !== "open") {
     await expect(sheet).toHaveCount(0)
     await page.getByTestId("queue-summary").click()

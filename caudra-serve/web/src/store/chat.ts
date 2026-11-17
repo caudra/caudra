@@ -5,7 +5,7 @@ import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
-import { QUEUE_LANES_FEATURE, TASK_QUEUE_FEATURE, type PlanChoice, type QueuedDelivery } from "@/acp/controls"
+import { QUEUE_LANES_FEATURE, TASK_QUEUE_FEATURE, type PlanChoice, type QueuedDelivery, type RevertAnchor } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
@@ -82,7 +82,7 @@ export interface ChatState {
    * `placement` says, beside `id`'s chat unless given, and it loads before
    * it takes prompts. The draft the owner handed it goes in its composer,
    * and its warning shows there. */
-  forkSession: (id: string, messageId?: string, placement?: ChatPlacement) => Promise<void>
+  forkSession: (id: string, at?: string | RevertAnchor, placement?: ChatPlacement) => Promise<void>
   renameOpenSession: (params: RenameParams) => Promise<{ title: string }>
   canRenameSession: (sessionId: string) => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
@@ -225,11 +225,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       canRenameSession: (sessionId) => runtime.channel(keyOf(sessionTarget(get(), sessionId)))?.supportsSessionRename() ?? false,
       renameOpenSession: (params) => runtime.withChannel(sessionTarget(get(), params.sessionId), (through) => through.renameSession(params)),
-      forkSession: (id, messageId, placement) => {
+      forkSession: (id, at, placement) => {
         const target = sessionTarget(get(), id)
         return runtime.withChannel(target, async (through) => {
           const cwd = get().sessions[id]?.cwd ?? (await runtime.api(target).directory(id)).cwd
-          const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(messageId ? { messageId } : {}) })
+          const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(typeof at === "string" ? { messageId: at } : at ? { at } : {}) })
           get().receiveFork(forked.sessionId, forked._meta)
           const { center } = get()
           const beside = groupOf(center, chatTabId(id))

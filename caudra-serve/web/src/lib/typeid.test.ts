@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import { currentSessionId, legacyIdBytes, MESSAGE_PREFIX, newPrefixedId, typeIdBody, uuidV7 } from "@/lib/typeid"
+import { currentSessionId, legacyIdBytes, messageCreatedAt, MESSAGE_PREFIX, newPrefixedId, typeIdBody, uuidV7 } from "@/lib/typeid"
 import { MESSAGE_ID } from "@/test/ids"
 
 const DRAWS = 1000
@@ -11,6 +11,12 @@ const LEGACY_SUBAGENT = "review"
 const FOREIGN_CHILD = "toolu_01Review"
 /** Past any clock this test runs at, so no id made before it holds the millisecond back. */
 const EPOCH_MS = 4_000_000_000_000
+
+test("message creation time decodes UUIDv7 and rejects unknown formats", () => {
+  const uuid = "01890a5d-ac96-774b-bcce-b302099a8057"
+  expect(messageCreatedAt(`msg_${typeIdBody(uuidBytes(uuid))}`)).toBe(0x01890a5dac96)
+  for (const id of ["m1", "msg_7zzzzzzzzzzzzzzzzzzzzzzzzz", "msg_00000000000000000000000000", "msg_8zzzzzzzzzzzzzzzzzzzzzzzzz", "msg_01h455vb4pex5vsknk084sn02i"]) expect(messageCreatedAt(id)).toBeNull()
+})
 
 function uuidBytes(uuid: string): Uint8Array {
   return Uint8Array.from(uuid.replaceAll("-", "").match(/../g)!, (pair) => parseInt(pair, 16))

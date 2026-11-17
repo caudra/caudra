@@ -28,6 +28,9 @@ import {
   restoreOutcomeSchema,
   restoreText,
   sessionFeatureList,
+  pendingRevertOf,
+  type RevertAnchor,
+  type RestoreStatus,
   taskQueueOutcomeText,
   type ControlResult,
   type OwnerQueue,
@@ -74,6 +77,7 @@ export function noticeOf(text: string | null): QueueNotice | null {
 
 /** What one shared session's native controls know of it. */
 export interface SessionControls {
+  pendingRevert: boolean
   /** The controls its last load listed, or null before one did. */
   features: string[] | null
   /** The run the page last saw, which a cancel names. */
@@ -113,6 +117,7 @@ export interface TaskNotice extends QueueNotice {
 }
 
 export const NO_CONTROLS: SessionControls = {
+  pendingRevert: false,
   features: null,
   runId: null,
   queue: null,
@@ -200,7 +205,7 @@ export interface ControlsState {
   clearGoal: (sessionId: string) => Promise<string>
   engageAutopilot: (sessionId: string, goal?: string) => Promise<string>
   stopAutopilot: (sessionId: string) => Promise<void>
-  revert: (sessionId: string, itemId: string, mode: RestoreMode) => Promise<string>
+  revert: (sessionId: string, at: RevertAnchor, mode: RestoreMode) => Promise<RestoreStatus>
   unrevert: (sessionId: string) => Promise<string>
   liveSwitch: (sessionId: string, settings: { taskId?: string; model?: string; thinking?: string }) => Promise<void>
   retryNow: (sessionId: string, taskId?: string) => Promise<void>
@@ -476,7 +481,7 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       attributions: {},
       patchControls: patch,
       receiveSessionMeta: (sessionId, meta) =>
-        patch(sessionId, { features: sessionFeatureList(meta) }),
+        patch(sessionId, { features: sessionFeatureList(meta), pendingRevert: pendingRevertOf(meta) }),
       receiveOwnerQueue: (sessionId, queue) => patch(sessionId, (controls) => newer(controls, queue)),
       receiveRuntime: (sessionId, event) =>
         patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event) })),
@@ -486,6 +491,7 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         set({ attributions: { ...attributions, [sessionId]: { ...attributions[sessionId], [messageId]: label } } })
       },
       receiveFork: (sessionId, meta) => {
+        get().receiveSessionMeta(sessionId, meta)
         const offer = forkOffer(meta)
         if (offer === null) return
         if (offer.draft !== null) get().setDraft(sessionId, draftFromBlocks(offer.draft))
@@ -624,8 +630,8 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       stopAutopilot: async (sessionId) => {
         await control(sessionId, AUTOPILOT_CONTROL, { request: { action: "stop" } })
       },
-      revert: async (sessionId, itemId, mode) =>
-        restoreText(restoreOutcomeSchema.parse(await control(sessionId, SESSION_REVERT, { itemId, mode })).status),
+      revert: async (sessionId, at, mode) =>
+        restoreOutcomeSchema.parse(await control(sessionId, SESSION_REVERT, { at, mode })).status,
       unrevert: async (sessionId) =>
         restoreText(restoreOutcomeSchema.parse(await control(sessionId, SESSION_UNREVERT, {})).status),
       liveSwitch: async (sessionId, settings) => {
