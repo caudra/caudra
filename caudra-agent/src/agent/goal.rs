@@ -614,13 +614,14 @@ impl GoalHandle {
         taken
     }
 
+    /// Ends the active goal, keeping a finished result.
     pub fn clear(&self) -> Option<GoalSnapshot> {
-        match self.dismiss() {
-            Some(GoalStatus::Active(goal)) => Some(goal),
-            _ => None,
-        }
+        let now_ms = self.now_ms();
+        self.lock().end_active(GoalEnd::Cleared, now_ms)
     }
 
+    /// Ends the active goal, or else drops the finished result, as a person's
+    /// Clear does.
     pub fn dismiss(&self) -> Option<GoalStatus> {
         let now_ms = self.now_ms();
         let mut state = self.lock();
@@ -1635,7 +1636,7 @@ mod tests {
         assert_eq!(view.evaluations, 1);
         assert_eq!(view.last_verdict, Some(verdict));
         assert_eq!(view.last_reason.as_deref(), Some(VERIFIED));
-        handle.clear();
+        handle.dismiss();
         assert!(handle.view().is_none());
         assert!(changes.try_recv().is_ok());
     }
