@@ -28,6 +28,10 @@ export const STATUS_RETRY_MAX_MS = 15000
 export const STREAM_SILENCE_MS = 30_000
 export const STREAM_SILENT = "the event stream went silent"
 export const UNSEEN_KEY = "caudra-unseen-sessions"
+/** How long a session that stops working still reads as working, so a
+ * pause between its runs moves nothing: longer than the second a linked
+ * process waits between its reports, plus the way to the page. */
+export const WORKING_GRACE_MS = 2000
 
 /** The key of a repository's board on `node` in {@link StatusState.boardClocks}. */
 export function boardKey(node: NodeId, repository: string): string {
@@ -74,6 +78,22 @@ export interface StatusState {
   stopEvents: () => void
 }
 
+/** A session held as working, and what it does now. */
+interface Hold {
+  status: SessionStatus
+  cancel: () => void
+}
+
+function working(status: SessionStatus | undefined): boolean {
+  return status !== undefined && !status.offline && status.state === "working"
+}
+
+/** Whether `status` only rests: open still, and waiting on nobody. */
+function rests(status: SessionStatus): boolean {
+  const blocked = status.state !== null && typeof status.state === "object"
+  return status.holder !== null && !working(status) && status.state !== "error" && !blocked
+}
+
 function applied(
   statuses: Record<string, SessionStatus>,
   status: SessionStatus
@@ -104,6 +124,9 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     const clocks = new Map<NodeId, number>()
     /** The versions the user was told of, once each for the page's life. */
     const announced = new Set<string>()
+    /** The sessions that stopped working less than {@link WORKING_GRACE_MS}
+     * ago, each with what it does now, which the page hears once its hold ends. */
+    const holds = new Map<string, Hold>()
 
     function announce(version: string) {
       if (deps.bundleVersion === null || version === deps.bundleVersion || announced.has(version)) return
@@ -132,11 +155,34 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       set({ unseenSessions: sessions })
     }
 
+    function hearStatus(status: SessionStatus) {
+      const state = get()
+      const finished =
+        state.statuses[status.session]?.state === "working" &&
+        (status.state === "idle" || status.state === "done") &&
+        !shownSessions(state.center).includes(status.session)
+      set({ statuses: applied(state.statuses, status) })
+      if (finished) unseen({ ...state.unseenSessions, [status.session]: true })
+      routeOwners([status])
+    }
+
+    function endHold(id: string, hold: Hold) {
+      if (holds.get(id) !== hold) return
+      holds.delete(id)
+      hearStatus(hold.status)
+    }
+
+    function dropHolds() {
+      for (const hold of holds.values()) hold.cancel()
+      holds.clear()
+    }
+
     function hear(event: StreamEvent) {
       if (event.kind === INFO_EVENT) {
         set({ info: event.info })
         announce(event.info.version)
       } else if (event.kind === SNAPSHOT_EVENT) {
+        dropHolds()
         retryMs = STATUS_RETRY_FIRST_MS
         set({
           statuses: Object.fromEntries(event.sessions.map((status) => [status.session, status])),
@@ -147,15 +193,21 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         routeOwners(event.sessions)
       } else if (event.kind === STATUS_EVENT) {
         nameNodes([event.status])
-        const state = get()
-        const previous = state.statuses[event.status.session]
-        const finished =
-          previous?.state === "working" &&
-          (event.status.state === "idle" || event.status.state === "done") &&
-          !shownSessions(state.center).includes(event.status.session)
-        set({ statuses: applied(state.statuses, event.status) })
-        if (finished) unseen({ ...state.unseenSessions, [event.status.session]: true })
-        routeOwners([event.status])
+        const id = event.status.session
+        const held = holds.get(id)
+        if (rests(event.status) && (held !== undefined || working(get().statuses[id]))) {
+          if (held !== undefined) {
+            held.status = event.status
+          } else {
+            const hold = { status: event.status, cancel: () => {} }
+            hold.cancel = deps.setTimeout(() => endHold(id, hold), WORKING_GRACE_MS)
+            holds.set(id, hold)
+          }
+          return
+        }
+        held?.cancel()
+        holds.delete(id)
+        hearStatus(event.status)
       } else if (event.kind === NODE_EVENT) {
         get().hearNodes(event.presences)
       } else if (event.kind === PROJECTS_EVENT) {
@@ -252,6 +304,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         cancelRetry = null
         cancelSilence?.()
         cancelSilence = null
+        dropHolds()
         retryMs = STATUS_RETRY_FIRST_MS
         clocks.clear()
         set({ statusLive: false })

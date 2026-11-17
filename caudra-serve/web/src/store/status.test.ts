@@ -28,6 +28,7 @@ import {
   STATUS_RETRY_MAX_MS,
   STREAM_SILENCE_MS,
   UNAUTHORIZED,
+  WORKING_GRACE_MS,
   type ServerInfo,
 } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
@@ -104,9 +105,10 @@ function stream() {
 
 /** A store whose event stream answers each request with the next of
  * `answers`, and whose timers wait for the test to run them: `silences`
- * the watchdogs of a stream's silence, `timers` its reconnects. */
+ * the watchdogs of a stream's silence, `timers` its reconnects and the holds
+ * of sessions that stopped working, which `graces` picks out. */
 function statusStore(answers: (() => Promise<Response>)[], deps: Partial<StoreDeps> = {}) {
-  const timers: { ms: number; run: () => void }[] = []
+  const timers: { ms: number; run: () => void; cancelled?: true }[] = []
   const silences: { ms: number; run: () => void }[] = []
   const store = createAppStore({
     fetch: (async (path: string) => {
@@ -123,14 +125,18 @@ function statusStore(answers: (() => Promise<Response>)[], deps: Partial<StoreDe
     schedule: (flush) => queueMicrotask(flush),
     newPromptId: () => crypto.randomUUID(),
     setTimeout: (run, ms) => {
-      if (ms === STREAM_SILENCE_MS) silences.push({ ms, run })
-      else if (ms >= STATUS_RETRY_FIRST_MS && ms <= STATUS_RETRY_MAX_MS) timers.push({ ms, run })
-      return () => undefined
+      if (ms === STREAM_SILENCE_MS) {
+        silences.push({ ms, run })
+        return () => undefined
+      }
+      const timer: (typeof timers)[number] = { ms, run }
+      if (ms >= STATUS_RETRY_FIRST_MS && ms <= STATUS_RETRY_MAX_MS) timers.push(timer)
+      return () => void (timer.cancelled = true)
     },
     ...deps,
   })
   store.setState({ refreshProjects: async () => undefined, refreshSessions: async () => undefined })
-  return { store, timers, silences }
+  return { store, timers, silences, graces: () => timers.filter((timer) => timer.ms === WORKING_GRACE_MS) }
 }
 
 const turn = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -154,9 +160,9 @@ test("a reconnect's snapshot replaces what was heard before the stream dropped",
   const second = stream()
   const { store, timers } = statusStore([async () => first.response, async () => second.response])
   store.getState().followEvents()
-  first.send(frame(SNAPSHOT_EVENT, [status("s1", "working"), status("s2", { blocked: "permission" })]))
-  first.send(frame(STATUS_EVENT, status("s1", "idle")))
-  await until(() => store.getState().statuses.s1?.state === "idle")
+  first.send(frame(SNAPSHOT_EVENT, [status("s1", "idle"), status("s2", { blocked: "permission" })]))
+  first.send(frame(STATUS_EVENT, status("s1", "working")))
+  await until(() => store.getState().statuses.s1?.state === "working")
 
   first.end()
   await until(() => timers.length === 1)
@@ -469,14 +475,16 @@ test("a session seen to finish stays unseen across page loads, until it is opene
     removeItem: (key: string) => void saved.delete(key),
   }
   const opened = stream()
-  const { store } = statusStore([async () => opened.response], { storage })
+  const { store, graces } = statusStore([async () => opened.response], { storage })
   store.getState().followEvents()
   opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working"), status("s2", "working")]))
   await until(() => store.getState().statusLive)
 
   opened.send(frame(STATUS_EVENT, status("s1", "idle")))
   opened.send(frame(STATUS_EVENT, status("s2", "idle")))
-  await until(() => Object.hasOwn(store.getState().unseenSessions, "s2"))
+  await until(() => graces().length === 2)
+  for (const grace of graces()) grace.run()
+  expect(Object.keys(store.getState().unseenSessions)).toEqual(["s1", "s2"])
   store.getState().seeSession("s2")
 
   expect(statusStore([], { storage }).store.getState().unseenSessions).toEqual({ s1: true })
@@ -486,4 +494,67 @@ test("a stored list of unseen sessions that is not one is read as empty", () => 
   const storage = { getItem: () => "{", setItem: () => undefined, removeItem: () => undefined }
 
   expect(statusStore([], { storage }).store.getState().unseenSessions).toEqual({})
+})
+
+/** A store following a stream whose snapshot shows `s1` working. */
+async function workingStore() {
+  const opened = stream()
+  const harness = statusStore([async () => opened.response])
+  harness.store.getState().followEvents()
+  opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
+  await until(() => harness.store.getState().statusLive)
+  return { ...harness, send: opened.send }
+}
+
+test("a session that rests between its runs reads as working throughout and is never marked done", async () => {
+  const { store, graces, send } = await workingStore()
+
+  send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => graces().length === 1)
+  expect(store.getState().statuses.s1?.state).toBe("working")
+  send(frame(STATUS_EVENT, status("s1", "working")))
+  await until(() => graces()[0]!.cancelled === true)
+
+  expect(store.getState().statuses.s1?.state).toBe("working")
+  expect(store.getState().unseenSessions).toEqual({})
+})
+
+test("a session that rests past the grace reads as what it last said, and is marked done once", async () => {
+  const { store, graces, send } = await workingStore()
+
+  send(frame(STATUS_EVENT, status("s1", "idle")))
+  send(frame(STATUS_EVENT, status("s1", "done")))
+  await settled()
+  expect(graces()).toHaveLength(1)
+  expect(store.getState().statuses.s1?.state).toBe("working")
+  graces()[0]!.run()
+
+  expect(store.getState().statuses.s1?.state).toBe("done")
+  expect(store.getState().unseenSessions).toEqual({ s1: true })
+})
+
+test.each([
+  ["waits for an approval", status("s1", { blocked: "permission" })],
+  ["failed", status("s1", "error")],
+  ["closed", status("s1", null, null)],
+])("a working session that %s says so at once", async (_, told) => {
+  const { store, graces, send } = await workingStore()
+
+  send(frame(STATUS_EVENT, told))
+  await until(() => store.getState().statuses.s1?.state !== "working")
+
+  expect(graces()).toEqual([])
+})
+
+test("a snapshot during a hold replaces it, and the hold's end changes nothing", async () => {
+  const { store, graces, send } = await workingStore()
+  send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => graces().length === 1)
+
+  send(frame(SNAPSHOT_EVENT, [status("s2", "working")]))
+  await until(() => graces()[0]!.cancelled === true)
+  graces()[0]!.run()
+
+  expect(store.getState().statuses).toEqual({ s2: status("s2", "working") })
+  expect(store.getState().unseenSessions).toEqual({})
 })

@@ -202,7 +202,7 @@ function RowCount({
 }) {
   if (count === 0) return null
   return (
-    <span className="flex shrink-0 items-center gap-0.5 tabular-nums" title={words(count)} data-testid={testId}>
+    <span className="flex shrink-0 items-center gap-0.5 tabular-nums" data-testid={testId}>
       <Icon aria-hidden />
       <span aria-hidden>{count}</span>
       <span className="sr-only">{words(count)}</span>
@@ -348,7 +348,6 @@ export function SessionRow({ session }: { session: ListedSession }) {
           archive()
         }
       }}
-      title={title}
       data-testid="session-row"
       data-session-id={session.id}
       data-held={held}

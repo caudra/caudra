@@ -164,6 +164,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await pickProject()
   await expect(row(first)).toBeVisible()
   await expect(row(first).getByTestId("session-snippet")).toHaveText(IMAGE_PROMPT)
+  await expect(page.locator('[data-section="working"]')).toHaveCount(0)
   const card = page.getByTestId("rail-card")
   if (!phone) {
     await row(first).hover()

@@ -1052,6 +1052,7 @@ impl EventPump {
             // events or drain are handled below is known here.
             for run in started.into_iter().chain(source.waiting()) {
                 locked(&pending).announced_run = Some(run.run_id);
+                outbound.run_started(run.run_id);
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
                 }
@@ -1094,6 +1095,7 @@ impl EventPump {
                         }
                     }
                     outbound.boundary(&sid, &snapshot);
+                    outbound.runs_ended_before(snapshot.first_run_id);
                     first_run_id = snapshot.first_run_id;
                     locked(&pending)
                         .turns
@@ -1530,6 +1532,7 @@ impl EventPump {
                 } if updates.notices => translate::retry_notice(attempt, message, delay_ms),
                 AgentEvent::Done { reason, .. } => {
                     reply = None;
+                    outbound.runs_ended_before(run_id.saturating_add(1));
                     if let Some(id) = compaction.take() {
                         let status = translate::compaction_outcome(&reason);
                         turn.update(
@@ -1558,6 +1561,7 @@ impl EventPump {
                 }
                 AgentEvent::Error { message } => {
                     reply = None;
+                    outbound.runs_ended_before(run_id.saturating_add(1));
                     if let Some(id) = compaction.take() {
                         let failed = translate::compaction_update(
                             &id,
@@ -5110,6 +5114,40 @@ mod tests {
             let answered = out_rx.recv_async().await.unwrap().message();
             assert_eq!(answered["id"], PROMPT_ID);
             assert_eq!(answered["result"]["stopReason"], END_TURN);
+        });
+    }
+
+    /// A run the agent started on its own, such as one reporting a finished
+    /// background task, opens no turn, and the session works until it ends.
+    #[test_case(done(DoneReason::EndTurn) ; "ends")]
+    #[test_case(AgentEvent::Error { message: TITLE.into() } ; "fails")]
+    fn a_run_the_agent_started_on_its_own_keeps_the_session_working(end: AgentEvent) {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (run_tx, runs) = flume::unbounded();
+            let (outbound, _frames) = Outbound::channel();
+            let (told_tx, told) = flume::unbounded();
+            outbound.report_activity(
+                &SessionId::from(String::new()),
+                Arc::new(move |change| {
+                    if let ActivityChange::Doing(activity) = change {
+                        let _ = told_tx.send(activity.state);
+                    }
+                }),
+            );
+            test_pump(events, outbound).with_runs(runs).spawn();
+
+            run_tx.send(started_run(AUTOMATIC_RUN, true)).unwrap();
+            event_tx.send(run_envelope(end, AUTOMATIC_RUN)).unwrap();
+
+            let mut states = Vec::new();
+            for _ in 0..3 {
+                states.push(told.recv_async().await.unwrap());
+            }
+            assert_eq!(
+                states,
+                [PaneState::Idle, PaneState::Working, PaneState::Idle]
+            );
         });
     }
 
