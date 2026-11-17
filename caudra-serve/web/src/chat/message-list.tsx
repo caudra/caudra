@@ -3,11 +3,12 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
 import { useDensity } from "@/chat/density"
-import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
+import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 import { inCapturedWindow } from "@/chat/following-window"
 import { NearRoot } from "@/chat/near"
 import { itemsOf } from "@/chat/reducer"
+import { ConversationRunning } from "@/chat/streaming"
 import { rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
 import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
@@ -24,7 +25,6 @@ const DRAW_DISTANCE_PX = 400
 const MAX_REMEMBERED_SESSIONS = 50
 /** How far a finger moves toward earlier rows before the reader has let go of the end. */
 const TOUCH_SLOP_PX = 4
-const SCROLL_INPUT_MS = 250
 /** More rows than one view shows. The list draws every row from a held
  * prompt on and keeps them drawn, so a prompt with more after it is not held. */
 const HELD_ROWS_MAX = 64
@@ -299,7 +299,7 @@ export const MessageList = memo(function MessageList({
   const unseen = unseenLabel(state)
   const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <TranscriptContext value={transcript}><MediaProvider key={sessionId} media={media} sessionId={sessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
+    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} media={media} sessionId={sessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
       <div
         ref={root}
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"
@@ -442,6 +442,6 @@ export const MessageList = memo(function MessageList({
           </Button>
         )}
       </div>
-    </NearRoot></FollowOutput></MediaProvider></TranscriptContext>
+    </NearRoot></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
   )
 })

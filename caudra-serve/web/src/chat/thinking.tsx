@@ -38,6 +38,7 @@ export function Thinking({ item }: { item: MessageItem }) {
     if (!live) setExpanded(false)
   }, [live])
   const foldable = live || body !== ""
+  const time = live ? <Clock since={since.current} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
   const line = (
     <>
       {foldable ? <ChevronRightIcon className="tool-chevron" aria-hidden /> : <span className="tool-chevron" />}
@@ -46,7 +47,7 @@ export function Thinking({ item }: { item: MessageItem }) {
       </span>
       <BrainIcon className="tool-icon" aria-hidden />
       <span className="thought-title">{header}</span>
-      {live ? <Clock since={since.current} className="thought-time" /> : item.durationMs !== undefined && <span className="thought-time">· {formatElapsed(item.durationMs)}</span>}
+      {time && <span className="thought-time">· {time}</span>}
     </>
   )
   return (

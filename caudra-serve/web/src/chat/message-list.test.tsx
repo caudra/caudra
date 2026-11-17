@@ -8,6 +8,7 @@ import { ChatPane } from "@/chat/chat-pane"
 import { setDensity, type Density } from "@/chat/density"
 import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "@/chat/message-list"
+import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
 import { TODO_TOOL } from "@/chat/todos/model"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
 import { ALL_ABANDONED } from "@/chat/tools/summary"
@@ -245,6 +246,18 @@ describe("what a change to the transcript draws again", () => {
 
     expect(notice?.textContent).toContain(TURN_ERROR)
     expect(notice?.closest('[role="alert"]')).toBeNull()
+  })
+
+  test("a thought in the session's running turn says it is thinking, past a notice, until the turn ends", () => {
+    const started: ChatEvent[] = [{ type: "turn-started", promptId: "p1" }, says({ sessionUpdate: "agent_thought_chunk", messageId: "t1:thought:0", content: { type: "text", text: "Weighing it" } })]
+    const { store, container } = shown(reduce(working(), started))
+    const title = () => container.querySelector(".thought-title")?.textContent
+
+    publish(store, [{ type: "notice", text: TURN_ERROR }])
+    expect(title()).toBe(THINKING_LABEL)
+
+    publish(store, [{ type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }])
+    expect(title()).toBe(THOUGHT_LABEL)
   })
 
   test("a new row draws the list once, and commits no row that was already there but the one whose footer it took", () => {
