@@ -3673,6 +3673,7 @@ mod tests {
             external: false,
             automation: None,
             assignment: None,
+            sender_machine: None,
         };
         let mut live = chat();
         live.show_reminders = show_reminders;

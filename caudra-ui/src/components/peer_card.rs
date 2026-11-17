@@ -56,6 +56,7 @@ const RESULT_LABEL: &str = "Result: ";
 const FROM_LABEL: &str = "From ";
 const REPLY_TARGET_LABEL: &str = "Reply target: ";
 const WORK_LABEL: &str = "Work: ";
+pub(crate) const ON_MACHINE: &str = " on ";
 
 pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Line<'static>>, bool) {
     let theme = theme::current();
@@ -247,6 +248,12 @@ pub(crate) fn delivery(
         heading.push(Span::styled(
             format!(" {}", literal(address, false)),
             theme.tool_path,
+        ));
+    }
+    if let Some(machine) = &origin.sender_machine {
+        heading.push(Span::styled(
+            format!("{ON_MACHINE}{}", literal(machine, false)),
+            theme.tool_dim,
         ));
     }
     heading.push(Span::styled(
@@ -522,10 +529,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, GROUPS_LABEL, NAME_LABEL, NO_MESSAGES,
-        NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER, QUEUED_LABEL, QUEUED_MEANING, REPLY_TARGET_LABEL,
-        RESULT_LABEL, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL,
-        delivery, render,
+        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, FROM_LABEL, GROUPS_LABEL, NAME_LABEL,
+        NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER, ON_MACHINE, QUEUED_LABEL,
+        QUEUED_MEANING, REPLY_TARGET_LABEL, RESULT_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL,
+        TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::theme;
@@ -554,6 +561,7 @@ mod tests {
     const RESULT: &str = "Fixed the flaky linker step.";
     const ATTEMPT: u32 = 2;
     const MAX_ATTEMPTS: u32 = 3;
+    const MACHINE: &str = "build-box";
 
     fn stored(topic: Option<&str>, text: &str) -> StoredPeerMessage {
         StoredPeerMessage {
@@ -1222,6 +1230,7 @@ mod tests {
             external: false,
             automation: None,
             assignment: None,
+            sender_machine: None,
         }
     }
 
@@ -1264,6 +1273,26 @@ mod tests {
             Some(handle) => assert_eq!(drawn.matches(&handle_address(handle)).count(), 1),
             None => assert_eq!(drawn.contains(TARGET), !external, "{drawn}"),
         }
+    }
+
+    #[test_case(None; "sender_on_this_machine")]
+    #[test_case(Some(MACHINE); "sender_on_another_machine")]
+    fn delivered_messages_name_only_another_machine(machine: Option<&str>) {
+        let origin = PeerMessageOrigin {
+            sender_machine: machine.map(str::to_owned),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        let shown = machine
+            .map(|machine| format!("{ON_MACHINE}{machine}"))
+            .unwrap_or_default();
+        assert_eq!(
+            drawn.lines().next().unwrap(),
+            format!(
+                "{FROM_LABEL}{NAME} {TARGET}{shown}{SEPARATOR}{}",
+                PeerAudience::Direct
+            )
+        );
     }
 
     #[test_case(PeerAudience::Direct, "direct"; "direct")]
@@ -1322,6 +1351,7 @@ mod tests {
             sender_name: HOSTILE.into(),
             sender_handle: Some(HOSTILE.into()),
             reply_target: HOSTILE.into(),
+            sender_machine: Some(HOSTILE.into()),
             assignment: Some(PeerAssignment {
                 group: HOSTILE.into(),
                 work: HOSTILE.into(),

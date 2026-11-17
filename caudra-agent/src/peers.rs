@@ -473,6 +473,8 @@ pub struct HeldMessage {
 pub struct HeldMessageSummary {
     pub message_id: String,
     pub sender_name: String,
+    /// The label of the sender's machine when it is not this one.
+    pub sender_machine: Option<String>,
     /// Empty for a script, which nothing can reply to.
     pub reply_target: String,
     /// Sent by a script outside every session; its mode means nothing.
@@ -752,6 +754,7 @@ impl InboxItem {
         Some(HeldMessageSummary {
             message_id: self.origin.message_id.clone(),
             sender_name: self.delivery.sender.name.clone(),
+            sender_machine: self.origin.sender_machine.clone(),
             reply_target: self.origin.reply_target.clone(),
             external: self.origin.external,
             workspace: self.delivery.sender.canonical_cwd.clone(),
@@ -858,6 +861,7 @@ impl Naming {
         delivery: &Delivery,
         reply_to: Option<String>,
         assignment: Option<PeerAssignment>,
+        sender_machine: Option<String>,
     ) -> PeerMessageOrigin {
         let reply_target = match &delivery.sender.handle {
             Some(handle) => handle_address(handle),
@@ -873,6 +877,7 @@ impl Naming {
             external: delivery.sender.external,
             automation: delivery.sender.automation.clone(),
             assignment,
+            sender_machine,
         }
     }
 }
@@ -3655,6 +3660,15 @@ impl SessionState {
         })
     }
 
+    /// The label of `sender`'s machine when it is not this one.
+    fn sender_machine(&self, sender: &Sender) -> Option<String> {
+        sender
+            .node
+            .as_ref()
+            .filter(|_| !self.same_node(sender))
+            .map(|node| node.label.clone())
+    }
+
     fn has_waiting(&self) -> bool {
         self.inbox.iter().any(InboxItem::is_waiting) || self.work.offered()
     }
@@ -3807,7 +3821,12 @@ impl SessionInner {
         released: bool,
     ) -> Result<Option<SendReceipt>, String> {
         let naming = state.naming(&delivery)?;
-        let origin = naming.origin(&delivery, reply_to, None);
+        let origin = naming.origin(
+            &delivery,
+            reply_to,
+            None,
+            state.sender_machine(&delivery.sender),
+        );
         let bytes = encoded
             + serde_json::to_vec(&Message::peer_observation(
                 delivery.text.clone(),
@@ -8565,6 +8584,33 @@ mod tests {
         assert_eq!(receipt.status, status);
         let held: Vec<_> = session.held().into_iter().map(|held| held.reason).collect();
         assert_eq!(held, Vec::from_iter(reason.map(str::to_owned)));
+    }
+
+    #[test_case(None, None; "unattested_local_sender")]
+    #[test_case(Some(LOOPBACK_NODE), None; "sender_on_this_machine")]
+    #[test_case(Some(REMOTE_NODE), Some(REMOTE_NODE); "sender_on_another_machine")]
+    fn only_a_sender_on_another_machine_names_its_machine(
+        node: Option<&str>,
+        machine: Option<&str>,
+    ) {
+        let sent = |session: &PeerSession| {
+            let mut incoming = delivery(session);
+            incoming.sender.node = node.map(|id| SenderNode {
+                id: id.into(),
+                label: id.into(),
+            });
+            incoming
+        };
+        let (_directory, _host, accepting) = fixture(InboundPolicy::Accept);
+        let origin = receive_and_commit(&accepting, sent(&accepting));
+        assert_eq!(origin.sender_machine.as_deref(), machine);
+        let (_directory, _host, holding) = fixture(InboundPolicy::Hold);
+        holding
+            .0
+            .receive(sent(&holding), Instant::now(), wall_ms())
+            .unwrap();
+        let held = holding.inbox_snapshot().unwrap().messages;
+        assert_eq!(held[0].sender_machine.as_deref(), machine);
     }
 
     /// How the scripted hub answers one send.

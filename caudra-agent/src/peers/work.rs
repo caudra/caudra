@@ -631,6 +631,7 @@ impl PeerSession {
                 attempt: item.attempts,
                 max_attempts: item.max_attempts,
             }),
+            state.sender_machine(&delivery.sender),
         );
         state.bind_names(naming);
         state.work.owned = Some(OwnedWork {

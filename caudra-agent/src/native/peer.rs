@@ -40,6 +40,8 @@ wire_struct!(
     WireHeldMessage from HeldMessageSummary {
     message_id: String,
     sender_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_machine: Option<String>,
     reply_target: String,
     external: bool,
     workspace: Option<PathBuf>,

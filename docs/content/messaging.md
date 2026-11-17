@@ -26,7 +26,7 @@ Messages travel through a hub, the `caudra serve` that a process links to. Start
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 
-The hub names the machine each message comes from by the keys of its link, never by what the sender claims. Under the `auto` inbound policy, a message from another machine waits for your approval. See [inbound policy and trust](/docs/permissions/#cross-session-messages).
+The hub names the machine each message comes from by the keys of its link, never by what the sender claims. The transcript, the peer manager, and the model show that machine's name for a message from another machine. Under the `auto` inbound policy, a message from another machine waits for your approval. See [inbound policy and trust](/docs/permissions/#cross-session-messages).
 
 A message to a [messaging name](#messaging-names) whose session is not linked right now waits at the hub, which delivers it once the session links again. The sender gets `queued`. The hub keeps such messages for 7 days, at most 1,000 for one name and 10,000 in total, in its `caudra.db`. A name belongs to the first machine that used it, so a session on another machine cannot take it over. A message to a word target, a topic, or a broadcast needs a live recipient.
 

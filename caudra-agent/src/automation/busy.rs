@@ -263,6 +263,7 @@ mod tests {
             external: false,
             automation: None,
             assignment: None,
+            sender_machine: None,
         }
     }
 

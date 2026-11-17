@@ -1031,15 +1031,15 @@ mod tests {
 
     use caudra_config::InboundPolicy;
     use caudra_providers::PeerAudience;
-    use caudra_storage::id::SessionId;
+    use caudra_storage::id::{AgentId, SessionId};
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
     use test_case::test_case;
 
     use super::{
-        HELLO_FIRST, HUB_FULL, HUB_RATE_LIMITED, MAIL_RETENTION, MAX_AGENT_MAIL, MailConnection,
-        MailRouter, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, QUEUED_AT_HUB,
-        RouterOptions,
+        HELLO_FIRST, HUB_FULL, HUB_RATE_LIMITED, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_HUB_MAIL,
+        MailConnection, MailRouter, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail,
+        QUEUED_AT_HUB, QueuedMail, RouterOptions,
     };
     use crate::peers::mail::{MailError, MailFrame, SenderNode};
     use crate::peers::{
@@ -1350,6 +1350,40 @@ mod tests {
         }
         let first = delivery(&sender.route);
         sender.send(&handle_address(ALIAS), first);
+        assert_eq!(reason(&sender.sent()), (STATUS_REFUSED, Some(HUB_FULL)));
+    }
+
+    #[test]
+    fn the_queue_refuses_mail_past_the_hubs_cap() {
+        let hub = Hub::new(Timeout::Never, usize::MAX);
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let others = AgentId::generate();
+        let mut state = lock(&hub.router.0.state);
+        let store = &mut state.store;
+        for id in 1..MAX_HUB_MAIL as i64 {
+            let mail = NewMail {
+                agent: others,
+                sender_route: sender.route.target(),
+                message_id: token().unwrap(),
+                delivery: String::new(),
+                created_ms: wall_ms(),
+                expires_ms: u64::MAX,
+            };
+            store.queue.insert(
+                id,
+                QueuedMail {
+                    id,
+                    mail,
+                    attempts: 0,
+                },
+            );
+        }
+        store.next_id = store.queue.len() as i64;
+        drop(state);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
         assert_eq!(reason(&sender.sent()), (STATUS_REFUSED, Some(HUB_FULL)));
     }
 

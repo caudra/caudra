@@ -32,6 +32,7 @@ use crate::components::document_view::{DocumentMouse, DocumentView, MAX_ROWS, Pa
 use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
+use crate::components::peer_card::ON_MACHINE;
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
 use crate::pointer;
 use crate::repaint::Cadence;
@@ -79,6 +80,7 @@ const SELECT_HELD: &str = "Select a held message, then press Enter to review it.
 const PEER_GONE: &str = "This exact peer target is unavailable in the latest discovery snapshot. Select another peer explicitly.";
 const ALIAS_SCOPE: &str = "This exact alias belongs to this session's current live registration. It is not a globally shareable address.";
 const NAME_LABEL: &str = "Name: ";
+const SENDER_LABEL: &str = "Sender: ";
 const EXACT_TARGET_LABEL: &str = "Exact target: ";
 const NAME_IN_USE: &str = " was in use at launch; resuming while it is free reclaims it";
 const AUDIENCE_LABEL: &str = "Audience: ";
@@ -3152,6 +3154,8 @@ fn held_sender(held: &HeldMessageSummary) -> String {
     let name = literal(&held.sender_name, false);
     if held.external {
         format!("{name} ({PEER_SCRIPT_SENDER})")
+    } else if let Some(machine) = &held.sender_machine {
+        format!("{name}{ON_MACHINE}{}", literal(machine, false))
     } else {
         name
     }
@@ -3171,7 +3175,7 @@ fn held_identity(held: &HeldMessageSummary) -> String {
         )
     };
     format!(
-        "Sender: {}\nExact reply target: {reply_target}\n{AUDIENCE_LABEL}{}\nWorkspace: {}\nMode: {mode}\nMessage: {}",
+        "{SENDER_LABEL}{}\nExact reply target: {reply_target}\n{AUDIENCE_LABEL}{}\nWorkspace: {}\nMode: {mode}\nMessage: {}",
         held_sender(held),
         literal(&held.audience.to_string(), false),
         held.workspace.as_ref().map_or_else(
@@ -3306,11 +3310,12 @@ mod tests {
         NAME_LABEL, NO_LONGER_HELD, NO_MATCHES, NO_NAME, NO_PEERS, NO_REPLY_TARGET,
         NO_TOPIC_HISTORY, NO_TOPICS, NOT_LOADED, NOT_RECEIVING, OLDER_HINT, ON, POLICY_SAVED, Pane,
         PanelFocus, PeerManager, PeerManagerAction, PeerView, QUEUED, RECEIVING, REJECTED,
-        RETRY_HINT, Reader, ReviewPanel, SEPARATOR, STALE_REVIEW, START_HINT, SUBSCRIBE_LABEL,
-        SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL, TOPICS_SCOPE,
-        UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key, handle_address, literal,
-        message_block, paint_literal, painted_rows, policy_rank,
+        RETRY_HINT, Reader, ReviewPanel, SENDER_LABEL, SEPARATOR, STALE_REVIEW, START_HINT,
+        SUBSCRIBE_LABEL, SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL, TOPICS_SCOPE,
+        UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key, handle_address,
+        held_identity, literal, message_block, paint_literal, painted_rows, policy_rank,
     };
+    use crate::components::peer_card::ON_MACHINE;
     use crate::components::{Overlay, buffer_text};
     use crate::repaint::Cadence;
 
@@ -3327,6 +3332,7 @@ mod tests {
     const TITLE: &str = "Same readable title";
     const WORKSPACE: &str = "/workspace/one";
     const HOLD_REASON: &str = "Local approval required";
+    const MACHINE: &str = "build-box";
     const BLOCKED_REASON: &str = "Receiver is blocked; local input must resume it";
     const FAILURE: &str = "Discovery is unavailable";
     const BODY: &str =
@@ -3525,6 +3531,7 @@ mod tests {
         HeldMessageSummary {
             message_id: id.to_owned(),
             sender_name: TITLE.to_owned(),
+            sender_machine: None,
             reply_target: FIRST_TARGET.to_owned(),
             external: false,
             workspace: Some(PathBuf::from(WORKSPACE)),
@@ -4254,6 +4261,28 @@ mod tests {
         let audience = audience.to_string();
         assert!(manager.entries()[0].2.starts_with(&audience));
         assert!(draw(&mut manager, WIDE, HEIGHT).contains(&format!("{AUDIENCE_LABEL}{audience}")));
+    }
+
+    #[test_case(None; "sender_on_this_machine")]
+    #[test_case(Some(MACHINE); "sender_on_another_machine")]
+    fn held_messages_name_only_another_machine(machine: Option<&str>) {
+        let summary = HeldMessageSummary {
+            sender_machine: machine.map(str::to_owned),
+            ..held(FIRST_MESSAGE)
+        };
+        let mut manager = manager(PeerView::Held);
+        manager.update_inbox(snapshot(vec![summary.clone()]));
+        let sender = format!(
+            "{TITLE}{}",
+            machine
+                .map(|machine| format!("{ON_MACHINE}{machine}"))
+                .unwrap_or_default()
+        );
+        assert_eq!(manager.entries()[0].1, sender);
+        assert_eq!(
+            held_identity(&summary).lines().next(),
+            Some(format!("{SENDER_LABEL}{sender}").as_str())
+        );
     }
 
     #[test]

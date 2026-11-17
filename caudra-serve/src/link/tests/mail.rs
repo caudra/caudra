@@ -27,7 +27,7 @@ use tokio::time;
 
 use super::headless::{parts, state_dir};
 use super::relay::{Process, ended, refusal};
-use super::{HUB_LABEL, Rig, WAIT, eventually, link_hub};
+use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, eventually, link_hub};
 use crate::link::LinkHub;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
@@ -48,6 +48,7 @@ const NEVER_LISTED: &str = "the hub never listed the recipient";
 const STILL_LISTED: &str = "the hub still lists the unlinked recipient";
 const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
 const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
+const NEVER_QUEUED: &str = "the recipient queued no message to claim";
 
 fn mail_policy(services: &[LinkService]) -> Policy {
     Policy {
@@ -252,10 +253,36 @@ fn held_reasons(session: &PeerSession) -> Vec<String> {
 }
 
 fn routing_mail(host: Option<PeerHost>) -> Rig {
-    Rig::around(TestServer::start_with_access(Access {
+    Rig::around(TestServer::start_with_access(messaging(host)))
+}
+
+fn messaging(host: Option<PeerHost>) -> Access {
+    Access {
         messaging: Some(Messaging { host }),
         ..Access::default()
-    }))
+    }
+}
+
+/// The machine a held message says its sender is on, if another.
+fn held_machines(session: &PeerSession) -> Vec<Option<String>> {
+    session
+        .inbox_snapshot()
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|held| held.sender_machine)
+        .collect()
+}
+
+/// The machine the message `session` claims next says its sender is on, if another.
+fn claimed_machine(session: &PeerSession) -> Option<String> {
+    let claim = session.claim().expect(NEVER_QUEUED);
+    let machine = claim.messages()[0]
+        .peer_event
+        .as_ref()
+        .and_then(|origin| origin.sender_machine.clone());
+    claim.commit();
+    machine
 }
 
 #[test]
@@ -287,6 +314,50 @@ fn the_servers_own_sessions_take_mail_from_linked_machines() {
 
     assert_eq!(receipt.status, STATUS_HELD);
     assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+    let label = rig.node(&sender.id).unwrap()[LABEL_FIELD]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(held_machines(&to), [Some(label)]);
+}
+
+#[test]
+fn a_process_sharing_the_servers_state_mails_the_servers_sessions_as_this_machine() {
+    let peers = private_dir();
+    let cwd = peers.path().canonicalize().unwrap();
+    let own = PeerHost::unlinked_in(cwd.clone(), Arc::default()).unwrap();
+    let rig = Rig::around(TestServer::start_claimed_with_access(messaging(Some(
+        own.clone(),
+    ))));
+    let process_peers = private_dir();
+    let process_host =
+        PeerHost::unlinked_in(process_peers.path().canonicalize().unwrap(), Arc::default())
+            .unwrap();
+    let store = LinkStore::open(rig.hub.state_dir.persistent_path()).unwrap();
+    let id = node_id(store.identity().public());
+    let _linked = LinkedProcess::tui(
+        store,
+        NodeParts {
+            peer_host: Some(process_host.clone()),
+            ..parts(&rig.hub.state_dir, &cwd, LinkService::ALL.into(), true)
+        },
+    )
+    .unwrap();
+    rig.until_online(&id, true);
+    let on_server = register(&own, &cwd, None);
+    let in_process = register(&process_host, &cwd, None);
+    let to_server = listed(&in_process, on_server.session_id()).target;
+    let to_process = listed(&on_server, in_process.session_id()).target;
+
+    let sent = block_on(in_process.send(&to_server, TEXT, None, REQUEST)).unwrap();
+    let answered = block_on(on_server.send(&to_process, TEXT, None, REQUEST)).unwrap();
+
+    assert_eq!(
+        [sent.status.as_str(), answered.status.as_str()],
+        [STATUS_QUEUED; 2]
+    );
+    assert_eq!(claimed_machine(&on_server), None);
+    assert_eq!(claimed_machine(&in_process), None);
 }
 
 #[test]

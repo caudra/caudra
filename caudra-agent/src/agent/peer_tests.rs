@@ -176,6 +176,7 @@ mod peer_tests {
                 external: false,
                 automation: None,
                 assignment: None,
+                sender_machine: None,
             }
         }
 

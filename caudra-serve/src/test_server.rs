@@ -378,8 +378,14 @@ impl TestServer {
     /// it also listens on the state's socket.
     #[cfg(unix)]
     pub(crate) fn start_claimed() -> Self {
+        Self::start_claimed_with_access(Access::default())
+    }
+
+    /// [`Self::start_claimed`] answering as `access` says.
+    #[cfg(unix)]
+    pub(crate) fn start_claimed_with_access(access: Access) -> Self {
         let (state, state_dir) = fresh_state();
-        Self::claimed(state, state_dir)
+        Self::claimed(state, state_dir, access)
     }
 
     /// [`Self::start_claimed`] in a private state directory whose parent
@@ -392,18 +398,18 @@ impl TestServer {
         let root = parent.path().canonicalize().unwrap().join(STATE_NAMESPACE);
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, Permissions::from_mode(PRIVATE_MODE)).unwrap();
-        Self::claimed(parent, StateDir::from_path(root))
+        Self::claimed(parent, StateDir::from_path(root), Access::default())
     }
 
     #[cfg(unix)]
-    fn claimed(state: TempDir, state_dir: StateDir) -> Self {
+    fn claimed(state: TempDir, state_dir: StateDir, access: Access) -> Self {
         let Claim::Won(instance) = Instance::claim(&state_dir, CLAIM_BUDGET).unwrap() else {
             panic!("{CLAIMED_ALREADY}");
         };
         let server = instance
             .serve(
                 SocketAddr::new(LOOPBACK, 0),
-                Access::default(),
+                access,
                 echo(),
                 projects_of(&state_dir),
                 no_status(),

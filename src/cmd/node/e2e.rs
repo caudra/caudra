@@ -4,6 +4,7 @@
 //! does. Each test runs in a child copy of this binary whose directories are
 //! fresh, because a session's store resolves from the process's own.
 
+mod messaging;
 mod tui;
 mod tui_stack;
 
@@ -453,6 +454,11 @@ struct Hub {
 
 impl Hub {
     fn start(state: &StateDir, port: u16) -> Self {
+        Self::serving(state, port, Access::default())
+    }
+
+    /// [`Self::start`] answering as `access` says.
+    fn serving(state: &StateDir, port: u16, access: Access) -> Self {
         let Claim::Won(instance) = Instance::claim(state, CLAIM_BUDGET).unwrap() else {
             panic!("another server holds the hub's state");
         };
@@ -465,7 +471,7 @@ impl Hub {
         let server = instance
             .serve(
                 SocketAddr::from((LOOPBACK, port)),
-                Access::default(),
+                access,
                 host,
                 projects,
                 StatusFeed::new(Arc::new(HubTerminals::of(state))),
