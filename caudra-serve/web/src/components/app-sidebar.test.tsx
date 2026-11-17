@@ -11,6 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
+import { ROW_CARD_DELAY_MS } from "@/sessions/session-row"
 import { ALL_PROJECTS } from "@/projects/project-tree"
 import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "@/projects/scope-picker"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
@@ -53,6 +54,7 @@ const RAIL_SESSION = '[data-testid="rail-session"]'
 const RAIL_SUBAGENTS = '[data-testid="rail-subagents"]'
 const RAIL_SHELLS = '[data-testid="rail-shells"]'
 const RAIL_CARD = '[data-testid="rail-card"]'
+const SIDEBAR_CONTENT = '[data-sidebar="content"]'
 const LISTED_SUBAGENTS = 2
 const BUSY_SUBAGENTS = MAX_BADGE + 3
 const BUSY_SHELLS = 2
@@ -350,6 +352,43 @@ test("focusing a marker opens its card, and Escape closes it", async () => {
     expect(opened).toContain(asks.name)
     expect(document.querySelector(RAIL_CARD)).toBeNull()
     expect(document.activeElement).toBe(marker)
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test("one row's card shows at a time, and scrolling, leaving the list or the window closes it", async () => {
+  const other: ListedSession = { id: "s2", cwd: APP, title: null, name: "write the notes" }
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED, other]) })
+  const container = mountSidebar(store)
+  await settle()
+  const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  const list = container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!.parentElement!
+  const cards = () => [...document.querySelectorAll(RAIL_CARD)].map((card) => card.textContent)
+  jest.useFakeTimers()
+  try {
+    const hover = (id: string) =>
+      act(() => {
+        row(id).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+        jest.advanceTimersByTime(ROW_CARD_DELAY_MS)
+      })
+
+    hover(LISTED.id)
+    expect(cards()).toEqual([expect.stringContaining(LISTED.name)])
+    hover(other.id)
+    expect(cards()).toEqual([expect.stringContaining(other.name)])
+
+    act(() => list.querySelector(SIDEBAR_CONTENT)!.dispatchEvent(new Event("scroll")))
+    expect(cards()).toEqual([])
+
+    hover(LISTED.id)
+    act(() => list.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: document.body })))
+    expect(cards()).toEqual([])
+
+    hover(LISTED.id)
+    act(() => window.dispatchEvent(new Event("blur")))
+    expect(cards()).toEqual([])
   } finally {
     jest.useRealTimers()
   }

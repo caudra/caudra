@@ -30,6 +30,7 @@ import { endDrag, startSessionDrag } from "@/center/dnd"
 import { modelsOf } from "@/chat/machine/selectors"
 import { Button } from "@/components/ui/button"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
+import { useHoverCard } from "@/hooks/use-hover-cards"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import type { ModelCatalog } from "@/composer/catalog"
 import { useCoarsePointer, useTouchTargets } from "@/hooks/use-mobile"
@@ -64,7 +65,7 @@ import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionMenu = lazy(() => import("@/sessions/session-actions"))
 /** How long a pointer rests on a row before its card opens. */
-const ROW_CARD_DELAY_MS = 600
+export const ROW_CARD_DELAY_MS = 600
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
 const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
@@ -281,7 +282,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
-  const [card, setCard] = useState(false)
+  const [card, setCard] = useHoverCard(session.id)
   const dismissed = useRef(false)
   const dismissCard = () => {
     dismissed.current = true
@@ -431,7 +432,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       >
         {content}
       </HoverCardTrigger>
-      <HoverCardContent side="right" align="start" className="w-72 data-closed:animate-none">
+      <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
         <RailCard session={session} pill={pill} />
       </HoverCardContent>
     </HoverCard>

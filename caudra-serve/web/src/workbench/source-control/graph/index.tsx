@@ -5,6 +5,7 @@ import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIc
 import { CommitCardLine } from "@/board/named-cards"
 import { Button } from "@/components/ui/button"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import { useHoverCards } from "@/hooks/use-hover-cards"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "../../model"
@@ -20,7 +21,7 @@ import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
 import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, shownNote, type LaneLines } from "./row"
+import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, Lanes, ShallowNotice, shownNote, type LaneLines } from "./row"
 import { useGraphSource } from "./graph-source"
 import { useGraphRequests } from "./requests"
 import { useBranchSessions } from "./session-marks"
@@ -66,7 +67,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const [closed, setClosed] = useState<Record<string, ReadonlySet<string>>>({})
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
-  const [card, setCard] = useState<string | null>(null)
+  const { cards, list } = useHoverCards()
   const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
@@ -139,12 +140,6 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   })
 
   const toggleFolder = (changeset: string, path: string) => setClosed(previous => ({ ...previous, [changeset]: toggled(previous[changeset] ?? new Set(), path) }))
-  useEffect(() => {
-    const close = () => setCard(null)
-    window.addEventListener("blur", close)
-    return () => window.removeEventListener("blur", close)
-  }, [])
-  const cardFor = (id: string) => (open: boolean) => setCard(current => open ? id : current === id ? null : current)
   const goToCurrent = () => {
     const index = lines.findIndex(line => line.kind === "commit" && line.item.commit?.id === graph.head)
     if (index < 0) return
@@ -167,9 +162,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
     <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon /></Action>
     <FileViewAction tree={tree} setTree={setTree} />
   </>}>
-    <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" onScroll={() => setCard(null)}
-      onPointerLeave={event => { if (!inHoverCard(event.relatedTarget)) setCard(null) }}
-      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && !inHoverCard(event.relatedTarget)) setCard(null) }}>
+    <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" {...list}>
       {graph.error && <p role="alert" className="wb-error">{graph.error}</p>}
       {graph.loading && graph.items.length === 0 && <p className="wb-empty">Loading history…</p>}
       {!graph.loading && !graph.error && graph.items.length === 0 && <p className="wb-empty">No commits yet.</p>}
@@ -179,7 +172,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
           return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
-              card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
+              card={!!line.item.commit && cards.card === line.item.commit.id} setCard={line.item.commit ? cards.cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
               actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states}
               cards={line.item.commit && <CommitCardLine client={client} tree={worktree} commit={line.item.commit.id} />} />

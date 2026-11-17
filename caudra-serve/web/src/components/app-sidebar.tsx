@@ -6,6 +6,7 @@ import { Brand } from "@/components/brand"
 import { Button } from "@/components/ui/button"
 import { SettingsMenu } from "@/components/settings-menu"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
+import { HoverCardsContext, useHoverCards } from "@/hooks/use-hover-cards"
 import {
   Sidebar,
   SidebarContent,
@@ -54,6 +55,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const { open, isMobile, setOpenMobile } = useSidebar()
   const railed = !open && !isMobile
   const tip = railed ? "right" : "bottom"
+  const hover = useHoverCards()
   useListedSessions()
   return (
     <Sidebar {...props}>
@@ -82,12 +84,14 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           </div>
         )}
       </SidebarHeader>
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        <SidebarContent className={cn(railed && "invisible")}>
-          <SessionList />
-        </SidebarContent>
-        {railed && <SessionRail />}
-      </div>
+      <HoverCardsContext.Provider value={hover.cards}>
+        <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
+          <SidebarContent className={cn(railed && "invisible")}>
+            <SessionList />
+          </SidebarContent>
+          {railed && <SessionRail />}
+        </div>
+      </HoverCardsContext.Provider>
       <SidebarFooter className={railed ? "items-center px-0 py-1" : "border-t p-0"}>
         <SettingsMenu iconOnly={railed} />
       </SidebarFooter>

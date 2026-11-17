@@ -1,8 +1,9 @@
 import { cn } from "cn"
-import { useRef, useState } from "react"
+import { useRef } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
+import { useHoverCard } from "@/hooks/use-hover-cards"
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
@@ -43,7 +44,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
   const label = markerLabel(useSessionLabel(session), pill, subagents, shells)
-  const [card, setCard] = useState(false)
+  const [card, setCard] = useHoverCard(session.id)
   const marker = useRef<HTMLButtonElement>(null)
   useRevealedWhileActive(marker, active)
   return (
@@ -87,7 +88,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
             </span>
           </SidebarMenuButton>
         </HoverCardTrigger>
-        <HoverCardContent side="right" align="start" className="w-72 data-closed:animate-none">
+        <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
           <RailCard session={session} pill={pill} />
         </HoverCardContent>
       </HoverCard>
