@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,20 +12,23 @@ use caudra_agent::peers::{
     HELD_REMOTE, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD, SendReceipt,
 };
 use caudra_config::config_file::CONFIG_VERSION;
-use caudra_config::{InboundPolicy, global_config_path};
-use caudra_serve::{Access, HeadlessNode, LinkStore, Messaging, NodeLabel, pair_hub};
+use caudra_config::{InboundPolicy, LinkConfig, global_config_path};
+use caudra_serve::{Access, HeadlessNode, LinkStore, Messaging, NOT_THE_HUB, NodeLabel, pair_hub};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
 use clap::Parser;
 use isahc::http::Method;
+use serde_json::Value;
 
 use super::{
     ANY_PORT, HUB_LABEL, Hub, ID_FIELD, INVITATIONS_PATH, MODEL_SPEC, NODE_NAME, NODES_PATH,
     eventually, isolated, node_parts, private_dir,
 };
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
 use crate::cmd::acp;
+use crate::cmd::message::on_machine;
+use crate::cmd::message::tokens::SHOWN_ONCE;
 use crate::setup;
 use crate::startup::Startup;
 
@@ -36,6 +40,15 @@ const TEXT: &str = "the nightly build failed";
 const REQUEST: &str = "nightly-failure";
 const NO_MESSAGING: &str = "the node started no messaging host";
 const NEVER_LISTED: &str = "the hub never listed the other machine's session";
+const NOT_A_MESSAGE_COMMAND: &str = "expected a message command";
+const TOPIC: &str = "ci.failures";
+const GROUP: &str = "build-fixes";
+const SENDER_LABEL: &str = "nightly-ci";
+const TEXT_FIELD: &str = "text";
+const SENDER_FIELD: &str = "sender";
+const NAME_FIELD: &str = "name";
+const SECRET_FIELD: &str = "secret";
+const TOKEN_FIELD: &str = "token";
 
 fn register(host: &PeerHost, cwd: &Path) -> PeerSession {
     host.register(PeerDescriptor {
@@ -72,6 +85,136 @@ fn held(session: &PeerSession) -> Vec<(String, Option<String>)> {
         .into_iter()
         .map(|held| (held.reason, held.sender_machine))
         .collect()
+}
+
+fn messaging_on() -> Access {
+    Access {
+        messaging: Some(Messaging {
+            host: None,
+            config: Default::default(),
+        }),
+        ..Access::default()
+    }
+}
+
+/// Runs `caudra message ARGS` on the machine whose state is `state`, answering
+/// its exit code, stdout, and stderr.
+fn message(state: &StateDir, link: &LinkConfig, args: &[&str]) -> (ExitCode, String, String) {
+    let cli = Cli::try_parse_from(["caudra", "message"].iter().chain(args)).unwrap();
+    let Some(Command::Message { action }) = cli.command else {
+        panic!("{NOT_A_MESSAGE_COMMAND}");
+    };
+    let (mut out, mut warnings) = (Vec::new(), Vec::new());
+    let code = on_machine(state, link, action, &mut out, &mut warnings).unwrap();
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(warnings).unwrap(),
+    )
+}
+
+fn json_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn caudra_message_commands_reach_the_paired_hub_over_a_link_of_their_own() {
+    isolated(|| {
+        let hub_state_root = private_dir();
+        let hub_state = StateDir::from_path(hub_state_root.path().canonicalize().unwrap());
+        let hub = Hub::serving(&hub_state, ANY_PORT, messaging_on());
+        let node_root = private_dir();
+        let node_state = StateDir::from_path(node_root.path().canonicalize().unwrap());
+        let invitation = hub.json(Method::POST, INVITATIONS_PATH, None);
+        pair_hub(
+            &LinkStore::open(node_state.persistent_path()).unwrap(),
+            invitation["urls"][0].as_str().unwrap(),
+            Some(HUB_LABEL),
+        )
+        .unwrap();
+        let link = LinkConfig::default();
+
+        let (published, receipt, _) = message(
+            &node_state,
+            &link,
+            &["publish", "--topic", TOPIC, "--from", SENDER_LABEL, TEXT],
+        );
+        let (created, _, _) = message(
+            &node_state,
+            &link,
+            &["group", "create", GROUP, "--topic", TOPIC, "--json"],
+        );
+        let (_, logged, _) = message(&node_state, &link, &["log", "--topic", TOPIC, "--json"]);
+        let (_, work, _) = message(&node_state, &link, &["work", "list", "--json"]);
+
+        assert_eq!(published, ExitCode::SUCCESS, "{receipt}");
+        assert_eq!(created, ExitCode::SUCCESS);
+        let entries = json_lines(&logged);
+        assert_eq!(entries.len(), 1, "{logged}");
+        assert_eq!(entries[0][TEXT_FIELD], TEXT);
+        assert_eq!(entries[0][SENDER_FIELD][NAME_FIELD], SENDER_LABEL);
+        assert_eq!(work, "");
+    });
+}
+
+#[test]
+fn caudra_message_tokens_show_a_secret_once_on_the_hub_of_this_machine() {
+    isolated(|| {
+        let state_root = private_dir();
+        let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
+        let _hub = Hub::serving(&state, ANY_PORT, messaging_on());
+        let link = LinkConfig::default();
+
+        let (_, created, warned) = message(
+            &state,
+            &link,
+            &[
+                "tokens",
+                "create",
+                "--label",
+                SENDER_LABEL,
+                "--topic",
+                TOPIC,
+                "--json",
+            ],
+        );
+        let (_, listed, _) = message(&state, &link, &["tokens", "list", "--json"]);
+        let (_, shown, _) = message(&state, &link, &["tokens", "list"]);
+
+        let created = &json_lines(&created)[0];
+        let secret = created[SECRET_FIELD].as_str().unwrap();
+        assert!(!secret.is_empty());
+        assert!(warned.contains(SHOWN_ONCE), "{warned}");
+        let tokens = json_lines(&listed);
+        assert_eq!(tokens.len(), 1, "{listed}");
+        assert_eq!(tokens[0][ID_FIELD], created[TOKEN_FIELD][ID_FIELD]);
+        for listing in [&listed, &shown] {
+            assert!(!listing.contains(secret), "{listing}");
+        }
+    });
+}
+
+#[test]
+fn caudra_message_tokens_need_the_server_of_this_machine() {
+    let state_root = private_dir();
+    let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
+    let cli = Cli::try_parse_from(["caudra", "message", "tokens", "list"]).unwrap();
+    let Some(Command::Message { action }) = cli.command else {
+        panic!("{NOT_A_MESSAGE_COMMAND}");
+    };
+
+    let refused = on_machine(
+        &state,
+        &LinkConfig::default(),
+        action,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+
+    assert_eq!(refused.to_string(), NOT_THE_HUB);
 }
 
 #[test]

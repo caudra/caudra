@@ -60,6 +60,7 @@ const WORK_ASSIGNMENT_FOOTER: &str = "</work-assignment>";
 pub const PEER_SESSION_SENDER: &str = "session";
 pub const PEER_SCRIPT_SENDER: &str = "script";
 pub const PEER_AUTOMATION_SENDER: &str = "automation";
+pub const PEER_WEBHOOK_SENDER: &str = "webhook";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageMediaType {
@@ -784,6 +785,10 @@ pub struct PeerMessageOrigin {
     /// nothing can reply to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    /// Posted through a hub ingress token, by a webhook rather than a script
+    /// on a paired machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ingress: bool,
     /// The automation that sent the message on its session's behalf.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<String>,
@@ -2009,6 +2014,7 @@ mod tests {
             reply_target: PEER_ATTACK.into(),
             reply_to: Some(PEER_ATTACK.into()),
             external: false,
+            ingress: false,
             automation: Some(PEER_ATTACK.into()),
             assignment: None,
             sender_machine: Some(PEER_ATTACK.into()),

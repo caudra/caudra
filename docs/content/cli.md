@@ -55,6 +55,8 @@ caudra message send --to @ci-watcher < report.txt
 caudra message log --topic 'ci.*' --limit 50 --json
 ```
 
+Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this machine's mail. That is the `caudra serve` running on this machine, unless `[link] mail_hub` names a paired hub. Otherwise the command opens a link of its own to the paired hub that `mail_hub` names, or to the only paired hub. Without a hub, it fails with `Messaging needs a running hub`. With several paired hubs, no local server, and no `mail_hub`, it fails and names the key to set.
+
 `publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given with or without its `@`. The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
 
 | Flag | Description |
@@ -62,7 +64,7 @@ caudra message log --topic 'ci.*' --limit 50 --json
 | `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender |
 | `--json` | Print the receipt as one JSON object |
 
-Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, an unknown name, or a history that cannot record the message.
+Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, or a history that cannot record the message.
 
 `log` prints recorded messages oldest first, the newest 20 by default:
 
@@ -74,7 +76,7 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients` |
 
-The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. JSON output leaves out session ids. `caudra message` uses this machine's persistent storage, so it rejects `--ephemeral` and remote Workcell selectors.
+The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral` and remote Workcell selectors.
 
 A topic publication that feeds [consumer groups](/docs/messaging/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
 
@@ -110,6 +112,38 @@ caudra message work retry bright-calm-river
 | `--json` | One JSON object per group or work item, without session ids |
 
 A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed`, or `cancelled`. `work retry` warns on stderr when the item already ran, because its earlier attempts may have had effects. A refused change, such as deleting a group with unfinished work, exits 1 with the reason.
+
+### Ingress tokens from the shell
+
+`caudra message tokens` manages the ingress tokens that let a webhook post messages to the hub. Tokens live on the hub, so these commands need `caudra serve` running on this machine with messaging on. On a machine without one, they fail and say to run the command on the hub's machine:
+
+```bash
+caudra message tokens create --label home-assistant --to @house-agent --topic 'home.*'
+caudra message tokens list
+caudra message tokens change mtk_01m74j70wseejvse8rx38arjz7 --policy accept
+caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
+```
+
+| Command | Action |
+|---|---|
+| `tokens list` | Show every token with its label, policy, scopes, limits, and last use. It never shows a secret |
+| `tokens create --label <LABEL>` | Create a token and print its secret once |
+| `tokens change <ID>` | Change the label, scopes, policy, or limits given. `--to` or `--topic` replaces every scope |
+| `tokens revoke <ID>` | Refuse the token's requests from then on. Messages it already sent stay queued |
+
+| Flag | Description |
+|------|-------------|
+| `--label <LABEL>` | The sender name recipients see for the token's messages |
+| `--to <NAME>` | A messaging name the token may send to. Repeat for more |
+| `--topic <PATTERN>` | A topic pattern the token may publish to. Repeat for more |
+| `--policy <hold\|accept>` | `hold`, the default, holds every message for review. `accept` lets each recipient's inbound policy decide |
+| `--rate <N>` | Requests a minute, 60 by default |
+| `--daily-messages <N>` | Messages a day, 1,000 by default |
+| `--daily-bytes <BYTES>` | Message bytes a day, 32 MiB by default |
+| `--signed` | With `create`, also require an HMAC signature on each request, made with a signing key printed once |
+| `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
+
+`create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
 
 ## Flags by run path
 

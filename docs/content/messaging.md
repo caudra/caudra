@@ -3,7 +3,7 @@ title: "Cross-session messaging"
 description: "Let live sessions on your machines, and scripts, message each other through your hub (experimental)."
 ---
 
-Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI, an active one-shot `--print` run, `caudra node`, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and a script can send to the sessions on its own machine with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
+Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI, an active one-shot `--print` run, `caudra node`, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and a script can send to them with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 
@@ -125,7 +125,7 @@ make test 2>&1 | tail -n 50 | caudra message send --to ci-watcher
 caudra message log --topic 'ci.**' -n 5
 ```
 
-The command needs the same global experiment switch and runs on Linux and macOS. It reaches the live sessions of your user on this machine and opens no endpoint of its own. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
+The command needs the same global experiment switch and runs on Linux and macOS. It sends each command to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
 
 The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A script has no messaging name, mode, or reply target. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
 

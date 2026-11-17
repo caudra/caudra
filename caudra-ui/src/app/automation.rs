@@ -983,6 +983,7 @@ mod tests {
             reply_target: SENDER.into(),
             reply_to: None,
             external: false,
+            ingress: false,
             automation: None,
             assignment: None,
             sender_machine: None,

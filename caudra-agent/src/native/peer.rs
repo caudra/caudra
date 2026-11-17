@@ -45,7 +45,7 @@ wire_struct!(
     reply_target: String,
     external: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
+    ingress_token: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     external_hold: bool,
     workspace: Option<PathBuf>,

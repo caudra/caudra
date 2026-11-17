@@ -132,10 +132,11 @@ pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
     HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
-    LiveNodePolicy, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NODE_PAIR_LINE,
-    NODE_READY_LINE, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot,
-    ProcessLinkStatus, SHELL_HISTORY_LINE, grant_tui, hub_lines, hub_status, invite_node,
-    node_lines, pair_hub, remove_hub, revoke_node,
+    LiveNodePolicy, MAIL_OFF, MailHubError, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE,
+    NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_THE_HUB, NodeError, NodeLabel, NodeParts,
+    NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_mail_token,
+    create_mail_token, grant_tui, hub_lines, hub_status, invite_node, mail_command, mail_tokens,
+    node_lines, pair_hub, remove_hub, revoke_mail_token, revoke_node,
 };
 pub use projects::Projects;
 pub use removals::{Holders, HostClaim, IdleClose};

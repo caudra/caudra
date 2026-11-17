@@ -16,7 +16,7 @@ use caudra_agent::peers::{
     HELD_REMOTE, NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, STATUS_HELD,
     STATUS_QUEUED, handle_address,
 };
-use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
+use caudra_config::{InboundPolicy, LinkConfig, LinkService, MessagingConfig};
 use caudra_link::control::Policy;
 use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, LinkError, OpenHeader};
@@ -30,10 +30,10 @@ use tokio::time;
 use super::headless::{parts, state_dir};
 use super::relay::{Process, ended, refusal};
 use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, eventually, link_hub};
-use crate::link::LinkHub;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::registry::node_id;
+use crate::link::{LinkHub, mail_command};
 use crate::test_server::{TestServer, private_dir};
 use crate::{Access, Messaging};
 
@@ -436,6 +436,63 @@ fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
     );
     eventually(NEVER_DELIVERED, || !to.held().is_empty());
     assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+}
+
+fn log_of(topic: &str) -> MailCommand {
+    MailCommand::Log {
+        channel: LogChannel::Topics {
+            pattern: topic.to_owned(),
+        },
+        limit: 1,
+    }
+}
+
+#[test]
+fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
+    let rig = routing_mail(None);
+    let state = private_dir();
+    pair_hub(
+        &LinkStore::open(state.path()).unwrap(),
+        &rig.invite(),
+        Some(HUB_LABEL),
+    )
+    .unwrap();
+    let send = |command| mail_command(&state_dir(&state), &LinkConfig::default(), command);
+
+    let published = send(MailCommand::Publish {
+        from: CONTROLLER.to_owned(),
+        topic: ALIAS.to_owned(),
+        text: TEXT.to_owned(),
+    })
+    .unwrap();
+    let logged = send(log_of(ALIAS)).unwrap();
+
+    assert!(
+        matches!(published, CommandAnswer::Receipt { .. }),
+        "{published:?}"
+    );
+    let CommandAnswer::Log { entries } = logged else {
+        panic!("{NEVER_ANSWERED}: {logged:?}");
+    };
+    let texts: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.message.message.text.as_str())
+        .collect();
+    assert_eq!(texts, [TEXT]);
+}
+
+#[test]
+fn a_command_goes_to_the_server_of_this_machine_while_it_runs() {
+    let rig = Rig::around(TestServer::start_claimed_with_access(messaging(None)));
+
+    let answer = mail_command(&rig.hub.state_dir, &LinkConfig::default(), log_of(ALIAS)).unwrap();
+
+    assert_eq!(
+        answer,
+        CommandAnswer::Log {
+            entries: Vec::new()
+        }
+    );
 }
 
 #[test]

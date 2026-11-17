@@ -148,7 +148,7 @@
     {"type": "consumer_groups"}
   ],
   "WirePeerAnswer": [
-    {"type": "review", "review": {"summary": {"message_id": "msg-1", "sender_name": "Home Assistant", "sender_machine": "studio", "reply_target": "", "external": true, "token": "mtk_01m74j70wseejvse8rx38arjz7", "external_hold": true, "workspace": "/work/project", "mode": "build", "audience": {"kind": "topic", "topic": "ci.failures"}, "reason": "held by policy", "epoch": 3, "approval_blocker": null}, "text": "Please look at the failing build", "token": 7}},
+    {"type": "review", "review": {"summary": {"message_id": "msg-1", "sender_name": "Home Assistant", "sender_machine": "studio", "reply_target": "", "external": true, "ingress_token": "mtk_01m74j70wseejvse8rx38arjz7", "external_hold": true, "workspace": "/work/project", "mode": "build", "audience": {"kind": "topic", "topic": "ci.failures"}, "reason": "held by policy", "epoch": 3, "approval_blocker": null}, "text": "Please look at the failing build", "token": 7}},
     {"type": "history_version", "version": 12},
     {"type": "channels", "channels": [{"channel": {"type": "direct", "peer": "ses_01m74j70wpepgtc2za8j73va84"}, "name": "Review", "handle": "reviewer", "count": 4, "last_seq": 42, "last_ms": 36000000}]},
     {"type": "page", "page": {"channel": {"type": "topic", "topic": "ci.failures"}, "messages": [{"seq": 42, "audience": {"kind": "topic", "topic": "ci.failures"}, "sender_name": "CI", "sender_handle": "ci", "external": false, "own": false, "sent_ms": 36000000, "text": "build failed", "recipients": [{"name": "Fix the parser", "handle": "parser", "own": true, "status": "held", "reason": "held by policy"}]}], "before": 41}},

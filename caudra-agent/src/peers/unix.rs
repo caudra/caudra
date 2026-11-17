@@ -23,12 +23,15 @@ use sha2::{Digest, Sha256};
 use super::release::{TERMINAL_GONE, deadline_ms};
 use super::topics::validate_patterns;
 use super::work::valid_memberships;
+#[cfg(test)]
 use super::{
-    Delivery, HostInner, MAX_FRAME_BYTES, MAX_LABEL_BYTES, MAX_PATH_BYTES, MAX_SESSIONS,
-    NOT_LISTED, OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, RELEASE_LIMIT, RELEASE_TIMED_OUT,
-    RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseWhen, Request, Response, Route, STATUS_HELD,
-    STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
-    SendReceipt, valid_handle, valid_token,
+    Delivery, OLDER_RECIPIENT, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+    STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
+};
+use super::{
+    HostInner, MAX_FRAME_BYTES, MAX_LABEL_BYTES, MAX_PATH_BYTES, MAX_SESSIONS, NOT_LISTED,
+    PROTOCOL_VERSION, PeerInfo, RELEASE_LIMIT, RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS,
+    ReleaseFailure, ReleaseWhen, Request, Response, Route, valid_handle, valid_token,
 };
 
 const DIRECTORY_MODE: u32 = 0o700;
@@ -739,6 +742,7 @@ pub(super) fn listen(host: Weak<HostInner>, listener: Async<UnixListener>) -> sm
 
 /// Delivers to the host `delivery.target` names. `before_write` runs once
 /// connected, the last moment a sender can still withdraw the message.
+#[cfg(test)]
 pub(super) async fn deliver(
     directory: &Directory,
     delivery: Delivery,

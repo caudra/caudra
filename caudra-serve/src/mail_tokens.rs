@@ -128,6 +128,20 @@ impl From<IngressToken> for TokenView {
 }
 
 impl CreateToken {
+    /// A request for a token labelled `label` reaching `scopes`, held for
+    /// review, unsigned, with the default limits.
+    pub fn new(label: String, scopes: TokenScopes) -> Self {
+        Self {
+            label,
+            scopes,
+            policy: hold(),
+            rate_per_minute: default_rate(),
+            daily_messages: default_messages(),
+            daily_bytes: default_bytes(),
+            signed: false,
+        }
+    }
+
     fn validated(self) -> Result<NewIngressToken, MailError> {
         parse_label(&self.label).map_err(|_| MailError::bad(INVALID_TOKEN))?;
         if self.scopes.aliases.len() > MAX_SCOPES

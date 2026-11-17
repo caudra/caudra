@@ -33,7 +33,7 @@ const MAIL_OFF: &str = "cross-session messaging is off on this server";
 const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
 const MAIL_NOT_SERVED: &str = "the process does not list the mail service";
 const MAIL_OPEN_ALREADY: &str = "the link has a mail channel already";
-const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
+pub(super) const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
 pub(crate) const MAIL_HUB_AMBIGUOUS: &str = "This machine links to several hubs, so messaging needs `mail_hub` under [link] to name the one that holds its mail";
 pub(crate) const MAIL_HUB_UNKNOWN: &str =
     "`mail_hub` under [link] names no hub this machine links to, so messaging has no hub";
@@ -268,7 +268,10 @@ impl NodeMail {
 
 /// The hub of `hubs` that holds the mail, `None` for none at all, or why
 /// none fits.
-fn mail_hub<'a>(hubs: &'a [Hub], named: Option<&str>) -> Result<Option<&'a Hub>, &'static str> {
+pub(super) fn mail_hub<'a>(
+    hubs: &'a [Hub],
+    named: Option<&str>,
+) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
         return hubs
             .iter()

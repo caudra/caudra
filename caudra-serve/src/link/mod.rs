@@ -14,6 +14,7 @@ mod headless;
 mod linked;
 mod lists;
 mod mail;
+mod mail_client;
 mod moves;
 mod policy;
 mod registry;
@@ -86,6 +87,10 @@ pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
 use mail::HubRouter;
+pub use mail_client::{
+    MAIL_OFF, MailHubError, NO_SUCH_TOKEN, NOT_THE_HUB, change_mail_token, create_mail_token,
+    mail_command, mail_tokens, revoke_mail_token,
+};
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;

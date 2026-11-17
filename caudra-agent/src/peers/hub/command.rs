@@ -126,10 +126,22 @@ impl<S: MailStore> MailRouter<S> {
         topic: &str,
         text: &str,
     ) -> Result<PublishReceipt, String> {
-        let history = self.history()?;
         let audience = PeerAudience::Topic {
             topic: topic.to_owned(),
         };
+        self.fan_out_external(sender, audience, text).await
+    }
+
+    /// Sends `text` from `sender` to every listed session `audience`
+    /// reaches, up to the history's fan-out, and queues work for the
+    /// consumer groups a topic feeds.
+    async fn fan_out_external(
+        &self,
+        sender: &ExternalSender,
+        audience: PeerAudience,
+        text: &str,
+    ) -> Result<PublishReceipt, String> {
+        let history = self.history()?;
         check_publication(&audience, text)?;
         let groups = history
             .history
@@ -212,6 +224,11 @@ impl<S: MailStore> MailRouter<S> {
             },
             MailCommand::Publish { from, topic, text } => CommandAnswer::Receipt {
                 receipt: self.publish_external(&script(from), &topic, &text).await?,
+            },
+            MailCommand::Broadcast { from, text } => CommandAnswer::Receipt {
+                receipt: self
+                    .fan_out_external(&script(from), PeerAudience::Broadcast, &text)
+                    .await?,
             },
             MailCommand::Log { channel, limit } => CommandAnswer::Log {
                 entries: self.query(move |log| read_log(log, channel, limit)).await?,
@@ -386,7 +403,7 @@ fn external_delivery(
             external: true,
             automation: None,
             node: Some(sender.node.clone()),
-            token: sender.token.map(|token| token.to_string()),
+            ingress_token: sender.token.map(|token| token.to_string()),
             external_hold: sender.hold,
         },
         text: text.to_owned(),

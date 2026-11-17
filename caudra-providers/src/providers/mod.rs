@@ -293,6 +293,7 @@ pub(crate) mod test_support {
             reply_target: PEER_REPLY_TARGET.into(),
             reply_to: Some(PEER_REPLY_TO.into()),
             external: false,
+            ingress: false,
             automation: None,
             assignment: None,
             sender_machine: None,

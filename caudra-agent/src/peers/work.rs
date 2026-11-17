@@ -1086,7 +1086,7 @@ pub(crate) mod unix_tests {
         SkippedWork, TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, WorkTap,
         check_memberships,
     };
-    use crate::peers::script::tests::script;
+    use crate::peers::script::tests::{script, script_hub, script_publish};
     use crate::peers::tests::{Recorder, descriptor, directory, host, observe};
     use crate::peers::{
         PeerDescriptor, PeerHost, PeerSession, PolicyHold, PublishReceipt, SendFailure,
@@ -1487,11 +1487,8 @@ pub(crate) mod unix_tests {
             for session in [&publisher, &outsider, &worker] {
                 publish(session).await;
             }
-            let audience = PeerAudience::Topic {
-                topic: TOPIC.into(),
-            };
-            script(&directory, &MessagingConfig::default(), SCRIPT_LABEL)
-                .publish(audience, TEXT)
+            let hub = script_hub(directory.path(), &MessagingConfig::default());
+            script(&hub, script_publish(SCRIPT_LABEL, TOPIC, TEXT))
                 .await
                 .unwrap();
             let skipped = worker.skipped_work().await.unwrap();

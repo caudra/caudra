@@ -1,38 +1,40 @@
-//! `caudra message`: cross-session messages from scripts and CI jobs.
+//! `caudra message`: cross-session messages from scripts and CI jobs, sent as
+//! commands to the hub that holds this machine's mail.
 
-use std::collections::HashMap;
+pub(in crate::cmd) mod tokens;
+
 use std::env;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
 use std::process::ExitCode;
 
-use caudra_agent::peers::script::ScriptSender;
-use caudra_agent::peers::topics::pattern_matches;
+use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
 use caudra_agent::peers::{
-    MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, handle_address, history_retention, literal,
+    MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, handle_address, literal,
 };
-use caudra_config::MessagingConfig;
+use caudra_config::LinkConfig;
 use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
+use caudra_serve::mail_command;
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
-    DeliveryRecord, GroupChange, GroupPolicy, HistoryChannel, MessageLog, MessageSender,
-    StoredMessage, WorkAttempt, WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner,
-    WorkState,
+    DeliveryRecord, GroupChange, GroupPolicy, MessageSender, StoredMessage, WorkAttempt,
+    WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner, WorkState,
 };
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail, eyre};
+use color_eyre::eyre::{Context, Report, bail, eyre};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 
 use super::load_config;
-use crate::cli::{Cli, GroupAction, MessageAction, WorkAction, WorkTarget};
+use crate::cli::{Cli, GroupAction, MessageAction, MessageArgs, WorkAction, WorkTarget};
 
 const LOCAL_ONLY: &str = "cross-session messaging uses this machine's persistent storage; drop --ephemeral and any remote Workcell selector";
 const NEEDS_TEXT: &str = "pass the message text as an argument or pipe it on stdin";
 const TEXT_TOO_LONG: &str = "message text exceeds 32 KiB";
 const NOT_UTF8: &str = "message text on stdin is not UTF-8";
+const UNEXPECTED_ANSWER: &str =
+    "the messaging hub answered with something other than what was asked";
 const NEWLINE: &[u8] = b"\n";
 const CARRIAGE_RETURN: &[u8] = b"\r";
 const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -67,10 +69,44 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
         bail!(LOCAL_ONLY);
     }
     let cwd = env::current_dir().context("read the working directory")?;
-    let messaging = load_config(&PluginHost::disabled(), cli, &cwd, false)?
-        .agent
-        .messaging;
-    let (audience, name, message) = match action {
+    let link = load_config(&PluginHost::disabled(), cli, &cwd, false)?.link;
+    let state = StateDir::resolve().context("resolve data directory")?;
+    on_machine(
+        &state,
+        &link,
+        action,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    )
+}
+
+/// Runs `action` for the machine whose state is `state`: its ingress tokens
+/// on the hub its own server runs, and every other command on the hub that
+/// `link` chooses to hold its mail.
+pub(in crate::cmd) fn on_machine(
+    state: &StateDir,
+    link: &LinkConfig,
+    action: MessageAction,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Result<ExitCode> {
+    if let MessageAction::Tokens { action } = action {
+        tokens::run(state, action, out, warnings)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut hub = |command| mail_command(state, link, command).map_err(Report::new);
+    execute(&mut hub, action, out, warnings)
+}
+
+/// Runs `action` with the hub `ask` answers for, printing on `out` and
+/// warnings on `warnings`.
+fn execute(
+    ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
+    action: MessageAction,
+    out: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Result<ExitCode> {
+    let (message, command) = match action {
         MessageAction::Log {
             topic,
             broadcast,
@@ -78,38 +114,52 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
             limit,
             json,
         } => {
-            let filter = Filter {
-                topic,
-                broadcast,
-                with,
+            let channel = match (topic, with) {
+                (Some(pattern), _) => LogChannel::Topics { pattern },
+                (None, Some(handle)) => LogChannel::With { handle },
+                (None, None) if broadcast => LogChannel::Broadcast,
+                (None, None) => LogChannel::All,
             };
-            print_log(&messaging, filter, limit, json)?;
+            print_log(ask, channel, limit, json, out)?;
             return Ok(ExitCode::SUCCESS);
         }
         MessageAction::Group { action } => {
-            let now = wall_ms();
-            let mut log = open_log(&messaging, now)?;
-            manage_group(&mut log, action, now, &mut io::stdout().lock())?;
+            manage_group(ask, action, out)?;
             return Ok(ExitCode::SUCCESS);
         }
         MessageAction::Work { action } => {
-            let now = wall_ms();
-            let mut log = open_log(&messaging, now)?;
-            let mut out = io::stdout().lock();
-            manage_work(&mut log, action, now, &mut out, &mut io::stderr().lock())?;
+            manage_work(ask, action, out, warnings)?;
             return Ok(ExitCode::SUCCESS);
         }
-        MessageAction::Publish { topic, message } => (PeerAudience::Topic { topic }, None, message),
-        MessageAction::Broadcast { message } => (PeerAudience::Broadcast, None, message),
-        MessageAction::Send { to, message } => (PeerAudience::Direct, Some(to), message),
+        MessageAction::Tokens { .. } => unreachable!("tokens never reach a mail hub"),
+        MessageAction::Publish { topic, message } => {
+            let text = message_text(&message)?;
+            let command = MailCommand::Publish {
+                from: message.from.clone(),
+                topic,
+                text,
+            };
+            (message, command)
+        }
+        MessageAction::Broadcast { message } => {
+            let text = message_text(&message)?;
+            let command = MailCommand::Broadcast {
+                from: message.from.clone(),
+                text,
+            };
+            (message, command)
+        }
+        MessageAction::Send { to, message } => {
+            let text = message_text(&message)?;
+            let command = MailCommand::Send {
+                from: message.from.clone(),
+                to,
+                text,
+            };
+            (message, command)
+        }
     };
-    let text = match message.text {
-        Some(text) => text,
-        None if io::stdin().is_terminal() => return Err(eyre!(NEEDS_TEXT)),
-        None => read_text(io::stdin().lock())?,
-    };
-    let receipt = send(&messaging, &cwd, &message.from, audience, name, &text)?;
-    let mut out = io::stdout().lock();
+    let receipt = receipt(ask(command)?)?;
     if message.json {
         writeln!(out, "{}", serde_json::to_string(&receipt)?)?;
     } else {
@@ -122,22 +172,12 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     })
 }
 
-fn send(
-    messaging: &MessagingConfig,
-    cwd: &Path,
-    label: &str,
-    audience: PeerAudience,
-    name: Option<String>,
-    text: &str,
-) -> Result<PublishReceipt> {
-    let sender = ScriptSender::open(messaging, label, cwd).map_err(|error| eyre!(error))?;
-    smol::block_on(async {
-        match name {
-            Some(name) => sender.send(&name, text).await,
-            None => sender.publish(audience, text).await,
-        }
-    })
-    .map_err(|error| eyre!(error))
+fn message_text(message: &MessageArgs) -> Result<String> {
+    match &message.text {
+        Some(text) => Ok(text.clone()),
+        None if io::stdin().is_terminal() => Err(eyre!(NEEDS_TEXT)),
+        None => read_text(io::stdin().lock()),
+    }
 }
 
 /// Reads at most the body limit plus the line ending a pipe such as `echo`
@@ -155,6 +195,42 @@ fn read_text(reader: impl Read) -> Result<String> {
         bail!(TEXT_TOO_LONG);
     }
     String::from_utf8(body.to_vec()).map_err(|_| eyre!(NOT_UTF8))
+}
+
+/// The hub's refusal as the error it is, or [`UNEXPECTED_ANSWER`].
+fn unexpected(answer: CommandAnswer) -> Report {
+    match answer {
+        CommandAnswer::Refused { reason } => eyre!(reason),
+        _ => eyre!(UNEXPECTED_ANSWER),
+    }
+}
+
+fn receipt(answer: CommandAnswer) -> Result<PublishReceipt> {
+    match answer {
+        CommandAnswer::Receipt { receipt } => Ok(receipt),
+        answer => Err(unexpected(answer)),
+    }
+}
+
+fn group(answer: CommandAnswer) -> Result<WorkGroup> {
+    match answer {
+        CommandAnswer::Group { group } => Ok(group),
+        answer => Err(unexpected(answer)),
+    }
+}
+
+fn work_item(answer: CommandAnswer) -> Result<WorkItem> {
+    match answer {
+        CommandAnswer::WorkItem { item } => Ok(item),
+        answer => Err(unexpected(answer)),
+    }
+}
+
+fn work_detail(answer: CommandAnswer) -> Result<WorkDetail> {
+    match answer {
+        CommandAnswer::WorkDetail { detail } => Ok(detail),
+        answer => Err(unexpected(answer)),
+    }
 }
 
 /// A publication succeeds once recorded, even with no live recipient,
@@ -212,78 +288,41 @@ fn recipient_name(recipient: &RecipientReceipt) -> String {
     }
 }
 
-struct Filter {
-    topic: Option<String>,
-    broadcast: bool,
-    with: Option<String>,
-}
-
-fn wall_ms() -> u64 {
-    u64::try_from(Timestamp::now().as_millisecond()).unwrap_or_default()
-}
-
-fn open_log(messaging: &MessagingConfig, now_ms: u64) -> Result<MessageLog> {
-    let state = StateDir::resolve().context("resolve data directory")?;
-    Ok(MessageLog::open(
-        &state,
-        &history_retention(messaging),
-        now_ms,
-    )?)
-}
-
-fn print_log(messaging: &MessagingConfig, filter: Filter, limit: u32, json: bool) -> Result<()> {
-    let log = open_log(messaging, wall_ms())?;
-    let channel = match filter {
-        Filter {
-            topic: Some(pattern),
-            ..
-        } => HistoryChannel::Topics(
-            log.directory()?
-                .into_iter()
-                .map(|summary| summary.topic)
-                .filter(|topic| pattern_matches(&pattern, topic))
-                .collect(),
-        ),
-        Filter {
-            with: Some(name), ..
-        } => HistoryChannel::Named(name),
-        Filter {
-            broadcast: true, ..
-        } => HistoryChannel::Broadcast,
-        Filter { .. } => HistoryChannel::All,
+/// Prints the newest `limit` messages on `channel`, oldest first.
+fn print_log(
+    ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
+    channel: LogChannel,
+    limit: u32,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut entries = match ask(MailCommand::Log { channel, limit })? {
+        CommandAnswer::Log { entries } => entries,
+        answer => return Err(unexpected(answer)),
     };
-    let mut messages = log.history(&channel, None, limit as usize)?;
-    messages.reverse();
-    let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();
-    let mut deliveries: HashMap<i64, Vec<DeliveryRecord>> = HashMap::new();
-    for delivery in log.deliveries(&seqs)? {
-        deliveries.entry(delivery.seq).or_default().push(delivery);
-    }
-    let mut out = io::stdout().lock();
-    if messages.is_empty() && !json {
+    entries.reverse();
+    if entries.is_empty() && !json {
         writeln!(out, "{NO_MESSAGES}")?;
     }
-    for message in &messages {
-        let recipients = deliveries.remove(&message.seq).unwrap_or_default();
+    for entry in &entries {
         if json {
-            let entry = LogEntry::new(message, &recipients);
+            let entry = LogEntry::new(&entry.message, &entry.deliveries);
             writeln!(out, "{}", serde_json::to_string(&entry)?)?;
         } else {
-            write!(out, "{}", render_entry(message, &recipients))?;
+            write!(out, "{}", render_entry(&entry.message, &entry.deliveries))?;
         }
     }
     Ok(())
 }
 
 fn manage_group(
-    log: &mut MessageLog,
+    ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
     action: GroupAction,
-    now_ms: u64,
     out: &mut impl Write,
 ) -> Result<()> {
     match action {
         GroupAction::Create {
-            group,
+            group: name,
             topics,
             policy,
             json,
@@ -294,11 +333,18 @@ fn manage_group(
                 max_attempts: policy.attempts.unwrap_or(defaults.max_attempts),
                 max_backlog: policy.backlog.unwrap_or(defaults.max_backlog),
             };
-            let created = log.create_group(&group.name, &topics, &policy, now_ms)?;
+            let created = group(ask(MailCommand::CreateGroup {
+                name: name.name,
+                patterns: topics,
+                policy,
+            })?)?;
             write_group(out, &created, json)
         }
         GroupAction::List { json } => {
-            let groups = log.groups()?;
+            let groups = match ask(MailCommand::Groups)? {
+                CommandAnswer::Groups { groups } => groups,
+                answer => return Err(unexpected(answer)),
+            };
             if groups.is_empty() && !json {
                 writeln!(out, "{NO_GROUPS}")?;
             }
@@ -306,9 +352,12 @@ fn manage_group(
                 .iter()
                 .try_for_each(|group| write_group(out, group, json))
         }
-        GroupAction::Show { group, json } => write_group(out, &log.group(&group.name)?, json),
+        GroupAction::Show { group: name, json } => {
+            let shown = group(ask(MailCommand::Group { name: name.name })?)?;
+            write_group(out, &shown, json)
+        }
         GroupAction::Update {
-            group,
+            group: name,
             topics,
             policy,
             json,
@@ -320,44 +369,50 @@ fn manage_group(
                 max_backlog: policy.backlog,
                 paused: None,
             };
-            let changed = log.change_group(&group.name, &change, now_ms)?;
+            let changed = group(ask(MailCommand::ChangeGroup {
+                name: name.name,
+                change,
+            })?)?;
             write_group(out, &changed, json)
         }
-        GroupAction::Pause(group) => pause_group(log, &group.name, true, now_ms, out),
-        GroupAction::Resume(group) => pause_group(log, &group.name, false, now_ms, out),
-        GroupAction::Delete(group) => {
-            log.delete_group(&group.name)?;
+        GroupAction::Pause(name) => pause_group(ask, name.name, true, out),
+        GroupAction::Resume(name) => pause_group(ask, name.name, false, out),
+        GroupAction::Delete(name) => {
+            match ask(MailCommand::DeleteGroup {
+                name: name.name.clone(),
+            })? {
+                CommandAnswer::Deleted => {}
+                answer => return Err(unexpected(answer)),
+            }
             Ok(writeln!(
                 out,
                 "{DELETED_GROUP} {}",
-                literal(&group.name, false)
+                literal(&name.name, false)
             )?)
         }
     }
 }
 
 fn pause_group(
-    log: &mut MessageLog,
-    name: &str,
+    ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
+    name: String,
     paused: bool,
-    now_ms: u64,
     out: &mut impl Write,
 ) -> Result<()> {
     let change = GroupChange {
         paused: Some(paused),
         ..GroupChange::default()
     };
-    log.change_group(name, &change, now_ms)?;
+    let changed = group(ask(MailCommand::ChangeGroup { name, change })?)?;
     let done = if paused { PAUSED_GROUP } else { RESUMED_GROUP };
-    Ok(writeln!(out, "{done} {}", literal(name, false))?)
+    Ok(writeln!(out, "{done} {}", literal(&changed.name, false))?)
 }
 
 /// Runs a work command. Retrying an item that was attempted before warns on
 /// `warnings`, because the next member starts it over.
 fn manage_work(
-    log: &mut MessageLog,
+    ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
     action: WorkAction,
-    now_ms: u64,
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> Result<()> {
@@ -369,18 +424,19 @@ fn manage_work(
             before,
             json,
         } => {
-            if let Some(group) = &group {
-                log.group(group)?;
-            }
-            let before = before
-                .map(|name| log.work_item(&name).map(|item| item.id))
-                .transpose()?;
             let filter = WorkFilter {
                 group,
                 states: states.into_iter().map(WorkState::from).collect(),
                 ..WorkFilter::default()
             };
-            let items = log.work(&filter, before, limit as usize)?;
+            let items = match ask(MailCommand::Work {
+                filter,
+                before,
+                limit,
+            })? {
+                CommandAnswer::Work { items } => items,
+                answer => return Err(unexpected(answer)),
+            };
             if items.is_empty() && !json {
                 writeln!(out, "{NO_WORK}")?;
             }
@@ -389,7 +445,7 @@ fn manage_work(
                 .try_for_each(|item| write_work(out, item, json))
         }
         WorkAction::Show(WorkTarget { work, json }) => {
-            let detail = log.work_detail(&work)?;
+            let detail = work_detail(ask(MailCommand::WorkDetail { work })?)?;
             if json {
                 let entry = WorkDetailEntry::new(&detail);
                 writeln!(out, "{}", serde_json::to_string(&entry)?)?;
@@ -399,19 +455,23 @@ fn manage_work(
             Ok(())
         }
         WorkAction::Retry(WorkTarget { work, json }) => {
-            let attempted = !log.work_detail(&work)?.attempts.is_empty();
-            let item = log.retry_work(&work, now_ms)?;
+            let attempted = !work_detail(ask(MailCommand::WorkDetail { work: work.clone() })?)?
+                .attempts
+                .is_empty();
+            let item = work_item(ask(MailCommand::RetryWork { work })?)?;
             if attempted {
                 writeln!(warnings, "{RETRY_REPEATS}")?;
             }
             write_work(out, &item, json)
         }
         WorkAction::Pause(WorkTarget { work, json }) => {
-            write_work(out, &log.hold_work(&work, now_ms)?, json)
+            write_work(out, &work_item(ask(MailCommand::HoldWork { work })?)?, json)
         }
-        WorkAction::Cancel(WorkTarget { work, json }) => {
-            write_work(out, &log.cancel_work(&work, now_ms)?, json)
-        }
+        WorkAction::Cancel(WorkTarget { work, json }) => write_work(
+            out,
+            &work_item(ask(MailCommand::CancelWork { work })?)?,
+            json,
+        ),
     }
 }
 
@@ -845,10 +905,18 @@ fn local_time(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs::{self, Permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::ExitCode;
+
+    use caudra_agent::peers::hub::{HubHistory, MailRouter, MemoryMailStore, RouterOptions};
+    use caudra_agent::peers::mail::{CommandAnswer, MailCommand, SenderNode};
     use caudra_agent::peers::{
-        MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, history_retention,
+        MAX_BODY_BYTES, NO_HUB, PublishReceipt, RecipientReceipt, history_retention,
     };
-    use caudra_config::MessagingConfig;
+    use caudra_config::{LinkConfig, MessagingConfig};
     use caudra_providers::{PEER_SCRIPT_SENDER, PeerAudience};
     use caudra_storage::StateDir;
     use caudra_storage::messages::{
@@ -865,10 +933,10 @@ mod tests {
     use super::{
         ATTEMPT_LABEL, DELETED_GROUP, INDENT, LogEntry, NO_GROUPS, NO_WORK, NO_WORK_YET, NOT_UTF8,
         PATTERN_SEPARATOR, PAUSED, PAUSED_GROUP, QUEUED_WORK, REASON_LABEL, RESUMED_GROUP,
-        RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, manage_group, manage_work, read_text,
+        RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, execute, on_machine, read_text,
         render_entry, render_receipt, succeeded,
     };
-    use crate::cli::{Cli, Command, MessageAction};
+    use crate::cli::{Cli, Command};
 
     const TEXT: &str = "Nightly build 1042 failed";
     const HOSTILE: &str = "evil\u{1b}]0;forged\u{7}\u{202e}name";
@@ -899,37 +967,74 @@ mod tests {
     const WORK_NAME: &str = "steady-maple-wren";
     const WORKER_SESSION: &str = "0193a5f6-0000-7000-8000-000000000002";
     const WORKER_ROUTE: &str = "p1:host:worker:generation";
-    const NOT_A_GROUP_OR_WORK_COMMAND: &str = "expected a message group or work command";
+    const NOT_A_MESSAGE_COMMAND: &str = "expected a message command";
+    const HUB_NODE: &str = "hub";
+    /// Keeps the fixed message times above within the hub's history.
+    const KEPT_DAYS: u64 = 36_500;
+    #[cfg(unix)]
+    const OWNER_ONLY: u32 = 0o700;
 
-    fn history() -> (TempDir, MessageLog) {
-        let root = tempdir().unwrap();
-        let state = StateDir::from_path(root.path().to_path_buf());
-        let retention = history_retention(&MessagingConfig::default());
-        let log = MessageLog::open(&state, &retention, NOW_MS).unwrap();
-        (root, log)
+    /// A hub with a history of its own, which `log` writes to as its sessions would.
+    struct Fixture {
+        log: MessageLog,
+        hub: MailRouter<MemoryMailStore>,
+        _root: TempDir,
     }
 
-    /// Runs `caudra message ARGS` against `log`, returning stdout and stderr.
-    fn run(log: &mut MessageLog, args: &[&str]) -> Result<(String, String)> {
-        let cli = Cli::try_parse_from(["caudra", "message"].iter().chain(args)).unwrap();
-        let (mut out, mut warnings) = (Vec::new(), Vec::new());
-        match cli.command {
-            Some(Command::Message {
-                action: MessageAction::Group { action },
-            }) => manage_group(log, action, NOW_MS, &mut out)?,
-            Some(Command::Message {
-                action: MessageAction::Work { action },
-            }) => manage_work(log, action, NOW_MS, &mut out, &mut warnings)?,
-            _ => panic!("{NOT_A_GROUP_OR_WORK_COMMAND}"),
+    fn history() -> Fixture {
+        let root = tempdir().unwrap();
+        let state = StateDir::from_path(root.path().to_path_buf());
+        let messaging = MessagingConfig {
+            history_days: KEPT_DAYS,
+            ..MessagingConfig::default()
+        };
+        let log = MessageLog::open(&state, &history_retention(&messaging), NOW_MS).unwrap();
+        let hub = MailRouter::with_history(
+            MemoryMailStore::default(),
+            SenderNode {
+                id: HUB_NODE.into(),
+                label: HUB_NODE.into(),
+            },
+            RouterOptions::default(),
+            HubHistory::open(&state, &messaging).unwrap(),
+        );
+        Fixture {
+            log,
+            hub,
+            _root: root,
         }
+    }
+
+    /// Runs `caudra message ARGS` against `ask`, returning its exit code, stdout and stderr.
+    fn run_with(
+        ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
+        args: &[&str],
+    ) -> Result<(ExitCode, String, String)> {
+        let cli = Cli::try_parse_from(["caudra", "message"].iter().chain(args)).unwrap();
+        let Some(Command::Message { action }) = cli.command else {
+            panic!("{NOT_A_MESSAGE_COMMAND}");
+        };
+        let (mut out, mut warnings) = (Vec::new(), Vec::new());
+        let code = execute(ask, action, &mut out, &mut warnings)?;
         Ok((
+            code,
             String::from_utf8(out).unwrap(),
             String::from_utf8(warnings).unwrap(),
         ))
     }
 
-    fn create_group(log: &mut MessageLog) {
-        run(log, &["group", "create", GROUP, "--topic", TOPIC]).unwrap();
+    /// Runs `caudra message ARGS` against the fixture's hub, returning stdout and stderr.
+    fn run(fixture: &Fixture, args: &[&str]) -> Result<(String, String)> {
+        let mut ask = |command| {
+            Ok(smol::block_on(
+                fixture.hub.command(fixture.hub.hub().clone(), command),
+            ))
+        };
+        run_with(&mut ask, args).map(|(_, out, warnings)| (out, warnings))
+    }
+
+    fn create_group(fixture: &Fixture) {
+        run(fixture, &["group", "create", GROUP, "--topic", TOPIC]).unwrap();
     }
 
     fn json_lines(text: &str) -> Vec<Value> {
@@ -1177,15 +1282,18 @@ mod tests {
         "given_policy"
     )]
     fn created_groups_print_their_policy_as_json(flags: &[&str], policy: &GroupPolicy) {
-        let (_root, mut log) = history();
+        let fixture = history();
         let args: Vec<&str> = ["group", "create", GROUP, "--topic", TOPIC, "--json"]
             .iter()
             .chain(flags)
             .copied()
             .collect();
-        let (created, _) = run(&mut log, &args).unwrap();
+        let (created, _) = run(&fixture, &args).unwrap();
+        let mut created = json_lines(&created);
+        let created_ms = created[0]["created_ms"].take();
+        assert!(created_ms.is_u64(), "{created_ms}");
         assert_eq!(
-            json_lines(&created),
+            created,
             [json!({
                 "name": GROUP,
                 "patterns": [TOPIC],
@@ -1193,7 +1301,7 @@ mod tests {
                 "max_attempts": policy.max_attempts,
                 "max_backlog": policy.max_backlog,
                 "paused": false,
-                "created_ms": NOW_MS,
+                "created_ms": null,
                 "counts": {"pending": 0, "active": 0, "paused": 0, "completed": 0, "failed": 0, "cancelled": 0},
             })]
         );
@@ -1201,10 +1309,10 @@ mod tests {
 
     #[test]
     fn group_updates_change_only_the_given_fields() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
+        let fixture = history();
+        create_group(&fixture);
         let (attempts, _) = run(
-            &mut log,
+            &fixture,
             &["group", "update", GROUP, "--attempts", "5", "--json"],
         )
         .unwrap();
@@ -1221,7 +1329,7 @@ mod tests {
             DEPLOY_TOPIC,
             "--json",
         ];
-        let (topics, _) = run(&mut log, &args).unwrap();
+        let (topics, _) = run(&fixture, &args).unwrap();
         let group = &json_lines(&topics)[0];
         assert_eq!(group["patterns"], json!([EVERY_CI_TOPIC, DEPLOY_TOPIC]));
         assert_eq!(group["max_attempts"], 5);
@@ -1229,41 +1337,41 @@ mod tests {
 
     #[test]
     fn pausing_and_resuming_a_group_round_trips() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
+        let fixture = history();
+        create_group(&fixture);
         for (command, done, paused) in [
             ("pause", PAUSED_GROUP, true),
             ("resume", RESUMED_GROUP, false),
         ] {
-            let (out, _) = run(&mut log, &["group", command, GROUP]).unwrap();
+            let (out, _) = run(&fixture, &["group", command, GROUP]).unwrap();
             assert_eq!(out, format!("{done} {GROUP}\n"));
-            let (shown, _) = run(&mut log, &["group", "show", GROUP, "--json"]).unwrap();
+            let (shown, _) = run(&fixture, &["group", "show", GROUP, "--json"]).unwrap();
             assert_eq!(json_lines(&shown)[0]["paused"], paused);
         }
     }
 
     #[test]
     fn groups_with_unfinished_work_are_kept() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
-        let work = publish(&mut log, MESSAGE_NAME, TEXT);
-        let refused = run(&mut log, &["group", "delete", GROUP]).unwrap_err();
+        let mut fixture = history();
+        create_group(&fixture);
+        let work = publish(&mut fixture.log, MESSAGE_NAME, TEXT);
+        let refused = run(&fixture, &["group", "delete", GROUP]).unwrap_err();
         assert_eq!(
             refused.to_string(),
             WorkRefusal::GroupBusy(GROUP.into()).to_string()
         );
-        run(&mut log, &["work", "cancel", &work]).unwrap();
-        let (deleted, _) = run(&mut log, &["group", "delete", GROUP]).unwrap();
+        run(&fixture, &["work", "cancel", &work]).unwrap();
+        let (deleted, _) = run(&fixture, &["group", "delete", GROUP]).unwrap();
         assert_eq!(deleted, format!("{DELETED_GROUP} {GROUP}\n"));
-        let (listed, _) = run(&mut log, &["group", "list"]).unwrap();
+        let (listed, _) = run(&fixture, &["group", "list"]).unwrap();
         assert_eq!(listed, format!("{NO_GROUPS}\n"));
     }
 
     #[test]
     fn group_lines_count_only_the_work_present() {
-        let (_root, mut log) = history();
+        let mut fixture = history();
         run(
-            &mut log,
+            &fixture,
             &[
                 "group",
                 "create",
@@ -1275,7 +1383,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let (fresh, _) = run(&mut log, &["group", "show", GROUP]).unwrap();
+        let (fresh, _) = run(&fixture, &["group", "show", GROUP]).unwrap();
         assert!(
             fresh.contains(&[TOPIC, DEPLOY_TOPIC].join(PATTERN_SEPARATOR)),
             "{fresh}"
@@ -1284,11 +1392,11 @@ mod tests {
             fresh.lines().nth(1),
             Some(format!("{INDENT}{NO_WORK_YET}").as_str())
         );
-        let held = publish(&mut log, MESSAGE_NAME, TEXT);
-        publish(&mut log, SECOND_MESSAGE_NAME, TEXT);
-        run(&mut log, &["work", "pause", &held]).unwrap();
-        run(&mut log, &["group", "pause", GROUP]).unwrap();
-        let (listed, _) = run(&mut log, &["group", "list"]).unwrap();
+        let held = publish(&mut fixture.log, MESSAGE_NAME, TEXT);
+        publish(&mut fixture.log, SECOND_MESSAGE_NAME, TEXT);
+        run(&fixture, &["work", "pause", &held]).unwrap();
+        run(&fixture, &["group", "pause", GROUP]).unwrap();
+        let (listed, _) = run(&fixture, &["group", "list"]).unwrap();
         let lines: Vec<&str> = listed.lines().collect();
         assert!(
             lines[0].ends_with(&format!("{SEPARATOR}{PAUSED}")),
@@ -1306,33 +1414,33 @@ mod tests {
 
     #[test]
     fn work_list_filters_and_pages_back_by_name() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
+        let mut fixture = history();
+        create_group(&fixture);
         run(
-            &mut log,
+            &fixture,
             &["group", "create", OTHER_GROUP, "--topic", DEPLOY_TOPIC],
         )
         .unwrap();
         let queued = [MESSAGE_NAME, SECOND_MESSAGE_NAME, THIRD_MESSAGE_NAME]
-            .map(|id| publish(&mut log, id, TEXT));
+            .map(|id| publish(&mut fixture.log, id, TEXT));
         let names = |out: &str| -> Vec<String> {
             json_lines(out)
                 .iter()
                 .map(|item| item["name"].as_str().unwrap().to_owned())
                 .collect()
         };
-        let (newest, _) = run(&mut log, &["work", "list", "-n", "2", "--json"]).unwrap();
+        let (newest, _) = run(&fixture, &["work", "list", "-n", "2", "--json"]).unwrap();
         assert_eq!(names(&newest), [queued[2].clone(), queued[1].clone()]);
         let (older, _) = run(
-            &mut log,
+            &fixture,
             &["work", "list", "--before", &queued[1], "--json"],
         )
         .unwrap();
         assert_eq!(names(&older), [queued[0].clone()]);
-        run(&mut log, &["work", "pause", &queued[0]]).unwrap();
-        let (paused, _) = run(&mut log, &["work", "list", "--state", "paused", "--json"]).unwrap();
+        run(&fixture, &["work", "pause", &queued[0]]).unwrap();
+        let (paused, _) = run(&fixture, &["work", "list", "--state", "paused", "--json"]).unwrap();
         assert_eq!(names(&paused), [queued[0].clone()]);
-        let (other, _) = run(&mut log, &["work", "list", "--group", OTHER_GROUP]).unwrap();
+        let (other, _) = run(&fixture, &["work", "list", "--group", OTHER_GROUP]).unwrap();
         assert_eq!(other, format!("{NO_WORK}\n"));
     }
 
@@ -1341,26 +1449,26 @@ mod tests {
     #[test_case(&["work", "list", "--group", GROUP], &WorkRefusal::UnknownGroup(GROUP.into()); "group_filter")]
     #[test_case(&["group", "show", GROUP], &WorkRefusal::UnknownGroup(GROUP.into()); "group")]
     fn unknown_names_are_refused(args: &[&str], refusal: &WorkRefusal) {
-        let (_root, mut log) = history();
-        let error = run(&mut log, args).unwrap_err();
+        let fixture = history();
+        let error = run(&fixture, args).unwrap_err();
         assert_eq!(error.to_string(), refusal.to_string());
     }
 
     #[test]
     fn work_moves_through_pause_retry_and_cancel() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
-        let work = publish(&mut log, MESSAGE_NAME, TEXT);
+        let mut fixture = history();
+        create_group(&fixture);
+        let work = publish(&mut fixture.log, MESSAGE_NAME, TEXT);
         for (command, state) in [
             ("pause", WorkState::Paused),
             ("retry", WorkState::Pending),
             ("cancel", WorkState::Cancelled),
         ] {
-            let (out, warnings) = run(&mut log, &["work", command, &work, "--json"]).unwrap();
+            let (out, warnings) = run(&fixture, &["work", command, &work, "--json"]).unwrap();
             assert_eq!(json_lines(&out)[0]["state"], state.as_str());
             assert!(warnings.is_empty(), "{warnings}");
         }
-        let refused = run(&mut log, &["work", "pause", &work]).unwrap_err();
+        let refused = run(&fixture, &["work", "pause", &work]).unwrap_err();
         assert!(
             refused.to_string().contains(WorkState::Cancelled.as_str()),
             "{refused}"
@@ -1370,15 +1478,15 @@ mod tests {
     #[test_case(true; "after_an_attempt")]
     #[test_case(false; "never_attempted")]
     fn retrying_warns_only_after_an_earlier_attempt(attempted: bool) {
-        let (_root, mut log) = history();
-        create_group(&mut log);
-        let work = publish(&mut log, MESSAGE_NAME, TEXT);
+        let mut fixture = history();
+        create_group(&fixture);
+        let work = publish(&mut fixture.log, MESSAGE_NAME, TEXT);
         if attempted {
-            fail_once(&mut log, TITLE, None, REASON);
+            fail_once(&mut fixture.log, TITLE, None, REASON);
         } else {
-            run(&mut log, &["work", "pause", &work]).unwrap();
+            run(&fixture, &["work", "pause", &work]).unwrap();
         }
-        let (out, warnings) = run(&mut log, &["work", "retry", &work, "--json"]).unwrap();
+        let (out, warnings) = run(&fixture, &["work", "retry", &work, "--json"]).unwrap();
         assert_eq!(json_lines(&out)[0]["state"], WorkState::Pending.as_str());
         let expected = if attempted {
             format!("{RETRY_REPEATS}\n")
@@ -1390,10 +1498,10 @@ mod tests {
 
     #[test]
     fn json_work_leaves_out_sessions_ids_and_tokens() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
-        let work = publish(&mut log, MESSAGE_NAME, TEXT);
-        let assignment = fail_once(&mut log, TITLE, Some(HANDLE), REASON);
+        let mut fixture = history();
+        create_group(&fixture);
+        let work = publish(&mut fixture.log, MESSAGE_NAME, TEXT);
+        let assignment = fail_once(&mut fixture.log, TITLE, Some(HANDLE), REASON);
         let owner = json!({"name": TITLE, "handle": HANDLE});
         let mut expected = json!({
             "name": work,
@@ -1410,7 +1518,7 @@ mod tests {
             "created_ms": SENT_MS,
             "updated_ms": NOW_MS,
         });
-        let (listed, _) = run(&mut log, &["work", "list", "--json"]).unwrap();
+        let (listed, _) = run(&fixture, &["work", "list", "--json"]).unwrap();
         assert_eq!(json_lines(&listed), [expected.clone()]);
         expected["text"] = json!(TEXT);
         expected["attempt_history"] = json!([{
@@ -1421,7 +1529,7 @@ mod tests {
             "outcome": WorkState::Failed.as_str(),
             "detail": REASON,
         }]);
-        let (shown, _) = run(&mut log, &["work", "show", &work, "--json"]).unwrap();
+        let (shown, _) = run(&fixture, &["work", "show", &work, "--json"]).unwrap();
         assert_eq!(json_lines(&shown), [expected]);
         for private in [
             SESSION,
@@ -1436,12 +1544,12 @@ mod tests {
 
     #[test]
     fn work_lines_escape_untrusted_text() {
-        let (_root, mut log) = history();
-        create_group(&mut log);
-        let work = publish(&mut log, MESSAGE_NAME, HOSTILE_LINES);
-        fail_once(&mut log, HOSTILE, None, HOSTILE);
-        let (listed, _) = run(&mut log, &["work", "list"]).unwrap();
-        let (shown, _) = run(&mut log, &["work", "show", &work]).unwrap();
+        let mut fixture = history();
+        create_group(&fixture);
+        let work = publish(&mut fixture.log, MESSAGE_NAME, HOSTILE_LINES);
+        fail_once(&mut fixture.log, HOSTILE, None, HOSTILE);
+        let (listed, _) = run(&fixture, &["work", "list"]).unwrap();
+        let (shown, _) = run(&fixture, &["work", "show", &work]).unwrap();
         for text in [&listed, &shown] {
             assert!(!text.contains(['\u{1b}', '\u{7}', '\u{202e}']), "{text:?}");
             assert!(
@@ -1462,5 +1570,72 @@ mod tests {
             5,
             "{shown}"
         );
+    }
+
+    #[test_case(&["publish", "--topic", TOPIC], "topic", Some(TOPIC), ExitCode::SUCCESS; "publish")]
+    #[test_case(&["broadcast"], "broadcast", None, ExitCode::SUCCESS; "broadcast")]
+    #[test_case(&["send", "--to", HANDLE], "direct", None, ExitCode::FAILURE; "send_to_a_name_nobody_holds")]
+    fn a_message_sent_through_the_hub_reads_back_from_its_log(
+        command: &[&str],
+        kind: &str,
+        topic: Option<&str>,
+        exit: ExitCode,
+    ) {
+        let fixture = history();
+        let args: Vec<&str> = command
+            .iter()
+            .chain(&["--from", LABEL, "--json", TEXT])
+            .copied()
+            .collect();
+        let mut ask = |command| {
+            Ok(smol::block_on(
+                fixture.hub.command(fixture.hub.hub().clone(), command),
+            ))
+        };
+
+        let (code, sent, _) = run_with(&mut ask, &args).unwrap();
+        let (logged, _) = run(&fixture, &["log", "--json"]).unwrap();
+
+        assert_eq!(code, exit);
+        let receipt = &json_lines(&sent)[0];
+        let mut entries = json_lines(&logged);
+        assert_eq!(entries.len(), 1, "{logged}");
+        let entry = &mut entries[0];
+        for volatile in ["seq", "sent_ms", "recipients"] {
+            entry[volatile].take();
+        }
+        let mut expected = json!({
+            "seq": null,
+            "message_id": receipt["message_id"],
+            "sent_ms": null,
+            "kind": kind,
+            "sender": {"name": LABEL, "kind": PEER_SCRIPT_SENDER},
+            "text": TEXT,
+            "recipients": null,
+        });
+        if let Some(topic) = topic {
+            expected["topic"] = json!(topic);
+        }
+        assert_eq!(*entry, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_without_a_hub_says_how_to_get_one() {
+        let root = tempdir().unwrap();
+        fs::set_permissions(root.path(), Permissions::from_mode(OWNER_ONLY)).unwrap();
+        let state = StateDir::from_path(root.path().to_path_buf());
+        let link = LinkConfig::default();
+        let Some(Command::Message { action }) = Cli::try_parse_from(["caudra", "message", "log"])
+            .unwrap()
+            .command
+        else {
+            panic!("{NOT_A_MESSAGE_COMMAND}");
+        };
+
+        let refused =
+            on_machine(&state, &link, action, &mut Vec::new(), &mut Vec::new()).unwrap_err();
+
+        assert_eq!(refused.to_string(), NO_HUB);
     }
 }

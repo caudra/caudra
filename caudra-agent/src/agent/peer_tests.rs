@@ -174,6 +174,7 @@ mod peer_tests {
                 reply_target: self.reply_target.clone(),
                 reply_to,
                 external: false,
+                ingress: false,
                 automation: None,
                 assignment: None,
                 sender_machine: None,

@@ -27,6 +27,8 @@ use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
+use caudra_storage::id::MailTokenId;
+use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
@@ -52,6 +54,7 @@ const AUTOMATION_ARGS_UNREADABLE: &str = "cannot read the args file";
 const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
 const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
 const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
+const INVALID_TOKEN_ID: &str = "an ingress token id looks like mtk_01m74j70wseejvse8rx38arjz7";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -822,7 +825,7 @@ pub enum Command {
         #[command(subcommand)]
         action: PermissionAction,
     },
-    /// Publish, broadcast, send, and read cross-session messages, and manage consumer groups, from scripts
+    /// Publish, broadcast, send, and read cross-session messages, and manage consumer groups and ingress tokens, from scripts
     Message {
         #[command(subcommand)]
         action: MessageAction,
@@ -931,6 +934,112 @@ pub enum MessageAction {
         #[command(subcommand)]
         action: WorkAction,
     },
+    /// Manage the ingress tokens webhooks post messages to this machine's hub with
+    Tokens {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TokenAction {
+    /// List the hub's ingress tokens, without their secrets
+    List {
+        /// One JSON object per token
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an ingress token and print its secret, which is shown only this once
+    Create {
+        /// The sender name recipients see for the token's messages
+        #[arg(long, value_name = "LABEL", value_parser = parse_label, allow_hyphen_values = true)]
+        label: String,
+        #[command(flatten)]
+        scopes: TokenScopeArgs,
+        #[command(flatten)]
+        limits: TokenLimitArgs,
+        /// Also require an HMAC signature on each request, made with a signing key printed once
+        #[arg(long)]
+        signed: bool,
+        /// Print the token, its secret, and any signing key as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change an ingress token's label, scopes, policy, or limits
+    #[command(group(
+        ArgGroup::new("token_changes")
+            .required(true)
+            .multiple(true)
+            .args(["label", "to", "topics", "policy", "rate", "daily_messages", "daily_bytes"])
+    ))]
+    Change {
+        #[command(flatten)]
+        token: TokenId,
+        /// The sender name recipients see for the token's messages
+        #[arg(long, value_name = "LABEL", value_parser = parse_label, allow_hyphen_values = true)]
+        label: Option<String>,
+        #[command(flatten)]
+        scopes: TokenScopeArgs,
+        #[command(flatten)]
+        limits: TokenLimitArgs,
+        /// Print the token as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an ingress token, so the hub refuses its requests from then on
+    Revoke(TokenId),
+}
+
+#[derive(Args)]
+pub struct TokenId {
+    /// The token's id, as `tokens list` prints it
+    #[arg(value_name = "ID", value_parser = parse_token_id)]
+    pub id: MailTokenId,
+}
+
+#[derive(Args)]
+pub struct TokenScopeArgs {
+    /// A messaging name the token may send to, with or without its @; repeat for more
+    #[arg(long, value_name = "NAME", value_parser = parse_handle_address)]
+    pub to: Vec<String>,
+    /// A topic pattern the token may publish to, such as ci.*; repeat for more
+    #[arg(long = "topic", value_name = "PATTERN", value_parser = parse_pattern)]
+    pub topics: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct TokenLimitArgs {
+    /// Whether the token's messages wait for review (hold, the default) or follow each recipient's inbound policy (accept)
+    #[arg(long, value_name = "POLICY", value_enum)]
+    pub policy: Option<TokenPolicyArg>,
+    /// Requests the token may make a minute
+    #[arg(long, value_name = "N", value_parser = value_parser!(u32).range(1..))]
+    pub rate: Option<u32>,
+    /// Messages the token may send a day
+    #[arg(long, value_name = "N", value_parser = value_parser!(u32).range(1..))]
+    pub daily_messages: Option<u32>,
+    /// Message bytes the token may send a day
+    #[arg(long, value_name = "BYTES", value_parser = value_parser!(u64).range(1..=i64::MAX as u64))]
+    pub daily_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TokenPolicyArg {
+    Hold,
+    Accept,
+}
+
+impl From<TokenPolicyArg> for TokenPolicy {
+    fn from(policy: TokenPolicyArg) -> Self {
+        match policy {
+            TokenPolicyArg::Hold => Self::Hold,
+            TokenPolicyArg::Accept => Self::Accept,
+        }
+    }
+}
+
+fn parse_token_id(id: &str) -> Result<MailTokenId, String> {
+    id.parse().map_err(|_| INVALID_TOKEN_ID.to_owned())
 }
 
 #[derive(Subcommand)]

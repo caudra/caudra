@@ -3879,6 +3879,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
             reply_target: String::new(),
             reply_to: None,
             external: true,
+            ingress: false,
             automation: None,
             assignment: None,
             sender_machine: None,

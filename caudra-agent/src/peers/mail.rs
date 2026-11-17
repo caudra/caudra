@@ -26,7 +26,7 @@ use tracing::warn;
 
 use super::{
     Delivery, PeerHost, PeerInfo, PublishReceipt, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE,
-    STATUS_UNKNOWN, SendReceipt, WeakPeerHost, lock,
+    STATUS_UNKNOWN, SendReceipt, WeakPeerHost, lock, token,
 };
 
 pub const MAIL_VERSION: u64 = 2;
@@ -136,6 +136,11 @@ pub enum MailCommand {
     Publish {
         from: String,
         topic: String,
+        text: String,
+    },
+    /// Sends `text` to every listed session that takes broadcasts.
+    Broadcast {
+        from: String,
         text: String,
     },
     /// The newest `limit` messages on `channel`, newest first.
@@ -296,6 +301,14 @@ pub trait MailLink: Send + Sync {
     /// it, so the host never pushes one.
     fn reads_roster(&self) -> bool {
         false
+    }
+}
+
+impl MailFrame {
+    /// The hello of a client outside every session, under a host token of
+    /// its own that no route carries.
+    pub fn client_hello() -> Result<Self, String> {
+        Ok(Self::Hello { host: token()? })
     }
 }
 

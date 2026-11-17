@@ -32,7 +32,7 @@ use crate::components::document_view::{DocumentMouse, DocumentView, MAX_ROWS, Pa
 use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
-use crate::components::peer_card::ON_MACHINE;
+use crate::components::peer_card::{ON_MACHINE, external_sender};
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
 use crate::pointer;
 use crate::repaint::Cadence;
@@ -3153,7 +3153,7 @@ fn activity(peer: &PeerSummary) -> &'static str {
 fn held_sender(held: &HeldMessageSummary) -> String {
     let name = literal(&held.sender_name, false);
     if held.external {
-        format!("{name} ({PEER_SCRIPT_SENDER})")
+        format!("{name} ({})", held_external_sender(held))
     } else if let Some(machine) = &held.sender_machine {
         format!("{name}{ON_MACHINE}{}", literal(machine, false))
     } else {
@@ -3161,11 +3161,18 @@ fn held_sender(held: &HeldMessageSummary) -> String {
     }
 }
 
+fn held_external_sender(held: &HeldMessageSummary) -> &'static str {
+    external_sender(held.ingress_token.is_some())
+}
+
 /// A script's mode is a placeholder, so its identity names the script
 /// instead.
 fn held_identity(held: &HeldMessageSummary) -> String {
     let (reply_target, mode) = if held.external {
-        (NO_REPLY_TARGET.to_owned(), PEER_SCRIPT_SENDER.to_owned())
+        (
+            NO_REPLY_TARGET.to_owned(),
+            held_external_sender(held).to_owned(),
+        )
     } else if held.mode.is_empty() {
         (literal(&held.reply_target, false), UNAVAILABLE.to_owned())
     } else {
@@ -3284,11 +3291,12 @@ mod tests {
 
     use caudra_agent::peers::topics::{INVALID_PATTERN, MISSING_PATTERN};
     use caudra_agent::peers::{
-        ChannelMessage, ChannelPage, ChannelSummary, HeldMessageSummary, HistoryVersion,
-        MessageChannel, PeerDecisionResult, PeerInboxSnapshot, PeerSummary, RecipientStatus,
+        ChannelMessage, ChannelPage, ChannelSummary, HELD_INGRESS, HeldMessageSummary,
+        HistoryVersion, MessageChannel, PeerDecisionResult, PeerInboxSnapshot, PeerSummary,
+        RecipientStatus,
     };
     use caudra_config::InboundPolicy;
-    use caudra_providers::{PEER_SCRIPT_SENDER, PeerAudience};
+    use caudra_providers::{PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAudience};
     use caudra_storage::StateDir;
     use caudra_storage::messages::{MessageLog, Retention};
     use caudra_storage::sessions::StoredPeerControls;
@@ -3333,6 +3341,7 @@ mod tests {
     const WORKSPACE: &str = "/workspace/one";
     const HOLD_REASON: &str = "Local approval required";
     const MACHINE: &str = "build-box";
+    const INGRESS_TOKEN: &str = "mtk_01m74j70wseejvse8rx38arjz7";
     const BLOCKED_REASON: &str = "Receiver is blocked; local input must resume it";
     const FAILURE: &str = "Discovery is unavailable";
     const BODY: &str =
@@ -3534,7 +3543,7 @@ mod tests {
             sender_machine: None,
             reply_target: FIRST_TARGET.to_owned(),
             external: false,
-            token: None,
+            ingress_token: None,
             external_hold: false,
             workspace: Some(PathBuf::from(WORKSPACE)),
             mode: "Build".to_owned(),
@@ -4287,18 +4296,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn held_script_messages_name_the_script_and_offer_no_reply_target() {
+    #[test_case(None, PEER_SCRIPT_SENDER, HOLD_REASON; "script")]
+    #[test_case(Some(INGRESS_TOKEN), PEER_WEBHOOK_SENDER, HELD_INGRESS; "webhook")]
+    fn held_messages_from_outside_every_session_name_what_sent_them(
+        ingress_token: Option<&str>,
+        sender: &str,
+        reason: &str,
+    ) {
         let mut manager = manager(PeerView::Held);
         manager.update_inbox(snapshot(vec![HeldMessageSummary {
             external: true,
+            ingress_token: ingress_token.map(str::to_owned),
+            external_hold: ingress_token.is_some(),
             reply_target: String::new(),
+            reason: reason.to_owned(),
             ..held(FIRST_MESSAGE)
         }]));
-        let script = format!("{TITLE} ({PEER_SCRIPT_SENDER})");
-        assert_eq!(manager.entries()[0].1, script);
+        let named = format!("{TITLE} ({sender})");
+        assert_eq!(manager.entries()[0].1, named);
+        assert!(manager.entries()[0].2.ends_with(reason));
         let screen = draw(&mut manager, WIDE, HEIGHT);
-        assert!(screen.contains(&script), "{screen}");
+        assert!(screen.contains(&named), "{screen}");
         assert!(screen.contains(NO_REPLY_TARGET), "{screen}");
         assert!(matches!(
             manager.handle_key(ctrl('y')),

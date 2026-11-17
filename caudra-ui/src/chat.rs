@@ -3671,6 +3671,7 @@ mod tests {
             reply_target: REPLY_TARGET.into(),
             reply_to: None,
             external: false,
+            ingress: false,
             automation: None,
             assignment: None,
             sender_machine: None,

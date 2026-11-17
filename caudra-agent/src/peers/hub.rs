@@ -1127,7 +1127,7 @@ impl<S: MailStore> RouterState<S> {
         linked.sends.push_back(now);
         let sender = delivery.sender.route.target();
         if delivery.sender.external
-            || delivery.sender.token.is_some()
+            || delivery.sender.ingress_token.is_some()
             || delivery.sender.external_hold
             || linked.host.as_deref() != Some(delivery.sender.route.host.as_str())
             || !linked.roster.iter().any(|peer| peer.target == sender)
@@ -1432,7 +1432,7 @@ mod tests {
                 external: false,
                 automation: None,
                 node: Some(node(FORGED_NODE)),
-                token: None,
+                ingress_token: None,
                 external_hold: false,
             },
             text: TEXT.into(),
@@ -1669,7 +1669,7 @@ mod tests {
         let recipient = Node::link(&hub, OTHER_NODE, None);
         let mut forged = delivery(&sender.route);
         forged.sender.external = external;
-        forged.sender.token = token.map(str::to_owned);
+        forged.sender.ingress_token = token.map(str::to_owned);
         forged.sender.external_hold = external_hold;
         sender.send(&recipient.route.target(), forged);
         assert_eq!(reason(&sender.sent()), (STATUS_REFUSED, Some(NOT_ATTESTED)));
@@ -1702,7 +1702,7 @@ mod tests {
         assert_eq!(
             (
                 attested.name.as_str(),
-                attested.token,
+                attested.ingress_token,
                 attested.external_hold,
                 attested.node,
                 attested.handle,

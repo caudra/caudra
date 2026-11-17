@@ -179,6 +179,7 @@ const NOT_RECORDED: &str = "Not sent, because the message history could not reco
 pub const MESSAGING_OFF: &str =
     "Cross-session messaging is off in that Caudra, which only lists what its sessions do";
 #[cfg(unix)]
+#[cfg(all(test, unix))]
 const OLDER_RECIPIENT: &str = "The recipient hung up without answering, as an older Caudra refuses a message from an automation";
 /// Why a controller's request of a session's peer finds nothing to act on.
 pub const NO_PEER: &str = "The session has no peer registration";
@@ -483,7 +484,7 @@ pub struct HeldMessageSummary {
     /// Sent by a script outside every session; its mode means nothing.
     pub external: bool,
     /// The hub ingress token an external sender posted with.
-    pub token: Option<String>,
+    pub ingress_token: Option<String>,
     /// Held whatever the inbound policy, as the sender's ingress token asks.
     pub external_hold: bool,
     pub workspace: Option<PathBuf>,
@@ -766,7 +767,7 @@ impl InboxItem {
             sender_machine: self.origin.sender_machine.clone(),
             reply_target: self.origin.reply_target.clone(),
             external: self.origin.external,
-            token: self.delivery.sender.token.clone(),
+            ingress_token: self.delivery.sender.ingress_token.clone(),
             external_hold: self.delivery.sender.external_hold,
             workspace: self.delivery.sender.canonical_cwd.clone(),
             mode: self.delivery.sender.mode.as_str().into(),
@@ -886,6 +887,7 @@ impl Naming {
             reply_target,
             reply_to,
             external: delivery.sender.external,
+            ingress: delivery.sender.ingress_token.is_some(),
             automation: delivery.sender.automation.clone(),
             assignment,
             sender_machine,
@@ -1142,7 +1144,7 @@ struct Sender {
     node: Option<SenderNode>,
     /// The hub ingress token an external sender posted with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
+    ingress_token: Option<String>,
     /// The hub holds this external message for review even under the
     /// inbound policy `accept`, as its ingress token asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1183,7 +1185,7 @@ impl Sender {
             external: self.external,
             automation: self.automation.clone(),
             node: self.node.as_ref().map(|node| node.id.clone()),
-            token: self.token.clone(),
+            token: self.ingress_token.clone(),
         }
     }
 
@@ -1198,7 +1200,7 @@ impl Sender {
             external: sender.external,
             automation: sender.automation.clone(),
             node: None,
-            token: sender.token.clone(),
+            ingress_token: sender.token.clone(),
             external_hold: false,
         })
     }
@@ -1278,10 +1280,11 @@ impl Delivery {
                     && self.reply_sender.is_none()
                     && self.sender.handle.is_none()
                     && self.sender.automation.is_none()))
-            && (self.sender.external || (self.sender.token.is_none() && !self.sender.external_hold))
+            && (self.sender.external
+                || (self.sender.ingress_token.is_none() && !self.sender.external_hold))
             && self
                 .sender
-                .token
+                .ingress_token
                 .as_deref()
                 .is_none_or(|token| token.len() <= MAX_LABEL_BYTES)
             && self.sender.automation.as_deref().is_none_or(is_valid_name)
@@ -3625,7 +3628,7 @@ impl SessionState {
             external: false,
             automation: origin.automation().map(str::to_owned),
             node: None,
-            token: None,
+            ingress_token: None,
             external_hold: false,
         }
     }
@@ -4441,7 +4444,7 @@ mod tests {
     use super::history::MessageHistory;
     use super::hub::{ALIAS_HELD, LOOPBACK_LABEL, LOOPBACK_NODE};
     use super::mail::{MailFuture, MailLink};
-    use super::script::tests::script;
+    use super::script::tests::{hosted, script, script_hub, script_send};
     use super::unix::MAX_SHOWN_PEERS;
     use super::{
         AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOSED, DIRECT_PUBLICATION, DUPLICATE,
@@ -4607,7 +4610,7 @@ mod tests {
                 external: false,
                 automation: None,
                 node: None,
-                token: None,
+                ingress_token: None,
                 external_hold: false,
             },
         }
@@ -6834,7 +6837,7 @@ mod tests {
         let (_directory, _host, session) = fixture(inbound);
         let mut delivery = delivery(&session);
         delivery.sender.external = true;
-        delivery.sender.token = Some(INGRESS_TOKEN.into());
+        delivery.sender.ingress_token = Some(INGRESS_TOKEN.into());
         delivery.sender.external_hold = external_hold;
         session
             .0
@@ -6845,9 +6848,24 @@ mod tests {
         let summaries = session.inbox_snapshot().unwrap().messages;
         assert_eq!(summaries.len(), held.len());
         for summary in summaries {
-            assert_eq!(summary.token.as_deref(), Some(INGRESS_TOKEN));
+            assert_eq!(summary.ingress_token.as_deref(), Some(INGRESS_TOKEN));
             assert_eq!(summary.external_hold, external_hold);
         }
+    }
+
+    #[test_case(None, false; "script")]
+    #[test_case(Some(INGRESS_TOKEN), true; "webhook")]
+    fn delivered_machine_mail_says_whether_a_webhook_posted_it(
+        ingress_token: Option<&str>,
+        ingress: bool,
+    ) {
+        let (_directory, _host, session) = fixture(InboundPolicy::Accept);
+        let mut delivery = delivery(&session);
+        delivery.sender.external = true;
+        delivery.sender.ingress_token = ingress_token.map(str::to_owned);
+        let origin = receive_and_commit(&session, delivery);
+        assert!(origin.external);
+        assert_eq!(origin.ingress, ingress);
     }
 
     #[test]
@@ -8413,7 +8431,8 @@ mod tests {
     fn scripts_are_observed_by_their_label() {
         smol::block_on(async {
             let directory = directory();
-            let host = host(directory.path());
+            let hub = script_hub(directory.path(), &MessagingConfig::default());
+            let host = hosted(directory.path(), &hub);
             let receiver = named(
                 &host,
                 descriptor(directory.path(), InboundPolicy::Accept),
@@ -8421,8 +8440,7 @@ mod tests {
             );
             receiver.claim_handle().unwrap();
             let recorder = observe(&receiver, Recorder::default());
-            script(&directory, &MessagingConfig::default(), SCRIPT_LABEL)
-                .send(HANDLE, TEXT)
+            script(&hub, script_send(SCRIPT_LABEL, HANDLE, TEXT))
                 .await
                 .unwrap();
             assert_eq!(

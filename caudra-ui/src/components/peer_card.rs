@@ -6,7 +6,7 @@ use caudra_agent::{
     },
 };
 use caudra_config::InboundPolicy;
-use caudra_providers::{PEER_SCRIPT_SENDER, PeerMessageOrigin};
+use caudra_providers::{PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::{
@@ -224,6 +224,16 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
     (lines, hidden > 0)
 }
 
+/// What sent a message from outside every session: a webhook posting
+/// through a hub ingress token, or a script.
+pub(crate) fn external_sender(ingress: bool) -> &'static str {
+    if ingress {
+        PEER_WEBHOOK_SENDER
+    } else {
+        PEER_SCRIPT_SENDER
+    }
+}
+
 /// A delivered peer message as its transcript card: who sent it to which
 /// audience, the work it assigns, then the sender's text drawn literally.
 /// Also returns the text a transcript search matches.
@@ -240,7 +250,7 @@ pub(crate) fn delivery(
     ];
     if origin.external {
         heading.push(Span::styled(
-            format!(" ({PEER_SCRIPT_SENDER})"),
+            format!(" ({})", external_sender(origin.ingress)),
             theme.tool_dim,
         ));
     } else {
@@ -524,7 +534,9 @@ mod tests {
         tools::{ToolEffect, native::peers::SEND_NAME},
     };
     use caudra_config::{InboundPolicy, ToolOutputLines};
-    use caudra_providers::{PEER_SCRIPT_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin};
+    use caudra_providers::{
+        PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin,
+    };
     use ratatui::text::Line;
     use test_case::test_case;
 
@@ -1228,6 +1240,7 @@ mod tests {
             reply_target: TARGET.into(),
             reply_to: None,
             external: false,
+            ingress: false,
             automation: None,
             assignment: None,
             sender_machine: None,
@@ -1273,6 +1286,29 @@ mod tests {
             Some(handle) => assert_eq!(drawn.matches(&handle_address(handle)).count(), 1),
             None => assert_eq!(drawn.contains(TARGET), !external, "{drawn}"),
         }
+    }
+
+    #[test_case(false, PEER_SCRIPT_SENDER; "script")]
+    #[test_case(true, PEER_WEBHOOK_SENDER; "webhook")]
+    fn delivered_messages_from_outside_every_session_name_what_sent_them(
+        ingress: bool,
+        sender: &str,
+    ) {
+        let origin = PeerMessageOrigin {
+            reply_target: String::new(),
+            external: true,
+            ingress,
+            sender_machine: Some(MACHINE.into()),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        assert_eq!(
+            drawn.lines().next().unwrap(),
+            format!(
+                "{FROM_LABEL}{NAME} ({sender}){ON_MACHINE}{MACHINE}{SEPARATOR}{}",
+                PeerAudience::Direct
+            )
+        );
     }
 
     #[test_case(None; "sender_on_this_machine")]
