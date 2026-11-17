@@ -233,6 +233,7 @@ export const WEB_ASK_NOTE_PROMPT = "From the browser, ask the region and take a 
 export const WEB_ASK_LATER_PROMPT = "From the browser, ask the region and go on while it waits."
 export const WEB_ASK_ABOUT_PROMPT = "From the browser, ask the region and explain it on the side."
 export const WEB_ASK_LONG_PROMPT = "From the browser, ask a long region question."
+export const WEB_ASK_MANY_PROMPT = "From the browser, ask the region and the release name in one form."
 export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
@@ -382,6 +383,7 @@ export const SCENARIOS: Scenario[] = [{
     turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: WEB_ASK_REPLY }],
   })),
   { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
+  { prompt: WEB_ASK_MANY_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION, ASK_RELEASE] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },

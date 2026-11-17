@@ -7,15 +7,17 @@ import { expect, test, type Page } from "@playwright/test"
 import {
   ASK_LONG,
   ASK_REGION,
+  ASK_RELEASE,
   WEB_ASK_ABOUT_PROMPT,
   WEB_ASK_LATER_PROMPT,
   WEB_ASK_LONG_PROMPT,
+  WEB_ASK_MANY_PROMPT,
   WEB_ASK_NOTE_PROMPT,
   WEB_ASK_REPLY,
   WEB_ASK_SIDE_ANSWER,
   WEB_ASK_SIDE_QUESTION,
 } from "./model"
-import { DEFERRED_QUESTION } from "../src/chat/ask-words"
+import { answeredCountText, DEFERRED_QUESTION, nextUnansweredText } from "../src/chat/ask-words"
 
 const exec = promisify(execFile)
 const NOTE = "Deploy to the canary hosts first."
@@ -82,6 +84,32 @@ test("a long question scrolls inside its card and keeps the answer buttons in vi
   await shown.getByRole("radio").first().check()
   await answer.click()
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+})
+
+test("a form of several questions counts the answered ones, goes to the next, and the timeline shows each question with its answer", async ({ page }) => {
+  const shown = await ask(page, WEB_ASK_MANY_PROMPT)
+  const progress = shown.getByTestId("ask-progress")
+  const [region, release] = [shown.locator("fieldset").nth(0), shown.locator("fieldset").nth(1)]
+
+  await expect(progress).toHaveText(answeredCountText(0, 2))
+  await region.getByRole("radio").first().check()
+  await expect(progress).toHaveText(answeredCountText(1, 2))
+  await shown.getByRole("button", { name: nextUnansweredText(1), exact: true }).click()
+  await expect(release.getByRole("radio").first()).toBeFocused()
+  await release.getByRole("radio").first().check()
+  await expect(progress).toHaveText(answeredCountText(2, 2))
+  await shown.getByRole("button", { name: "Answer", exact: true }).click()
+
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+  const answered = page.getByTestId("answered-question")
+  await expect(answered).toHaveCount(2)
+  await expect(answered.nth(0)).toContainText(ASK_REGION.question)
+  const [picked, passed] = ASK_REGION.options.map((option) => `${option.label}${option.description}`)
+  await expect(answered.nth(0).locator('[data-picked="true"]')).toHaveText([picked])
+  await expect(answered.nth(0).locator('[data-picked="false"]')).toHaveText([passed])
+  await expect(answered.nth(1)).toContainText(ASK_RELEASE.question)
+  await expect(answered.nth(1).locator('[data-picked="true"]')).toHaveText([ASK_RELEASE.options[0].label])
+  await expect(page.getByTestId("inline-ask")).toHaveCount(0)
 })
 
 test("Later lets a browser session's agent carry on, and the question put off is answered after", async ({ page }) => {

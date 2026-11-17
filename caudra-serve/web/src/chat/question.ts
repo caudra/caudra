@@ -16,6 +16,8 @@ export interface AskDraft {
   noting: boolean
   /** It waits off the seat until the person opens it. */
   aside: boolean
+  /** The form shows what it would send before it sends with questions unanswered. */
+  reviewing: boolean
 }
 
 /** What keys an ask's draft: the call that asked, which a form put off asks
@@ -25,7 +27,7 @@ export function askDraftKey(ask: Ask): string {
 }
 
 export function freshAskDraft(ask: Ask): AskDraft {
-  return { answers: ask.kind === "question" ? ask.questions.map(initialDraft) : [], note: "", noting: false, aside: false }
+  return { answers: ask.kind === "question" ? ask.questions.map(initialDraft) : [], note: "", noting: false, aside: false, reviewing: false }
 }
 
 /** The agent's own question takes a note; a server's form or a secret does not. */
@@ -73,10 +75,25 @@ function labels(question: AskedQuestion, draft: QuestionDraft): string[] {
   return typed === "" ? draft.picked : [...draft.picked, typed]
 }
 
+/** The labels each question would send now, none where it is unanswered. */
+export function draftLabels(questions: AskedQuestion[], drafts: QuestionDraft[]): string[][] {
+  return questions.map((question, index) => labels(question, drafts[index] ?? initialDraft(question)))
+}
+
+/** The first question after `after` still unanswered, coming round to
+ * `after` itself last, or -1 once every one is answered. */
+export function nextUnanswered(answered: readonly boolean[], after = -1): number {
+  for (let step = 1; step <= answered.length; step++) {
+    const index = (after + step) % answered.length
+    if (!answered[index]) return index
+  }
+  return -1
+}
+
 /** One label list per question, or the questions a server's form still
  * needs answered. The agent's own questions can all be skipped. */
 export function questionAnswers(questions: AskedQuestion[], drafts: QuestionDraft[]): { answers: string[][] } | { missing: number[] } {
-  const answers = questions.map((question, index) => labels(question, drafts[index] ?? initialDraft(question)))
+  const answers = draftLabels(questions, drafts)
   const missing = questions.flatMap((question, index) =>
     question.answer !== undefined && !question.optional && answers[index].length === 0 ? [index] : []
   )
