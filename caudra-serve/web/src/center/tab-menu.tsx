@@ -8,6 +8,7 @@ import {
   browserProjectKey,
   groupOf,
   groupOrder,
+  HOME,
   isPinned,
   MAX_GROUPS,
   pinnedCount,
@@ -90,9 +91,11 @@ export const COPY_RELATIVE_PATH = "Copy relative path"
 export const REVEAL_IN_FILES = "Reveal in Files"
 export const PIN_TAB = "Pin tab"
 export const UNPIN_TAB = "Unpin tab"
-export const NEW_CHAT = "New chat"
-export const NEW_CHAT_TAB = "New chat tab"
-export const NEW_CHAT_BESIDE = "New chat to the side"
+export const NEW_CHAT = "New session"
+export const NEW_CHAT_TAB = "New session tab"
+export const NEW_CHAT_BESIDE = "New session to the side"
+export const HOME_LABEL = "Home"
+export const OPEN_HOME = "Open Home"
 export const CLOSE_CHAT_TAB = "Close chat tab"
 const BULK: { scope: CloseScope; label: string }[] = [
   { scope: "others", label: "Close others" },
@@ -176,8 +179,8 @@ export function newChatTab(state: AppState): CenterTab {
   return { kind: "chat-new", nonce: randomId(), node: newTerminalNode(state), ...(cwd === null ? {} : { cwd }) }
 }
 
-/** The palette's commands for chat tabs: a new chat, in the active pane or
- * beside it, and closing the focused chat. */
+/** The palette's commands for chat tabs: Home, a new session in the active
+ * pane or beside it, and closing the focused chat. */
 export function useChatActions(online: boolean): { id: string; label: string; run: () => void }[] {
   const store = useContext(StoreContext)!
   const close = useCloseTabs()
@@ -189,7 +192,12 @@ export function useChatActions(online: boolean): { id: string; label: string; ru
     state.openCenterTab(tab, { group, focus: true })
     if (beside) state.splitCenterTab(tabId(tab), group, "right")
   }
+  const openHome = () => {
+    const state = store.getState()
+    state.openCenterTab(HOME, { group: state.center.activeGroup, focus: true })
+  }
   return [
+    { id: "open-home", label: OPEN_HOME, run: openHome },
     ...(online
       ? [
           { id: "new-chat-tab", label: NEW_CHAT_TAB, run: () => openChat(false) },

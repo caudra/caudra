@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, FIRST_CHAT_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
+import { CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, HOME, HOME_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
@@ -69,7 +69,7 @@ test("a pinned tab comes back pinned in the next page, and unpins there", () => 
   first.getState().pinCenterTab(tabId(TERMINAL))
 
   const second = store(storage)
-  expect(second.getState().center.groups.main).toMatchObject({ tabs: [tabId(TERMINAL), FIRST_CHAT_TAB], pinned: 1 })
+  expect(second.getState().center.groups.main).toMatchObject({ tabs: [tabId(TERMINAL), HOME_TAB], pinned: 1 })
   second.getState().unpinCenterTab(tabId(TERMINAL))
   expect(store(storage).getState().center.groups.main!.pinned).toBeUndefined()
 })
@@ -82,7 +82,7 @@ test("chats side by side come back in the next page, the one focused last still 
   first.getState().focusCenterTab(chatTabId("a"))
 
   const second = store(storage).getState().center
-  expect(groupOrder(second.root).map((group) => second.groups[group]!.tabs)).toEqual([[chatTabId("a")], [chatTabId("b")]])
+  expect(groupOrder(second.root).map((group) => second.groups[group]!.tabs)).toEqual([[HOME_TAB, chatTabId("a")], [chatTabId("b")]])
   expect(focusedSession(second)).toBe("a")
 })
 
@@ -184,15 +184,15 @@ test("storage that refuses leaves the layout working for this page", () => {
 
   center.getState().openCenterTab(TERMINAL, { focus: true })
 
-  expect(center.getState().center.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, tabId(TERMINAL)])
+  expect(center.getState().center.groups.main!.tabs).toEqual([HOME_TAB, tabId(TERMINAL)])
 })
 
 test("an action that changes nothing writes nothing", () => {
   const storage = memoryStorage()
   const center = store(storage)
 
-  center.getState().focusCenterTab(FIRST_CHAT_TAB)
-  center.getState().dropCenterTab(FIRST_CHAT_TAB)
+  center.getState().focusCenterTab(HOME_TAB)
+  center.getState().dropCenterTab(HOME_TAB)
 
   expect(storage.items.has(CENTER_LAYOUTS_KEY)).toBe(false)
   expect(center.getState().center).toBe(DEFAULT_LAYOUT)
@@ -202,7 +202,7 @@ const APP = { root: "/work/app", sessions: "/api/n/self/worktrees/app/sessions" 
 const SITE = { root: "/work/site", sessions: "/api/n/self/worktrees/site/sessions" }
 const tabsOf = (page: ReturnType<typeof store>) => Object.keys(page.getState().center.tabs)
 
-test("each scope keeps its own tabs, splits and focus, and one never shown starts with a new chat at its root", () => {
+test("each scope keeps its own tabs, splits and focus, and one never shown starts with Home", () => {
   const page = store(memoryStorage())
   page.getState().openCenterTab(TERMINAL)
   page.getState().splitCenterTab(tabId(TERMINAL), "main", "right")
@@ -216,7 +216,7 @@ test("each scope keeps its own tabs, splits and focus, and one never shown start
   const back = page.getState().center
   page.getState().pickProject(APP)
 
-  expect(fresh).toEqual([{ kind: "chat-new", nonce: expect.any(String), node: SELF_NODE, cwd: APP.root }])
+  expect(fresh).toEqual([HOME])
   expect(back).toEqual(everyProject)
   expect(tabsOf(page)).toContain(tabId(PAGE))
   expect(page.getState().center.groups.main!.active).toBe(tabId(PAGE))
@@ -234,22 +234,22 @@ test("two pages on different scopes keep their own tabs", () => {
 
   expect(tabsOf(store(storage, firstTab))).toContain(tabId(TERMINAL))
   expect(tabsOf(store(storage, firstTab))).not.toContain(tabId(PAGE))
-  expect(tabsOf(store(storage, secondTab))).toEqual([FIRST_CHAT_TAB, tabId(PAGE)])
+  expect(tabsOf(store(storage, secondTab))).toEqual([HOME_TAB, tabId(PAGE)])
 })
 
 test("the one layout an earlier version kept becomes the picked scope's", () => {
   const storage = memoryStorage()
   const tabStorage = memoryStorage()
-  storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify({ ...DEFAULT_LAYOUT, tabs: { ...DEFAULT_LAYOUT.tabs, [tabId(TERMINAL)]: TERMINAL }, groups: { main: { ...DEFAULT_LAYOUT.groups.main!, tabs: [FIRST_CHAT_TAB, tabId(TERMINAL)] } } }))
+  storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify({ ...DEFAULT_LAYOUT, tabs: { ...DEFAULT_LAYOUT.tabs, [tabId(TERMINAL)]: TERMINAL }, groups: { main: { ...DEFAULT_LAYOUT.groups.main!, tabs: [HOME_TAB, tabId(TERMINAL)] } } }))
   tabStorage.setItem(GROUP_KEY, JSON.stringify(APP))
 
   const page = store(storage, tabStorage)
   const upgraded = tabsOf(page)
   page.getState().pickProject(null)
 
-  expect(upgraded).toEqual([FIRST_CHAT_TAB, tabId(TERMINAL)])
+  expect(upgraded).toEqual([HOME_TAB, tabId(TERMINAL)])
   expect(storage.items.has(CENTER_LAYOUT_KEY)).toBe(false)
-  expect(tabsOf(page)).toEqual([FIRST_CHAT_TAB])
+  expect(tabsOf(page)).toEqual([HOME_TAB])
 })
 
 test("a scope its machine no longer lists loses its tabs, and every project's keep theirs", () => {
@@ -263,7 +263,7 @@ test("a scope its machine no longer lists loses its tabs, and every project's ke
   const everyProject = tabsOf(page)
   page.getState().pickProject(APP)
 
-  expect(everyProject).toEqual([FIRST_CHAT_TAB, tabId(PAGE)])
+  expect(everyProject).toEqual([HOME_TAB, tabId(PAGE)])
   expect(tabsOf(page)).not.toContain(tabId(TERMINAL))
 })
 
@@ -296,7 +296,7 @@ test("revealing a tab the shown layout holds focuses it there", () => {
   const page = listed()
   page.getState().pickProject(APP)
   page.getState().openCenterTab(TERMINAL)
-  page.getState().focusCenterTab(FIRST_CHAT_TAB)
+  page.getState().focusCenterTab(HOME_TAB)
 
   page.getState().revealCenterTab(NODE_TERMINAL, SITE.root)
 

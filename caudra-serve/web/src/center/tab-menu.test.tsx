@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CenterContext } from "@/center/context"
-import { FIRST_CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { HOME_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { TabActionItems, useTabBindings } from "@/center/tab-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
@@ -149,7 +149,7 @@ test("Open changes opens the file's working tree diff", async () => {
 test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {
   const store = setup()
   store.getState().pinCenterTab(tabId(file(OTHER)))
-  await openMenu(store, FIRST_CHAT_TAB)
+  await openMenu(store, HOME_TAB)
 
   expect(entries().slice(0, 8)).toEqual([
     "Close tab (alt+w)",

@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CHANGES_LOST, CLOSE_TABS_ACTION, CloseTabsDialog, DONT_SAVE, SAVE, useCloseTabs } from "@/center/close-tabs"
-import { FIRST_CHAT_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { HOME_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { appRouter } from "@/router"
@@ -108,7 +108,7 @@ test("closing an edited file asks first, then Don't save drops its edits and its
 
 test("clean tabs, a chat and one terminal close at once, and a file still saving stays", async () => {
   const { store, discard, closeTerminal } = setup()
-  await close(store, FIRST_CHAT_TAB, file(SAVED), file(SAVING))
+  await close(store, HOME_TAB, file(SAVED), file(SAVING))
   await close(store, TERMINAL)
 
   expect(document.querySelector('[role="dialog"]')).toBeNull()

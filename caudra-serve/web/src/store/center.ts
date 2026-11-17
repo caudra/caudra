@@ -6,6 +6,7 @@ import {
   CENTER_LAYOUT_KEY,
   CENTER_LAYOUTS_KEY,
   closeTab,
+  DEFAULT_LAYOUT,
   focusGroup,
   focusTab,
   groupOf,
@@ -25,7 +26,6 @@ import {
   resize,
   savedTabs,
   scopeKey,
-  scopeLayout,
   splitWith,
   storedLayouts,
   tabId,
@@ -263,7 +263,7 @@ export function createCenterSlice(
     }
 
     upgradeLayout()
-    const center = savedLayouts()[scopeKey(scope)]?.layout ?? scopeLayout(scope, newId())
+    const center = savedLayouts()[scopeKey(scope)]?.layout ?? DEFAULT_LAYOUT
     let looseWorktrees: Record<string, Worktree>
     try {
       looseWorktrees = parseLoose(storage.getItem(LOOSE_WORKTREES_KEY))
@@ -447,7 +447,7 @@ export function createCenterSlice(
         if (scopeKey(next) === scopeKey(scope)) return
         const layouts = keepLayout(savedLayouts(), scope, get().center, now())
         scope = next
-        const layout = layouts[scopeKey(next)]?.layout ?? scopeLayout(next, newId())
+        const layout = layouts[scopeKey(next)]?.layout ?? DEFAULT_LAYOUT
         keepLayouts(keepLayout(layouts, next, layout, now()))
         set({ center: layout })
       },

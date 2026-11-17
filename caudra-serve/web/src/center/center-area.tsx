@@ -18,6 +18,7 @@ import { nodeOf } from "@/lib/node"
 import { routedSession, useLeaveSession, useOpenSession } from "@/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
+const Home = lazy(() => import("@/home/home"))
 const IntelSurfaces = lazy(() => import("@/intel/surfaces"))
 const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
 const BrowserPage = lazy(() => import("@/browser/page"))
@@ -127,6 +128,14 @@ function TabContent({ id }: { id: TabId }) {
   const launched = useApp((state) => state.launchedSession)
   if (tab === undefined) return null
   switch (tab.kind) {
+    case "home":
+      return (
+        <MainPane>
+          <Suspense fallback={<p className={LOADING}>Loading Home…</p>}>
+            <Home id={id} shown={shown} />
+          </Suspense>
+        </MainPane>
+      )
     case "chat":
       return <ChatContent tab={tab} shown={shown} />
     case "chat-new":
