@@ -1,10 +1,10 @@
-import type { AbandonReason, ToolOutput } from "@/acp/structured"
+import type { AbandonReason, StructuredTool, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
-import type { CountFact } from "@/chat/count-details"
+import { formatElapsed } from "@/chat/clock"
+import type { CountFact, RowFacts } from "@/chat/count-facts"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
-import { formatTokens } from "@/chat/turn/facts"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
 /** How much of the timeline a call takes: one line, a header and its body,
@@ -47,8 +47,6 @@ export interface HeaderParts {
   qualifier: string | null
   /** What the result holds, as its annotation says. */
   annotation: string | null
-  /** About how many tokens the result adds to the context, where the server states it. */
-  resultTokens: number | null
   chips: readonly "early"[]
   tone: Tone
   clock: HeaderClock
@@ -87,24 +85,45 @@ export const EARLY_NOTE = "It started before the response finished."
 const EARLY: HeaderParts["chips"] = ["early"]
 const NO_CHIPS: HeaderParts["chips"] = []
 export const RESULT_TOKENS = "Tokens this result adds to the context. Billed tokens are under the turn."
-export const RESULT_TOKEN_LABELS = { estimate: "Estimate", billed: "Billed" }
-export const RESULT_NOT_BILLED = "No, it only sizes the result"
-
-function estimated(count: string, tokens: number): string {
-  return `~${count} ${tokens === 1 ? "token" : "tokens"}`
+export const DETAIL_LABELS = { took: "Took", result: "Result", started: "Started", tool: "Tool", call: "Call ID" }
+export const STARTED_LABELS = {
+  early: PROVENANCE_LABELS.early,
+  adopted: "Early, kept by the response",
+  revised: "Early, with the arguments it started with",
 }
 
-/** A result's token estimate at a glance: `~340 tokens`, `~2.1k tokens`. */
-export function estimateText(tokens: number): string {
-  return estimated(formatTokens(tokens), tokens)
+/** A result's token estimate, to the token: `~2,134 tokens`. */
+export function exactEstimate(tokens: number): string {
+  return `~${tokens.toLocaleString("en")} ${tokens === 1 ? "token" : "tokens"}`
 }
 
-/** What a result's token estimate is, to the token, and that it is not what the turn billed. */
-export function resultFacts(tokens: number): CountFact[] {
-  return [
-    { label: RESULT_TOKEN_LABELS.estimate, value: estimated(tokens.toLocaleString("en"), tokens) },
-    { label: RESULT_TOKEN_LABELS.billed, value: RESULT_NOT_BILLED },
-  ]
+/** What a call's details need, top-level or inside a batch. */
+export interface Detailed extends Marked {
+  toolName: string | null
+  durationMs?: number
+  structured?: Pick<StructuredTool, "resultTokens">
+}
+
+/** How an ended call came to run. While a call runs, an early start shows as its header's chip. */
+function startedOf({ execution, provenance, revised }: Marked): string | null {
+  if (isOpen(execution)) return null
+  if (provenance === "early") return STARTED_LABELS.early
+  if (provenance !== "adopted") return null
+  return revised ? STARTED_LABELS.revised : STARTED_LABELS.adopted
+}
+
+/** What a call's ⋮ says beyond its header, each fact only where it is known:
+ * its time, its result's estimate, how it came to run, its tool and its id. */
+export function toolDetails(call: Detailed, id?: string): RowFacts {
+  const tokens = call.structured?.resultTokens
+  const started = startedOf(call)
+  const facts: CountFact[] = []
+  if (call.durationMs !== undefined) facts.push({ label: DETAIL_LABELS.took, value: formatElapsed(call.durationMs) })
+  if (tokens !== undefined) facts.push({ label: DETAIL_LABELS.result, value: exactEstimate(tokens) })
+  if (started !== null) facts.push({ label: DETAIL_LABELS.started, value: started })
+  if (call.toolName) facts.push({ label: DETAIL_LABELS.tool, value: call.toolName })
+  if (id) facts.push({ label: DETAIL_LABELS.call, value: id })
+  return { facts, notes: tokens === undefined ? [] : [RESULT_TOKENS] }
 }
 
 /** How `caudra-agent` joins what a result holds to the estimate it ends with. */
@@ -302,11 +321,15 @@ export function provenanceParts(parts: HeaderParts, marked: Marked): HeaderParts
   return { ...parts, chips: provenance === "early" ? EARLY : NO_CHIPS, qualifier: revised ? ARGUMENTS_CHANGED : parts.qualifier }
 }
 
+/** What a screen reader calls the row a header names. */
+export function rowName({ verb, target }: Pick<HeaderParts, "verb" | "target">): string {
+  return target ? `${verb} ${target}` : verb
+}
+
 export function headerOf(call: ToolCallState): HeaderParts {
   const output = settledOutput(call)
   const problem = problemOf(call)
   const verb = verbOf(call, problem)
-  const resultTokens = call.structured?.resultTokens ?? null
   const parts: HeaderParts = {
     execution: call.execution,
     problem,
@@ -316,8 +339,7 @@ export function headerOf(call: ToolCallState): HeaderParts {
     target: call.toolName === TODO_TOOL ? todoTarget(call) : targetOf(call, verb),
     literal: !!toolEntry(call.structured?.card?.family, call.toolName).literal,
     qualifier: qualifierOf(call, output, problem),
-    annotation: resultHolds(call.structured?.annotation || null, resultTokens),
-    resultTokens,
+    annotation: resultHolds(call.structured?.annotation || null, call.structured?.resultTokens ?? null),
     chips: NO_CHIPS,
     tone: toneOf(call, output, problem),
     clock: clockOf(call),

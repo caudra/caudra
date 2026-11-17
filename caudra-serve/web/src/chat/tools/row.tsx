@@ -9,12 +9,13 @@ import { toolCiteLabel } from "@/chat/cite-source"
 import { foldsAway, standsOut, useDensity } from "@/chat/density"
 import { OpenFull } from "@/chat/file-link"
 import { useFoldOutOfSight } from "@/chat/near"
+import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
 import { endsTimeline } from "@/chat/timeline"
 import { CallBody } from "@/chat/tools/bodies/call"
 import { placeOf } from "@/chat/tools/bodies/registry"
 import { ToolHeader } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
-import { frameOf, headerOf, tierOf } from "@/chat/tools/model"
+import { frameOf, headerOf, rowName, tierOf, toolDetails } from "@/chat/tools/model"
 import { Nest, useNestingDepth } from "@/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
@@ -54,6 +55,8 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const entry = toolEntry(call.structured?.card?.family, call.toolName)
   const output = call.structured?.output
   const place = open && output && !("deferred" in output) ? placeOf(output) : null
+  const details = toolDetails(call, item.id)
+  const detailsKey = useRowDetailsKey(details)
   return (
     <section
       ref={away.ref}
@@ -67,12 +70,14 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
       data-tool={call.toolName ?? ""}
       data-status={call.execution}
       data-provenance={call.provenance}
+      {...detailsKey.row}
     >
       <ToolHeader
         parts={parts}
         icon={entry.icon}
         open={open}
         onToggle={() => setOpen(!open)}
+        details={<RowDetails {...details} label={rowName(parts)} placement={depth === 0 ? "gutter" : "trailing"} {...detailsKey.control} />}
         action={
           call.execution === "awaitingApproval" ? (
             <Button type="button" size="xs" variant="outline" className="tool-action pointer-coarse:min-h-11" onClick={() => {

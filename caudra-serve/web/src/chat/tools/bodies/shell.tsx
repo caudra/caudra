@@ -1,6 +1,7 @@
 import { useContext, useState } from "react"
 
-import { CountDetails, type CountFact } from "@/chat/count-details"
+import { CountDetails } from "@/chat/count-details"
+import type { CountFact } from "@/chat/count-facts"
 import { byteSize, Caption, ExitInHeader, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
 import { exitLabel } from "@/chat/tools/model"
 import { Button } from "@/components/ui/button"

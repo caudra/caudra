@@ -302,7 +302,7 @@ export const MessageList = memo(function MessageList({
     <TranscriptContext value={transcript}><MediaProvider key={sessionId} media={media} sessionId={sessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
       <div
         ref={root}
-        className="relative flex min-h-0 flex-1 flex-col"
+        className="@container/timeline relative flex min-h-0 flex-1 flex-col"
         data-testid="timeline"
         data-cite={CITE_CONVERSATION}
         data-follow={state.mode}

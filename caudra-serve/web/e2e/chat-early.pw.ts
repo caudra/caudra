@@ -6,8 +6,8 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, RESULT_NOT_BILLED, RESULT_TOKENS, STATE_LABELS } from "../src/chat/tools/model"
-import { ABANDON_REASONS, ABANDONED_EFFECTS, ADOPTED_NOTE, REVISED_NOTE } from "../src/chat/tools/provenance"
+import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS } from "../src/chat/tools/model"
+import { ABANDON_REASONS, ABANDONED_EFFECTS, REVISED_NOTE } from "../src/chat/tools/provenance"
 import { ALL_ABANDONED } from "../src/chat/tools/summary"
 import { TURN_DETAILS, TURN_LABELS } from "../src/chat/turn/facts"
 
@@ -53,7 +53,7 @@ const ESTIMATED_HOLDS = "209 lines"
 const SHORT_ESTIMATED_COMMAND = "true"
 const SHORT_ESTIMATED_TOKENS = 9
 const SHORT_ESTIMATE = "~9 tokens"
-/** How far inside the toggle's edge a tap lands, beside the count next to it. */
+/** How far inside the toggle's edge a tap lands, beside the ⋮ next to it. */
 const BESIDE_PX = 2
 /** How much narrower than its own text a state word may measure and still show all of it. */
 const SUBPIXEL = 0.5
@@ -148,6 +148,14 @@ async function opened(row: Locator): Promise<Locator> {
   return row
 }
 
+/** Opens the ⋮ on `row`'s own line, and gives back the details it shows. */
+async function openDetails(page: Page, row: Locator): Promise<Locator> {
+  await row.locator(".tool-header").first().getByTestId("row-details").click()
+  const panel = page.getByTestId("row-details-panel")
+  await expect(panel).toBeVisible()
+  return panel
+}
+
 async function stop(page: Page) {
   await page.getByTestId("stop").click()
 }
@@ -175,7 +183,9 @@ test("an early call shows its chip, then reads as adopted, revised or abandoned,
   await heard(page, lines(ABANDONED_AT + 1, ADOPTED_AT))
   await expect(adopted.locator(".tool-chip")).toHaveCount(0)
   await expect(adopted).toHaveAttribute("data-provenance", "adopted")
-  await expect((await opened(adopted)).getByTestId("tool-provenance")).toContainText(`${PROVENANCE_LABELS.adopted}${ADOPTED_NOTE}`)
+  await expect((await opened(adopted)).getByTestId("tool-provenance")).toHaveCount(0)
+  await expect(await openDetails(page, adopted)).toContainText(STARTED_LABELS.adopted)
+  await page.keyboard.press("Escape")
   const revised = callRow(page, "cargo test")
   await expect(revised.locator(".tool-qualifier")).toHaveText(ARGUMENTS_CHANGED)
   await expect((await opened(revised)).getByTestId("tool-provenance")).toContainText(REVISED_NOTE)
@@ -241,6 +251,12 @@ function touchReach(count: Locator): Promise<{ width: boolean; height: boolean; 
   }, MIN_TOUCH_TARGET)
 }
 
+/** Whether a control takes a full touch target each way. */
+async function fingerWide(control: Locator): Promise<boolean> {
+  const box = (await control.boundingBox())!
+  return box.width >= MIN_TOUCH_TARGET && box.height >= MIN_TOUCH_TARGET
+}
+
 /** Closes a row or a work group, so a shot shows it as it rests. */
 async function closed(row: Locator) {
   const toggle = row.locator(".tool-toggle").first()
@@ -262,8 +278,9 @@ interface Line {
   overflow: number
 }
 
-/** Measures a row's line, `width` wide if given. A part's own width is measured on a copy free to
- * take it, since an ellipsis can cut less than a pixel that `scrollWidth` rounds away. */
+/** Measures a row's line, `width` wide if given, plus whatever its ⋮ takes of the line. A part's own
+ * width is measured on a copy free to take it, since an ellipsis can cut less than a pixel that
+ * `scrollWidth` rounds away. */
 async function measured(row: Locator, width = ""): Promise<Line> {
   return row.locator(".tool-header").first().evaluate((header, width) => {
     const part = (name: string) => header.querySelector<HTMLElement>(name)!
@@ -277,7 +294,10 @@ async function measured(row: Locator, width = ""): Promise<Line> {
       free.remove()
       return size
     }
-    header.style.width = width
+    const details = header.querySelector<HTMLElement>(":scope > .row-details")
+    const style = details && getComputedStyle(details)
+    const detailsWidth = details && style && style.position !== "absolute" ? details.offsetWidth + parseFloat(style.marginInlineStart) : 0
+    header.style.width = width && `calc(${width} + ${detailsWidth}px)`
     const end = toggle.getBoundingClientRect().right - parseFloat(getComputedStyle(toggle).paddingRight)
     const shown = (node: HTMLElement) => Math.min(node.getBoundingClientRect().right, end) - node.getBoundingClientRect().left
     const line = { icon: icon.getBoundingClientRect().width, target: target.getBoundingClientRect().width, floor: parseFloat(getComputedStyle(target).minWidth), shown: shown(word), whole: natural(word), leadShown: shown(lead), lead: natural(lead), restCut: rest.clientWidth < rest.scrollWidth, overflow: toggle.scrollWidth - toggle.clientWidth }
@@ -339,8 +359,10 @@ test("early rows, for a person to look at", async ({ page }, info) => {
 
   await heard(page, lines(ABANDONED_AT + 1, ADOPTED_AT))
   const adopted = await opened(callRow(page, "cargo check"))
-  await expect(adopted.getByTestId("tool-provenance")).toContainText(ADOPTED_NOTE)
+  await expect(adopted.getByTestId("tool-provenance")).toHaveCount(0)
+  await expect(await openDetails(page, adopted)).toContainText(STARTED_LABELS.adopted)
   await shoot("03-adopted-open", adopted)
+  await page.keyboard.press("Escape")
   await closed(adopted)
   const revised = callRow(page, "cargo test")
   await expect(revised.getByTestId("tool-provenance")).toContainText(REVISED_NOTE)
@@ -472,16 +494,16 @@ test("early rows, for a person to look at", async ({ page }, info) => {
     said(sized, "completed", { durationMs: 900, annotation: ESTIMATED_ANNOTATION, resultTokens: ESTIMATED_TOKENS }),
   ])
   const sizedRow = callRow(page, ESTIMATED_COMMAND)
-  const estimate = sizedRow.getByTestId("result-tokens")
-  await expect(estimate).toHaveText(ESTIMATE)
+  const sizedLine = sizedRow.locator(".tool-header").first()
+  const sizedDetails = sizedLine.getByTestId("row-details")
   await expect(sizedRow.locator(".tool-annotation")).toHaveText(ESTIMATED_HOLDS)
-  if (info.project.use.hasTouch === true) expect(await touchReach(estimate)).toEqual({ width: true, height: true, pressable: true })
-  await estimate.click()
-  const estimateDetails = page.getByTestId("result-tokens-details")
+  await expect(sizedLine).not.toContainText(ESTIMATE)
+  if (info.project.use.hasTouch === true) expect(await fingerWide(sizedDetails)).toBe(true)
+  const estimateDetails = await openDetails(page, sizedRow)
   await expect(estimateDetails).toContainText(RESULT_TOKENS)
-  await expect(estimateDetails.locator("dd")).toHaveText([EXACT_ESTIMATE, RESULT_NOT_BILLED])
+  await expect(estimateDetails.locator("dd")).toContainText([EXACT_ESTIMATE])
   await shoot("16-result-estimate", sizedRow)
-  await estimate.click()
+  await sizedDetails.click()
   await expect(estimateDetails).toHaveCount(0)
   if (info.project.use.hasTouch === true) {
     const short = "shots-short-estimate"
@@ -491,19 +513,18 @@ test("early rows, for a person to look at", async ({ page }, info) => {
       said(short, "completed", { durationMs: 300, annotation: SHORT_ESTIMATE, resultTokens: SHORT_ESTIMATED_TOKENS }),
     ])
     const shortRow = callRow(page, SHORT_ESTIMATED_COMMAND)
-    const shortCount = shortRow.getByTestId("result-tokens")
+    const shortDetails = shortRow.locator(".tool-header").first().getByTestId("row-details")
     const toggle = shortRow.locator(".tool-header > .tool-toggle")
-    await expect(shortCount).toHaveText(SHORT_ESTIMATE)
     const expanded = (await toggle.getAttribute("aria-expanded"))!
-    const [toggleBox, countBox] = [(await toggle.boundingBox())!, (await shortCount.boundingBox())!]
-    expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(countBox.x + LINE_SLACK_PX)
-    await page.touchscreen.tap(toggleBox.x + toggleBox.width - BESIDE_PX, countBox.y + countBox.height / 2)
+    const [toggleBox, detailsBox] = [(await toggle.boundingBox())!, (await shortDetails.boundingBox())!]
+    expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(detailsBox.x + LINE_SLACK_PX)
+    await page.touchscreen.tap(toggleBox.x + toggleBox.width - BESIDE_PX, detailsBox.y + detailsBox.height / 2)
     await expect(toggle).not.toHaveAttribute("aria-expanded", expanded)
     await expect(estimateDetails).toHaveCount(0)
-    await shortCount.tap()
-    await expect(estimateDetails).toBeVisible()
+    await shortDetails.tap()
+    await expect(estimateDetails).toContainText(RESULT_TOKENS)
     await shoot("17-short-estimate", shortRow)
-    await shortCount.tap()
+    await shortDetails.tap()
     await expect(estimateDetails).toHaveCount(0)
   }
 

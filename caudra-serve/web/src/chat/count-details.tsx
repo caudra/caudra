@@ -1,17 +1,26 @@
 import { Fragment, useId, useRef, useState, type ReactNode } from "react"
 
+import type { CountFact } from "@/chat/count-facts"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import "@/status/strip.css"
 
 const MOUSE = "mouse"
 /** Keeps the details clear of the screen's edges on a phone. */
-const EDGE_PX = 8
+export const EDGE_PX = 8
 
-/** A count as one exact figure under its name. */
-export interface CountFact {
-  label: string
-  value: string
+/** Facts as names and exact figures, a pair to a line. */
+export function FactList({ facts }: { facts: readonly CountFact[] }) {
+  return (
+    <dl className="status-details">
+      {facts.map(({ label, value }) => (
+        <Fragment key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </Fragment>
+      ))}
+    </dl>
+  )
 }
 
 /** A short count whose exact figures show above it while a mouse rests on it,
@@ -73,14 +82,7 @@ export function CountDetails({
         onInteractOutside={(event) => anchor.current?.contains(event.target as Node) && event.preventDefault()}
       >
         <p className="mb-2 font-medium">{title}</p>
-        <dl className="status-details">
-          {facts.map(({ label, value }) => (
-            <Fragment key={label}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
-            </Fragment>
-          ))}
-        </dl>
+        <FactList facts={facts} />
       </PopoverContent>
     </Popover>
   )

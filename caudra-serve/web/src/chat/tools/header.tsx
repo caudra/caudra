@@ -15,8 +15,7 @@ import type { ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
-import { CountDetails } from "@/chat/count-details"
-import { EARLY_NOTE, estimateText, PROVENANCE_LABELS, RESULT_TOKENS, resultFacts, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { cn } from "@/lib/utils"
 import "@/chat/tools/tools.css"
@@ -66,19 +65,22 @@ function ClockColumn({ clock }: { clock: HeaderClock }) {
 
 /** One line naming a call, the same wherever a call is named: chevron,
  * state, icon, verb, target, why it stands there, what it holds, chips, then
- * outside the toggle the result's token estimate, and its time. Every slot
- * keeps its width as the state changes, so nothing moves sideways. */
+ * outside the toggle its details, and its time. Every slot keeps its width as
+ * the state changes, so nothing moves sideways. */
 export function ToolHeader({
   parts,
   icon: Icon,
   open,
   onToggle,
+  details,
   action,
 }: {
   parts: HeaderParts
   icon: LucideIcon
   open: boolean
   onToggle: () => void
+  /** The row's ⋮, at the end of the line or in the gutter in front of it. */
+  details?: ReactNode
   /** A control beside the line, such as the way to an open approval. */
   action?: ReactNode
 }) {
@@ -100,11 +102,7 @@ export function ToolHeader({
           </span>
         ))}
       </button>
-      {parts.resultTokens !== null && (
-        <CountDetails title={RESULT_TOKENS} facts={resultFacts(parts.resultTokens)} className="tool-estimate" testId="result-tokens">
-          {estimateText(parts.resultTokens)}
-        </CountDetails>
-      )}
+      {details}
       {action}
       <ClockColumn clock={parts.clock} />
     </div>

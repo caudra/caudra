@@ -18,6 +18,7 @@
 
 .tool-header {
   display: flex;
+  position: relative;
   min-width: 0;
   align-items: center;
   font-size: 0.8125rem;
@@ -104,12 +105,8 @@
 .tool-annotation {
   flex-shrink: 1000;
 }
-.tool-header > .tool-estimate {
-  flex: none;
+.tool-header > .row-details {
   margin-inline-start: 0.25rem;
-  white-space: nowrap;
-  font-size: 0.75rem;
-  color: var(--muted-foreground);
 }
 /* Only what follows the first word ellipsizes, so a cut never splits the
  * word that says how the call went. */
@@ -201,6 +198,10 @@
 }
 .tool:is([data-frame="card"], [data-frame="window"]) > .tool-header {
   padding: 0.125rem;
+}
+/* A gutter ⋮ clears the card's border. */
+.tool:is([data-frame="card"], [data-frame="window"]) > .tool-header > .row-details[data-placement="gutter"] {
+  right: calc(100% + 1px);
 }
 .tool-body {
   display: flex;

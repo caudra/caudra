@@ -1,0 +1,27 @@
+/* A mouse sees a row's ⋮ while it rests on the ⋮'s line, or anywhere on a
+ * gutter ⋮'s row, while focus is in that line, and while the details are
+ * open. A finger always sees it, at the end of the line. */
+@media (pointer: fine) {
+  .row-details {
+    opacity: 0;
+    transition: opacity 120ms ease-out;
+  }
+  :hover > .row-details,
+  :focus-within > .row-details,
+  .timeline-row:hover .row-details[data-placement="gutter"],
+  .row-details[data-state="open"] {
+    opacity: 1;
+  }
+  /* In front of the row, through the timeline row's 1rem left padding and
+   * 0.5rem past it, where the timeline is wide enough to leave that much
+   * margin beside a full 46rem lane and its scrollbar. Narrower, it stays
+   * at the end of the line. */
+  @container timeline (width >= 48rem) {
+    .timeline-row .row-details[data-placement="gutter"] {
+      position: absolute;
+      top: 50%;
+      right: 100%;
+      translate: 0 -50%;
+    }
+  }
+}

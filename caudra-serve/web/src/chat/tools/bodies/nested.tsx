@@ -3,10 +3,11 @@ import { useContext, useMemo } from "react"
 import { toolOutputSchema } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { CodeBlock } from "@/chat/code-block"
+import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
 import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
 import { ToolHeader } from "@/chat/tools/header"
-import { exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
+import { exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, rowName, STATE_LABELS, toolDetails, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { Nest } from "@/chat/tools/nesting"
 import { useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
@@ -63,15 +64,22 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     literal: !!entry.literal,
     qualifier: call.qualifier ?? exitLabel(output) ?? (call.execution === "failed" ? STATE_LABELS.failed : problem && PROBLEM_LABELS[problem].state),
     annotation: call.annotation ?? null,
-    resultTokens: null,
     chips: [],
     tone: toneOf(call.execution, problem !== null || foundNothing(output)),
     clock: call.durationMs === undefined ? null : { ms: call.durationMs },
   }
   const shown = provenanceParts(parts, call)
+  const details = toolDetails({ ...call, toolName: call.tool })
+  const detailsKey = useRowDetailsKey(details)
   return (
-    <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance}>
-      <ToolHeader parts={shown} icon={entry.icon} open={open} onToggle={() => setOpen(!open)} />
+    <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
+      <ToolHeader
+        parts={shown}
+        icon={entry.icon}
+        open={open}
+        onToggle={() => setOpen(!open)}
+        details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control} />}
+      />
       {open && (
         <Nest>
           <div className="tool-body">
