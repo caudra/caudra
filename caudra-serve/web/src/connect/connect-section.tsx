@@ -14,7 +14,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, LAST_CHECK, LOG_ENTRY_LABEL, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -37,6 +37,46 @@ export function connectLabel(status: ConnectStatus, now: number): string {
   if (status.label_pending) return LABEL_PENDING_STATUS
   if (status.state !== "online") return "Connecting"
   return status.certificate_valid_until !== null && status.certificate_valid_until > now ? "Online" : "Waiting for certificate"
+}
+
+const HTTPS = "https://"
+
+function moment(milliseconds: number): string {
+  return new Date(milliseconds).toLocaleString()
+}
+
+/** Whether the log looks flooded, each foreign certificate the Certificate
+ * Transparency watch found, then when its last full check succeeded, or that
+ * the state is unknown. */
+function Transparency({ transparency }: { transparency: ConnectStatus["transparency"] }) {
+  const { checked_at: checkedAt, error, overflow, foreign, omitted } = transparency
+  return (
+    <>
+      {overflow !== null && (
+        <div role="alert" className="flex flex-col gap-1 text-xs text-destructive" data-testid="connect-flooded-log">
+          <p>{FLOODED_LOG} It lists {overflow} certificates, so each check reads only the newest.</p>
+          <p><a className="underline" href={TRUST_MODEL_URL} target="_blank" rel="noreferrer">{TRUST_MODEL_LABEL}</a></p>
+        </div>
+      )}
+      {foreign.map((certificate) => (
+        <div key={`${certificate.issuer}/${certificate.serial}`} role="alert" className="flex flex-col gap-1 text-xs text-destructive" data-testid="connect-foreign-certificate">
+          <p>{FOREIGN_CERTIFICATE}</p>
+          <p className="break-all">Serial {certificate.serial}, issued by {certificate.issuer}, valid from {moment(certificate.not_before)} until {moment(certificate.not_after)}.</p>
+          <p className="flex gap-3">
+            {certificate.link.startsWith(HTTPS) && <a className="underline" href={certificate.link} target="_blank" rel="noreferrer">{LOG_ENTRY_LABEL}</a>}
+            <a className="underline" href={TRUST_MODEL_URL} target="_blank" rel="noreferrer">{TRUST_MODEL_LABEL}</a>
+          </p>
+        </div>
+      ))}
+      {omitted > 0 && <p role="alert" className="text-xs text-destructive" data-testid="connect-omitted-foreign">{omitted} {MORE_FOREIGN}</p>}
+      {error !== null && (
+        <p className="text-xs text-muted-foreground" data-testid="connect-transparency">
+          {TRANSPARENCY_UNKNOWN} {error}.{checkedAt !== null && <> {LAST_CHECK} {moment(checkedAt)}.</>}
+        </p>
+      )}
+      {error === null && checkedAt !== null && <p className="text-xs text-muted-foreground" data-testid="connect-transparency">{TRANSPARENCY_CHECKED} {moment(checkedAt)}.</p>}
+    </>
+  )
 }
 
 export function ConnectSection() {
@@ -118,6 +158,7 @@ export function ConnectSection() {
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       {available && status.tunnel_error && <p role="alert" className="text-xs text-destructive">Tunnel: {status.tunnel_error}</p>}
       {available && status.certificate_error && <p role="alert" className="text-xs text-destructive">Certificate: {status.certificate_error}</p>}
+      {status && <Transparency transparency={status.transparency} />}
       {available && (
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" disabled={busy !== null || status.suspended !== null} onClick={() => {

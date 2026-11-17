@@ -12,6 +12,7 @@ use tokio::runtime::Builder;
 use url::Url;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange};
+use super::transparency::{MAX_ENTRIES, TransparencyStatus};
 use super::{
     Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
     HTTPS_SCHEME, ROTATE_ANSWER_WITHIN, ROTATION_OFF, ROTATION_WITHOUT_ADDRESS, RelayNetwork,
@@ -37,6 +38,15 @@ const KNOWN_NETWORKS: &str = "Networks already seen keep working.";
 const ROTATION_CONSEQUENCES: &str = "The current address stops working once the relay accepts the new one. Its bookmarks and QR codes stop working, and browsers sign in again at the new address. Linked nodes get the new address automatically while they are linked, including nodes that reach this server only through connect.";
 const ROTATED_LINE: &str = "caudra connect moved this server to a new address.";
 const ROTATION_PENDING_LABEL: &str = "Address rotation pending:";
+const FOREIGN_CERTIFICATE: &str =
+    "Warning: a logged certificate for this device's name has a key this device never made.";
+const TRUST_MODEL_URL: &str = "https://caudra.ai/docs/connect/#trust-model";
+const TRUST_MODEL: &str = "This device did not order it. See";
+const MORE_FOREIGN: &str = "more foreign certificates that expire sooner are not listed.";
+const FLOODED_LOG: &str = "Warning: someone may be flooding the log for this device's name.";
+const CHECKED_AT: &str = "Certificate Transparency: checked at";
+const TRANSPARENCY_UNKNOWN: &str = "Certificate Transparency: unknown. The last check failed:";
+const LAST_CHECK: &str = "The last full check succeeded at";
 
 /// Turns connect on in the running server, and answers its status, a link
 /// that signs a browser in once the browser address has its certificate,
@@ -397,7 +407,63 @@ fn status_lines(status: &ConnectStatus) -> String {
     {
         lines.push_str(&format!("\n{CAP_NOTICE} {until}. {KNOWN_NETWORKS}"));
     }
+    lines.push_str(&transparency_lines(&status.transparency));
     lines
+}
+
+/// What the Certificate Transparency watch found: each foreign certificate,
+/// whether the log looks flooded, then when the last full check succeeded,
+/// or that the state is unknown.
+fn transparency_lines(transparency: &TransparencyStatus) -> String {
+    let mut lines = String::new();
+    for foreign in &transparency.foreign {
+        lines.push_str(&format!(
+            "\n{FOREIGN_CERTIFICATE} Serial {}, issued by {}, valid from {} until {}: {}",
+            printable(&foreign.serial),
+            printable(&foreign.issuer),
+            moment(foreign.not_before),
+            moment(foreign.not_after),
+            foreign.link
+        ));
+    }
+    if transparency.omitted > 0 {
+        lines.push_str(&format!("\n{} {MORE_FOREIGN}", transparency.omitted));
+    }
+    if !transparency.foreign.is_empty() {
+        lines.push_str(&format!("\n{TRUST_MODEL} {TRUST_MODEL_URL}"));
+    }
+    if let Some(listed) = transparency.overflow {
+        lines.push_str(&format!(
+            "\n{FLOODED_LOG} It lists {listed} certificates, so each check reads only the newest {MAX_ENTRIES}. See {TRUST_MODEL_URL}"
+        ));
+    }
+    match (&transparency.error, transparency.checked_at) {
+        (Some(error), checked_at) => {
+            lines.push_str(&format!("\n{TRANSPARENCY_UNKNOWN} {error}."));
+            if let Some(at) = checked_at {
+                lines.push_str(&format!(" {LAST_CHECK} {}.", moment(at)));
+            }
+        }
+        (None, Some(at)) => lines.push_str(&format!("\n{CHECKED_AT} {}.", moment(at))),
+        (None, None) => {}
+    }
+    lines
+}
+
+/// Text from the log with its control characters dropped, so a certificate
+/// field cannot rewrite the terminal it prints to.
+fn printable(logged: &str) -> String {
+    logged
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+fn moment(milliseconds: u64) -> String {
+    i64::try_from(milliseconds)
+        .ok()
+        .and_then(|milliseconds| Timestamp::from_millisecond(milliseconds).ok())
+        .map_or_else(|| milliseconds.to_string(), |moment| moment.to_string())
 }
 
 /// Why an active connect shows no address.
@@ -442,13 +508,16 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        AUTO_DESTINATION, CAP_NOTICE, Connect, ConnectState, ConnectStatus, FORGOTTEN_LINE,
-        KNOWN_NETWORKS, MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE,
-        ROTATION_PENDING_LABEL, RelayNetwork, connect_forget, connect_location_change,
-        label_pending_line, refused, rotation_lines, status_lines,
+        AUTO_DESTINATION, CAP_NOTICE, CHECKED_AT, Connect, ConnectState, ConnectStatus,
+        FLOODED_LOG, FOREIGN_CERTIFICATE, FORGOTTEN_LINE, KNOWN_NETWORKS, MORE_FOREIGN,
+        MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE,
+        ROTATION_PENDING_LABEL, RelayNetwork, TRANSPARENCY_UNKNOWN, TRUST_MODEL, TRUST_MODEL_URL,
+        TransparencyStatus, connect_forget, connect_location_change, label_pending_line, refused,
+        rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
+    use crate::connect::transparency::ForeignCertificate;
     use crate::connect::{ROTATION_LIMIT, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
@@ -467,6 +536,15 @@ mod tests {
     const CAP_DURATION: u64 = 60_000;
     const REFUSED_ROTATION: &str =
         "The relay refused the new address: relay too old. Rotate again.";
+    const FOREIGN_SERIAL: &str = "03a1b2c3";
+    const FOREIGN_ISSUER: &str = "C=US, O=Let's Encrypt, CN=R11";
+    const FOREIGN_LINK: &str = "https://crt.sh/?id=42";
+    const SEARCH_FAILED: &str = "the certificate transparency search answered HTTP 502";
+    const FLOODED_COUNT: usize = 9_000;
+    const OMITTED_FOREIGN: usize = 3;
+    const FLOODED_COUNT_TEXT: &str = "9000";
+    const SPOOFING_ISSUER: &str = "CN=R11\u{1b}[2K\rCertificate Transparency: checked at";
+    const CARRIAGE_RETURN: char = '\r';
 
     #[test_case((); "suspension_conflict")]
     fn a_suspension_conflict_is_a_cli_error_not_a_success_status(_: ()) {
@@ -669,6 +747,7 @@ mod tests {
             label_pending: false,
             rotation_pending: None,
             rotation_refused: None,
+            transparency: TransparencyStatus::default(),
         }
     }
 
@@ -750,6 +829,73 @@ mod tests {
         };
 
         assert_eq!(rotation_lines(&answered).starts_with(ROTATED_LINE), moved);
+    }
+
+    /// Each foreign certificate gets a warning, and a failed check says the
+    /// state is unknown rather than clean, beside the last check that passed.
+    #[test_case(false, None, None, &[CHECKED_AT] ; "clean")]
+    #[test_case(true, None, None, &[FOREIGN_CERTIFICATE, FOREIGN_SERIAL, FOREIGN_ISSUER, FOREIGN_LINK, MORE_FOREIGN, TRUST_MODEL, TRUST_MODEL_URL, CHECKED_AT] ; "foreign")]
+    #[test_case(false, Some(SEARCH_FAILED), None, &[TRANSPARENCY_UNKNOWN, SEARCH_FAILED] ; "unknown")]
+    #[test_case(false, None, Some(FLOODED_COUNT), &[FLOODED_LOG, FLOODED_COUNT_TEXT, TRUST_MODEL_URL, CHECKED_AT] ; "flooded")]
+    fn status_shows_the_transparency_watch(
+        foreign: bool,
+        error: Option<&str>,
+        overflow: Option<usize>,
+        said: &[&str],
+    ) {
+        let watched = ConnectStatus {
+            transparency: TransparencyStatus {
+                checked_at: Some(VALID_UNTIL),
+                error: error.map(str::to_owned),
+                overflow,
+                foreign: foreign
+                    .then(|| ForeignCertificate {
+                        serial: FOREIGN_SERIAL.to_owned(),
+                        issuer: FOREIGN_ISSUER.to_owned(),
+                        not_before: VALID_UNTIL,
+                        not_after: VALID_UNTIL,
+                        link: FOREIGN_LINK.to_owned(),
+                    })
+                    .into_iter()
+                    .collect(),
+                omitted: if foreign { OMITTED_FOREIGN } else { 0 },
+            },
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        let lines = status_lines(&watched);
+
+        for said in said {
+            assert!(lines.contains(said), "{lines}");
+        }
+        assert_eq!(lines.contains(FOREIGN_CERTIFICATE), foreign, "{lines}");
+        assert_eq!(lines.contains(MORE_FOREIGN), foreign, "{lines}");
+        assert_eq!(lines.contains(FLOODED_LOG), overflow.is_some(), "{lines}");
+        assert_eq!(lines.contains(CHECKED_AT), error.is_none(), "{lines}");
+    }
+
+    #[test_case(SPOOFING_ISSUER ; "escape_sequence")]
+    fn logged_fields_print_without_control_characters(issuer: &str) {
+        let watched = TransparencyStatus {
+            foreign: vec![ForeignCertificate {
+                serial: format!("{FOREIGN_SERIAL}{CARRIAGE_RETURN}"),
+                issuer: issuer.to_owned(),
+                not_before: VALID_UNTIL,
+                not_after: VALID_UNTIL,
+                link: FOREIGN_LINK.to_owned(),
+            }],
+            ..TransparencyStatus::default()
+        };
+
+        let lines = transparency_lines(&watched);
+
+        assert!(
+            lines
+                .lines()
+                .all(|line| !line.chars().any(char::is_control)),
+            "{lines:?}"
+        );
+        assert!(lines.contains(FOREIGN_SERIAL), "{lines:?}");
     }
 
     #[test_case(ConnectState::Online, Some(VALID_UNTIL), "online at https://quiet-otter-7f3k.d.caudra.net.", CERTIFICATE_LINE ; "online_with_a_certificate")]

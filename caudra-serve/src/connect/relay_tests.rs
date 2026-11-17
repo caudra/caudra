@@ -120,6 +120,7 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
     let network = RelayNetwork {
         roots_pem: Some(format!("{}\n{}", eu.relay.root_pem(), us.relay.root_pem())),
         relay_address: None,
+        transparency: None,
     };
     let connect = Arc::new(Connect::with_locations(
         Some(config),
@@ -231,6 +232,7 @@ impl LocalRelay {
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),
                 relay_address: Some(self.relay.addr()),
+                transparency: None,
             }),
             ..Access::default()
         }

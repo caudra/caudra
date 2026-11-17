@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, connectApi, connectChangeSchema, type ConnectStatus } from "@/connect/api"
+import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, FLOODED_LOG, FOREIGN_CERTIFICATE, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
 import { ConnectSection, CONNECT_UNAVAILABLE, connectLabel } from "@/connect/connect-section"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
@@ -16,12 +16,16 @@ const ROTATION_OFF = "caudra connect is off. Turn it on with caudra connect befo
 const NOW = Date.UTC(2026, 10, 15)
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
 const CONTACT = "abuse@caudra.ai"
 const SUSPENSION = { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: REFUSED, time: NOW }
 const CAP_DURATION = 60_000
+const SEARCH_FAILED = "the certificate transparency search answered HTTP 502"
+const FOREIGN = { serial: "03a1b2c3", issuer: "C=US, O=Let's Encrypt, CN=R11", not_before: NOW, not_after: NOW + 60_000, link: "https://crt.sh/?id=42" }
+const FLOODED_COUNT = 9000
+const OMITTED_COUNT = 3
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 afterEach(() => {
@@ -146,6 +150,58 @@ test.each([true, false])("a network cap notice is shown only before it expires: 
   const { store } = server({ ...ONLINE, client_networks_capped_until: until })
   const container = await mount(store)
   expect(container.textContent?.includes(CAP_NOTICE)).toBe(future)
+})
+
+test("a foreign certificate shows a warning with its serial, issuer, validity, and log entry", async () => {
+  const { store } = server({ ...ONLINE, transparency: { checked_at: NOW, error: null, overflow: null, foreign: [FOREIGN, { ...FOREIGN, serial: "04", link: "javascript:alert(1)" }], omitted: OMITTED_COUNT } })
+  const container = await mount(store)
+  const warnings = [...container.querySelectorAll('[data-testid="connect-foreign-certificate"]')]
+  expect(warnings).toHaveLength(2)
+  for (const warning of warnings) {
+    expect(warning.getAttribute("role")).toBe("alert")
+    expect(warning.textContent).toContain(FOREIGN_CERTIFICATE)
+    expect(warning.textContent).toContain(FOREIGN.issuer)
+    expect(warning.textContent).toContain(new Date(FOREIGN.not_before).toLocaleString())
+    expect(warning.textContent).toContain(new Date(FOREIGN.not_after).toLocaleString())
+  }
+  expect(warnings[0].textContent).toContain(FOREIGN.serial)
+  expect([...warnings[0].querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([FOREIGN.link, TRUST_MODEL_URL])
+  expect([...warnings[1].querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([TRUST_MODEL_URL])
+  expect(container.querySelector('[data-testid="connect-omitted-foreign"]')?.textContent).toBe(`${OMITTED_COUNT} ${MORE_FOREIGN}`)
+})
+
+test.each<[ConnectStatus["transparency"], string | null, boolean]>([
+  [{ checked_at: NOW, error: null, overflow: null, foreign: [], omitted: 0 }, TRANSPARENCY_CHECKED, true],
+  [{ checked_at: NOW, error: SEARCH_FAILED, overflow: null, foreign: [], omitted: 0 }, TRANSPARENCY_UNKNOWN, true],
+  [{ checked_at: null, error: SEARCH_FAILED, overflow: null, foreign: [], omitted: 0 }, TRANSPARENCY_UNKNOWN, false],
+  [{ checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 }, null, false],
+])("the transparency watch %j reads %s", async (transparency, said, showsTime) => {
+  const { store } = server({ ...ONLINE, transparency })
+  const container = await mount(store)
+  const line = container.querySelector('[data-testid="connect-transparency"]')?.textContent ?? null
+  if (said === null) return expect(line).toBeNull()
+  expect(line).toContain(said)
+  if (transparency.error) expect(line).toContain(transparency.error)
+  expect(line?.includes(new Date(NOW).toLocaleString())).toBe(showsTime)
+  expect(container.querySelector('[data-testid="connect-foreign-certificate"]')).toBeNull()
+  expect(container.querySelector('[data-testid="connect-flooded-log"]')).toBeNull()
+  expect(container.querySelector('[data-testid="connect-omitted-foreign"]')).toBeNull()
+})
+
+test("a flooded log is a warning of its own beside the last check", async () => {
+  const { store } = server({ ...ONLINE, transparency: { checked_at: NOW, error: null, overflow: FLOODED_COUNT, foreign: [], omitted: 0 } })
+  const container = await mount(store)
+  const warning = container.querySelector('[data-testid="connect-flooded-log"]')
+  expect(warning?.getAttribute("role")).toBe("alert")
+  expect(warning?.textContent).toContain(FLOODED_LOG)
+  expect(warning?.textContent).toContain(String(FLOODED_COUNT))
+  expect([...warning!.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([TRUST_MODEL_URL])
+  expect(container.querySelector('[data-testid="connect-transparency"]')?.textContent).toContain(TRANSPARENCY_CHECKED)
+})
+
+test("a status from before the flood warning reads as not flooded", () => {
+  const { transparency } = connectStatusSchema.parse({ ...ONLINE, transparency: { checked_at: NOW, error: null, foreign: [] } })
+  expect(transparency.overflow).toBeNull()
 })
 
 test("a label the relay has not accepted shows no address and says why", async () => {

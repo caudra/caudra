@@ -22,6 +22,15 @@ export const MAYBE_ROTATED_AWAY = "The rotation failed and this server no longer
 export const ROTATION_PENDING_LABEL = "Address rotation pending:"
 export const ROTATE_LABEL = "Rotate address"
 export const ROTATING_LABEL = "Rotating…"
+export const FOREIGN_CERTIFICATE = "Warning: a logged certificate for this device's name has a key this device never made. This device did not order it."
+export const TRUST_MODEL_URL = "https://caudra.ai/docs/connect/#trust-model"
+export const TRUST_MODEL_LABEL = "What this means"
+export const LOG_ENTRY_LABEL = "Log entry"
+export const TRANSPARENCY_CHECKED = "Certificate Transparency: checked at"
+export const TRANSPARENCY_UNKNOWN = "Certificate Transparency: unknown. The last check failed:"
+export const LAST_CHECK = "The last full check succeeded at"
+export const FLOODED_LOG = "Warning: someone may be flooding the log for this device's name."
+export const MORE_FOREIGN = "more foreign certificates that expire sooner are not listed."
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -50,6 +59,23 @@ export const connectStatusSchema = z.object({
   label_pending: z.boolean().default(false),
   rotation_pending: z.string().nullable().default(null),
   rotation_refused: z.string().nullable().default(null),
+  transparency: z.object({
+    checked_at: z.number().int().nonnegative().nullable(),
+    error: z.string().nullable(),
+    /** How many entries the log lists for the device's names, when that is
+     * more than one check reads. */
+    overflow: z.number().int().nonnegative().nullable().default(null),
+    foreign: z.array(z.object({
+      serial: z.string(),
+      issuer: z.string(),
+      not_before: z.number().int().nonnegative(),
+      not_after: z.number().int().nonnegative(),
+      link: z.string(),
+    })),
+    /** How many more foreign certificates the watch found, each expiring no
+     * later than any in `foreign`. */
+    omitted: z.number().int().nonnegative().default(0),
+  }).default({ checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 }),
   /** Only in a rotation's answer to a browser that asked through the old
    * address: a one-time link that signs it in at the new one. */
   sign_in_url: z.string().optional(),

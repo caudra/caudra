@@ -1,8 +1,10 @@
 //! What connect keeps in `<state>/connect/`, each file owner-only: the
 //! device key, the secret label of the device's address and the one a
 //! rotation waits to replace it with, the device the relay
-//! registered, the self-signed certificate, the CA certificate, and an order
-//! the relay may still be working on.
+//! registered, the self-signed certificate, the CA certificate, an order
+//! the relay may still be working on, the hashes of every TLS key the device
+//! made with when that record last lost some, and what the Certificate
+//! Transparency watch read.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -28,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
 use url::Url;
 
+use super::transparency::Watched;
 use super::{ConnectFailure, Suspension};
 
 pub(crate) const CONNECT_DIRECTORY: &str = "connect";
@@ -44,8 +47,14 @@ const CORRUPT_EXTENSION: &str = "corrupt";
 const SELF_SIGNED_FILE: &str = "self-signed.json";
 const CERTIFICATE_FILE: &str = "certificate.json";
 const ORDER_FILE: &str = "order.json";
+pub(super) const KEYS_FILE: &str = "keys.json";
+pub(super) const KEYS_LOST_FILE: &str = "keys-lost.json";
+const TRANSPARENCY_FILE: &str = "transparency.json";
 const FORGOTTEN_DIRECTORY: &str = "connect-forgotten";
 const FILE_LIMIT: usize = 64 * 1024;
+/// The watch keeps an ID for each entry logged for the device's names, and
+/// the details of each foreign certificate.
+const TRANSPARENCY_FILE_LIMIT: usize = 1024 * 1024;
 const WARNING_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(all(test, unix))]
 const PRIVATE_MODE: u32 = 0o700;
@@ -516,6 +525,51 @@ impl Store {
         self.save_json(ORDER_FILE, order)
     }
 
+    /// The SHA-256 of the SubjectPublicKeyInfo of each TLS key the device
+    /// made for a CA certificate, in hex, oldest first.
+    pub(crate) fn key_history(&self) -> Result<Option<Vec<String>>, ConnectFailure> {
+        self.json(KEYS_FILE)
+    }
+
+    pub(crate) fn save_key_history(&self, hashes: &[String]) -> Result<(), ConnectFailure> {
+        self.save_json(KEYS_FILE, Some(&hashes))
+    }
+
+    /// Moves a key history that does not load aside, beside the original.
+    /// One that loads by now, or is gone, was set aside or rebuilt by
+    /// another writer, and stays as it is.
+    pub(crate) fn set_aside_key_history(&self) -> Result<(), ConnectFailure> {
+        if self.key_history().is_ok() {
+            return Ok(());
+        }
+        let path = self.directory.join(KEYS_FILE);
+        match fs::rename(&path, path.with_extension(CORRUPT_EXTENSION)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            renamed => renamed?,
+        }
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
+    }
+
+    /// The unix second the key history last lost a key of a certificate
+    /// the device ordered.
+    pub(crate) fn keys_lost_at(&self) -> Result<Option<u64>, ConnectFailure> {
+        self.json(KEYS_LOST_FILE)
+    }
+
+    pub(crate) fn save_keys_lost_at(&self, lost_at: u64) -> Result<(), ConnectFailure> {
+        self.save_json(KEYS_LOST_FILE, Some(&lost_at))
+    }
+
+    pub(crate) fn transparency(&self) -> Result<Option<Watched>, ConnectFailure> {
+        self.json(TRANSPARENCY_FILE)
+    }
+
+    pub(crate) fn save_transparency(&self, watched: &Watched) -> Result<(), ConnectFailure> {
+        self.save_json(TRANSPARENCY_FILE, Some(watched))
+    }
+
     /// Removes everything connect kept.
     pub(crate) fn wipe(&self) -> io::Result<()> {
         self.wipe_with(|| self.sync_state())
@@ -547,7 +601,12 @@ impl Store {
     }
 
     fn file(&self, name: &str) -> Result<PrivateFile, PrivateFileError> {
-        PrivateFile::new(self.directory.join(name), FILE_LIMIT)
+        let limit = if name == TRANSPARENCY_FILE {
+            TRANSPARENCY_FILE_LIMIT
+        } else {
+            FILE_LIMIT
+        };
+        PrivateFile::new(self.directory.join(name), limit)
     }
 
     fn load(&self, name: &str) -> Result<Option<Vec<u8>>, ConnectFailure> {
@@ -569,9 +628,19 @@ impl Store {
         Self::save_file(self.file(name)?, contents)
     }
 
+    /// A file that outgrew its limit cannot be loaded for its revision, so it
+    /// is removed and replaced.
     fn save_file(file: PrivateFile, contents: Option<&[u8]>) -> Result<(), ConnectFailure> {
         loop {
-            let snapshot = file.load()?;
+            let snapshot = match file.load() {
+                Err(PrivateFileError::TooLarge) => match fs::remove_file(file.path()) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(error.into());
+                    }
+                    _ => continue,
+                },
+                loaded => loaded?,
+            };
             match file.compare_exchange(&snapshot.revision, contents) {
                 Err(PrivateFileError::Conflict) => continue,
                 written => return Ok(written.map(drop)?),
@@ -623,14 +692,15 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FORGOTTEN_DIRECTORY, KEY_FILE,
-        LABEL_FILE, NEXT_LABEL_FILE, PendingRegistration, RETIRING_EXTENSION, RetiringDevice,
-        Store, StoredDevice, WARNING_INTERVAL, private_state, warning_due,
+        CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FILE_LIMIT, FORGOTTEN_DIRECTORY,
+        KEY_FILE, KEYS_FILE, LABEL_FILE, NEXT_LABEL_FILE, PendingRegistration, RETIRING_EXTENSION,
+        RetiringDevice, Store, StoredDevice, WARNING_INTERVAL, private_state, warning_due,
     };
     use crate::connect::ConnectFailure;
     use test_case::test_case;
 
     const BLOCKED: &[u8] = b"blocked";
+    const KEY_HASH: &str = "5d41402abc4b2a76b9719d911017c592";
     const SYNC_FAILED: &str = "state directory sync failed";
     const OTHER_RECORD: &str = "renamed.json";
     #[cfg(unix)]
@@ -640,6 +710,46 @@ mod tests {
     #[cfg(unix)]
     const MODE_BITS: u32 = 0o777;
     const LEGACY_DEVICE: &str = r#"{"id":"id","name":"device","host":"device.d.example.net","relay":"https://relay.example.net"}"#;
+
+    /// A key history another writer rebuilt or set aside first stays as
+    /// that writer left it.
+    #[test_case(true ; "rebuilt")]
+    #[test_case(false ; "gone")]
+    fn a_key_history_another_writer_handled_stays(rebuilt: bool) {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let hashes = [KEY_HASH.to_owned()];
+        if rebuilt {
+            store.save_key_history(&hashes).unwrap();
+        }
+
+        store.set_aside_key_history().unwrap();
+
+        let kept = rebuilt.then(|| hashes.to_vec());
+        assert_eq!(store.key_history().unwrap(), kept);
+        assert!(
+            !store
+                .directory
+                .join(KEYS_FILE)
+                .with_extension(CORRUPT_EXTENSION)
+                .exists()
+        );
+    }
+
+    /// A file that outgrew its limit no longer loads, so a save replaces it.
+    #[test]
+    fn a_save_replaces_a_file_past_its_limit() {
+        let state = private_state();
+        let store = Store::new(state.path());
+        let hashes = [KEY_HASH.to_owned()];
+        store.save_key_history(&[]).unwrap();
+        fs::write(store.directory.join(KEYS_FILE), vec![b' '; FILE_LIMIT + 1]).unwrap();
+        assert!(store.key_history().is_err());
+
+        store.save_key_history(&hashes).unwrap();
+
+        assert_eq!(store.key_history().unwrap(), Some(hashes.to_vec()));
+    }
 
     #[test_case((); "legacy_device")]
     fn a_device_saved_before_locations_and_labels_still_loads(_: ()) {

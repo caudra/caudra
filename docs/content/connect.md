@@ -137,7 +137,7 @@ The relay sees:
 
 A link between a node and its hub stays private even from a relay operator who turns malicious. The Noise keys both sides pinned when they paired authenticate the link, and the link does not rely on TLS.
 
-Browsers rely on TLS and the public certificate authorities. The default relay keeps the account that orders certificates and the DNS token for the device names on a separate issuer host, which the internet cannot reach. That issuer binds each name to the key of the server that registered it, checks every request signature itself, and never moves a name to another key. Someone who takes over the relay host can therefore see traffic metadata and turn servers away, but cannot get a certificate for your server's name. Whoever runs the issuer controls DNS for the device names and that account. They could obtain a certificate for your server's name and then read and change that browser traffic, as with other hosted tunnels. If that is more trust than you want to give, [run your own relay](#run-your-own-relay) or reach the server over a tailnet.
+Browsers rely on TLS and the public certificate authorities. The default relay keeps the account that orders certificates and the DNS token for the device names on a separate issuer host, which the internet cannot reach. That issuer binds each name to the key of the server that registered it, checks every request signature itself, and never moves a name to another key. Someone who takes over the relay host can therefore see traffic metadata and turn servers away, but cannot get a certificate for your server's name. Whoever runs the issuer can get one, as the [trust model](#trust-model) explains.
 
 Certificate Transparency logs publish every certificate, so anyone can learn your server's name. The name is random and says nothing about you. The certificate names only `*.<name>.<location>.d.caudra.net`, so the logs never show the secret label. The relay closes every connection whose server name lacks the right label before it reaches your server or counts against the [client network limit](#abuse-and-limits). A scanner that reads the logs finds the name but cannot reach your sign-in page.
 
@@ -146,6 +146,27 @@ The label is not a password. Each TLS handshake and DNS lookup sends it unencryp
 A server that registered before secret labels makes one at its next start and orders a new certificate. Its address changes to the labelled form, and the address without the label stops working. Nodes that also reach this server over LAN or a tailnet learn the new address the next time they link. A node that reaches it only through connect needs a new invitation. Browsers must open the new address and sign in again. A relay that predates secret labels cannot store one. `caudra connect status` then says that its operator must upgrade it, and the server has no connect address until then. A relay with secret labels refuses to register a new server from a Caudra version without them.
 
 A server changes its label when you [rotate the address](#rotate-the-address), or when it lost the saved one. The relay takes 4 label changes per server in 24 hours. Past that, the relay keeps the label it has and the server sends the new label again later. A server that lost its label shows no connect address until the relay accepts the new one, and gives none to browsers or linked nodes. `caudra connect status` and the caudra connect section of the web UI say that it is waiting for the relay to accept a new address.
+
+## Trust model
+
+Whoever runs the issuer can obtain a certificate for your server's name without your server asking for it. The issuer holds the DNS credentials for the device names and the only certificate authority account that their CAA records allow. With such a certificate, they could read and change browser traffic to your server, as with other hosted tunnels. Linked nodes are safe from this, because the Noise keys they pinned authenticate the link.
+
+Browsers accept a certificate only if public Certificate Transparency logs signed a promise to publish it. So every certificate a browser would trust for your name becomes public, but a log can take hours to publish one. Only your server knows which TLS keys it made, so it watches the logs while connect is on:
+
+- It searches [crt.sh](https://crt.sh) for `*.<name>.<location>.d.caudra.net`, every name below it, and `<name>.<location>.d.caudra.net` itself. The search never includes the secret label.
+- It checks when connect starts, then about every 6 hours. After a failed check, it tries again after 10 minutes, and doubles the wait after each further failure, up to 6 hours.
+- crt.sh indexes the logs and can lag behind them or miss entries. A clean check means only that crt.sh listed no foreign certificate at that time.
+- It compares the public key of each logged certificate with every TLS key it made for its own orders. It records each key before it sends the order, so a certificate for an order whose answer never arrived still counts as its own. It reads each log entry once, and tries an entry that does not load or parse again at the next check.
+
+A logged certificate with any other key is foreign. `caudra connect status` and Devices then warn about it and show its serial number, issuer, validity, and a link to its log entry. The server also logs the warning once. The warning stays until 30 days after that certificate expires. The status lists the 100 foreign certificates that stay valid longest, and counts the others. Someone other than your server obtained that certificate, most likely whoever runs the issuer, or someone with access to its DNS or its certificate authority account. Stop opening the connect address in browsers, and reach the server in one of the ways below.
+
+When the log is out of reach, one of its entries does not load or parse, or the server cannot read its record of the keys it made, the status says that the state is unknown and when the last full check succeeded. A foreign certificate may go unseen until a check succeeds again.
+
+If the server could not save its record of TLS keys before it replaced a certificate or dropped an order, or that record does not load, it may have lost track of keys of its own. It then holds back the warning for a logged certificate with a key it does not know, if that certificate states a start of validity at or before the loss. While it holds one back, even one crt.sh no longer lists, the status says that the state is unknown, until that certificate has been expired for 30 days. A certificate with a key the server does not know and a later start of validity gets a warning at once.
+
+When crt.sh lists more than 500 certificates for your server's names, each check reads only the newest 500. A foreign certificate among the older entries would go unseen, so the status warns that someone may be flooding the log for the name. Treat that warning like a foreign certificate.
+
+To avoid trusting a relay operator with your browser traffic, [run your own relay](#run-your-own-relay) with its issuer inside it (`--issuer local`, the default), so the DNS credentials and the certificate authority account are yours. A tailnet or a direct link reaches the server without any relay.
 
 ## Rotate the address
 

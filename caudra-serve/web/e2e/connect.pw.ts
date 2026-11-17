@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, KNOWN_NETWORKS, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus } from "../src/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, type ConnectStatus } from "../src/connect/api"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -14,12 +14,16 @@ const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
 const CONTACT = "abuse@caudra.ai"
 const SUSPENSION_MESSAGE = "This device was reported for phishing."
 const BANNED = "This client network is banned from registering devices. Contact abuse@caudra.ai to appeal. Registration will retry later."
 const CLOSED = "This relay location is closed to new devices. Existing devices keep working. Registration will retry later."
 const CAP_DURATION = 60_000
+const SEARCH_FAILED = "the certificate transparency search answered HTTP 502"
+const FOREIGN = { serial: "03a1b2c3", issuer: "C=US, O=Let's Encrypt, CN=R11", not_before: Date.now(), not_after: Date.now() + CAP_DURATION, link: "https://crt.sh/?id=42" }
+const FLOODED_COUNT = 9000
+const OMITTED_COUNT = 3
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -87,6 +91,30 @@ test("a capped device keeps working for known client networks", async ({ page })
   await expect(section.getByTestId("connect-status")).toHaveText("Online")
   await expect(section.getByTestId("connect-cap")).toContainText(CAP_NOTICE)
   await expect(section.getByTestId("connect-cap")).toContainText(KNOWN_NETWORKS)
+})
+
+test("a foreign certificate warning stays through a failed check, which reads unknown, and a flooded log warns", async ({ page }) => {
+  let status: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: Date.now() + CAP_DURATION, transparency: { checked_at: Date.now(), error: null, overflow: null, foreign: [FOREIGN], omitted: OMITTED_COUNT } }
+  await page.route("**/api/connect", (route) => route.fulfill({ json: status }))
+  await signIn(page)
+  await openSettings(page)
+  await page.getByTestId("open-devices").click()
+  const section = page.getByTestId("connect-section")
+  const warning = section.getByTestId("connect-foreign-certificate")
+  await expect(warning).toContainText(FOREIGN_CERTIFICATE)
+  await expect(warning).toContainText(`Serial ${FOREIGN.serial}, issued by ${FOREIGN.issuer}`)
+  await expect(warning.getByRole("link", { name: "Log entry" })).toHaveAttribute("href", FOREIGN.link)
+  await expect(warning.getByRole("link", { name: "What this means" })).toHaveAttribute("href", TRUST_MODEL_URL)
+  await expect(section.getByTestId("connect-omitted-foreign")).toHaveText(`${OMITTED_COUNT} ${MORE_FOREIGN}`)
+  await expect(section.getByTestId("connect-transparency")).toContainText(TRANSPARENCY_CHECKED)
+  status = { ...status, transparency: { ...status.transparency, error: SEARCH_FAILED } }
+  await expect(section.getByTestId("connect-transparency")).toContainText(`${TRANSPARENCY_UNKNOWN} ${SEARCH_FAILED}.`)
+  await expect(warning).toBeVisible()
+  status = { ...status, transparency: { ...status.transparency, error: null, overflow: FLOODED_COUNT } }
+  const flooded = section.getByTestId("connect-flooded-log")
+  await expect(flooded).toContainText(`${FLOODED_LOG} It lists ${FLOODED_COUNT} certificates`)
+  await expect(flooded.getByRole("link", { name: "What this means" })).toHaveAttribute("href", TRUST_MODEL_URL)
+  await expect(warning).toBeVisible()
 })
 
 for (const [name, message] of [["banned", BANNED], ["closed", CLOSED]]) {

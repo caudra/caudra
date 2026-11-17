@@ -10,6 +10,7 @@ mod limits;
 #[cfg(test)]
 pub(crate) mod relay_tests;
 mod store;
+mod transparency;
 mod tunnel;
 
 #[cfg(debug_assertions)]
@@ -57,6 +58,7 @@ use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
 use limits::SignInLimits;
 use store::{PendingRegistration, RetiringDevice, Store, StoredDevice};
+use transparency::{CRT_SH, TransparencyStatus};
 
 pub(crate) use api::routes;
 #[cfg(test)]
@@ -330,6 +332,9 @@ pub(crate) struct ConnectStatus {
     /// until another rotation or forgetting the device.
     #[serde(default)]
     pub rotation_refused: Option<String>,
+    /// What the Certificate Transparency watch found for the device's names.
+    #[serde(default)]
+    pub transparency: TransparencyStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -451,13 +456,18 @@ pub struct RelayNetwork {
     pub roots_pem: Option<String>,
     /// Where the relay's host is reached, in place of resolving it.
     pub relay_address: Option<SocketAddr>,
+    /// The Certificate Transparency search the device watches its names in,
+    /// or `None` to watch none.
+    pub transparency: Option<Url>,
 }
 
 impl RelayNetwork {
     /// The system's, or in a debug build, what [`CA_FILE_VAR`] and
     /// [`RELAY_ADDRESS_VAR`] name. A CA file that does not read trusts no
-    /// relay at all.
+    /// relay at all. A relay of a test's own issues certificates no log
+    /// holds, so with a CA file the device watches no log.
     pub fn from_env() -> Self {
+        let transparency = Url::parse(CRT_SH).ok();
         #[cfg(debug_assertions)]
         {
             let roots_pem = env::var_os(CA_FILE_VAR)
@@ -473,12 +483,16 @@ impl RelayNetwork {
                 .ok()
                 .and_then(|address| address.parse().ok());
             Self {
+                transparency: transparency.filter(|_| roots_pem.is_none()),
                 roots_pem,
                 relay_address,
             }
         }
         #[cfg(not(debug_assertions))]
-        Self::default()
+        Self {
+            transparency,
+            ..Self::default()
+        }
     }
 }
 
@@ -778,8 +792,12 @@ impl Connect {
             label_pending: false,
             rotation_pending: None,
             rotation_refused: None,
+            transparency: TransparencyStatus::default(),
         };
         if let Some(config) = &config {
+            if let Err(error) = certificate::record_keys(&store, now()) {
+                tracing::warn!(%error, "could not add the kept TLS keys to the key history");
+            }
             status.suspended = store.suspension();
             let mut host = None;
             let kept = store
@@ -806,6 +824,7 @@ impl Connect {
                             .filter(|label| device.label_hash.as_ref() == Some(&label.hash()));
                         status.label_pending = label.is_some() && accepted.is_none();
                         status.host = accepted.map(|label| label.address(&device.host));
+                        status.transparency = transparency::kept_status(&store, &device.host);
                         status.device_host = Some(device.host.clone());
                         status.device_id = Some(device.id);
                         status.device_location = device.location;
@@ -1128,6 +1147,7 @@ impl Connect {
             status.client_networks_capped_until = None;
             status.rotation_pending = None;
             status.rotation_refused = None;
+            status.transparency = TransparencyStatus::default();
         });
         let mut status = self.status();
         status.retirement_queued = retired;
@@ -1461,6 +1481,7 @@ impl Connect {
         let result = tokio::try_join!(
             self.maintain_certificate(&session, &stop),
             tunnel::run(&self, &session, &stop),
+            transparency::run(&self, &session, &stop),
         );
         self.session().take();
         if let Err(error) = result {
@@ -1769,6 +1790,7 @@ impl Connect {
                 status.certificate_valid_until = None;
                 status.rotation_pending = None;
                 status.rotation_refused = None;
+                status.transparency = TransparencyStatus::default();
             });
             kept = None;
         }

@@ -14,6 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_connect::api::{CertificateOrder, CertificateState, CertificateStatus, ErrorCode};
 use caudra_connect::label::wildcard;
 use caudra_connect::{ConnectError, RelayClient};
+use caudra_storage::private_file::PrivateFileError;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -26,6 +27,7 @@ use x509_parser::parse_x509_certificate;
 use x509_parser::prelude::FromDer;
 
 use super::store::{PendingOrder, SelfSigned, Store, StoredCertificate};
+use super::transparency::spki_hash;
 use super::{ConnectFailure, provider};
 
 const NO_CHAIN: &str = "the relay issued a certificate without its chain";
@@ -34,6 +36,9 @@ const NO_REASON: &str = "the relay gave no reason";
 const OTHER_NAME: &str =
     "the certificate the relay issued is not for the wildcard below this device's host alone";
 const OTHER_KEY: &str = "the relay answered the order in flight with a certificate for another key";
+/// Far more keys than years of renewals make. Dropping older ones marks a
+/// loss, so a certificate for one is held back rather than flagged.
+pub(crate) const MAX_KEYS: usize = 512;
 
 /// The relay calls the certificate manager makes, so tests can stand in for
 /// the relay.
@@ -163,6 +168,102 @@ pub(crate) fn self_signed(store: &Store, host: &str) -> Result<SelfSigned, Conne
     Ok(made)
 }
 
+/// The SPKI hashes of every TLS key the device made for a CA certificate:
+/// the key history, and the keys of the kept certificate and order, which a
+/// history that could not be saved may lack. A history that does not read
+/// is an error, so the watch reports an unknown state rather than flag the
+/// device's own certificates.
+pub(crate) fn known_keys(store: &Store) -> Result<Vec<String>, ConnectFailure> {
+    read_known_keys(store, || {})
+}
+
+/// Reads the order, then the certificate, then the history, calling
+/// `between` after each of the first two. A key only moves the other way,
+/// and each move writes where the key goes before it leaves, so a move
+/// between two reads never hides a key.
+fn read_known_keys(
+    store: &Store,
+    mut between: impl FnMut(),
+) -> Result<Vec<String>, ConnectFailure> {
+    let order = store.order()?.map(|order| order.key_pem);
+    between();
+    let certificate = store.certificate()?.map(|kept| kept.key_pem);
+    between();
+    let mut keys = store.key_history()?.unwrap_or_default();
+    for hash in certificate
+        .into_iter()
+        .chain(order)
+        .filter_map(|pem| KeyPair::from_pem(&pem).ok())
+        .map(|key| spki_hash(&key.subject_public_key_info()))
+    {
+        if !keys.contains(&hash) {
+            keys.push(hash);
+        }
+    }
+    Ok(keys)
+}
+
+/// Adds the keys of the kept certificate and order to the key history. A
+/// history that does not load is set aside and rebuilt from them. Past
+/// [`MAX_KEYS`], the oldest are dropped once the loss is marked, and kept
+/// when it cannot be, so a renewal never waits on the mark.
+pub(crate) fn record_keys(store: &Store, now: u64) -> Result<(), ConnectFailure> {
+    set_aside_unreadable_key_history(store, now)?;
+    let recorded = store.key_history()?.map_or(0, |keys| keys.len());
+    let mut keys = known_keys(store)?;
+    if keys.len() == recorded {
+        return Ok(());
+    }
+    let excess = keys.len().saturating_sub(MAX_KEYS);
+    if excess > 0 {
+        match mark_keys_lost(store, now) {
+            Ok(()) => drop(keys.drain(..excess)),
+            Err(error) => {
+                tracing::warn!(%error, "could not mark the oldest TLS keys as lost, so the key history keeps them past its cap");
+            }
+        }
+    }
+    store.save_key_history(&keys)
+}
+
+/// Moves a key history that does not parse or outgrew its limit aside. It
+/// may have held keys of older certificates, so the loss is marked first,
+/// and a history whose loss cannot be marked stays where it is.
+pub(crate) fn set_aside_unreadable_key_history(
+    store: &Store,
+    now: u64,
+) -> Result<(), ConnectFailure> {
+    if let Err(
+        error @ (ConnectFailure::Corrupt(_) | ConnectFailure::Storage(PrivateFileError::TooLarge)),
+    ) = store.key_history()
+    {
+        tracing::warn!(%error, "the TLS key history does not load, so it is set aside and rebuilt from the kept keys");
+        mark_keys_lost(store, now)?;
+        store.set_aside_key_history()?;
+    }
+    Ok(())
+}
+
+/// Records that the key history lost keys at `now`, so the watch holds back
+/// alerts for certificates with unknown keys issued by then.
+fn mark_keys_lost(store: &Store, now: u64) -> Result<(), ConnectFailure> {
+    let marked = store.keys_lost_at().ok().flatten().unwrap_or(0);
+    store.save_keys_lost_at(now.max(marked))
+}
+
+/// When the key history last lost keys. A record that does not load counts
+/// as a loss at `now` and is written again.
+pub(crate) fn keys_lost_at(store: &Store, now: u64) -> Result<Option<u64>, ConnectFailure> {
+    match store.keys_lost_at() {
+        Err(error) => {
+            tracing::warn!(%error, "the record of lost TLS keys does not load, so it counts as a loss now");
+            store.save_keys_lost_at(now)?;
+            Ok(Some(now))
+        }
+        lost_at => lost_at,
+    }
+}
+
 /// `name` as the only name and the common name, since the relay refuses a
 /// CSR with any other, such as rcgen's default.
 fn params(name: &str) -> Result<CertificateParams, rcgen::Error> {
@@ -236,9 +337,9 @@ impl<R: Relay> CertificateManager<'_, R> {
     pub(crate) async fn advance(&self, now: u64) -> Result<Next, ConnectFailure> {
         if let Some(order) = self.store.order()? {
             if orders_only(&order, &wildcard(self.host)) {
-                return self.poll(order).await;
+                return self.poll(order, now).await;
             }
-            self.store.save_order(None)?;
+            self.drop_order(now)?;
         }
         let kept = self
             .store
@@ -252,18 +353,18 @@ impl<R: Relay> CertificateManager<'_, R> {
                 }
                 match kept.due(now) {
                     true => kept.cert_id,
-                    false if self.revoked(&kept).await? => None,
+                    false if self.revoked(&kept, now).await? => None,
                     false => return Ok(Next::At(kept.renew_at())),
                 }
             }
         };
-        self.order(replaces).await
+        self.order(replaces, now).await
     }
 
     /// Whether the relay revoked the kept certificate, which is then dropped
     /// so a fresh order replaces nothing. A relay that does not answer leaves
     /// it kept.
-    async fn revoked(&self, kept: &StoredCertificate) -> Result<bool, ConnectFailure> {
+    async fn revoked(&self, kept: &StoredCertificate, now: u64) -> Result<bool, ConnectFailure> {
         let status = match self.relay.certificate().await {
             Ok(status) => status,
             Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
@@ -271,7 +372,7 @@ impl<R: Relay> CertificateManager<'_, R> {
         };
         let revoked = status.state == CertificateState::Revoked && status.cert_id == kept.cert_id;
         if revoked {
-            self.drop_revoked()?;
+            self.drop_revoked(now)?;
         }
         Ok(revoked)
     }
@@ -279,14 +380,36 @@ impl<R: Relay> CertificateManager<'_, R> {
     /// Forgets the revoked certificate and any order for it, so the next
     /// advance orders with a fresh key. The revoked one stays presented
     /// until its replacement is installed.
-    fn drop_revoked(&self) -> Result<(), ConnectFailure> {
+    fn drop_revoked(&self, now: u64) -> Result<(), ConnectFailure> {
+        self.release_keys(now)?;
         self.store.save_certificate(None)?;
         self.store.save_order(None)
     }
 
+    fn drop_order(&self, now: u64) -> Result<(), ConnectFailure> {
+        self.release_keys(now)?;
+        self.store.save_order(None)
+    }
+
+    /// Records the keys of the kept certificate and order before one of them
+    /// leaves the store. When the history cannot take them, the loss is
+    /// marked, so the transparency watch holds back rather than flag a
+    /// certificate of the device's own.
+    fn release_keys(&self, now: u64) -> Result<(), ConnectFailure> {
+        if let Err(error) = record_keys(self.store, now) {
+            tracing::warn!(%error, "could not record the TLS keys leaving the connect state, so the transparency watch holds back alerts for certificates issued until now");
+            mark_keys_lost(self.store, now)?;
+        }
+        Ok(())
+    }
+
     /// Orders with a fresh key, which the CSR's only name is `*.<host>` for.
-    /// The order is kept before it is sent, so a restart never orders twice.
-    async fn order(&self, replaces: Option<String>) -> Result<Next, ConnectFailure> {
+    /// The order is kept and its key joins the key history before it is
+    /// sent, so a restart never orders twice and the transparency watch knows
+    /// the certificate as the device's own even when its answer is lost. A
+    /// history that cannot take the key never stops a renewal, since the
+    /// key is recorded again before it leaves the store.
+    async fn order(&self, replaces: Option<String>, now: u64) -> Result<Next, ConnectFailure> {
         let key = KeyPair::generate()?;
         let csr = params(&wildcard(self.host))?.serialize_request(&key)?;
         let order = PendingOrder {
@@ -296,7 +419,10 @@ impl<R: Relay> CertificateManager<'_, R> {
             submitted: false,
         };
         self.store.save_order(Some(&order))?;
-        self.submit(order).await
+        if let Err(error) = record_keys(self.store, now) {
+            tracing::warn!(%error, "could not add the new TLS key to the key history, ordering anyway");
+        }
+        self.submit(order, now).await
     }
 
     /// Sends `order`. The relay refuses a second order while one is in
@@ -307,7 +433,7 @@ impl<R: Relay> CertificateManager<'_, R> {
     /// for its key or its `replaces` is dropped, so the next advance orders
     /// anew with a fresh key. Any other refusal keeps the order to send again
     /// after the caller backs off.
-    async fn submit(&self, mut order: PendingOrder) -> Result<Next, ConnectFailure> {
+    async fn submit(&self, mut order: PendingOrder, now: u64) -> Result<Next, ConnectFailure> {
         let request = CertificateOrder {
             csr: order.csr.clone(),
             replaces: order.replaces.clone(),
@@ -322,9 +448,9 @@ impl<R: Relay> CertificateManager<'_, R> {
                 ..
             }) => {
                 if let Some(current) = self.issued_for(&order).await? {
-                    return self.settle(order, current);
+                    return self.settle(order, current, now);
                 }
-                self.store.save_order(None)?;
+                self.drop_order(now)?;
                 return Ok(Next::Poll);
             }
             Err(ConnectError::Api {
@@ -332,14 +458,14 @@ impl<R: Relay> CertificateManager<'_, R> {
                 ..
             }) => {
                 self.forget_replaced()?;
-                self.store.save_order(None)?;
+                self.drop_order(now)?;
                 return Ok(Next::Poll);
             }
             Err(ConnectError::Api {
                 code: ErrorCode::CertificateRevoked,
                 ..
             }) => {
-                self.drop_revoked()?;
+                self.drop_revoked(now)?;
                 return Ok(Next::Poll);
             }
             status => Some(status?),
@@ -347,7 +473,7 @@ impl<R: Relay> CertificateManager<'_, R> {
         order.submitted = true;
         self.store.save_order(Some(&order))?;
         match status {
-            Some(status) => self.settle(order, status),
+            Some(status) => self.settle(order, status, now),
             None => Ok(Next::Poll),
         }
     }
@@ -388,12 +514,12 @@ impl<R: Relay> CertificateManager<'_, R> {
         Ok(())
     }
 
-    async fn poll(&self, order: PendingOrder) -> Result<Next, ConnectFailure> {
+    async fn poll(&self, order: PendingOrder, now: u64) -> Result<Next, ConnectFailure> {
         if !order.submitted {
-            return self.submit(order).await;
+            return self.submit(order, now).await;
         }
         let status = self.relay.certificate().await?;
-        self.settle(order, status)
+        self.settle(order, status, now)
     }
 
     /// Keeps and installs the certificate the relay issued for `order`'s key,
@@ -405,15 +531,16 @@ impl<R: Relay> CertificateManager<'_, R> {
         &self,
         order: PendingOrder,
         status: CertificateStatus,
+        now: u64,
     ) -> Result<Next, ConnectFailure> {
         match status.state {
             CertificateState::Pending | CertificateState::Unknown => Ok(Next::Poll),
             CertificateState::Revoked => {
-                self.drop_revoked()?;
+                self.drop_revoked(now)?;
                 Ok(Next::Poll)
             }
             CertificateState::Failed => {
-                self.store.save_order(None)?;
+                self.drop_order(now)?;
                 Err(ConnectFailure::Refused(
                     status.error.unwrap_or_else(|| NO_REASON.to_owned()),
                 ))
@@ -428,7 +555,7 @@ impl<R: Relay> CertificateManager<'_, R> {
                     return Err(ConnectFailure::Mismatch(OTHER_KEY));
                 }
                 if !leaf.names_only(&wildcard(self.host)) {
-                    self.store.save_order(None)?;
+                    self.drop_order(now)?;
                     return Err(ConnectFailure::Mismatch(OTHER_NAME));
                 }
                 let issued = StoredCertificate {
@@ -439,6 +566,9 @@ impl<R: Relay> CertificateManager<'_, R> {
                     not_after: leaf.not_after,
                     renewal: status.renewal,
                 };
+                if self.store.certificate()?.is_some() {
+                    self.release_keys(now)?;
+                }
                 self.store.save_certificate(Some(&issued))?;
                 self.store.save_order(None)?;
                 self.certificates.install(&issued)?;
@@ -497,8 +627,10 @@ impl Leaf {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::fs;
     use std::future::Future;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::slice;
     use std::sync::Mutex;
 
     use base64::Engine;
@@ -510,7 +642,7 @@ mod tests {
     };
     use rcgen::{
         BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-        DnType, DnValue, IsCa, Issuer, KeyPair, SanType, date_time_ymd,
+        DnType, DnValue, IsCa, Issuer, KeyPair, PublicKeyData, SanType, date_time_ymd,
     };
     use rustls::pki_types::CertificateSigningRequestDer;
     use tempfile::TempDir;
@@ -518,11 +650,15 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        CertificateManager, Certificates, Next, OTHER_KEY, OTHER_NAME, Relay,
-        names_only_the_wildcard, self_signed,
+        CertificateManager, Certificates, Next, OTHER_KEY, OTHER_NAME, Relay, known_keys,
+        names_only_the_wildcard, read_known_keys, self_signed,
     };
-    use crate::connect::ConnectFailure;
-    use crate::connect::store::{PendingOrder, Store, StoredCertificate, private_state};
+    use crate::connect::store::{
+        CONNECT_DIRECTORY, KEYS_FILE, KEYS_LOST_FILE, PendingOrder, Store, StoredCertificate,
+        private_state,
+    };
+    use crate::connect::transparency::{check_log, keys_lost, spki_hash};
+    use crate::connect::{Connect, ConnectFailure, RelayNetwork};
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const WILDCARD_HOST: &str = "*.quiet-otter-7f3k.d.caudra.net";
@@ -535,6 +671,8 @@ mod tests {
     const NOT_AFTER: u64 = 1_806_537_600;
     const WINDOW_START: u64 = 1_804_000_000;
     const BEFORE_WINDOW: u64 = WINDOW_START - 1;
+    /// 31 days after [`NOT_AFTER`].
+    const LONG_EXPIRED: u64 = NOT_AFTER + 31 * 24 * 60 * 60;
     const NO_MORE_ANSWERS: &str = "the test relay has no more answers";
     const ORDER_REFUSED: &str = "rate limited";
     const ORDER_IN_FLIGHT: &str = "an order is pending";
@@ -1000,6 +1138,117 @@ mod tests {
         assert_eq!(next, Next::At(WINDOW_START));
     }
 
+    /// Each order's key joins the history before the relay sees the order,
+    /// so a certificate whose answer was lost and the one a renewal replaced
+    /// both stay the device's own. A device from before the history starts
+    /// it from its kept certificate.
+    #[test_case(false ; "kept_from_the_first_order")]
+    #[test_case(true ; "seeded_from_the_kept_certificate")]
+    fn every_ordered_key_stays_in_the_key_history(history_lost: bool) {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::IssueLost, Answer::Issue, Answer::Issue]);
+        let hash =
+            |pem: &str| spki_hash(&KeyPair::from_pem(pem).unwrap().subject_public_key_info());
+        assert!(block_on(fixture.advance(&relay, NOT_BEFORE)).is_err());
+        let first = hash(&fixture.store.order().unwrap().unwrap().key_pem);
+        assert_eq!(known_keys(&fixture.store).unwrap(), slice::from_ref(&first));
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+        if history_lost {
+            fs::remove_file(
+                fixture
+                    ._state
+                    .path()
+                    .join(CONNECT_DIRECTORY)
+                    .join(KEYS_FILE),
+            )
+            .unwrap();
+        }
+
+        block_on(fixture.advance(&relay, WINDOW_START)).unwrap();
+
+        let renewed = hash(&fixture.store.certificate().unwrap().unwrap().key_pem);
+        assert_ne!(renewed, first);
+        assert_eq!(known_keys(&fixture.store).unwrap(), [first, renewed]);
+    }
+
+    /// A history that takes no key across the first order and a renewal
+    /// gets the loss marked before the renewal replaces the first
+    /// certificate. The transparency watch then reads unknown rather than
+    /// flag that certificate, until it has expired.
+    #[test]
+    fn a_key_the_history_never_took_reads_unknown_until_its_certificate_expired() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Issue, Answer::Issue]);
+        fixture.store.fail_saving(KEYS_FILE, true);
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+        let first = fixture.store.certificate().unwrap().unwrap();
+        block_on(fixture.advance(&relay, WINDOW_START)).unwrap();
+        let renewed = fixture.store.certificate().unwrap().unwrap();
+        assert_ne!(renewed.key_pem, first.key_pem);
+        assert_eq!(fixture.store.keys_lost_at().unwrap(), Some(WINDOW_START));
+        let connect = Connect::new(None, RelayNetwork::default(), fixture._state.path(), None);
+        let logged = vec![first.chain_pem.into_bytes(), renewed.chain_pem.into_bytes()];
+
+        let during = block_on(check_log(&connect, HOST, logged.clone(), WINDOW_START));
+        let after = block_on(check_log(&connect, HOST, logged, LONG_EXPIRED));
+
+        assert!(during.foreign.is_empty());
+        assert_eq!(during.error, Some(keys_lost()));
+        assert_eq!(during.checked_at, None);
+        assert!(after.foreign.is_empty());
+        assert_eq!(after.error, None);
+    }
+
+    /// A key that moves from the order to the certificate between two reads
+    /// of the kept keys is still known, even when the history never took it.
+    #[test_case(0 ; "after_the_order")]
+    #[test_case(1 ; "after_the_certificate")]
+    fn a_key_moving_between_reads_stays_known(pause: usize) {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::IssueLost, Answer::Issue]);
+        fixture.store.fail_saving(KEYS_FILE, true);
+        assert!(block_on(fixture.advance(&relay, NOT_BEFORE)).is_err());
+        let ordered = fixture.store.order().unwrap().unwrap().key_pem;
+        let mut reads = 0;
+
+        let keys = read_known_keys(&fixture.store, || {
+            if reads == pause {
+                block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+            }
+            reads += 1;
+        })
+        .unwrap();
+
+        assert_eq!(fixture.store.order().unwrap(), None);
+        assert_eq!(
+            fixture.store.certificate().unwrap().unwrap().key_pem,
+            ordered
+        );
+        let ordered = spki_hash(
+            &KeyPair::from_pem(&ordered)
+                .unwrap()
+                .subject_public_key_info(),
+        );
+        assert!(keys.contains(&ordered));
+    }
+
+    /// A key that neither the history nor the incomplete mark can take
+    /// stays kept: the renewal fails rather than replace its certificate.
+    #[test]
+    fn a_key_that_cannot_be_recorded_or_marked_stays_kept() {
+        let fixture = Fixture::new();
+        let relay = FakeRelay::new(&[Answer::Issue, Answer::Issue]);
+        block_on(fixture.advance(&relay, NOT_BEFORE)).unwrap();
+        let first = fixture.store.certificate().unwrap().unwrap();
+        fixture.store.fail_saving(KEYS_FILE, true);
+        fixture.store.fail_saving(KEYS_LOST_FILE, true);
+
+        let renewal = block_on(fixture.advance(&relay, WINDOW_START));
+
+        assert!(renewal.is_err());
+        assert_eq!(fixture.store.certificate().unwrap(), Some(first));
+    }
+
     #[test]
     fn a_certificate_for_another_key_answering_a_renewal_keeps_it_in_flight() {
         let fixture = Fixture::new();
@@ -1016,7 +1265,11 @@ mod tests {
         let order = fixture.store.order().unwrap().unwrap();
 
         let error = polled
-            .settle(order, status(CertificateState::Issued, Some(previous)))
+            .settle(
+                order,
+                status(CertificateState::Issued, Some(previous)),
+                WINDOW_START,
+            )
             .unwrap_err();
 
         assert!(matches!(error, ConnectFailure::Mismatch(reason) if reason == OTHER_KEY));

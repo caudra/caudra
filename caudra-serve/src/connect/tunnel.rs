@@ -362,7 +362,10 @@ pub(super) fn probe_client(relay: &Url, network: &RelayNetwork) -> Result<Client
         .build()?)
 }
 
-fn http_builder(relay: &Url, network: &RelayNetwork) -> Result<ClientBuilder, ConnectFailure> {
+pub(super) fn http_builder(
+    relay: &Url,
+    network: &RelayNetwork,
+) -> Result<ClientBuilder, ConnectFailure> {
     let tls = Arc::unwrap_or_clone(client_tls(network)?);
     let mut builder = Client::builder()
         .tls_backend_preconfigured(tls)
@@ -471,6 +474,7 @@ mod tests {
         let network = RelayNetwork {
             roots_pem: Some(relay.root_pem().into()),
             relay_address: Some(relay.addr()),
+            transparency: None,
         };
         let key = Arc::new(DeviceKey::generate().unwrap());
         let client = RelayClient::new(
