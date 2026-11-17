@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
+import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_NEXT_PROMPT, TODOS_NEXT_REPLY, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
 import { delegationCard, openConversation, shoot } from "./timeline"
 import { HIDE_TODOS, TODOS } from "../src/chat/todos/model"
 
@@ -33,7 +33,7 @@ async function send(page: Page, prompt: string) {
   await page.getByTestId("send").click()
 }
 
-test("the strip's chip follows the list as the model writes it, and only the reader opens the list", async ({ page }, info) => {
+test("the strip's chip follows the list as the model writes it, only the reader opens the panel, and the timeline shows each update's list until later work folds it", async ({ page }, info) => {
   test.setTimeout(120_000)
   const phone = info.project.use.isMobile === true
   const runtime = await openSession(page)
@@ -52,6 +52,17 @@ test("the strip's chip follows the list as the model writes it, and only the rea
   await expect(page.getByTestId("todo-panel")).toHaveCount(0)
   await expect(page.getByTestId("todo-sheet")).toHaveCount(0)
   await expect(page.getByText(`todos · ${WRITTEN}`, { exact: true })).toBeVisible()
+  const update = page.getByTestId("tool-card").filter({ hasText: `todos · ${WRITTEN}` })
+  await expect(update).toHaveAttribute("data-open", "true")
+  await expect(update.getByRole("listitem")).toHaveText(TODO_ITEMS.map((todo) => todo.content))
+  await shoot(page, info, SHOTS, "00-update-open", update)
+
+  await send(page, TODOS_NEXT_PROMPT)
+  await expect(page.getByText(TODOS_NEXT_REPLY, { exact: true }).first()).toBeVisible({ timeout: 15_000 })
+  await page.reload()
+  await expect(page.getByText(TODOS_NEXT_REPLY, { exact: true }).first()).toBeVisible({ timeout: 15_000 })
+  await expect(update).toHaveAttribute("data-open", "false")
+  await expect(update.getByRole("listitem")).toHaveCount(0)
 
   if (phone) {
     await chip.click()

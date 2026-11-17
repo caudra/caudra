@@ -97,7 +97,7 @@ test("side questions answer beside the conversation in every tab and never join 
   const thought = panel.getByTestId("thought")
   await expect(thought).toContainText(thoughtHeader(BTW_THOUGHT_TITLE, false))
   await expect(thought).not.toContainText(BTW_THOUGHT_BODY)
-  await thought.getByRole("button").click()
+  await thought.getByRole("button", { name: thoughtHeader(BTW_THOUGHT_TITLE, false), exact: true }).click()
   await expect(thought).toContainText(BTW_THOUGHT_BODY)
   await expect(panel.getByText(BTW_ANSWER, { exact: true })).toBeVisible()
   await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")

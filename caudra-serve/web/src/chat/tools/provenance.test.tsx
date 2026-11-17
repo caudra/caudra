@@ -4,8 +4,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { structuredEventSchema, structuredTool, toolOutputSchema, type BatchEntry, type CardHints } from "@/acp/structured"
 import { OutputBody } from "@/chat/tools/bodies/output"
-import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
-import { ABANDON_REASONS, ABANDONED_EFFECTS, ADOPTED_NOTE, provenanceNote, REVISED_NOTE } from "@/chat/tools/provenance"
+import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
+import { ABANDON_REASONS, ABANDONED_EFFECTS, provenanceNote, REVISED_NOTE } from "@/chat/tools/provenance"
 import { ToolView } from "@/chat/tools/row"
 import type { ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
@@ -22,11 +22,11 @@ function row(call: Partial<ToolCallState>): string {
 describe("what a row's detail says of how its call came to run", () => {
   test.each<[string, Partial<ToolCallState>, ReturnType<typeof provenanceNote>]>([
     ["an ordinary call", {}, null],
-    ["an early call that ended", { provenance: "early" }, { mark: PROVENANCE_LABELS.early, lines: [EARLY_NOTE] }],
+    ["an early call that ended, which its details say", { provenance: "early" }, null],
     ["an early call still running, which its chip marks", { provenance: "early", execution: "running" }, null],
     ["an adopted call still running, whose result does not exist yet", { provenance: "adopted", execution: "running" }, null],
-    ["an adopted call", { provenance: "adopted" }, { mark: PROVENANCE_LABELS.adopted, lines: [ADOPTED_NOTE] }],
-    ["a revised adoption", { provenance: "adopted", revised: true }, { mark: PROVENANCE_LABELS.adopted, lines: [ADOPTED_NOTE, REVISED_NOTE] }],
+    ["an adopted call, which its details say", { provenance: "adopted" }, null],
+    ["a revised adoption", { provenance: "adopted", revised: true }, { mark: PROVENANCE_LABELS.adopted, lines: [REVISED_NOTE] }],
     ["a call cut off by a reset", { provenance: "abandoned", abandoned: { reason: "stream_reset", finished: false } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.stream_reset, ABANDONED_EFFECTS.stopped] }],
     ["a finished call never claimed", { provenance: "abandoned", abandoned: { reason: "not_claimed", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.not_claimed, ABANDONED_EFFECTS.finished] }],
     ["a call left behind for a reason this page does not know", { provenance: "abandoned", abandoned: { reason: "other", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.other, ABANDONED_EFFECTS.finished] }],
@@ -34,7 +34,7 @@ describe("what a row's detail says of how its call came to run", () => {
     ["a call stopped, then left behind as its turn ended, as an older server says it", { provenance: "abandoned", execution: "cancelled", abandoned: { reason: "stream_reset", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.other, ABANDONED_EFFECTS.stopped] }],
     ["a call stopped, then left behind as its turn ended", { provenance: "abandoned", execution: "cancelled", abandoned: { reason: "turn_ended", finished: false } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.turn_ended, ABANDONED_EFFECTS.stopped] }],
     ["a finished call left behind as its turn ended", { provenance: "abandoned", abandoned: { reason: "turn_ended", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.turn_ended, ABANDONED_EFFECTS.finished] }],
-    ["a call adopted after a stop cut it off", { provenance: "adopted", execution: "cancelled" }, { mark: PROVENANCE_LABELS.adopted, lines: [ADOPTED_NOTE] }],
+    ["a call adopted after a stop cut it off", { provenance: "adopted", execution: "cancelled" }, null],
   ])("%s", (_name, call, note) => {
     expect(provenanceNote({ ...BASE, ...call })).toEqual(note)
   })
@@ -47,6 +47,7 @@ describe("what a row's detail says of how its call came to run", () => {
     expect(adopted).toContain(WROTE)
     expect(adopted.indexOf(REVISED_NOTE)).toBeGreaterThan(adopted.indexOf(WROTE))
     expect(row({})).not.toContain('data-testid="tool-provenance"')
+    expect(row({ provenance: "adopted" })).not.toContain('data-testid="tool-provenance"')
   })
 
   test.each<[string, Partial<ToolCallState>, string]>([

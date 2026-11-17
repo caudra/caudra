@@ -8,6 +8,7 @@ import { ChatPane } from "@/chat/chat-pane"
 import { setDensity, type Density } from "@/chat/density"
 import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "@/chat/message-list"
+import { TODO_TOOL } from "@/chat/todos/model"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
 import { ALL_ABANDONED } from "@/chat/tools/summary"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -261,10 +262,13 @@ describe("folding finished work", () => {
   const WRITE_CARD = { collapsed: false, compact: false, write: true, row: false, live: null, label: "Write", family: "file_write" }
   const write = (id: string): ChatEvent =>
     says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "file_write", card: WRITE_CARD } } })
+  const TODO_CARD = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Updated todos", family: TODO_TOOL }
+  const todo = (id: string): ChatEvent =>
+    says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: TODO_TOOL, card: TODO_CARD, output: { TodoList: [{ content: "Fold the list", status: "in_progress", priority: "medium" }] } } } })
   const failed = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed" })
   const turnEnded: ChatEvent = { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }
   const nextPrompt: ChatEvent = { type: "prompt-sent", promptId: "p2", messageId: "u2", text: "Next." }
-  /** Each row's `data-open`: two runs of reads, a command that ran in a window, one that exited non-zero, one cancelled, one left behind, a write, and a failed read. */
+  /** Each row's `data-open`: two runs of reads, a command that ran in a window, one that exited non-zero, one cancelled, one left behind, a write, a todo list, and a failed read. */
   const ROWS = {
     firstRun: '[data-row-key="work:tool:r1"] [data-testid="work-group"]',
     openedByHand: '[data-row-key="work:tool:r3"] [data-testid="work-group"]',
@@ -273,10 +277,11 @@ describe("folding finished work", () => {
     cancelledInWindow: `[data-row-key="work:tool:x3"] ${TOOL_CARD}`,
     leftBehindInWindow: `[data-row-key="work:tool:x4"] ${TOOL_CARD}`,
     wrote: `[data-row-key="tool:w1"] ${TOOL_CARD}`,
+    todoList: `[data-row-key="tool:t1"] ${TOOL_CARD}`,
     failedRead: `[data-row-key="work:tool:f1"] ${TOOL_CARD}`,
   }
-  const OPEN = { firstRun: "true", openedByHand: "true", ranInWindow: "true", exitedNonZero: "true", cancelledInWindow: "true", leftBehindInWindow: "true", wrote: "true", failedRead: "true" }
-  const FOLDED = { ...OPEN, firstRun: "false", ranInWindow: "false" }
+  const OPEN = { firstRun: "true", openedByHand: "true", ranInWindow: "true", exitedNonZero: "true", cancelledInWindow: "true", leftBehindInWindow: "true", wrote: "true", todoList: "true", failedRead: "true" }
+  const FOLDED = { ...OPEN, firstRun: "false", ranInWindow: "false", todoList: "false" }
   let session = 0
 
   const running = (): ChatSession =>
@@ -290,9 +295,10 @@ describe("folding finished work", () => {
       shell("x3"), reply("a6", "Stopped one."),
       shell("x4"), reply("a7", "Left one."),
       write("w1"), reply("a5", "Wrote one."),
+      todo("t1"), reply("a8", "Listed the steps."),
       read("f1"),
     ])
-  const settled: ChatEvent[] = [...["r1", "r2", "r3", "r4", "x1", "w1"].map(done), exited("x2"), cancelled("x3"), abandoned("x4", "failed", false), failed("f1"), turnEnded]
+  const settled: ChatEvent[] = [...["r1", "r2", "r3", "r4", "x1", "w1", "t1"].map(done), exited("x2"), cancelled("x3"), abandoned("x4", "failed", false), failed("f1"), turnEnded]
 
   function shown(source: TranscriptSource, density: Density): HTMLElement {
     const id = `folded-${++session}`
@@ -324,7 +330,7 @@ describe("folding finished work", () => {
     ["auto", OPEN, FOLDED],
     ["compact", FOLDED, FOLDED],
     ["expanded", OPEN, OPEN],
-  ])("under %s, work open only because it ran folds, while a run opened by hand, a non-zero exit, a cancelled call, one left behind, a write and a failure stay open", (density, atTurnEnd, atNextPrompt) => {
+  ])("under %s, work open only because it ran, and a todo list, fold, while a run opened by hand, a non-zero exit, a cancelled call, one left behind, a write and a failure stay open", (density, atTurnEnd, atNextPrompt) => {
     const live = liveTranscript(running())
     const container = shown(live.source, density)
     openByHand(container)
@@ -349,7 +355,7 @@ describe("folding finished work", () => {
       return container
     }
 
-    const FOLDABLE = { firstRun: ROWS.firstRun, ranInWindow: ROWS.ranInWindow }
+    const FOLDABLE = { firstRun: ROWS.firstRun, ranInWindow: ROWS.ranInWindow, todoList: ROWS.todoList }
     const foldable = (container: HTMLElement) => Object.fromEntries(Object.entries(FOLDABLE).map(([name, row]) => [name, container.querySelector(row)?.getAttribute("data-open")]))
 
     test.each<[string, boolean | null, string]>([
@@ -357,7 +363,7 @@ describe("folding finished work", () => {
       ["before it was measured stays open", null, "true"],
       ["out of view folds", false, "false"],
     ])("work the next prompt finds %s", (_, inView, open) => {
-      expect(foldable(promptedWith(inView))).toEqual({ firstRun: open, ranInWindow: open })
+      expect(foldable(promptedWith(inView))).toEqual({ firstRun: open, ranInWindow: open, todoList: open })
     })
 
     test.each<[string, boolean | null]>([
@@ -369,8 +375,8 @@ describe("folding finished work", () => {
 
       FakeObserver.reportWithin(container, false)
 
-      expect(held).toEqual({ firstRun: "true", ranInWindow: "true" })
-      expect(foldable(container)).toEqual({ firstRun: "false", ranInWindow: "false" })
+      expect(held).toEqual({ firstRun: "true", ranInWindow: "true", todoList: "true" })
+      expect(foldable(container)).toEqual({ firstRun: "false", ranInWindow: "false", todoList: "false" })
       expect(shownList.props.maintainVisibleContentPosition).toBe(true)
     })
   })
@@ -382,6 +388,16 @@ describe("folding finished work", () => {
     const container = shown(liveTranscript(reduce(running(), settled)).source, density)
 
     expect(container.querySelector(ROWS.firstRun)?.getAttribute("data-open")).toBe(open)
+  })
+
+  test.each<[Density, string]>([
+    ["auto", "false"],
+    ["compact", "false"],
+    ["expanded", "true"],
+  ])("under %s, a todo list read back from history behind a later prompt comes back open: %s", (density, open) => {
+    const container = shown(liveTranscript(reduce(running(), [...settled, nextPrompt])).source, density)
+
+    expect(container.querySelector(ROWS.todoList)?.getAttribute("data-open")).toBe(open)
   })
 })
 

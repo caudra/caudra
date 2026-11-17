@@ -140,6 +140,8 @@ export const TODO_ITEMS = [
 const TODOS_ARGUMENTS = JSON.stringify({ todos: TODO_ITEMS })
 /** Where the model pauses while it writes the list: after its first item. */
 const TODOS_CUT = TODOS_ARGUMENTS.indexOf("}") + 1
+export const TODOS_NEXT_PROMPT = "Go on past the todo list."
+export const TODOS_NEXT_REPLY = "The work past the todo list goes on."
 export const TODOS_PARENT_PROMPT = "Start a child that keeps its own todo list."
 export const TODOS_PARENT_REPLY = "The child kept its own todo list."
 export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
@@ -319,6 +321,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
   { prompt: DRAFT_PROMPT, turns: [{ tool: { name: "shell", parts: DRAFT_PARTS } }, { text: DRAFT_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
+  { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
   { prompt: TODOS_CHILD_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_CHILD_ITEMS } } }, { text: TODOS_CHILD_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },

@@ -229,9 +229,10 @@ describe("bodies", () => {
 
   test.each<[string, boolean, ToolOutput]>([
     ["a picture it made", true, fixture("media").output],
+    ["a todo list", true, { TodoList: [{ content: "Open the list", status: "pending", priority: "medium" }] }],
     ["text it read", false, { Plain: { text: "deepest" } }],
-  ])("a call inside a batch that returned %s shows it open: %p", (_name, open, output) => {
-    const container = mount(<OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, effect: "read_only", output }], text: "" } }} scope={`shown-${open}`} />)
+  ])("a call inside a batch that returned %s shows it open: %p", (name, open, output) => {
+    const container = mount(<OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, effect: "read_only", output }], text: "" } }} scope={`shown-${name}`} />)
 
     expect(container.querySelector('[data-testid="nested-call"] .tool-body') !== null).toBe(open)
   })

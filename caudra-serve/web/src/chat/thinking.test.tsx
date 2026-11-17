@@ -20,7 +20,6 @@ const FENCE = "**"
 const TITLED_CHUNKS = ["**Weigh", "ing it", " up*", "*", "\n", "\nBoth read", " the same file."]
 const PARTS = [["First", "One."], ["Second", "Two."]] as const
 const THOUGHT_RUN = ":thought:"
-const FOLD_ARROW = "▸"
 
 let root: Root | undefined
 afterEach(() => {
@@ -48,11 +47,11 @@ function drawn(...events: ChatEvent[]) {
   }
   draw()
   return {
-    headers: () => [...host.querySelectorAll('[data-testid="thought"] span.truncate')].map((header) => header.textContent),
-    header: () => host.querySelector('[data-testid="thought"] span.truncate')?.textContent ?? null,
+    headers: () => [...host.querySelectorAll('[data-testid="thought"] .thought-title')].map((header) => header.textContent),
+    header: () => host.querySelector('[data-testid="thought"] .thought-title')?.textContent ?? null,
     host,
-    body: () => host.querySelector('[data-testid="thought"] > :not(:first-child)')?.textContent ?? "",
-    expand: () => act(() => host.querySelector<HTMLButtonElement>("button")!.click()),
+    body: () => host.querySelector('[data-testid="thought"] .thought-body > :first-child')?.textContent ?? "",
+    expand: () => act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click()),
     send: (...more: ChatEvent[]) => {
       session = reduce(session, more)
       transcript.set(session)
@@ -98,9 +97,9 @@ test("a live title whose fence closes over several chunks never shows its markup
 test("a settled thought that is only its title draws a plain header, not a fold that opens on nothing", () => {
   const card = drawn(thought(`**${TITLE}**`), ENDED)
   expect(card.header()).toBe(thoughtHeader(TITLE, false))
-  expect(card.host.querySelector("button")).toBeNull()
+  expect(card.host.querySelector(".thought-line")?.tagName).toBe("DIV")
   expect(card.host.querySelector("[aria-expanded]")).toBeNull()
-  expect(card.host.textContent).not.toContain(FOLD_ARROW)
+  expect(card.host.querySelector("svg.tool-chevron")).toBeNull()
 })
 
 test("each reasoning part the server sends as its own thought shows its own title", () => {

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
 
 import type { CardHints, StructuredTool } from "@/acp/structured"
-import { estimateText, headerOf, resultFacts, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import type { CountFact, RowFacts } from "@/chat/count-facts"
+import { TODO_TOOL } from "@/chat/todos/model"
+import { BLANK_CLOCK, DETAIL_LABELS, exactEstimate, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS, tierOf, toolDetails, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -12,8 +14,16 @@ const VERBS = { plain: "Run", present: "Running", past: "Ran" }
 const SHELL_CARD: CardHints = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", family: "shell", verbs: VERBS, window: true }
 const READ_CARD: CardHints = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read", verbs: { plain: "Read", present: "Reading", past: "Read" } }
 const WRITE_CARD: CardHints = { ...READ_CARD, collapsed: false, row: false, write: true, family: "file_write", label: "Write" }
+const TODO_CARD: CardHints = { ...READ_CARD, collapsed: false, row: false, family: TODO_TOOL, label: "Update" }
+const COLLAPSED_TODO_CARD: CardHints = { ...TODO_CARD, collapsed: true, row: true }
 const NO_FILES = "No files found"
 const EDIT_VERBS = { plain: "Edit", present: "Editing", past: "Edited" }
+const CALL_ID = "call-7"
+const MCP_TOOL = "mcp__github__list_issues"
+const TOOL_FACT: CountFact = { label: DETAIL_LABELS.tool, value: "shell" }
+const CALL_FACT: CountFact = { label: DETAIL_LABELS.call, value: CALL_ID }
+const TOOK_FACT: CountFact = { label: DETAIL_LABELS.took, value: "2.5s" }
+const started = (value: string): CountFact => ({ label: DETAIL_LABELS.started, value })
 
 function shell(overrides: Partial<ToolCallState> = {}, structured: StructuredTool = { card: SHELL_CARD }): ToolCallState {
   return {
@@ -40,9 +50,9 @@ function header(execution: Execution, more: Partial<ToolCallState> = {}): Header
 
 describe("a call's header", () => {
   test.each<[Execution, string, string | null, HeaderParts["tone"], HeaderParts["clock"]]>([
-    ["drafting", "Shell", STATE_LABELS.drafting, null, null],
-    ["queued", "Run", STATE_LABELS.queued, null, null],
-    ["awaitingApproval", "Run", STATE_LABELS.awaitingApproval, "attention", null],
+    ["drafting", "Shell", STATE_LABELS.drafting, null, BLANK_CLOCK],
+    ["queued", "Run", STATE_LABELS.queued, null, BLANK_CLOCK],
+    ["awaitingApproval", "Run", STATE_LABELS.awaitingApproval, "attention", BLANK_CLOCK],
     ["running", "Running", null, null, { since: STARTED_AT }],
     ["cancelling", "Running", STATE_LABELS.cancelling, null, { since: STARTED_AT }],
     ["succeeded", "Ran", null, null, { ms: TOOK_MS }],
@@ -53,6 +63,15 @@ describe("a call's header", () => {
     const parts = header(execution)
 
     expect(parts).toMatchObject({ execution, state: STATE_LABELS[execution], verb, target: COMMAND, literal: true, qualifier, tone, clock })
+  })
+
+  test.each<[string, Partial<ToolCallState>, StructuredTool, HeaderParts["clock"]]>([
+    ["a running read", { toolName: "file_read", execution: "running" }, { card: READ_CARD }, null],
+    ["a finished read", { toolName: "file_read" }, { card: READ_CARD }, null],
+    ["a running MCP tool", { toolName: MCP_TOOL, execution: "running" }, {}, { since: STARTED_AT }],
+    ["a finished MCP tool", { toolName: MCP_TOOL }, {}, { ms: TOOK_MS }],
+  ])("only a kind that can run long shows its time: %s shows %p", (_name, overrides, structured, clock) => {
+    expect(headerOf(shell({ execution: "succeeded", startedAt: STARTED_AT, durationMs: TOOK_MS, ...overrides }, structured)).clock).toEqual(clock)
   })
 
   test.each<[Provenance, HeaderParts["chips"]]>([
@@ -211,37 +230,67 @@ describe("a call's tier", () => {
     ["a write", shell({ execution: "succeeded" }, { card: WRITE_CARD }), "card"],
     ["a report", shell({ execution: "succeeded" }, { card: { ...READ_CARD, collapsed: false, family: "report_to_parent" } }), "card"],
     ["a diff", shell({ execution: "succeeded" }, { output: { Diff: { path: "a", before: "", after: "" } } } as unknown as StructuredTool), "card"],
+    ["a todo list", shell({ toolName: TODO_TOOL, execution: "succeeded" }, { card: TODO_CARD }), "card"],
+    ["a todo list the model is still writing, before its card", shell({ toolName: TODO_TOOL, execution: "drafting" }, {}), "card"],
+    ["a todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "succeeded" }, { card: COLLAPSED_TODO_CARD }), "row"],
+    ["a failed todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "failed" }, { card: COLLAPSED_TODO_CARD }), "card"],
   ])("%s takes the %s tier", (_name, call, tier) => {
     expect(tierOf(call)).toBe(tier)
   })
 
-  test("only a write or a window takes the wider size class, decided before the call settles", () => {
+  test("only a write, a window or a todo list takes the wider size class, decided before the call settles", () => {
     expect(opensWide(shell())).toBe(true)
     expect(opensWide(shell({}, { card: WRITE_CARD }))).toBe(true)
+    expect(opensWide(shell({ toolName: TODO_TOOL, execution: "drafting" }, {}))).toBe(true)
+    expect(opensWide(shell({ toolName: TODO_TOOL }, { card: COLLAPSED_TODO_CARD }))).toBe(false)
     expect(opensWide(shell({}, { card: READ_CARD }))).toBe(false)
   })
 })
 
 describe("a result's annotation and estimate", () => {
-  test.each<[string, Pick<StructuredTool, "annotation" | "resultTokens">, string | null, number | null]>([
-    ["what it holds, then the estimate", { annotation: "209 lines · ~2.1k tokens", resultTokens: 2_134 }, "209 lines", 2_134],
-    ["parts before the estimate kept whole", { annotation: "1 message · 3 withheld · ~40 tokens", resultTokens: 40 }, "1 message · 3 withheld", 40],
-    ["only the estimate", { annotation: "~584k tokens", resultTokens: 584_000 }, null, 584_000],
-    ["an estimate of one token", { annotation: "1 line · ~1 token", resultTokens: 1 }, "1 line", 1],
-    ["a last part that is no estimate kept", { annotation: "12 files · 3 skipped", resultTokens: 340 }, "12 files · 3 skipped", 340],
-    ["a text with no separator and no estimate kept", { annotation: "12 files", resultTokens: 340 }, "12 files", 340],
-    ["an estimate the card drew from its output", { annotation: null, resultTokens: 340 }, null, 340],
-    ["no estimate, whatever the text says", { annotation: "20 lines · ~3 tokens" }, "20 lines · ~3 tokens", null],
-    ["a call saved by an older build", { annotation: null }, null, null],
-  ])("%s", (_, said, annotation, resultTokens) => {
-    expect(headerOf(shell({}, { card: READ_CARD, ...said }))).toMatchObject({ annotation, resultTokens })
+  test.each<[string, Pick<StructuredTool, "annotation" | "resultTokens">, string | null]>([
+    ["what it holds, then the estimate", { annotation: "209 lines · ~2.1k tokens", resultTokens: 2_134 }, "209 lines"],
+    ["parts before the estimate kept whole", { annotation: "1 message · 3 withheld · ~40 tokens", resultTokens: 40 }, "1 message · 3 withheld"],
+    ["only the estimate", { annotation: "~584k tokens", resultTokens: 584_000 }, null],
+    ["an estimate of one token", { annotation: "1 line · ~1 token", resultTokens: 1 }, "1 line"],
+    ["a last part that is no estimate kept", { annotation: "12 files · 3 skipped", resultTokens: 340 }, "12 files · 3 skipped"],
+    ["a text with no separator and no estimate kept", { annotation: "12 files", resultTokens: 340 }, "12 files"],
+    ["an estimate the card drew from its output", { annotation: null, resultTokens: 340 }, null],
+    ["no estimate, whatever the text says", { annotation: "20 lines · ~3 tokens" }, "20 lines · ~3 tokens"],
+    ["a call saved by an older build", { annotation: null }, null],
+  ])("%s", (_, said, annotation) => {
+    expect(headerOf(shell({}, { card: READ_CARD, ...said })).annotation).toBe(annotation)
   })
 
-  test.each<[number, string, string]>([
-    [1, "~1 token", "~1 token"],
-    [340, "~340 tokens", "~340 tokens"],
-    [2_134, "~2.1k tokens", "~2,134 tokens"],
-  ])("%d tokens read as %s, exactly %s", (tokens, glance, exact) => {
-    expect([estimateText(tokens), resultFacts(tokens)[0].value]).toEqual([glance, exact])
+  test.each<[number, string]>([
+    [1, "~1 token"],
+    [340, "~340 tokens"],
+    [2_134, "~2,134 tokens"],
+  ])("%d tokens read exactly as %s", (tokens, exact) => {
+    expect(exactEstimate(tokens)).toBe(exact)
+  })
+})
+
+describe("what a call's details say", () => {
+  test.each<[string, Partial<ToolCallState>, string | undefined, RowFacts]>([
+    ["an ordinary call", { durationMs: TOOK_MS }, CALL_ID, { facts: [TOOK_FACT, TOOL_FACT, CALL_FACT], notes: [] }],
+    ["a call with no time yet", {}, CALL_ID, { facts: [TOOL_FACT, CALL_FACT], notes: [] }],
+    [
+      "a call whose result states an estimate",
+      { durationMs: TOOK_MS, structured: { card: SHELL_CARD, resultTokens: 2_134 } },
+      CALL_ID,
+      { facts: [TOOK_FACT, { label: DETAIL_LABELS.result, value: "~2,134 tokens" }, TOOL_FACT, CALL_FACT], notes: [RESULT_TOKENS] },
+    ],
+    ["an early call", { provenance: "early" }, CALL_ID, { facts: [started(STARTED_LABELS.early), TOOL_FACT, CALL_FACT], notes: [] }],
+    ["an early call still running, which its chip marks", { provenance: "early", execution: "running" }, CALL_ID, { facts: [TOOL_FACT, CALL_FACT], notes: [] }],
+    ["an adopted call still running", { provenance: "adopted", execution: "running" }, CALL_ID, { facts: [TOOL_FACT, CALL_FACT], notes: [] }],
+    ["an adopted call", { provenance: "adopted" }, CALL_ID, { facts: [started(STARTED_LABELS.adopted), TOOL_FACT, CALL_FACT], notes: [] }],
+    ["a revised adoption", { provenance: "adopted", revised: true }, CALL_ID, { facts: [started(STARTED_LABELS.revised), TOOL_FACT, CALL_FACT], notes: [] }],
+    ["an abandoned call, whose body says how", { provenance: "abandoned" }, CALL_ID, { facts: [TOOL_FACT, CALL_FACT], notes: [] }],
+    ["an MCP call, by its raw name", { toolName: MCP_TOOL }, CALL_ID, { facts: [{ label: DETAIL_LABELS.tool, value: MCP_TOOL }, CALL_FACT], notes: [] }],
+    ["a call inside a batch, which has no id", {}, undefined, { facts: [TOOL_FACT], notes: [] }],
+    ["a call with nothing known", { toolName: null }, undefined, { facts: [], notes: [] }],
+  ])("%s", (_name, overrides, id, details) => {
+    expect(toolDetails(shell(overrides), id)).toEqual(details)
   })
 })

@@ -8,7 +8,8 @@ import { toolOutputSchema, structuredEventNotificationSchema, type StructuredToo
 import { OutputBody } from "@/chat/tools/bodies/output"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { rowDeriver, type GroupRow } from "@/chat/timeline"
-import { PROVENANCE_LABELS, RESULT_NOT_BILLED, RESULT_TOKEN_LABELS, RESULT_TOKENS, STATE_LABELS, type Tier } from "@/chat/tools/model"
+import { DETAILS_TITLE } from "@/chat/row-details"
+import { DETAIL_LABELS, PROVENANCE_LABELS, RESULT_TOKENS, STATE_LABELS, type Tier } from "@/chat/tools/model"
 import { REVIEW_APPROVAL, ToolView } from "@/chat/tools/row"
 import { workSummary } from "@/chat/tools/summary"
 import type { ChatEvent, ChatSession, Execution, Provenance, ToolCallState, ToolItem } from "@/chat/types"
@@ -282,31 +283,33 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
     expect(render("shell", "succeeded")).not.toContain('class="tool-spinner"')
   })
 
-  test("a result's token estimate stands outside the line's toggle, and its details say it only sizes the result", async () => {
+  test("a result's token estimate leaves the line for the row's details, outside the toggle, which say what it counts", async () => {
     const container = document.createElement("div")
     document.body.append(container)
     const root = createRoot(container)
     act(() => root.render(<ToolView item={{ type: "tool", key: "tool:estimate", id: "estimate", early: null, call: { ...BASE, toolName: "file_read", structured: { ...hintsOf("file_read"), annotation: "209 lines · ~2.1k tokens", resultTokens: 2_134 } } }} />))
-    const estimate = container.querySelector<HTMLElement>('[data-testid="result-tokens"]')!
+    const trigger = container.querySelector<HTMLElement>('[data-testid="row-details"]')!
 
-    await act(async () => estimate.click())
-    const details = document.querySelector('[data-testid="result-tokens-details"]')
+    await act(async () => trigger.click())
+    const details = document.querySelector('[data-testid="row-details-panel"]')
     const shown = {
-      holds: container.querySelector(".tool-toggle .tool-annotation")?.textContent,
-      estimate: estimate.textContent,
-      insideToggle: estimate.closest(".tool-toggle") !== null,
+      line: container.querySelector(".tool-header")?.textContent,
+      insideToggle: trigger.closest(".tool-toggle") !== null,
+      expanded: trigger.getAttribute("aria-expanded"),
       title: details?.querySelector("p")?.textContent,
       facts: [...(details?.querySelectorAll("dt, dd") ?? [])].map((cell) => cell.textContent),
+      notes: [...(details?.querySelectorAll(":scope > p") ?? [])].slice(1).map((note) => note.textContent),
     }
     act(() => root.unmount())
     container.remove()
 
-    expect(shown).toEqual({
-      holds: "209 lines",
-      estimate: "~2.1k tokens",
+    expect(shown.line).not.toContain("tokens")
+    expect(shown).toMatchObject({
       insideToggle: false,
-      title: RESULT_TOKENS,
-      facts: [RESULT_TOKEN_LABELS.estimate, "~2,134 tokens", RESULT_TOKEN_LABELS.billed, RESULT_NOT_BILLED],
+      expanded: "true",
+      title: DETAILS_TITLE,
+      facts: [DETAIL_LABELS.result, "~2,134 tokens", DETAIL_LABELS.tool, "file_read", DETAIL_LABELS.call, "estimate"],
+      notes: [RESULT_TOKENS],
     })
   })
 })
