@@ -18,6 +18,7 @@ mod e2e;
 pub mod elicitation;
 mod errors;
 mod fork;
+mod goal_state;
 mod implement;
 mod lifecycle;
 mod listing;

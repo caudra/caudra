@@ -1373,6 +1373,7 @@ impl Starter<'_> {
         let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote, shared).await?;
         let mcp = handle.mcp.clone();
         let mut state = SessionState {
+            goal_changes: Default::default(),
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
             owner: Owner::sharing(handle),
             mcp,

@@ -3173,6 +3173,7 @@ fn a_reopened_goal_whose_wait_is_over_checks_in_in_the_tabs_mode() {
                         until_ms: 0,
                     }),
                     kickoff_pending: false,
+                    stalled: false,
                 }));
             },
         );
@@ -3224,6 +3225,7 @@ fn owe_a_checkin(app: &App, tab: &Tab) {
             until_ms: 0,
         }),
         kickoff_pending: false,
+        stalled: false,
     }));
     tab.runtime_goal(app).adopt(&GoalHandle::from_meta(&meta));
 }

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use caudra_storage::sessions::{
     SessionMeta, StoredActiveGoal, StoredGoalResult, StoredGoalVerdict, StoredGoalWait,
     StoredTokenUsage,
 };
+use flume::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strum::Display;
@@ -39,6 +41,7 @@ use crate::cancel::CancelToken;
 pub const MAX_GOAL_CHARS: usize = 4_000;
 pub const DEFAULT_GOAL_CONTINUATION_LIMIT: u32 = 16;
 pub const MAX_GOAL_CONTINUATION_LIMIT: u32 = 100;
+static GOAL_STATE_REVISION: AtomicU64 = AtomicU64::new(1);
 /// Goal log writes a handle holds for its frontend. Past it the oldest is
 /// dropped, so a handle nobody drains stays bounded.
 const MAX_UNLOGGED_GOAL_WRITES: usize = 512;
@@ -69,6 +72,31 @@ pub enum GoalVerdict {
     NotMet,
     Met,
     Impossible,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalPhase {
+    #[default]
+    Idle,
+    Running,
+    Checking,
+    Waiting,
+    Stalled,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalView {
+    pub number: u32,
+    pub condition: Arc<str>,
+    pub phase: GoalPhase,
+    pub evaluations: u32,
+    pub last_verdict: Option<GoalVerdict>,
+    pub last_reason: Option<Arc<str>>,
+    pub kickoff_pending: bool,
+    pub set_at_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +231,19 @@ pub enum GoalStatus {
     Finished(GoalResult),
 }
 
+impl GoalStatus {
+    pub fn condition(&self) -> &str {
+        match self {
+            Self::Active(goal) => &goal.condition,
+            Self::Finished(goal) => &goal.condition,
+        }
+    }
+}
+
+pub(crate) fn next_goal_revision() -> u64 {
+    GOAL_STATE_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A goal as `SessionMeta` keeps it: the active goal, the last finished one,
 /// the session's continuation limit, and where goal log numbering stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -237,6 +278,10 @@ pub(crate) struct LoggedEvaluation {
 }
 
 struct GoalState {
+    revision: u64,
+    running: bool,
+    phase: GoalPhase,
+    watchers: Vec<Sender<()>>,
     generation: u64,
     active: Option<GoalSnapshot>,
     finished: Option<GoalResult>,
@@ -255,6 +300,10 @@ struct GoalState {
 impl Default for GoalState {
     fn default() -> Self {
         Self {
+            revision: 0,
+            running: false,
+            phase: GoalPhase::Idle,
+            watchers: Vec::new(),
             generation: 0,
             active: None,
             finished: None,
@@ -269,7 +318,14 @@ impl Default for GoalState {
 }
 
 impl GoalState {
+    fn changed(&mut self) {
+        self.revision = next_goal_revision();
+        self.watchers
+            .retain(|watcher| !matches!(watcher.try_send(()), Err(TrySendError::Disconnected(_))));
+    }
+
     fn journal(&mut self, write: GoalLogWrite) {
+        self.changed();
         if self.unlogged.len() >= MAX_UNLOGGED_GOAL_WRITES {
             self.unlogged.pop_front();
             warn!(
@@ -297,6 +353,40 @@ impl GoalState {
 pub struct GoalHandle {
     inner: Arc<Mutex<GoalState>>,
     clock: Arc<dyn Clock>,
+}
+
+pub(crate) struct GoalChecking {
+    goal: GoalHandle,
+    generation: u64,
+}
+
+pub(crate) struct GoalRun(GoalHandle);
+
+impl Drop for GoalRun {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.running = false;
+        if matches!(state.phase, GoalPhase::Running | GoalPhase::Checking) {
+            state.phase = GoalPhase::Idle;
+            if state.active.is_some() {
+                state.changed();
+            }
+        }
+    }
+}
+
+impl Drop for GoalChecking {
+    fn drop(&mut self) {
+        let mut state = self.goal.lock();
+        if state.generation == self.generation && state.phase == GoalPhase::Checking {
+            state.phase = if state.running {
+                GoalPhase::Running
+            } else {
+                GoalPhase::Idle
+            };
+            state.changed();
+        }
+    }
 }
 
 impl Default for GoalHandle {
@@ -368,6 +458,11 @@ impl GoalHandle {
                 state.journal(GoalLogWrite::Begun(begun_record(&snapshot)));
             }
             state.wait = stored.wait.map(GoalWait::from);
+            state.phase = if stored.stalled {
+                GoalPhase::Stalled
+            } else {
+                GoalPhase::Idle
+            };
             state.stalls =
                 StallTracker::resumed(state.generation, state.wait.map(|wait| wait.attempt));
             state.active = Some(snapshot);
@@ -388,6 +483,7 @@ impl GoalHandle {
         active: Option<&StoredActiveGoal>,
         result: Option<&StoredGoalResult>,
         continuation_limit: u32,
+        phase: GoalPhase,
     ) {
         let mut state = self.lock();
         if state.active.as_ref().map(|goal| goal.goal) != active.map(|goal| goal.goal) {
@@ -401,6 +497,8 @@ impl GoalHandle {
         state.wait = active.and_then(|stored| stored.wait).map(GoalWait::from);
         state.finished = result.map(GoalResult::from);
         state.continuation_limit = continuation_limit;
+        state.phase = phase;
+        state.changed();
     }
 
     /// The goal as [`Self::from_meta`] reads it back. A finished result is
@@ -423,6 +521,7 @@ impl GoalHandle {
                         until_ms: wait.until_ms,
                     }),
                     kickoff_pending: goal.kickoff_pending,
+                    stalled: state.phase == GoalPhase::Stalled,
                 })
             }),
             result: state
@@ -478,6 +577,11 @@ impl GoalHandle {
         };
         state.journal(GoalLogWrite::Begun(begun_record(&snapshot)));
         state.finished = None;
+        state.phase = if state.running {
+            GoalPhase::Running
+        } else {
+            GoalPhase::Idle
+        };
         state.active = Some(snapshot.clone());
         snapshot
     }
@@ -499,15 +603,33 @@ impl GoalHandle {
 
     /// Claims the active goal's owed first run, true when one was owed.
     pub fn take_kickoff(&self) -> bool {
-        self.lock()
+        let mut state = self.lock();
+        let taken = state
             .active
             .as_mut()
-            .is_some_and(|goal| mem::take(&mut goal.kickoff_pending))
+            .is_some_and(|goal| mem::take(&mut goal.kickoff_pending));
+        if taken {
+            state.changed();
+        }
+        taken
     }
 
     pub fn clear(&self) -> Option<GoalSnapshot> {
+        match self.dismiss() {
+            Some(GoalStatus::Active(goal)) => Some(goal),
+            _ => None,
+        }
+    }
+
+    pub fn dismiss(&self) -> Option<GoalStatus> {
         let now_ms = self.now_ms();
-        self.lock().end_active(GoalEnd::Cleared, now_ms)
+        let mut state = self.lock();
+        if let Some(active) = state.end_active(GoalEnd::Cleared, now_ms) {
+            return Some(GoalStatus::Active(active));
+        }
+        let result = state.finished.take()?;
+        state.changed();
+        Some(GoalStatus::Finished(result))
     }
 
     /// Clears the active goal because the run failed with `message`.
@@ -527,12 +649,14 @@ impl GoalHandle {
         state.end_active(GoalEnd::Cleared, now_ms);
         state.generation = state.generation.wrapping_add(1);
         state.finished = None;
+        state.changed();
     }
 
     pub fn restore_finished(&self, result: GoalResult) {
         let mut state = self.lock();
         if state.active.is_none() {
             state.finished = Some(result);
+            state.changed();
         }
     }
 
@@ -543,7 +667,7 @@ impl GoalHandle {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return;
         }
-        let (generation, active, finished, last_goal, last_seq, wait, mut unlogged) = {
+        let (generation, active, finished, last_goal, last_seq, wait, phase, mut unlogged) = {
             let mut other = other.lock();
             (
                 other.generation,
@@ -552,6 +676,7 @@ impl GoalHandle {
                 other.last_goal,
                 other.last_seq,
                 other.wait,
+                other.phase.clone(),
                 mem::take(&mut other.unlogged),
             )
         };
@@ -565,6 +690,8 @@ impl GoalHandle {
             ..goal
         });
         state.finished = finished;
+        state.phase = phase;
+        state.changed();
         state.last_goal = state.last_goal.max(last_goal);
         state.last_seq = state.last_seq.max(last_seq);
         for write in unlogged.drain(..) {
@@ -574,6 +701,87 @@ impl GoalHandle {
 
     pub fn snapshot(&self) -> Option<GoalSnapshot> {
         self.lock().active.clone()
+    }
+
+    pub fn watch(&self) -> Receiver<()> {
+        let (changed, changes) = flume::bounded(1);
+        self.lock().watchers.push(changed);
+        changes
+    }
+
+    pub fn view(&self) -> Option<GoalView> {
+        self.versioned_view().1
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.lock().revision
+    }
+
+    pub fn versioned_view(&self) -> (u64, Option<GoalView>) {
+        let state = self.lock();
+        if let Some(goal) = &state.active {
+            return (
+                state.revision,
+                Some(GoalView {
+                    number: goal.goal,
+                    condition: Arc::clone(&goal.condition),
+                    phase: if state.wait.is_some() || goal.kickoff_pending {
+                        GoalPhase::Waiting
+                    } else {
+                        state.phase.clone()
+                    },
+                    evaluations: goal.evaluations,
+                    last_verdict: goal.last_verdict,
+                    last_reason: goal.last_reason.clone(),
+                    kickoff_pending: goal.kickoff_pending,
+                    set_at_ms: goal.set_at_ms,
+                }),
+            );
+        }
+        (
+            state.revision,
+            state.finished.as_ref().map(|goal| GoalView {
+                number: goal.goal,
+                condition: Arc::clone(&goal.condition),
+                phase: GoalPhase::Finished,
+                evaluations: goal.evaluations,
+                last_verdict: Some(goal.verdict),
+                last_reason: Some(Arc::clone(&goal.reason)),
+                kickoff_pending: false,
+                set_at_ms: goal.set_at_ms,
+            }),
+        )
+    }
+
+    pub(crate) fn running(&self) -> GoalRun {
+        let mut state = self.lock();
+        state.running = true;
+        state.wait = None;
+        state.phase = GoalPhase::Running;
+        if state.active.is_some() {
+            state.changed();
+        }
+        GoalRun(self.clone())
+    }
+
+    pub(crate) fn checking(&self, generation: u64) -> GoalChecking {
+        let mut state = self.lock();
+        if state.generation == generation {
+            state.phase = GoalPhase::Checking;
+            state.changed();
+        }
+        GoalChecking {
+            goal: self.clone(),
+            generation,
+        }
+    }
+
+    pub(crate) fn defer(&self) {
+        let mut state = self.lock();
+        if state.active.is_some() {
+            state.phase = GoalPhase::Waiting;
+            state.changed();
+        }
     }
 
     pub fn status(&self) -> Option<GoalStatus> {
@@ -693,6 +901,12 @@ impl GoalHandle {
             return GoalPace::Going;
         }
         let pace = state.stalls.record(generation, turn);
+        state.phase = match pace {
+            GoalPace::Going => GoalPhase::Running,
+            GoalPace::Wait { .. } => GoalPhase::Waiting,
+            GoalPace::Stalled { .. } => GoalPhase::Stalled,
+        };
+        state.changed();
         if let GoalPace::Wait { attempt, delay } = pace {
             state.wait = Some(GoalWait {
                 attempt,
@@ -722,13 +936,27 @@ impl GoalHandle {
 
     /// Ends the active goal's wait: a run started, or the user stopped it.
     pub fn end_wait(&self) {
-        self.lock().wait = None;
+        let mut state = self.lock();
+        state.wait = None;
+        state.phase = if state.running {
+            GoalPhase::Running
+        } else {
+            GoalPhase::Idle
+        };
+        if state.active.is_some() {
+            state.changed();
+        }
     }
 
     /// Leaves goal `generation`, stalled and sent on, one turn short of
     /// stalling again.
     pub(crate) fn hold_stall(&self, generation: u64) {
-        self.lock().stalls.hold(generation);
+        let mut state = self.lock();
+        state.stalls.hold(generation);
+        if state.generation == generation {
+            state.phase = GoalPhase::Running;
+            state.changed();
+        }
     }
 
     pub(crate) fn apply_evaluation(
@@ -751,6 +979,12 @@ impl GoalHandle {
         active.last_reason = Some(Arc::clone(&reason));
         let evaluation = active.evaluations;
         if verdict == GoalVerdict::NotMet {
+            state.phase = if state.running {
+                GoalPhase::Running
+            } else {
+                GoalPhase::Idle
+            };
+            state.changed();
             return GoalApply::Continue { evaluation };
         }
 
@@ -1325,7 +1559,7 @@ pub(crate) fn is_unrecoverable(error: &AgentError) -> bool {
 mod tests {
     use super::*;
     use crate::AgentEvent;
-    use crate::agent::goal_progress::Judgement;
+    use crate::agent::goal_progress::{Judgement, MAX_STALLED_TURNS};
     use crate::agent::judging::{TOOL_ERROR_LINE, TOOL_RESULT_LINE, UNNAMED_TOOL};
     use crate::automation::clock::FakeClock;
     use caudra_providers::provider::BoxFuture;
@@ -1376,6 +1610,141 @@ mod tests {
     const KICKOFF_SURVIVES: &str = "a goal's owed kickoff must survive a resume";
     const KICKOFF_CLAIMED_ONCE: &str = "an owed kickoff must be claimed exactly once";
     const KICKOFF_ENDS_WITH_GOAL: &str = "a replaced or ended goal must owe no kickoff";
+
+    #[test_case(GoalVerdict::NotMet, GoalPhase::Idle; "continues")]
+    #[test_case(GoalVerdict::Met, GoalPhase::Finished; "met")]
+    #[test_case(GoalVerdict::Impossible, GoalPhase::Finished; "impossible")]
+    fn goal_views_and_watchers_follow_evaluations(verdict: GoalVerdict, phase: GoalPhase) {
+        let (_, handle) = clocked();
+        let changes = handle.watch();
+        let second = handle.watch();
+        let goal = handle.set(PROMPT).unwrap();
+        assert!(changes.try_recv().is_ok());
+        assert!(second.try_recv().is_ok());
+        let checking = handle.checking(goal.generation);
+        assert_eq!(handle.view().unwrap().phase, GoalPhase::Checking);
+        assert!(changes.try_recv().is_ok());
+        handle.apply_evaluation(goal.generation, verdict, Arc::from(VERIFIED));
+        assert!(changes.try_recv().is_ok());
+        drop(checking);
+        let view = handle.view().unwrap();
+        assert_eq!(view.number, goal.goal);
+        assert_eq!(view.condition.as_ref(), PROMPT);
+        assert_eq!(view.set_at_ms, START_MS_U64);
+        assert_eq!(view.phase, phase);
+        assert_eq!(view.evaluations, 1);
+        assert_eq!(view.last_verdict, Some(verdict));
+        assert_eq!(view.last_reason.as_deref(), Some(VERIFIED));
+        handle.clear();
+        assert!(handle.view().is_none());
+        assert!(changes.try_recv().is_ok());
+    }
+
+    #[test_case(false; "cancelled_check")]
+    #[test_case(true; "replaced_during_check")]
+    fn a_check_guard_never_leaves_a_goal_checking(replace: bool) {
+        let (_, handle) = clocked();
+        let goal = handle.set(PROMPT).unwrap();
+        let checking = handle.checking(goal.generation);
+        if replace {
+            handle.set(OTHER_PROMPT).unwrap();
+            handle.defer();
+        }
+        drop(checking);
+        assert_eq!(
+            handle.view().unwrap().phase,
+            if replace {
+                GoalPhase::Waiting
+            } else {
+                GoalPhase::Idle
+            }
+        );
+    }
+
+    #[test_case(false; "stalled")]
+    #[test_case(true; "waiting")]
+    fn goal_view_tracks_stalls_and_waits(waiting: bool) {
+        let (_, handle) = clocked();
+        let changes = handle.watch();
+        let goal = handle.set(PROMPT).unwrap();
+        let turn = GoalTurn {
+            judgement: Some(Judgement {
+                progressed: false,
+                waiting,
+            }),
+            ..GoalTurn::default()
+        };
+        for _ in 0..MAX_STALLED_TURNS {
+            handle.record_turn(goal.generation, &turn);
+        }
+        assert_eq!(
+            handle.view().unwrap().phase,
+            if waiting {
+                GoalPhase::Waiting
+            } else {
+                GoalPhase::Stalled
+            }
+        );
+        assert!(changes.try_recv().is_ok());
+        let resumed = GoalHandle::from_meta(&SessionMeta {
+            active_goal: handle.stored().active,
+            ..SessionMeta::default()
+        });
+        assert_eq!(resumed.view(), handle.view());
+        handle.end_wait();
+        assert_eq!(handle.view().unwrap().phase, GoalPhase::Idle);
+        assert!(changes.try_recv().is_ok());
+    }
+
+    #[test_case(false; "active")]
+    #[test_case(true; "pending_kickoff")]
+    fn goal_views_survive_reload_and_error_clear(pending: bool) {
+        let (clock, handle) = clocked();
+        if pending {
+            handle.set_pending_kickoff(PROMPT).unwrap();
+        } else {
+            handle.set(PROMPT).unwrap();
+        }
+        let resumed = GoalHandle::from_meta_with_clock(
+            &SessionMeta {
+                active_goal: handle.stored().active,
+                ..SessionMeta::default()
+            },
+            clock,
+        );
+        assert_eq!(resumed.view(), handle.view());
+        let changes = resumed.watch();
+        if pending {
+            assert!(resumed.take_kickoff());
+            assert!(changes.try_recv().is_ok());
+            assert_eq!(resumed.view().unwrap().phase, GoalPhase::Idle);
+        }
+        resumed.clear_after_error(RUN_ERROR);
+        assert!(changes.try_recv().is_ok());
+        assert!(resumed.view().is_none());
+    }
+
+    #[test_case(false; "running")]
+    #[test_case(true; "checking")]
+    fn a_reloaded_goal_is_idle_without_a_run(checking: bool) {
+        let (_, goal) = clocked();
+        let snapshot = goal.set(PROMPT).unwrap();
+        let _running = goal.running();
+        let _checking = checking.then(|| goal.checking(snapshot.generation));
+        assert_eq!(
+            goal.view().unwrap().phase,
+            if checking {
+                GoalPhase::Checking
+            } else {
+                GoalPhase::Running
+            }
+        );
+        let resumed = GoalHandle::from_meta(&SessionMeta {
+            active_goal: goal.stored().active,
+            ..SessionMeta::default()
+        });
+        assert_eq!(resumed.view().unwrap().phase, GoalPhase::Idle);
+    }
 
     struct NullProvider;
 
@@ -1604,6 +1973,7 @@ mod tests {
             last_reason: None,
             wait: None,
             kickoff_pending: false,
+            stalled: false,
         }
     }
 

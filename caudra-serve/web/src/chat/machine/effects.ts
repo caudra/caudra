@@ -1,7 +1,7 @@
 import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
-import type { PlanChoice, QueuedDelivery } from "@/acp/controls"
+import type { GoalState, PlanChoice, QueuedDelivery } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { RequestId } from "@/chat/types"
@@ -54,6 +54,10 @@ export type Effect =
   | { type: "ReceiveSessionMeta"; sessionId: string; meta: unknown }
   | { type: "SeeRun"; sessionId: string; runId: number | null }
   | { type: "SetRevertPending"; sessionId: string; pending: boolean }
+  /** Keeps the later revision. Null forgets the goal of a session that closed. */
+  | { type: "SetGoalState"; sessionId: string; state: GoalState | null }
+  /** Lets the owner's next goal state replace the held one, whatever its revision. */
+  | { type: "StaleGoalState"; sessionId: string }
   | { type: "DiscardReview"; sessionId: string }
   | { type: "EndRun"; sessionId: string }
   | { type: "RefreshQueue"; sessionId: string }

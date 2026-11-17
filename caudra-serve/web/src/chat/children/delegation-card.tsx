@@ -6,6 +6,7 @@ import { Clock } from "@/chat/clock-leaf"
 import { Markdown } from "@/chat/markdown"
 import { useRowDetailsKey } from "@/chat/row-details"
 import { ChatRowMenu } from "@/chat/row-menu"
+import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
 import { Details } from "@/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
@@ -168,12 +169,12 @@ function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
 /** The frame every card of work done apart shares, a delegation's, a Vendor
  * child's and a background task's: its `head` line, then what it holds one
  * level deeper. On the timeline it is a box; under another row, a row whose
- * body hangs on one rail. */
+ * body hangs on one rail. Its head pins while the frame is in sight. */
 export function ChildFrame({ head, tone, children, ...section }: { head: ReactNode; tone: Standing["tone"]; children: ReactNode } & Omit<ComponentProps<"section">, "className">) {
   const depth = useNestingDepth()
   return (
-    <section {...section} className="delegation" data-nested={depth > 0 || undefined}>
-      <div className="tool-header delegation-head" data-tone={tone ?? undefined}>
+    <section {...section} className={`delegation ${STICKY_SCOPE}`} data-nested={depth > 0 || undefined}>
+      <div ref={measureHeader} className={`tool-header delegation-head ${STICKY_HEADER}`} data-tone={tone ?? undefined}>
         {head}
       </div>
       <Nest>

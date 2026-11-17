@@ -5,6 +5,8 @@
 use caudra_config::AutopilotConfig;
 use caudra_storage::autopilot::StoredAutopilot;
 use caudra_storage::sessions::{StoredActiveGoal, StoredGoalResult};
+use flume::Receiver;
+use futures_lite::future;
 use serde::{Deserialize, Serialize};
 
 use super::frame::NativeError;
@@ -12,12 +14,14 @@ use super::payload::WireAutopilotDecision;
 use super::project::Project;
 use super::unproject::FromWire;
 use crate::GoalHandle;
-use crate::agent::StoredGoal;
+use crate::agent::{GoalPhase, StoredGoal};
 use crate::autopilot::{AutopilotDecision, AutopilotHandle};
 
 /// The goal the host's session holds: the active one, else the last one finished.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireGoalState {
+    #[serde(default)]
+    pub phase: GoalPhase,
     pub active: Option<StoredActiveGoal>,
     pub result: Option<StoredGoalResult>,
     pub continuation_limit: u32,
@@ -57,8 +61,39 @@ pub struct GoalReads<'a> {
 }
 
 impl GoalReads<'_> {
+    pub fn changes(&self) -> GoalChanges {
+        GoalChanges {
+            goal: self.goal.watch(),
+            autopilot: self.autopilot.map(AutopilotHandle::watch),
+        }
+    }
+
     pub fn sections(&self) -> WireGoalSections {
         Sample::of(*self).project()
+    }
+}
+
+#[derive(Clone)]
+pub struct GoalChanges {
+    goal: Receiver<()>,
+    autopilot: Option<Receiver<()>>,
+}
+
+impl GoalChanges {
+    pub async fn next(&self) {
+        future::or(
+            async {
+                let _ = self.goal.recv_async().await;
+            },
+            async {
+                if let Some(changes) = &self.autopilot {
+                    let _ = changes.recv_async().await;
+                } else {
+                    future::pending::<()>().await;
+                }
+            },
+        )
+        .await;
     }
 }
 
@@ -82,6 +117,7 @@ impl GoalWatch {
 /// Both sections as the host's handles hold them.
 #[derive(Clone, PartialEq)]
 struct Sample {
+    phase: GoalPhase,
     goal: StoredGoal,
     autopilot: Option<AutopilotSample>,
 }
@@ -96,6 +132,7 @@ struct AutopilotSample {
 impl Sample {
     fn of(reads: GoalReads<'_>) -> Self {
         Self {
+            phase: reads.goal.view().map(|goal| goal.phase).unwrap_or_default(),
             goal: reads.goal.stored(),
             autopilot: reads.autopilot.map(|autopilot| AutopilotSample {
                 engagement: autopilot.stored(),
@@ -129,6 +166,7 @@ impl Sample {
         } = self.goal;
         WireGoalSections {
             goal: WireGoalState {
+                phase: self.phase,
                 active: active.map(|active| *active),
                 result: result.map(|result| *result),
                 continuation_limit: continuation_limit.unwrap_or_default(),
@@ -190,6 +228,7 @@ impl WireGoalSections {
             state.active.as_ref(),
             state.result.as_ref(),
             state.continuation_limit,
+            state.phase,
         );
         let Some(held) = held else {
             autopilot.mirror(None, Vec::new(), AutopilotConfig::default());
@@ -332,5 +371,52 @@ mod tests {
         assert!(watch.changed(host.reads()).is_none(), "{CLOCK_ALONE}");
         host.autopilot.record(decision(2));
         assert!(watch.changed(host.reads()).is_some(), "{DECISION_SENT}");
+    }
+
+    #[test_case(false; "goal_set_without_event")]
+    #[test_case(true; "autopilot_engaged_without_event")]
+    fn handle_mutations_wake_a_native_link(autopilot: bool) {
+        future::block_on(async {
+            let host = Handles::new();
+            let changes = host.reads().changes();
+            assert!(future::poll_once(changes.next()).await.is_none());
+            if autopilot {
+                host.autopilot.engage(true, None);
+            } else {
+                host.goal.set(CONDITION).unwrap();
+            }
+            assert!(future::poll_once(changes.next()).await.is_some());
+        });
+    }
+
+    #[test_case(false; "checking")]
+    #[test_case(true; "deferred")]
+    fn a_copy_preserves_the_hosts_transient_goal_phase(deferred: bool) {
+        let host = engaged_host();
+        let goal = host.goal.snapshot().unwrap();
+        let checking = host.goal.checking(goal.generation);
+        if deferred {
+            host.goal.defer();
+        }
+        let copy = Handles::new();
+        let changes = copy.goal.watch();
+        sent(&host.reads().sections())
+            .mirror(&copy.goal, &copy.autopilot)
+            .unwrap();
+        assert_eq!(copy.goal.view(), host.goal.view());
+        assert!(changes.try_recv().is_ok());
+        drop(checking);
+    }
+
+    #[test_case(false; "older_host_without_phase")]
+    #[test_case(true; "new_host_with_phase")]
+    fn goal_phase_decodes_across_native_builds(present: bool) {
+        let host = engaged_host();
+        let mut wire = serde_json::to_value(host.reads().sections()).unwrap();
+        if !present {
+            wire["goal"].as_object_mut().unwrap().remove("phase");
+        }
+        let decoded: WireGoalSections = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.goal.phase, GoalPhase::Idle);
     }
 }

@@ -766,6 +766,7 @@ pub(crate) mod tests {
                 length: 0,
             },
             goal: WireGoalState {
+                phase: Default::default(),
                 active: None,
                 result: None,
                 continuation_limit: 0,

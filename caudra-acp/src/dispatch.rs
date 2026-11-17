@@ -17,7 +17,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
-    ModeModel, ModeSelected, QueueRequest, SessionCommand, SessionModel,
+    ModeModel, ModeSelected, QueueRequest, SessionCommand, SessionModel, UnsupportedControl,
 };
 use caudra_agent::types::Answerer;
 use caudra_providers::ThinkingConfig;
@@ -42,6 +42,7 @@ use crate::errors::{
     not_served, params, parse_params, request_cancelled, session_ended, still_replaying,
     still_stopping, unknown_session,
 };
+use crate::goal_state::GoalState;
 #[cfg(test)]
 use crate::lifecycle::StartStep;
 use crate::lifecycle::{
@@ -785,6 +786,16 @@ impl Server {
         let reopened = result.is_ok();
         connection.respond(caller.request, result);
         if reopened && let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
+            if state
+                .owner
+                .control()
+                .capabilities()
+                .supports(&UnsupportedControl::GoalState)
+            {
+                let handle = state.owner.handle();
+                GoalState::read(&handle.goal, handle.autopilot.as_ref())
+                    .notify(&connection, &session);
+            }
             state.reannounce_commands(&connection);
             let storage = state.owner.storage().clone();
             let session = state.owner.session().id();
