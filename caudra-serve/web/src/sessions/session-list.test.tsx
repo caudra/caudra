@@ -476,7 +476,6 @@ test("a row says where its session works, what it does in a word, and how many s
   expect(row("busy").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.working)
   expect(row("busy").querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
   expect(row("busy").querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
-  expect(row("busy").querySelector(SHELL_COUNT)?.getAttribute("title")).toBe(shellsLabel(SHELLS))
   for (const id of ["ending", "quiet"]) {
     expect(row(id).querySelector(SUBAGENT_COUNT)).toBeNull()
     expect(row(id).querySelector(SHELL_COUNT)).toBeNull()

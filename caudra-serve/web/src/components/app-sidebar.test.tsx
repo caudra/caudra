@@ -366,6 +366,7 @@ test("one row's card shows at a time, and scrolling, leaving the list or the win
   const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
   const list = container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!.parentElement!
   const cards = () => [...document.querySelectorAll(RAIL_CARD)].map((card) => card.textContent)
+  expect(container.querySelector(`${SESSION_ROW}[title], ${SESSION_ROW} [title]`)).toBeNull()
   jest.useFakeTimers()
   try {
     const hover = (id: string) =>
