@@ -64,6 +64,8 @@ export interface StatusState {
   seeSession: (id: string) => void
   /** What each session open anywhere does, by session id. */
   statuses: Record<string, SessionStatus>
+  /** The sessions that work, by when this page saw each start, the newest first. */
+  workingOrder: readonly string[]
   /** Whether `statuses` is live, rather than what was last heard before the
    * stream dropped. */
   statusLive: boolean
@@ -293,6 +295,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         unseen(next)
       },
       statuses: {},
+      workingOrder: [],
       statusLive: false,
       boardClocks: {},
       sessionClocks: {},

@@ -7,6 +7,7 @@ import {
   activity,
   age,
   attention,
+  byWorkingOrder,
   JUST_NOW,
   organize,
   pinOrder,
@@ -19,6 +20,7 @@ import {
   section,
   shownOrder,
   stepped,
+  workingOrder,
   type Attention,
   type RecentGroup,
   type Section,
@@ -220,6 +222,32 @@ test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
   const groups = railRows(organize(rows, pill), pill)
 
   expect(groups.map((group) => [group.section, group.rows.map((marked) => marked.id)])).toEqual(expected)
+})
+
+test.each<[string, string[], string[], string[]]>([
+  ["a session that starts working goes first", ["a", "b"], ["b", "c", "a"], ["c", "a", "b"]],
+  ["a session that stops working leaves, and the rest keep their order", ["a", "b", "c"], ["c", "a"], ["a", "c"]],
+  ["sessions that start together keep their given order", [], ["b", "a"], ["b", "a"]],
+  ["sessions that start as others stop go first", ["a", "b"], ["d", "b", "c"], ["d", "c", "b"]],
+])("%s", (_, previous, working, expected) => {
+  expect(workingOrder(previous, working)).toEqual(expected)
+})
+
+test.each([
+  ["the same sessions in another order", ["b", "a"]],
+  ["no session at all", []],
+])("the working order stays the same array for %s", (_, working) => {
+  const previous = working.toSorted()
+
+  expect(workingOrder(previous, working)).toBe(previous)
+})
+
+test("rows follow the working order, and rows it lacks go last in their own order", () => {
+  const rows = ["late", "first", "unknown", "second", "other"].map((id): ListedSession => ({ ...ROW, id }))
+
+  const ordered = byWorkingOrder(rows, ["first", "second", "late"])
+
+  expect(ordered.map((row) => row.id)).toEqual(["first", "second", "late", "unknown", "other"])
 })
 
 test.each<[string | null, -1 | 1, string]>([

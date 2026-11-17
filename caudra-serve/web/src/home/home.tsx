@@ -260,6 +260,7 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
       nodeProjects: state.nodeProjects,
       group: state.group,
       nodeListing: state.nodeListing,
+      workingOrder: state.workingOrder,
     }))
   )
   const sessions = useMemo(() => homeSessions(inputs), [inputs])

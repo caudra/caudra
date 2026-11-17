@@ -1,13 +1,13 @@
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { groupHolds, groupProject, PLACE_SEPARATOR, placeLabel, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import { needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
+import { byWorkingOrder, needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
 import { projectsOf, remoteMachines, type AppState } from "@/store"
 
 /** What Home reads of the store. */
 export type HomeState = Pick<
   AppState,
-  "statuses" | "sessions" | "unseenSessions" | "known" | "listed" | "projectTree" | "nodeProjects" | "group" | "nodeListing"
+  "statuses" | "sessions" | "unseenSessions" | "known" | "listed" | "projectTree" | "nodeProjects" | "group" | "nodeListing" | "workingOrder"
 >
 
 export const RECENT_SESSIONS = 8
@@ -65,6 +65,7 @@ function openRow(state: HomeState, id: string): ListedSession | undefined {
 export interface HomeSessions {
   /** Waiting on a permission, a question, or after a failure, the most pressing first. */
   needs: ListedSession[]
+  /** The latest to start working first. */
   working: ListedSession[]
   /** The newest of the rest. */
   recent: ListedSession[]
@@ -92,7 +93,7 @@ export function homeSessions(state: HomeState, limit = RECENT_SESSIONS): HomeSes
   const shown = new Set([...needs, ...working].map((row) => row.id))
   const candidates = state.group === null ? [...index.values()] : (state.listed ?? [])
   const recent = candidates.filter((row) => !shown.has(row.id) && row.archivedAt == null && inScope(state, row)).sort(newestFirst).slice(0, limit)
-  return { needs, working: working.sort(newestFirst), recent, unknown }
+  return { needs, working: byWorkingOrder(working, state.workingOrder), recent, unknown }
 }
 
 /** A checkout of a repository, or a project outside git, to work in. */

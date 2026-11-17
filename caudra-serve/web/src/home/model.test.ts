@@ -29,6 +29,7 @@ function homeState(fields: Partial<HomeState> = {}): HomeState {
     nodeProjects: {},
     group: null,
     nodeListing: { kind: "listed", nodes: [] },
+    workingOrder: [],
     ...fields,
   }
 }
@@ -56,6 +57,17 @@ test("sessions waiting on the user come first, the most pressing first, then tho
   expect(ids(sessions.needs)).toEqual(["approves", "asks", "failed"])
   expect(ids(sessions.working)).toEqual(["runs"])
   expect(ids(sessions.recent)).toEqual(["new", "notes-session", "old"])
+})
+
+test("working sessions list the latest to start first, however recently each changed", () => {
+  const known = Object.fromEntries(
+    [row("early", "/work/app", "2026-11-17T10:00:00Z"), row("late", "/work/app", "2026-11-17T07:00:00Z")].map((each) => [each.id, each])
+  )
+  const statuses = { early: status("early", "working"), late: status("late", "working") }
+
+  const sessions = homeSessions(homeState({ known, statuses, workingOrder: ["late", "early"] }))
+
+  expect(ids(sessions.working)).toEqual(["late", "early"])
 })
 
 test("a session no list showed yet is asked about rather than shown", () => {

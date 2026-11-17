@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { tabId } from "@/center/model"
+import { emptySession } from "@/chat/reducer"
 import { contextAttachment } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project, ProjectSession } from "@/projects/api"
@@ -73,7 +74,7 @@ async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT
     setTimeout: () => () => undefined,
   })
   const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => undefined)
-  store.setState({ projectTree: projects, newSession, sessions: { [open.id]: { cwd: open.cwd, title: open.title } } } as unknown as Partial<AppState>)
+  store.setState({ projectTree: projects, newSession, sessions: { [open.id]: { ...emptySession(open.id, open.cwd), title: open.title } } } as unknown as Partial<AppState>)
   store.getState().openCenterTab(TAB)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }))
   await router.load()

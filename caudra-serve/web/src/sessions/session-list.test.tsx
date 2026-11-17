@@ -289,6 +289,22 @@ test("what needs the user lists first, pins keep their place while they work, an
   expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
 })
 
+test("working sessions keep their rows while a newer list reorders them, and one that starts working lists first", async () => {
+  const rows = ["first", "second", "third"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { first: statusOf("first", "working"), second: statusOf("second", "working") } })
+  const container = mount(store, <SessionList />)
+  const working = () => sectionsOf(container).find(([name]) => name === "working")?.[1]
+  expect(working()).toEqual(["first", "second"])
+
+  act(() => store.setState({ listed: [rows[1]!, rows[0]!, rows[2]!] }))
+  expect(working()).toEqual(["first", "second"])
+
+  act(() => store.setState({ statuses: { ...store.getState().statuses, third: statusOf("third", "working") } }))
+  expect(working()).toEqual(["third", "first", "second"])
+})
+
 const shelfOf = (container: HTMLElement, name: string) =>
   container.querySelector<HTMLDetailsElement>(`details[data-section="${name}"]`)!
 

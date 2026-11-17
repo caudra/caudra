@@ -2,7 +2,7 @@ import { useEffect } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { ListedSession } from "@/sessions/api"
-import { activity, needsUser, organize, sessionAttention, shownOrder, type Activity, type Attention, type Organized } from "@/sessions/organization"
+import { activity, byWorkingOrder, needsUser, organize, sessionAttention, shownOrder, type Activity, type Attention, type Organized } from "@/sessions/organization"
 import { useApp } from "@/store"
 
 export const NOT_LISTED: ListedSession[] = []
@@ -34,9 +34,9 @@ export function useActiveOutside(listed: ListedSession[]): ListedSession[] {
 }
 
 /** The listed sessions by section: what needs the user first, then pins
- * in their order, then the sessions that work and need nobody, and last the
- * rest newest first. What needs the user and what works list whatever row is
- * picked. */
+ * in their order, then the sessions that work and need nobody, the latest to
+ * start first, and last the rest newest first. What needs the user and what
+ * works list whatever row is picked. */
 export function useOrganized(): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED
   const outside = useActiveOutside(listed)
@@ -45,9 +45,11 @@ export function useOrganized(): Organized {
       Object.fromEntries([...listed, ...outside].map((row) => [row.id, sessionAttention(state, row.id)]))
     )
   )
+  const order = useApp((state) => state.workingOrder)
   const pill = (id: string) => pills[id] ?? null
   const organized = organize(listed, pill)
   for (const row of outside) (needsUser(pill(row.id)) ? organized.needs : organized.working).push(row)
+  organized.working = byWorkingOrder(organized.working, order)
   return organized
 }
 

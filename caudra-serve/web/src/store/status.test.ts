@@ -533,6 +533,21 @@ test("a session that rests past the grace reads as what it last said, and is mar
   expect(store.getState().unseenSessions).toEqual({ s1: true })
 })
 
+test("a session that starts working goes first in the working order, and one that rests past the grace leaves it", async () => {
+  const { store, graces, send } = await workingStore()
+  expect(store.getState().workingOrder).toEqual(["s1"])
+
+  send(frame(STATUS_EVENT, status("s2", "working")))
+  await until(() => store.getState().workingOrder.length === 2)
+  expect(store.getState().workingOrder).toEqual(["s2", "s1"])
+  send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => graces().length === 1)
+  expect(store.getState().workingOrder).toEqual(["s2", "s1"])
+  graces()[0]!.run()
+
+  expect(store.getState().workingOrder).toEqual(["s2"])
+})
+
 test.each([
   ["waits for an approval", status("s1", { blocked: "permission" })],
   ["failed", status("s1", "error")],

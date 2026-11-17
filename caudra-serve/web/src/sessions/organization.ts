@@ -101,6 +101,24 @@ export function organize(rows: ListedSession[], pill: (id: string) => Attention 
   return organized
 }
 
+/** The sessions in `working` by when each started working, the newest
+ * first: those `previous` lacks, in their order, then those it kept.
+ * `previous` itself while nothing changed. */
+export function workingOrder(previous: readonly string[], working: readonly string[]): readonly string[] {
+  const kept = new Set(previous)
+  const started = working.filter((id) => !kept.has(id))
+  const still = new Set(working)
+  const stayed = previous.filter((id) => still.has(id))
+  return started.length === 0 && stayed.length === previous.length ? previous : [...started, ...stayed]
+}
+
+/** `rows` in `order`, those it lacks last in their own order. */
+export function byWorkingOrder(rows: ListedSession[], order: readonly string[]): ListedSession[] {
+  const rank = new Map(order.map((id, index) => [id, index]))
+  const at = (row: ListedSession) => rank.get(row.id) ?? order.length
+  return rows.toSorted((a, b) => at(a) - at(b))
+}
+
 /** The listed rows from the top of the sidebar down. */
 export function shownOrder(organized: Organized): ListedSession[] {
   return [...organized.needs, ...organized.pinned, ...organized.working, ...organized.recent]
