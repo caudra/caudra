@@ -1,0 +1,141 @@
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { groupHolds, groupProject, PLACE_SEPARATOR, placeLabel, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import type { ListedSession } from "@/sessions/api"
+import { needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
+import { projectsOf, remoteMachines, type AppState } from "@/store"
+
+/** What Home reads of the store. */
+export type HomeState = Pick<
+  AppState,
+  "statuses" | "sessions" | "unseenSessions" | "known" | "listed" | "projectTree" | "nodeProjects" | "group" | "nodeListing"
+>
+
+export const RECENT_SESSIONS = 8
+const MS_PER_SECOND = 1000
+
+/** Every machine's listed projects, the server's own first. */
+function homeProjects(state: HomeState): Project[] {
+  return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => projectsOf(state, node) ?? [])
+}
+
+/** Whether the picked row lists `session`, as every session is while none is picked. */
+function inScope(state: HomeState, session: { node?: NodeId; cwd: string }): boolean {
+  const { group } = state
+  return group === null || (nodeOf(group) === nodeOf(session) && groupHolds(group, session.cwd, projectsOf(state, nodeOf(group)) ?? []))
+}
+
+function updated(session: ListedSession): number {
+  const time = session.updatedAt === undefined ? Number.NaN : Date.parse(session.updatedAt)
+  return Number.isNaN(time) ? 0 : time
+}
+
+const newestFirst = (a: ListedSession, b: ListedSession) => updated(b) - updated(a)
+
+/** The sessions the project listing names, as rows. */
+function projectRows(projects: Project[]): ListedSession[] {
+  return projects.flatMap((project) =>
+    [project, ...(project.worktrees ?? [])].flatMap((owner) =>
+      owner.sessions.map((session) => ({
+        id: session.id,
+        cwd: session.cwd,
+        title: session.title || null,
+        name: session.title || session.id,
+        updatedAt: new Date(session.updated_at * MS_PER_SECOND).toISOString(),
+        ...(project.node === undefined ? {} : { node: project.node, instance: project.instance }),
+      }))
+    )
+  )
+}
+
+/** Every session the page knows a row of, a list's row over the project listing's. */
+function sessionIndex(state: HomeState): Map<string, ListedSession> {
+  const index = new Map(projectRows(homeProjects(state)).map((row) => [row.id, row]))
+  for (const row of Object.values(state.known)) index.set(row.id, row)
+  for (const row of state.listed ?? []) index.set(row.id, row)
+  return index
+}
+
+/** The open chat of `id` as a row, while it knows its directory. */
+function openRow(state: HomeState, id: string): ListedSession | undefined {
+  const session = Object.hasOwn(state.sessions, id) ? state.sessions[id]! : undefined
+  if (session?.cwd == null) return undefined
+  return { id, cwd: session.cwd, title: session.title, name: session.title ?? id, node: session.node, ...(session.instance === undefined ? {} : { instance: session.instance }) }
+}
+
+export interface HomeSessions {
+  /** Waiting on a permission, a question, or after a failure, the most pressing first. */
+  needs: ListedSession[]
+  working: ListedSession[]
+  /** The newest of the rest. */
+  recent: ListedSession[]
+  /** Sessions that need the user or work, whose rows no list showed yet. */
+  unknown: string[]
+}
+
+/** The sessions Home shows, in the picked row's scope. */
+export function homeSessions(state: HomeState, limit = RECENT_SESSIONS): HomeSessions {
+  const index = sessionIndex(state)
+  const pressing: { row: ListedSession; pill: Attention }[] = []
+  const working: ListedSession[] = []
+  const unknown: string[] = []
+  for (const id of new Set([...Object.keys(state.statuses), ...Object.keys(state.sessions)])) {
+    const pill = sessionAttention(state, id)
+    if (pill === null || !(needsUser(pill) || pill === "working")) continue
+    const row = index.get(id) ?? openRow(state, id)
+    if (row === undefined) unknown.push(id)
+    else if (row.archivedAt == null && inScope(state, row)) {
+      if (pill === "working") working.push(row)
+      else pressing.push({ row, pill })
+    }
+  }
+  const needs = pressing.sort((a, b) => ROLL_UP.indexOf(a.pill) - ROLL_UP.indexOf(b.pill) || newestFirst(a.row, b.row)).map(({ row }) => row)
+  const shown = new Set([...needs, ...working].map((row) => row.id))
+  const candidates = state.group === null ? [...index.values()] : (state.listed ?? [])
+  const recent = candidates.filter((row) => !shown.has(row.id) && row.archivedAt == null && inScope(state, row)).sort(newestFirst).slice(0, limit)
+  return { needs, working: working.sort(newestFirst), recent, unknown }
+}
+
+/** A checkout of a repository, or a project outside git, to work in. */
+export interface HomePlace {
+  key: string
+  label: string
+  group: SessionGroup
+  project: Project
+  /** Null outside git. */
+  worktree: Worktree | null
+  /** When a session there last changed, in Unix seconds. */
+  updated: number
+}
+
+function lastActive(owner: { sessions: Project["sessions"] }): number {
+  return Math.max(0, ...owner.sessions.map((session) => session.updated_at))
+}
+
+/** The checkouts in the picked row's scope, the most recently worked in first. */
+export function homePlaces(state: HomeState): HomePlace[] {
+  const { group } = state
+  const projects = homeProjects(state).filter((project) => group === null || (nodeOf(project) === nodeOf(group) && groupProject(group, [project]) !== undefined))
+  const places = projects.flatMap((project): HomePlace[] => {
+    const at = (row: SessionGroup) => `${nodeOf(row)}/${row.instance ?? ""}/${row.root}`
+    if (project.worktrees === null) {
+      const row = projectGroup(project)
+      return [{ key: at(row), label: project.name, group: row, project, worktree: null, updated: lastActive(project) }]
+    }
+    return project.worktrees.map((worktree) => {
+      const row = worktreeGroup(worktree)
+      return { key: at(row), label: `${project.name}${PLACE_SEPARATOR}${worktreeName(worktree)}`, group: row, project, worktree, updated: lastActive(worktree) }
+    })
+  })
+  const picked = group === null ? undefined : places.find((place) => place.worktree !== null && place.group.sessions === group.sessions)
+  return (picked === undefined ? places : [picked]).sort((a, b) => b.updated - a.updated)
+}
+
+/** What Home calls the picked row, or null while none is picked. */
+export function scopeName(state: HomeState): string | null {
+  return state.group === null ? null : placeLabel(state.group.root, projectsOf(state, nodeOf(state.group)) ?? [])
+}
+
+/** The name of project `id` on `node`, or the id until listed. */
+export function projectName(state: Pick<AppState, "projectTree" | "nodeProjects">, node: NodeId, id: string): string {
+  return projectsOf(state, node)?.find((project) => project.id === id)?.name ?? id
+}
