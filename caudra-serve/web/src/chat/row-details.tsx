@@ -1,13 +1,13 @@
 import { EllipsisVerticalIcon } from "lucide-react"
-import { useId, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
+import { useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 
 import { EDGE_PX, FactList } from "@/chat/count-details"
 import type { RowFacts } from "@/chat/count-facts"
 import { Button } from "@/components/ui/button"
-import { Popover, PopoverBody, PopoverContent, PopoverHeader, PopoverTrigger } from "@/components/ui/popover"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import "@/chat/row-details.css"
 
-export const DETAILS_TITLE = "Details"
+export const DETAILS_TITLE = "Row actions"
 const MENU_KEY = "ContextMenu"
 const SHIFTED_MENU_KEY = "F10"
 
@@ -16,36 +16,54 @@ const SHIFTED_MENU_KEY = "F10"
  * always gets the end of the line. */
 export type DetailsPlacement = "gutter" | "trailing"
 
-export const detailsLabel = (row: string) => `Details for ${row}`
+export const detailsLabel = (row: string) => `Actions for ${row}`
+const BROWSER_MENU_TARGET = 'a, img, input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-editor, .monaco-editor'
+type Offset = { align: number; side: number }
+
+export function browserContextMenu(target: EventTarget | null): boolean {
+  return !!document.getSelection()?.toString() || (target instanceof Element && target.closest(BROWSER_MENU_TARGET) !== null)
+}
 
 const saysAnything = ({ facts, notes = [] }: RowFacts) => facts.length > 0 || notes.length > 0
 
-/** Whether the details are open (`control`, for `RowDetails`), and the
- * handlers for the row (`row`) that open them from Shift+F10 or the
- * context-menu key. The browser's own menu that such a key raises next is
- * held back; one a mouse raises never is, since a press clears the hold. The
- * innermost row with details takes the key, and a row with none leaves it to
- * the row around it. */
-export function useRowDetailsKey(details: RowFacts) {
+export function useRowDetailsKey(details: RowFacts, actions = false) {
   const [open, setOpen] = useState(false)
+  const [offset, setOffset] = useState<Offset | null>(null)
   const keyed = useRef(false)
-  const said = saysAnything(details)
+  const said = actions || saysAnything(details)
   const row = {
     onKeyDown: (event: KeyboardEvent) => {
+      if (!event.currentTarget.contains(event.target as Node)) return
       if (!said || event.defaultPrevented || !(event.key === MENU_KEY || (event.shiftKey && event.key === SHIFTED_MENU_KEY))) return
       event.preventDefault()
+      event.stopPropagation()
       keyed.current = true
+      setOffset(null)
       setOpen(true)
     },
     onContextMenu: (event: MouseEvent) => {
-      if (keyed.current) event.preventDefault()
+      if (!event.currentTarget.contains(event.target as Node)) return
+      if (event.defaultPrevented || !said) return
+      if (keyed.current) {
+        event.preventDefault()
+        event.stopPropagation()
+      } else if (!browserContextMenu(event.target)) {
+        event.preventDefault()
+        event.stopPropagation()
+        const trigger = event.currentTarget.querySelector('[data-testid="row-details"]')?.getBoundingClientRect()
+        setOffset(trigger ? { align: event.clientX - trigger.left, side: event.clientY - trigger.bottom } : null)
+        setOpen(true)
+      }
       keyed.current = false
     },
     onPointerDown: () => {
       keyed.current = false
     },
   }
-  return { row, control: { open, onOpenChange: setOpen } }
+  return { row, control: { open, offset, onOpenChange: (value: boolean) => {
+    setOpen(value)
+    if (!value) setOffset(null)
+  } } }
 }
 
 /** A row's ⋮ and the details it opens on a click or tap, never on hover. A
@@ -57,36 +75,50 @@ export function RowDetails({
   placement,
   open,
   onOpenChange,
+  offset,
+  children,
+  restoreFocus = true,
 }: RowFacts & {
   label: string
   placement: DetailsPlacement
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  offset?: Offset | null
+  children?: ReactNode
+  restoreFocus?: boolean
 }) {
   const title = useId()
-  if (!saysAnything({ facts, notes })) return null
+  const description = useId()
+  if (!children && !saysAnything({ facts, notes })) return null
   return (
-    <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverTrigger asChild>
+    <DropdownMenu open={open} onOpenChange={onOpenChange} modal={false}>
+      <DropdownMenuTrigger asChild>
         <Button type="button" variant="ghost" size="icon-xs" className="row-details text-muted-foreground pointer-coarse:size-11" data-placement={placement} data-testid="row-details" aria-label={detailsLabel(label)}>
           <EllipsisVerticalIcon aria-hidden />
         </Button>
-      </PopoverTrigger>
-      <PopoverContent align="start" collisionPadding={EDGE_PX} className="w-60 p-3 text-xs" data-testid="row-details-panel" aria-labelledby={title}>
-        <PopoverHeader className="text-xs">
-          <p id={title} className="font-medium">
-            {DETAILS_TITLE}
-          </p>
-        </PopoverHeader>
-        <PopoverBody className="-mx-3 space-y-2.5 px-3">
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="start"
+        alignOffset={offset?.align}
+        sideOffset={offset?.side}
+        collisionPadding={EDGE_PX}
+        className="row-menu w-72 text-xs"
+        data-testid="row-details-panel"
+        aria-labelledby={title}
+        aria-describedby={saysAnything({ facts, notes }) ? description : undefined}
+        onCloseAutoFocus={(event) => { if (!restoreFocus) event.preventDefault() }}
+      >
+        <DropdownMenuLabel id={title}>{DETAILS_TITLE}</DropdownMenuLabel>
+        <div id={description} className="space-y-2 px-2 py-1.5">
           {facts.length > 0 && <FactList facts={facts} />}
           {notes.map((note) => (
             <p key={note} className="text-muted-foreground">
               {note}
             </p>
           ))}
-        </PopoverBody>
-      </PopoverContent>
-    </Popover>
+        </div>
+        {children && <><DropdownMenuSeparator />{children}</>}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

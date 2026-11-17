@@ -176,7 +176,7 @@ function Session({ session }: { session: ChatSession }) {
     (messageId: string) => (
       <div className="turn-end">
         <TurnChanges sessionId={session.id} messageId={messageId} />
-        <TurnFooter sessionId={session.id} messageId={messageId} />
+        <TurnFooter messageId={messageId} />
       </div>
     ),
     [session.id]

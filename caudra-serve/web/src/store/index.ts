@@ -22,6 +22,7 @@ import { createIntegrationsSlice, type IntegrationsState } from "@/store/integra
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
+import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
@@ -62,6 +63,7 @@ export type AppState = ShellState &
   ChatState &
   SessionsState &
   ProjectsState &
+  ReviewState &
   StatusState &
   TerminalsState &
   DevicesState &
@@ -89,6 +91,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createConnectSlice(deps.fetch, deps.storage, deps.page)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
+    ...createReviewSlice(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: updateToast, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
@@ -98,6 +101,9 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
   }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
+    for (const id of Object.keys(state.reviewNotes)) {
+      if (state.sessions[id]?.readiness === "closed" || (previous.sessions[id] && !state.sessions[id]) || state.connection === "signed-out") state.discardReview(id)
+    }
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
       state.followEvents()

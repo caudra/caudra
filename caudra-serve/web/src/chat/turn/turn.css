@@ -43,7 +43,7 @@
   overflow-wrap: anywhere;
 }
 .chat-prompt {
-  padding: 0.5rem 2.25rem 0.5rem 0.875rem;
+  padding: 0.5rem calc(2 * var(--reply-action) + 0.5rem) 0.5rem 0.875rem;
   border-radius: var(--radius-lg);
   background: color-mix(in oklab, var(--muted) 75%, transparent);
 }
@@ -62,13 +62,20 @@
 
 /* An answer's ⋮ sits beside its Copy icon, which takes a finger's width on
  * a narrow screen, or in front of its first line where the gutter takes it. */
+.chat-prompt,
 .chat-reply {
   --reply-action: 1.5rem;
 }
-@media (max-width: 767px), (pointer: coarse) {
+@media (pointer: coarse) {
+  .chat-prompt,
   .chat-reply {
     --reply-action: 44px;
   }
+}
+.chat-prompt > .row-details {
+  position: absolute;
+  top: 0.25rem;
+  right: calc(var(--reply-action) + 0.25rem);
 }
 .chat-reply > .row-details {
   position: absolute;
@@ -78,22 +85,19 @@
 }
 @media (pointer: fine) {
   @container timeline (width >= 48rem) {
-    .timeline-row .chat-reply > .row-details[data-placement="gutter"] {
+    .timeline-row :is(.chat-prompt, .chat-reply) > .row-details[data-placement="gutter"] {
       top: 0;
       translate: none;
     }
   }
 }
 
-.chat-actions,
-.turn-menu {
+.chat-actions {
   opacity: 0;
   transition: opacity 120ms ease-out;
 }
-.timeline-row:hover :is(.chat-actions, .turn-menu),
-.chat-actions:focus-within,
-.turn-menu:focus-visible,
-.turn-menu[data-state="open"] {
+.timeline-row:hover .chat-actions,
+.chat-actions:focus-within {
   opacity: 1;
 }
 
@@ -225,8 +229,7 @@
 /* A finger has no hover, so each message's copy icon stays in its corner,
  * where the first line of text wraps around it rather than taking a line. */
 @media (pointer: coarse) {
-  .chat-actions,
-  .turn-menu {
+  .chat-actions {
     opacity: 1;
   }
   .chat-prompt,
@@ -248,6 +251,7 @@
   .chat-reply > .chat-actions {
     margin: -0.5rem 0 -0.75rem 0.25rem;
   }
+  .chat-prompt > .row-details,
   .chat-reply > .row-details {
     position: static;
     float: right;

@@ -14,6 +14,7 @@ use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::WireDirectory;
 use caudra_agent::peers::ReleaseWhen;
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
     ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
 };
@@ -511,7 +512,10 @@ impl EventLoop<'_> {
         source: SessionAddress,
         item_id: Option<ItemId>,
     ) {
-        let Some(forking) = self.sessions[index].handles.fork_on_host(item_id) else {
+        let Some(forking) = self.sessions[index]
+            .handles
+            .fork_on_host(item_id.map(HistoryAnchor::from))
+        else {
             return self.sessions[index].app.flash(RUNS_ELSEWHERE.into());
         };
         let forked_tx = self.ctx.attachments.forked_tx.clone();

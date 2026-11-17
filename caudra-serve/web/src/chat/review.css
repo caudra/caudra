@@ -1,0 +1,28 @@
+.review-panel {
+  width: min(52rem, calc(100% - 2rem));
+  max-width: none;
+  max-height: calc(var(--viewport-height, 100dvh) - 2rem);
+  gap: 1rem;
+}
+.review-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: grid; gap: .75rem; }
+.review-source { border: 1px solid var(--border); border-radius: .5rem; overflow: clip; }
+.review-source:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.review-line { display: flex; min-width: 0; }
+.review-line[data-selected="true"] { background: var(--accent); color: var(--accent-foreground); }
+.review-line[data-cursor="true"] { box-shadow: inset 3px 0 var(--primary); }
+.review-line-text { display: flex; flex: 1; min-width: 0; padding: .25rem .5rem; gap: .75rem; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; font: .75rem/1.6 var(--font-mono); user-select: none; }
+.review-number { flex-shrink: 0; width: 3ch; text-align: right; color: var(--muted-foreground); }
+.review-mark { align-self: stretch; width: 2rem; display: grid; place-items: center; color: var(--primary); }
+.review-mark svg { width: 1rem; height: 1rem; }
+.review-editor { display: grid; gap: .5rem; padding: .75rem; border-block: 1px solid var(--border); }
+.review-editor textarea { min-height: 6rem; }
+.review-buttons { display: flex; flex-wrap: wrap; gap: .5rem; }
+.review-pending, .review-card { display: grid; gap: .5rem; }
+.review-note { display: grid; gap: .25rem; padding: .5rem .75rem; border: 1px solid var(--border); border-radius: .5rem; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+.review-note blockquote { border-left: 2px solid var(--border); padding-left: .5rem; white-space: pre-wrap; font: .75rem/1.6 var(--font-mono); max-height: 8rem; overflow: auto; }
+.review-note > span:last-child { white-space: pre-wrap; }
+@media (max-width: 1023px) {
+  .review-panel { width: 100%; height: calc(var(--viewport-height, 100dvh) * .9); max-height: none; padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom)); }
+  .review-panel button, .review-line { min-height: 44px; }
+  .review-mark { min-width: 44px; }
+}

@@ -91,8 +91,10 @@ use crate::restart::{
     HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, Resumer,
 };
 use crate::secrets::SecretVaults;
+use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{
-    ChangeStores, ConversationMove, ReconcileReport, RestoreReport, RestoreStep, SessionChanges,
+    ChangeStores, ConversationMove, ReconcileReport, RestoreReport, RestoreStep, RevertPending,
+    SessionChanges,
 };
 use crate::session::choice::{ModelChoice, Reasoning};
 use crate::session::control::{
@@ -126,7 +128,7 @@ use crate::session::{
 use crate::session_fork::{
     BeforePrompt, ForkStart, ForkTarget, ForkedPlan, PLAN_COPY_FAILED, ReachableTasks,
     SessionForkError, before_prompt, bind_plan, copy_plan, fork_stored_session,
-    fork_stored_session_before, last_prompt, stored_prompt,
+    fork_stored_session_through, last_prompt, stored_anchor_target, stored_prompt,
 };
 use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -328,6 +330,8 @@ struct SessionStore {
     /// The session's runs: an emptied record stays while one goes.
     cancels: Option<Arc<RunCancels>>,
     turn: OpenTurn,
+    /// Where every save says whether the session stands in a revert.
+    revert_pending: Option<Arc<RevertPending>>,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -526,6 +530,7 @@ impl SessionStore {
             wrote: false,
             cancels: None,
             turn: OpenTurn::default(),
+            revert_pending: None,
         }
     }
 
@@ -540,6 +545,13 @@ impl SessionStore {
         self.database
             .clone()
             .ok_or_else(|| StorageError::Io(io::Error::other(SESSION_DATABASE_UNAVAILABLE)).into())
+    }
+
+    /// Tells the session's readers whether its record stands in a revert.
+    fn publish_revert_pending(&self) {
+        if let Some(pending) = &self.revert_pending {
+            pending.set(self.session.meta.pending_revert.is_some());
+        }
     }
 
     /// Queues the session as it stands now, with what the runtime keeps in
@@ -561,6 +573,7 @@ impl SessionStore {
         if let Some(client) = &self.client {
             client.apply(meta);
         }
+        self.publish_revert_pending();
         if let Some(SessionModel {
             model,
             thinking,
@@ -1179,6 +1192,7 @@ impl SessionStore {
         };
         if let Err(error) = saved {
             (self.session, self.persisted_subagent_history) = previous;
+            self.publish_revert_pending();
             return Err(error);
         }
         Ok(history
@@ -1228,25 +1242,19 @@ impl SessionStore {
         }
     }
 
-    /// Reverts the conversation, its files or both to `item_id` through the
+    /// Reverts the conversation, its files or both to `at` through the
     /// session's change engine, then restores the conversation where it
     /// goes.
     async fn revert(
         &mut self,
         changes: &mut SessionChanges,
         files: FileScope<'_>,
-        item_id: ItemId,
+        at: &HistoryAnchor,
         mode: RestoreMode,
         saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
         let step = changes
-            .revert_session(
-                &mut self.session,
-                files.workspace,
-                item_id,
-                mode,
-                files.config,
-            )
+            .revert_session(&mut self.session, files.workspace, at, mode, files.config)
             .await;
         self.finish_restore(step, saving).await
     }
@@ -4631,6 +4639,19 @@ pub enum RewindError {
     History(#[from] HistoryProjectionError),
     #[error("save the rewound conversation: {0}")]
     Save(#[from] SessionError),
+    /// The conversation has nothing to go back to where the anchor points.
+    #[error(transparent)]
+    UnknownAnchor(AnchorError),
+}
+
+/// An anchor the conversation lacks, or one it could not read for.
+impl From<AnchorError> for RewindError {
+    fn from(error: AnchorError) -> Self {
+        match error {
+            AnchorError::History(error) => Self::History(error),
+            error => Self::UnknownAnchor(error),
+        }
+    }
 }
 
 /// What the session's loop applies between its runs, through
@@ -4791,6 +4812,8 @@ pub struct SessionShares {
     /// Whether the session's work failed to stop, which refuses its runs until a stop goes
     /// through.
     pub stop_latch: Arc<StopLatch>,
+    /// Whether the session stands in a revert, as its record last said.
+    pub revert_pending: Arc<RevertPending>,
     /// The session's side conversations, for a front end's tests to read.
     #[cfg(debug_assertions)]
     pub asides: Option<SessionAsides>,
@@ -4817,6 +4840,7 @@ impl SessionShares {
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
             stop_latch: Arc::default(),
+            revert_pending: Arc::default(),
             #[cfg(debug_assertions)]
             asides: None,
         }
@@ -4835,7 +4859,10 @@ impl SessionShares {
 type Reverted = (RestoreOutcome, Option<History>, RestoreReport);
 
 enum RevertAction {
-    Revert { item_id: ItemId, mode: RestoreMode },
+    Revert {
+        at: HistoryAnchor,
+        mode: RestoreMode,
+    },
     Unrevert,
 }
 
@@ -4943,7 +4970,7 @@ fn standing_reminder(text: &str) -> bool {
 
 /// What [`InteractiveHandle::fork`] read of the session for [`fork_session`].
 struct ForkRequest {
-    before: Option<MessageId>,
+    at: Option<HistoryAnchor>,
     into: Option<Box<ForkInto>>,
     permission_mode: PermissionMode,
     /// The prompt of the run going when the fork was asked.
@@ -4969,7 +4996,7 @@ fn fork_session(
         error => failed(&error),
     };
     let ForkRequest {
-        before,
+        at,
         into,
         permission_mode,
         running,
@@ -4977,16 +5004,25 @@ fn fork_session(
         documents,
         keeps_item_ids,
     } = request;
-    let (before, prompt) = match (before, running) {
-        (Some(message), _) => (
-            Some(message),
-            Some(stored_prompt(source, message).map_err(unknown)?),
-        ),
+    let drafted = |text, images| Some(ForkDraft { text, images });
+    let (through, draft) = match (at, running) {
+        (Some(HistoryAnchor::Prompt { message }), _) => {
+            let prompt = stored_prompt(source, message).map_err(unknown)?;
+            (Some(prompt.head), drafted(prompt.text, prompt.images))
+        }
+        (Some(at), _) => {
+            let target = stored_anchor_target(source, &at)
+                .map_err(|error| ControlError::Rewind(error.into()))?;
+            let draft = target
+                .draft
+                .and_then(|(text, images)| drafted(text, images));
+            (Some(target.head), draft)
+        }
         (None, Some(running)) => (
             stored_prompt(source, running.message)
-                .is_ok()
-                .then_some(running.message),
-            Some(running),
+                .ok()
+                .map(|prompt| prompt.head),
+            drafted(running.text, running.images),
         ),
         (None, None) => (None, None),
     };
@@ -5013,10 +5049,6 @@ fn fork_session(
         },
         None => (None, None),
     };
-    let draft = prompt.map(|prompt| ForkDraft {
-        text: prompt.text,
-        images: prompt.images,
-    });
     let target = ForkTarget {
         start: ForkStart {
             mode: mode.as_deref().and_then(stored_mode).or(source.meta.mode),
@@ -5033,8 +5065,8 @@ fn fork_session(
         },
         ..ForkTarget::placed(&fork, source, place.as_ref(), Some(permission_mode))
     };
-    match before {
-        Some(message) => fork_stored_session_before(dir, source, target, message),
+    match through {
+        Some(head) => fork_stored_session_through(dir, source, target, head),
         None => fork_stored_session(dir, source, target),
     }
     .map_err(unknown)?;

@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
-import { TURN_ACTIONS, TURN_DETAILS, TURN_LABELS, turnDetails, turnSummary } from "@/chat/turn/facts"
+import { TURN_DETAILS, TURN_LABELS, turnDetails, turnSummary } from "@/chat/turn/facts"
 import { COPY_PROMPT, COPY_RESPONSE, TurnFooter } from "@/chat/turn/footer"
 import type { ChatEvent } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
@@ -50,7 +50,7 @@ function footer(events: readonly ChatEvent[]): ReactNode {
   return (
     <StoreContext value={store}>
       <TranscriptContext value={fixedTranscript(session)}>
-        <TurnFooter sessionId="s" messageId={MESSAGE_ID} />
+        <TurnFooter messageId={MESSAGE_ID} />
       </TranscriptContext>
     </StoreContext>
   )
@@ -58,17 +58,17 @@ function footer(events: readonly ChatEvent[]): ReactNode {
 
 const footerOf = (events: readonly ChatEvent[]) => renderToStaticMarkup(footer(events))
 
-test("a running turn offers its menu but no facts yet", () => {
+test("a running turn has no menu and no facts yet", () => {
   const markup = footerOf(STARTED)
 
-  expect(markup).toContain(TURN_ACTIONS)
+  expect(markup).not.toContain('aria-haspopup="menu"')
   expect(markup).not.toContain('data-testid="turn-usage"')
 })
 
-test("a finished turn shows its facts beside the menu", () => {
+test("a finished turn shows its facts without a menu", () => {
   const markup = footerOf([...STARTED, ENDED])
 
-  expect(markup).toContain(TURN_ACTIONS)
+  expect(markup).not.toContain('aria-haspopup="menu"')
   expect(markup).toContain('data-testid="turn-usage"')
 })
 
@@ -107,18 +107,10 @@ test("a turn whose summary names the model leaves it out of the details", () => 
   expect(turnDetails(facts)).toEqual([{ label: TURN_LABELS.thinking, value: "high" }])
 })
 
-test("the turn's menu copies its prompt, and its answer once there is one", async () => {
-  const items = async (events: readonly ChatEvent[]) => {
-    const container = mount(events)
-    const trigger = container.querySelector<HTMLElement>(`[aria-label^="${TURN_ACTIONS}"]`)!
-    await act(async () => trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
-    const shown = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
-    for (const root of mounted.splice(0)) act(() => root.unmount())
-    document.body.replaceChildren()
-    return shown
-  }
-
-  expect(await items([...STARTED, ENDED])).toContain(COPY_PROMPT)
-  expect(await items([...STARTED, ENDED])).not.toContain(COPY_RESPONSE)
-  expect(await items([...STARTED, REPLIED, ENDED])).toEqual(expect.arrayContaining([COPY_PROMPT, COPY_RESPONSE]))
+test("the footer offers only Copy response once there is an answer", () => {
+  expect(footerOf([...STARTED, ENDED])).not.toContain(COPY_RESPONSE)
+  const markup = footerOf([...STARTED, REPLIED, ENDED])
+  expect(markup).toContain(COPY_RESPONSE)
+  expect(markup).not.toContain(COPY_PROMPT)
+  expect(markup).not.toContain('aria-haspopup="menu"')
 })

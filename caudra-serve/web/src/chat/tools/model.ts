@@ -401,3 +401,16 @@ export function opensWide(call: ToolCallState): boolean {
   const card = call.structured?.card
   return !!(card?.write || card?.window) || (isTodo(call) && !card?.collapsed)
 }
+
+export function copyValue(value: unknown): string {
+  return typeof value === "string" ? value : value == null ? "" : JSON.stringify(value, null, 2)
+}
+
+export function toolContentText(call: ToolCallState): string {
+  return call.content.flatMap((part) => part.type === "content" && part.content.type === "text" ? [part.content.text] : []).join("\n")
+}
+
+export function toolOutputText(call: ToolCallState): string {
+  const structured = call.structured?.output
+  return copyValue(call.rawOutput ?? (toolContentText(call) || (structured && !("deferred" in structured) ? structured : call.tail)))
+}

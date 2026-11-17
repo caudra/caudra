@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use caudra_acp::NativeAttachment;
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::{RestoreStep, SessionChanges};
 use caudra_agent::session::control::{
     ControlError, ControlReply, RestoreOutcome, Restored as RuntimeRestored, TransitionReceipt,
@@ -93,8 +94,13 @@ pub(crate) enum Step {
 
 /// Where a revert, unrevert or rewind goes.
 pub(crate) enum Restore {
-    Rewind { message: Option<MessageId> },
-    Revert { item_id: ItemId, mode: RestoreMode },
+    Rewind {
+        message: Option<MessageId>,
+    },
+    Revert {
+        at: HistoryAnchor,
+        mode: RestoreMode,
+    },
     Unrevert,
 }
 

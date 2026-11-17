@@ -29,7 +29,7 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::{MessageId, SessionId};
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
@@ -149,11 +149,7 @@ impl SessionControls<'_> {
     fn start(&mut self, index: usize, command: SessionCommand) {
         let (restore, reply) = match command {
             SessionCommand::Rewind { message, reply } => (Restore::Rewind { message }, reply),
-            SessionCommand::Revert {
-                item_id,
-                mode,
-                reply,
-            } => (Restore::Revert { item_id, mode }, reply),
+            SessionCommand::Revert { at, mode, reply } => (Restore::Revert { at, mode }, reply),
             SessionCommand::Unrevert { reply } => (Restore::Unrevert, reply),
             command => return self.sessions[index].apply_own_command(command, self.ctx),
         };
@@ -650,24 +646,14 @@ impl SessionRuntime {
             SessionCommand::Rewind { message, reply } => {
                 self.restore_now(Restore::Rewind { message }, reply, ctx);
             }
-            SessionCommand::Revert {
-                item_id,
-                mode,
-                reply,
-            } => self.restore_now(Restore::Revert { item_id, mode }, reply, ctx),
+            SessionCommand::Revert { at, mode, reply } => {
+                self.restore_now(Restore::Revert { at, mode }, reply, ctx);
+            }
             SessionCommand::Unrevert { reply } => {
                 self.restore_now(Restore::Unrevert, reply, ctx);
             }
-            SessionCommand::Fork {
-                item_id,
-                into,
-                reply,
-            } => {
-                reply.send(
-                    self.app
-                        .control_fork(item_id.map(MessageId::cast), into.map(|into| *into))
-                        .map_err(ControlError::Failed),
-                );
+            SessionCommand::Fork { at, into, reply } => {
+                reply.send(self.app.control_fork(at, into.map(|into| *into)));
             }
             SessionCommand::Transition { transition, reply } => {
                 reply.send(self.transition(transition, ctx));
@@ -1842,6 +1828,7 @@ mod tests {
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::resume_testing::remote_workspace;
+    use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
@@ -1880,7 +1867,7 @@ mod tests {
         ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     };
     use caudra_storage::background::TaskRecord;
-    use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId, SessionRef};
+    use caudra_storage::id::{ControllerId, MessageId, SessionId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
     #[cfg(unix)]
@@ -1961,6 +1948,7 @@ mod tests {
     const MOVE_NOT_TAKEN: &str =
         "the session must take up a move its tab made wherever the session runs";
     const INPUT_TEXT: &str = "prepared input";
+    const UNKNOWN_CALL_ID: &str = "call-missing";
     const INPUT_PREAMBLE: &str = "existing preamble";
     const SHELL_RESULT: &str = "shell result";
     /// Only catches a hang, with the caller's location. Each step persists the session, so on a
@@ -1977,6 +1965,8 @@ mod tests {
     const RESTORE_HELD_AMISS: &str = "a tab's session must be held from its next turn by \
         the restore its runtime runs for the tab, and by no hold the tab took itself";
     const PREVIEW_KEPT: &str = "a runtime closed with a file revert previewed must let it go";
+    const PENDING_UNHEARD: &str = "a tab's restore must move the revert cell the host's pump \
+         watched before it, and keep that cell";
     const TAB_STORED_GRANT_ROW: &str =
         "a tab stored the row of a session its runtime writes to publish its permissions";
     const PUBLISH_WAITED: &str =
@@ -3126,7 +3116,7 @@ mod tests {
             .apply_own(0, |reply| {
                 if revert {
                     SessionCommand::Revert {
-                        item_id: items[2].id,
+                        at: items[2].id.into(),
                         mode: RestoreMode::Conversation,
                         reply,
                     }
@@ -3194,7 +3184,7 @@ mod tests {
             ctx: &ctx,
         }
         .apply_own(0, |reply| SessionCommand::Fork {
-            item_id: item_id.map(ItemId::cast),
+            at: item_id.map(HistoryAnchor::from),
             into: None,
             reply,
         })
@@ -3227,6 +3217,131 @@ mod tests {
             child.handles.cancel();
         }
         assert_eq!(sessions[0].app.state.session.messages(), items);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    enum Row {
+        FirstPrompt,
+        Reply,
+        LastPrompt,
+    }
+
+    /// The anchor a web client names `row` of [`history_runtime`]'s conversation by.
+    fn anchor_of(row: &Row, items: &[HistoryItem]) -> HistoryAnchor {
+        match row {
+            Row::FirstPrompt => HistoryAnchor::Prompt {
+                message: items[0].group_id,
+            },
+            Row::Reply => HistoryAnchor::Reply {
+                message: items[1].group_id,
+            },
+            Row::LastPrompt => HistoryAnchor::Prompt {
+                message: items[2].group_id,
+            },
+        }
+    }
+
+    /// A controller's revert at an anchor keeps what the tab's own revert of that row keeps,
+    /// and a prompt comes back to the composer.
+    #[test_case(Row::FirstPrompt, 0, Some(INPUT_TEXT) ; "first_prompt")]
+    #[test_case(Row::Reply, 2, None ; "reply")]
+    #[test_case(Row::LastPrompt, 2, Some(LOCAL_PROMPT) ; "last_prompt")]
+    fn history_control_reverts_at_the_anchor_a_controller_names(
+        row: Row,
+        kept: usize,
+        draft: Option<&str>,
+    ) {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+        let at = anchor_of(&row, &items);
+
+        let outcome = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .apply_own(0, |reply| SessionCommand::Revert {
+            at,
+            mode: RestoreMode::Conversation,
+            reply,
+        })
+        .unwrap()
+        .outcome;
+
+        assert_eq!(outcome, RestoreOutcome::Applied);
+        assert_eq!(
+            crate::active_session_history(&sessions[0].app.state.session).unwrap(),
+            items[..kept]
+        );
+        if let Some(draft) = draft {
+            assert_eq!(sessions[0].app.input_box.buffer.value(), draft);
+        }
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    /// A controller's fork at an anchor holds what a revert there keeps, and drafts the prompt
+    /// it stops short of.
+    #[test_case(Row::Reply, None ; "reply")]
+    #[test_case(Row::LastPrompt, Some(LOCAL_PROMPT) ; "last_prompt")]
+    fn history_control_forks_at_the_anchor_a_controller_names(row: Row, draft: Option<&str>) {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+        let at = anchor_of(&row, &items);
+
+        let forked = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .apply_own(0, |reply| SessionCommand::Fork {
+            at: Some(at),
+            into: None,
+            reply,
+        })
+        .unwrap();
+
+        assert_eq!(forked.session.messages(), &items[..2]);
+        assert_eq!(
+            forked.draft.as_ref().map(|draft| draft.text.as_str()),
+            draft
+        );
+        assert_eq!(sessions[0].app.state.session.messages(), items);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    /// A controller's fork at an anchor the conversation lacks is refused as an anchor it got
+    /// wrong, which its server answers as the client's mistake.
+    #[test_case(|_| HistoryAnchor::Reply { message: MessageId::generate() } ; "unknown_message")]
+    #[test_case(|items| HistoryAnchor::Thought { message: items[1].group_id, part: 0 } ; "thought_run_the_reply_lacks")]
+    #[test_case(|_| HistoryAnchor::ToolCall { call_id: UNKNOWN_CALL_ID.into() } ; "unknown_call")]
+    fn history_control_refuses_a_fork_at_an_anchor_the_conversation_lacks(
+        anchor: fn(&[HistoryItem]) -> HistoryAnchor,
+    ) {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+
+        let refused = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .apply_own(0, |reply| SessionCommand::Fork {
+            at: Some(anchor(&items)),
+            into: None,
+            reply,
+        });
+
+        assert!(
+            matches!(
+                refused,
+                Err(ControlError::Rewind(RewindError::UnknownAnchor(_)))
+            ),
+            "{:?}",
+            refused.map(|forked| forked.session.id)
+        );
         for runtime in sessions {
             runtime.handles.cancel();
         }
@@ -3286,7 +3401,7 @@ mod tests {
             ctx: &ctx,
         }
         .apply_own(0, |reply| SessionCommand::Fork {
-            item_id: None,
+            at: None,
             into: Some(Box::new(ForkInto {
                 session: reserved.clone(),
                 lease: Arc::new(lease),
@@ -4344,16 +4459,16 @@ mod tests {
                 Self::Unrevert => 2,
             };
             for _ in 0..reverts {
-                let item_id = turns.second_prompt;
+                let at = turns.second_prompt.into();
                 let mode = RestoreMode::Files;
-                restore_first(event_loop, Restore::Revert { item_id, mode });
+                restore_first(event_loop, Restore::Revert { at, mode });
             }
         }
 
         fn request(self, turns: &Turns, reply: ControlReply<Restored>) -> SessionCommand {
             match self {
                 Self::Revert => SessionCommand::Revert {
-                    item_id: turns.second_prompt,
+                    at: turns.second_prompt.into(),
                     mode: RestoreMode::Files,
                     reply,
                 },
@@ -4465,6 +4580,36 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
+    #[test_case(false ; "rewind")]
+    #[test_case(true ; "conversation_revert")]
+    fn a_tab_restore_moves_the_revert_cell_its_host_watched(reverts: bool) {
+        let (runtime, ctx, turns, _) = scripted_tab();
+        let watched = Arc::clone(runtime.handles.revert_pending());
+        let moves = watched.watch();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let restore = if reverts {
+            Restore::Revert {
+                at: turns.second_prompt.into(),
+                mode: RestoreMode::Conversation,
+            }
+        } else {
+            Restore::Rewind { message: None }
+        };
+
+        restore_first(&mut event_loop, restore);
+        let rewound = (watched.get(), moves.try_recv().is_ok());
+        restore_first(&mut event_loop, Restore::Unrevert);
+        let unreverted = (watched.get(), moves.try_recv().is_ok());
+        let kept = Arc::ptr_eq(&watched, event_loop.sessions[0].handles.revert_pending());
+
+        assert_eq!(rewound, (true, true), "{PENDING_UNHEARD}");
+        assert_eq!(unreverted, (false, true), "{PENDING_UNHEARD}");
+        assert!(kept, "{PENDING_UNHEARD}");
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
     /// The record's write version and the saves of the runtime's writer, which the record has
     /// moved with only while no other writer touched it.
     fn record_writes(storage: &StateDir, id: SessionId, runtime: &SessionWriter) -> (i64, u64) {
@@ -4564,11 +4709,11 @@ mod tests {
 
         for restore in [
             Restore::Revert {
-                item_id: turns.second_prompt,
+                at: turns.second_prompt.into(),
                 mode: RestoreMode::Files,
             },
             Restore::Revert {
-                item_id: turns.second_prompt,
+                at: turns.second_prompt.into(),
                 mode: RestoreMode::Files,
             },
             Restore::Unrevert,
@@ -4672,7 +4817,7 @@ mod tests {
         restore_first(
             &mut event_loop,
             Restore::Revert {
-                item_id: turns.second_prompt,
+                at: turns.second_prompt.into(),
                 mode: RestoreMode::Files,
             },
         );

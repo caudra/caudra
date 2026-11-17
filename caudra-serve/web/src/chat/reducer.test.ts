@@ -14,6 +14,19 @@ const STOPPED_TEXT = "Stopped."
 const PAUSED = "Remote control is paused in this process"
 const REQUEST = 1000
 
+test("a completed sender-only prompt is accepted, and its first later echo replaces rather than repeats it", () => {
+  const text = "A local prompt without an echo"
+  const messageId = "msg_01m7n544gbeywrkpdz4j4s6c3b"
+  const key = `user:${messageId}`
+  const running = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, messageId, text }])
+  const answered = reduce(running, [{ type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }])
+  expect(answered.entities[key]).toMatchObject({ local: "accepted", text })
+  const echoed = reduce(answered, [{ type: "update", update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text } } }])
+  expect(echoed.entities[key]).toMatchObject({ local: "echoed", text })
+  const refused = reduce(running, [{ type: "turn-ended", promptId: PROMPT, stopReason: null, error: PAUSED }])
+  expect(refused.entities[key]).toMatchObject({ local: "pending", text })
+})
+
 test("a refused answer reopens the pending card and shows why until its native answer arrives", () => {
   const ask: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
   const answered = reduce(emptySession(SESSION, DIR), [{ type: "ask", ask }, { type: "ask-settled", requestId: REQUEST }])

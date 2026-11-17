@@ -65,6 +65,8 @@ import {
   QUEUE_LIST,
   QUESTION_RESOLVED,
   SESSION_BOUNDARY,
+  REVERT_PENDING,
+  revertPendingSchema,
   SESSION_CANCEL,
   STOP_FAILED_KIND,
   TASK_QUEUE_CHANGED,
@@ -113,6 +115,7 @@ export type DeliveryNotice = z.infer<typeof deliveryNoticeSchema>
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
+  revertPending?: (sessionId: string, pending: boolean) => void
   delivery?: (notice: DeliveryNotice) => void
   rewound?: (sessionId: string, messageId: string) => void
   features?: (features: string[]) => void
@@ -347,6 +350,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const parsed = boundarySchema.safeParse(params)
       if (parsed.success) events.boundary?.(parsed.data)
     })
+    .onNotification(REVERT_PENDING, identity, ({ params }) => {
+      const parsed = revertPendingSchema.safeParse(params)
+      if (parsed.success) events.revertPending?.(parsed.data.sessionId, parsed.data.pending)
+    })
     .onNotification(QUEUE_CHANGED, identity, ({ params }) => {
       const parsed = ownerQueueChangedSchema.safeParse(params)
       if (!parsed.success) return
@@ -441,7 +448,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     rewind: async (sessionId, messageId) =>
       rewindSchema.parse(await agent.request("_caudra/session/rewind", { sessionId, messageId })).prompt,
     retry: (sessionId) => agent.request("_caudra/session/retry", { sessionId }),
-    forkSession: async (params) => forkedSchema.parse(await agent.request(params.messageId ? FORK_METHOD : "session/fork", params)),
+    forkSession: async (params) => forkedSchema.parse(await agent.request(params.messageId || params.at ? FORK_METHOD : "session/fork", params)),
     renameSession: async (params) => renameResultSchema.parse(await agent.request(RENAME_METHOD, params)),
     supportsSessionRename: () => features.includes(RENAME_FEATURE),
     supportsSessionArrangement: () => features.includes(ARRANGEMENT_FEATURE),

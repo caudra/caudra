@@ -7,6 +7,7 @@ import {
   LIVE_SWITCH_FEATURE,
   RETRY_NOW_FEATURE,
   UNREVERT_FEATURE,
+  REVERT_AT_FEATURE,
   WORKFLOW_FEATURE,
   automationList,
   workflowCatalog,
@@ -18,7 +19,7 @@ import {
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "@/chat/density"
 import { SidePanel, SidePanelBody } from "@/components/side-panel"
-import { mergedRuns, runActions } from "@/controls/model"
+import { mergedRuns, runActions, UNDO_REVERT_LABEL } from "@/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -300,7 +301,7 @@ function Unrevert({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   return (
     <ControlSection title="Revert">
       <Button type="button" variant="outline" className="min-h-11 self-start" disabled={!ready || pending} onClick={() => void run(() => unrevert(sessionId))}>
-        Undo the last revert
+        {UNDO_REVERT_LABEL}
       </Button>
       <SaidLine said={said} />
     </ControlSection>
@@ -313,6 +314,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
+  const pendingRevert = useApp((state) => controlsOf(state, sessionId).pendingRevert)
   const panel = useRef<HTMLElement>(null)
   useClickOutside(panel, close)
   useEffect(hideKeyboard, [])
@@ -343,7 +345,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
             <RetryNow sessionId={sessionId} ready={ready} />
           </ControlSection>
         )}
-        {has(UNREVERT_FEATURE) && <Unrevert sessionId={sessionId} ready={ready} />}
+        {has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert) && <Unrevert sessionId={sessionId} ready={ready} />}
       </SidePanelBody>
     </SidePanel>
   )

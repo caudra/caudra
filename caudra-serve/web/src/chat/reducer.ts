@@ -177,7 +177,7 @@ function appendText(draft: Draft, role: Role, messageId: string | null, text: st
     return
   }
   const merged = media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}
-  put(draft, message.local === "pending"
+  put(draft, message.local === "pending" || message.local === "accepted"
     ? { ...message, local: "echoed", text, ...merged }
     : { ...message, text: message.text + text, ...merged, ...(role === "user" ? {} : by) })
 }
@@ -394,6 +394,11 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       markOpen(draft, (item) => item.call.execution === "cancelling", (run) => ({ ...run, execution: executionOf(run.wire) }))
       return
     case "turn-ended": {
+      // A normal send is answered without echoing its prompt to the sender.
+      if (event.error === null && session.turn?.promptId === event.promptId) {
+        const prompt = draft.entities[lastTurn(draft.turns.done())?.prompt ?? ""]
+        if (prompt?.type === "message" && prompt.local === "pending") put(draft, { ...prompt, local: "accepted" })
+      }
       session.turn = null
       for (const ask of session.asks) {
         const item = draft.entities[`ask:${ask.requestId}`]

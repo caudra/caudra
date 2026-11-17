@@ -13,6 +13,7 @@ use caudra_workflow::{LaunchRequest, WorkflowRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::anchor::{At, revert_anchor};
 use crate::dispatch::ext_response;
 use crate::errors::{control_error, internal, invalid_params, parse_params};
 use crate::outbound::Caller;
@@ -204,7 +205,8 @@ enum AutopilotAction {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Revert {
-    item_id: ItemId,
+    item_id: Option<ItemId>,
+    at: Option<At>,
     mode: Restore,
 }
 
@@ -322,6 +324,7 @@ fn operation(
         }
         SESSION_REVERT => {
             let revert = parse_params::<Revert>(raw)?;
+            let at = revert_anchor(revert.item_id, revert.at).map_err(invalid_params)?;
             let mode = match revert.mode {
                 Restore::Conversation => RestoreMode::Conversation,
                 Restore::Files => RestoreMode::Files,
@@ -329,7 +332,7 @@ fn operation(
             };
             project(
                 tell(control, move |reply| SessionCommand::Revert {
-                    item_id: revert.item_id,
+                    at,
                     mode,
                     reply,
                 }),
@@ -432,11 +435,13 @@ mod tests {
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::Error as AcpError;
+    use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::session::control::{
         AutopilotReceipt, ControlCapabilities, SessionController,
     };
     use caudra_automation::request::AutomationResponse;
     use caudra_config::ModelPolicy;
+    use caudra_storage::id::ItemId;
     use caudra_workflow::{WorkflowError, WorkflowResponse};
     use flume::Receiver;
     use test_case::test_case;
@@ -465,6 +470,8 @@ mod tests {
     const BUDGET: u32 = 4;
     const REVISION: u64 = 7;
     const ITEM_ID: &str = "itm_01k8zpx2scfn79y451pb1x9sfp";
+    const MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
+    const CALL_ID: &str = "toolu_01";
 
     fn send(test: &mut TestServer, method: &str, mut params: Value) {
         params["sessionId"] = json!(test.sid);
@@ -552,18 +559,38 @@ mod tests {
     fn revert_preserves_the_requested_restore_mode(mode: &str, expected: RestoreMode) {
         let (operation, requests) =
             operate(SESSION_REVERT, json!({"itemId": ITEM_ID, "mode": mode}));
-        let SessionRequest::Command(SessionCommand::Revert {
-            item_id,
-            mode,
-            reply,
-        }) = control_request(&requests)
+        let SessionRequest::Command(SessionCommand::Revert { at, mode, reply }) =
+            control_request(&requests)
         else {
             panic!("expected revert request")
         };
-        assert_eq!(item_id.to_string(), ITEM_ID);
+        assert_eq!(at, HistoryAnchor::from(ITEM_ID.parse::<ItemId>().unwrap()));
         assert_eq!(mode, expected);
         reply.send(Ok(Restored::unreported(RestoreOutcome::Preview)));
         assert_eq!(answered(operation).unwrap(), json!({"status": "preview"}));
+    }
+
+    #[test_case(json!({"messageId": MESSAGE_ID, "role": "user"}), HistoryAnchor::Prompt { message: MESSAGE_ID.parse().unwrap() } ; "prompt")]
+    #[test_case(json!({"messageId": MESSAGE_ID, "role": "agent"}), HistoryAnchor::Reply { message: MESSAGE_ID.parse().unwrap() } ; "agent")]
+    #[test_case(json!({"messageId": MESSAGE_ID, "role": "thought", "part": 1}), HistoryAnchor::Thought { message: MESSAGE_ID.parse().unwrap(), part: 1 } ; "thought")]
+    #[test_case(json!({"toolCallId": CALL_ID}), HistoryAnchor::ToolCall { call_id: CALL_ID.into() } ; "tool_call")]
+    fn revert_carries_the_anchor_it_names(at: Value, expected: HistoryAnchor) {
+        let (_operation, requests) = operate(SESSION_REVERT, json!({"at": at, "mode": "both"}));
+        let SessionRequest::Command(SessionCommand::Revert { at, .. }) = control_request(&requests)
+        else {
+            panic!("expected revert request")
+        };
+        assert_eq!(at, expected);
+    }
+
+    #[test_case(json!({"itemId": ITEM_ID, "at": {"toolCallId": CALL_ID}, "mode": "both"}) ; "both")]
+    #[test_case(json!({"mode": "both"}) ; "neither")]
+    #[test_case(json!({"itemId": MESSAGE_ID, "mode": "both"}) ; "a_message_id_as_an_item")]
+    #[test_case(json!({"at": {"messageId": MESSAGE_ID}, "mode": "both"}) ; "an_at_without_a_role")]
+    fn a_revert_naming_no_one_point_is_refused_before_the_session_hears_it(params: Value) {
+        let (operation, requests) = operate(SESSION_REVERT, params);
+        assert!(operation.is_err());
+        assert!(requests.is_empty());
     }
 
     #[test_case(false; "live_switch")]

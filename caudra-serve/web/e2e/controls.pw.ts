@@ -38,7 +38,9 @@ import {
   QUEUE_REFUSAL_TEXTS,
   RETRY_NOW_FEATURE,
   REVERT_FEATURE,
+  REVERT_AT_FEATURE,
   SESSION_CANCEL,
+  SESSION_REVERT,
   UNREVERT_FEATURE,
   WORKFLOW_FEATURE,
 } from "../src/acp/controls"
@@ -68,7 +70,7 @@ interface Runtime {
 
 interface Answered {
   method: string
-  params: { _meta?: { caudra?: { runId?: number; messageId?: string; planChoice?: string } } }
+  params: { at?: { messageId: string; role: string }; itemId?: string; mode?: string; _meta?: { caudra?: { runId?: number; messageId?: string; planChoice?: string } } }
   result?: { _meta?: { caudra?: { features?: string[]; cancel?: { status: string; runId?: number } } } }
   error?: { code: number; data?: { kind?: string } }
 }
@@ -169,8 +171,17 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await holdRun(page, CANCEL_PROMPT, 1)
     const first = await stopRun(page, answered)
     await (await lastTurnMenu(page)).click()
-    await expect(page.getByRole("menuitem", { name: "Revert", exact: true })).toHaveCount(1)
-    await page.keyboard.press("Escape")
+    expect(features).toContain(REVERT_AT_FEATURE)
+    await page.getByRole("menuitem", { name: "Revert…", exact: true }).click()
+    const revert = page.getByRole("dialog", { name: "Revert to before this prompt?", exact: true })
+    await revert.getByLabel("Restore", { exact: true }).selectOption("files")
+    await revert.getByRole("button", { name: "Revert", exact: true }).click()
+    await expect.poll(() => answered.filter((entry) => entry.method === SESSION_REVERT).length).toBe(1)
+    const restored = answered.find((entry) => entry.method === SESSION_REVERT)!
+    expect(restored.params).toMatchObject({ at: { messageId: expect.stringMatching(/^msg_/), role: "user" }, mode: "files" })
+    expect(restored.params).not.toHaveProperty("itemId")
+    await revert.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "Close", exact: true }).click()
+    await expect(revert).toHaveCount(0)
 
     await holdRun(page, `${CANCEL_PROMPT} Once more.`, 2)
     await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)

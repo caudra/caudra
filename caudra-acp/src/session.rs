@@ -18,6 +18,7 @@ use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cos
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::changes::RevertPending;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
     AutomationControl, CancelOutcome, CancelTarget, PlanChoice, SessionModel, UnsupportedControl,
@@ -101,6 +102,7 @@ const EVENT_TYPE: &str = "type";
 pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
 pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
 const DELIVERY_METHOD: &str = "_caudra/session/delivery";
+pub(crate) const REVERT_PENDING_METHOD: &str = "_caudra/session/revertPending";
 const DELIVERY_RETRYING: &str = "retrying";
 const DELIVERY_RECOVERED: &str = "recovered";
 const ABSORBED: &str = "absorbed";
@@ -700,6 +702,7 @@ impl SessionState {
                 self.outbound.attend_task_guidance(registry);
                 changes
             }),
+            revert_pending: Arc::clone(self.owner.handle().revert_pending()),
         }
     }
 
@@ -789,6 +792,23 @@ fn automation_notice(event: &AutomationEvent) -> Option<Value> {
     }
 }
 
+/// Tells the session `sid`'s structured clients each time `pending` moves, until the pump that
+/// spawned it drops it.
+async fn watch_revert_pending(pending: Arc<RevertPending>, outbound: Outbound, sid: SessionId) {
+    let moves = pending.watch();
+    let mut told = pending.get();
+    while moves.recv_async().await.is_ok() {
+        let now = pending.get();
+        if now != told {
+            told = now;
+            outbound.notify_structured(
+                REVERT_PENDING_METHOD,
+                json!({"sessionId": sid, "pending": now}),
+            );
+        }
+    }
+}
+
 fn delivery_notice(outbound: &Outbound, sid: &SessionId, report: &DeliveryReport) {
     let (kind, message) = match report {
         DeliveryReport::Retrying { retry, .. } if retry.notice => {
@@ -849,6 +869,8 @@ pub(crate) struct EventPump {
     /// The changes to the guidance waiting for the session's tasks, which a session whose agent
     /// runs elsewhere never tells.
     pub(crate) task_queue_changes: Option<Receiver<TaskGuidanceChange>>,
+    /// Whether the session stands in a revert, which its structured clients hear move.
+    pub(crate) revert_pending: Arc<RevertPending>,
 }
 
 /// The session's side of what its pump reads besides its events.
@@ -931,6 +953,7 @@ impl EventPump {
             mut child,
             mut background,
             task_queue_changes,
+            revert_pending,
         } = self;
         let render_outbound = outbound.clone();
         let _render_host = sid
@@ -955,6 +978,11 @@ impl EventPump {
         let mut task_watch = watch(&background, &ends);
         let _task_queue_watch = task_queue_changes
             .map(|changes| smol::spawn(task_queue::watch(changes, outbound.clone(), sid.clone())));
+        let _revert_pending_watch = smol::spawn(watch_revert_pending(
+            revert_pending,
+            outbound.clone(),
+            sid.clone(),
+        ));
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
@@ -2532,6 +2560,7 @@ mod tests {
             ),
             background: None,
             task_queue_changes: None,
+            revert_pending: Arc::default(),
             session_id,
         }
     }

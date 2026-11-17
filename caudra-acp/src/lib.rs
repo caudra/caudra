@@ -1,4 +1,5 @@
 mod activity;
+mod anchor;
 mod asks;
 mod auth;
 mod btw;

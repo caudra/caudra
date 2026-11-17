@@ -781,6 +781,7 @@ pub(crate) mod tests {
             reconcile: None,
             run_started: None,
             resume_offer: WireResumeOffer::Open,
+            revert_pending: false,
         }
     }
 

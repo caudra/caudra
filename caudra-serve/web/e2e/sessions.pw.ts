@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { turnActionsLabel } from "../src/chat/turn/facts"
+import type { RevertAnchor } from "../src/acp/controls"
 import { appAction } from "./menus"
 import {
   HOLD_PROMPT,
@@ -63,7 +63,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await git("add", ".")
   await git("commit", "-m", "test: session fixture")
   const errors: string[] = []
-  const forks: { sessionId: string; messageId: string }[] = []
+  const forks: { sessionId: string; messageId?: string; at?: RevertAnchor }[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
@@ -275,15 +275,16 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(page).toHaveURL(new RegExp(`/sessions/${first}`))
   await page.reload()
   await expect(chatOf(first).getByTestId("prompt")).toBeEnabled()
-  await chatOf(first).getByRole("button", { name: turnActionsLabel(IMAGE_PROMPT), exact: true }).click()
-  await page.getByRole("menuitem", { name: "Fork from here", exact: true }).click()
+  await chatOf(first).getByTestId("user-message").filter({ hasText: IMAGE_PROMPT }).getByTestId("row-details").click()
+  await page.getByRole("menuitem", { name: "Fork before this prompt", exact: true }).click()
   await expect.poll(routed).not.toBe(first)
   const fork = routed()
   await expect(chatOf(fork).getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(fork).getByText(IMAGE_REPLY, { exact: true })).not.toBeVisible()
   expect(forks).toHaveLength(1)
   expect(forks[0]?.sessionId).toBe(first)
-  expect(forks[0]?.messageId).toBeTruthy()
+  expect(forks[0]?.at).toMatchObject({ role: "user", messageId: expect.any(String) })
+  expect(forks[0]).not.toHaveProperty("messageId")
   await sidebar()
   await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(
     `sessions-${info.project.name}`

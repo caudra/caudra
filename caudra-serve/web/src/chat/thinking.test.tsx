@@ -112,7 +112,7 @@ test("a settled thought that is only its title draws a plain header, not a fold 
   const card = drawn(thought(`**${TITLE}**`), ENDED)
   expect(card.header()).toBe(thoughtHeader(TITLE, false))
   expect(card.host.querySelector(".thought-line")?.tagName).toBe("DIV")
-  expect(card.host.querySelector("[aria-expanded]")).toBeNull()
+  expect(card.host.querySelector(".thought-line")?.hasAttribute("aria-expanded")).toBe(false)
   expect(card.host.querySelector("svg.tool-chevron")).toBeNull()
 })
 

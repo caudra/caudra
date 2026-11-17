@@ -19,7 +19,10 @@ use caudra_agent::headless::{
 };
 use caudra_agent::native::{CopiedReads, QueueNotice};
 use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::ReconcileReport;
+#[cfg(test)]
+use caudra_agent::session::changes::RevertPending;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
@@ -49,7 +52,7 @@ use caudra_config::ResumeInterrupted;
 #[cfg(test)]
 use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::{ControllerId, ItemId, SessionId};
+use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowState};
 use futures_lite::future;
@@ -318,11 +321,9 @@ impl AgentHandles {
             .then(|| Arc::clone(&self.control))
     }
 
-    /// Forks the session on the host that runs it, when that is another process. The fork
-    /// command types its id as the message a headless host forks before, and a TUI host reads
-    /// the same bytes as the item a tab forks at, which is what this passes.
-    pub(crate) fn fork_on_host(&self, item_id: Option<ItemId>) -> Option<HostForking> {
-        self.control.fork_on_host(item_id.map(ItemId::cast))
+    /// Forks the session on the host that runs it, when that is another process.
+    pub(crate) fn fork_on_host(&self, at: Option<HistoryAnchor>) -> Option<HostForking> {
+        self.control.fork_on_host(at)
     }
 
     pub(crate) fn implement_on_host(&self, plan: PlanImplementation) -> Option<HostImplementing> {
@@ -1175,6 +1176,12 @@ impl AgentHandles {
     #[cfg(test)]
     pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    /// The cell the session's runtime holds its revert in, which the host's pump watches.
+    #[cfg(test)]
+    pub(crate) fn revert_pending(&self) -> &Arc<RevertPending> {
+        &self.shares.revert_pending
     }
 
     /// Takes up `history` in place, as the session saved it.

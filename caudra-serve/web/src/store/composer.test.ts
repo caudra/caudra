@@ -6,7 +6,9 @@ import {
   EMPTY_DRAFT,
   MAX_ATTACHMENT_BYTES,
   MAX_CONTEXT_BYTES,
+  MAX_TEXT_BYTES,
   contextAttachment,
+  textAttachment,
   type Draft
 } from "@/composer/draft"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
@@ -135,6 +137,25 @@ test("quotes join the draft once, survive store creation and are refused past th
   expect(quotes(store.getState())).toEqual([reply, file])
   expect(quotes(fixture(saved).store.getState())).toEqual([reply, file])
   expect(store.getState().draftStorageError).toBeNull()
+})
+
+test("inline review pastes survive reload in attachment order while ordinary pastes stay out of storage", () => {
+  const { store, saved } = fixture()
+  const inline = { ...textAttachment(FIRST), inline: true as const, name: "Review" }
+  const quote = contextAttachment({ label: "Reply", text: FOLLOWUP })
+  store.getState().setDraft(SESSION, { text: EDITED, attachments: [inline, quote, textAttachment("unsaved paste")] })
+  const restored = fixture(saved).store.getState().drafts[SESSION]
+  expect(restored.attachments.map((item) => item.kind)).toEqual(["text", "context"])
+  expect(restored.attachments[0]).toMatchObject({ name: inline.name, text: FIRST, inline: true })
+  expect(promptBlocks(restored)).toEqual(promptBlocks({ text: EDITED, attachments: [inline, quote] }))
+})
+
+test("legacy quotes still load and oversized persisted inline pastes are refused", () => {
+  const { saved } = fixture()
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text: FIRST, contexts: [{ label: "Reply", text: FOLLOWUP }], history: [] } }))
+  expect(fixture(saved).store.getState().drafts[SESSION].attachments[0]).toMatchObject({ kind: "context", text: FOLLOWUP })
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text: FIRST, attachments: [{ kind: "text", name: "Review", text: "x".repeat(MAX_TEXT_BYTES), inline: true }], history: [] } }))
+  expect(fixture(saved).store.getState().drafts[SESSION]).toBeUndefined()
 })
 
 test("a quote joins the draft on a page served over plain HTTP", async () => {

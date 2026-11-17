@@ -67,6 +67,7 @@ use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{AdoptionPolicy, RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
 use caudra_agent::session::work::PlanEntry;
@@ -140,7 +141,7 @@ use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{IdParseError, ItemId, SessionId};
+use caudra_storage::id::{IdParseError, SessionId};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
@@ -6419,7 +6420,7 @@ impl<'t> EventLoop<'t> {
                     return self.fork_on_host(idx, source, item_id);
                 }
                 match self.apply_own(idx, |reply| ControlRequest::Fork {
-                    item_id: item_id.map(ItemId::cast),
+                    at: item_id.map(HistoryAnchor::from),
                     into: None,
                     reply,
                 }) {
@@ -6429,8 +6430,8 @@ impl<'t> EventLoop<'t> {
             }
             Action::ForkSession(forked) => self.open_fork(idx, *forked, None),
             Action::RevertSession { source, mode } => {
-                let item_id = crate::app::source_target_id(source);
-                self.start_restore(idx, Restore::Revert { item_id, mode });
+                let at = crate::app::source_target_id(source).into();
+                self.start_restore(idx, Restore::Revert { at, mode });
             }
             Action::RewindSession(entry) => match self.sessions[idx].app.rewind_message(&entry) {
                 Ok(message) => self.start_restore(
@@ -7380,7 +7381,7 @@ mod tests {
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::history_search::HistoryStream;
-    use caudra_storage::id::{ControllerId, MessageId};
+    use caudra_storage::id::{ControllerId, ItemId, MessageId};
     use caudra_storage::sessions::{PendingConversationRevert, PermissionMode, hold_lease_catalog};
     use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};

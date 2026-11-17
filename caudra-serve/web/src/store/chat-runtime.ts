@@ -218,6 +218,7 @@ export function createChatRuntime(
       unshown: (sessionId) => dispatch({ type: "Unshown", ...over, sessionId }),
       interruptionEnded: (sessionId) => dispatch({ type: "InterruptionEnded", ...over, sessionId }),
       runSeen: (sessionId, runId) => dispatch({ type: "RunSeen", ...over, sessionId, runId }),
+      revertPending: (sessionId, pending) => dispatch({ type: "RevertPending", ...over, sessionId, pending }),
       runtime: (sessionId, event) => get().receiveRuntime(sessionId, event),
       ownerQueue: (sessionId, queue) => get().receiveOwnerQueue(sessionId, queue),
       taskQueue: (changed) => get().receiveTaskQueue(changed),
@@ -453,6 +454,12 @@ export function createChatRuntime(
         return
       case "SeeRun":
         get().patchControls(effect.sessionId, { runId: effect.runId })
+        return
+      case "SetRevertPending":
+        get().patchControls(effect.sessionId, { pendingRevert: effect.pending })
+        return
+      case "DiscardReview":
+        get().discardReview(effect.sessionId)
         return
       case "EndRun":
         get().patchControls(effect.sessionId, ({ runtime }) => ({ runId: null, runtime: { ...runtime, retry: null } }))

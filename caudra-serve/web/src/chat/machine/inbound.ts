@@ -4,7 +4,7 @@ import { UNSHOWN_TEXT } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
-import { changeNodeChat, deliverFrom, deliverSession, emit, type Ctx } from "@/chat/machine/ctx"
+import { changeNodeChat, deliverFrom, deliverSession, emit, live, sessionKey, type Ctx } from "@/chat/machine/ctx"
 import { promptEchoed } from "@/chat/machine/prompts"
 
 /** The shown session a child session belongs to, and the child, or null for a session of its own. */
@@ -23,6 +23,11 @@ export function deliverOwn(ctx: Ctx, key: string, sessionId: string, event: Chat
 
 export function handleInbound(ctx: Ctx, msg: Msg): boolean {
   switch (msg.type) {
+    case "RevertPending":
+      if (live(ctx.m, msg.key, msg.channel) && sessionKey(ctx.m, msg.sessionId) === msg.key && (ctx.world.sessionControls[msg.sessionId]?.pendingRevert ?? false) !== msg.pending) {
+        emit(ctx, { type: "SetRevertPending", sessionId: msg.sessionId, pending: msg.pending })
+      }
+      return true
     case "ReceivedUpdate": {
       const { update, sessionId } = msg
       if (update.sessionUpdate === "available_commands_update") {

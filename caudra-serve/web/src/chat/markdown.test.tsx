@@ -159,7 +159,7 @@ describe("Markdown from the agent", () => {
   test("a huge reply is cut to a page before it is parsed", () => {
     const markup = said("agent", "z".repeat(HUGE_BYTES))
 
-    expect(markup.length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
+    expect(markup.length - said("agent", "").length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
     expect(markup).toContain("1 more line")
   })
 

@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { ADMISSIONS, DELIVERIES, QUEUE_LANES, QUEUE_REFUSALS, QUEUED_MODES } from "../acp/controls"
+import { ADMISSIONS, DELIVERIES, QUEUE_LANES, QUEUE_REFUSALS, QUEUED_MODES, revertAnchorSchema } from "../acp/controls"
 import { taskCardSchema, workflowRunSchema } from "../acp/structured"
 import { documentSchema } from "../media/schema"
 
@@ -25,11 +25,10 @@ export const TASK_TRANSCRIPT = "_caudra/task/transcript"
 export const MAX_HAVE_IDS = 256
 export const MAX_HAVE_ID_BYTES = 256
 
-/** The extensions `initialize` names to a client that negotiated
- * `caudra/structuredOutput`. A server that names none predates them all. */
+/** Extensions the browser understands, negotiated at initialize or per session. */
 export const FEATURES = [
   "queue", "queue/messageId", "queue/place", "queue/send", "queue/replace", "queue/details", "queue/content",
-  "session/fork", "session/rewind", "session/retry", "session/rename",
+  "session/fork", "session/rewind", "session/retry", "session/rename", "session/revertAt",
   "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript", "prompt/pdf",
   "task/transcript/tail", "btw", "btw/shared", "session/changes", "mcp/resources", "session/new/model", "diff",
   "changeRequestCompose", "prompt/planChoice", "task/background",
@@ -214,8 +213,8 @@ export const retrySchema = z.strictObject({
 })
 export const forkBeforeSchema = z.strictObject({
   sessionId: z.string(), cwd: z.string(), mcpServers: z.array(z.json()),
-  additionalDirectories: z.array(z.string()).optional(), messageId: z.string(),
-})
+  additionalDirectories: z.array(z.string()).optional(), messageId: z.string().optional(), at: revertAnchorSchema.optional(),
+}).refine(({ messageId, at }) => (messageId === undefined) !== (at === undefined))
 
 /** `_caudra/task/guide`: a message a running agent task reads at its next
  * step, or with `interrupt` the turn that replaces its current one. Every

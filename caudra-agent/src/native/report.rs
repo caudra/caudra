@@ -27,7 +27,7 @@ use super::unproject::FromWire;
 use crate::headless::{Adoption, Broadcast, InteractiveRun, RunStarts, TabRuntime};
 use crate::restart::{RestoredInterruption, ResumeOffer};
 use crate::session::SessionSnapshot;
-use crate::session::changes::ReconcileReport;
+use crate::session::changes::{ReconcileReport, RevertPending};
 use crate::session::control::Controller;
 use crate::session::scheduler::{DeliveryReport, Recovered, ScheduledRetry, StopLatch};
 use crate::{AgentEvent, AgentMode};
@@ -233,6 +233,8 @@ pub enum WireTabReport {
     RunStarted(WireRunStarted),
     ResumeOffer(WireResumeOffer),
     Adopted(WireAdopted),
+    /// Whether the session stands in a revert that Unrevert undoes.
+    RevertPending(bool),
 }
 
 /// A [`WireTabReport`] numbered within its attachment, from 1.
@@ -250,6 +252,8 @@ pub struct WireTabSections {
     pub reconcile: Option<WireReconcileReport>,
     pub run_started: Option<WireRunStarted>,
     pub resume_offer: WireResumeOffer,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revert_pending: bool,
 }
 
 impl WireTabSections {
@@ -264,6 +268,7 @@ impl WireTabSections {
             WireTabReport::Reconcile(report) => self.reconcile = Some(report.clone()),
             WireTabReport::RunStarted(run) => self.run_started = Some(run.clone()),
             WireTabReport::ResumeOffer(offer) => self.resume_offer = *offer,
+            WireTabReport::RevertPending(pending) => self.revert_pending = *pending,
             WireTabReport::Delivery(_)
             | WireTabReport::PersonPrompt { .. }
             | WireTabReport::Adopted(_) => {}
@@ -282,6 +287,7 @@ pub struct TabReportChannels {
     pub run_starts: RunStarts,
     pub adoptions: Broadcast<Adoption>,
     pub stop_latch: Arc<StopLatch>,
+    pub revert_pending: Arc<RevertPending>,
     /// What the session's reopening found cut off, whose resume offer the tab follows.
     pub restored: RestoredInterruption,
 }
@@ -314,10 +320,12 @@ impl TabReportChannels {
         self.deliver(WireTabReport::RunStarted(run.clone()))
     }
 
-    /// The channels `tab` reads, beside the session's `stop_latch` and `restored`.
+    /// The channels `tab` reads, beside the session's `stop_latch`, `revert_pending` and
+    /// `restored`.
     pub fn of(
         tab: &TabRuntime,
         stop_latch: Arc<StopLatch>,
+        revert_pending: Arc<RevertPending>,
         restored: RestoredInterruption,
     ) -> Self {
         Self {
@@ -327,6 +335,7 @@ impl TabReportChannels {
             run_starts: tab.run_starts.clone(),
             adoptions: tab.adoptions.clone(),
             stop_latch,
+            revert_pending,
             restored,
         }
     }
@@ -347,6 +356,7 @@ impl TabReportChannels {
             WireTabReport::StopLatch(WireStopLatch { failed }) => self.stop_latch.latch(failed),
             WireTabReport::RunStarted(run) => self.run_starts.publish(&FromWire::from_wire(run)?),
             WireTabReport::ResumeOffer(offer) => self.restored.hear(FromWire::from_wire(offer)?),
+            WireTabReport::RevertPending(pending) => self.revert_pending.set(pending),
             WireTabReport::Adopted(adopted) => {
                 self.adoptions.publish(&FromWire::from_wire(adopted)?);
             }
@@ -423,6 +433,8 @@ pub struct TabReports {
     adoptions: Receiver<Adoption>,
     stop_latch: Arc<StopLatch>,
     latch_moves: Receiver<()>,
+    revert_pending: Arc<RevertPending>,
+    pending_moves: Receiver<()>,
     restored: RestoredInterruption,
     offer_moves: Receiver<()>,
     attached: Option<ControllerId>,
@@ -441,6 +453,7 @@ impl TabReports {
             reconcile: reconciled.map(|report| report.project()),
             run_started: started.map(|run| run.project()),
             resume_offer: channels.restored.resume_offer().project(),
+            revert_pending: channels.revert_pending.get(),
         };
         Self {
             reconcile,
@@ -450,6 +463,8 @@ impl TabReports {
             adoptions: channels.adoptions.subscribe(),
             latch_moves: stop_latch.watch(),
             stop_latch,
+            pending_moves: channels.revert_pending.watch(),
+            revert_pending: Arc::clone(&channels.revert_pending),
             offer_moves: channels.restored.watch(),
             restored: channels.restored.clone(),
             attached,
@@ -494,7 +509,10 @@ impl TabReports {
                     heard(&self.adoptions, Heard::Adopted),
                     future::or(
                         heard(&self.latch_moves, |()| Heard::Moved),
-                        heard(&self.offer_moves, |()| Heard::Moved),
+                        future::or(
+                            heard(&self.offer_moves, |()| Heard::Moved),
+                            heard(&self.pending_moves, |()| Heard::Moved),
+                        ),
                     ),
                 ),
             ),
@@ -558,6 +576,12 @@ impl TabReports {
         if offer != sections.resume_offer {
             sections.resume_offer = offer;
             reports.push(WireTabReport::ResumeOffer(offer));
+        }
+        self.pending_moves.drain();
+        let pending = self.revert_pending.get();
+        if pending != sections.revert_pending {
+            sections.revert_pending = pending;
+            reports.push(WireTabReport::RevertPending(pending));
         }
         reports
             .into_iter()
@@ -673,6 +697,7 @@ mod tests {
         runtime.person_prompts.publish(&None);
         runtime.stop_latch.settle_for_test(true);
         runtime.restored.hear(ResumeOffer::Resumed);
+        runtime.revert_pending.set(true);
         frames.extend(reports.drain());
 
         let mut folded = at_snapshot.clone();
@@ -685,6 +710,7 @@ mod tests {
             reconcile: Some(reconciled().project()),
             run_started: Some(run(LATER_RUN).project()),
             resume_offer: runtime.restored.resume_offer().project(),
+            revert_pending: runtime.revert_pending.get(),
         });
         (json(&at_snapshot), json(&folded), held)
     }
@@ -694,6 +720,7 @@ mod tests {
     #[test_case("/reconcile" ; "reconcile")]
     #[test_case("/run_started/run_id" ; "run_started")]
     #[test_case("/resume_offer" ; "resume_offer")]
+    #[test_case("/revert_pending" ; "revert_pending")]
     fn sections_folded_with_the_reports_after_them_match_the_host(section: &str) {
         let (at_snapshot, folded, held) = folded_and_held();
         assert_ne!(
@@ -818,6 +845,7 @@ mod tests {
         host.person_prompts.publish(&Some(controller(ASKER)));
         host.stop_latch.settle_for_test(false);
         host.restored.hear(ResumeOffer::Resumed);
+        host.revert_pending.set(true);
 
         let sent = at_host.drain();
         for frame in &sent {
@@ -874,6 +902,7 @@ mod tests {
             WireTabReport::RunStarted(run(FIRST_RUN).project()),
             WireTabReport::ResumeOffer(WireResumeOffer::Superseded),
             WireTabReport::Adopted(adoption().project()),
+            WireTabReport::RevertPending(true),
         ]
     }
 

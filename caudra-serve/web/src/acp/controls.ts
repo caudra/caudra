@@ -13,6 +13,7 @@ export const AUTOMATION_FEATURE = "automation"
 export const GOAL_FEATURE = "goal"
 export const AUTOPILOT_FEATURE = "autopilot"
 export const REVERT_FEATURE = "session/revert"
+export const REVERT_AT_FEATURE = "session/revertAt"
 export const UNREVERT_FEATURE = "session/unrevert"
 export const LIVE_SWITCH_FEATURE = "session/liveSwitch"
 export const RETRY_NOW_FEATURE = "session/retryNow"
@@ -34,6 +35,14 @@ export const AUTOMATION_CONTROL = "_caudra/automation/control"
 export const GOAL_CONTROL = "_caudra/goal/control"
 export const AUTOPILOT_CONTROL = "_caudra/autopilot/control"
 export const SESSION_REVERT = "_caudra/session/revert"
+export const REVERT_PENDING = "_caudra/session/revertPending"
+export const revertPendingSchema = z.object({ sessionId: z.string(), pending: z.boolean() })
+export const revertAnchorSchema = z.union([
+  z.strictObject({ messageId: z.string(), role: z.enum(["user", "agent"]) }),
+  z.strictObject({ messageId: z.string(), role: z.literal("thought"), part: z.number().int().nonnegative() }),
+  z.strictObject({ toolCallId: z.string() }),
+])
+export type RevertAnchor = z.infer<typeof revertAnchorSchema>
 export const SESSION_UNREVERT = "_caudra/session/unrevert"
 export const LIVE_SWITCH = "_caudra/session/liveSwitch"
 export const RETRY_NOW = "_caudra/session/retryNow"
@@ -89,6 +98,10 @@ function caudraOf(meta: unknown): Json | null {
 export function sessionFeatureList(meta: unknown): string[] | null {
   const parsed = z.array(z.string()).safeParse(caudraOf(meta)?.features)
   return parsed.success ? parsed.data : null
+}
+
+export function pendingRevertOf(meta: unknown): boolean {
+  return z.boolean().catch(false).parse(caudraOf(meta)?.pendingRevert)
 }
 
 /** The run an update or response names in `_meta.caudra.runId`. */
@@ -474,7 +487,7 @@ export function goalText(admission: GoalAdmission): string {
 const RESTORE_TEXT: Record<RestoreStatus, string> = {
   applied: "Reverted.",
   rewound: "Reverted the conversation.",
-  preview: "The TUI shows a preview of the revert. Nothing changed yet.",
+  preview: "Revert preview ready. Nothing changed yet. Select Revert again to apply it.",
   unchanged: "Nothing to revert.",
   refused: "The session refused the revert.",
 }

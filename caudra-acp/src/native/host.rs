@@ -639,9 +639,9 @@ impl HostRpc {
             WireOperation::Rewind { message } => {
                 self.ask(|reply| SessionCommand::Rewind { message, reply }, restored)
             }
-            WireOperation::Revert { item_id, mode } => self.ask(
+            WireOperation::Revert { at, mode } => self.ask(
                 |reply| SessionCommand::Revert {
-                    item_id,
+                    at,
                     mode: mode.into(),
                     reply,
                 },
@@ -650,9 +650,9 @@ impl HostRpc {
             WireOperation::Unrevert => {
                 self.ask(|reply| SessionCommand::Unrevert { reply }, restored)
             }
-            WireOperation::Fork { item_id } => {
+            WireOperation::Fork { at } => {
                 let forking = self.request(|reply| SessionCommand::Fork {
-                    item_id,
+                    at,
                     into: None,
                     reply,
                 });
@@ -1911,11 +1911,11 @@ mod tests {
             Kind::SetFast => Row::Remote(Op::SetFast { fast: true }),
             Kind::Rewind => Row::Remote(Op::Rewind { message: None }),
             Kind::Revert => Row::Remote(Op::Revert {
-                item_id: ItemId::generate(),
+                at: ItemId::generate().into(),
                 mode: WireRestoreMode::Both,
             }),
             Kind::Unrevert => Row::Remote(Op::Unrevert),
-            Kind::Fork => Row::Remote(Op::Fork { item_id: None }),
+            Kind::Fork => Row::Remote(Op::Fork { at: None }),
             Kind::Transition => Row::Remote(Op::Transition {
                 transition: WireTransition::Profile {
                     name: CONTROLLER_LABEL.into(),

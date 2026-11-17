@@ -123,7 +123,7 @@ impl Recorded {
         let item_id = self.prompt();
         self.controls()
             .apply_own(0, |reply| SessionCommand::Revert {
-                item_id,
+                at: item_id.into(),
                 mode: RestoreMode::Files,
                 reply,
             })

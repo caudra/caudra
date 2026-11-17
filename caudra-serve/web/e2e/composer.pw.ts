@@ -22,7 +22,6 @@ import {
 } from "./model"
 import { dragRow, insideBox, overlapDown, rowNeighbours, shownOnTop, slotNeighbours, trayRows, type Neighbours } from "./queue"
 import { lastTurnMenu, revealEarlier } from "./timeline"
-import { turnActionsLabel } from "../src/chat/turn/facts"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
 import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionLabel, sectionHeading, type QueueAction, type Section } from "../src/composer/lanes"
 import { MENU_LABELS, NEXT_LABEL, hintText } from "../src/composer/send-keys"
@@ -497,10 +496,10 @@ test("composer shares its server queue, favourites, file context and rewind acro
   if (features.includes(RETRY_FEATURE))
     await expect(page.getByRole("menuitem", { name: "Retry", exact: true })).toBeEnabled()
   else
-    await expect(page.getByRole("menuitem", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+    await expect(page.getByRole("menuitem", { name: "Retry", exact: true })).toHaveCount(0)
   await page.keyboard.press("Escape")
   await expect(page.getByRole("menu")).toHaveCount(0)
-  const imageTurnMenu = page.getByRole("button", { name: turnActionsLabel(imagePrompt) })
+  const imageTurnMenu = page.getByTestId("user-message").filter({ hasText: imagePrompt }).getByTestId("row-details")
   await revealEarlier(page, imageTurnMenu)
   await imageTurnMenu.focus()
   await page.keyboard.press("Enter")

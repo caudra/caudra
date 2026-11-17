@@ -11,6 +11,7 @@ export const RESTORE_MODES: Record<RestoreMode, string> = {
 }
 
 export const CONTROL_FAILED = "The session could not do that."
+export const UNDO_REVERT_LABEL = "Undo the last revert"
 
 const ENDED = new Set(["interrupted", "completed", "cancelled", "failed"])
 const RESUMABLE = new Set(["paused", "failed", "cancelled"])
