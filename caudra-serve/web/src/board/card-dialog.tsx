@@ -15,9 +15,10 @@ import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import { staleCard, type Board, type BoardApi, type BoardCard } from "./api"
 import { CardLinks, useCardCommits } from "./card-links"
+import { LabelInput } from "./label-input"
 import { LabelChip } from "./lane"
 import { cardMarkdown, COPIED_CARD, COPY_SOURCE } from "./markdown"
-import { withLabel } from "./model"
+import { labelSuggestions, withLabel } from "./model"
 
 type Draft = { title: string; description: string; labels: string[]; lane: string }
 /** What a conflict holds back until the user picks a version: saving the
@@ -82,11 +83,12 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
     setConflict(null)
     run(pending, newer, mine)
   }
-  const addLabel = () => { edit({ labels: withLabel(draft.labels, label) }); setLabel("") }
+  const addLabel = (added: string) => { edit({ labels: withLabel(draft.labels, added) }); setLabel("") }
   const copyCard = () => copy(cardMarkdown({ ...card, ...draft }, board.lanes, commits ?? []), COPIED_CARD, true, COPY_SOURCE)
 
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
-    <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" onCloseAutoFocus={returnFocus}>
+    <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl" onCloseAutoFocus={returnFocus}
+      onEscapeKeyDown={event => { if (event.target instanceof Element && event.target.getAttribute("aria-expanded") === "true") event.preventDefault() }}>
       <form className="space-y-4" onSubmit={event => { event.preventDefault(); run({ kind: "save" }, base) }}>
         <DialogHeader>
           <div className="flex items-center gap-1 pr-8">
@@ -115,11 +117,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
               <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove label ${item}`} disabled={busy} onClick={() => edit({ labels: draft.labels.filter(other => other !== item) })}><XIcon /></Button>
             </span>)}
           </div>
-          <Input aria-label="Add label" placeholder="Add a label, then Enter" value={label} disabled={busy} className="h-8 text-sm"
-            onChange={event => setLabel(event.target.value)}
-            onKeyDown={event => {
-              if ((event.key === "Enter" || event.key === ",") && !event.nativeEvent.isComposing && label.trim()) { event.preventDefault(); addLabel() }
-            }} />
+          <LabelInput value={label} setValue={setLabel} suggestions={labelSuggestions(board.cards, draft.labels, label)} add={addLabel} disabled={busy} />
         </div>
         <Select value={draft.lane} disabled={busy} onValueChange={lane => edit({ lane })}>
           <SelectTrigger aria-label="Lane" className="w-full"><SelectValue /></SelectTrigger>

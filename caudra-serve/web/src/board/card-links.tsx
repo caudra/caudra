@@ -7,8 +7,8 @@ import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useOpenChangeRequest } from "@/integrations/change-requests/open"
-import { projectGroup, worktreeGroup, type Worktree } from "@/projects/api"
-import { sessionLabel, sessionsApi, type ListedSession } from "@/sessions/api"
+import { projectGroup, worktreeGroup, worktreeName, type Worktree } from "@/projects/api"
+import { sessionLabel, sessionsApi } from "@/sessions/api"
 import { nodeOf } from "@/lib/node"
 import { projectsOf, useApp } from "@/store"
 import type { workbenchClient } from "@/workbench/client"
@@ -17,7 +17,7 @@ import { useOpenInTab } from "@/workbench/open"
 import { originTarget } from "@/workbench/source-control/graph/origin"
 import { worktreeRefOf } from "@/workbench/use-worktree"
 import type { Board, BoardApi, BoardCard, CardCommit, CardRef, CardSession } from "./api"
-import { activityOf, changeRequestRef, LINK_HOW, type Activity } from "./model"
+import { activityOf, changeRequestRef, checkoutSessions, LINK_HOW, type Activity, type CheckoutSession } from "./model"
 import { PickList } from "./pick-list"
 import { useSettledSessions } from "./use-board"
 
@@ -181,24 +181,29 @@ function AddRef({ disabled, add }: { disabled: boolean; add: (ref: CardRef) => v
   </div>
 }
 
-/** Picks a session of the worktree's project to link, newest first. */
+/** Picks a session of any checkout of the worktree's repository to link,
+ * newest first, each named with its checkout. */
 function LinkSession({ tree, linked, disabled, link }: { tree: Worktree; linked: CardSession[]; disabled: boolean; link: (session: string) => void }) {
   const [open, setOpen] = useState(false)
-  const [sessions, setSessions] = useState<ListedSession[] | null>(null)
+  const [sessions, setSessions] = useState<CheckoutSession[] | null>(null)
   const project = useApp(state => projectsOf(state, nodeOf(tree))?.find(item => item.worktrees?.some(other => other.id === tree.id)))
-  const group = project ? projectGroup(project) : worktreeGroup(tree)
   useEffect(() => {
     if (!open) return
-    sessionsApi(fetch, localStorage, nodeOf(tree), tree.instance).grouped(group.sessions).then(page => setSessions(page.sessions), (failure: unknown) => {
-      setSessions([])
-      console.debug("Caudra did not list the sessions to link", failure)
+    let current = true
+    const api = sessionsApi(fetch, localStorage, nodeOf(tree), tree.instance)
+    const checkouts = project?.worktrees?.map(worktree => ({ checkout: worktreeName(worktree), group: worktree.main ? projectGroup(project) : worktreeGroup(worktree) }))
+      ?? [{ checkout: worktreeName(tree), group: worktreeGroup(tree) }]
+    void Promise.allSettled(checkouts.map(async ({ checkout, group }) => ({ checkout, sessions: (await api.grouped(group.sessions)).sessions }))).then(read => {
+      for (const failed of read) if (failed.status === "rejected") console.debug("Caudra did not list a checkout's sessions to link", failed.reason)
+      if (current) setSessions(checkoutSessions(read.flatMap(result => result.status === "fulfilled" ? [result.value] : [])))
     })
-  }, [open, group.sessions, tree])
-  const items = sessions?.filter(session => !linked.some(link => link.session === session.id)).map(session => ({ id: session.id, label: sessionLabel(session, null), detail: session.cwd }))
+    return () => { current = false }
+  }, [open, project, tree])
+  const items = sessions?.filter(({ session }) => !linked.some(link => link.session === session.id)).map(({ session, checkout }) => ({ id: session.id, label: sessionLabel(session, null), detail: checkout }))
   return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild><Button type="button" size="xs" variant="outline" disabled={disabled}><LinkIcon />Link session…</Button></PopoverTrigger>
     <PopoverContent align="end" className="w-80">
-      <PickList label="Sessions" items={items ?? null} empty="No other sessions in this project" pick={session => { setOpen(false); link(session) }} />
+      <PickList label="Sessions" items={items ?? null} empty="No other sessions in this repository" pick={session => { setOpen(false); link(session) }} />
     </PopoverContent>
   </Popover>
 }

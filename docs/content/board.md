@@ -31,7 +31,7 @@ Caudra never deletes the last lane. Deleting a lane that holds cards asks which 
 
 **Add card** at the bottom of a lane takes a title. Press Enter to create the card. Click a card to edit it:
 
-- **Title** and **Labels**. Each label gets a color from its text, so a label keeps its color on every card.
+- **Title** and **Labels**. Each label gets a color from its text, so a label keeps its color on every card. The label field lists the labels already on the board, archived cards included, as soon as it gets focus, the most used first. Typing narrows the list. Pick a label with the arrow keys and Enter, or click it. Enter with no label picked adds the text you typed, and Escape closes the list.
 - **Description**, in Markdown, with **Preview**. Task lists work as checklists.
 - **Lane**, **Archive**, and **Delete…**.
 
@@ -39,7 +39,7 @@ Drag a card to another place in its lane or to another lane. On a phone, or from
 
 Each saved edit or move raises the card's revision, and saving a draft with another lane does both at once. When someone else changed the card while you had it open, the dialog keeps your draft, or the archive you asked for, and shows their version. **Use theirs** loads it, and **Keep mine** saves your change over it. When you left the lane alone, the card stays in the lane their version put it in.
 
-The filter bar above the lanes finds cards by title or description, by label, and by linked session. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Clear filters** shows every card again.
+The filter bar above the lanes finds cards by title or description, by label, and by linked session. The session filter names each session's worktree under its title. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Clear filters** shows every card again.
 
 ## Copy as Markdown
 
@@ -51,8 +51,8 @@ To paste a card into a chat, an issue, or a document, choose **Copy as Markdown*
 
 A card can link any number of sessions, and a session can link any number of cards.
 
-- **Start session** in a card's menu opens a new chat in the board's worktree, with the card's title and description in the prompt box. Edit the draft before you send it. Once the server has saved the session, the browser links it to the card. The browser keeps that link for a day, across reloads, and tries again when the server cannot be reached.
-- **Link session…** in the card dialog picks one of the project's sessions. Each linked session opens its chat when you click it, and has a button to unlink it.
+- **Start session** in a card's menu or dialog opens a new chat in the board's worktree, with the card's title and description in the prompt box. After them, the draft asks the agent to keep the card current with the `board` module, naming the card's ID: move it to the in-progress lane when it starts, and to the review lane when it finishes, never to a done lane. The draft finds those lanes by name in any case, In progress, Doing, or WIP for work under way and Review or Code review for review, and never names a done lane. Without a review lane, it names the lane right before the first done lane when that lane comes after the in-progress lane. It leaves out a step that has no lane. Edit the draft before you send it. Once the server has saved the session, the browser links it to the card. The browser keeps that link for a day, across reloads, and tries again when the server cannot be reached.
+- **Link session…** in the card dialog picks a session from any worktree of the repository, the most recent first. Each entry names its worktree by branch, or by directory when it has no branch. Each linked session opens its chat when you click it, and has a button to unlink it.
 - **Link to card…** in a session's menu picks a card of that session's repository.
 - An agent can link its own session with the `board` module of the [`code` tool](#agents).
 
@@ -82,7 +82,7 @@ The `board` module of the [`code` tool](/docs/code/#modules) reads and changes t
 | `board.move(id, { lane, before?, after? })` | Moves a card, by default to the end of `lane` |
 | `board.link(id)`, `board.unlink(id)` | Links or unlinks the calling session |
 
-Reads run without a prompt and leave out the private sessions of other processes. Writes ask for the `board` [permission](/docs/permissions/), which an Always rule grants for one repository. Plan mode refuses them. Sessions in a remote workspace and sessions that are not saved cannot reach the board.
+The module's help asks agents to move a card to the review lane when they finish its work, and to leave done lanes to you unless you ask. Caudra does not enforce this. Reads run without a prompt and leave out the private sessions of other processes. Writes ask for the `board` [permission](/docs/permissions/), which an Always rule grants for one repository. Plan mode refuses them. Sessions in a remote workspace and sessions that are not saved cannot reach the board.
 
 ## API
 

@@ -28,7 +28,7 @@ import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } f
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
 import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
-import { activityOf, boardLabels, boardRepositories, boardSessions, cardDraft, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, filtering, launchDraft, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { useBoard } from "./use-board"
 
 const MARKDOWN_TYPE = "text/markdown;charset=utf-8"
@@ -76,7 +76,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const held = (lane: string) => board.cards.filter(card => card.lane === lane).length
   const startSession = (card: BoardCard) => {
     setOpened(null)
-    launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, cardDraft(card))
+    launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, launchDraft([card], board.lanes))
     if (phone) setPanel("chat")
   }
   const actions: BoardActions = {
@@ -170,7 +170,7 @@ function FilterBar({ board, tree, filter, setFilter, working }: FilterBarProps) 
             onCheckedChange={picked => toggle(label, picked)}>{label}</DropdownMenuCheckboxItem>)}
       </DropdownMenuContent>
     </DropdownMenu>
-    <SessionFilter board={board} filter={filter} setFilter={setFilter} />
+    <SessionFilter board={board} tree={tree} filter={filter} setFilter={setFilter} />
     <Button variant="ghost" size="xs" className="rounded-sm aria-pressed:bg-accent" aria-pressed={filter.working} onClick={() => setFilter({ ...filter, working: !filter.working })}>
       <ActivityIcon />Working now
     </Button>
@@ -228,8 +228,10 @@ function RepositoryPicker({ tree }: { tree: Worktree }) {
   </DropdownMenu>
 }
 
-/** Picks the session whose cards the board shows, among those linked to any card. */
-function SessionFilter({ board, filter, setFilter }: { board: Board; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+/** Picks the session whose cards the board shows, among those linked to any
+ * card, each named with the checkout it works in. */
+function SessionFilter({ board, tree, filter, setFilter }: { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void }) {
+  const projects = useApp(state => projectsOf(state, nodeOf(tree)))
   const sessions = boardSessions(board.cards)
   const picked = sessions.find(link => link.session === filter.session)
   const label = picked ? picked.title || UNTITLED : null
@@ -243,10 +245,17 @@ function SessionFilter({ board, filter, setFilter }: { board: Board; filter: Boa
       {sessions.length === 0 ? <DropdownMenuItem disabled>No linked sessions yet</DropdownMenuItem>
         : sessions.map(link => <DropdownMenuCheckboxItem key={link.session} checked={filter.session === link.session}
           onCheckedChange={checked => setFilter({ ...filter, session: checked ? link.session : null })}>
-          <span className="truncate">{link.title || UNTITLED}</span>
+          <SessionName title={link.title || UNTITLED} checkout={checkoutNameAt(link.cwd, projects ?? [])} />
         </DropdownMenuCheckboxItem>)}
     </DropdownMenuContent>
   </DropdownMenu>
+}
+
+function SessionName({ title, checkout }: { title: string; checkout: string | null }) {
+  return <span className="flex min-w-0 flex-col">
+    <span className="truncate">{title}</span>
+    {checkout && <span className="truncate text-xs text-muted-foreground">{checkout}</span>}
+  </span>
 }
 
 type DeleteLaneProps = { lane: BoardLane; lanes: BoardLane[]; cards: number; api: BoardApi; apply: (board: Board) => void; close: () => void }
