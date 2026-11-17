@@ -1,0 +1,474 @@
+//! The mail channel between a node and its hub: `u32be length || JSON`
+//! frames tagged `{"v":1,"type":...}`, the node's client that sends through
+//! it, and the [`MailLink`] a [`PeerHost`] sends through.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use async_io::Timer;
+use caudra_storage::id::SessionId;
+use futures_lite::future;
+use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use thiserror::Error;
+use tracing::warn;
+
+use super::{
+    Delivery, PeerHost, PeerInfo, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
+    SendReceipt, WeakPeerHost, lock,
+};
+
+pub const MAIL_VERSION: u64 = 1;
+/// A 32 KiB body with its metadata, JSON escaping included.
+pub const MAX_MAIL_FRAME: usize = 128 * 1024;
+/// Frames either side queues for the other before it waits.
+pub const MAIL_BACKLOG: usize = 64;
+/// Longer than the hub's own forward deadline, so its answer arrives first.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(5);
+const LENGTH_BYTES: usize = 4;
+const VERSION_KEY: &str = "v";
+pub const HUB_LOST: &str = "The link to the messaging hub closed";
+pub const HUB_SILENT: &str = "The messaging hub did not answer in time";
+
+/// A machine as the hub attests it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SenderNode {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MailFrame {
+    /// The node's first frame: the host token every route of its instance carries.
+    Hello {
+        host: String,
+    },
+    Welcome {
+        node: String,
+        label: String,
+    },
+    /// The instance's messaging registrations, replacing the last roster.
+    Roster {
+        peers: Vec<PeerInfo>,
+    },
+    /// `handle` of `session` is pinned to an agent on the machine `holder`
+    /// names, its label when linked, else its node id.
+    Conflict {
+        session: SessionId,
+        handle: String,
+        holder: String,
+    },
+    List {
+        id: u64,
+    },
+    Peers {
+        id: u64,
+        peers: Vec<PeerInfo>,
+    },
+    /// `target` is `@alias` or a route.
+    Send {
+        id: u64,
+        target: String,
+        delivery: Box<Delivery>,
+    },
+    Sent {
+        id: u64,
+        receipt: SendReceipt,
+    },
+    Deliver {
+        id: u64,
+        delivery: Box<Delivery>,
+    },
+    Receipt {
+        id: u64,
+        receipt: SendReceipt,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum MailError {
+    #[error("Mail frame length {0} is outside 1 byte to 128 KiB")]
+    Length(usize),
+    #[error("Unsupported mail frame version")]
+    Version,
+    #[error("Malformed mail frame: {0}")]
+    Malformed(#[from] serde_json::Error),
+    #[error("Mail channel failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Protocol(&'static str),
+}
+
+pub type MailFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// How a [`PeerHost`] reaches its hub.
+pub trait MailLink: Send + Sync {
+    /// This instance's machine, as the hub welcomed it.
+    fn node(&self) -> &SenderNode;
+    /// The hub's directory of messaging sessions.
+    fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>>;
+    /// Sends `delivery` to `target`, an `@alias` or a route, and returns the
+    /// hub's receipt.
+    fn send(&self, target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt>;
+    /// Replaces this instance's roster at the hub.
+    fn roster(&self, peers: Vec<PeerInfo>) -> MailFuture<'_, ()>;
+    /// Whether the hub reads this instance's roster itself whenever it needs
+    /// it, so the host never pushes one.
+    fn reads_roster(&self) -> bool {
+        false
+    }
+}
+
+pub fn encode(frame: &MailFrame) -> Result<Vec<u8>, MailError> {
+    let Value::Object(mut object) = serde_json::to_value(frame)? else {
+        return Err(MailError::Protocol("A mail frame encodes as an object"));
+    };
+    object.insert(VERSION_KEY.into(), MAIL_VERSION.into());
+    let body = serde_json::to_vec(&object)?;
+    if body.len() > MAX_MAIL_FRAME {
+        return Err(MailError::Length(body.len()));
+    }
+    let length = u32::try_from(body.len()).map_err(|_| MailError::Length(body.len()))?;
+    let mut bytes = Vec::with_capacity(LENGTH_BYTES + body.len());
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+
+pub fn decode(body: &[u8]) -> Result<MailFrame, MailError> {
+    let mut object: Map<String, Value> = serde_json::from_slice(body)?;
+    if object
+        .remove(VERSION_KEY)
+        .and_then(|version| version.as_u64())
+        != Some(MAIL_VERSION)
+    {
+        return Err(MailError::Version);
+    }
+    Ok(serde_json::from_value(Value::Object(object))?)
+}
+
+/// The next frame, or `None` when the stream ends between frames. The length
+/// is checked before anything is allocated for the body.
+pub async fn read_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<MailFrame>, MailError> {
+    let mut length = [0; LENGTH_BYTES];
+    if reader.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut length[1..]).await?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_MAIL_FRAME {
+        return Err(MailError::Length(length));
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.map_err(|error| {
+        if error.kind() == ErrorKind::UnexpectedEof {
+            MailError::Protocol("The mail channel closed inside a frame")
+        } else {
+            error.into()
+        }
+    })?;
+    decode(&body).map(Some)
+}
+
+pub async fn write_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &MailFrame,
+) -> Result<(), MailError> {
+    writer.write_all(&encode(frame)?).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Cuts `peers` until the frame `frame` makes of them fits: subagents go
+/// first, then the last sessions.
+pub(super) fn fit_peers(peers: &mut Vec<PeerInfo>, frame: impl Fn(Vec<PeerInfo>) -> MailFrame) {
+    let fits = |peers: &[PeerInfo]| encode(&frame(peers.to_vec())).is_ok();
+    if fits(peers) {
+        return;
+    }
+    for peer in peers.iter_mut() {
+        if let Some(status) = &mut peer.status {
+            status.without_subagents();
+        }
+    }
+    let lengths: Vec<usize> = (0..=peers.len()).collect();
+    let fitting = lengths.partition_point(|&length| fits(&peers[..length]));
+    peers.truncate(fitting.saturating_sub(1));
+}
+
+async fn within<T>(deadline: Duration, answer: impl Future<Output = Option<T>>) -> Option<T> {
+    future::or(answer, async {
+        Timer::after(deadline).await;
+        None
+    })
+    .await
+}
+
+#[derive(Default)]
+struct Calls {
+    next: AtomicU64,
+    lists: Mutex<HashMap<u64, flume::Sender<Vec<PeerInfo>>>>,
+    sends: Mutex<HashMap<u64, flume::Sender<SendReceipt>>>,
+}
+
+impl Calls {
+    fn open<T>(&self, table: &Mutex<HashMap<u64, flume::Sender<T>>>) -> (u64, flume::Receiver<T>) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = flume::bounded(1);
+        lock(table).insert(id, answer);
+        (id, answered)
+    }
+
+    fn answer<T>(table: &Mutex<HashMap<u64, flume::Sender<T>>>, id: u64, value: T) {
+        if let Some(answer) = lock(table).remove(&id) {
+            let _ = answer.try_send(value);
+        }
+    }
+}
+
+/// The node's end of a mail channel, as a [`MailLink`]: frames to the hub go
+/// out on `outbound`, the hub's come in on `inbound`. It attaches itself to
+/// its host once built and detaches when the hub hangs up.
+pub struct MailClient {
+    node: SenderNode,
+    outbound: flume::Sender<MailFrame>,
+    calls: Arc<Calls>,
+    reads_roster: bool,
+    _reader: smol::Task<()>,
+    _companion: Option<smol::Task<()>>,
+}
+
+impl MailClient {
+    /// Attaches a channel whose `hello` the hub answered with a welcome from
+    /// `node`. `companion` lives as long as the client, such as the task that
+    /// pumps its frames.
+    pub fn attach(
+        host: &PeerHost,
+        node: SenderNode,
+        outbound: flume::Sender<MailFrame>,
+        inbound: flume::Receiver<MailFrame>,
+        companion: Option<smol::Task<()>>,
+    ) -> Arc<Self> {
+        Self::link(host, node, (outbound, inbound), companion, false)
+    }
+
+    pub(super) fn link(
+        host: &PeerHost,
+        node: SenderNode,
+        (outbound, inbound): (flume::Sender<MailFrame>, flume::Receiver<MailFrame>),
+        companion: Option<smol::Task<()>>,
+        reads_roster: bool,
+    ) -> Arc<Self> {
+        let host_ref = host.downgrade();
+        let client = Arc::new_cyclic(|client: &Weak<Self>| {
+            let calls = Arc::new(Calls::default());
+            Self {
+                node,
+                outbound: outbound.clone(),
+                _reader: smol::spawn(read(
+                    host_ref,
+                    client.clone(),
+                    Arc::clone(&calls),
+                    outbound,
+                    inbound,
+                )),
+                calls,
+                reads_roster,
+                _companion: companion,
+            }
+        });
+        host.attach_mail(client.clone());
+        client
+    }
+}
+
+async fn read(
+    host: WeakPeerHost,
+    client: Weak<MailClient>,
+    calls: Arc<Calls>,
+    outbound: flume::Sender<MailFrame>,
+    inbound: flume::Receiver<MailFrame>,
+) {
+    while let Ok(frame) = inbound.recv_async().await {
+        match frame {
+            MailFrame::Peers { id, peers } => Calls::answer(&calls.lists, id, peers),
+            MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
+            MailFrame::Deliver { id, delivery } => {
+                let receipt = match host.upgrade() {
+                    Some(host) => host.receive_mail(*delivery),
+                    None => {
+                        SendReceipt::new(STATUS_REFUSED, &delivery.message_id, Some(STALE_TARGET))
+                    }
+                };
+                if outbound
+                    .send_async(MailFrame::Receipt { id, receipt })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            MailFrame::Conflict {
+                session,
+                handle,
+                holder,
+            } => warn!(%session, handle, holder, "messaging name is pinned to another machine"),
+            MailFrame::Hello { .. }
+            | MailFrame::Welcome { .. }
+            | MailFrame::Roster { .. }
+            | MailFrame::List { .. }
+            | MailFrame::Send { .. }
+            | MailFrame::Receipt { .. } => {
+                warn!("the messaging hub sent a frame only a node sends");
+                break;
+            }
+        }
+    }
+    lock(&calls.lists).clear();
+    lock(&calls.sends).clear();
+    if let (Some(host), Some(client)) = (host.upgrade(), client.upgrade()) {
+        let link: Arc<dyn MailLink> = client;
+        host.detach_mail(&link);
+    }
+}
+
+impl MailLink for MailClient {
+    fn node(&self) -> &SenderNode {
+        &self.node
+    }
+
+    fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>> {
+        Box::pin(async move {
+            let (id, answer) = self.calls.open(&self.calls.lists);
+            if self
+                .outbound
+                .send_async(MailFrame::List { id })
+                .await
+                .is_err()
+            {
+                return Err(HUB_LOST.into());
+            }
+            let peers = within(DIRECTORY_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            lock(&self.calls.lists).remove(&id);
+            peers.ok_or_else(|| HUB_SILENT.into())
+        })
+    }
+
+    fn send(&self, target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
+        Box::pin(async move {
+            let message_id = delivery.message_id.clone();
+            let (id, answer) = self.calls.open(&self.calls.sends);
+            let frame = MailFrame::Send {
+                id,
+                target,
+                delivery: Box::new(delivery),
+            };
+            if self.outbound.send_async(frame).await.is_err() {
+                lock(&self.calls.sends).remove(&id);
+                return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(HUB_LOST));
+            }
+            let receipt = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            lock(&self.calls.sends).remove(&id);
+            receipt
+                .unwrap_or_else(|| SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(HUB_SILENT)))
+        })
+    }
+
+    fn roster(&self, mut peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
+        Box::pin(async move {
+            fit_peers(&mut peers, |peers| MailFrame::Roster { peers });
+            let _ = self.outbound.send_async(MailFrame::Roster { peers }).await;
+        })
+    }
+
+    fn reads_roster(&self) -> bool {
+        self.reads_roster
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_lite::io::Cursor;
+    use test_case::test_case;
+
+    use super::{MAX_MAIL_FRAME, MailError, MailFrame, decode, encode, read_frame};
+    use crate::peers::{STATUS_QUEUED, SendReceipt};
+
+    const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
+    const HOST: &str = "0123456789abcdef0123456789abcdef";
+
+    fn sent() -> MailFrame {
+        MailFrame::Sent {
+            id: 7,
+            receipt: SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None),
+        }
+    }
+
+    #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
+    #[test_case(MailFrame::List { id: 3 }; "list")]
+    #[test_case(sent(); "sent")]
+    fn frames_round_trip_through_the_stream(frame: MailFrame) {
+        let bytes = encode(&frame).unwrap();
+        let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();
+        assert_eq!(
+            serde_json::to_value(read.unwrap()).unwrap(),
+            serde_json::to_value(frame).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_frame_carries_its_version_and_type() {
+        let bytes = encode(&MailFrame::List { id: 3 }).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes[4..]).unwrap();
+        assert_eq!(body, serde_json::json!({"v": 1, "type": "list", "id": 3}));
+    }
+
+    #[test]
+    fn an_ended_stream_between_frames_reads_as_none() {
+        let read = smol::block_on(read_frame(&mut Cursor::new(Vec::new()))).unwrap();
+        assert!(read.is_none());
+    }
+
+    #[test_case(0; "empty")]
+    #[test_case(MAX_MAIL_FRAME as u32 + 1; "oversized")]
+    #[test_case(u32::MAX; "huge")]
+    fn a_length_out_of_bounds_is_refused_before_reading_the_body(length: u32) {
+        let read = smol::block_on(read_frame(&mut Cursor::new(length.to_be_bytes().to_vec())));
+        assert!(matches!(read, Err(MailError::Length(found)) if found == length as usize));
+    }
+
+    #[test_case(r#"{"type":"list","id":3}"#; "missing_version")]
+    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "future_version")]
+    fn other_versions_are_refused(body: &str) {
+        assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
+    }
+
+    #[test_case(r#"{"v":1,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":1,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"[1]"#; "not_an_object")]
+    fn malformed_frames_are_refused(body: &str) {
+        assert!(matches!(
+            decode(body.as_bytes()),
+            Err(MailError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn an_oversized_frame_is_refused_before_writing() {
+        let frame = MailFrame::Hello {
+            host: "h".repeat(MAX_MAIL_FRAME),
+        };
+        assert!(matches!(encode(&frame), Err(MailError::Length(_))));
+    }
+}

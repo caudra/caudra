@@ -220,6 +220,7 @@ impl ScriptSender {
             permission_mode: PermissionMode::Ask,
             external: true,
             automation: None,
+            node: None,
         })
     }
 }

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwapOption;
 use caudra_automation::meta::is_valid_name;
 use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
 use caudra_providers::{
@@ -38,6 +39,8 @@ use tracing::warn;
 use crate::AgentMode;
 pub use history::history_retention;
 use history::{HistoryWriter, MessageHistory};
+pub use mail::SenderNode;
+use mail::{MailFrame, MailLink};
 pub use observe::{
     MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
     SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
@@ -64,6 +67,8 @@ use work::{Assignments, check_memberships};
 pub use command::{PeerAnswer, PeerCommand};
 
 mod command;
+pub mod hub;
+pub mod mail;
 // Nothing opens a history where peer messaging is unavailable.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod history;
@@ -117,6 +122,8 @@ const HELD_POLICY: &str = "Receiver policy requires local approval";
 const HELD_COHORT: &str = "Automatic delivery requires Ask permissions, matching Plan/Build mode, and the same canonical workspace";
 const HELD_BLOCKED: &str = "Receiver is blocked; local input must resume it";
 const HELD_EXTERNAL: &str = "Automatic delivery admits only sessions; a script's message needs approval or the inbound policy accept";
+pub const HELD_REMOTE: &str = "Automatic delivery admits only sessions on this machine; a message from another machine needs approval or the inbound policy accept";
+pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
 #[cfg(unix)]
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 #[cfg(unix)]
@@ -131,6 +138,8 @@ const INVALID_CORRELATION: &str = "Peer request/correlation identity exceeds its
 const SEND_BLOCKED: &str = "Blocked or ReadOnly sessions cannot send peer messages";
 const REUSED_REQUEST: &str = "Peer request identity was reused with different content";
 const RETRY_INVALIDATED: &str = "Peer retry invalidated by a session policy or workspace change";
+const SEND_INVALIDATED: &str = "Peer send invalidated by a session policy or workspace change";
+const FOREIGN_RECEIPT: &str = "The hub answered for another message";
 const RETRY_EXPIRED: &str = "Peer retry identity expired; do not retry as a new message";
 const FULL: &str = "Live inbox capacity reached; no older message was removed";
 const UNNAMEABLE: &str = "The receiver could not name the message in its conversation";
@@ -556,10 +565,32 @@ struct HostInner {
     /// Where what other processes ask this one to let go of goes, once a
     /// loop said it hears it.
     releases: Mutex<Option<flume::Sender<ReleaseRequest>>>,
+    /// The hub messages go through, once one is linked.
+    mail: Mutex<Option<Attached>>,
+    /// This machine, as the hub attests it.
+    node: Arc<ArcSwapOption<String>>,
     history: MessageHistory,
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
 }
+
+/// A [`PeerHost`] that does not keep its host alive.
+#[derive(Clone)]
+pub struct WeakPeerHost(Weak<HostInner>);
+
+struct Attached {
+    link: Arc<dyn MailLink>,
+    /// What tells the hub this host's roster, unless the hub reads it.
+    pushing: Option<(Arc<RosterPush>, smol::Task<()>)>,
+}
+
+/// The link a host sends through, with what pushes its roster unless the
+/// hub reads it.
+type Mail = (Arc<dyn MailLink>, Option<Arc<RosterPush>>);
+
+/// The roster the hub last heard, so a push that changes nothing is skipped.
+#[derive(Default)]
+struct RosterPush(async_lock::Mutex<Option<Vec<PeerInfo>>>);
 
 /// A session this process lists with what it does, whether or not it takes
 /// messages, until the presence drops.
@@ -625,6 +656,7 @@ struct SessionState {
     reviews: HashMap<String, u64>,
     history: MessageHistory,
     observer: Option<Arc<dyn MessageObserver>>,
+    node: Arc<ArcSwapOption<String>>,
 }
 
 #[cfg(unix)]
@@ -727,6 +759,48 @@ impl InboxItem {
             approval_blocker: approval_blocker.map(str::to_owned),
         })
     }
+}
+
+/// Where a send goes: `address` is what the hub routes, an `@alias` or a
+/// route, and `route` the live registration it reaches, when known.
+struct Destination {
+    address: String,
+    route: Option<String>,
+}
+
+impl Destination {
+    fn route(route: &str) -> Self {
+        Self {
+            address: route.to_owned(),
+            route: Some(route.to_owned()),
+        }
+    }
+
+    fn reaches(&self, identity: &MessageIdentity) -> bool {
+        identity.involves(&self.address)
+            || self
+                .route
+                .as_deref()
+                .is_some_and(|route| identity.involves(route))
+    }
+
+    fn recipients(&self) -> Vec<String> {
+        let alias =
+            (self.route.as_deref() != Some(self.address.as_str())).then(|| self.address.clone());
+        self.route.iter().cloned().chain(alias).collect()
+    }
+}
+
+/// Fails a send the hub refused because no machine ever showed its alias,
+/// as one to a name no live session holds always did.
+fn unknown_alias(receipt: SendReceipt) -> Result<SendReceipt, SendFailure> {
+    if receipt.status == STATUS_REFUSED && receipt.reason.as_deref() == Some(UNKNOWN_HANDLE) {
+        return Err(SendFailure::new(
+            SendFailureKind::UnknownRecipient,
+            UNKNOWN_HANDLE,
+        ));
+    }
+    Ok(receipt)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1043,11 +1117,15 @@ struct Sender {
     /// peers refuse the unknown field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     automation: Option<String>,
+    /// The machine the hub attests it sent from; none for a sender on this
+    /// machine that reached it without the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<SenderNode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Delivery {
+pub struct Delivery {
     message_id: String,
     issued_ms: u64,
     target: String,
@@ -1091,6 +1169,7 @@ impl Sender {
             permission_mode: parse_permission(&sender.permission)?,
             external: sender.external,
             automation: sender.automation.clone(),
+            node: None,
         })
     }
 }
@@ -1745,6 +1824,8 @@ impl PeerHost {
             endpoint,
             listener: Mutex::new(None),
             releases: Mutex::default(),
+            mail: Mutex::default(),
+            node: Arc::default(),
             history,
             _writer: writer,
         });
@@ -1753,14 +1834,18 @@ impl PeerHost {
     }
 
     /// Keeps the message history under `directory` too, so hosts started in
-    /// one directory share a history as every host on a machine does.
+    /// one directory share a history as every host on a machine does, and
+    /// links them to one in-memory hub as one machine's hosts would be.
     #[cfg(all(debug_assertions, unix))]
     pub fn start_in(directory: PathBuf, bytes: Arc<AtomicUsize>) -> Result<Self, String> {
         let history = MessageHistory::open_in(
             &directory.join(TEST_HISTORY_DIRECTORY),
             &MessagingConfig::default(),
         )?;
-        Self::bind(directory, history, bytes, true)
+        let hub = hub::loopback(&directory);
+        let host = Self::bind(directory, history, bytes, true)?;
+        hub::attach_local(&hub, &host)?;
+        Ok(host)
     }
 
     /// A host in `directory` that lists its sessions and takes no message,
@@ -1881,10 +1966,13 @@ impl PeerHost {
                 reviews: HashMap::new(),
                 history: self.0.history.clone(),
                 observer: None,
+                node: Arc::clone(&self.0.node),
             }),
         });
         sessions.insert(id, Arc::downgrade(&session));
         registry.insert(id, Arc::downgrade(&session));
+        drop((sessions, registry));
+        self.0.changed.notify(usize::MAX);
         Ok(PeerSession(session))
     }
 
@@ -1921,6 +2009,93 @@ impl PeerHost {
             ),
             None => handle_in_use(handle),
         })
+    }
+
+    /// Sends and discovers through `link` from now on, in place of any
+    /// earlier link, and keeps its hub told which sessions this host has.
+    pub fn attach_mail(&self, link: Arc<dyn MailLink>) {
+        self.0.node.store(Some(Arc::new(link.node().id.clone())));
+        let pushing = (!link.reads_roster()).then(|| {
+            let pushed = Arc::new(RosterPush::default());
+            let task = smol::spawn(push_rosters(
+                Arc::downgrade(&self.0),
+                Arc::clone(&link),
+                Arc::clone(&pushed),
+            ));
+            (pushed, task)
+        });
+        let replaced = lock(&self.0.mail).replace(Attached { link, pushing });
+        drop(replaced);
+    }
+
+    /// Stops sending through `link`, unless another link replaced it.
+    pub fn detach_mail(&self, link: &Arc<dyn MailLink>) {
+        let detached = lock(&self.0.mail).take_if(|attached| {
+            Arc::as_ptr(&attached.link).cast::<()>() == Arc::as_ptr(link).cast::<()>()
+        });
+        drop(detached);
+    }
+
+    /// The first frame a mail channel for this host sends.
+    pub fn mail_hello(&self) -> MailFrame {
+        MailFrame::Hello {
+            host: self.0.incarnation.clone(),
+        }
+    }
+
+    /// The sessions of this host that take messages, as its hub lists them.
+    pub fn mail_roster(&self) -> Vec<PeerInfo> {
+        self.0.mail_roster()
+    }
+
+    /// Takes a delivery the hub hands this host, as one sent over the local
+    /// socket is taken, and answers its receipt.
+    pub fn receive_mail(&self, delivery: Delivery) -> SendReceipt {
+        let message_id = delivery.message_id.clone();
+        if delivery.sender.node.is_none() {
+            return SendReceipt::new(STATUS_REFUSED, &message_id, Some(hub::NOT_ATTESTED));
+        }
+        #[cfg(unix)]
+        {
+            self.0.accept(delivery).unwrap_or_else(|reason| {
+                SendReceipt::new(STATUS_REFUSED, &message_id, Some(&reason))
+            })
+        }
+        #[cfg(not(unix))]
+        SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(UNAVAILABLE))
+    }
+
+    pub fn downgrade(&self) -> WeakPeerHost {
+        WeakPeerHost(Arc::downgrade(&self.0))
+    }
+}
+
+impl WeakPeerHost {
+    pub fn upgrade(&self) -> Option<PeerHost> {
+        self.0.upgrade().map(PeerHost)
+    }
+}
+
+/// Tells the hub this host's roster whenever it changes.
+async fn push_rosters(host: Weak<HostInner>, link: Arc<dyn MailLink>, pushed: Arc<RosterPush>) {
+    loop {
+        let Some(changed) = host.upgrade().map(|host| host.changed.listen()) else {
+            return;
+        };
+        push_roster(&host, link.as_ref(), &pushed).await;
+        changed.await;
+    }
+}
+
+/// Tells the hub the roster of `host` unless it heard it last.
+async fn push_roster(host: &Weak<HostInner>, link: &dyn MailLink, pushed: &RosterPush) {
+    let mut last = pushed.0.lock().await;
+    let Some(peers) = host.upgrade().map(|host| host.mail_roster()) else {
+        return;
+    };
+    if last.as_ref() != Some(&peers) {
+        link.roster(peers.clone()).await;
+        *last = Some(peers);
     }
 }
 
@@ -2202,7 +2377,7 @@ impl PeerSession {
         reply_to: Option<&str>,
         request_id: &str,
     ) -> Result<SendReceipt, String> {
-        let route = self
+        let destination = self
             .route_to(target)
             .await
             .map_err(|failure| failure.reason)?;
@@ -2214,7 +2389,7 @@ impl PeerSession {
                     state
                         .message_names
                         .get(&canonical_slug::<PeerMessage>(name))
-                        .filter(|identity| identity.involves(&route))
+                        .filter(|identity| destination.reaches(identity))
                         .cloned()
                         .ok_or(UNKNOWN_REPLY)
                 })
@@ -2222,7 +2397,7 @@ impl PeerSession {
         };
         self.send_with_reply(
             &SendOrigin::Session,
-            &route,
+            &destination,
             text,
             reply_to
                 .as_ref()
@@ -2231,6 +2406,7 @@ impl PeerSession {
             request_id,
         )
         .await
+        .and_then(unknown_alias)
         .map_err(|failure| failure.reason)
     }
 
@@ -2246,20 +2422,21 @@ impl PeerSession {
         request_id: &str,
     ) -> Result<SendReceipt, SendFailure> {
         origin.check()?;
-        let route = self.route_to(target).await?;
+        let destination = self.route_to(target).await?;
         if let Some(key) = reply_to {
             Route::parse(&key.sender_route).map_err(SendFailure::invalid)?;
         }
         let receipt = self
             .send_with_reply(
                 origin,
-                &route,
+                &destination,
                 text,
                 reply_to.map(|key| key.message_id.as_str()),
                 reply_to.map(|key| key.sender_route.as_str()),
                 request_id,
             )
-            .await?;
+            .await
+            .and_then(unknown_alias)?;
         let kind = match receipt.status.as_str() {
             STATUS_REFUSED => SendFailureKind::Refused,
             STATUS_RATE_LIMITED => SendFailureKind::RateLimited,
@@ -2272,17 +2449,21 @@ impl PeerSession {
         ))
     }
 
-    /// The live registration `target` names: an `@name`, or a word target
-    /// from this session's conversations.
-    async fn route_to(&self, target: &str) -> Result<String, SendFailure> {
+    /// Where `target` goes: an `@name`, or a word target from this
+    /// session's conversations.
+    async fn route_to(&self, target: &str) -> Result<Destination, SendFailure> {
         match target.strip_prefix(HANDLE_PREFIX) {
             Some(handle) => self.resolve_handle(handle).await,
             None if valid_name(target, PEER_WORDS) => {
                 let mut state = lock(&self.0.state);
                 state.ensure_open().map_err(SendFailure::unavailable)?;
-                state.peer_names.get(target).cloned().ok_or_else(|| {
-                    SendFailure::new(SendFailureKind::UnknownRecipient, UNKNOWN_TARGET)
-                })
+                state
+                    .peer_names
+                    .get(target)
+                    .map(|route| Destination::route(route))
+                    .ok_or_else(|| {
+                        SendFailure::new(SendFailureKind::UnknownRecipient, UNKNOWN_TARGET)
+                    })
             }
             None => Err(SendFailure::new(
                 SendFailureKind::UnknownRecipient,
@@ -2291,14 +2472,25 @@ impl PeerSession {
         }
     }
 
-    /// Names follow their session across restarts, so each send rediscovers
-    /// the live registration that currently holds one.
-    async fn resolve_handle(&self, handle: &str) -> Result<String, SendFailure> {
+    /// Names follow their session across restarts and machines, so the hub
+    /// routes each send to whoever holds one, or keeps it until someone
+    /// does. The directory says which live registration that is, if any.
+    async fn resolve_handle(&self, handle: &str) -> Result<Destination, SendFailure> {
         let handle = parse_handle(handle).map_err(SendFailure::invalid)?;
+        let unknown = |reason| SendFailure::new(SendFailureKind::UnknownRecipient, reason);
+        if lock(&self.0.state).claimed_handle().as_deref() == Some(handle.as_str()) {
+            return Err(unknown(UNKNOWN_HANDLE.into()));
+        }
         let peers = self.list().await.map_err(SendFailure::unavailable)?;
-        holder(peers, &handle)
-            .map(|peer| peer.target)
-            .map_err(|reason| SendFailure::new(SendFailureKind::UnknownRecipient, reason))
+        let route = match holder(peers, &handle) {
+            Ok(peer) => Some(peer.target),
+            Err(reason) if reason == UNKNOWN_HANDLE => None,
+            Err(reason) => return Err(unknown(reason)),
+        };
+        Ok(Destination {
+            address: handle_address(&handle),
+            route,
+        })
     }
 
     pub async fn send(
@@ -2310,7 +2502,7 @@ impl PeerSession {
     ) -> Result<SendReceipt, String> {
         self.send_with_reply(
             &SendOrigin::Session,
-            target,
+            &Destination::route(target),
             text,
             reply_to,
             None,
@@ -2323,16 +2515,20 @@ impl PeerSession {
     async fn send_with_reply(
         &self,
         origin: &SendOrigin,
-        target: &str,
+        destination: &Destination,
         text: &str,
         reply_to: Option<&str>,
         reply_sender: Option<&str>,
         request_id: &str,
     ) -> Result<SendReceipt, SendFailure> {
-        let recipient = Route::parse(target)
-            .map_err(SendFailure::invalid)?
-            .session
-            .to_string();
+        let target = destination.address.as_str();
+        let recipient = match &destination.route {
+            Some(route) => Route::parse(route)
+                .map_err(SendFailure::invalid)?
+                .session
+                .to_string(),
+            None => target.to_owned(),
+        };
         check_text(text).map_err(SendFailure::invalid)?;
         if request_id.is_empty()
             || request_id.len() > MAX_CORRELATION_BYTES
@@ -2369,7 +2565,7 @@ impl PeerSession {
                     MessageIdentity {
                         sender: self.0.route.target(),
                         message_id: message_id.clone(),
-                        recipients: vec![target.to_owned()],
+                        recipients: destination.recipients(),
                     },
                 );
                 let issued = Issued {
@@ -2805,14 +3001,38 @@ impl PeerSession {
         self.0.host.history.version().await
     }
 
+    /// Sends `delivery` through the hub, telling it this host's roster
+    /// first, since it attests the sender by it.
     async fn deliver(&self, delivery: Delivery, epoch: u64) -> SendReceipt {
-        #[cfg(unix)]
-        return unix::send(self, delivery, epoch).await;
-        #[cfg(not(unix))]
-        {
-            let _ = epoch;
-            SendReceipt::new(STATUS_UNAVAILABLE, &delivery.message_id, Some(UNAVAILABLE))
+        let message_id = delivery.message_id.clone();
+        let Some((link, pushed)) = self.0.host.mail() else {
+            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NO_HUB));
+        };
+        if let Some(pushed) = pushed {
+            push_roster(&Arc::downgrade(&self.0.host), link.as_ref(), &pushed).await;
         }
+        if let Err(reason) = self.still_sendable(epoch, delivery.sender.automation.is_some()) {
+            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(&reason));
+        }
+        let receipt = link.send(delivery.target.clone(), delivery).await;
+        if receipt.message_id != message_id {
+            return SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(FOREIGN_RECEIPT));
+        }
+        receipt
+    }
+
+    /// Whether a send issued at `epoch` may still go: the last moment a
+    /// sender can withdraw it.
+    fn still_sendable(&self, epoch: u64, automation: bool) -> Result<(), String> {
+        let state = lock(&self.0.state);
+        state.ensure_open()?;
+        if state.epoch != epoch
+            || (state.descriptor.blocked && !automation)
+            || state.descriptor.mode.is_read_only()
+        {
+            return Err(SEND_INVALIDATED.into());
+        }
+        Ok(())
     }
 
     pub fn held_count(&self) -> usize {
@@ -3163,7 +3383,7 @@ impl PeerSession {
         let reply_to = delivery.reply_to.as_deref().and_then(|message_id| {
             state
                 .reply_name(
-                    &delivery.sender.route.target(),
+                    &delivery.sender,
                     message_id,
                     delivery.reply_sender.as_deref(),
                 )
@@ -3203,16 +3423,23 @@ impl SessionState {
         self.claim.as_ref().map(|claim| claim.handle.clone())
     }
 
+    /// The name of the message `sender` answers, which went to its route
+    /// or, when queued for it, to its messaging name.
     fn reply_name(
         &mut self,
-        sender: &str,
+        sender: &Sender,
         message_id: &str,
         reply_sender: Option<&str>,
     ) -> Result<String, String> {
+        let route = sender.route.target();
+        let alias = sender.handle.as_deref().map(handle_address);
         let replied = |identity: &MessageIdentity| {
             identity.message_id == message_id
                 && reply_sender.is_none_or(|reply_sender| reply_sender == identity.sender)
-                && identity.involves(sender)
+                && (identity.involves(&route)
+                    || alias
+                        .as_deref()
+                        .is_some_and(|alias| identity.involves(alias)))
         };
         if self.message_names.count(replied) > 1 {
             return Err(AMBIGUOUS_REPLY.into());
@@ -3333,6 +3560,7 @@ impl SessionState {
             permission_mode: self.descriptor.permission_mode.clone(),
             external: false,
             automation: origin.automation().map(str::to_owned),
+            node: None,
         }
     }
 
@@ -3371,7 +3599,10 @@ impl SessionState {
             &delivery.sender,
             self.same_cohort(&delivery.sender),
         )
-        .map(|hold| hold.reason())
+        .map(|hold| match hold {
+            PolicyHold::Cohort if !self.same_node(&delivery.sender) => HELD_REMOTE,
+            hold => hold.reason(),
+        })
     }
 
     /// Whether stored messages may be read without a cohort check: `accept`
@@ -3386,12 +3617,25 @@ impl SessionState {
     }
 
     fn same_cohort(&self, sender: &Sender) -> bool {
-        same_cohort(
-            &self.descriptor.mode,
-            self.canonical_cwd.as_deref(),
-            &self.descriptor.permission_mode,
-            sender,
-        )
+        self.same_node(sender)
+            && same_cohort(
+                &self.descriptor.mode,
+                self.canonical_cwd.as_deref(),
+                &self.descriptor.permission_mode,
+                sender,
+            )
+    }
+
+    /// Whether `sender` is on this machine: the hub attests it is, or it
+    /// came without the hub, over the local socket or from the history
+    /// this machine keeps.
+    fn same_node(&self, sender: &Sender) -> bool {
+        sender.node.as_ref().is_none_or(|node| {
+            self.node
+                .load()
+                .as_deref()
+                .is_some_and(|own| *own == node.id)
+        })
     }
 
     fn has_waiting(&self) -> bool {
@@ -3672,7 +3916,7 @@ impl SessionInner {
             .as_deref()
             .map(|message_id| {
                 state.reply_name(
-                    &delivery.sender.route.target(),
+                    &delivery.sender,
                     message_id,
                     delivery.reply_sender.as_deref(),
                 )
@@ -3857,22 +4101,35 @@ impl HostInner {
         Err(UNAVAILABLE.into())
     }
 
-    /// The sessions that take messages; a host without messaging lists its
-    /// sessions only for what they do.
+    /// The sessions that take messages, as the hub's directory lists them.
     async fn discover(&self) -> Result<Vec<PeerInfo>, String> {
-        #[cfg(unix)]
-        {
-            let mut peers = unix::discover(self.endpoint.directory()).await?;
-            peers.retain(|peer| !peer.status_only);
-            Ok(peers)
+        if !self.messaging {
+            return Err(MESSAGING_OFF.into());
         }
-        #[cfg(not(unix))]
-        Err(UNAVAILABLE.into())
+        let (link, _) = self.mail().ok_or(NO_HUB)?;
+        let mut peers = link.directory().await?;
+        peers.retain(|peer| !peer.status_only);
+        Ok(peers)
+    }
+
+    fn mail(&self) -> Option<Mail> {
+        lock(&self.mail).as_ref().map(|attached| {
+            let pushed = attached
+                .pushing
+                .as_ref()
+                .map(|(pushed, _)| Arc::clone(pushed));
+            (Arc::clone(&attached.link), pushed)
+        })
+    }
+
+    fn mail_roster(&self) -> Vec<PeerInfo> {
+        let mut peers = self.roster();
+        peers.retain(|peer| !peer.status_only);
+        peers
     }
 
     /// Every session this host lists: those registered for messaging, then
     /// those only shown, each with what it does where the process said.
-    #[cfg(unix)]
     fn roster(&self) -> Vec<PeerInfo> {
         let sessions: Vec<_> = lock(&self.sessions)
             .values()
@@ -3982,6 +4239,26 @@ impl HostInner {
         }
     }
 
+    /// Hands `delivery` to the session its target names.
+    #[cfg(unix)]
+    fn accept(&self, delivery: Delivery) -> Result<SendReceipt, String> {
+        if !self.messaging {
+            return Err(MESSAGING_OFF.into());
+        }
+        let route = Route::parse(&delivery.target)?;
+        let session = lock(&self.sessions)
+            .get(&route.session)
+            .and_then(Weak::upgrade);
+        match session {
+            Some(session) => session.receive(delivery, Instant::now(), wall_ms()),
+            None => Ok(SendReceipt::new(
+                STATUS_REFUSED,
+                &delivery.message_id,
+                Some(STALE_TARGET),
+            )),
+        }
+    }
+
     #[cfg(unix)]
     fn handle(&self, request: Request) -> Response {
         match request {
@@ -4013,26 +4290,14 @@ impl HostInner {
             Request::Send { .. } if !self.messaging => Response::Error {
                 reason: MESSAGING_OFF.into(),
             },
-            Request::Send { version, delivery } if version == PROTOCOL_VERSION => {
-                let route = match Route::parse(&delivery.target) {
-                    Ok(route) => route,
-                    Err(reason) => return Response::Error { reason },
-                };
-                let session = lock(&self.sessions)
-                    .get(&route.session)
-                    .and_then(Weak::upgrade);
-                match session {
-                    Some(session) => match session.receive(*delivery, Instant::now(), wall_ms()) {
-                        Ok(receipt) => Response::Receipt { receipt },
-                        Err(reason) => Response::Error { reason },
-                    },
-                    None => Response::Receipt {
-                        receipt: SendReceipt::new(
-                            STATUS_REFUSED,
-                            &delivery.message_id,
-                            Some(STALE_TARGET),
-                        ),
-                    },
+            Request::Send {
+                version,
+                mut delivery,
+            } if version == PROTOCOL_VERSION => {
+                delivery.sender.node = None;
+                match self.accept(*delivery) {
+                    Ok(receipt) => Response::Receipt { receipt },
+                    Err(reason) => Response::Error { reason },
                 }
             }
             _ => Response::Error {
@@ -4044,7 +4309,7 @@ impl HostInner {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -4070,25 +4335,29 @@ mod tests {
     use crate::native::WirePeerCommand;
 
     use super::history::MessageHistory;
+    use super::hub::LOOPBACK_NODE;
+    use super::mail::{MailFuture, MailLink};
     use super::script::tests::script;
     use super::unix::MAX_SHOWN_PEERS;
     use super::{
         AMBIGUOUS_HANDLE, AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOSED, DIRECT_PUBLICATION,
         DUPLICATE, DedupEntry, Delivery, FULL, HANDLE_PREFIX, HELD_BLOCKED, HELD_COHORT,
-        HELD_POLICY, HISTORY_HELD, HandleClaim, HistoryChannel, INVALID_HANDLE, INVALID_TARGET,
-        INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD, MAX_HISTORY_PAGE,
-        MAX_LABEL_BYTES, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
-        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
-        MessageKey, MessageObserver, NAME_COLLISION, NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED,
-        NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS, POLICY_FLOOR,
-        PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult, PeerDescriptor,
-        PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary, RATE_EXCEEDED, RATE_WINDOW,
-        REFUSED_POLICY, REJECTED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route,
-        SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
-        STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, SendFailure, SendFailureKind, SendOrigin,
-        SendReceipt, Sender, StoredDelivery, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY,
-        UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, generated_handles, handle_address, handle_in_use,
-        literal, lock, message_name, token,
+        HELD_POLICY, HELD_REMOTE, HISTORY_HELD, HandleClaim, HistoryChannel, INVALID_HANDLE,
+        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
+        MAX_HISTORY_PAGE, MAX_LABEL_BYTES, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES,
+        MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel,
+        MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NO_HUB, NOT_HELD,
+        NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing,
+        PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
+        PeerDecisionResult, PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus,
+        PeerSummary, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, RETRY_FULL,
+        RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED, STALE_REVIEW,
+        STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
+        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
+        SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
+        TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED,
+        WireMode, generated_handles, handle_address, handle_in_use, literal, lock, message_name,
+        token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -4158,6 +4427,7 @@ mod tests {
     const ROSTER_PAST_FRAME: &str = "the listed roster does not fit one frame";
     const ROSTER_NOT_FULL: &str = "the next session would have fit the frame too";
     const MOVED_DIRECTORY: &str = "worktree";
+    const REMOTE_NODE: &str = "desktop";
 
     pub(super) fn directory() -> TempDir {
         Builder::new()
@@ -4231,6 +4501,7 @@ mod tests {
                 permission_mode: PermissionMode::Ask,
                 external: false,
                 automation: None,
+                node: None,
             },
         }
     }
@@ -5332,7 +5603,7 @@ mod tests {
                 .unwrap();
             receiver.claim().unwrap().commit();
             let delivery = record_outgoing(&sender, &receiver.0.route.target(), MESSAGE_NAME);
-            let receipt = super::unix::send(&sender, delivery, 0).await;
+            let receipt = sender.deliver(delivery, 0).await;
             assert_eq!(receipt.status, QUEUED);
             let claim = receiver.claim().unwrap();
             let origin = claim.messages()[0].peer_event.clone().unwrap();
@@ -5460,8 +5731,8 @@ mod tests {
                 .unwrap();
             let forward = record_outgoing(&first, &second.0.route.target(), MESSAGE_NAME);
             let backward = record_outgoing(&second, &first.0.route.target(), MESSAGE_NAME);
-            assert_eq!(super::unix::send(&first, forward, 0).await.status, QUEUED);
-            assert_eq!(super::unix::send(&second, backward, 0).await.status, QUEUED);
+            assert_eq!(first.deliver(forward, 0).await.status, QUEUED);
+            assert_eq!(second.deliver(backward, 0).await.status, QUEUED);
             let claim = first.claim().unwrap();
             let incoming_first = claim.messages()[0].peer_event.clone().unwrap();
             claim.commit();
@@ -5717,7 +5988,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_live_roster_reports_partial_discovery() {
+    fn an_oversized_directory_lists_what_fits_one_frame() {
         smol::block_on(async {
             let (directory, host, session) = fixture(InboundPolicy::Auto);
             let mut registrations = Vec::new();
@@ -5726,7 +5997,9 @@ mod tests {
                 descriptor.cwd = PathBuf::from("x".repeat(super::MAX_PATH_BYTES));
                 registrations.push(host.register(descriptor).unwrap());
             }
-            assert_eq!(session.list().await.unwrap_err(), super::unix::PARTIAL);
+            let listed = session.list().await.unwrap();
+            assert!(!listed.is_empty());
+            assert!(listed.len() < registrations.len());
         });
     }
 
@@ -7345,6 +7618,7 @@ mod tests {
                 true,
             )
             .unwrap();
+            super::hub::attach_local(&super::hub::loopback(directory.path()), &unrecorded).unwrap();
             let sender = unrecorded
                 .register(descriptor(directory.path(), InboundPolicy::Auto))
                 .unwrap();
@@ -8216,7 +8490,7 @@ mod tests {
     #[test_case(Cause::PublishRate, SendFailureKind::RateLimited, Some(PUBLISH_RATE_EXCEEDED); "publish_rate")]
     #[test_case(Cause::SenderClosed, SendFailureKind::Unavailable, Some(CLOSED); "sender_closed")]
     #[test_case(Cause::SenderReadOnly, SendFailureKind::ReadOnly, Some(SEND_BLOCKED); "sender_read_only")]
-    #[test_case(Cause::RecipientGone, SendFailureKind::Unavailable, None; "recipient_not_running")]
+    #[test_case(Cause::RecipientGone, SendFailureKind::Refused, Some(STALE_TARGET); "recipient_not_running")]
     #[test_case(Cause::Unrecorded, SendFailureKind::Unavailable, Some(NOT_RECORDED); "unrecorded")]
     #[test_case(Cause::UnknownName, SendFailureKind::UnknownRecipient, Some(UNKNOWN_HANDLE); "unknown_name")]
     #[test_case(Cause::UnknownWords, SendFailureKind::UnknownRecipient, Some(UNKNOWN_TARGET); "unknown_word_target")]
@@ -8235,5 +8509,166 @@ mod tests {
             reason.is_none_or(|reason| failure.reason.contains(reason)),
             "{failure:?}"
         );
+    }
+
+    #[test_case(None, InboundPolicy::Auto, QUEUED, None; "unattested_local_sender_under_auto")]
+    #[test_case(Some(LOOPBACK_NODE), InboundPolicy::Auto, QUEUED, None; "sender_on_this_machine_under_auto")]
+    #[test_case(Some(REMOTE_NODE), InboundPolicy::Auto, HELD, Some(HELD_REMOTE); "sender_on_another_machine_under_auto")]
+    #[test_case(Some(REMOTE_NODE), InboundPolicy::Accept, QUEUED, None; "sender_on_another_machine_under_accept")]
+    fn automatic_delivery_admits_only_this_machine(
+        node: Option<&str>,
+        inbound: InboundPolicy,
+        status: &str,
+        reason: Option<&str>,
+    ) {
+        let (_directory, _host, session) = fixture(inbound);
+        let mut incoming = delivery(&session);
+        incoming.sender.node = node.map(|id| SenderNode {
+            id: id.into(),
+            label: id.into(),
+        });
+        let receipt = session
+            .0
+            .receive(incoming, Instant::now(), wall_ms())
+            .unwrap();
+        assert_eq!(receipt.status, status);
+        let held: Vec<_> = session.held().into_iter().map(|held| held.reason).collect();
+        assert_eq!(held, Vec::from_iter(reason.map(str::to_owned)));
+    }
+
+    /// How the scripted hub answers one send.
+    enum HubAnswer {
+        Status(&'static str),
+        /// A receipt for some other message.
+        Mismatched,
+    }
+
+    struct ScriptedHub {
+        node: SenderNode,
+        answers: Mutex<VecDeque<HubAnswer>>,
+        sent: Mutex<Vec<Delivery>>,
+    }
+
+    impl MailLink for ScriptedHub {
+        fn node(&self) -> &SenderNode {
+            &self.node
+        }
+
+        fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
+            let (status, message_id) = match lock(&self.answers).pop_front().unwrap() {
+                HubAnswer::Status(status) => (status, delivery.message_id.clone()),
+                HubAnswer::Mismatched => (STATUS_QUEUED, token().unwrap()),
+            };
+            lock(&self.sent).push(delivery);
+            Box::pin(async move { SendReceipt::new(status, &message_id, None) })
+        }
+
+        fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn reads_roster(&self) -> bool {
+            true
+        }
+    }
+
+    /// A session whose host sends through a hub answering `answers` in
+    /// turn, and a word target it knows.
+    fn scripted(
+        answers: impl IntoIterator<Item = HubAnswer>,
+    ) -> (TempDir, Arc<ScriptedHub>, PeerSession, String) {
+        let (directory, host, session) = fixture(InboundPolicy::Auto);
+        let hub = Arc::new(ScriptedHub {
+            node: SenderNode {
+                id: LOOPBACK_NODE.into(),
+                label: LOOPBACK_NODE.into(),
+            },
+            answers: Mutex::new(answers.into_iter().collect()),
+            sent: Mutex::default(),
+        });
+        host.attach_mail(hub.clone());
+        let route = Route {
+            host: token().unwrap(),
+            session: SessionId::generate(),
+            generation: token().unwrap(),
+        };
+        let target = lock(&session.0.state).peer_name(&route.target()).unwrap();
+        (directory, hub, session, target)
+    }
+
+    #[test_case(HubAnswer::Status(STATUS_QUEUED), Ok(STATUS_QUEUED); "queued")]
+    #[test_case(HubAnswer::Status(STATUS_HELD), Ok(STATUS_HELD); "held")]
+    #[test_case(HubAnswer::Mismatched, Ok(STATUS_UNKNOWN); "mismatched")]
+    #[test_case(HubAnswer::Status(STATUS_REFUSED), Err(SendFailureKind::Refused); "refused")]
+    #[test_case(HubAnswer::Status(STATUS_RATE_LIMITED), Err(SendFailureKind::RateLimited); "rate_limited")]
+    #[test_case(HubAnswer::Status(STATUS_UNAVAILABLE), Err(SendFailureKind::Unavailable); "unavailable")]
+    fn automation_sends_report_what_the_hub_answered(
+        answer: HubAnswer,
+        expected: Result<&str, SendFailureKind>,
+    ) {
+        let (_directory, _hub, session, target) = scripted([answer]);
+        let sent = smol::block_on(session.send_from(
+            &SendOrigin::Automation(AUTOMATION.into()),
+            &target,
+            TEXT,
+            None,
+            REQUEST_ID,
+        ));
+        assert_eq!(
+            sent.map(|receipt| receipt.status)
+                .map_err(|failure| failure.kind),
+            expected.map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn an_unanswered_send_is_unknown_and_its_retry_keeps_its_identity() {
+        let answers = [STATUS_UNKNOWN, STATUS_UNKNOWN].map(HubAnswer::Status);
+        let (_directory, hub, session, target) = scripted(answers);
+        for _ in 0..2 {
+            let receipt =
+                smol::block_on(session.send_named(&target, TEXT, None, REQUEST_ID)).unwrap();
+            assert_eq!(receipt.status, UNKNOWN);
+        }
+        let sent = lock(&hub.sent);
+        assert_eq!(sent[0].message_id, sent[1].message_id);
+        assert!(minted_message_name(&sent[0].message_id));
+    }
+
+    #[test]
+    fn without_a_hub_messaging_is_unavailable() {
+        smol::block_on(async {
+            let directory = directory();
+            let host = PeerHost::bind(
+                directory.path().to_owned(),
+                MessageHistory::open_in(
+                    &directory.path().join(TEST_HISTORY_DIRECTORY),
+                    &MessagingConfig::default(),
+                )
+                .unwrap(),
+                Arc::new(AtomicUsize::new(0)),
+                true,
+            )
+            .unwrap();
+            let session = host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            assert_eq!(session.list().await.unwrap_err(), NO_HUB);
+            let target = Route {
+                host: token().unwrap(),
+                session: SessionId::generate(),
+                generation: token().unwrap(),
+            }
+            .target();
+            let receipt = session.send(&target, TEXT, None, REQUEST_ID).await.unwrap();
+            assert_eq!(
+                (receipt.status.as_str(), receipt.reason.as_deref()),
+                (STATUS_UNAVAILABLE, Some(NO_HUB))
+            );
+        });
     }
 }

@@ -123,6 +123,8 @@ id_kinds! {
     Lane / LaneId => "lane",
     /// A tool call Caudra minted itself.
     Call / CallId => "call",
+    /// A messaging name the hub pinned to a machine.
+    Agent / AgentId => "agt",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,

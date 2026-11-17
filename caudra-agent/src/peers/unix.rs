@@ -25,10 +25,10 @@ use super::topics::validate_patterns;
 use super::work::valid_memberships;
 use super::{
     Delivery, HostInner, MAX_FRAME_BYTES, MAX_LABEL_BYTES, MAX_PATH_BYTES, MAX_SESSIONS,
-    NOT_LISTED, OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, PeerSession, RELEASE_LIMIT,
-    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseWhen, Request, Response,
-    Route, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
-    STATUS_UNKNOWN, SendReceipt, lock, valid_handle, valid_token,
+    NOT_LISTED, OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, RELEASE_LIMIT, RELEASE_TIMED_OUT,
+    RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseWhen, Request, Response, Route, STATUS_HELD,
+    STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
+    SendReceipt, valid_handle, valid_token,
 };
 
 const DIRECTORY_MODE: u32 = 0o700;
@@ -737,22 +737,6 @@ pub(super) fn listen(host: Weak<HostInner>, listener: Async<UnixListener>) -> sm
     })
 }
 
-pub(super) async fn send(session: &PeerSession, delivery: Delivery, epoch: u64) -> SendReceipt {
-    let automation = delivery.sender.automation.is_some();
-    deliver(session.0.host.endpoint.directory(), delivery, || {
-        let state = lock(&session.0.state);
-        state.ensure_open()?;
-        if state.epoch != epoch
-            || (state.descriptor.blocked && !automation)
-            || state.descriptor.mode.is_read_only()
-        {
-            return Err("Peer send invalidated by a session policy or workspace change".into());
-        }
-        Ok(())
-    })
-    .await
-}
-
 /// Delivers to the host `delivery.target` names. `before_write` runs once
 /// connected, the last moment a sender can still withdraw the message.
 pub(super) async fn deliver(
@@ -1094,7 +1078,6 @@ mod tests {
     use std::fs::{self, Permissions};
     use std::io;
     use std::mem;
-    use std::ops::Not;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
@@ -1106,35 +1089,21 @@ mod tests {
 
     use async_io::Async;
     use caudra_config::InboundPolicy;
-    use caudra_providers::PeerAudience;
     use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::PermissionMode;
-    use futures_lite::{AsyncReadExt, AsyncWriteExt, future};
-    use serde::{Deserialize, Serialize};
+    use futures_lite::AsyncWriteExt;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
         DIRECTORY_MODE, Directory, Endpoint, FILE_MODE, IO_TIMEOUT, MANIFEST_SUFFIX,
         MAX_DIRECTORY_ENTRIES, MAX_FRAME_BYTES, MAX_HOSTS, MAX_LABEL_BYTES, MAX_SESSIONS,
-        MAX_SHOWN_PEERS, Manifest, OLDER_RECIPIENT, PARTIAL, PERMISSION_MASK, PROTOCOL_VERSION,
-        PeerInfo, Request, Response, SOCKET_SUFFIX, STATUS_HELD, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNKNOWN, SendReceipt, UNLISTENED_GRACE,
-        UNSAFE_ENTRY, check_peer_uid, discover, make_private_directory, read_frame, uid,
-        write_frame,
+        MAX_SHOWN_PEERS, Manifest, PARTIAL, PERMISSION_MASK, PROTOCOL_VERSION, PeerInfo, Request,
+        Response, SOCKET_SUFFIX, UNLISTENED_GRACE, UNSAFE_ENTRY, check_peer_uid, discover,
+        make_private_directory, read_frame, uid, write_frame,
     };
-    use crate::AgentMode;
     use crate::peers::tests::{descriptor, directory};
-    use crate::peers::{
-        MESSAGE_WORDS, PeerDescriptor, PeerHost, PeerSession, Route, SendFailureKind, SendOrigin,
-        WireMode, lock, token, valid_name,
-    };
+    use crate::peers::{PeerHost, PeerSession, Route, lock, token};
 
-    const UNKNOWN: &str = "unknown";
-    const REFUSED: &str = "refused";
-    const AUTOMATION: &str = "nightly-digest";
-    const TEXT: &str = "The nightly build failed";
-    const REQUEST_ID: &str = "automation:fire-1:0";
     /// Past the hosts one bind can prune within its enumeration cap, and
     /// past the cap a directory holding them all would reach.
     const GONE_HOSTS: usize = 200;
@@ -1150,55 +1119,6 @@ mod tests {
     /// More than the cap leaves room for after the whole hosts.
     const CUT_HOST_SESSIONS: usize = 40;
     const INSERTED_SESSIONS: usize = 20;
-
-    /// A send request as a peer from before the automation marker reads it.
-    #[derive(Serialize, Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-    enum OlderRequest {
-        Send {
-            version: u32,
-            delivery: OlderDelivery,
-        },
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct OlderDelivery {
-        message_id: String,
-        issued_ms: u64,
-        target: String,
-        sender: OlderSender,
-        text: String,
-        reply_to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reply_sender: Option<String>,
-        #[serde(default, skip_serializing_if = "PeerAudience::is_direct")]
-        audience: PeerAudience,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct OlderSender {
-        route: Route,
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        handle: Option<String>,
-        canonical_cwd: Option<PathBuf>,
-        mode: WireMode,
-        permission_mode: PermissionMode,
-        #[serde(default, skip_serializing_if = "Not::not")]
-        external: bool,
-    }
-
-    /// How a recipient answers one send.
-    enum Answer {
-        Status(&'static str),
-        /// A receipt for some other message.
-        Mismatched,
-        /// What a peer from before the automation marker answers, which
-        /// reads ordinary traffic byte for byte.
-        Older,
-    }
 
     fn open(directory: &TempDir) -> Directory {
         Directory::open(directory.path().to_owned()).unwrap()
@@ -1789,168 +1709,6 @@ mod tests {
                 read_frame::<Response>(&mut stream).await.unwrap(),
                 Response::Error { .. }
             ));
-        });
-    }
-
-    #[test]
-    fn lost_response_is_unknown_and_named_retries_retain_identity() {
-        smol::block_on(async {
-            let directory = directory();
-            let host =
-                PeerHost::start_in(directory.path().to_owned(), Arc::new(AtomicUsize::new(0)))
-                    .unwrap();
-            let sender = host
-                .register(PeerDescriptor {
-                    session_id: SessionId::generate(),
-                    name: "sender".into(),
-                    cwd: directory.path().to_owned(),
-                    mode: AgentMode::Build,
-                    permission_mode: PermissionMode::Ask,
-                    inbound: InboundPolicy::Auto,
-                    blocked: false,
-                    busy: false,
-                })
-                .unwrap();
-            let id = token().unwrap();
-            let (_endpoint, listener) = Endpoint::bind(open(&directory), &id).unwrap();
-            let route = Route {
-                host: id,
-                session: SessionId::generate(),
-                generation: token().unwrap(),
-            };
-            let target = lock(&sender.0.state).peer_name(&route.target()).unwrap();
-            let (receipt, first_id) =
-                future::zip(sender.send_named(&target, "text", None, "request"), async {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    match read_frame::<Request>(&mut stream).await.unwrap() {
-                        Request::Send { delivery, .. } => delivery.message_id,
-                        _ => panic!("expected delivery"),
-                    }
-                })
-                .await;
-            assert_eq!(receipt.unwrap().status, UNKNOWN);
-            assert!(
-                first_id
-                    .strip_prefix("pmsg_")
-                    .is_some_and(|words| valid_name(words, MESSAGE_WORDS))
-            );
-            let (receipt, retry_id) =
-                future::zip(sender.send_named(&target, "text", None, "request"), async {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    match read_frame::<Request>(&mut stream).await.unwrap() {
-                        Request::Send { delivery, .. } => delivery.message_id,
-                        _ => panic!("expected retry"),
-                    }
-                })
-                .await;
-            assert_eq!(receipt.unwrap().status, UNKNOWN);
-            assert_eq!(first_id, retry_id);
-            let oversized = "\0".repeat(crate::peers::MAX_BODY_BYTES);
-            assert_eq!(
-                sender
-                    .send_named(&target, &oversized, None, "oversized")
-                    .await
-                    .unwrap()
-                    .status,
-                REFUSED
-            );
-        });
-    }
-
-    /// A session, and a recipient it knows by a word target whose host the
-    /// test answers for.
-    fn fake_recipient(directory: &TempDir) -> (PeerSession, Endpoint, Async<UnixListener>, String) {
-        let host =
-            PeerHost::start_in(directory.path().to_owned(), Arc::new(AtomicUsize::new(0))).unwrap();
-        let sender = host
-            .register(descriptor(directory.path(), InboundPolicy::Auto))
-            .unwrap();
-        let id = token().unwrap();
-        let (endpoint, listener) = Endpoint::bind(open(directory), &id).unwrap();
-        let route = Route {
-            host: id,
-            session: SessionId::generate(),
-            generation: token().unwrap(),
-        };
-        let target = lock(&sender.0.state).peer_name(&route.target()).unwrap();
-        (sender, endpoint, listener, target)
-    }
-
-    /// Answers the next send on `listener` as `answer` says.
-    async fn answer(listener: &Async<UnixListener>, answer: Answer) {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut length = [0_u8; 4];
-        stream.read_exact(&mut length).await.unwrap();
-        let mut frame = vec![0; u32::from_be_bytes(length) as usize];
-        stream.read_exact(&mut frame).await.unwrap();
-        let Request::Send { delivery, .. } = serde_json::from_slice::<Request>(&frame).unwrap()
-        else {
-            panic!("expected a delivery");
-        };
-        let (status, message_id) = match answer {
-            Answer::Status(status) => (status, delivery.message_id),
-            Answer::Mismatched => (STATUS_QUEUED, token().unwrap()),
-            Answer::Older => match serde_json::from_slice::<OlderRequest>(&frame) {
-                Ok(older) => {
-                    assert_eq!(serde_json::to_vec(&older).unwrap(), frame);
-                    (STATUS_QUEUED, delivery.message_id)
-                }
-                Err(_) => return,
-            },
-        };
-        let receipt = SendReceipt::new(status, &message_id, None);
-        write_frame(&mut stream, &Response::Receipt { receipt })
-            .await
-            .unwrap();
-    }
-
-    #[test_case(SendOrigin::Session, Ok(STATUS_QUEUED); "ordinary_traffic")]
-    #[test_case(SendOrigin::Automation(AUTOMATION.into()), Err(OLDER_RECIPIENT); "marked_traffic")]
-    fn older_peers_read_ordinary_traffic_unchanged_and_refuse_the_marker(
-        origin: SendOrigin,
-        expected: Result<&str, &str>,
-    ) {
-        smol::block_on(async {
-            let directory = directory();
-            let (sender, _endpoint, listener, target) = fake_recipient(&directory);
-            let (sent, ()) = future::zip(
-                sender.send_from(&origin, &target, TEXT, None, REQUEST_ID),
-                answer(&listener, Answer::Older),
-            )
-            .await;
-            assert_eq!(
-                sent.map(|receipt| receipt.status)
-                    .map_err(|failure| (failure.kind, failure.reason)),
-                expected
-                    .map(str::to_owned)
-                    .map_err(|reason| (SendFailureKind::Refused, reason.to_owned()))
-            );
-        });
-    }
-
-    #[test_case(Answer::Status(STATUS_QUEUED), Ok(STATUS_QUEUED); "queued")]
-    #[test_case(Answer::Status(STATUS_HELD), Ok(STATUS_HELD); "held")]
-    #[test_case(Answer::Mismatched, Ok(STATUS_UNKNOWN); "unknown")]
-    #[test_case(Answer::Status(STATUS_REFUSED), Err(SendFailureKind::Refused); "refused")]
-    #[test_case(Answer::Status(STATUS_RATE_LIMITED), Err(SendFailureKind::RateLimited); "rate_limited")]
-    fn automation_sends_report_what_the_recipient_answered(
-        given: Answer,
-        expected: Result<&str, SendFailureKind>,
-    ) {
-        smol::block_on(async {
-            let directory = directory();
-            let (sender, _endpoint, listener, target) = fake_recipient(&directory);
-            let origin = SendOrigin::Automation(AUTOMATION.into());
-            let (sent, ()) = future::zip(
-                sender.send_from(&origin, &target, TEXT, None, REQUEST_ID),
-                answer(&listener, given),
-            )
-            .await;
-            assert_eq!(
-                sent.map(|receipt| receipt.status)
-                    .map_err(|failure| failure.kind),
-                expected.map(str::to_owned)
-            );
         });
     }
 }
