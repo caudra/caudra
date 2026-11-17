@@ -1,8 +1,12 @@
 import { createContext } from "react"
 
+import type { ListedSession } from "@/sessions/api"
+
 /** The rows picked to change together. */
 export interface Selection {
   selected: ReadonlySet<string>
+  /** The rows picked, in the order the list shows them. */
+  chosen: ListedSession[]
   /** Adds or drops `id`, or with `range` adds every row from the last pick to it. */
   pick: (id: string, range: boolean) => void
   clear: () => void

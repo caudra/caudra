@@ -157,6 +157,9 @@ export interface ChatState {
   /** Closes a session the page shows and stops showing it, so another
    * program may open it. */
   release: (sessionId: string) => Promise<void>
+  /** Deletes `session` from its server's store and stops showing it. A session the
+   * server runs stops first, which takes this page attached to it. */
+  deleteSession: (session: ListedSession) => Promise<void>
   /** Asks the terminal holding a session it is not serving here to let
    * go of it as `when` says, then loads it here. Throws what the server
    * said when the terminal keeps it. */
@@ -372,6 +375,16 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       openInBackground: (listed) => dispatch({ type: "OpenedInBackground", listed }),
       reconnectNode: (node, instance) => dispatch({ type: "ClickedReconnectNode", target: { node, instance } }),
       release: (sessionId) => runtime.request((request) => ({ type: "ReleasedSession", request, sessionId })),
+      deleteSession: (session) => {
+        const target = get().sessions[session.id] === undefined
+          ? selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd })
+          : sessionTarget(get(), session.id)
+        return runtime.withChannel(target, async (through) => {
+          if (ready(session.id) === null && get().statuses[session.id]?.holder === "server") await explained(through.loadSession(session.id, session.cwd))
+          await explained(through.deleteSession(session.id))
+          dispatch({ type: "DeletedSession", sessionId: session.id })
+        })
+      },
       takeOver: async (sessionId, when) => {
         const sessions = runtime.api(sessionTarget(get(), sessionId))
         await sessions.takeOver(sessionId, when)

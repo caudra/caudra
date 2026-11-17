@@ -5,7 +5,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { UNSCRIPTED_REPLY } from "./model"
-import { closeTabList, tabsOf } from "./tabs"
+import { chooseTab, closeTabList, tabsOf } from "./tabs"
 import { startSession } from "./actions"
 
 const DEFAULT_LANES = ["Backlog", "Todo", "In progress", "Review", "Done"]
@@ -318,6 +318,24 @@ test("link a session and a commit to a card, follow the links both ways, and sta
     await page.getByRole("tree", { name: "Commit graph", exact: true }).getByRole("treeitem", { name: PINNED, exact: true }).hover()
     await expect(page.getByTestId("commit-cards").filter({ visible: true })).toContainText(FIRST)
   }
+
+  const phone = info.project.name === "phone"
+  const linkCount = (count: number) => card.getByRole("button", { name: `${FIRST} ${count} linked sessions`, exact: true })
+  await chooseTab(page, (scope) => scope.getByTestId("board-tab"))
+  await expect(linkCount(2)).toBeVisible()
+  if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+  const linkedRow = page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)
+  await linkedRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
+  await page.getByRole("menuitem", { name: "Delete…", exact: true }).click()
+  await page.getByTestId("confirm-delete-session").click()
+  await expect(linkedRow).toHaveCount(0)
+  if (phone) await page.keyboard.press("Escape")
+  await chooseTab(page, (scope) => scope.getByTestId("board-tab"))
+  await linkCount(1).click()
+  await expect(sessions.getByRole("button", { name: /^Open session / })).toHaveCount(1)
+  await expect(sessions).toContainText("Started from this card")
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
 
   for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await closeTab(page, tab)
   expect(errors).toEqual([])

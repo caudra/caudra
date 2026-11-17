@@ -4,7 +4,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
-import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELIVERY, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
+import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_DELIVERY, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
 import { activeTab, tabId } from "@/center/model"
 import {
   CLOSED_REFUSAL,
@@ -24,7 +24,7 @@ import { LINK_LOST_CLOSE } from "@/lib/link-end"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { instanceKey } from "@/nodes/routing"
-import { heldPath, sessionPath, takeOverPath } from "@/sessions/api"
+import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessions/api"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
 import { itemsOf } from "@/chat/reducer"
@@ -199,6 +199,7 @@ class ScriptedAgent {
       case "session/load":
         return { configOptions: [], _meta: this.loadedMeta }
       case SESSION_CLOSE:
+      case SESSION_DELETE:
         return {}
       case "session/list": {
         const page = Number(params.cursor ?? 0)
@@ -774,4 +775,22 @@ test("two TUI instances keep separate sockets, questions, and reconnect loads", 
   expect(first.loads().map(({ sessionId }) => sessionId)).toEqual([SESSION, SESSION])
   expect(second.loads().map(({ sessionId }) => sessionId)).toEqual([SECOND_SESSION])
   expect(store.getState().sessions[SECOND_SESSION]!.asks).toHaveLength(1)
+})
+
+test("deleting a session asks on its own channel, loads first only one the server runs that the page has not opened, and closes its chat", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await store.getState().newSession(DIR)
+  store.setState({
+    statuses: Object.fromEntries([OTHER_SESSION, HELD_SESSION].map((session, index) => [session, {
+      session, node: SELF_NODE, state: "idle", subagents: [], more: 0, holder: index === 0 ? "server" : null,
+    }])),
+  })
+
+  for (const id of [SESSION, OTHER_SESSION, HELD_SESSION]) await store.getState().deleteSession({ id, cwd: DIR, title: null, name: id } as ListedSession)
+
+  expect(agent.requests(SESSION_DELETE)).toEqual([{ sessionId: SESSION }, { sessionId: OTHER_SESSION }, { sessionId: HELD_SESSION }])
+  expect(agent.loads().map(({ sessionId }) => sessionId)).toEqual([OTHER_SESSION])
+  expect(agent.methods().filter((method) => method === "session/load" || method === SESSION_DELETE)).toEqual([SESSION_DELETE, "session/load", SESSION_DELETE, SESSION_DELETE])
+  expect(store.getState().sessions[SESSION]).toBeUndefined()
 })

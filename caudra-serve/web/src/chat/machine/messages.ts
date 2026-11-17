@@ -62,6 +62,7 @@ export type Intent =
   | { type: "PickedDirectory"; sessionId: string; cwd: string }
   | { type: "ClickedReconnectNode"; target: InstanceTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }
+  | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
   | { type: "OpenedChild"; sessionId: string; subagentId: string | null }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }

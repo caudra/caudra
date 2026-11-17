@@ -1,9 +1,12 @@
+import { cn } from "cn"
 import { DropdownMenu } from "radix-ui"
-import { lazy, Suspense, useState } from "react"
+import { lazy, Suspense, useContext, useState } from "react"
 
 import { useSessionWorktree } from "@/board/use-board"
 import { useSidebar } from "@/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
+import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "@/sessions/delete-sessions"
+import { SelectionContext } from "@/sessions/selection"
 import {
   actionFailed,
   ARCHIVE,
@@ -45,6 +48,10 @@ export default function SessionMenu({
   const { move, first, last } = usePinMove(session)
   const tree = useSessionWorktree(session)
   const [linking, setLinking] = useState(false)
+  const [deleting, setDeleting] = useState<ListedSession[] | null>(null)
+  const chosen = useContext(SelectionContext)?.chosen ?? []
+  const together = chosen.length > 1 && chosen.some((row) => row.id === session.id) ? chosen : [session]
+  const held = useAnyHeldInTerminal(together)
   const href = `/sessions/${encodeURIComponent(session.id)}`
   return (
     <>
@@ -111,6 +118,15 @@ export default function SessionMenu({
           >
             {session.archivedAt == null ? ARCHIVE : "Unarchive"}
           </DropdownMenu.Item>
+          <DropdownMenu.Item
+            className={cn(MENU_ITEM, "gap-3 text-destructive")}
+            disabled={blocked || held}
+            onSelect={() => setDeleting(together)}
+            data-testid="delete-session"
+          >
+            {deleteItemLabel(together.length)}
+            {held && <span className="ml-auto text-xs text-muted-foreground">{HELD_IN_TERMINAL}</span>}
+          </DropdownMenu.Item>
           {tree && (
             <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
               Link to card…
@@ -147,6 +163,7 @@ export default function SessionMenu({
           </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
+      {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
       {linking && tree && <Suspense fallback={null}><SessionCardPicker tree={tree} session={session.id} close={() => setLinking(false)} /></Suspense>}
     </>
   )

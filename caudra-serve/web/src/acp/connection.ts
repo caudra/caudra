@@ -41,6 +41,7 @@ import {
   REQUEST_REFUSED,
   SESSION_CLOSE,
   SESSION_CLOSED,
+  SESSION_DELETE,
   SESSION_DELIVERY,
   SESSION_UNSHOWN,
   STEER_DELIVERY,
@@ -219,6 +220,8 @@ export interface AcpChannel {
   cancel: (sessionId: string) => Promise<void>
   /** Closes a session for every client, which lets go of its lease. */
   closeSession: (sessionId: string) => Promise<unknown>
+  /** Stops a session this channel runs, then deletes it from the server's store. */
+  deleteSession: (sessionId: string) => Promise<unknown>
   setConfigOption: (
     sessionId: string,
     configId: string,
@@ -490,6 +493,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       }),
     cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),
     closeSession: (sessionId) => agent.request(SESSION_CLOSE, { sessionId }),
+    deleteSession: (sessionId) => agent.request(SESSION_DELETE, { sessionId }),
     setConfigOption: (sessionId, configId, value) =>
       agent.request("session/set_config_option", { sessionId, configId, value }),
     closed: socket.closed,

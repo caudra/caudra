@@ -1,3 +1,4 @@
+import { toast } from "sonner"
 import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
@@ -46,6 +47,10 @@ export function sessionsArchived(count: number): string {
   return count === 1 ? "1 session archived" : `${count} sessions archived`
 }
 
+export function sessionsDeleted(count: number): string {
+  return count === 1 ? "1 session deleted" : `${count} sessions deleted`
+}
+
 export const SESSIONS_SETTLE_MS = 250
 
 export interface SessionsDeps {
@@ -75,6 +80,9 @@ export interface SessionsState {
   changeSession: (row: ListedSession, patch: SessionPatch, label: string) => Promise<void>
   /** Archives `rows` as one change, which one Undo restores. */
   archiveSessions: (rows: ListedSession[]) => Promise<void>
+  /** Deletes `rows` one after another, stopping at the first the server
+   * refuses, and drops each from every list once it is gone. No Undo. */
+  deleteSessions: (rows: ListedSession[]) => Promise<void>
   reorderPin: (id: string, before: string | null) => Promise<void>
   sessionRenamed: (id: string, title: string) => void
   /** The session whose rename dialog is open, which its chat tab's menus and its Session menu open. */
@@ -235,6 +243,20 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           : null,
       })
       set({ known: { ...get().known, [row.id]: updated } })
+    }
+    /** Drops the deleted session `id` from every list, before the next one
+     * the server sends leaves it out. */
+    function forgetRow(id: string) {
+      const { listed, archived, search, known } = get()
+      const others = (rows: ListedSession[] | null) => rows?.filter((row) => row.id !== id) ?? null
+      const { [id]: _deleted, ...kept } = known
+      answered = ++listing
+      showList({
+        listed: others(listed),
+        archived: others(archived),
+        search: search && { ...search, matches: search.matches?.filter((match) => match.id !== id) ?? null },
+      })
+      set({ known: kept })
     }
     function current(row: ListedSession): ListedSession {
       return (
@@ -462,6 +484,20 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
                   for (const row of archived) await apply(current(row), { archived: false })
                 })
               )
+          }
+        }),
+      deleteSessions: (rows) =>
+        serialize(async () => {
+          let deleted = 0
+          try {
+            for (const row of rows) {
+              await get().deleteSession(row)
+              get().forgetCardLink(row.id)
+              forgetRow(row.id)
+              deleted++
+            }
+          } finally {
+            if (deleted > 0) toast.success(sessionsDeleted(deleted))
           }
         }),
       reorderPin: (id, beforeId) =>

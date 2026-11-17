@@ -32,6 +32,12 @@ function heldWhileNotLive(state: AppState, id: string): boolean {
   return !state.statusLive && Object.hasOwn(state.held, id)
 }
 
+/** Whether a terminal has `id` open, which keeps it from this page's close or delete. */
+export function heldInTerminal(state: AppState, id: string): boolean {
+  const status = statusOf(state.statuses, id)
+  return status === undefined ? heldWhileNotLive(state, id) : status.state === null || status.holder === "terminal"
+}
+
 function Machine({ node }: { node: NodeId }) {
   const label = useApp((state) => nodeLabel(state, node))
   return (
@@ -51,8 +57,8 @@ function Machine({ node }: { node: NodeId }) {
 export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
   const status = useSessionStatus(id)
   const held = useApp((state) => heldWhileNotLive(state, id))
+  const terminal = useApp((state) => heldInTerminal(state, id))
   const machine = status?.held_by?.node ?? (node === SELF_NODE ? null : node)
-  const terminal = status === undefined ? held : status.state === null || status.holder === "terminal"
   const offline = status?.offline === true
   if (!offline && !terminal && machine === null) {
     return null

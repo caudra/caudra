@@ -4,6 +4,7 @@ import { Refused } from "@/lib/api"
 import { createUndoHistory, undoHistory } from "@/lib/undo"
 import { RENAME_CLOSED, renameSession, RENAME_FEATURE, sessionFeatures } from "@/sessions/rename"
 import { createAppStore } from "@/store"
+import type { ListedSession } from "@/sessions/api"
 import type { SessionChange } from "@/sessions/meta"
 import { pinOrder } from "@/sessions/organization"
 
@@ -115,6 +116,40 @@ test("archive disappears only after success and Undo restores persisted placemen
   expect(store.getState().listed).toEqual([ROW])
   expect(store.getState().archived).toEqual([])
   expect(changes).toEqual([{ archived: true }, { archived: false }])
+})
+
+test("delete drops each deleted row everywhere and stops at the first refusal", async () => {
+  const store = createAppStore({
+    fetch: (() => new Promise(() => undefined)) as unknown as typeof fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: queueMicrotask,
+    newPromptId: () => "prompt",
+    setTimeout: () => () => undefined,
+  })
+  const archived = { ...ROW, id: "two", archivedAt: 5 }
+  const refused = { ...ROW, id: "three" }
+  const kept = { ...ROW, id: "four" }
+  const deleteSession = mock(async (row: ListedSession) => {
+    if (row.id === refused.id) throw new Error(REFUSED)
+  })
+  const forgetCardLink = mock((_session: string) => undefined)
+  store.setState({
+    listed: [ROW, refused, kept],
+    archived: [archived],
+    known: { [ROW.id]: ROW, [archived.id]: archived, [refused.id]: refused },
+    deleteSession,
+    forgetCardLink,
+  })
+
+  await expect(store.getState().deleteSessions([ROW, archived, refused, kept])).rejects.toThrow(REFUSED)
+
+  expect(deleteSession.mock.calls.map(([row]) => row.id)).toEqual([ROW.id, archived.id, refused.id])
+  expect(forgetCardLink.mock.calls.map(([session]) => session)).toEqual([ROW.id, archived.id])
+  expect(store.getState().listed).toEqual([refused, kept])
+  expect(store.getState().archived).toEqual([])
+  expect(Object.keys(store.getState().known)).toEqual([refused.id])
 })
 
 test.each([true, false])(

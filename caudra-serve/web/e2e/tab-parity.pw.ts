@@ -40,6 +40,7 @@ const STOP_NOTE = "Hold the deploy until the freeze ends."
 /** Just over the sidebar panel's smallest width, which it keeps open. */
 const NARROW_SIDEBAR_PX = 190
 const LAYOUT_SLACK_PX = 0.5
+const HELD_IN_TERMINAL = "Open in a terminal"
 
 /** `text` as a terminal draws it, where moving the cursor stands in for spaces. */
 const drawn = (text: string) => text.replace(/\s/g, "")
@@ -277,6 +278,12 @@ test("a note written on a TUI tab's question reaches the agent with the answer",
       const overflow = await holderOverflow(page)
       expect(overflow.text).toBeLessThanOrEqual(LAYOUT_SLACK_PX)
       expect(overflow.box).toBeLessThanOrEqual(LAYOUT_SLACK_PX)
+      const heldRow = page.getByTestId("session-row").filter({ has: page.locator('[data-holder="terminal"]') }).first()
+      await heldRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
+      const deleteItem = page.getByRole("menuitem", { name: /^Delete…/ })
+      await expect(deleteItem).toHaveAttribute("aria-disabled", "true")
+      await expect(deleteItem).toContainText(HELD_IN_TERMINAL)
+      await page.keyboard.press("Escape")
     }
   } finally {
     await tui.stop()
