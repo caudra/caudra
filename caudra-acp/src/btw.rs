@@ -31,6 +31,10 @@ pub(crate) const SEND_A_PROMPT_FIRST: &str =
 pub(crate) const NO_ASIDES: &str = "this session cannot answer side questions";
 pub(crate) const EMPTY_QUESTION: &str = "the side question is empty";
 pub(crate) const QUESTION_TOO_LARGE: &str = "the side question is over 64 KiB";
+pub(crate) const CONTEXT_TOO_LARGE: &str = "the side question's form context is over 64 KiB";
+pub(crate) const CONTEXT_EMPTY: &str = "the side question's form context is empty";
+pub(crate) const CLARIFY_UNSUPPORTED: &str =
+    "this session does not take side questions about a question form";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +46,15 @@ struct Ask {
     task_id: Option<String>,
     #[serde(default)]
     new_thread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clarify: Option<Clarify>,
+}
+
+/// The question form waiting on an answer that a side question is about, as the client shows
+/// it.
+#[derive(Deserialize, Serialize)]
+struct Clarify {
+    context: String,
 }
 
 #[derive(Serialize)]
@@ -97,23 +110,33 @@ struct Started<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct Btw(Arc<Mutex<Option<u64>>>);
 
-/// What an ACP client asks: a question or a new thread, never a clarification of a question
-/// form, which only a native controller asks.
-fn asked(question: String, new_thread: bool) -> AsidePrompt {
-    match new_thread {
-        true => AsidePrompt::NewThread(question.into()),
-        false => AsidePrompt::Question(question.into()),
+/// What an ACP client asks: a question, a new thread, or a question about the form `clarify`
+/// names, asked in the thread of its own a clarification keeps.
+fn asked(question: String, new_thread: bool, clarify: Option<Clarify>) -> AsidePrompt {
+    match (clarify, new_thread) {
+        (Some(Clarify { context }), _) => AsidePrompt::Clarify {
+            ask: question.into(),
+            context,
+        },
+        (None, true) => AsidePrompt::NewThread(question.into()),
+        (None, false) => AsidePrompt::Question(question.into()),
     }
 }
 
-fn validated(question: &str) -> Result<(), AcpError> {
-    if question.trim().is_empty() {
+fn validated(ask: &Ask) -> Result<(), AcpError> {
+    if ask.question.trim().is_empty() {
         return Err(invalid_params(EMPTY_QUESTION));
     }
-    if question.len() > MAX_QUESTION_BYTES {
+    if ask.question.len() > MAX_QUESTION_BYTES {
         return Err(invalid_params(QUESTION_TOO_LARGE));
     }
-    Ok(())
+    match ask.clarify.as_ref().map(|clarify| clarify.context.as_str()) {
+        Some(context) if context.trim().is_empty() => Err(invalid_params(CONTEXT_EMPTY)),
+        Some(context) if context.len() > MAX_QUESTION_BYTES => {
+            Err(invalid_params(CONTEXT_TOO_LARGE))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A notification's params for `aside_id`: `body`'s fields beside the ids.
@@ -164,15 +187,19 @@ impl Server {
     /// and tells every attached client of the run on the session's stream.
     pub(crate) fn ask_btw(&self, caller: Caller, raw: &Value) {
         let prepared = parse_params::<Ask>(raw).and_then(|ask| {
-            validated(&ask.question)?;
-            Ok((self.attached(&ask.session_id, caller.connection)?, ask))
+            validated(&ask)?;
+            let state = self.attached(&ask.session_id, caller.connection)?;
+            if ask.clarify.is_some() && !state.asks_natively() {
+                return Err(invalid_params(CLARIFY_UNSUPPORTED));
+            }
+            Ok((state, ask))
         });
         let (state, ask) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return self.respond(caller, Err(error)),
         };
         let controller = state.outbound.controller(caller.connection);
-        let prompt = asked(ask.question, ask.new_thread);
+        let prompt = asked(ask.question, ask.new_thread, ask.clarify);
         let starting = state.owner.command(|reply| {
             SessionCommand::Aside(AsideRequest::Start {
                 task_id: ask.task_id,
@@ -241,7 +268,7 @@ mod tests {
     use crate::session::EventPump;
     use crate::test_support::{PROMPT_ID, TestServer, chat_fixture, no_server, settled};
 
-    const SID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
+    const SID: &str = "ses_0vkjvr2phecyyz4a0pmkzqbyq8";
     const QUESTION: &str = "what does the retry loop back off to?";
     const ANSWER: &str = "Thirty seconds, doubling from one.";
     const TOOL_CALL_ID: &str = "toolu_01";
@@ -252,8 +279,9 @@ mod tests {
     const RUN_ID: u64 = 17;
     const THREAD_ID: u64 = 3;
     const ASKER: &str = "Firefox on macOS";
-    const CONTROLLER_ID: &str = "CDcHjQuzqZTiHXXc2Xiib";
+    const CONTROLLER_ID: &str = "ctl_01j3st3cp3fn78z6gb3gpkwktg";
     const BTW_FRAME: &str = "a side question notification";
+    const FORM: &str = "About: 1/1 · Region\nWhich region?\n(single answer)\n- eu\n- us";
 
     fn running(summary: Option<&str>) -> AsideDelta {
         AsideDelta::Tool {
@@ -362,9 +390,7 @@ mod tests {
         }));
     }
 
-    fn ask(params: Value) -> Value {
-        let mut test = TestServer::with_session();
-        let mut params = params;
+    fn ask_in(mut test: TestServer, mut params: Value) -> Value {
         params["sessionId"] = json!(test.sid);
         test.server.handle_message(json!({
             "jsonrpc": "2.0", "id": PROMPT_ID, "method": BTW_ASK, "params": params,
@@ -372,27 +398,59 @@ mod tests {
         test.awaited_message()
     }
 
+    fn ask(params: Value) -> Value {
+        ask_in(TestServer::with_session(), params)
+    }
+
     #[test_case(json!({"question": "  \n"}), EMPTY_QUESTION ; "empty")]
     #[test_case(json!({"question": "x".repeat(MAX_QUESTION_BYTES + 1)}), QUESTION_TOO_LARGE ; "too_large")]
+    #[test_case(json!({"question": QUESTION, "clarify": {"context": "x".repeat(MAX_QUESTION_BYTES + 1)}}), CONTEXT_TOO_LARGE ; "form_too_large")]
+    #[test_case(json!({"question": QUESTION, "clarify": {"context": " \n"}}), CONTEXT_EMPTY ; "empty_form")]
     fn a_question_the_server_cannot_put_is_refused(params: Value, reason: &str) {
         assert_eq!(ask(params)["error"]["data"], json!(reason));
     }
 
-    /// An ACP client asks as before R-V1AMEND: a form it names never makes its question a
-    /// clarification, which only a native controller asks.
-    #[test_case(false ; "question")]
-    #[test_case(true ; "new_thread")]
-    fn an_acp_question_never_clarifies(new_thread: bool) {
-        let ask: Ask = serde_json::from_value(json!({
-            "sessionId": SID, "question": QUESTION, "newThread": new_thread,
-            "context": "the question form", "kind": "clarify",
-        }))
-        .unwrap();
-        let prompt = asked(ask.question, ask.new_thread);
-        assert!(match new_thread {
-            true => matches!(prompt, AsidePrompt::NewThread(_)),
-            false => matches!(prompt, AsidePrompt::Question(_)),
-        });
+    /// Only a session that asks its questions as `_caudra/question` takes a side question about
+    /// one of its forms; the other goes on to the owner, which here keeps no side conversation.
+    #[test_case(false, CLARIFY_UNSUPPORTED ; "a_session_asking_through_client_forms")]
+    #[test_case(true, NO_ASIDES ; "a_session_whose_client_answers_native_questions")]
+    fn a_side_question_about_a_form_needs_a_session_that_asks_natively(
+        native_questions: bool,
+        refusal: &str,
+    ) {
+        let mut test = TestServer::with_session();
+        test.session_mut().native_questions = native_questions;
+        let error = &ask_in(
+            test,
+            json!({"question": QUESTION, "clarify": {"context": FORM}}),
+        )["error"];
+        assert!(
+            [&error["message"], &error["data"]].contains(&&json!(refusal)),
+            "{error}"
+        );
+    }
+
+    /// Only `clarify` makes a question a clarification, whatever else it names; the form it
+    /// names keeps it in the clarification's thread even when it asks for a new one.
+    #[test_case(json!({}), None ; "question")]
+    #[test_case(json!({"newThread": true}), None ; "new_thread")]
+    #[test_case(json!({"context": FORM, "kind": "clarify"}), None ; "stray_form_fields")]
+    #[test_case(json!({"clarify": {"context": FORM}}), Some(FORM) ; "clarification")]
+    #[test_case(json!({"clarify": {"context": FORM}, "newThread": true}), Some(FORM) ; "clarification_over_new_thread")]
+    fn an_acp_question_clarifies_only_the_form_it_names(extra: Value, clarifies: Option<&str>) {
+        let mut params = json!({"sessionId": SID, "question": QUESTION});
+        extend(&mut params, &extra);
+        let ask: Ask = serde_json::from_value(params).unwrap();
+        let new_thread = ask.new_thread;
+        match (asked(ask.question, new_thread, ask.clarify), clarifies) {
+            (AsidePrompt::Clarify { ask, context }, Some(form)) => {
+                assert_eq!(context, form);
+                assert_eq!(ask.question.text, QUESTION);
+            }
+            (AsidePrompt::NewThread(_), None) => assert!(new_thread),
+            (AsidePrompt::Question(_), None) => assert!(!new_thread),
+            (_, clarifies) => panic!("the wrong kind of side question for {clarifies:?}"),
+        }
     }
 
     #[test]
@@ -431,6 +489,16 @@ mod tests {
             question: QUESTION.into(),
             task_id: None,
             new_thread: false,
+            clarify: None,
+        };
+        let clarify = Ask {
+            session_id: sid.clone(),
+            question: QUESTION.into(),
+            task_id: None,
+            new_thread: false,
+            clarify: Some(Clarify {
+                context: FORM.into(),
+            }),
         };
         let updates = [
             AsideDelta::Thinking {
@@ -491,6 +559,7 @@ mod tests {
         });
 
         chat_fixture("btw-ask", &serde_json::to_value(ask).unwrap());
+        chat_fixture("btw-clarify", &serde_json::to_value(clarify).unwrap());
         chat_fixture(
             "btw-asked",
             &serde_json::to_value(Asked::run(RUN_ID)).unwrap(),

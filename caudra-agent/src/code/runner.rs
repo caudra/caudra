@@ -15,7 +15,7 @@ use std::{
 
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use serde_json::{Map, Value};
 
 use crate::cancel::CancelToken;
@@ -118,7 +118,7 @@ pub trait ScriptHost: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct RunRecord {
     pub state_dir: StateDir,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub tool_use_id: String,
     /// The `code` calls of this agent's conversation, this run's among them: a run starts from
     /// the store of the newest finished one, so a rewound conversation drops later stores.

@@ -25,5 +25,5 @@ export function toggleSetting(key: string, { on, off, fallback }: Stored): () =>
     }
     for (const listener of listeners) listener()
   }
-  return () => [useSyncExternalStore(subscribe, read), set]
+  return () => [useSyncExternalStore(subscribe, read, read), set]
 }

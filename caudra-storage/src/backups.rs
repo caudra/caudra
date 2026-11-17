@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
-use crate::id::CaudraId;
+use crate::id::OperationId;
 use crate::projects::project_id;
 use crate::sessions::SESSIONS_DB_FILE;
 use crate::{StateClass, StateDir, StorageError, sync_parent_dir_durable};
@@ -53,7 +53,7 @@ pub(crate) fn database_migration_backup(
 pub(crate) fn permission_review_backup(state_dir: &StateDir) -> Result<PathBuf, StorageError> {
     Ok(backups_dir(state_dir)?.join(format!(
         "{SESSIONS_DB_FILE}.permission-review-{}.{BACKUP_EXTENSION}",
-        CaudraId::generate()
+        OperationId::generate()
     )))
 }
 

@@ -156,7 +156,7 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{ItemId, SessionId};
     use test_case::test_case;
 
     use super::*;
@@ -172,9 +172,9 @@ mod tests {
     fn item(kind: HistoryKind, at_ms: u64, text: &str) -> TimelineItem {
         TimelineItem {
             reference: HistoryRef {
-                session: CaudraId::generate(),
+                session: SessionId::generate(),
                 stream: HistoryStream::Main,
-                item: CaudraId::generate(),
+                item: ItemId::generate(),
             },
             session_title: TITLE.to_owned(),
             at_ms,

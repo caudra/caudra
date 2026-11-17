@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-pub use caudra_storage::id::CaudraId;
+pub use caudra_storage::id::{ItemId, MessageId};
 use caudra_storage::sessions::TitleSource;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
@@ -15,22 +15,22 @@ use crate::types::{
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryItem {
-    pub id: CaudraId,
+    pub id: ItemId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<CaudraId>,
+    pub parent_id: Option<ItemId>,
     /// The last item a compaction summary replaced. Compaction starts a new
     /// chain, because the model is meant to see the summary instead of the
     /// turns behind it, so this is the only record that those turns led here.
     /// The transcript crosses it; the request never does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<CaudraId>,
+    pub supersedes: Option<ItemId>,
     /// The item a compaction copied this one from. A copy is new, but what it
     /// says happened when its original did, and a file revert chosen at it
     /// has to reach the changes made since then. A copy whose original could
     /// not be matched points at itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stands_for: Option<CaudraId>,
-    pub group_id: CaudraId,
+    pub stands_for: Option<ItemId>,
+    pub group_id: MessageId,
     #[serde(flatten)]
     pub kind: HistoryItemKind,
 }
@@ -38,7 +38,7 @@ pub struct HistoryItem {
 impl HistoryItem {
     /// When this item happened, which the changes made after it are measured
     /// from, or `None` for a copy whose original is unknown.
-    pub fn happened_at(&self) -> Option<CaudraId> {
+    pub fn happened_at(&self) -> Option<ItemId> {
         match self.stands_for {
             Some(original) if original == self.id => None,
             original => Some(original.unwrap_or(self.id)),
@@ -65,7 +65,7 @@ impl TitleSource for HistoryItem {
         }
     }
 
-    fn turn(&self) -> Option<CaudraId> {
+    fn turn(&self) -> Option<MessageId> {
         Some(self.group_id)
     }
 }
@@ -181,37 +181,34 @@ pub enum AssistantTextState {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HistoryProjectionError {
     #[error("duplicate history item id {id}")]
-    DuplicateItemId { id: CaudraId },
+    DuplicateItemId { id: ItemId },
     #[error(
         "history item {item_id} has parent {actual_parent_id:?}, expected {expected_parent_id}"
     )]
     InvalidParentLink {
-        item_id: CaudraId,
-        expected_parent_id: CaudraId,
-        actual_parent_id: Option<CaudraId>,
+        item_id: ItemId,
+        expected_parent_id: ItemId,
+        actual_parent_id: Option<ItemId>,
     },
     #[error("history group {group_id} is not contiguous")]
-    NoncontiguousGroup { group_id: CaudraId },
+    NoncontiguousGroup { group_id: MessageId },
     #[error("history group {group_id} mixes user and assistant items")]
-    MixedGroupKinds { group_id: CaudraId },
+    MixedGroupKinds { group_id: MessageId },
     #[error("tool result {item_id} references orphan call {call_id:?}")]
-    OrphanToolResult { item_id: CaudraId, call_id: String },
+    OrphanToolResult { item_id: ItemId, call_id: String },
     #[error("tool call {item_id} duplicates call ID {call_id:?} in its parallel batch")]
-    DuplicateToolCall { item_id: CaudraId, call_id: String },
+    DuplicateToolCall { item_id: ItemId, call_id: String },
     #[error("tool-call group {call_group_id} is missing an immediate result for call {call_id:?}")]
     MissingToolResult {
-        call_group_id: CaudraId,
+        call_group_id: MessageId,
         call_id: String,
     },
     #[error("history head {head_id} does not exist")]
-    MissingHead { head_id: CaudraId },
+    MissingHead { head_id: ItemId },
     #[error("history item {item_id} references missing parent {parent_id}")]
-    MissingParent {
-        item_id: CaudraId,
-        parent_id: CaudraId,
-    },
+    MissingParent { item_id: ItemId, parent_id: ItemId },
     #[error("history contains a parent cycle at item {item_id}")]
-    ParentCycle { item_id: CaudraId },
+    ParentCycle { item_id: ItemId },
 }
 
 impl HistoryProjectionError {
@@ -242,16 +239,16 @@ impl HistoryItemKind {
 
 /// Expands one provider-facing message into parent-linked atomic items sharing
 /// a newly generated group id.
-pub fn expand_message(message: &Message, parent_id: Option<CaudraId>) -> Vec<HistoryItem> {
-    expand_message_in(message, parent_id, CaudraId::generate())
+pub fn expand_message(message: &Message, parent_id: Option<ItemId>) -> Vec<HistoryItem> {
+    expand_message_in(message, parent_id, MessageId::generate())
 }
 
 /// [`expand_message`] into `group_id`, for a message whose id was announced
 /// before it was complete.
 pub fn expand_message_in(
     message: &Message,
-    parent_id: Option<CaudraId>,
-    group_id: CaudraId,
+    parent_id: Option<ItemId>,
+    group_id: MessageId,
 ) -> Vec<HistoryItem> {
     let kinds = match message.role {
         Role::User => expand_user_message(message),
@@ -262,7 +259,7 @@ pub fn expand_message_in(
     kinds
         .into_iter()
         .map(|kind| {
-            let id = CaudraId::generate();
+            let id = ItemId::generate();
             let item = HistoryItem {
                 id,
                 parent_id,
@@ -301,9 +298,9 @@ pub fn project_messages(items: &[HistoryItem]) -> Result<Vec<Message>, HistoryPr
 /// intentionally select the empty root and must not take that fallback.
 pub fn resolve_history_head(
     items: &[HistoryItem],
-    stored_head: Option<CaudraId>,
+    stored_head: Option<ItemId>,
     has_pending_revert: bool,
-) -> Option<CaudraId> {
+) -> Option<ItemId> {
     if stored_head.is_some() || has_pending_revert {
         stored_head
     } else {
@@ -314,7 +311,7 @@ pub fn resolve_history_head(
 /// Returns the root-to-head path selected from an all-node history graph.
 pub fn active_history_items(
     items: &[HistoryItem],
-    head: Option<CaudraId>,
+    head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(mut current) = head else {
@@ -350,7 +347,7 @@ pub fn active_history_items(
 /// one; it is only ever read.
 pub fn transcript_history_items(
     items: &[HistoryItem],
-    head: Option<CaudraId>,
+    head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(head) = head else {
@@ -398,10 +395,10 @@ pub fn transcript_history_items(
 /// border, never what a request carries.
 fn superseded_by(
     items: &[HistoryItem],
-    index: &HashMap<CaudraId, usize>,
+    index: &HashMap<ItemId, usize>,
     segment: &[HistoryItem],
-    visited: &HashSet<CaudraId>,
-) -> Option<(CaudraId, bool)> {
+    visited: &HashSet<ItemId>,
+) -> Option<(ItemId, bool)> {
     let root = segment.first().filter(|root| root.parent_id.is_none())?;
     if let Some(id) = root.supersedes.filter(|id| index.contains_key(id)) {
         return Some((id, false));
@@ -492,7 +489,7 @@ pub fn merge_history_items(
 
 fn validate_history_graph(
     items: &[HistoryItem],
-) -> Result<HashMap<CaudraId, usize>, HistoryProjectionError> {
+) -> Result<HashMap<ItemId, usize>, HistoryProjectionError> {
     let mut index = HashMap::with_capacity(items.len());
     for (position, item) in items.iter().enumerate() {
         if index.insert(item.id, position).is_some() {
@@ -899,7 +896,7 @@ fn validate_item_structure(items: &[HistoryItem]) -> Result<(), HistoryProjectio
 }
 
 fn validate_tool_order(items: &[HistoryItem]) -> Result<(), HistoryProjectionError> {
-    let mut pending_calls: Option<(CaudraId, Vec<&str>)> = None;
+    let mut pending_calls: Option<(MessageId, Vec<&str>)> = None;
     let mut start = 0;
 
     while start < items.len() {
@@ -1169,7 +1166,9 @@ fn project_group(items: &[HistoryItem]) -> Message {
 mod tests {
     use std::{slice::from_ref, sync::Arc};
 
-    use caudra_storage::{StateDir, sessions::Session, tool_outputs::ToolOutputStore};
+    use caudra_storage::{
+        StateDir, id::SessionId, sessions::Session, tool_outputs::ToolOutputStore,
+    };
     use serde_json::json;
 
     use super::*;
@@ -1830,7 +1829,7 @@ mod tests {
         let encoded = json!({"type": "user", "text": FIRST_TURN, "origin": origin});
         let kind: HistoryItemKind = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(serde_json::to_value(&kind).unwrap(), encoded);
-        let items = vec![item(kind, CaudraId::generate(), None)];
+        let items = vec![item(kind, MessageId::generate(), None)];
         let messages = project_messages(&items).unwrap();
         assert!(messages[0].steering.is_none());
         assert!(messages[0].task_event.is_none());
@@ -1848,9 +1847,9 @@ mod tests {
         items.extend(expand_message(message, parent_id));
     }
 
-    fn item(kind: HistoryItemKind, group_id: CaudraId, parent_id: Option<CaudraId>) -> HistoryItem {
+    fn item(kind: HistoryItemKind, group_id: MessageId, parent_id: Option<ItemId>) -> HistoryItem {
         HistoryItem {
-            id: CaudraId::generate(),
+            id: ItemId::generate(),
             parent_id,
             supersedes: None,
             stands_for: None,
@@ -1879,7 +1878,7 @@ mod tests {
 
     fn output_ref() -> ToolOutputRef {
         ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: STORED_OUTPUT.len(),
             line_count: STORED_OUTPUT.lines().count(),
         }
@@ -2401,11 +2400,11 @@ mod tests {
     #[test]
     fn a_legacy_padding_row_restores_without_its_marker_text() {
         let legacy = vec![HistoryItem {
-            id: CaudraId::generate(),
+            id: ItemId::generate(),
             parent_id: None,
             supersedes: None,
             stands_for: None,
-            group_id: CaudraId::generate(),
+            group_id: MessageId::generate(),
             kind: HistoryItemKind::AssistantText {
                 text: EMPTY_RESPONSE_MARKER.into(),
                 state: AssistantTextState::Padding,
@@ -2442,7 +2441,7 @@ mod tests {
         replaced: &[Message],
         preserved: &[Message],
         record_seam: bool,
-    ) -> (Vec<HistoryItem>, CaudraId) {
+    ) -> (Vec<HistoryItem>, ItemId) {
         let mut items = Vec::new();
         for message in replaced {
             append_message(&mut items, message);
@@ -2669,8 +2668,8 @@ mod tests {
 
     #[test]
     fn projection_preserves_atomic_states_and_orders_result_images_last() {
-        let assistant_group = CaudraId::generate();
-        let result_group = CaudraId::generate();
+        let assistant_group = MessageId::generate();
+        let result_group = MessageId::generate();
         let mut items = Vec::new();
         let reasoning = item(
             HistoryItemKind::Reasoning {
@@ -2791,7 +2790,7 @@ mod tests {
                 thought_signature: None,
                 source: None,
             },
-            CaudraId::generate(),
+            MessageId::generate(),
             None,
         );
         let result = item(
@@ -2804,7 +2803,7 @@ mod tests {
                 refused_calls: refused.to_vec(),
                 documents: Vec::new(),
             },
-            CaudraId::generate(),
+            MessageId::generate(),
             Some(call.id),
         );
         let stored = serde_json::to_value(&result.kind).unwrap();
@@ -2839,7 +2838,7 @@ mod tests {
                 thought_signature: None,
                 source: None,
             },
-            CaudraId::generate(),
+            MessageId::generate(),
             None,
         );
         let mut items = vec![call];
@@ -2876,8 +2875,8 @@ mod tests {
 
     #[test]
     fn projection_rejects_duplicate_item_ids() {
-        let first_group = CaudraId::generate();
-        let second_group = CaudraId::generate();
+        let first_group = MessageId::generate();
+        let second_group = MessageId::generate();
         let first = item(user_kind("one"), first_group, None);
         let mut duplicate = item(user_kind("two"), second_group, Some(first.id));
         duplicate.id = first.id;
@@ -2890,8 +2889,8 @@ mod tests {
 
     #[test]
     fn projection_rejects_noncontiguous_groups() {
-        let first_group = CaudraId::generate();
-        let second_group = CaudraId::generate();
+        let first_group = MessageId::generate();
+        let second_group = MessageId::generate();
         let first = item(user_kind("one"), first_group, None);
         let second = item(user_kind("two"), second_group, Some(first.id));
         let third = item(user_kind("three"), first_group, Some(second.id));
@@ -2905,7 +2904,7 @@ mod tests {
 
     #[test]
     fn projection_rejects_mixed_group_kinds() {
-        let group_id = CaudraId::generate();
+        let group_id = MessageId::generate();
         let user = item(user_kind("one"), group_id, None);
         let assistant = item(
             HistoryItemKind::AssistantText {
@@ -2939,7 +2938,7 @@ mod tests {
                 refused_calls: Vec::new(),
                 documents: Vec::new(),
             },
-            CaudraId::generate(),
+            MessageId::generate(),
             None,
         );
 
@@ -3079,8 +3078,8 @@ mod tests {
 
     #[test]
     fn projection_rejects_a_broken_parent_chain() {
-        let first = item(user_kind("one"), CaudraId::generate(), None);
-        let second = item(user_kind("two"), CaudraId::generate(), None);
+        let first = item(user_kind("one"), MessageId::generate(), None);
+        let second = item(user_kind("two"), MessageId::generate(), None);
 
         assert!(matches!(
             project_messages(&[first, second]),
@@ -3090,9 +3089,9 @@ mod tests {
 
     #[test]
     fn active_history_follows_parents_instead_of_storage_order() {
-        let root = item(user_kind("root"), CaudraId::generate(), None);
-        let abandoned = item(user_kind("abandoned"), CaudraId::generate(), Some(root.id));
-        let branch = item(user_kind("branch"), CaudraId::generate(), Some(root.id));
+        let root = item(user_kind("root"), MessageId::generate(), None);
+        let abandoned = item(user_kind("abandoned"), MessageId::generate(), Some(root.id));
+        let branch = item(user_kind("branch"), MessageId::generate(), Some(root.id));
         let items = vec![root.clone(), abandoned, branch.clone()];
 
         let active = active_history_items(&items, Some(branch.id)).unwrap();
@@ -3102,9 +3101,9 @@ mod tests {
 
     #[test]
     fn merge_retains_abandoned_nodes_and_appends_the_new_branch() {
-        let root = item(user_kind("root"), CaudraId::generate(), None);
-        let abandoned = item(user_kind("abandoned"), CaudraId::generate(), Some(root.id));
-        let branch = item(user_kind("branch"), CaudraId::generate(), Some(root.id));
+        let root = item(user_kind("root"), MessageId::generate(), None);
+        let abandoned = item(user_kind("abandoned"), MessageId::generate(), Some(root.id));
+        let branch = item(user_kind("branch"), MessageId::generate(), Some(root.id));
         let mut stored = vec![root.clone(), abandoned.clone()];
 
         merge_history_items(&mut stored, &[], &[root.clone(), branch.clone()]).unwrap();
@@ -3114,8 +3113,8 @@ mod tests {
 
     #[test]
     fn active_history_rejects_missing_heads_and_parents() {
-        let missing = CaudraId::generate();
-        let orphan = item(user_kind("orphan"), CaudraId::generate(), Some(missing));
+        let missing = ItemId::generate();
+        let orphan = item(user_kind("orphan"), MessageId::generate(), Some(missing));
 
         assert!(matches!(
             active_history_items(&[], Some(missing)),
@@ -3129,7 +3128,7 @@ mod tests {
 
     #[test]
     fn legacy_head_defaults_to_the_last_item_but_empty_revert_does_not() {
-        let root = item(user_kind("root"), CaudraId::generate(), None);
+        let root = item(user_kind("root"), MessageId::generate(), None);
 
         assert_eq!(
             resolve_history_head(std::slice::from_ref(&root), None, false),

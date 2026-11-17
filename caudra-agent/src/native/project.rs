@@ -22,7 +22,7 @@ use caudra_providers::{
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{Id, IdKind};
 use caudra_storage::sessions::{
     PendingConversationRevert, PermissionMode, StoredPeerControls, StoredSubagentTaskSpec,
     StoredTokenUsage, UnrecordedCall,
@@ -115,6 +115,20 @@ impl<V: Project> Project for BTreeMap<String, V> {
     }
 }
 
+impl<K: IdKind> Project for Id<K> {
+    type Wire = Self;
+
+    fn project(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: IdKind> FromWire for Id<K> {
+    fn from_wire(wire: Self) -> Result<Self, NativeError> {
+        Ok(wire)
+    }
+}
+
 macro_rules! carried {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -151,7 +165,6 @@ carried!(
 );
 
 carried!(
-    CaudraId,
     QueueItemId,
     TokenUsage,
     Billing,

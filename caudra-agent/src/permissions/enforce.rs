@@ -1655,7 +1655,7 @@ pub(super) mod tests {
     use caudra_otel::logs::EVENT_TOOL_DECISION;
     use caudra_providers::provider::Provider;
     use caudra_providers::{Billing, TokenUsage};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use futures_lite::future;
     use std::fmt::Debug;
     use std::sync::Mutex;
@@ -5011,7 +5011,7 @@ pub(super) mod tests {
             match self {
                 Self::Session => sender,
                 Self::Task => sender.with_task(TaskProvenance {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     task_id: TASK_ID.into(),
                     invocation_id: INVOCATION_ID.into(),
                 }),

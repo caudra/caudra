@@ -17,7 +17,7 @@ use caudra_storage::history_search::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryQuery, HistoryRef, HistoryScope, HistorySort,
     HistoryStream, NeighbourPreview, SessionHit, Snippet, WorkspaceIdentity,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
 use serde_json::{Map, Value, json};
 
@@ -312,7 +312,7 @@ impl HostModule for HistoryModule {
 
 /// What a call needs of the run that made it, taken when it is made.
 struct Caller {
-    session: Option<CaudraId>,
+    session: Option<SessionId>,
     here: Here,
     project_only: bool,
     judge: Option<Judge>,

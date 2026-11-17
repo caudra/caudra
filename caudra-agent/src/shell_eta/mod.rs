@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use async_lock::OnceCell;
 use caudra_storage::deferred::{self, DeferredRow};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
 use caudra_storage::shell_runs::reading::{Call, NUMBERS, Reading, read};
 use caudra_storage::shell_runs::{HostSnapshot, Prediction, RunOutcome, ShellRun, ShellRuns};
@@ -91,7 +91,7 @@ pub struct Forecast {
 
 struct Guess {
     reading: Reading,
-    session: Option<CaudraId>,
+    session: Option<SessionId>,
     host: Option<HostSnapshot>,
     prediction: Option<Prediction>,
     eta: Option<String>,
@@ -403,7 +403,7 @@ impl ShellEta {
     pub fn forecast(
         &self,
         call: &Call<'_>,
-        session: Option<CaudraId>,
+        session: Option<SessionId>,
         timeout: Option<Duration>,
         deadline: Deadline,
     ) -> Option<Forecast> {

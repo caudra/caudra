@@ -12,19 +12,43 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent, type RefObject } from "react"
+import {
+  createContext,
+  lazy,
+  Suspense,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type MouseEvent,
+  type RefObject,
+} from "react"
 import { toast } from "sonner"
 
 import { endDrag, startSessionDrag } from "@/center/dnd"
+import { modelsOf } from "@/chat/machine/selectors"
 import { Button } from "@/components/ui/button"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
+import type { ModelCatalog } from "@/composer/catalog"
 import { useTouchTargets } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { nodeOf } from "@/lib/node"
-import { placeLabel } from "@/projects/api"
-import { sessionLabel, type ListedSession } from "@/sessions/api"
-import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
+import { scrollerOf } from "@/lib/scroller"
+import { placeLabel, placeOf } from "@/projects/api"
+import { promptSnippet, sessionLabel, type ListedSession } from "@/sessions/api"
+import { RailCard } from "@/sessions/rail-card"
+import { RENAME_KEY } from "@/sessions/rename-form"
+import {
+  age,
+  ATTENTION_LABELS,
+  PLACE_HUES,
+  placeHue,
+  sessionAttention,
+  type Attention,
+} from "@/sessions/organization"
 import { SelectionContext } from "@/sessions/selection"
 import {
   SessionHolder,
@@ -35,17 +59,43 @@ import {
   useShells,
   useSubagents,
 } from "@/status/session-status"
-import { machineReachable, projectsOf, useApp } from "@/store"
+import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
+/** How long a pointer rests on a row before its card opens. */
+const ROW_CARD_DELAY_MS = 600
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
 const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
-export const RENAME_KEY = "F2"
 export const SESSION_LIST = '[data-testid="sessions"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
+
+/** Whether the rows a list shows work in more than one checkout, and use
+ * more than one model, so that marks telling them apart say something. */
+export interface RowHints {
+  places: boolean
+  models: boolean
+}
+export const RowHintsContext = createContext<RowHints>({ places: false, models: false })
+
+/** The checkout `session` works in, else its own directory. */
+export function placeRoot(state: AppState, session: ListedSession): string {
+  return placeOf(session.cwd, projectsOf(state, nodeOf(session)) ?? [])?.root ?? session.cwd
+}
+
+export function rowHints(state: AppState, rows: ListedSession[]): RowHints {
+  const places = new Set(rows.map((row) => `${nodeOf(row)}\n${placeRoot(state, row)}`))
+  const models = new Set(rows.flatMap((row) => (row.model ? [row.model] : [])))
+  return { places: places.size > 1, models: models.size > 1 }
+}
+
+/** What a row calls `model`: its name in `catalog`, else its id without the provider. */
+export function modelShortName(model: string, catalog: ModelCatalog | null): string {
+  return catalog?.models.find((entry) => entry.id === model)?.name ?? model.slice(model.lastIndexOf("/") + 1)
+}
+
 export function actionFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not change the session")
 }
@@ -181,10 +231,18 @@ function RowCount({
   )
 }
 
-/** Scrolls `element` into view, as little as it takes, once it shows the open session. */
+/** Scrolls the list holding `element` as little as it takes to show it, once it shows the open
+ * session. Only that list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
 export function useRevealedWhileActive(element: RefObject<HTMLElement | null>, active: boolean) {
   useEffect(() => {
-    if (active) element.current?.scrollIntoView({ block: "nearest" })
+    const row = element.current
+    if (!active || !row) return
+    const list = scrollerOf(row)
+    if (!list) return
+    const shown = list.getBoundingClientRect()
+    const box = row.getBoundingClientRect()
+    if (box.top < shown.top) list.scrollTop -= shown.top - box.top
+    else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
   }, [active, element])
 }
 
@@ -231,12 +289,27 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
+  const [card, setCard] = useState(false)
+  const dismissed = useRef(false)
+  const dismissCard = () => {
+    dismissed.current = true
+    setCard(false)
+  }
   const showMenu = () => {
+    dismissCard()
     setActivated(true)
     setMenu(true)
   }
   const press = useLongPress(showMenu)
   const title = useSessionLabel(session)
+  const snippet = promptSnippet(session, title)
+  const hints = useContext(RowHintsContext)
+  const hue = useApp((state) => (hints.places ? placeHue(nodeOf(session), placeRoot(state, session)) : null))
+  const model = useApp((state) =>
+    hints.models && session.model
+      ? modelShortName(session.model, modelsOf(state, nodeOf(session), session.instance))
+      : null
+  )
   const word = stopping
     ? STOPPING
     : pill
@@ -248,10 +321,14 @@ export function SessionRow({ session }: { session: ListedSession }) {
       size="lg"
       isActive={active}
       draggable={!touch && !renaming}
-      onDragStart={(event) => startSessionDrag(event.dataTransfer, session)}
+      onDragStart={(event) => {
+        dismissCard()
+        startSessionDrag(event.dataTransfer, session)
+      }}
       onDragEnd={endDrag}
       {...middleClickOpens(open, session)}
       onClick={(event) => {
+        dismissCard()
         if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
           selection.pick(session.id, event.shiftKey)
           return
@@ -264,6 +341,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         if (event.key === RENAME_KEY) {
           event.preventDefault()
+          dismissCard()
           setRenaming(true)
         } else if (event.key === ARCHIVE_KEY && archive !== null) {
           event.preventDefault()
@@ -276,8 +354,16 @@ export function SessionRow({ session }: { session: ListedSession }) {
       data-session-id={session.id}
       data-held={held}
       data-selected={selection?.selected.has(session.id) || undefined}
-      className="h-auto min-w-0 flex-1 scroll-mt-8 py-1.5 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
+      className="relative h-auto min-w-0 flex-1 scroll-mt-8 py-1.5 pointer-coarse:scroll-mt-14 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
     >
+      {hue !== null && (
+        <span
+          aria-hidden
+          className={cn("absolute inset-y-2 left-0.5 w-[3px] rounded-full", PLACE_HUES[hue])}
+          data-testid="session-marker"
+          data-hue={hue}
+        />
+      )}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
           <Glyph pill={pill} pinned={session.pinned === true} />
@@ -303,6 +389,11 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </span>
           )}
         </span>
+        {snippet && (
+          <span className="truncate pl-6 text-xs font-normal text-muted-foreground" data-testid="session-snippet">
+            {snippet}
+          </span>
+        )}
         <span className="flex min-w-0 items-center gap-1.5 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
           {place !== scope && (
             <span className="truncate" data-testid="session-place">
@@ -316,9 +407,36 @@ export function SessionRow({ session }: { session: ListedSession }) {
               <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
             </>
           )}
+          {model && (
+            <span className="ml-auto shrink-0 rounded-sm border px-1 leading-4" data-testid="session-model">
+              {model}
+            </span>
+          )}
         </span>
       </span>
     </SidebarMenuButton>
+  )
+  const row = touch ? (
+    content
+  ) : (
+    <HoverCard
+      open={card}
+      onOpenChange={(next) => setCard(next && !dismissed.current)}
+      openDelay={ROW_CARD_DELAY_MS}
+      closeDelay={0}
+    >
+      <HoverCardTrigger
+        asChild
+        onPointerLeave={() => {
+          dismissed.current = false
+        }}
+      >
+        {content}
+      </HoverCardTrigger>
+      <HoverCardContent side="right" align="start" className="w-72 data-closed:animate-none">
+        <RailCard session={session} pill={pill} />
+      </HoverCardContent>
+    </HoverCard>
   )
   const plain = (
     <SidebarMenuItem
@@ -330,7 +448,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       }}
     >
       <div className="flex min-w-0 items-center">
-        {content}
+        {row}
         <ArchiveButton session={session} />
         <ActionsTrigger title={title} onClick={showMenu} />
       </div>
@@ -340,7 +458,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   return activated || renaming || session.pinned ? (
     <Suspense fallback={plain}>
       <SessionActions session={session} menu={menu} setMenu={setMenu} renaming={renaming} setRenaming={setRenaming}>
-        {content}
+        {row}
       </SessionActions>
     </Suspense>
   ) : (

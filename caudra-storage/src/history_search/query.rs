@@ -21,7 +21,7 @@ use super::{
     HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, local_source,
     project_label, source,
 };
-use crate::id::CaudraId;
+use crate::id::{ItemId, SessionId};
 use crate::sessions::{
     SessionDatabase, SessionError, decompress_payload, from_i64, from_i64_usize, id_from_row,
     to_i64,
@@ -80,8 +80,8 @@ struct Collector {
     wanted: usize,
     count_matches: bool,
     per_session_cap: Option<usize>,
-    seen: HashSet<CaudraId>,
-    per_session: HashMap<CaudraId, usize>,
+    seen: HashSet<ItemId>,
+    per_session: HashMap<SessionId, usize>,
     accepted: Vec<Candidate>,
 }
 
@@ -132,7 +132,7 @@ impl SessionDatabase {
     pub fn search_history_where(
         &self,
         query: &HistoryQuery,
-        visible: impl Fn(CaudraId) -> bool,
+        visible: impl Fn(SessionId) -> bool,
     ) -> Result<HistoryPage, SessionError> {
         let connection = self.connection();
         let terms = terms(&query.text);
@@ -288,7 +288,7 @@ impl SessionDatabase {
     pub fn history_session(
         &self,
         scope: &HistoryScope,
-        id: CaudraId,
+        id: SessionId,
     ) -> Result<Option<SessionHit>, SessionError> {
         let (filter, mut values) = scope.filter();
         values.push(id_value(id));
@@ -399,7 +399,7 @@ fn scan(
     query: &HistoryQuery,
     expression: Option<&str>,
     collector: &mut Collector,
-    visible: &impl Fn(CaudraId) -> bool,
+    visible: &impl Fn(SessionId) -> bool,
 ) -> Result<(), SessionError> {
     let (filter, mut values) = filters(query)?;
     let order = match query.sort {
@@ -580,7 +580,7 @@ fn neighbours(
 fn indexed_tool(
     connection: &Connection,
     reference: &HistoryRef,
-    item: CaudraId,
+    item: ItemId,
 ) -> Result<Option<String>, SessionError> {
     Ok(connection
         .query_row(
@@ -699,7 +699,7 @@ mod tests {
             })
             .unwrap();
 
-        let sessions: Vec<CaudraId> = page.hits.iter().map(|hit| hit.reference.session).collect();
+        let sessions: Vec<SessionId> = page.hits.iter().map(|hit| hit.reference.session).collect();
         assert_eq!(sessions, [listed.id]);
     }
 
@@ -1025,7 +1025,7 @@ mod tests {
         assert_eq!(entry.after[0].preview, "after");
 
         let missing = HistoryRef {
-            item: CaudraId::generate(),
+            item: ItemId::generate(),
             ..reference
         };
         assert_eq!(
@@ -1085,7 +1085,7 @@ mod tests {
         );
         assert_eq!(
             database
-                .history_session(&HistoryScope::All, CaudraId::generate())
+                .history_session(&HistoryScope::All, SessionId::generate())
                 .unwrap(),
             None
         );

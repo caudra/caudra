@@ -34,6 +34,17 @@ function readyOver(ctx: Ctx, sessionId: string): { key: string; channel: number 
   return channel === null ? null : { key, channel }
 }
 
+/** Stops the session's run: the one the page last saw, where the session
+ * fences a cancel. False when no cancel went out. */
+export function stopRun(ctx: Ctx, sessionId: string): boolean {
+  const over = readyOver(ctx, sessionId)
+  if (over === null) return false
+  if (!supports(ctx, sessionId, CANCEL_FEATURE)) emit(ctx, { type: "CancelTurn", ...over, sessionId })
+  else emit(ctx, { type: "CancelRun", ...over, sessionId, runId: ctx.world.sessionControls[sessionId]?.runId ?? null })
+  enqueue(ctx, sessionId, { type: "stop-requested" })
+  return true
+}
+
 export function sendStart(ctx: Ctx, request: string) {
   const start = ctx.m.starts[request]!
   const channel = openChannel(ctx.m, start.key)!
@@ -249,14 +260,9 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       else enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: null, error: msg.error.message })
       return true
     }
-    case "ClickedStop": {
-      const over = readyOver(ctx, msg.sessionId)
-      if (over === null) return true
-      if (!supports(ctx, msg.sessionId, CANCEL_FEATURE)) emit(ctx, { type: "CancelTurn", ...over, sessionId: msg.sessionId })
-      else emit(ctx, { type: "CancelRun", ...over, sessionId: msg.sessionId, runId: ctx.world.sessionControls[msg.sessionId]?.runId ?? null })
-      enqueue(ctx, msg.sessionId, { type: "stop-requested" })
+    case "ClickedStop":
+      stopRun(ctx, msg.sessionId)
       return true
-    }
     case "CancelAnswered": {
       const text = msg.outcome === null ? null : cancelText(msg.outcome)
       if (text === null) return true

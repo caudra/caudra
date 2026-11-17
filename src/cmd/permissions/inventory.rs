@@ -305,7 +305,7 @@ pub(super) fn run(
 mod tests {
     use super::{INVALID_REVIEW, records, render, terminal_json, terminal_text};
     use caudra_agent::permissions::canonical_json_sha256;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::RuleId;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use serde_json::{Value, json};
     use std::path::Path;
@@ -335,7 +335,7 @@ mod tests {
     #[test_case(false; "honest_missing_input_and_verified_candidate")]
     fn human_inventory_shows_authority_without_hashes(typed: bool) {
         let digest = canonical_json_sha256(&json!(FILE));
-        let id = CaudraId::generate().to_string();
+        let id = RuleId::generate().to_string();
         let mut value = json!({"id": id, "created_at": 1, "project": PROJECT,
             "rule": {"subject": {"kind": "native", "owner": "workcell", "contract": "file.read.v1"},
                 "executor": "native", "resources": [{"kind": {"kind": "file"}, "selector": {"match": "digest", "digest": digest}, "access": "read", "protected": true}],
@@ -369,7 +369,7 @@ mod tests {
 
     #[test_case("legacy text"; "legacy_string")]
     fn normal_inventory_rejects_legacy_reviews(review: &str) {
-        let value = json!([{"id": CaudraId::generate().to_string(), "created_at": 1,
+        let value = json!([{"id": RuleId::generate().to_string(), "created_at": 1,
             "rule": {"subject": {"kind": "native", "owner": "workcell", "contract": "file.read.v1"},
                 "executor": "native", "resources": [], "arguments": {"constraint": "unconstrained"}, "lifetime": "global", "effect": "deny"},
             "review": review}]);

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use caudra_storage::StateDir;
 use caudra_storage::deferred;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::shell_runs::reading::{Call, Reading, SessionContext, read};
 use caudra_storage::shell_runs::{HostSnapshot, Prediction, RunOutcome, ShellRun, ShellRuns};
 use tempfile::TempDir;
@@ -299,7 +299,7 @@ fn session_features_are_log_times(session_ms: Option<[u64; 3]>, expected: Option
 fn a_forecast_reads_what_its_session_just_ran() {
     let temp = TempDir::new().unwrap();
     let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
-    let (session, other) = (CaudraId::generate(), CaudraId::generate());
+    let (session, other) = (SessionId::generate(), SessionId::generate());
     let first = eta
         .forecast(&call(SLEEP), Some(session), None, Deadline::None)
         .unwrap();

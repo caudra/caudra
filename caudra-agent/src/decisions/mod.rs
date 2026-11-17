@@ -37,7 +37,7 @@ use caudra_storage::decision_log::{
     DecisionEffect, DecisionLabel, DecisionLog, DecisionLogError, DecisionRecord, EndpointKind,
     StatsThresholds,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use caudra_storage::{StateDir, StorageError, now_epoch};
@@ -436,7 +436,7 @@ struct Inner {
     /// Where the active endpoint's credential came from, if it has one.
     key_source: Option<DecisionKeySource>,
     /// The session every row this service logs belongs to.
-    session: Option<CaudraId>,
+    session: Option<SessionId>,
     state_dir: StateDir,
     log: Arc<Mutex<Option<DecisionLog>>>,
     usage: Mutex<Option<UsageLedger>>,
@@ -529,7 +529,7 @@ impl Decisions {
         state_dir: &StateDir,
         engine: Option<Arc<dyn DecisionEngine>>,
         key_source: Option<DecisionKeySource>,
-        session: Option<CaudraId>,
+        session: Option<SessionId>,
         permission_questions: QuestionSet,
         limits: EngineLimits,
     ) -> Self {
@@ -570,7 +570,7 @@ impl Decisions {
 
     /// A service of its own for one session: health, taint and caches start
     /// fresh, and every row it logs carries `session`.
-    pub fn for_session(&self, session: CaudraId) -> Self {
+    pub fn for_session(&self, session: SessionId) -> Self {
         Self::build(
             self.0.config.clone(),
             &self.0.state_dir,
@@ -582,7 +582,7 @@ impl Decisions {
         )
     }
 
-    pub fn session(&self) -> Option<CaudraId> {
+    pub fn session(&self) -> Option<SessionId> {
         self.0.session
     }
 
@@ -1227,7 +1227,7 @@ mod tests {
     use caudra_storage::decision_log::{
         DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, StatsThresholds,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
     use caudra_storage::{StateDir, now_epoch};
     use futures_lite::future;
@@ -1551,7 +1551,7 @@ mod tests {
                     )
                 });
                 config.features = Default::default();
-                let session = CaudraId::generate();
+                let session = SessionId::generate();
                 let service = Decisions::new(config, &state_dir)
                     .unwrap()
                     .for_session(session);
@@ -1656,11 +1656,11 @@ mod tests {
         )
         .unwrap();
         let same_session = service.clone();
-        let other_session = service.for_session(CaudraId::generate());
+        let other_session = service.for_session(SessionId::generate());
         service.mark_flagged();
         assert!(same_session.is_tainted());
         assert!(!other_session.is_tainted());
-        assert!(!service.for_session(CaudraId::generate()).is_tainted());
+        assert!(!service.for_session(SessionId::generate()).is_tainted());
     }
 
     #[test]
@@ -1668,7 +1668,7 @@ mod tests {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let state_dir = StateDir::from_path(root.path().into());
-            let session = CaudraId::generate();
+            let session = SessionId::generate();
             let service = Decisions::with_engine(
                 config(true),
                 &state_dir,
@@ -2304,7 +2304,7 @@ mod tests {
                 assert_eq!(outcome.fresh_failure().as_deref(), expected);
             }
             let outcome = service
-                .for_session(CaudraId::generate())
+                .for_session(SessionId::generate())
                 .evaluate(auto, &failing, &questions, &DecisionContext::default())
                 .await
                 .unwrap();
@@ -2507,7 +2507,7 @@ mod tests {
                 }
             }
             assert!(gate.service.take_spend().is_empty());
-            let mut next = gate.service.for_session(CaudraId::generate());
+            let mut next = gate.service.for_session(SessionId::generate());
             Arc::get_mut(&mut next.0)
                 .unwrap()
                 .config
@@ -2654,7 +2654,7 @@ mod tests {
         different_provider: bool,
     ) {
         let gate = gated(TEST_NORMAL_TIMEOUT_MS);
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let previous = gate.service.for_session(session);
         let next = gate.service.for_session(session);
         let spent = gated_spend();
@@ -2705,7 +2705,7 @@ mod tests {
             PathBuf::from(SECRET_PATH),
             Arc::default(),
         );
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let replaced = gate.service.for_session(session);
         manager.set_decisions(Some(replaced.clone()));
         manager.set_decisions(Some(gate.service.for_session(session)));
@@ -2716,7 +2716,7 @@ mod tests {
             spent.usage,
             spent.cost,
         );
-        let other_session = manager.fork_session(CaudraId::generate());
+        let other_session = manager.fork_session(SessionId::generate());
         assert!(other_session.decisions().unwrap().take_spend().is_empty());
         let subagent = manager.fork();
         assert_eq!(
@@ -2884,15 +2884,15 @@ mod tests {
         smol::block_on(async {
             let counted = counted(TEST_NORMAL_TIMEOUT_MS);
             let service = &counted.gate.service;
-            let session = CaudraId::generate();
+            let session = SessionId::generate();
             let (queued_tx, queued) = flume::unbounded();
             let tasks: Vec<_> = [
                 service.clone(),
                 service.clone(),
                 service.for_session(session),
                 service.for_session(session),
-                service.for_session(CaudraId::generate()),
-                service.for_session(CaudraId::generate()),
+                service.for_session(SessionId::generate()),
+                service.for_session(SessionId::generate()),
             ]
             .into_iter()
             .map(|service| spawn_screening(service, queued_tx.clone()))

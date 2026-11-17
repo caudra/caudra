@@ -1008,7 +1008,7 @@ pub mod test_support {
     use std::borrow::Cow;
 
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
 
     use crate::{Envelope, EventSender, StoredSession, ToolOutput};
 
@@ -1019,7 +1019,7 @@ pub mod test_support {
     const OUTPUT_OWNER_CWD: &str = "/project";
 
     /// Saves the session row that a test's tool outputs belong to.
-    pub fn save_output_owner(state_dir: &StateDir, session: CaudraId) {
+    pub fn save_output_owner(state_dir: &StateDir, session: SessionId) {
         let mut stored = StoredSession::new(OUTPUT_OWNER_MODEL, OUTPUT_OWNER_CWD);
         stored.id = session;
         stored

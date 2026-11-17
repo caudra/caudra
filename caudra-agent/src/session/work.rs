@@ -18,7 +18,7 @@ use caudra_automation::event::{SessionView, StartedBy, TurnOutcome};
 use caudra_automation::request::{AutomationError, OutboxClaim, SessionSignal};
 use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
 use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::sessions::add_cost;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::{RunStatus, WorkflowError, WorkflowRequest, WorkflowResponse};
@@ -104,7 +104,7 @@ pub struct ObservedSession {
 #[derive(Default)]
 pub struct ClientAutomations {
     ready: AtomicBool,
-    held_by: StdMutex<HashSet<CaudraId>>,
+    held_by: StdMutex<HashSet<ControllerId>>,
     changed: Event,
 }
 
@@ -120,7 +120,7 @@ impl ClientAutomations {
     }
 
     /// Says for `controller`, other than the client, whether a delivery's turn may start.
-    pub fn hold(&self, controller: CaudraId, ready: bool) {
+    pub fn hold(&self, controller: ControllerId, ready: bool) {
         let mut held_by = self.held_by.lock().unwrap_or_else(PoisonError::into_inner);
         let changed = if ready {
             held_by.remove(&controller)
@@ -162,7 +162,7 @@ impl WeakRuntimes {
 }
 
 struct Inner {
-    session_id: CaudraId,
+    session_id: SessionId,
     plan_entry: PlanEntry,
     save: SaveResponder,
     subscribers: Arc<Subscribers>,
@@ -224,7 +224,7 @@ struct Tally {
 }
 
 impl SessionRuntimes {
-    pub fn new(session_id: CaudraId, plan_entry: PlanEntry, save: SaveResponder) -> Self {
+    pub fn new(session_id: SessionId, plan_entry: PlanEntry, save: SaveResponder) -> Self {
         Self(Arc::new(Inner {
             session_id,
             plan_entry,
@@ -235,7 +235,7 @@ impl SessionRuntimes {
         }))
     }
 
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.0.session_id
     }
 
@@ -982,7 +982,7 @@ await message("late");"#;
             }
         }
 
-        fn session_id(&self) -> CaudraId {
+        fn session_id(&self) -> SessionId {
             self.automations.session_id()
         }
 

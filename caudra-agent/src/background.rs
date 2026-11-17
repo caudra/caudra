@@ -28,7 +28,7 @@ use caudra_storage::{
         MAX_INVOCATIONS, MAX_REPORTS, MAX_STORED_TRANSCRIPT_BYTES, StoredTranscript, TaskEvent,
         TaskRecord, TranscriptWrite,
     },
-    id::CaudraId,
+    id::{ControllerId, EventId, GenerationId, InvocationId, MessageId, OperationId, SessionId},
     now_epoch,
     sessions::{RuntimeRetry, SessionDatabase, SessionError},
     shell_history::MAX_SHELL_EXECUTIONS,
@@ -276,7 +276,7 @@ pub struct BackgroundTasks(Arc<Inner>);
 
 struct Inner {
     dir: StateDir,
-    session: CaudraId,
+    session: SessionId,
     state: Mutex<State>,
     gate: Arc<AsyncMutex<()>>,
     drain_gate: AsyncMutex<()>,
@@ -315,8 +315,8 @@ struct State {
     /// Interrupted tasks a reopened session restarts that are not admitted yet, and restarted
     /// `code` runs that have not reported.
     restarting: usize,
-    stop_jobs: HashMap<CaudraId, smol::Task<()>>,
-    stop_running: HashSet<CaudraId>,
+    stop_jobs: HashMap<OperationId, smol::Task<()>>,
+    stop_running: HashSet<OperationId>,
     cancels: BTreeMap<String, CancelTrigger>,
     /// What stops each restarted `code` run that has not reported, by its call: a stop fires
     /// them and a shutdown leaves them.
@@ -331,7 +331,7 @@ struct State {
     /// reporting and stay visible; only claiming their messages waits.
     wakes_paused: bool,
     pending_stops: usize,
-    transition: Option<CaudraId>,
+    transition: Option<OperationId>,
     shutdown: bool,
     /// Set as a shutdown begins: work it cuts off ends interrupted, to resume
     /// once the session reopens, rather than cancelled.
@@ -346,7 +346,7 @@ struct State {
     checkpoints: HashMap<String, HeldCheckpoint>,
     /// The latest transcript each resident or recent invocation committed.
     transcript_saves: HashMap<String, TranscriptSave>,
-    transcript_snapshots: HashMap<String, CaudraId>,
+    transcript_snapshots: HashMap<String, GenerationId>,
     steering: Option<SharedSteering>,
     #[cfg(test)]
     permits: Option<Arc<Semaphore>>,
@@ -381,7 +381,7 @@ struct HeldCheckpoint {
 
 struct SavedTranscript {
     messages: Option<usize>,
-    snapshot: Option<CaudraId>,
+    snapshot: Option<GenerationId>,
 }
 
 impl HeldCheckpoint {
@@ -590,7 +590,7 @@ impl Drop for StopReservation {
 #[must_use]
 pub struct BackgroundTransition {
     tasks: BackgroundTasks,
-    token: CaudraId,
+    token: OperationId,
 }
 
 impl BackgroundTransition {
@@ -714,7 +714,7 @@ impl TaskReporter {
         }
         record.events.push(TaskEvent {
             sequence: self.tasks.next_sequence(),
-            event_id: CaudraId::generate().to_string(),
+            event_id: EventId::generate().to_string(),
             call_id,
             body: body.clone(),
             terminal: blocked,
@@ -739,7 +739,7 @@ impl BackgroundTasks {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub async fn spawn(dir: StateDir, session: CaudraId) -> Result<Self, String> {
+    pub async fn spawn(dir: StateDir, session: SessionId) -> Result<Self, String> {
         let load_dir = dir.clone();
         let (records, shells, recent, generation, sequence, restored) =
             smol::unblock(move || -> Result<_, String> {
@@ -1462,7 +1462,7 @@ impl BackgroundTasks {
                 TaskRecord,
                 Option<Arc<Vec<HistoryItem>>>,
                 Option<usize>,
-                Option<CaudraId>,
+                Option<GenerationId>,
             ),
         >,
     ) {
@@ -1511,7 +1511,12 @@ impl BackgroundTasks {
         self.lock().transcript_saves.clone()
     }
 
-    pub fn transcript_state(&self) -> (HashMap<String, TranscriptSave>, HashMap<String, CaudraId>) {
+    pub fn transcript_state(
+        &self,
+    ) -> (
+        HashMap<String, TranscriptSave>,
+        HashMap<String, GenerationId>,
+    ) {
         let state = self.lock();
         (
             state.transcript_saves.clone(),
@@ -1683,7 +1688,7 @@ impl BackgroundTasks {
         }
     }
 
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.0.session
     }
 
@@ -1804,7 +1809,7 @@ impl BackgroundTasks {
 
     pub async fn stop(&self) -> Result<(), String> {
         let (result_tx, result_rx) = flume::bounded(1);
-        let id = CaudraId::generate();
+        let id = OperationId::generate();
         let reservation = {
             let mut state = self.lock();
             state.open = false;
@@ -2261,7 +2266,7 @@ impl BackgroundTasks {
             record.outcome = Some(value);
             record.events.push(TaskEvent {
                 sequence: self.next_sequence(),
-                event_id: CaudraId::generate().to_string(),
+                event_id: EventId::generate().to_string(),
                 call_id: invocation.clone(),
                 body: bounded(&terminal, MAX_RESULT_BYTES),
                 terminal: true,
@@ -2327,7 +2332,7 @@ impl BackgroundTasks {
         if state.transition.is_some() {
             return Err(TRANSITION.into());
         }
-        let token = CaudraId::generate();
+        let token = OperationId::generate();
         state.transition = Some(token);
         Ok(BackgroundTransition {
             tasks: self.clone(),
@@ -2694,7 +2699,7 @@ impl BackgroundTasks {
         attachments: GuidanceAttachments,
         interrupt: bool,
         origin: GuidanceOrigin,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Result<(TaskStatus, Replacement), String> {
         let generation = self.generation();
         let status = self.status_async(task_id).await?;
@@ -2731,7 +2736,7 @@ impl BackgroundTasks {
         message: &str,
         attachments: GuidanceAttachments,
         interrupt: bool,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Option<Result<(TaskStatus, Replacement), String>> {
         let record = {
             let state = self.lock();
@@ -2768,7 +2773,7 @@ impl BackgroundTasks {
         attachments: GuidanceAttachments,
         interrupt: bool,
         origin: GuidanceOrigin,
-        author: Option<CaudraId>,
+        author: Option<ControllerId>,
     ) -> Result<Replacement, String> {
         let mut state = self.lock();
         if state.transition.is_some() {
@@ -3490,7 +3495,7 @@ impl BackgroundTasks {
             .clone()
             .or_else(|| ctx.tool_use_id.clone())
             .unwrap_or_else(|| request.call_id.clone());
-        let invocation = CaudraId::generate().to_string();
+        let invocation = InvocationId::generate().to_string();
         let reporter = TaskReporter {
             tasks: self.clone(),
             invocation: invocation.clone(),
@@ -3892,7 +3897,7 @@ impl BackgroundTasks {
         if !record.events.iter().any(|event| event.terminal) {
             record.events.push(TaskEvent {
                 sequence: self.next_sequence(),
-                event_id: CaudraId::generate().to_string(),
+                event_id: EventId::generate().to_string(),
                 call_id: invocation.into(),
                 body: bounded(&terminal, MAX_RESULT_BYTES),
                 terminal: true,
@@ -4074,7 +4079,7 @@ fn structured_outcome(value: &Value) -> String {
 
 fn store_outcome(
     dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     value: &Value,
     retry: &RuntimeRetry<'_>,
 ) -> Result<ToolOutputRef, String> {
@@ -4087,7 +4092,7 @@ fn store_outcome(
 /// The transcript an invocation last saved, if it saved one.
 fn load_transcript(
     db: &SessionDatabase,
-    session: CaudraId,
+    session: SessionId,
     invocation_id: &str,
     retry: &RuntimeRetry<'_>,
 ) -> Result<Option<Vec<Message>>, String> {
@@ -4239,7 +4244,7 @@ fn interrupted_job(record: &TaskRecord, cause: StopCause) -> InterruptedJob {
 /// transcript, the calls it answered, and how the record's save keeps it.
 fn close_checkpoint_calls(
     db: &SessionDatabase,
-    session: CaudraId,
+    session: SessionId,
     record: &TaskRecord,
     restored: &RestoredWork,
     retry: &RuntimeRetry<'_>,
@@ -4261,12 +4266,12 @@ fn close_checkpoint_calls(
     let write = if dangling.is_empty() {
         TranscriptWrite::Keep
     } else {
-        let generation = transcript::snapshot(&saved).unwrap_or_else(CaudraId::generate);
+        let generation = transcript::snapshot(&saved).unwrap_or_else(GenerationId::generate);
         for message in messages.iter().skip(saved.len()) {
             saved.push(TranscriptMessage {
                 message: message.clone(),
                 caudra_identity: Some(MessageIdentity {
-                    id: CaudraId::generate(),
+                    id: MessageId::generate(),
                     generation,
                 }),
                 caudra_reasoning_source: None,
@@ -4317,7 +4322,7 @@ fn forget_checkpoint(state: &mut State, invocation: &str, items: &Arc<Vec<Histor
 /// Writes `rows` in one transaction.
 fn save_records(
     dir: &StateDir,
-    session: CaudraId,
+    session: SessionId,
     mut rows: Vec<(&mut TaskRecord, &mut Pending)>,
     tasks: &BackgroundTasks,
     max_stored: usize,
@@ -4385,7 +4390,7 @@ fn mark_transcript(record: &mut TaskRecord, write: &TranscriptWrite) {
 
 fn prepare_transcript(
     db: &SessionDatabase,
-    session: CaudraId,
+    session: SessionId,
     invocation: &str,
     pending: &mut Pending,
     retry: &RuntimeRetry<'_>,
@@ -4624,7 +4629,7 @@ mod tests {
             BackgroundLookup, JobKind, JobOwner, JobPayload, MAX_RECORD_BYTES,
             MAX_STORED_TRANSCRIPT_BYTES, StoredTranscript, TaskEvent, TaskRecord, TranscriptWrite,
         },
-        id::CaudraId,
+        id::{ControllerId, SessionId},
         sessions::{RuntimeRetry, SessionDatabase, SessionError},
         tool_outputs::ToolOutputStore,
     };
@@ -4670,6 +4675,8 @@ mod tests {
 
     const TASK: &str = "background-test-task";
     const SECOND_TASK: &str = "background-test-task-2";
+    const TASK_ID: &str = "tsk_background-test-task";
+    const SECOND_TASK_ID: &str = "tsk_background-test-task-2";
     const NEXT_CALL: &str = "background-test-continuation";
     const PROMPT: &str = "Investigate independently and report the findings.";
     const RESULT: &str = "Verified the relevant code in src/lib.rs:1.";
@@ -5197,7 +5204,7 @@ mod tests {
             checked_rx.recv_async().await.unwrap();
             assert!(fixture.started.is_empty());
             assert!(fixture.tasks.list().is_empty());
-            assert!(fixture.ctx.subagent_history.is_active(TASK));
+            assert!(fixture.ctx.subagent_history.is_active(TASK_ID));
             release.send(()).unwrap();
             writer.await;
             let TaskDelivery::Background(admitted) = caller.await.unwrap() else {
@@ -5214,7 +5221,7 @@ mod tests {
             else {
                 panic!("expected admission receipt");
             };
-            assert_eq!(admitted.task_id, TASK);
+            assert_eq!(admitted.task_id, TASK_ID);
             assert_eq!(retried.invocation_id, admitted.invocation_id);
             assert_eq!(retried.task_id, admitted.task_id);
             assert!(fixture.started.is_empty());
@@ -5566,7 +5573,7 @@ mod tests {
             assert_eq!(stored[0].state, SUCCEEDED);
             assert_eq!(stored[0].events.len(), 1);
             assert_eq!(
-                stored[0].output_ref.as_ref().unwrap().id.as_str(),
+                stored[0].output_ref.as_ref().unwrap().id.body(),
                 TASK_OUTPUT_LABEL
             );
             fixture.open_receipt().await;
@@ -5745,7 +5752,7 @@ mod tests {
             pending_terminal(&fixture.tasks).await;
             {
                 let _gate = fixture.tasks.0.gate.lock().await;
-                let status = fixture.tasks.status(TASK).unwrap();
+                let status = fixture.tasks.status(TASK_ID).unwrap();
                 let first = fixture.tasks.lock().terminals[&status.invocation_id]
                     .transcript
                     .clone();
@@ -5802,7 +5809,7 @@ mod tests {
             assert_eq!(stored[0].state, SUCCEEDED);
             assert!(stored[0].events.iter().all(|event| event.suppressed));
             assert_eq!(
-                stored[0].output_ref.as_ref().unwrap().id.as_str(),
+                stored[0].output_ref.as_ref().unwrap().id.body(),
                 TASK_OUTPUT_LABEL
             );
             fixture.tasks.shutdown().await.unwrap();
@@ -5852,7 +5859,7 @@ mod tests {
             assert_eq!(stored[0].events[0].event_id, record.events[0].event_id);
             assert_eq!(stored[0].output_ref, record.output_ref);
             let reference = record.output_ref.unwrap();
-            assert_eq!(reference.id.as_str(), TASK_OUTPUT_LABEL);
+            assert_eq!(reference.id.body(), TASK_OUTPUT_LABEL);
             assert_eq!(stored[0].events[0].suppressed, stop);
             fixture.tasks.shutdown().await.unwrap();
         });
@@ -6400,6 +6407,7 @@ mod tests {
             let mut record = projection_record();
             let outcome = json!({"output": {"answer": [true, 42]}, "success": true});
             record.outcome = Some(outcome.clone());
+            record.task_id = TASK_ID.into();
             fixture
                 .tasks
                 .lock()
@@ -6610,7 +6618,7 @@ mod tests {
                 assert_eq!(status.result.as_ref(), Some(&expected));
             }
             let reference = status.output_ref.clone().unwrap();
-            assert_eq!(reference.id.as_str(), TASK_OUTPUT_LABEL);
+            assert_eq!(reference.id.body(), TASK_OUTPUT_LABEL);
             let model = status.model_value();
             if oversized {
                 assert_eq!(model["output_ref"]["id"], reference.id.to_string());
@@ -6691,7 +6699,7 @@ mod tests {
                     .as_text()
                     .contains(FULL_OUTCOME_TAIL)
             );
-            fixture.ctx.session_id = Some(CaudraId::generate().into());
+            fixture.ctx.session_id = Some(SessionId::generate().into());
             let foreign = tool.parse(&read).unwrap().execute(&fixture.ctx).await;
             assert!(foreign.is_error);
         });
@@ -7313,7 +7321,7 @@ mod tests {
             let fixture = Fixture::new().await;
             fixture.launch().await;
             let first = fixture.tasks.status(&fixture.task_id()).unwrap();
-            assert_eq!(first.task_id, TASK);
+            assert_eq!(first.task_id, TASK_ID);
             assert_eq!(first.call_id, TASK);
             assert_ne!(first.invocation_id, first.call_id);
             assert_eq!(
@@ -7694,7 +7702,7 @@ mod tests {
                     .unwrap_err(),
                 STALE_INVOCATION
             );
-            fixture.ctx.session_id = Some(CaudraId::generate().into());
+            fixture.ctx.session_id = Some(SessionId::generate().into());
             assert_eq!(
                 fixture
                     .tasks
@@ -7858,7 +7866,7 @@ mod tests {
 
     pub(super) fn seed_archived_tasks(
         dir: &StateDir,
-        session: CaudraId,
+        session: SessionId,
         template: &TaskRecord,
         count: usize,
     ) {
@@ -7931,7 +7939,7 @@ mod tests {
                 fixture.started.recv_async().await.unwrap();
                 fixture.tasks.join_jobs().await.unwrap();
                 if first.is_none() {
-                    first = Some(fixture.tasks.status(&call).unwrap());
+                    first = Some(fixture.tasks.status(&format!("tsk_{call}")).unwrap());
                 }
                 assert!(fixture.tasks.lock().records.len() <= 1);
                 assert!(fixture.tasks.lock().recent.len() <= super::MAX_HISTORY_PAGE);
@@ -8007,7 +8015,7 @@ mod tests {
                 .unwrap();
             let work = restored.take_restored();
             assert_eq!(work.jobs.len(), 1);
-            assert_eq!(work.jobs[0].task_id, TASK);
+            assert_eq!(work.jobs[0].task_id, TASK_ID);
             assert_eq!(work.jobs[0].cause, StopCause::Shutdown);
             restored.shutdown().await.unwrap();
         });
@@ -8411,7 +8419,7 @@ mod tests {
             else {
                 panic!("expected background admission")
             };
-            assert_eq!(card.task_id, SECOND_TASK);
+            assert_eq!(card.task_id, SECOND_TASK_ID);
             assert_eq!(card.label, TASK);
             fixture.started.recv_async().await.unwrap();
             tasks.shutdown().await.unwrap();
@@ -8482,7 +8490,7 @@ mod tests {
             let origin = envelope.task.take().unwrap();
             assert!(!fixture.tasks.owns_event(&envelope));
             envelope.task = Some(Arc::new(TaskProvenance {
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 ..(*origin).clone()
             }));
             assert!(!fixture.tasks.owns_event(&envelope));
@@ -8748,7 +8756,7 @@ mod tests {
                 .unwrap();
             fixture.started.recv_async().await.unwrap();
             fixture.tasks.join_jobs().await.unwrap();
-            let status = fixture.tasks.status(TASK).unwrap();
+            let status = fixture.tasks.status(TASK_ID).unwrap();
             if archive {
                 let gate = fixture.tasks.0.gate.lock_arc().await;
                 drop(fixture.tasks.archive_settled(gate, None).await.unwrap());
@@ -9043,7 +9051,7 @@ mod tests {
     fn foreign_context_cannot_admit_work_into_this_session() {
         smol::block_on(async {
             let mut fixture = Fixture::new().await;
-            fixture.ctx.session_id = Some(CaudraId::generate().into());
+            fixture.ctx.session_id = Some(SessionId::generate().into());
             assert!(
                 matches!(fixture.tasks.execute(&fixture.ctx, request(TASK), true).await, Err(error) if error == FOREIGN_SESSION)
             );
@@ -9365,7 +9373,7 @@ mod tests {
             let registry = TaskGuidance::new(GuidanceEnd::HandBack);
             fixture.tasks.attach_guidance(registry.clone());
             let changes = registry.changes();
-            let author = CaudraId::generate();
+            let author = ControllerId::generate();
             let presence = present.then(|| registry.present(author));
             fixture.tasks.lock().permits = Some(Arc::new(Semaphore::new(0)));
             fixture

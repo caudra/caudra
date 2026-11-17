@@ -5,7 +5,8 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { shoot } from "./timeline"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
@@ -21,18 +22,27 @@ const PAUSED = "Paused"
 const SHOW_RAW = "Show raw"
 const LOAD_FULL = "Load full output"
 const NOT_APPLIED = "Not applied"
+const NESTING_SHOTS = "g2-nesting"
+const MIN_TOUCH_PX = 44
+/** The tallest a row under another row may be under a mouse. */
+const MAX_NESTED_ROW_PX = 28
+const NO_BORDER = ["0px", "0px", "0px", "0px"]
+
+/** The command block of the call the scripted model streams. */
+const DRAFTED_CODE = '[data-row-key*="tool:fixture-"] [data-testid="code-block"] code'
 
 interface ToolsWindow extends Window {
   toolSocket: WebSocket
   deferredText: string
+  draftedTexts: string[]
 }
 
 const fixture = (family: string) => JSON.parse(readFileSync(new URL(`body-${family}.json`, FIXTURES), "utf8"))
 const lines = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => `test case ${from + index} ... ok`).join("\n") + "\n"
 
-/** Opens a session whose turn holds, so what the page is sent next lands in a running turn. Requests
- * for the output of a deferred call are answered here, from `deferredText`, a page at a time. */
-async function start(page: Page) {
+/** Opens a new session in the test project. Requests for the output of a deferred call are answered
+ * here, from `deferredText`, a page at a time. */
+async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   await page.addInitScript((prefix) => {
     const NativeSocket = WebSocket
     window.WebSocket = class extends NativeSocket {
@@ -58,6 +68,12 @@ async function start(page: Page) {
   if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
+  return runtime
+}
+
+/** Opens a session whose turn holds, so what the page is sent next lands in a running turn. */
+async function start(page: Page) {
+  await openSession(page)
   await page.getByTestId("prompt").fill(HOLD_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
@@ -140,6 +156,31 @@ test("a running shell keeps its place while it prints and when it settles", asyn
   expect(Math.abs((await top(below)) - settled)).toBeLessThan(SLOP_PX)
   await expect(shell.locator('[data-testid="tool-window"][data-live]')).toHaveCount(0)
   await page.getByTestId("stop").click()
+})
+
+test("a shell command grows as the model writes it and never loses what it showed", async ({ page }) => {
+  const runtime = await openSession(page)
+  await page.evaluate((selector) => {
+    const seen: string[] = []
+    ;(window as unknown as ToolsWindow).draftedTexts = seen
+    new MutationObserver(() => {
+      const text = document.querySelector(selector)?.textContent
+      if (text && text !== seen.at(-1)) seen.push(text)
+    }).observe(document.body, { subtree: true, childList: true, characterData: true })
+  }, DRAFTED_CODE)
+  await page.getByTestId("prompt").fill(DRAFT_PROMPT)
+  await page.getByTestId("send").click()
+  const command = page.locator(DRAFTED_CODE).first()
+
+  for (const [at, shown] of DRAFT_SHOWN.entries()) {
+    if (at > 0) await page.request.post(`${runtime.modelOrigin}/release`)
+    await expect(command).toHaveText(shown, { timeout: 15000 })
+  }
+  await expect(page.getByText(DRAFT_REPLY, { exact: true })).toBeVisible({ timeout: 15000 })
+
+  const seen = await page.evaluate(() => (window as unknown as ToolsWindow).draftedTexts)
+  expect(seen.at(-1)).toBe(DRAFT_COMMAND)
+  for (const [at, text] of seen.slice(1).entries()) expect(text.startsWith(seen[at]!)).toBe(true)
 })
 
 test("a shell that ends a followed timeline keeps its place when it settles shorter", async ({ page }) => {
@@ -269,6 +310,66 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
   await expect(deferred.locator('[data-card-kind="Shell"]')).toContainText("Exit 101")
 
   expect(shots).toHaveLength(10)
+  await page.getByTestId("stop").click()
+})
+
+/** Rows under other rows draw no box, open from the keyboard, and stay a finger's size under a finger. */
+test("calls inside calls are rows on a rail, never boxes", async ({ page }, info) => {
+  await start(page)
+  const touch = info.project.use.hasTouch === true
+  const borders = (element: Locator) => element.evaluate((node) => {
+    const style = getComputedStyle(node)
+    return [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
+  })
+
+  const read = fixture("read")
+  await call(page, "chat-tools-alone", "failed", { toolName: "file_read", card: read.card })
+  await reply(page, "between-runs", "Then two reads at once.")
+  await call(page, "chat-tools-first", "failed", { toolName: "file_read", card: read.card })
+  await call(page, "chat-tools-second", "failed", { toolName: "file_read", card: read.card })
+  const alone = toolRow(page, "chat-tools-alone").getByTestId("tool-card")
+  await expect(alone).toHaveAttribute("data-frame", "card")
+  expect(await borders(alone)).not.toEqual(NO_BORDER)
+  const grouped = page.locator('[data-row-key="work:tool:chat-tools-first"]').getByTestId("tool-card")
+  await expect(grouped).toHaveCount(2)
+  for (const row of await grouped.all()) {
+    await expect(row).toHaveAttribute("data-frame", "row")
+    await expect(row).toHaveAttribute("data-nested", "true")
+    await expect(row).toHaveAttribute("data-open", "true")
+    expect(await borders(row)).toEqual(NO_BORDER)
+  }
+  await shoot(page, info, NESTING_SHOTS, "work-group", page.getByTestId("timeline"))
+
+  await call(page, "chat-tools-batch", "completed", fixture("batch"))
+  const batch = toolRow(page, "chat-tools-batch")
+  const toggle = batch.locator(".tool-toggle").first()
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await toggle.click()
+  const nested = batch.getByTestId("nested-call")
+  await expect(nested).toHaveCount(5)
+  for (const row of await nested.all()) expect(await borders(row)).toEqual(NO_BORDER)
+  const failed = batch.locator('[data-testid="nested-call"][data-status="failed"]')
+  await expect(failed.locator(":scope > .tool-header")).toHaveAttribute("data-tone", "failed")
+  const failedColor = await alone.locator(".tool-qualifier").evaluate((node) => getComputedStyle(node).color)
+  await expect(failed.locator(".tool-qualifier")).toHaveCSS("color", failedColor)
+  const code = failed.getByTestId("code-block")
+  await expect(code).toHaveAttribute("data-framed-by-parent", "true")
+  expect(await borders(code)).toEqual(NO_BORDER)
+  await failed.scrollIntoViewIfNeeded()
+  await shoot(page, info, NESTING_SHOTS, "batch-with-error", batch)
+
+  const first = nested.first().locator(".tool-toggle")
+  const height = (await first.boundingBox())!.height
+  if (touch) expect(height).toBeGreaterThanOrEqual(MIN_TOUCH_PX)
+  else expect(height).toBeLessThanOrEqual(MAX_NESTED_ROW_PX)
+  await first.focus()
+  await expect(first).toHaveAttribute("aria-expanded", "false")
+  await page.keyboard.press("Enter")
+  await expect(first).toHaveAttribute("aria-expanded", "true")
+  await expect(nested.first().locator(".tool-body")).toBeVisible()
+  await page.keyboard.press("Space")
+  await expect(first).toHaveAttribute("aria-expanded", "false")
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page.getByTestId("stop").click()
 })
 

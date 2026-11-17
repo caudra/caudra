@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 
 use caudra_grab::grab_scope;
 use caudra_storage::history_search::HistoryHit;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_workbench::PointerShape;
 use caudra_workbench::keys::{LIST_FIRST, LIST_LAST};
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
@@ -230,7 +230,7 @@ impl SearchModal {
     /// Where past-session searches run from, and whether the decision engine can rerank them.
     pub(crate) fn bind_history(
         &mut self,
-        session: Option<CaudraId>,
+        session: Option<SessionId>,
         project: String,
         rerank: bool,
     ) {
@@ -860,6 +860,7 @@ mod tests {
     use crate::components::keybindings::key;
     use caudra_agent::history::Ranking;
     use caudra_storage::history_search::{HistoryKind, HistoryRef, HistoryStream, Snippet};
+    use caudra_storage::id::ItemId;
     use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
     use std::ops::Range;
     use test_case::test_case;
@@ -1167,9 +1168,9 @@ mod tests {
     fn hit(title: &str) -> HistoryHit {
         HistoryHit {
             reference: HistoryRef {
-                session: CaudraId::generate(),
+                session: SessionId::generate(),
                 stream: HistoryStream::Main,
-                item: CaudraId::generate(),
+                item: ItemId::generate(),
             },
             session_title: title.to_owned(),
             project: PROJECT.to_owned(),

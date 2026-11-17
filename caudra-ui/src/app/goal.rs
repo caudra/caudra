@@ -4,7 +4,7 @@
 use caudra_agent::session::control::ControlReply;
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::{GoalEnd, GoalLogWrite};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
 
 use super::App;
@@ -24,7 +24,7 @@ const MAIN_CHAT: usize = 0;
 pub(super) type LogPlace = (usize, u64);
 
 /// The session's whole goal log, for the panel's Log tab.
-fn load_goal_log(storage: &StateDir, session_id: CaudraId) -> Result<GoalLog, String> {
+fn load_goal_log(storage: &StateDir, session_id: SessionId) -> Result<GoalLog, String> {
     let database = SessionDatabase::open(storage).map_err(|error| error.to_string())?;
     let goals = database
         .load_goals(session_id)

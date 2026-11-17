@@ -13,7 +13,7 @@ use caudra_storage::{
         BackgroundCursor, JobKind, JobOwner, JobPayload, MAX_INVOCATIONS, QuestionJobMetadata,
         ShellJobMetadata, TaskEvent, TaskRecord, TranscriptWrite,
     },
-    id::CaudraId,
+    id::{EventId, InvocationId, OperationId, SessionId},
     now_epoch,
     sessions::{RuntimeRetry, SessionDatabase},
     tool_ledger::ToolOutcome,
@@ -239,7 +239,7 @@ impl JobScope {
         self.generation
     }
 
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.tasks.session_id()
     }
 
@@ -691,7 +691,7 @@ impl JobScope {
                 request["owner_task_id"] = json!(owner.task_id);
             }
         }
-        let invocation_id = CaudraId::generate().to_string();
+        let invocation_id = InvocationId::generate().to_string();
         let record = TaskRecord {
             payload: spec.payload,
             owner: self.owner.clone(),
@@ -879,7 +879,7 @@ impl JobScope {
         let suppressed = interrupting || self.current().is_err();
         record.events.push(TaskEvent {
             sequence: self.tasks.next_sequence(),
-            event_id: CaudraId::generate().to_string(),
+            event_id: EventId::generate().to_string(),
             call_id: invocation.into(),
             body: bounded(&terminal, MAX_RESULT_BYTES),
             terminal: true,
@@ -976,7 +976,7 @@ impl JobScope {
             Some(index) => record.events[index].body = body,
             None => record.events.push(TaskEvent {
                 sequence: self.tasks.next_sequence(),
-                event_id: CaudraId::generate().to_string(),
+                event_id: EventId::generate().to_string(),
                 call_id: invocation.into(),
                 body,
                 terminal: false,
@@ -1002,7 +1002,7 @@ impl JobScope {
     pub async fn cancel_and_drain(&self) -> Result<(), String> {
         let (tx, rx) = flume::bounded(1);
         let scope = self.clone();
-        let id = CaudraId::generate();
+        let id = OperationId::generate();
         {
             let mut state = self.tasks.lock();
             if state.generation != self.generation {
@@ -1146,7 +1146,7 @@ mod tests {
     use caudra_storage::{
         StateDir,
         background::{JobKind, TaskEvent},
-        id::CaudraId,
+        id::SessionId,
         sessions::SessionDatabase,
         tool_outputs::ToolOutputStore,
     };
@@ -1200,9 +1200,11 @@ mod tests {
     const TIMEOUT_MS: u64 = 120_000;
     const LITERAL_OUTPUT: &str = "<html> & output > destination\n";
     const CARGO_COMMAND: &str = "cargo test private_test_marker";
-    const CARGO_ID: &str = "shell-cargo-test";
-    const CARGO_SECOND_ID: &str = "shell-cargo-test-2";
-    const CARGO_THIRD_ID: &str = "shell-cargo-test-3";
+    const CARGO_LABEL: &str = "shell-cargo-test";
+    const CARGO_SECOND_LABEL: &str = "shell-cargo-test-2";
+    const CARGO_ID: &str = "tsk_shell-cargo-test";
+    const CARGO_SECOND_ID: &str = "tsk_shell-cargo-test-2";
+    const CARGO_THIRD_ID: &str = "tsk_shell-cargo-test-3";
     const CARGO_OUTPUT: &str = "output-cargo-test";
     const COMPLEX_COMMAND: &str = "cargo test | cat";
     const SHELL_OUTPUT: &str = "output-shell";
@@ -1831,7 +1833,7 @@ mod tests {
             assert_eq!(stored[0].events[0].event_id, record.events[0].event_id);
             assert_eq!(stored[0].output_ref, record.output_ref);
             assert_eq!(stored[0].events[0].suppressed, stop);
-            assert_eq!(record.output_ref.unwrap().id.as_str(), SHELL_OUTPUT);
+            assert_eq!(record.output_ref.unwrap().id.body(), SHELL_OUTPUT);
             fixture.tasks.shutdown().await.unwrap();
         });
     }
@@ -1852,7 +1854,7 @@ mod tests {
             };
             let task = fixture
                 .history
-                .reserve_generated(CARGO_ID, |_| Ok(false))
+                .reserve_generated(CARGO_LABEL, |_| Ok(false))
                 .unwrap();
             let first = scope
                 .admit_shell(metadata.clone(), &fixture.history, |_, _| async { done() })
@@ -1887,7 +1889,7 @@ mod tests {
             let outputs = ToolOutputStore::new(fixture.dir.clone());
             let task = reserve_task_identity(
                 &fixture.history,
-                CARGO_SECOND_ID,
+                CARGO_SECOND_LABEL,
                 Some(&outputs),
                 Some(fixture.session.id),
                 None,
@@ -1943,7 +1945,7 @@ mod tests {
                 .unwrap()
                 .output_ref
                 .unwrap();
-            assert_eq!(stored.id.as_str(), expected);
+            assert_eq!(stored.id.body(), expected);
             if let Some(reference) = reference {
                 assert_eq!(stored, reference);
             }
@@ -1995,13 +1997,13 @@ mod tests {
                 );
                 assert!(host.tool_output_store.is_none());
                 let runner = SubagentTaskRunner::new(Arc::new(host));
-                let lease = runner.reserve_task(None, CARGO_ID).unwrap();
+                let lease = runner.reserve_task(None, CARGO_LABEL).unwrap();
                 assert_eq!(lease.task_id(), CARGO_SECOND_ID);
             } else {
                 let mut task = open_task(
                     &ctx,
                     TaskOptions {
-                        name: CARGO_ID.into(),
+                        name: CARGO_LABEL.into(),
                         task_id: TaskIdentity::Derive,
                         profile: None,
                         mode: None,
@@ -2030,9 +2032,9 @@ mod tests {
             let outputs = with_outputs.then(|| ToolOutputStore::new(fixture.dir.clone()));
             let error = reserve_task_identity(
                 &fixture.history,
-                CARGO_ID,
+                CARGO_LABEL,
                 outputs.as_ref(),
-                Some(CaudraId::generate()),
+                Some(SessionId::generate()),
                 Some(&scope),
             )
             .unwrap_err();
@@ -2069,7 +2071,7 @@ mod tests {
             assert!(fixture.history.is_active(CARGO_ID));
             let task = fixture
                 .history
-                .reserve_generated(CARGO_ID, |_| Ok(false))
+                .reserve_generated(CARGO_LABEL, |_| Ok(false))
                 .unwrap();
             assert_eq!(task.task_id(), CARGO_SECOND_ID);
             resume_tx.send(()).unwrap();
@@ -2117,7 +2119,7 @@ mod tests {
                 let outputs = ToolOutputStore::new(fixture.dir.clone());
                 let lease = reserve_task_identity(
                     &fixture.history,
-                    CARGO_ID,
+                    CARGO_LABEL,
                     Some(&outputs),
                     Some(fixture.session.id),
                     None,
@@ -2156,7 +2158,7 @@ mod tests {
             let session = fixture.session.id;
             let task = smol::spawn(async move {
                 ready.recv_async().await.unwrap();
-                reserve_task_identity(&history, CARGO_ID, Some(&outputs), Some(session), None)
+                reserve_task_identity(&history, CARGO_LABEL, Some(&outputs), Some(session), None)
                     .unwrap()
             });
             start.send(()).unwrap();
@@ -2406,7 +2408,7 @@ mod tests {
             let mut drain = Box::pin(scope.cancel_and_drain());
             assert!(poll_once(&mut drain).await.is_none());
             if !running {
-                assert!(fixture.history.is_active("shell"));
+                assert!(fixture.history.is_active("tsk_shell"));
             }
             release_tx.send(()).unwrap();
             assert_eq!(drain.await.is_err(), running);

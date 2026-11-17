@@ -21,7 +21,7 @@ use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{Abandonment, AgentEvent};
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{MessageId, Task, canonical_slug};
 use caudra_storage::now_epoch;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -370,12 +370,18 @@ pub(crate) fn child_session_id(parent: &SessionId, subagent_id: &str) -> Session
     SessionId::from(format!("{parent}{CHILD_SESSION_SEPARATOR}{subagent_id}"))
 }
 
-/// The parent session and subagent a child session id names.
-pub(crate) fn split_child_session(child: &SessionId) -> Option<(SessionId, &str)> {
+/// The parent session and subagent a child session id names, a bare legacy
+/// subagent id spelled as it is now.
+pub(crate) fn split_child_session(child: &SessionId) -> Option<(SessionId, String)> {
     child
         .0
         .split_once(CHILD_SESSION_SEPARATOR)
-        .map(|(parent, subagent)| (SessionId::from(parent.to_owned()), subagent))
+        .map(|(parent, subagent)| {
+            (
+                SessionId::from(parent.to_owned()),
+                canonical_slug::<Task>(subagent),
+            )
+        })
 }
 
 /// What the pump lends child work for one event.
@@ -551,15 +557,19 @@ impl Tracked {
     }
 
     fn open_call(&mut self, id: &str, name: &str) -> bool {
-        if let Some(reply) = &mut self.reply {
-            reply.interrupt();
-        }
+        interrupt_reply(&mut self.reply);
         self.open.insert(id.to_owned(), Arc::from(name)).is_none()
     }
 
     fn streamed(&mut self) -> &mut MessageCursor {
         self.reply
-            .get_or_insert_with(|| MessageCursor::new(CaudraId::generate().to_string()))
+            .get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
+    }
+}
+
+fn interrupt_reply(reply: &mut Option<MessageCursor>) {
+    if let Some(reply) = reply {
+        reply.interrupt();
     }
 }
 
@@ -707,9 +717,8 @@ impl ChildWork {
                             preview: Some(_),
                             ..
                         }
-                ) && let Some(reply) = &mut child.reply
-                {
-                    reply.interrupt();
+                ) {
+                    interrupt_reply(&mut child.reply);
                 }
                 child.open.clone_from(&session.calls.announced);
                 child.open.extend(session.calls.drafts.clone());
@@ -765,6 +774,7 @@ impl ChildWork {
             AgentEvent::ThinkingDelta { text } if standard => {
                 route.child_update(ctx, info, child.streamed().thought(&text));
             }
+            AgentEvent::ThinkingBoundary if standard => interrupt_reply(&mut child.reply),
             AgentEvent::ToolInputDelta {
                 id,
                 name,
@@ -1396,10 +1406,12 @@ mod tests {
     use crate::server::Server;
     use crate::test_support::{
         CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owe, permission_manager, permission_request,
+        thought_timeline,
     };
+    use crate::translate::tests::{FIRST_PART, SECOND_PART};
 
     const PARENT: &str = "parent-session";
-    const SUBAGENT: &str = "explore-1";
+    const SUBAGENT: &str = "tsk_explore-1";
     const DELEGATING_CALL: &str = "toolu_task";
     const LABEL: &str = "Find the bug";
     const PROMPT: &str = "Look through src for the panic";
@@ -1435,7 +1447,7 @@ mod tests {
     const PREFILL_TOTAL: u32 = 4_096;
     const QUESTION_TITLE: &str = "Which implementation should run?";
     const QUESTION_UNICODE: &str = "é";
-    const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
+    const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"tsk_explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"tsk_explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
 
     #[test_case(true, false; "question_header")]
     #[test_case(false, false; "question_text")]
@@ -1497,7 +1509,7 @@ mod tests {
         if guidance {
             h.feed(
                 AgentEvent::ChildUserMessage {
-                    id: CaudraId::generate(),
+                    id: MessageId::generate(),
                     text: PROMPT.into(),
                 },
                 Duration::ZERO,
@@ -1532,8 +1544,8 @@ mod tests {
     fn sessions_reset_the_old_message_before_the_replacement(text: &str) {
         let mut h = Harness::new(ChildTier::Sessions);
         h.outbound.structured(true);
-        let old = CaudraId::generate();
-        let new = CaudraId::generate();
+        let old = MessageId::generate();
+        let new = MessageId::generate();
         for event in [
             AgentEvent::MessageStarted {
                 id: old,
@@ -1570,6 +1582,80 @@ mod tests {
         assert_eq!(
             conversation[2]["params"]["update"]["messageId"],
             new.to_string()
+        );
+    }
+
+    /// A child's reasoning parts are thoughts of their own on its session,
+    /// as the parent's are.
+    #[test_case(false, &[0, 0] ; "one_part_stays_one_thought")]
+    #[test_case(true, &[0, 1] ; "a_boundary_starts_the_next_thought")]
+    fn a_childs_thinking_boundary_starts_the_next_thought(boundary: bool, runs: &[usize]) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        let id = MessageId::generate();
+        let thinking = || AgentEvent::ThinkingDelta {
+            text: OUTPUT.into(),
+        };
+        let mut events = vec![
+            AgentEvent::MessageStarted {
+                id,
+                model: MODEL.into(),
+                thinking: None,
+            },
+            thinking(),
+        ];
+        if boundary {
+            events.push(AgentEvent::ThinkingBoundary);
+        }
+        events.push(thinking());
+        for event in events {
+            h.feed(event, Duration::ZERO);
+        }
+        let ids: Vec<Value> = h
+            .sent()
+            .iter()
+            .filter(|frame| frame["params"]["sessionId"] == child_sid())
+            .map(|frame| frame["params"]["update"]["messageId"].clone())
+            .collect();
+        let expected: Vec<Value> = runs
+            .iter()
+            .map(|run| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX)))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// A structured client hears how long each of a child's thoughts took
+    /// right after its last chunk, before the next thought begins.
+    #[test]
+    fn each_of_a_childs_thought_durations_follows_its_own_chunks() {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        let id = MessageId::generate();
+        let events = [
+            AgentEvent::MessageStarted {
+                id,
+                model: MODEL.into(),
+                thinking: None,
+            },
+            AgentEvent::ThinkingDelta {
+                text: FIRST_PART.into(),
+            },
+            AgentEvent::ThinkingBoundary,
+            AgentEvent::ThinkingDelta {
+                text: SECOND_PART.into(),
+            },
+            AgentEvent::TextDelta {
+                text: OUTPUT.into(),
+            },
+        ];
+        for event in events {
+            h.feed(event, Duration::ZERO);
+        }
+
+        let thought = |run: usize| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX));
+        let took = json!(structured::THINKING_DURATION);
+        assert_eq!(
+            thought_timeline(&h.sent()),
+            [thought(0), took.clone(), thought(1), took]
         );
     }
 
@@ -1813,7 +1899,7 @@ mod tests {
         assert!(received.queue.is_empty());
         h.feed(
             AgentEvent::MessageStarted {
-                id: CaudraId::generate(),
+                id: MessageId::generate(),
                 model: MODEL.into(),
                 thinking: None,
             },

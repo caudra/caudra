@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::StorageError;
 use crate::auth::now_millis;
 use crate::commit_spool::{CommitSpool, SpoolEvent};
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, id_from_row, to_i64};
 
 const RECORDED_AT_FIELD: &str = "commit_origins.recorded_at";
@@ -45,7 +45,7 @@ CREATE INDEX commit_origins_session ON commit_origins(session_id);
 /// The session that made a commit, as the session list knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitOrigin {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub title: String,
     pub cwd: String,
 }
@@ -57,7 +57,7 @@ impl SessionDatabase {
         &self,
         repository: &Path,
         commit: &str,
-        session: CaudraId,
+        session: SessionId,
     ) -> Result<(), SessionError> {
         insert(
             self.connection(),
@@ -169,7 +169,7 @@ fn insert(
     connection: &Connection,
     repository: &str,
     commit: &str,
-    session: CaudraId,
+    session: SessionId,
     recorded_at: i64,
 ) -> Result<(), SessionError> {
     connection.prepare_cached(INSERT)?.execute(params![
@@ -271,7 +271,7 @@ mod tests {
         session
     }
 
-    fn origin_in(database: &SessionDatabase, repository: &Path, commit: &str) -> Option<CaudraId> {
+    fn origin_in(database: &SessionDatabase, repository: &Path, commit: &str) -> Option<SessionId> {
         database
             .commit_origins(repository, &[commit])
             .unwrap()
@@ -279,11 +279,11 @@ mod tests {
             .map(|origin| origin.session)
     }
 
-    fn origin_of(database: &SessionDatabase, commit: &str) -> Option<CaudraId> {
+    fn origin_of(database: &SessionDatabase, commit: &str) -> Option<SessionId> {
         origin_in(database, Path::new(REPOSITORY), commit)
     }
 
-    fn record(database: &SessionDatabase, commit: &str, session: CaudraId) {
+    fn record(database: &SessionDatabase, commit: &str, session: SessionId) {
         database
             .record_commit_origin(Path::new(REPOSITORY), commit, session)
             .unwrap();
@@ -293,7 +293,7 @@ mod tests {
         CommitSpool::new(&StateDir::from_path(temp.path().to_path_buf()))
     }
 
-    fn made(session: CaudraId, repository: &Path, commit: &str) -> SpoolEvent {
+    fn made(session: SessionId, repository: &Path, commit: &str) -> SpoolEvent {
         SpoolEvent::Made {
             session,
             repository: repository.to_path_buf(),
@@ -301,7 +301,7 @@ mod tests {
         }
     }
 
-    fn rewritten(session: CaudraId, repository: &Path, old: &str, new: &str) -> SpoolEvent {
+    fn rewritten(session: SessionId, repository: &Path, old: &str, new: &str) -> SpoolEvent {
         SpoolEvent::Rewritten {
             session,
             repository: repository.to_path_buf(),
@@ -490,7 +490,7 @@ mod tests {
         let maker = if session_stored {
             session(&mut database, CWD).id
         } else {
-            CaudraId::generate()
+            SessionId::generate()
         };
         let named = if repository_exists {
             repository.path().to_path_buf()

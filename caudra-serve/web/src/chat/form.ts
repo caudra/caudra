@@ -14,7 +14,7 @@ export type Drafts = Record<string, Draft>
 export type FormContent = Record<string, ElicitationContentValue>
 
 export type Control =
-  | { kind: "text"; minLength: number | null; maxLength: number | null }
+  | { kind: "text"; minLength: number | null; maxLength: number | null; format: string | null }
   | { kind: "number"; integer: boolean; minimum: number | null; maximum: number | null }
   | { kind: "boolean" }
   | { kind: "choice"; options: EnumOption[] }
@@ -87,7 +87,7 @@ function controlOf(property: Loose): Control {
       const options = titledOptions(property.oneOf) ?? enumOptions(property.enum)
       return options
         ? { kind: "choice", options }
-        : { kind: "text", minLength: numberOr(property.minLength), maxLength: numberOr(property.maxLength) }
+        : { kind: "text", minLength: numberOr(property.minLength), maxLength: numberOr(property.maxLength), format: stringOr(property.format) }
     }
   }
 }

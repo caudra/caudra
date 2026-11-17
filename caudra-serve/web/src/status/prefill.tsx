@@ -30,10 +30,10 @@ function Fact({ label, value }: { label: string; value: string }) {
 
 /** How far the provider has read the prompt: a bar with the cached share
  * apart from the share read now, the counts, and the read rate once two
- * samples measured one. The rate gives way first, then the counts; the label
- * and the bar always show. Hover or focus on the bar shows the exact counts
- * above it, clear of the composer. Focus on the bar moves to the pane's prompt
- * field when the bar goes. */
+ * samples measured one. The rate gives way first, then the label, which the
+ * bar's name repeats, then the counts; the bar always shows. Hover or focus
+ * on the bar shows the exact counts above it, clear of the composer. Focus on
+ * the bar moves to the pane's prompt field when the bar goes. */
 export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgress; perSecond: number | null }) {
   const { processed, total, cache } = progress
   const bar = useRef<HTMLSpanElement>(null)

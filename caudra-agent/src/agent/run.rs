@@ -112,7 +112,7 @@ use caudra_storage::background::JobOwner;
 use caudra_storage::cache_warming::Boundary;
 use caudra_storage::decision_log::{DecisionEffect, DecisionLabel};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{MessageId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::media::MediaStore;
 use caudra_storage::memory_journal::MemoryJournalError;
@@ -1472,7 +1472,7 @@ impl<'h> Agent<'h> {
                 documents: input.documents,
                 ..message
             };
-            let group_id = input.message_id.unwrap_or_else(CaudraId::generate);
+            let group_id = input.message_id.unwrap_or_else(MessageId::generate);
             let child_text = (!self.is_main_session() && self.task_id.is_some())
                 .then(|| message.user_text().unwrap_or_default().to_owned());
             self.history.push_in(message, group_id);
@@ -2630,7 +2630,7 @@ impl<'h> Agent<'h> {
         );
     }
 
-    fn push_assistant_message(&mut self, message: Message, message_id: CaudraId) {
+    fn push_assistant_message(&mut self, message: Message, message_id: MessageId) {
         self.history.push_in(message, message_id);
         self.publish_prepared_context();
     }
@@ -2696,7 +2696,7 @@ impl<'h> Agent<'h> {
         let request_epoch = self.history.epoch();
         let request_started = Instant::now();
         self.requests_since_recall += 1;
-        let message_id = CaudraId::generate();
+        let message_id = MessageId::generate();
         let source = self.reasoning_source();
         self.event_tx.send(AgentEvent::MessageStarted {
             id: message_id,
@@ -4487,7 +4487,7 @@ impl<'h> Agent<'h> {
         &mut self,
         response: StreamResponse,
         repair_state: Arc<RepairState>,
-        message_id: CaudraId,
+        message_id: MessageId,
     ) -> Result<(Observed, bool), AgentError> {
         let tool_uses = response
             .message
@@ -5458,7 +5458,7 @@ fn main_run_automation(params: &AgentParams) -> Option<AutomationHandle> {
 /// message with display text, such as a peer message, shows that instead of
 /// the framing the model reads.
 pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, message: Message) {
-    let group_id = CaudraId::generate();
+    let group_id = MessageId::generate();
     if event_tx.task().is_some()
         && !message.is_observation()
         && !message.is_mention()
@@ -5840,6 +5840,7 @@ mod tests {
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
+    use caudra_storage::id::SessionId;
 
     const AUTH_ERROR_STATUS: u16 = 401;
     const REFRESHED_SYSTEM: &str = "fresh system prefix";
@@ -8800,7 +8801,7 @@ mod tests {
         smol::block_on(async {
             let mut history = History::default();
             let (mut agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
-            let group_id = CaudraId::generate();
+            let group_id = MessageId::generate();
             let input = AgentInput {
                 message_id: Some(group_id),
                 ..default_input()
@@ -9028,7 +9029,7 @@ mod tests {
                 .process_tool_calls(
                     empty_response(),
                     ctx.json_repair.clone(),
-                    CaudraId::generate(),
+                    MessageId::generate(),
                 )
                 .await;
             assert_eq!(result.is_ok(), cancelled);
@@ -9158,7 +9159,7 @@ mod tests {
                 agent.process_tool_calls(
                     tool_use_response(BLOCKING_TOOL_NAME, serde_json::json!({})),
                     Arc::new(RepairState::default()),
-                    CaudraId::generate(),
+                    MessageId::generate(),
                 ),
                 inspect_pending_context,
             )
@@ -10045,7 +10046,7 @@ mod tests {
     #[test]
     fn run_ingests_preamble_then_mailbox_then_user_message() {
         smol::block_on(async {
-            let id = caudra_storage::id::CaudraId::generate();
+            let id = caudra_storage::id::SessionId::generate();
             let mailbox = SessionMailbox::register(id);
             SessionMailbox::notify(id, "mailbox".into(), false).unwrap();
             let mut history = History::new(Vec::new());
@@ -10990,7 +10991,7 @@ mod tests {
     #[test]
     fn queued_input_drains_preamble_and_mailbox() {
         smol::block_on(async {
-            let id = caudra_storage::id::CaudraId::generate();
+            let id = caudra_storage::id::SessionId::generate();
             let mailbox = SessionMailbox::register(id);
             SessionMailbox::notify(id, "mailbox".into(), false).unwrap();
             let mut input = default_input();
@@ -11153,7 +11154,7 @@ mod tests {
     #[test]
     fn wake_only_run_does_not_insert_an_empty_user_turn() {
         smol::block_on(async {
-            let id = caudra_storage::id::CaudraId::generate();
+            let id = caudra_storage::id::SessionId::generate();
             let mailbox = SessionMailbox::register(id);
             SessionMailbox::notify(id, "failed".into(), true).unwrap();
             let mut history = History::new(Vec::new());
@@ -11988,7 +11989,7 @@ mod tests {
         smol::block_on(future::race(
             async {
                 let id = QueueItemId::new();
-                let message_id = CaudraId::generate();
+                let message_id = MessageId::generate();
                 let mut history = History::new(vec![Message::user(GO.into())]);
                 let provider_result = match &expected {
                     CompactOutcome::Done => Ok(text_response(StopReason::EndTurn)),
@@ -12080,7 +12081,9 @@ mod tests {
         const PROMPT: &str = "add refresh token support";
         let mut history = History::default();
         let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
-        agent.session_id = Some(SessionRef::from_id(caudra_storage::id::CaudraId::generate()));
+        agent.session_id = Some(SessionRef::from_id(
+            caudra_storage::id::SessionId::generate(),
+        ));
         adjust(&mut agent);
 
         assert_eq!(agent.should_generate_title(PROMPT), expected);
@@ -12142,7 +12145,9 @@ mod tests {
                 YieldingProvider(Mutex::new(Some(title_response()))),
                 &mut history,
             );
-            agent.session_id = Some(SessionRef::from_id(caudra_storage::id::CaudraId::generate()));
+            agent.session_id = Some(SessionRef::from_id(
+                caudra_storage::id::SessionId::generate(),
+            ));
             let (trigger, cancel) = CancelToken::new();
             agent.cancel = cancel;
             // The turn is over before the detached title ever reaches the wire.
@@ -12224,7 +12229,7 @@ mod tests {
                 &mut history,
                 Some(Arc::new(ToolOutputStore::new(state_dir.clone()))),
             );
-            agent.session_id = Some(SessionRef::from_id(CaudraId::generate()));
+            agent.session_id = Some(SessionRef::from_id(SessionId::generate()));
 
             let title = agent.spawn_title(TITLE_PROMPT.into());
             drop(agent);
@@ -12248,7 +12253,9 @@ mod tests {
     fn a_blank_prompt_never_names_a_session() {
         let mut history = History::default();
         let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
-        agent.session_id = Some(SessionRef::from_id(caudra_storage::id::CaudraId::generate()));
+        agent.session_id = Some(SessionRef::from_id(
+            caudra_storage::id::SessionId::generate(),
+        ));
 
         assert!(!agent.should_generate_title("   \n\t"));
     }

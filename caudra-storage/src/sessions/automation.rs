@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::script_runs::{ScriptRunStatus, ScriptSurface};
 use crate::sessions::{SESSIONS_DIR, SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
@@ -437,7 +437,7 @@ text_enum! {
     }
 }
 
-pub fn session_dir(state_dir: &StateDir, session_id: CaudraId) -> PathBuf {
+pub fn session_dir(state_dir: &StateDir, session_id: SessionId) -> PathBuf {
     state_dir
         .path()
         .join(SESSIONS_DIR)
@@ -468,7 +468,7 @@ impl AutomationActionStatus {
 /// storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationBindingRow {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub automation: String,
     pub scope: AutomationScope,
     pub origin: AutomationOrigin,
@@ -496,7 +496,7 @@ pub struct AutomationBindingRow {
 /// the binding's state and marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationArming {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub automation: String,
     pub scope: AutomationScope,
     pub origin: AutomationOrigin,
@@ -528,7 +528,7 @@ pub enum StateWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAutomationFiring {
     pub fire_id: String,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub automation: String,
     pub digest: String,
     pub trigger: AutomationTrigger,
@@ -554,7 +554,7 @@ pub struct FiringError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationFiringSummary {
     pub fire_id: String,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub automation: String,
     pub digest: String,
     pub trigger: AutomationTrigger,
@@ -702,7 +702,7 @@ pub struct AutomationOutboxRow {
 /// Another session the swarm view lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationSessionRow {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub title: String,
     /// The messaging name the session reclaims, known while it is offline.
     pub handle: Option<String>,
@@ -753,7 +753,7 @@ pub(crate) struct AutomationTrim {
 
 /// The firing a finish applies to, as storage holds it.
 struct Finishing {
-    session_id: CaudraId,
+    session_id: SessionId,
     automation: String,
     digest: String,
     status: AutomationFiringStatus,
@@ -796,7 +796,7 @@ impl SessionDatabase {
 
     pub fn load_automation_binding(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
     ) -> Result<Option<AutomationBindingRow>, SessionError> {
         self.connection()
@@ -816,7 +816,7 @@ impl SessionDatabase {
     /// uses it for other sessions too.
     pub fn load_automation_bindings(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<AutomationBindingRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {BINDING_COLUMNS} FROM automation_bindings WHERE session_id = ?1 \
@@ -835,7 +835,7 @@ impl SessionDatabase {
 
     pub fn arm_automation(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
         origin: AutomationOrigin,
     ) -> Result<(), SessionError> {
@@ -855,7 +855,7 @@ impl SessionDatabase {
 
     pub fn disarm_automation(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
     ) -> Result<(), SessionError> {
         let changed = self.connection().execute(
@@ -871,7 +871,7 @@ impl SessionDatabase {
     /// Replaces the args and the script digest they were validated against.
     pub fn set_automation_args(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
         args: &str,
         args_digest: Option<&str>,
@@ -899,7 +899,7 @@ impl SessionDatabase {
     /// the older revision then fails to commit.
     pub fn commit_automation_state(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
         expected_revision: u64,
         state: &str,
@@ -918,7 +918,7 @@ impl SessionDatabase {
     /// the clear commits nothing. Returns the new revision.
     pub fn clear_automation_state(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
     ) -> Result<u64, SessionError> {
         let revision: Option<i64> = self
@@ -944,7 +944,7 @@ impl SessionDatabase {
     /// outcome.
     pub fn save_automation_marks(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
         marks: &AutomationMarks,
     ) -> Result<(), SessionError> {
@@ -985,7 +985,7 @@ impl SessionDatabase {
     /// the right lines after an edit. Returns whether the version was new.
     pub fn insert_automation_source(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         digest: &str,
         source: &str,
     ) -> Result<bool, SessionError> {
@@ -1003,7 +1003,7 @@ impl SessionDatabase {
 
     pub fn load_automation_source(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         digest: &str,
     ) -> Result<Option<String>, SessionError> {
         Ok(self
@@ -1501,7 +1501,7 @@ impl SessionDatabase {
     /// The deliveries waiting in a session's outbox, oldest first.
     pub fn load_automation_outbox(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<AutomationOutboxRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT f.automation, {ACTION_SUMMARY_COLUMNS}, a.request, a.result, \
@@ -1537,7 +1537,7 @@ impl SessionDatabase {
     /// without bodies, so the swarm view polls it for other sessions.
     pub fn load_automation_firings(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AutomationFiringSummary>, SessionError> {
@@ -1618,7 +1618,7 @@ impl SessionDatabase {
     /// waiting events a resumed session queues again.
     pub fn load_pending_automation_firings(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<AutomationFiringRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {FIRING_SUMMARY_COLUMNS}, f.event, f.state_patch, f.delivery \
@@ -1642,7 +1642,7 @@ impl SessionDatabase {
     /// firing holds the message.
     pub fn automation_event_seen(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         automation: &str,
         event_key: &str,
     ) -> Result<AutomationEventSeen, SessionError> {
@@ -1676,7 +1676,7 @@ impl SessionDatabase {
     /// interrupted included.
     pub fn interrupt_automation_firings(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<AutomationStartup, SessionError> {
         let session = session_id.as_bytes();
         let transaction =
@@ -1758,7 +1758,7 @@ impl SessionDatabase {
     /// view never probes another session's lease.
     pub fn load_automation_history(
         &self,
-        exclude: CaudraId,
+        exclude: SessionId,
         limit: usize,
     ) -> Result<Vec<AutomationSessionRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
@@ -1792,7 +1792,7 @@ impl SessionDatabase {
     }
 
     /// Bytes every automation row of a session accounts for.
-    pub fn automation_bytes(&self, session_id: CaudraId) -> Result<u64, SessionError> {
+    pub fn automation_bytes(&self, session_id: SessionId) -> Result<u64, SessionError> {
         let bytes: i64 = self.connection().query_row(
             &format!("SELECT {SESSION_AUTOMATION_BYTES} FROM (SELECT ?1 AS id) AS sessions"),
             params![session_id.as_bytes().as_slice()],
@@ -1830,7 +1830,7 @@ pub(crate) fn automation_totals(connection: &Connection) -> Result<AutomationTot
 /// source goes, pending ones included, while bindings and their state stay.
 pub(crate) fn trim_automations(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<AutomationTrim, SessionError> {
     let session = session_id.as_bytes();
     let (firing_rows, action_rows, source_rows, bytes) = connection.query_row(
@@ -1871,7 +1871,7 @@ pub(crate) fn trim_automations(
 /// Whether a firing of the session is running, which refuses a relocation.
 pub(crate) fn automation_running(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<bool, SessionError> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE session_id = ?1 AND status = ?2)",
@@ -1888,7 +1888,7 @@ pub(crate) fn automation_running(
 /// because their scripts belong to the old root.
 pub(crate) fn relocate_automations(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<(), SessionError> {
     let session = session_id.as_bytes();
     connection.execute(
@@ -1916,7 +1916,7 @@ pub(crate) fn relocate_automations(
 /// `writer` names the firing and its script digest; `None` is a human edit.
 fn write_state(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
     automation: &str,
     expected_revision: u64,
     state: &str,
@@ -1971,7 +1971,7 @@ fn write_state(
 /// have a consumed message to release, never count and never go.
 fn prune_finished(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
     automation: &str,
 ) -> Result<usize, SessionError> {
     Ok(connection.execute(
@@ -2145,7 +2145,7 @@ fn bounded_optional_json(
 
 fn binding_changed(
     changed: usize,
-    session_id: CaudraId,
+    session_id: SessionId,
     automation: &str,
 ) -> Result<(), SessionError> {
     if changed == 0 {
@@ -2154,7 +2154,7 @@ fn binding_changed(
     Ok(())
 }
 
-fn missing_binding(session_id: CaudraId, automation: &str) -> SessionError {
+fn missing_binding(session_id: SessionId, automation: &str) -> SessionError {
     StorageError::NotFound(format!("automation {automation} in session {session_id}")).into()
 }
 
@@ -2461,7 +2461,7 @@ mod tests {
 
     type TestSession = Session<TestMessage, Value, Value>;
 
-    fn open() -> (TempDir, StateDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, StateDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let mut database = SessionDatabase::open(&state_dir).unwrap();
@@ -2470,7 +2470,7 @@ mod tests {
         (temp, state_dir, database, session.id)
     }
 
-    fn arming(session_id: CaudraId, automation: &str) -> AutomationArming {
+    fn arming(session_id: SessionId, automation: &str) -> AutomationArming {
         AutomationArming {
             session_id,
             automation: automation.into(),
@@ -2483,7 +2483,7 @@ mod tests {
     }
 
     fn firing(
-        session_id: CaudraId,
+        session_id: SessionId,
         fire_id: &str,
         trigger: AutomationTrigger,
     ) -> NewAutomationFiring {
@@ -2501,7 +2501,7 @@ mod tests {
     }
 
     /// A message event that consumed its message.
-    fn consuming(session_id: CaudraId) -> NewAutomationFiring {
+    fn consuming(session_id: SessionId) -> NewAutomationFiring {
         NewAutomationFiring {
             event_key: Some(EVENT_KEY.into()),
             consumed: true,
@@ -2784,20 +2784,20 @@ mod tests {
             .summary
     }
 
-    fn binding(database: &SessionDatabase, session_id: CaudraId) -> AutomationBindingRow {
+    fn binding(database: &SessionDatabase, session_id: SessionId) -> AutomationBindingRow {
         database
             .load_automation_binding(session_id, AUTOMATION)
             .unwrap()
             .unwrap()
     }
 
-    fn firings(database: &SessionDatabase, session_id: CaudraId) -> Vec<AutomationFiringSummary> {
+    fn firings(database: &SessionDatabase, session_id: SessionId) -> Vec<AutomationFiringSummary> {
         database
             .load_automation_firings(session_id, Some(AUTOMATION), MAX_FIRINGS_PER_LOAD)
             .unwrap()
     }
 
-    fn other_session(database: &mut SessionDatabase) -> CaudraId {
+    fn other_session(database: &mut SessionDatabase) -> SessionId {
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
         session.id
@@ -2805,7 +2805,7 @@ mod tests {
 
     /// Arms `AUTOMATION` as if its binding last changed `age_ms` ago, and
     /// returns that time.
-    fn arm_ago(database: &SessionDatabase, session_id: CaudraId, age_ms: i64) -> u64 {
+    fn arm_ago(database: &SessionDatabase, session_id: SessionId, age_ms: i64) -> u64 {
         database
             .upsert_automation_binding(&arming(session_id, AUTOMATION))
             .unwrap();
@@ -2823,7 +2823,7 @@ mod tests {
     }
 
     /// Queues a firing as if it were queued `age_ms` ago, and returns that time.
-    fn fire_ago(database: &SessionDatabase, session_id: CaudraId, age_ms: i64) -> u64 {
+    fn fire_ago(database: &SessionDatabase, session_id: SessionId, age_ms: i64) -> u64 {
         let fire_id = session_id.to_string();
         database
             .insert_automation_firing(&firing(session_id, &fire_id, AutomationTrigger::Idle))
@@ -2840,7 +2840,7 @@ mod tests {
         summary(database, &fire_id).queued_ms
     }
 
-    fn activity(history: &[AutomationSessionRow]) -> Vec<(CaudraId, u64)> {
+    fn activity(history: &[AutomationSessionRow]) -> Vec<(SessionId, u64)> {
         history
             .iter()
             .map(|row| (row.session_id, row.last_activity_ms))
@@ -3699,7 +3699,7 @@ mod tests {
             stats.logical_bytes + bytes,
             "{BYTES_ARE_ACCOUNTED}"
         );
-        assert_eq!(database.automation_bytes(CaudraId::generate()).unwrap(), 0);
+        assert_eq!(database.automation_bytes(SessionId::generate()).unwrap(), 0);
     }
 
     #[test]
@@ -3855,7 +3855,7 @@ mod tests {
     #[test_case(fire_ago, OUTSIDE_WINDOW_MS, false; "fired_outside_the_window")]
     #[test_case(arm_ago, OUTSIDE_WINDOW_MS, true; "armed_outside_the_window")]
     fn history_lists_a_session_armed_or_fired_within_the_window(
-        seed: fn(&SessionDatabase, CaudraId, i64) -> u64,
+        seed: fn(&SessionDatabase, SessionId, i64) -> u64,
         age_ms: i64,
         listed: bool,
     ) {

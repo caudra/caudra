@@ -12,7 +12,7 @@ use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::workcell::{RemoteWorkcellSelection, WorkcellEndpoint};
 use caudra_proxy::{numeric_loopback, user_agent};
 use caudra_storage::auth::{WorkcellCredential, WorkcellCredentialName};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::OperationId as StoredOperationId;
 use caudra_storage::remote_operation_journal::{
     RemoteOperationJournal, RemoteOperationRecord, RemoteOperationReservation,
     RemoteOperationState, RequestDigest,
@@ -2544,7 +2544,7 @@ impl RemoteWorkcellClient {
     }
 
     fn next_identifier(&self, prefix: &str) -> Result<contract::Identifier, WorkspaceError> {
-        contract::Identifier::new(format!("caudra-{prefix}-{}", CaudraId::generate()))
+        contract::Identifier::new(format!("caudra-{prefix}-{}", StoredOperationId::generate()))
             .map_err(|_| invalid_response())
     }
 
@@ -2858,7 +2858,7 @@ impl RemoteWorkcellClient {
                     host_instance_id: self.host_binding().instance_id.as_str().to_owned(),
                     operation_id: OperationId::new(format!(
                         "caudra-journal-{}",
-                        CaudraId::generate()
+                        StoredOperationId::generate()
                     ))
                     .map_err(|_| invalid_response())?,
                     invocation_id: invocation_id.clone(),

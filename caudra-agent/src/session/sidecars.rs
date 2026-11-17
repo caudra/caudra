@@ -14,7 +14,7 @@ use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ModelPurpose, RequestOptions, ThinkingConfig};
 #[cfg(debug_assertions)]
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use serde_json::Value;
 use tracing::warn;
@@ -62,7 +62,7 @@ pub struct StartContextHold(Held);
 
 #[cfg(debug_assertions)]
 impl StartContextHold {
-    pub fn of(session_id: CaudraId) -> Self {
+    pub fn of(session_id: SessionId) -> Self {
         Self(CONTEXT_GATES.hold(session_id))
     }
 
@@ -795,7 +795,7 @@ impl ToolsPreviewSource {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{SessionId, SessionRef};
 
     use super::*;
     use crate::tools::NullProvider;
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_rebound_prefix_reaches_the_btw_prompt_and_the_main_prefix() {
-        let cache_key = CacheKey::session(&SessionRef::from(SESSION.parse::<CaudraId>().unwrap()));
+        let cache_key = CacheKey::session(&SessionRef::from(SESSION.parse::<SessionId>().unwrap()));
         let publisher = PrefixPublisher::new(&slot(), Some(cache_key.clone()));
         assert!(publisher.main().load().is_none());
         let slot = slot();

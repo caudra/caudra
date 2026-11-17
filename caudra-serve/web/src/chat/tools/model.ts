@@ -1,5 +1,6 @@
 import type { AbandonReason, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
+import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import type { CountFact } from "@/chat/count-details"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
@@ -187,6 +188,16 @@ function previewTarget(call: ToolCallState): string | null {
   return preview && !("deferred" in preview) ? preview.preview : null
 }
 
+/** The command a call runs, else what the model has written of it so far. */
+export function shownCommand(call: Pick<ToolCallState, "rawInput" | "structured" | "toolName">): string | null {
+  const command = commandOf(call.rawInput)
+  if (command !== null) return command
+  const { structured } = call
+  const preview = structured?.preview
+  if (!preview || "deferred" in preview || toolEntry(structured.card?.family, call.toolName).drafts !== "command") return null
+  return preview.body
+}
+
 /** Whether `text` only names the tool, whole or by some of its words, as a
  * replay titles `guarded_mock` "mock". */
 function namesTool(text: string, toolName: string | null): boolean {
@@ -302,7 +313,7 @@ export function headerOf(call: ToolCallState): HeaderParts {
     abandoned: false,
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
     verb,
-    target: targetOf(call, verb),
+    target: call.toolName === TODO_TOOL ? todoTarget(call) : targetOf(call, verb),
     literal: !!toolEntry(call.structured?.card?.family, call.toolName).literal,
     qualifier: qualifierOf(call, output, problem),
     annotation: resultHolds(call.structured?.annotation || null, resultTokens),
@@ -327,6 +338,14 @@ export function tierOf(call: ToolCallState): Tier {
   if (card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)
   return output !== null && CARD_OUTPUTS.has(Object.keys(output)[0]) ? "card" : "row"
+}
+
+/** The frame a call of `tier` draws `depth` levels under the timeline: only
+ * a call on the timeline itself draws a card or a window as a box; deeper,
+ * it is a row whose open body shows on a tint. The tier still decides what
+ * the call shows and whether it follows its output. */
+export function frameOf(tier: Tier, depth: number): Tier {
+  return depth === 0 ? tier : "row"
 }
 
 /** Whether the call's row takes the larger of the list's size classes from

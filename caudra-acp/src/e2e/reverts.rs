@@ -13,7 +13,7 @@ use caudra_agent::session::changes::{
 };
 use caudra_providers::{ContentBlock, Message, Role, resolve_history_head};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ItemId, SessionId, SessionRef};
 use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::{RecordCoverage, SessionLease};
 use caudra_workcell::WorkcellHost;
@@ -88,9 +88,9 @@ fn recording(stores: Stores, models: &Models) -> AcpParams {
 struct Changed {
     cwd: PathBuf,
     sid: Value,
-    id: CaudraId,
-    prompt: CaudraId,
-    reply: CaudraId,
+    id: SessionId,
+    prompt: ItemId,
+    reply: ItemId,
     service: Arc<dyn WorkspaceChangeService>,
     script: Script,
 }
@@ -120,7 +120,7 @@ impl Changed {
             client: serde_json::to_value(RecordClient {
                 call_id: CALL_ID.into(),
                 root_call_id: CALL_ID.into(),
-                at: CaudraId::generate(),
+                at: ItemId::generate(),
             })
             .unwrap(),
             limits: LIMITS,
@@ -171,7 +171,7 @@ impl Changed {
     }
 }
 
-fn head(session: &StoredSession) -> Option<CaudraId> {
+fn head(session: &StoredSession) -> Option<ItemId> {
     resolve_history_head(
         session.messages(),
         session.meta.history_head,

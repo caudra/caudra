@@ -11,7 +11,7 @@ import { CHILD_STATES, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOP_CHI
 
 /** The recorded wire of two children of one parent, as `caudra-acp` sent it to a Sessions client. */
 const RECORDED = readFileSync(new URL("./fixtures/children/transcript.jsonl", import.meta.url), "utf8").split("\n").filter((line) => line.trim() !== "")
-const RECORDED_PARENT = "CgxTVxUagJ15PszNvTsgi"
+const RECORDED_PARENT = "ses_01m772kew8ehktxf3z3x4w7gy7"
 /** Recorded lines, 1-based: the delegating calls and both children's first frames, the guided child's
  * next message and its call, the permission it asks, its resolution, and the child's last message. */
 const STARTED = [3, 28] as const
@@ -19,11 +19,11 @@ const GUIDED = [32, 40] as const
 const ASKED = 41
 const RESOLVED = 44
 const LAST_MESSAGE = 48
-const FIRST = "find-the-callers"
-const SECOND = "find-the-callers-2"
-const THIRD = "find-the-callers-3"
+const FIRST = "tsk_find-the-callers"
+const SECOND = "tsk_find-the-callers-2"
+const THIRD = "tsk_find-the-callers-3"
 const THIRD_LABEL = "Check the callers again"
-const RESET_MESSAGE = "CgxTWBKzjRhvNjg2Y3EYD"
+const RESET_MESSAGE = "msg_01m772kht6etetw21907h3rd46"
 const RESET_TEXT = "The final assumption is checked."
 const REPLACEMENT_TEXT = "The replacement answer survived the reset."
 const FAILURE = "The model provider refused the request."

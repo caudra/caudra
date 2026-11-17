@@ -3,7 +3,7 @@ use caudra_config::sandbox::{
 };
 use caudra_storage::{
     StateDir,
-    id::CaudraId,
+    id::SandboxId,
     private_file::{FileRevision, PrivateFile, PrivateFileError},
     workspace_binding::StoredWorkspaceBinding,
 };
@@ -89,7 +89,7 @@ impl LifecycleIntent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceRecord {
-    pub id: CaudraId,
+    pub id: SandboxId,
     pub name: SandboxName,
     pub ownership: Ownership,
     pub provider_name: SandboxName,
@@ -195,7 +195,7 @@ impl Store {
         self.load()?.1.records.remove(name).ok_or(Error::Missing)
     }
 
-    pub fn by_id(&self, id: CaudraId) -> Result<InstanceRecord> {
+    pub fn by_id(&self, id: SandboxId) -> Result<InstanceRecord> {
         self.list()?
             .into_iter()
             .find(|record| record.id == id)

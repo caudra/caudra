@@ -11,7 +11,7 @@ use std::sync::Arc;
 use caudra_link::control::{Control, Message};
 use caudra_link::identity::Locator;
 use caudra_link::{ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, copy, split};
 use tokio::task::JoinSet;
@@ -131,7 +131,7 @@ impl LinkHub {
 
     /// The link of the process of node `node` that announced `session`,
     /// while it is linked.
-    fn holder(&self, node: &str, session: CaudraId) -> Option<Link> {
+    fn holder(&self, node: &str, session: SessionId) -> Option<Link> {
         self.linked()
             .get(node)?
             .holder(session)
@@ -142,7 +142,7 @@ impl LinkHub {
 /// Whether the server's own `host` runs `session`, so holds its lease. A process sharing the
 /// server's key that let the session go, as moving it to the server does, still announces it
 /// until its next inventory, and would refuse a channel relayed to it.
-async fn shows(host: &NativeHost, session: CaudraId) -> bool {
+async fn shows(host: &NativeHost, session: SessionId) -> bool {
     let sessions = Arc::clone(&host.sessions);
     blocking(move || sessions.sessions().iter().any(|shown| shown.id == session))
         .await

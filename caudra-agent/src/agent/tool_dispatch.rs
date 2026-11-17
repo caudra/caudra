@@ -2514,7 +2514,7 @@ mod tests {
     const SHELL_CHILD_TASK: &str = "shell-child-task";
     const NAMED_SHELL_COMMAND: &str = "cargo test private_test_name";
     const NAMED_SHELL_OUTPUT: &str = "output-cargo-test";
-    const NAMED_SHELL_TASK: &str = "shell-cargo-test";
+    const NAMED_SHELL_TASK: &str = "tsk_shell-cargo-test";
     const DURATION_DEFAULT_SECS: u64 = 120;
     const ASYNC_ERA_TIMEOUT_SECS: u64 = 3_600;
     const PROMOTION_FORBIDS_RERUN: &str = "Do not re-run it";
@@ -3618,7 +3618,7 @@ mod tests {
             } else {
                 done.output_ref.unwrap()
             };
-            assert_eq!(reference.id.as_str(), NAMED_SHELL_OUTPUT);
+            assert_eq!(reference.id.body(), NAMED_SHELL_OUTPUT);
             assert_eq!(
                 fixture
                     .ctx

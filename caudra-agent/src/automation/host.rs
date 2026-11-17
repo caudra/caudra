@@ -23,7 +23,7 @@ use caudra_automation::host::{
 };
 use caudra_automation::limits::LimitRefusal;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
 use event_listener::Event as Notify;
 use serde_json::{Map, Value};
@@ -64,7 +64,7 @@ pub(super) struct FiringJob {
     pub(super) state: Value,
     pub(super) args: Arc<Map<String, Value>>,
     pub(super) state_dir: StateDir,
-    pub(super) session_id: CaudraId,
+    pub(super) session_id: SessionId,
 }
 
 pub(super) struct FiringHost {

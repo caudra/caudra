@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
+import { AppMenu, DrawerToggle } from "@/components/shell"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { HelpButton } from "@/docs/help-button"
 import { usePhoneLayout } from "@/hooks/use-mobile"
@@ -47,18 +48,22 @@ function Unavailable() {
   const { panel } = usePanel()
   return <div className="flex min-h-0 flex-1 flex-col gap-2 p-2" data-testid="workbench-unavailable">
     <div className="flex items-start">
+      {phone && <DrawerToggle />}
       {reason && <p className="flex-1 px-2 pt-2 text-sm text-muted-foreground">{reason}</p>}
-      {phone && <PhoneHelp panel={panel} />}
+      {phone && <PhoneEnd panel={panel} />}
     </div>
     {failed && <button className="wb-action self-start border" onClick={() => { void refreshProjects() }}>Refresh projects</button>}
     <WorktreeChoice />
   </div>
 }
 
-/** On a phone, Files and Changes have no title row, so their help sits in the panel. */
-function PhoneHelp({ panel }: { panel: PanelSelection }) {
+/** On a phone, Files and Changes have no title row, so their help and the app menu sit in the panel. */
+function PhoneEnd({ panel }: { panel: PanelSelection }) {
   if (panel !== "files" && panel !== "changes") return null
-  return <HelpButton className="ml-auto" topic={panel} label={panel === "files" ? "Files" : "Changes"} />
+  return <div className="ml-auto flex">
+    <HelpButton topic={panel} label={panel === "files" ? "Files" : "Changes"} />
+    <AppMenu />
+  </div>
 }
 
 function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
@@ -80,11 +85,12 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
   </ToggleGroup>
   return <>
     <div className="flex min-h-8 shrink-0 items-center border-b px-2">
+      {phone && <DrawerToggle />}
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={worktree.root}>{worktree.root.split("/").at(-1)}</span>
       <MachineName node={nodeOf(worktree)} />
       <button className="wb-action" onClick={() => setPicker({ kind: "quick" })}>Quick open</button>
       <button className="wb-action" onClick={() => setPicker({ kind: "search" })}>Search</button>
-      {phone && <PhoneHelp panel={panel} />}
+      {phone && <PhoneEnd panel={panel} />}
     </div>
     {workbench.watch && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">{workbench.watch}</p>}
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}

@@ -149,7 +149,7 @@ mod tests {
 
     use caudra_agent::secrets::{SecretValue, SecretVaults};
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use tempfile::TempDir;
     use workcell_tool_contract::shell_env::EnvPattern;
 
@@ -184,7 +184,7 @@ mod tests {
     fn the_summary_names_session_secrets_without_values() {
         let temp = TempDir::new().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets
             .set(SECRET_NAME, SecretValue::new(SECRET_VALUE.to_owned()))
             .unwrap();

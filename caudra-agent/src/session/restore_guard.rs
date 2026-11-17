@@ -2,7 +2,7 @@ use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 
 use crate::session::session_queue::SessionQueue;
 
@@ -21,12 +21,12 @@ pub trait RestoreGuard: Send + Sync {
 /// Keeps a session's queued turns, and the runs nobody prompted, from starting until dropped.
 pub struct TurnHold {
     queue: SessionQueue,
-    controller: CaudraId,
+    controller: ControllerId,
 }
 
 impl TurnHold {
     pub(crate) fn new(queue: &SessionQueue) -> Self {
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         queue.allow_next_turn(controller, false);
         Self {
             queue: queue.clone(),

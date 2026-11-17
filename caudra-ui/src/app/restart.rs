@@ -18,7 +18,7 @@ use caudra_agent::session::control::SessionRequest;
 use caudra_automation::event::StartedBy;
 use caudra_config::ResumeInterrupted;
 use caudra_providers::{Message, RequestOptions};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::CallId;
 use caudra_storage::now_epoch;
 use caudra_storage::sessions::{StoredOpenRun, StoredSubagent, StoredSubagentOutcome};
 use tracing::{info, warn};
@@ -333,7 +333,7 @@ impl App {
         };
         let job = job.clone();
         smol::spawn(async move {
-            let call_id = CaudraId::generate().to_string();
+            let call_id = CallId::generate().to_string();
             let (_trigger, cancel) = CancelToken::new();
             let resumed = async {
                 let mut ctx =

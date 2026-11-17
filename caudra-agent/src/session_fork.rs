@@ -7,14 +7,14 @@ use caudra_providers::{
     DocumentSource, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
     active_history_items, resolve_history_head,
 };
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::OutputId;
+use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
     PermissionMode, SessionError, SessionMeta, StoredImage, StoredMode, StoredPlanTarget,
     StoredSubagent, StoredSubagentTaskSpec,
 };
-use caudra_storage::tool_outputs::ToolOutputId;
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
@@ -50,7 +50,7 @@ pub enum SessionForkError {
     #[error("resolve the history to fork: {0}")]
     History(Box<HistoryProjectionError>),
     #[error("{0} is no prompt in the conversation to fork")]
-    UnknownPrompt(CaudraId),
+    UnknownPrompt(MessageId),
     #[error("save fork session {target}: {source}")]
     Save {
         target: SessionRef,
@@ -104,7 +104,7 @@ pub struct ForkedPlan {
 pub fn copy_plan(
     storage: &StateDir,
     source: &StoredSession,
-    owner: CaudraId,
+    owner: SessionId,
     plan: ForkedPlan,
     documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
 ) -> Result<ForkedPlan, String> {
@@ -237,11 +237,11 @@ fn next_fork_title(storage: &StateDir, source: &StoredSession) -> Result<String,
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeforePrompt {
     /// The prompt's message, the group id its items share.
-    pub message: CaudraId,
+    pub message: MessageId,
     /// `None` when the prompt opened the conversation.
-    pub head: Option<CaudraId>,
+    pub head: Option<ItemId>,
     /// The first item of the prompt's message, where a file revert measures from.
-    pub first: CaudraId,
+    pub first: ItemId,
     pub text: String,
     pub images: Vec<ImageSource>,
     /// The PDFs it carried, as stored: their bytes stay in the media store.
@@ -250,7 +250,7 @@ pub struct BeforePrompt {
 
 /// The point before the user prompt committed as `message`, the group id its
 /// items share. `None` when no such prompt is among `items`.
-pub fn before_prompt(items: &[HistoryItem], message: CaudraId) -> Option<BeforePrompt> {
+pub fn before_prompt(items: &[HistoryItem], message: MessageId) -> Option<BeforePrompt> {
     let group: Vec<_> = items
         .iter()
         .filter(|item| item.group_id == message)
@@ -306,7 +306,7 @@ pub fn before_prompt(items: &[HistoryItem], message: CaudraId) -> Option<BeforeP
 
 /// The message the user prompted last among `items`: the newest typed turn,
 /// never a delivery from a task, workflow, automation, autopilot or peer.
-pub fn last_prompt(items: &[HistoryItem]) -> Option<CaudraId> {
+pub fn last_prompt(items: &[HistoryItem]) -> Option<MessageId> {
     items.iter().rev().find_map(|item| match &item.kind {
         HistoryItemKind::User {
             origin: UserOrigin::Turn,
@@ -343,7 +343,7 @@ pub fn fork_stored_session_before(
     storage: &StateDir,
     source: &StoredSession,
     target: ForkTarget<'_>,
-    message: CaudraId,
+    message: MessageId,
 ) -> Result<Vec<HistoryItem>, SessionForkError> {
     let before = stored_prompt(source, message)?;
     let kept = active_history_items(source.messages(), before.head)?;
@@ -353,13 +353,13 @@ pub fn fork_stored_session_before(
 /// The prompt committed as `message` on `source`'s active branch.
 pub fn stored_prompt(
     source: &StoredSession,
-    message: CaudraId,
+    message: MessageId,
 ) -> Result<BeforePrompt, SessionForkError> {
     let active = active_history_items(source.messages(), active_head(source))?;
     before_prompt(&active, message).ok_or(SessionForkError::UnknownPrompt(message))
 }
 
-fn active_head(source: &StoredSession) -> Option<CaudraId> {
+fn active_head(source: &StoredSession) -> Option<ItemId> {
     resolve_history_head(
         source.messages(),
         source.meta.history_head,
@@ -412,7 +412,7 @@ fn fork_history(
 
 /// The group of each prompt `items` hold, in order, which a copy that
 /// rebases the items keeps in the same order under new ids.
-fn prompt_groups(items: &[HistoryItem]) -> Vec<CaudraId> {
+fn prompt_groups(items: &[HistoryItem]) -> Vec<MessageId> {
     let mut groups = Vec::new();
     for item in items {
         if matches!(
@@ -451,7 +451,7 @@ fn rebase_history(items: Vec<HistoryItem>) -> Result<Vec<HistoryItem>, HistoryPr
 /// Every output `histories` reference, each once.
 pub fn history_output_ids<'a>(
     histories: impl IntoIterator<Item = &'a [HistoryItem]>,
-) -> Vec<ToolOutputId> {
+) -> Vec<OutputId> {
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for item in histories.into_iter().flatten() {
@@ -485,7 +485,7 @@ fn save_fork(
     target: &ForkTarget<'_>,
     history: &[HistoryItem],
     subagent_histories: HashMap<String, Vec<HistoryItem>>,
-    turn_totals: HashMap<CaudraId, TurnTotals>,
+    turn_totals: HashMap<MessageId, TurnTotals>,
 ) -> Result<(), SessionForkError> {
     let mut fork = target.workspace_binding.map_or_else(
         || StoredSession::new(&source.model, target.cwd),
@@ -850,6 +850,7 @@ fn collect_task_metadata(content: &str, ids: &mut HashSet<String>) {
 mod tests {
     use caudra_providers::{ContentBlock, Message, Role, TaskEventOrigin};
     use caudra_storage::background::TaskRecord;
+    use caudra_storage::id::SandboxId;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
         StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
@@ -1590,7 +1591,7 @@ mod tests {
             "/source",
             remote
                 .clone()
-                .with_sandbox_record(SessionRef::generate().id())
+                .with_sandbox_record(SandboxId::generate())
                 .unwrap(),
         );
         source.meta.structured_permission_rules = vec![stored_structured_rule()];
@@ -1606,11 +1607,8 @@ mod tests {
         });
         source
             .replace_messages(History::new(vec![Message::user(FORK_HISTORY.into())]).into_items());
-        let binding = remote_target.then(|| {
-            remote
-                .with_sandbox_record(SessionRef::generate().id())
-                .unwrap()
-        });
+        let binding =
+            remote_target.then(|| remote.with_sandbox_record(SandboxId::generate()).unwrap());
         let target_id = SessionRef::generate();
         let cwd = if remote_target {
             "."
@@ -1709,7 +1707,7 @@ mod tests {
                 .into_items(),
         );
         let later = source.messages().last().unwrap().group_id;
-        let message = if known { later } else { CaudraId::generate() };
+        let message = if known { later } else { MessageId::generate() };
         let target_id = SessionRef::generate();
 
         let result = fork_stored_session_before(&storage, &source, target(&target_id), message);

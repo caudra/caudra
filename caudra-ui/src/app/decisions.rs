@@ -16,7 +16,7 @@ use caudra_config::{ClockFormat, FeatureMode};
 use caudra_storage::StateDir;
 use caudra_storage::decision_log::{DecisionFilter, DecisionLog, DecisionLogError};
 use caudra_storage::engine_decisions::StoredEngineDecision;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -349,7 +349,7 @@ impl App {
 /// display alone, so a restore goes on without them.
 pub(super) fn load_engine_decisions(
     storage: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Vec<StoredEngineDecision> {
     SessionDatabase::open(storage)
         .and_then(|database| database.load_engine_decisions(session_id))

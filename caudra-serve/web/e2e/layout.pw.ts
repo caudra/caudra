@@ -11,7 +11,7 @@ import { APP_MENU } from "../src/lib/menu-labels"
 const exec = promisify(execFile)
 const WIDTH_SLACK_PX = 1
 const BANNER_LINE_PX = 34
-const CHAT_HEADER_ROW_PX = 40
+const EDGE_SLACK_PX = 1
 
 /** Signs in, returning the project the server runs in. */
 async function signIn(page: Page): Promise<string> {
@@ -92,7 +92,7 @@ test("an unreachable server says so above the workspace, on one line where the s
   if (box.width >= PHONE_LAYOUT_PX) expect(box.height).toBeLessThanOrEqual(BANNER_LINE_PX)
 })
 
-test("a session's header is one row, and the tab rows beside it are level", async ({ page }) => {
+test("a session's conversation starts right under its tab, and the tab rows beside it are level", async ({ page }) => {
   test.skip(page.viewportSize()!.width < PHONE_LAYOUT_PX, "a phone has no right panel")
   const project = await signIn(page)
   if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
@@ -100,12 +100,12 @@ test("a session's header is one row, and the tab rows beside it are level", asyn
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()
   const height = async (locator: Locator) => (await locator.boundingBox())!.height
-  const header = page.locator(".chat-header")
-  expect(await height(header)).toBeLessThanOrEqual(CHAT_HEADER_ROW_PX)
+  const tabBar = (await page.locator(".tab-bar").boundingBox())!
+  const conversation = (await page.getByTestId("message-list").boundingBox())!
+  expect(Math.abs(conversation.y - (tabBar.y + tabBar.height))).toBeLessThanOrEqual(EDGE_SLACK_PX)
 
   await page.getByRole("button", { name: "Open right panel", exact: true }).click()
   const panelTabs = page.getByRole("navigation", { name: "Right panel", exact: true })
   await expect(panelTabs).toBeVisible()
-  expect(await height(header)).toBeLessThanOrEqual(CHAT_HEADER_ROW_PX)
   expect(await height(panelTabs)).toBe(await height(page.getByTestId("main-tabs")))
 })

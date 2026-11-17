@@ -7,7 +7,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::id::CaudraId;
+use crate::id::{OperationId, SessionId};
 use crate::sessions::{
     SESSIONS_DB_FILE, SessionDatabase, SessionError, SessionMeta, from_i64, to_i64,
 };
@@ -27,7 +27,7 @@ const INVALID_RECEIPT_ID: &str = "receipt identity does not match its operation"
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PermissionOwner {
     Persistent,
-    Conversation(CaudraId),
+    Conversation(SessionId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +61,7 @@ pub struct PermissionSnapshot {
 impl PermissionSnapshot {
     pub fn apply_to_meta(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         meta: &mut SessionMeta,
     ) -> Result<(), PermissionMutationError> {
         if self.revision.owner != PermissionOwner::Conversation(session_id)
@@ -93,13 +93,13 @@ pub enum PermissionMutation {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PreparedPermissionMutation {
-    operation_id: CaudraId,
+    operation_id: OperationId,
     expected: Vec<PermissionSnapshot>,
     targets: Vec<PermissionSnapshot>,
 }
 
 impl PreparedPermissionMutation {
-    pub fn operation_id(&self) -> CaudraId {
+    pub fn operation_id(&self) -> OperationId {
         self.operation_id
     }
 
@@ -146,7 +146,7 @@ impl PreparedPermissionMutation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionCommitReceipt {
-    pub operation_id: CaudraId,
+    pub operation_id: OperationId,
     pub committed: PermissionGeneration,
     pub revisions: Vec<PermissionRevision>,
 }
@@ -218,7 +218,7 @@ pub fn prepare_mutations(
         validate_snapshot(snapshot)?;
     }
     let prepared = PreparedPermissionMutation {
-        operation_id: CaudraId::generate(),
+        operation_id: OperationId::generate(),
         expected,
         targets,
     };
@@ -359,7 +359,7 @@ impl SessionDatabase {
 
     pub fn permission_receipt(
         &self,
-        operation_id: CaudraId,
+        operation_id: OperationId,
     ) -> Result<Option<PermissionCommitReceipt>, PermissionMutationError> {
         receipt_on(self.connection(), operation_id)
             .map(|receipt| receipt.map(|(_, receipt)| receipt))
@@ -563,7 +563,7 @@ fn write_target(
 
 fn receipt_on(
     connection: &Connection,
-    operation_id: CaudraId,
+    operation_id: OperationId,
 ) -> Result<Option<(String, PermissionCommitReceipt)>, PermissionMutationError> {
     connection
         .query_row(
@@ -604,7 +604,7 @@ mod tests {
         PermissionOwner, PermissionRecordIdentity, PreparedPermissionMutation,
         permission_databases_shared, prepare_mutation, prepare_mutations,
     };
-    use crate::id::CaudraId;
+    use crate::id::{OperationId, RuleId, SessionId};
     use crate::permission_state::{
         PERMISSION_LABEL_MAX_BYTES, PERMISSION_RULES, PermissionArgumentConstraint,
         PermissionExecutorKind, PermissionLifetime, PermissionRuleRecord, PermissionState,
@@ -659,7 +659,7 @@ mod tests {
         effect: StructuredPermissionEffect,
     ) -> PermissionRuleRecord {
         PermissionRuleRecord {
-            id: CaudraId::generate().to_string(),
+            id: RuleId::generate().to_string(),
             project: (lifetime == PermissionLifetime::Project).then(|| PathBuf::from(PROJECT)),
             rule: StructuredPermissionRule {
                 subject: PermissionSubject::Native {
@@ -1574,7 +1574,7 @@ mod tests {
             .unwrap();
         let transaction = database.connection().unchecked_transaction().unwrap();
         for _ in 0..PERMISSION_RECEIPT_LIMIT {
-            transaction.execute("INSERT INTO permission_receipts (operation_id, fingerprint, receipt) VALUES (?1, '', ?2)", params![CaudraId::generate().as_bytes().as_slice(), serde_json::to_string(&receipt).unwrap()]).unwrap();
+            transaction.execute("INSERT INTO permission_receipts (operation_id, fingerprint, receipt) VALUES (?1, '', ?2)", params![OperationId::generate().as_bytes().as_slice(), serde_json::to_string(&receipt).unwrap()]).unwrap();
         }
         transaction.commit().unwrap();
         create(
@@ -1702,7 +1702,7 @@ mod tests {
             StructuredPermissionEffect::Allow,
         );
         create(&database, PermissionOwner::Persistent, original.clone());
-        let missing = PermissionOwner::Conversation(CaudraId::generate());
+        let missing = PermissionOwner::Conversation(SessionId::generate());
         let snapshots = database
             .permission_snapshots(&[PermissionOwner::Persistent, missing.clone()])
             .unwrap();
@@ -2233,7 +2233,7 @@ mod tests {
         let expected = database
             .permission_snapshot(PermissionOwner::Persistent)
             .unwrap();
-        database.connection().execute("UPDATE permission_receipts SET receipt = json_set(receipt, '$.operation_id', ?1) WHERE operation_id = ?2", params![CaudraId::generate().to_string(), prepared.operation_id().as_bytes().as_slice()]).unwrap();
+        database.connection().execute("UPDATE permission_receipts SET receipt = json_set(receipt, '$.operation_id', ?1) WHERE operation_id = ?2", params![OperationId::generate().to_string(), prepared.operation_id().as_bytes().as_slice()]).unwrap();
         let error = if replay {
             database.commit_permission_mutation(&prepared).unwrap_err()
         } else {

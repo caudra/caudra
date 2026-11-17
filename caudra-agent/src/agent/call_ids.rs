@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use caudra_providers::{CaudraId, ContentBlock, ProviderEvent, StreamResponse};
+use caudra_providers::{ContentBlock, ProviderEvent, StreamResponse};
+use caudra_storage::id::CallId;
 use tracing::warn;
-
-const MINTED_PREFIX: &str = "call_";
 
 /// The ids a session's tool calls go by. Results, stored outputs, the changes
 /// list and every client's cards key a call by its id across the whole
@@ -93,7 +92,7 @@ impl CallIds {
             return id.clone();
         }
         let id = if raw.is_empty() || self.taken.contains(raw) {
-            let minted = format!("{MINTED_PREFIX}{}", CaudraId::generate());
+            let minted = CallId::generate().to_string();
             warn!(provider_id = raw, id = %minted, "tool call id empty or already used; minted a fresh one");
             minted
         } else {

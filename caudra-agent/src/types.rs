@@ -19,7 +19,7 @@ use caudra_storage::autopilot::AutopilotEnd;
 use caudra_storage::background::{JobKind, JobOwner, ShellJobMetadata};
 use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
@@ -3345,19 +3345,19 @@ pub enum GuidanceOrigin {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     UserExchangeAdmitted {
-        group_id: CaudraId,
+        group_id: MessageId,
     },
     /// A task's user text under the id its saved history keeps, without
     /// admitting a main-session exchange or changing session activity.
     ChildUserMessage {
-        id: CaudraId,
+        id: MessageId,
         text: String,
     },
     /// The PDFs an admitted user's message carries once the media store holds
     /// them, the ones it was sent with and the ones its mentions attached.
     /// Follows its [`AgentEvent::UserExchangeAdmitted`], when it carries any.
     UserDocumentsStored {
-        group_id: CaudraId,
+        group_id: MessageId,
         documents: Vec<DocumentSource>,
     },
     TaskAdmitted(TaskCard),
@@ -3365,7 +3365,7 @@ pub enum AgentEvent {
     /// its history items are committed with, and the model and level its
     /// request carries, which is what the message's history stamp will say.
     MessageStarted {
-        id: CaudraId,
+        id: MessageId,
         model: String,
         thinking: Option<String>,
     },
@@ -3589,7 +3589,7 @@ pub enum AgentEvent {
     },
     QueueItemConsumed {
         id: crate::QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         text: String,
         #[serde(skip)]
         images: Vec<ImageSource>,
@@ -3603,7 +3603,7 @@ pub enum AgentEvent {
     },
     QueueItemRemoved {
         id: crate::QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         /// Why the session took the prompt and ran nothing: the stop its start needed failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<String>,
@@ -3616,11 +3616,11 @@ pub enum AgentEvent {
     },
     QueueCompactStarted {
         id: crate::QueueItemId,
-        message_id: CaudraId,
+        message_id: MessageId,
     },
     QueueCompactFinished {
         id: crate::QueueItemId,
-        message_id: CaudraId,
+        message_id: MessageId,
         outcome: CompactOutcome,
     },
     /// Guidance was queued on a running task's steering queue, which a task
@@ -3827,7 +3827,7 @@ impl From<DecisionNote> for AgentEvent {
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueConsumedItem {
     pub id: crate::QueueItemId,
-    pub message_id: Option<CaudraId>,
+    pub message_id: Option<MessageId>,
     pub text: String,
     #[serde(skip)]
     pub images: Vec<ImageSource>,
@@ -4613,7 +4613,7 @@ pub struct EventSender {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProvenance {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub task_id: String,
     pub invocation_id: String,
 }
@@ -7345,6 +7345,44 @@ mod tests {
         assert_eq!(summary.body, visible);
     }
 
+    /// Shared with the web client's port in `caudra-serve/web`, so the two
+    /// cannot drift on which thoughts name themselves.
+    const REASONING_SUMMARY_CASES: &str = include_str!("../testdata/reasoning_summary.json");
+
+    #[derive(Deserialize)]
+    struct ExpectedSummary {
+        title: Option<String>,
+        body: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ReasoningSummaryCase {
+        name: String,
+        text: String,
+        #[serde(flatten)]
+        settled: ExpectedSummary,
+        streaming: ExpectedSummary,
+    }
+
+    fn assert_summary(name: &str, actual: ReasoningSummary<'_>, expected: &ExpectedSummary) {
+        assert_eq!(actual.title, expected.title.as_deref(), "{name}");
+        assert_eq!(actual.body, expected.body, "{name}");
+    }
+
+    #[test]
+    fn reasoning_summary_matches_the_shared_cases() {
+        let cases: Vec<ReasoningSummaryCase> =
+            serde_json::from_str(REASONING_SUMMARY_CASES).unwrap();
+        for case in &cases {
+            assert_summary(&case.name, reasoning_summary(&case.text), &case.settled);
+            assert_summary(
+                &case.name,
+                streaming_reasoning_summary(&case.text, &case.text),
+                &case.streaming,
+            );
+        }
+    }
+
     const WORKFLOW_RUN_ID: &str = "wf-run-1";
     const WORKFLOW_EPOCH: u64 = 3;
     const WORKFLOW_CALL_KEY: u64 = 42;
@@ -7482,7 +7520,7 @@ mod tests {
     fn task_identity_survives_rebinding_relay_and_serialization() {
         let (tx, _) = flume::unbounded();
         let origin = TaskProvenance {
-            session_id: CaudraId::generate(),
+            session_id: SessionId::generate(),
             task_id: "task".into(),
             invocation_id: "invocation".into(),
         };

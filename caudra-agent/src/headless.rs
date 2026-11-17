@@ -33,7 +33,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{CallId, ItemId, MessageId, OperationId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
@@ -279,7 +279,7 @@ impl PermissionPublication for SessionPermissionPublication {
 
     fn receipt(
         &self,
-        operation_id: CaudraId,
+        operation_id: OperationId,
     ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
         Ok(self
             .database
@@ -386,7 +386,7 @@ impl SessionStore {
         transcript
     }
 
-    fn history_head(&self) -> Option<CaudraId> {
+    fn history_head(&self) -> Option<ItemId> {
         resolve_history_head(
             self.session.messages(),
             self.session.meta.history_head,
@@ -395,7 +395,7 @@ impl SessionStore {
     }
 
     fn open(
-        session_id: CaudraId,
+        session_id: SessionId,
         cwd: &str,
         model_spec: &str,
         lease: Arc<SessionLease>,
@@ -408,7 +408,7 @@ impl SessionStore {
     #[cfg(test)]
     fn open_in(
         dir: StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         cwd: &str,
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
@@ -418,7 +418,7 @@ impl SessionStore {
 
     fn open_in_with_lease(
         dir: StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         cwd: &str,
         model_spec: &str,
         lease: Arc<SessionLease>,
@@ -1120,7 +1120,7 @@ impl SessionStore {
     async fn rewind_before(
         &mut self,
         history: &History,
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         saving: Saving<'_>,
     ) -> Result<(BeforePrompt, History, RestoreReport), RewindError> {
         let message = message
@@ -1150,7 +1150,7 @@ impl SessionStore {
     /// as the revert it stands in.
     async fn restore_at(
         &mut self,
-        head: Option<CaudraId>,
+        head: Option<ItemId>,
         pending: Option<PendingConversationRevert>,
         saving: Saving<'_>,
     ) -> Result<History, RewindError> {
@@ -1240,7 +1240,7 @@ impl SessionStore {
         &mut self,
         changes: &mut SessionChanges,
         files: FileScope<'_>,
-        item_id: CaudraId,
+        item_id: ItemId,
         mode: RestoreMode,
         saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
@@ -1948,7 +1948,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
 
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
 
-    let session_id = CaudraId::generate();
+    let session_id = SessionId::generate();
     let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
     let session_ref = SessionRef::from(session_id);
@@ -2275,7 +2275,7 @@ fn forward_print_failure(store: &mut SessionStore, message: String, events: &Eve
 fn open_print_store(
     params: &HeadlessParams,
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     working_dir: &str,
 ) -> Result<SessionStore, InteractiveStartError> {
     let unavailable =
@@ -4082,7 +4082,7 @@ impl Resumer for TaskRestarter {
         let held = background.hold_restart();
         smol::spawn(async move {
             let _held = held;
-            let call_id = CaudraId::generate().to_string();
+            let call_id = CallId::generate().to_string();
             let resumed = async {
                 let mut ctx = restart_context(
                     &host,
@@ -4266,7 +4266,7 @@ fn restored_cost(session: &StoredSession, model: &Model) -> Option<f64> {
 /// no question tool, so they never wait on input, nor on an item autopilot left to them.
 #[allow(clippy::too_many_arguments)]
 fn session_view(
-    session_id: CaudraId,
+    session_id: SessionId,
     title: &str,
     mode: &AgentMode,
     goal: &GoalHandle,
@@ -4645,7 +4645,7 @@ pub enum GuideError {
 #[derive(Debug, thiserror::Error)]
 pub enum RewindError {
     #[error("{0} is no prompt of the conversation")]
-    UnknownPrompt(CaudraId),
+    UnknownPrompt(MessageId),
     #[error("the conversation has no prompt to go back to")]
     NoPrompt,
     #[error("prompts are waiting to run")]
@@ -4667,7 +4667,7 @@ pub enum RewindError {
 /// [`LiveSession::transition`].
 enum TransitionRequest {
     Rewind {
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         response: flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     },
     Revert {
@@ -4701,7 +4701,7 @@ impl HeldRewinds {
     pub async fn next(
         &self,
     ) -> (
-        Option<CaudraId>,
+        Option<MessageId>,
         flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     ) {
         match self.0.recv_async().await {
@@ -4865,10 +4865,7 @@ impl SessionShares {
 type Reverted = (RestoreOutcome, Option<History>, RestoreReport);
 
 enum RevertAction {
-    Revert {
-        item_id: CaudraId,
-        mode: RestoreMode,
-    },
+    Revert { item_id: ItemId, mode: RestoreMode },
     Unrevert,
 }
 
@@ -4976,7 +4973,7 @@ fn standing_reminder(text: &str) -> bool {
 
 /// What [`InteractiveHandle::fork`] read of the session for [`fork_session`].
 struct ForkRequest {
-    before: Option<CaudraId>,
+    before: Option<MessageId>,
     into: Option<Box<ForkInto>>,
     permission_mode: PermissionMode,
     /// The prompt of the run going when the fork was asked.
@@ -5517,7 +5514,7 @@ fn refused(runtime: Refusable) -> bool {
 /// cannot start: the session then runs without them until a boundary starts them.
 async fn start_background(
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     guidance: &TaskGuidance,
 ) -> Option<BackgroundTasks> {
     #[cfg(debug_assertions)]
@@ -5538,7 +5535,7 @@ async fn start_background(
 struct OwedRuntimes<StartAt> {
     background_enabled: bool,
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     work: SessionRuntimes,
     resources: SessionResourceSlot,
     workflow_start_at: StartAt,
@@ -5910,6 +5907,7 @@ fn bounded(text: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use crate::session::control::QueueControl;
+    use caudra_storage::id::ControllerId;
 
     use caudra_automation::event::{ArmedReason, EventDetail, GoalVerdict as FinishedVerdict};
     use caudra_automation::request::GoalClaim;
@@ -6317,7 +6315,7 @@ mod tests {
 
         fn receipt(
             &self,
-            operation_id: CaudraId,
+            operation_id: OperationId,
         ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
             self.0.receipt(operation_id)
         }
@@ -6412,7 +6410,7 @@ mod tests {
             if other_database {
                 session_id()
             } else {
-                CaudraId::generate()
+                SessionId::generate()
             },
             CWD,
             MODEL_SPEC,
@@ -6892,7 +6890,7 @@ mod tests {
                 responses.send(response).unwrap();
             }
             let handle = session.spawn(false).await;
-            let prompt_id = CaudraId::generate();
+            let prompt_id = MessageId::generate();
 
             handle
                 .queue
@@ -6970,7 +6968,7 @@ mod tests {
                 prompt(QUEUED_PROMPT),
                 PromptAdmission::Queue,
                 Some(Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: CONTROLLER_LABEL.into(),
                 }),
             )
@@ -7712,7 +7710,7 @@ mod tests {
     fn session_activity_counts_admission_and_chat_events_only(print: bool) {
         let tmp = TempDir::new().unwrap();
         let mut store = store_in(&tmp);
-        let group_id = CaudraId::generate();
+        let group_id = MessageId::generate();
         let mut events = vec![
             main_run(AgentEvent::UserExchangeAdmitted { group_id }),
             main_run(AgentEvent::UserExchangeAdmitted { group_id }),

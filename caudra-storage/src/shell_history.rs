@@ -12,7 +12,7 @@ use tracing::warn;
 use crate::{
     StorageError,
     background::JobOwner,
-    id::CaudraId,
+    id::SessionId,
     sessions::{RuntimeRetry, SessionDatabase, SessionError, to_i64},
 };
 
@@ -154,7 +154,7 @@ impl SessionDatabase {
     /// active one never is.
     pub fn save_shell_execution_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         record: &ShellExecutionRecord,
         output: Option<&Value>,
         retry: &RuntimeRetry<'_>,
@@ -199,7 +199,7 @@ impl SessionDatabase {
     /// longer parses is left out rather than guessed at.
     pub fn shell_executions(
         &self,
-        session: CaudraId,
+        session: SessionId,
         before: Option<&ShellHistoryCursor>,
         limit: usize,
     ) -> Result<Vec<ShellExecutionRecord>, SessionError> {
@@ -236,7 +236,7 @@ impl SessionDatabase {
 
     pub fn shell_execution_output(
         &self,
-        session: CaudraId,
+        session: SessionId,
         execution_id: &str,
     ) -> Result<Option<Value>, SessionError> {
         let output = self
@@ -261,7 +261,7 @@ impl SessionDatabase {
     /// interrupted and nothing is retried.
     pub fn interrupt_shell_executions(
         &self,
-        session: CaudraId,
+        session: SessionId,
         reason: &str,
     ) -> Result<Vec<ShellExecutionRecord>, SessionError> {
         self.interrupt_shell_executions_inner(session, reason, None)
@@ -269,7 +269,7 @@ impl SessionDatabase {
 
     pub fn interrupt_shell_executions_runtime(
         &self,
-        session: CaudraId,
+        session: SessionId,
         reason: &str,
         retry: &RuntimeRetry<'_>,
     ) -> Result<Vec<ShellExecutionRecord>, SessionError> {
@@ -278,7 +278,7 @@ impl SessionDatabase {
 
     fn interrupt_shell_executions_inner(
         &self,
-        session: CaudraId,
+        session: SessionId,
         reason: &str,
         retry: Option<&RuntimeRetry<'_>>,
     ) -> Result<Vec<ShellExecutionRecord>, SessionError> {
@@ -349,7 +349,7 @@ mod tests {
     use crate::{
         StateDir,
         background::JobOwner,
-        id::CaudraId,
+        id::SessionId,
         sessions::{RuntimeRetry, Session, SessionDatabase, SessionError, TitleSource},
     };
 
@@ -400,7 +400,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> (tempfile::TempDir, SessionDatabase, CaudraId) {
+    fn fixture() -> (tempfile::TempDir, SessionDatabase, SessionId) {
         let temp = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
         let mut database = SessionDatabase::open(&state).unwrap();
@@ -411,7 +411,7 @@ mod tests {
 
     fn save(
         database: &SessionDatabase,
-        session: CaudraId,
+        session: SessionId,
         record: &ShellExecutionRecord,
         output: Option<&Value>,
     ) -> Result<bool, SessionError> {
@@ -687,7 +687,7 @@ mod tests {
     #[test]
     fn a_session_that_was_never_saved_keeps_no_record() {
         let (_temp, database, _session) = fixture();
-        let unsaved = CaudraId::generate();
+        let unsaved = SessionId::generate();
         let saved = save(
             &database,
             unsaved,

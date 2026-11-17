@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use arc_swap::ArcSwap;
 use caudra_config::{Feature, FeatureFlags};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::paths::{canonicalize_clean, config_dir};
 use caudra_storage::random_task_id;
 use caudra_storage::workflow::{
@@ -69,7 +69,7 @@ const WORKSPACE_TRANSITION_IN_PROGRESS: &str = "workspace transition in progress
 
 pub struct RuntimeDeps {
     pub state_dir: StateDir,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub cwd: PathBuf,
     /// The user's config directory, whose `workflows/` scope the catalog
     /// scans. `None` uses the real one; tests point at a tempdir.
@@ -190,7 +190,7 @@ impl WorkflowRuntime {
 
 struct Manager {
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     cwd: PathBuf,
     user_config_dir: Option<PathBuf>,
     remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
@@ -1819,7 +1819,7 @@ return result;
     struct Fixture {
         _temp: TempDir,
         state_dir: StateDir,
-        session_id: CaudraId,
+        session_id: SessionId,
         project: PathBuf,
         config: PathBuf,
         runner: Arc<FakeRunner>,
@@ -1923,13 +1923,13 @@ return result;
 
         /// A second session in the same state directory, as another
         /// Caudra process on the same machine would have.
-        fn new_session(&self) -> CaudraId {
+        fn new_session(&self) -> SessionId {
             let mut session = StoredSession::new(MODEL, self.project.to_string_lossy().as_ref());
             session.save(&self.state_dir).unwrap();
             session.id
         }
 
-        async fn spawn_as(&self, session_id: CaudraId) -> WorkflowRuntime {
+        async fn spawn_as(&self, session_id: SessionId) -> WorkflowRuntime {
             self.spawn_for(session_id, None).await
         }
 
@@ -1939,7 +1939,7 @@ return result;
 
         async fn spawn_for(
             &self,
-            session_id: CaudraId,
+            session_id: SessionId,
             decisions: Option<Decisions>,
         ) -> WorkflowRuntime {
             self.spawn_with(session_id, decisions, FeatureFlags::all())
@@ -1948,7 +1948,7 @@ return result;
 
         async fn spawn_with(
             &self,
-            session_id: CaudraId,
+            session_id: SessionId,
             decisions: Option<Decisions>,
             features: FeatureFlags,
         ) -> WorkflowRuntime {
@@ -2118,7 +2118,7 @@ return result;
                 .iter()
                 .map(|entry| entry.task_id.as_deref().unwrap())
                 .collect();
-            assert_eq!(ids, ["worker", "worker-2"]);
+            assert_eq!(ids, ["tsk_worker", "tsk_worker-2"]);
             let store =
                 WorkflowStore::spawn(fixture.state_dir.clone(), fixture.session_id).unwrap();
             let calls = store.load_calls(started.run_id.clone()).await.unwrap();
@@ -2142,10 +2142,10 @@ return result;
 
             let started = start(&handle, ECHO, None).await;
             assert_eq!(started.status, RunStatus::Active);
-            assert_eq!(started.run_id.split('-').count(), 3);
+            let words = started.run_id.strip_prefix("run_").unwrap();
+            assert_eq!(words.split('-').count(), 3);
             assert!(
-                started
-                    .run_id
+                words
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
             );
@@ -2200,7 +2200,7 @@ return result;
             );
             assert_eq!(calls[0].task_id, done.roster[0].task_id);
             let task_id = calls[0].task_id.as_deref().unwrap();
-            assert_eq!(task_id, "worker-1");
+            assert_eq!(task_id, "tsk_worker-1");
             let result: Value = serde_json::from_str(calls[0].result.as_deref().unwrap()).unwrap();
             assert_eq!(result["agent_id"], task_id);
             let events = store.load_events(started.run_id.clone()).await.unwrap();
@@ -2456,7 +2456,7 @@ return result;
             assert!(fixture.runner.history.snapshot().records().is_empty());
             for label in [first_label, blocked_label] {
                 let lease = fixture.runner.reserve_task(None, label).unwrap();
-                assert_eq!(lease.task_id(), label);
+                assert_eq!(lease.task_id(), format!("tsk_{label}"));
                 drop(lease);
             }
             runtime.shutdown().await;

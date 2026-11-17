@@ -1,10 +1,10 @@
 use caudra_agent::session::control::{ControlError, VacateHook, VacateRequest};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use flume::{Receiver, SendError, Sender};
 
 /// A removal's request that the runtime of the tab holding `session` handed back to the loop.
 pub(super) struct VacateAsk {
-    pub(super) session: CaudraId,
+    pub(super) session: SessionId,
     pub(super) request: VacateRequest,
 }
 
@@ -24,7 +24,7 @@ impl Default for VacateAsks {
 /// The hook a tab's runtime takes a removal's request with: the loop decides how the tab
 /// leaves, as for a request the tab hears itself.
 pub(super) struct TabVacateHook {
-    pub(super) session: CaudraId,
+    pub(super) session: SessionId,
     pub(super) requests: Sender<VacateAsk>,
 }
 

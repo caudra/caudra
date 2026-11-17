@@ -5,6 +5,7 @@ import { promisify } from "node:util"
 import { expect, test, type Page } from "@playwright/test"
 
 import { lastLogged, loggedSince } from "./actions"
+import { checkMachineChip } from "./menus"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
 import { instanceKey } from "../src/nodes/routing"
@@ -161,7 +162,7 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
     const fallback = await page.evaluate((id) => window.linkStatuses[id], status.session)
     expect(fallback!.held_by).toBeUndefined()
     const linkedKey = instanceKey(status.held_by!.node, reloaded)
-    await expect(page.getByTestId("node-chip")).toHaveAttribute("data-reach", "offline")
+    await checkMachineChip(page, (chip) => expect(chip).toHaveAttribute("data-reach", "offline"))
     await expect
       .poll(async () => (await loggedSince(page, beforeOff)).map((entry) => entry.msg))
       .toContainEqual(expect.objectContaining({ type: "SocketClosed", key: linkedKey }))

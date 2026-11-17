@@ -3,6 +3,8 @@ import { createMemoryHistory } from "@tanstack/react-router"
 
 import { appRouter, routedSession, routerSessionRoute } from "@/router"
 
+const LEGACY_SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
+const SESSION = "ses_0vkjvr2phecyyz4a0pmkzqbyq8"
 const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }
 
 test.each([
@@ -10,6 +12,9 @@ test.each([
   ["/sessions/session-1?panel=changes", "session-1"],
   ["/sessions/a%20b?file=src%2Fmain.ts", "a b"],
   ["/unrelated/path", null],
+  [`/sessions/${SESSION}`, SESSION],
+  [`/sessions/${LEGACY_SESSION}`, SESSION],
+  [`/sessions/${LEGACY_SESSION}%2Ftsk_review`, `${SESSION}/tsk_review`],
 ] as const)("the router reads %s", async (path, id) => {
   const router = appRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()

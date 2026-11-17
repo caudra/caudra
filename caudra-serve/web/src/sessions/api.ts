@@ -20,6 +20,9 @@ export interface ListedSession extends Partial<SessionArrangement> {
   title: string | null
   name: string
   updatedAt?: string
+  model?: string
+  firstPrompt?: string | null
+  lastPrompt?: string | null
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
   instance?: string
@@ -32,11 +35,15 @@ export function listedSession(info: SessionInfo): ListedSession {
     raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
   const archivedAt =
     typeof fields.archivedAt === "string" ? Date.parse(fields.archivedAt) / 1000 : null
+  const first = firstPrompt(info._meta)
   return {
     id: info.sessionId,
     cwd: info.cwd,
     title,
-    name: firstPrompt(info._meta) ?? title ?? info.sessionId,
+    name: first ?? title ?? info.sessionId,
+    firstPrompt: first,
+    lastPrompt: typeof fields.lastPrompt === "string" ? fields.lastPrompt : null,
+    ...(typeof fields.model === "string" ? { model: fields.model } : {}),
     ...(info.updatedAt ? { updatedAt: info.updatedAt } : {}),
     ...(typeof fields.pinned === "boolean"
       ? {
@@ -55,6 +62,14 @@ export function listedSession(info: SessionInfo): ListedSession {
  * open chat was told, else its name. */
 export function sessionLabel(session: ListedSession, openTitle: string | null | undefined): string {
   return session.title || openTitle || session.name
+}
+
+/** The prompt a row shows under its title `title`: the latest the session
+ * was sent, else its first, on one line, or null where it only repeats the
+ * title. */
+export function promptSnippet(session: ListedSession, title: string): string | null {
+  const prompt = (session.lastPrompt ?? session.firstPrompt)?.replace(/\s+/g, " ").trim()
+  return prompt && prompt.toLowerCase() !== title.trim().toLowerCase() ? prompt : null
 }
 
 /** A page of the server's session list, and where the next one starts. */

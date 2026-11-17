@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
 import { useDensity } from "@/chat/density"
-import { follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
+import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 import { inCapturedWindow } from "@/chat/following-window"
 import { NearRoot } from "@/chat/near"
@@ -24,12 +24,15 @@ const DRAW_DISTANCE_PX = 400
 const MAX_REMEMBERED_SESSIONS = 50
 /** How far a finger moves toward earlier rows before the reader has let go of the end. */
 const TOUCH_SLOP_PX = 4
+const SCROLL_INPUT_MS = 250
 /** More rows than one view shows. The list draws every row from a held
  * prompt on and keeps them drawn, so a prompt with more after it is not held. */
 const HELD_ROWS_MAX = 64
 const TURN_TITLE_CHARS = 200
 const EARLIER_KEYS = ["PageUp", "Home", "ArrowUp"]
+const LATER_KEYS = ["PageDown", "ArrowDown", " "]
 const END_KEY = "End"
+const SPACE_CONTROLS = "button, a, input, textarea, select, label, summary, [contenteditable], [role=button], [role=checkbox], [role=switch], [role=tab], [role=option], [role=menuitem], [role=radio], [role=combobox], [role=listbox], [role=slider], [role=tree]"
 /** How each session's view was left, to open it there again. */
 const remembered = new Map<string, FollowState>()
 const rowKey = (row: TimelineRow) => row.key
@@ -39,6 +42,20 @@ const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": 
 /** Padding on the scroller would be room the list never counts, so the room above the first row
  * is a header it counts, and each scroll to a row keeps the same room. */
 const LIST_TOP = <div style={{ height: LIST_TOP_PX }} aria-hidden />
+
+interface EndIntent {
+  top: number
+  distance: number
+  until: number
+  scrollbar: boolean
+}
+
+function inNestedScroller(target: EventTarget | null, scroller: HTMLElement | null): boolean {
+  for (let node = target instanceof Element ? target : null; node && node !== scroller; node = node.parentElement) {
+    if (/^(auto|scroll)$/.test(getComputedStyle(node).overflowY) && node.scrollTop + node.clientHeight < node.scrollHeight - AT_END_PX) return true
+  }
+  return false
+}
 
 /** Where the reader is: the topmost row in view, and how far its top is below
  * the view's. The list recycles its containers, so their order in the
@@ -111,15 +128,28 @@ export const MessageList = memo(function MessageList({
   const current = useRef(state)
   const seen = useRef({ prompt, rows: rows.length })
   const touchStart = useRef<number | null>(null)
+  const endIntent = useRef<EndIntent | null>(null)
   const [finding, setFinding] = useState(false)
   const [query, setQuery] = useState("")
   const [hit, setHit] = useState(0)
   const dispatch = useCallback((event: FollowEvent) => {
+    if (event.type === "released" || event.type === "resumed" || event.type === "sent") endIntent.current = null
     const next = follow(current.current, event)
     if (next === current.current) return
     current.current = next
     setState(next)
   }, [])
+  const input = (direction: number, target: EventTarget, scrollbar = false) => {
+    const node = scroller.current
+    if (direction < 0 && !inCapturedWindow(target)) dispatch({ type: "released" })
+    else {
+      endIntent.current = null
+      if (!node || current.current.mode !== "released" || inCapturedWindow(target) || inNestedScroller(target, node)) return
+      const distance = node.scrollHeight - node.clientHeight - node.scrollTop
+      if (direction > 0 && distance <= AT_END_PX) dispatch({ type: "resumed" })
+      else endIntent.current = { top: node.scrollTop, distance, until: performance.now() + SCROLL_INPUT_MS, scrollbar }
+    }
+  }
   const search = useMemo(() => {
     const wanted = query.trim().toLocaleLowerCase()
     if (!wanted) return []
@@ -180,6 +210,46 @@ export const MessageList = memo(function MessageList({
     scroller.current = list.current?.getScrollableNode() ?? null
     setScrollRoot(scroller.current)
   })
+  useEffect(() => {
+    if (!scrollRoot) return
+    const clear = () => { endIntent.current = null }
+    const releasePointer = () => {
+      if (endIntent.current?.scrollbar) clear()
+    }
+    const onScroll = () => {
+      const intent = endIntent.current
+      if (!intent || current.current.mode !== "released") return
+      const { scrollTop, scrollHeight, clientHeight } = scrollRoot
+      if (performance.now() > intent.until) {
+        clear()
+        return
+      }
+      const distance = scrollHeight - clientHeight - scrollTop
+      const approaching = scrollTop > intent.top && distance < intent.distance
+      if (approaching && distance <= AT_END_PX) dispatch({ type: "resumed" })
+      else {
+        if (approaching) intent.until = performance.now() + SCROLL_INPUT_MS
+        intent.top = scrollTop
+        intent.distance = distance
+      }
+    }
+    scrollRoot.addEventListener("scroll", onScroll)
+    window.addEventListener("resize", clear)
+    window.addEventListener("blur", clear)
+    window.addEventListener("pointerup", releasePointer)
+    window.addEventListener("pointercancel", releasePointer)
+    window.addEventListener("mouseup", releasePointer)
+    window.addEventListener("lostpointercapture", releasePointer)
+    return () => {
+      scrollRoot.removeEventListener("scroll", onScroll)
+      window.removeEventListener("resize", clear)
+      window.removeEventListener("blur", clear)
+      window.removeEventListener("pointerup", releasePointer)
+      window.removeEventListener("pointercancel", releasePointer)
+      window.removeEventListener("mouseup", releasePointer)
+      window.removeEventListener("lostpointercapture", releasePointer)
+    }
+  }, [scrollRoot, dispatch])
   useLayoutEffect(
     () => () => {
       remembered.delete(sessionId)
@@ -238,8 +308,12 @@ export const MessageList = memo(function MessageList({
         data-follow={state.mode}
         data-density={density}
         onKeyDownCapture={(event) => {
-          if (keyContext(event.target, true).typing || inCapturedWindow(event.target)) return
-          if (EARLIER_KEYS.includes(event.key)) dispatch({ type: "released" })
+          if (keyContext(event.target, true).typing || inCapturedWindow(event.target) || (event.key === " " && (event.target as Element).closest(SPACE_CONTROLS))) {
+            endIntent.current = null
+            return
+          }
+          if (EARLIER_KEYS.includes(event.key) || (event.key === " " && event.shiftKey)) input(-1, event.target)
+          else if (LATER_KEYS.includes(event.key) && !event.altKey && !event.ctrlKey && !event.metaKey) input(1, event.target)
           if (event.key !== END_KEY) return
           if (current.current.mode === "following") toEnd()
           else dispatch({ type: "resumed" })
@@ -247,18 +321,29 @@ export const MessageList = memo(function MessageList({
         onFocusCapture={(event) => {
           if (isAbove(scroller.current, event.target)) dispatch({ type: "released" })
         }}
-        onWheel={(event) => {
-          if (event.deltaY < 0 && overflows(scroller.current)) dispatch({ type: "released" })
+        onWheelCapture={(event) => {
+          if (event.ctrlKey || event.deltaY === 0) {
+            endIntent.current = null
+            return
+          }
+          if (event.deltaY > 0 || overflows(scroller.current)) input(event.deltaY, event.target)
         }}
-        onTouchStart={(event) => {
-          touchStart.current = event.touches[0]?.clientY ?? null
+        onTouchStartCapture={(event) => {
+          endIntent.current = null
+          touchStart.current = inCapturedWindow(event.target) ? null : event.touches[0]?.clientY ?? null
         }}
-        onTouchMove={(event) => {
+        onTouchMoveCapture={(event) => {
           const at = event.touches[0]?.clientY
-          if (touchStart.current !== null && at !== undefined && at - touchStart.current > TOUCH_SLOP_PX) dispatch({ type: "released" })
+          if (touchStart.current !== null && at !== undefined && Math.abs(at - touchStart.current) > TOUCH_SLOP_PX) {
+            input(touchStart.current - at, event.target)
+            touchStart.current = at
+          }
         }}
-        onPointerDown={(event) => {
-          if (event.target === scroller.current && event.nativeEvent.offsetX >= scroller.current.clientWidth) dispatch({ type: "released" })
+        onPointerDownCapture={(event) => {
+          if (event.pointerType !== "touch" && event.target === scroller.current && event.nativeEvent.offsetX >= scroller.current.clientWidth) {
+            dispatch({ type: "released" })
+            input(0, event.target, true)
+          } else endIntent.current = null
         }}
       >
         {finding && (

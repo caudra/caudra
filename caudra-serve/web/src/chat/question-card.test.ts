@@ -4,13 +4,14 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AskedQuestion } from "@/acp/controls"
 import { QuestionCard } from "@/chat/question-card"
+import { LONE_SEAT, seated } from "@/test/seat"
 
 const SECRET_NAME = "DEPLOY_TOKEN"
 const MASKED = 'type="password"'
 
 function card(questions: AskedQuestion[]): string {
   const ask = { kind: "question", requestId: 1, nativeId: "q-1", message: "", questions, source: null, subagentId: null } as const
-  return renderToStaticMarkup(createElement(QuestionCard, { ask, answer: () => undefined }))
+  return renderToStaticMarkup(seated(createElement(QuestionCard, { ask, answer: () => undefined, seat: LONE_SEAT })))
 }
 
 function asked(answer: AskedQuestion["answer"]): AskedQuestion {

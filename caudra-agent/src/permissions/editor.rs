@@ -4,7 +4,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 use caudra_config::ToolKey;
 use caudra_storage::StateClass;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{OperationId, RuleId};
 use caudra_storage::now_epoch;
 use caudra_storage::permission_patterns::{
     ArgumentRole, MAX_ARGUMENT_BYTES, MAX_ARGV_BYTES, MAX_PATTERN_ARGV, MAX_PATTERN_LABEL_BYTES,
@@ -432,7 +432,7 @@ pub trait PermissionPublication: Send + Sync {
     ) -> Result<PermissionCommitReceipt, PermissionEditError>;
     fn receipt(
         &self,
-        operation_id: CaudraId,
+        operation_id: OperationId,
     ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError>;
 }
 
@@ -538,7 +538,7 @@ impl PermissionEditPreview {
     pub fn requirements(&self) -> &BTreeSet<ConfirmationRequirement> {
         &self.requirements
     }
-    pub fn operation_id(&self) -> CaudraId {
+    pub fn operation_id(&self) -> OperationId {
         self.prepared.operation_id()
     }
 
@@ -930,7 +930,7 @@ impl PermissionManager {
                     }
                 };
                 let record = PermissionRuleRecord {
-                    id: CaudraId::generate().to_string(),
+                    id: RuleId::generate().to_string(),
                     project: normalized.project.clone(),
                     rule: normalized.rule.clone(),
                     review: Some(normalized.review.clone()),
@@ -2497,7 +2497,7 @@ mod tests {
 
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{OperationId, RuleId};
     use caudra_storage::permission_patterns::{
         ArgumentDomain, ArgumentRole, MAX_ARGUMENT_BYTES, MAX_ARGV_BYTES, MAX_PATTERN_ARGV,
         MAX_PATTERN_LABEL_BYTES, OptionLikePolicy, PATTERN_SCHEMA_VERSION, PatternContext,
@@ -3520,7 +3520,7 @@ mod tests {
         }
         fn receipt(
             &self,
-            id: CaudraId,
+            id: OperationId,
         ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
             Ok(self.database.lock().unwrap().permission_receipt(id)?)
         }
@@ -4252,7 +4252,7 @@ mod tests {
             .unwrap();
         manager.refresh_permission_state().unwrap();
         let mut replacement = original.clone();
-        replacement.id = CaudraId::generate().to_string();
+        replacement.id = RuleId::generate().to_string();
         replacement.rule.lifetime = if to_persistent {
             PermissionLifetime::Global
         } else {

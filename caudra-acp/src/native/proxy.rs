@@ -24,7 +24,7 @@ use caudra_agent::session::{ModelSlot, SessionEvents};
 use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_workflow::WorkflowRequest;
 
 use super::answers::{query_answer, thinking_config, unexpected};
@@ -740,7 +740,7 @@ impl SessionControl for RemoteControl {
         remote_capabilities(self.vacate_hook.is_some())
     }
 
-    fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
+    fn fork_on_host(&self, item_id: Option<MessageId>) -> Option<HostForking> {
         let asking = self.submit(WireOperation::Fork { item_id });
         Some(Box::pin(async move {
             match asking?.outcome().await? {
@@ -1220,7 +1220,7 @@ mod tests {
     use caudra_agent::{AgentMode, QueueItemId};
     use caudra_agent::{QueueChangeRefusal, SteeringQueueEntry};
     use caudra_providers::{DocumentSource, ImageMediaType, ImageSource, ThinkingConfig};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::ControllerId;
     use flume::Receiver;
     use test_case::test_case;
 
@@ -1332,7 +1332,7 @@ mod tests {
     )]
     #[test_case(
         || refusal(|reply| SessionCommand::Queue(QueueRequest::ControllerHold {
-            controller: CaudraId::generate(),
+            controller: ControllerId::generate(),
             generation: 0,
             change: HoldChange::Release,
             reply,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::messages::MessageRecipient;
 use caudra_storage::sessions::PermissionMode;
 use sha2::{Digest, Sha256};
@@ -226,14 +226,14 @@ impl ScriptSender {
 
 /// Every message under one label shares a session, which groups its direct
 /// messages into one conversation and its arrivals under one rate limit.
-fn script_session(label: &str) -> CaudraId {
+fn script_session(label: &str) -> SessionId {
     let digest = Sha256::new()
         .chain_update(SESSION_DOMAIN)
         .chain_update(label)
         .finalize();
     let mut bytes = [0; SESSION_BYTES];
     bytes.copy_from_slice(&digest[..SESSION_BYTES]);
-    CaudraId::from_bytes(bytes)
+    SessionId::from_bytes(bytes)
 }
 
 /// Validates the name a script sends under, as `--from` spells it.

@@ -21,7 +21,7 @@ use caudra_storage::auth::{
     WorkcellCredential, WorkcellCredentialName, WorkcellCredentialNameError,
     load_workcell_credential,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::BindingId;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::remote_operation_journal::{
     RemoteOperationJournal, RemoteOperationJournalError,
@@ -552,7 +552,7 @@ fn connect_remote_with_credential(
 ) -> Result<RemoteWorkcellClient, WorkcellRuntimeError> {
     let journal =
         RemoteOperationJournal::open(storage).map_err(WorkcellRuntimeError::RemoteJournal)?;
-    let binding_id = SessionBindingId::new(format!("caudra-{}", CaudraId::generate()))
+    let binding_id = SessionBindingId::new(format!("caudra-{}", BindingId::generate()))
         .map_err(WorkcellRuntimeError::SessionBinding)?;
     smol::block_on(RemoteWorkcellClient::connect(
         selection,

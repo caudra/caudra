@@ -17,7 +17,7 @@ use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::WorkflowEvent;
@@ -1493,7 +1493,7 @@ struct RunLoop<StartAt> {
     _swaps_ended: SwapsEnded,
     _answers: CloseAnswers,
     /// The front end that holds the goal's runs until it first spoke.
-    goal_gate: Option<CaudraId>,
+    goal_gate: Option<ControllerId>,
     client_automations: Option<Arc<ClientAutomations>>,
     answer_rx: Arc<AnswerBroker>,
     agent_tx: Sender<Envelope>,
@@ -2770,7 +2770,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     async fn compact(
         &mut self,
         id: QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         armed: &mut Option<ArmedRun>,
         queued_run: &mut Option<QueuedRun<'_>>,
     ) {
@@ -4159,7 +4159,7 @@ mod tests {
     use caudra_storage::autopilot::StoredAutopilot;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
     use caudra_storage::goal_log::GoalEnd;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId};
     #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, MessageLog};
     use caudra_storage::permission_state::PermissionRuleRecord;
@@ -4740,7 +4740,7 @@ mod tests {
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Goal(GoalRequest::Set { condition: GOAL.into(), reply })); "goal")]
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Engage { goal: Some(GOAL.into()) }, reply }); "autopilot")]
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Submit { prompt: QueuePrompt::Prepared(Box::new(prompt(CHANGE_PROMPT))), admission: PromptAdmission::Queue, controller: None, plan_choice: None, reply })); "submit")]
-    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Compact { message_id: CaudraId::generate(), controller: controller(), reply })); "queue_compact")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Compact { message_id: MessageId::generate(), controller: controller(), reply })); "queue_compact")]
     fn a_session_leaving_for_a_removal_refuses_work_of_every_kind(
         ask: fn(&InteractiveHandle) -> Result<(), ControlError>,
     ) {
@@ -4901,7 +4901,7 @@ mod tests {
                 },
                 stored,
             ),
-            Held::Nowhere => (HistorySnapshot::new(items), CaudraId::generate()),
+            Held::Nowhere => (HistorySnapshot::new(items), MessageId::generate()),
         };
         handle.shares.history.store(Arc::new(snapshot));
 
@@ -4942,7 +4942,7 @@ mod tests {
     fn a_submission_naming_a_waiting_message_is_refused(first: bool, second: bool) {
         let (_temp, mut handle, _cancel) = control_handle();
         let _queue = handle.take_queue();
-        let message = CaudraId::generate();
+        let message = MessageId::generate();
         let submit = |compaction: bool| {
             if compaction {
                 queue_request(&handle, |reply| QueueRequest::Compact {
@@ -7098,7 +7098,7 @@ mod tests {
         mode: StoredMode,
     ) {
         smol::block_on(async {
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             let session = WorkflowSession {
                 seed_store: Some(seed),
                 tab: TabRuntime {
@@ -8206,7 +8206,7 @@ mod tests {
             let handle = session.spawn_session(false, None, true).await;
             let sender = host
                 .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     name: PEER_REQUEST.into(),
                     cwd,
                     mode: AgentMode::Build,
@@ -9228,7 +9228,7 @@ mod tests {
             let handle = session.spawn(false).await;
             handle.queue.sender().set_paused(true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
-            let compaction = CaudraId::generate();
+            let compaction = MessageId::generate();
             handle.queue.compact(Some(compaction), None).unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             handle.queue.sender().set_paused(false);
@@ -9963,7 +9963,7 @@ mod tests {
             *session.provider.responses.lock().unwrap() = Some(stopped_responses);
             session.started.drain();
             let [first, second] = [CONTROLLER_LABEL, CONTROL_LABEL].map(|label| Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: label.into(),
             });
 
@@ -10041,7 +10041,7 @@ mod tests {
             let handle = spawn_after_a_turn(&session).await;
             let _unanswered = hold_requests(&session);
             let controller = Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: CONTROLLER_LABEL.into(),
             };
             let prompt = match catch_up {
@@ -10095,7 +10095,7 @@ mod tests {
                     });
             }
             let controller = Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: CONTROLLER_LABEL.into(),
             };
 
@@ -10136,7 +10136,7 @@ mod tests {
             let asides = handle.aside.clone().unwrap();
             let _held = hold_requests(&session);
             let controller = Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: CONTROLLER_LABEL.into(),
             };
 
@@ -10213,7 +10213,7 @@ mod tests {
             );
             responses.send(answer).unwrap();
             let controller = Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: CONTROLLER_LABEL.into(),
             };
 
@@ -10443,7 +10443,7 @@ mod tests {
             let session = WorkflowSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
             let controller = remote.then(|| Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: CONTROLLER_LABEL.into(),
             });
 
@@ -10928,7 +10928,7 @@ mod tests {
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(false).await;
-            let message = CaudraId::generate();
+            let message = MessageId::generate();
             handle
                 .queue
                 .prompt(AgentInput {
@@ -10949,7 +10949,7 @@ mod tests {
             let reverted = within(
                 RESTORE_BUSY,
                 command(&handle, |reply| SessionCommand::Revert {
-                    item_id: message,
+                    item_id: ItemId::generate(),
                     mode: RestoreMode::Conversation,
                     reply,
                 }),
@@ -10997,7 +10997,7 @@ mod tests {
     async fn restore_now(
         handle: &InteractiveHandle,
         kind: RestoreKind,
-        item_id: CaudraId,
+        item_id: ItemId,
     ) -> Result<RestoreOutcome, ControlError> {
         within(
             NO_CONTROL_REPLY,
@@ -11031,12 +11031,12 @@ mod tests {
     /// go, the last prompt of the conversation stored then.
     struct SiblingsQuiet {
         state_dir: StateDir,
-        stored_at_release: Arc<StdMutex<Vec<Option<CaudraId>>>>,
+        stored_at_release: Arc<StdMutex<Vec<Option<MessageId>>>>,
     }
 
     struct NotesStoredAtRelease {
         state_dir: StateDir,
-        stored_at_release: Arc<StdMutex<Vec<Option<CaudraId>>>>,
+        stored_at_release: Arc<StdMutex<Vec<Option<MessageId>>>>,
     }
 
     impl Drop for NotesStoredAtRelease {
@@ -11049,7 +11049,7 @@ mod tests {
     }
 
     /// The item that holds the stored prompt `message`.
-    fn stored_prompt_item(state_dir: &StateDir, message: CaudraId) -> CaudraId {
+    fn stored_prompt_item(state_dir: &StateDir, message: MessageId) -> ItemId {
         let saved = crate::load_stored_session(session_id(), state_dir).unwrap();
         saved
             .messages()
@@ -11062,7 +11062,7 @@ mod tests {
     }
 
     /// The last prompt of the conversation stored as a resume would restore it.
-    fn stored_last_prompt(state_dir: &StateDir) -> Option<CaudraId> {
+    fn stored_last_prompt(state_dir: &StateDir) -> Option<MessageId> {
         let saved = crate::load_stored_session(session_id(), state_dir).unwrap();
         let head = resolve_history_head(
             saved.messages(),
@@ -11084,9 +11084,9 @@ mod tests {
     }
 
     /// A session after a turn on the prompt it hands back the ID of.
-    async fn spawn_after_a_prompt(session: &WorkflowSession) -> (InteractiveHandle, CaudraId) {
+    async fn spawn_after_a_prompt(session: &WorkflowSession) -> (InteractiveHandle, MessageId) {
         let handle = session.spawn(false).await;
-        let message = CaudraId::generate();
+        let message = MessageId::generate();
         handle
             .queue
             .prompt(AgentInput {
@@ -13077,7 +13077,7 @@ mod tests {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
-            let controller = CaudraId::generate();
+            let controller = ControllerId::generate();
             if gated {
                 handle.queue.allow_next_turn(controller, true);
             }
@@ -14026,7 +14026,7 @@ mod tests {
                     message: RUN_FAILED.into(),
                 });
             let handle = session.spawn(false).await;
-            let controller = gated.then(CaudraId::generate);
+            let controller = gated.then(ControllerId::generate);
             if let Some(controller) = controller {
                 handle.queue.allow_next_turn(controller, true);
             }
@@ -14091,7 +14091,7 @@ mod tests {
             let (held, release) = handle.pick_hold.arm();
             let sender = host
                 .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     name: PEER_REQUEST.into(),
                     cwd,
                     mode: AgentMode::Build,
@@ -14316,7 +14316,7 @@ mod tests {
             let shares = handle.shares();
             handle
                 .queue
-                .allow_automatic_runs(CaudraId::generate(), false, None);
+                .allow_automatic_runs(ControllerId::generate(), false, None);
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             let mail_waits = shares
                 .mailbox
@@ -14927,7 +14927,7 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let observer = host
-                .register(descriptor(CaudraId::generate(), PEER_REQUEST, cwd))
+                .register(descriptor(SessionId::generate(), PEER_REQUEST, cwd))
                 .unwrap();
             let listed = observer
                 .list_named()

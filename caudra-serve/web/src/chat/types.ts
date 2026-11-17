@@ -13,7 +13,7 @@ import type {
 } from "@agentclientprotocol/sdk"
 
 import type { RequestRefusalKind } from "@/acp/connection"
-import type { AskedQuestion, QuestionSource } from "@/acp/controls"
+import type { AskedQuestion, QuestionDelivery, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
@@ -121,10 +121,10 @@ export interface NoticeItem {
 export type TimelineEventItem =
   | { type: "usage"; key: string; event: Extract<StructuredEvent, { type: "turnUsage" }> }
   | { type: "compaction"; key: string; complete: boolean }
-  | { type: "plan"; key: string; entries: PlanEntry[] }
   /** `answer` says what this page answered, where it answered. */
   | { type: "ask"; key: string; ask: Ask; settled: boolean; answer?: string }
-  | { type: "subagent"; key: string; subagent: Subagent }
+  /** A Vendor child's card, `anchored` while the call that started it shows and draws it, so it takes no row. */
+  | { type: "subagent"; key: string; subagent: Subagent; anchored?: true }
   | { type: "task"; key: string; task: TaskReport }
   | { type: "deferred-event"; key: string; notification: StructuredNotification }
 
@@ -163,6 +163,9 @@ type AskBody =
       source: QuestionSource | null
       subagentId: string | null
       replaced?: boolean
+      /** The `question` call that asked, the same when the form comes back deferred. */
+      callId?: string
+      delivery?: QuestionDelivery
     }
 
 export interface QueuedGuidance {
@@ -302,7 +305,7 @@ export interface ChatSession extends Transcript {
   childPrefill: Readonly<Record<string, Prefill>>
 }
 
-/** Children with sessions of their own, or Vendor children, whose card is a timeline row. */
+/** Children with sessions of their own, or Vendor children, whose calls the server projects on the parent. */
 export type ChildTier = "sessions" | "vendor"
 
 export type ChatEvent =

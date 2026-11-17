@@ -19,7 +19,7 @@ use caudra_agent::worktree::Backend;
 use caudra_config::LinkService;
 use caudra_link::{AddressKind, HubAddress, HubTrust};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, PermissionMode};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
@@ -873,8 +873,8 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
     }
     let id = node_id(store.identity().public());
-    let first_session = CaudraId::generate();
-    let second_session = CaudraId::generate();
+    let first_session = SessionId::generate();
+    let second_session = SessionId::generate();
     let first_host = Agent::holding(first_session);
     let second_host = Agent::holding(second_session);
     let start = |host: Arc<Agent>| {
@@ -969,8 +969,8 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     };
     fs::create_dir_all(&first_root).unwrap();
     fs::create_dir_all(&second_root).unwrap();
-    let first_session = CaudraId::generate();
-    let second_session = CaudraId::generate();
+    let first_session = SessionId::generate();
+    let second_session = SessionId::generate();
     let start = |root: &Path, session, allow_new_sessions, max_permission_mode, services| {
         let mut parts = parts(&storage, root, services, false);
         let host = Arc::new(Agent {
@@ -1060,7 +1060,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
         json!([LinkService::Terminal.name()])
     );
 
-    let identifies = |selection: &[(&str, &str)], session: CaudraId| {
+    let identifies = |selection: &[(&str, &str)], session: SessionId| {
         let mut socket = rig.open_acp_selected(&id, selection);
         let heard = rig.exchange(&mut socket, json!({ "jsonrpc": "2.0", "id": 1, "method": INITIALIZE, "params": { "protocolVersion": PROTOCOL_VERSION } }));
         assert_eq!(
@@ -1315,7 +1315,7 @@ fn revoking_a_hub_disconnects_tuis_without_stopping_their_hosts(count: usize) {
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
     let id = node_id(store.identity().public());
     let hosts: Vec<_> = (0..count)
-        .map(|_| Agent::holding(CaudraId::generate()))
+        .map(|_| Agent::holding(SessionId::generate()))
         .collect();
     let processes: Vec<_> = hosts
         .iter()
@@ -1385,7 +1385,7 @@ fn stopping_a_headless_node_still_stops_its_host() {
     let state = private_dir();
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
-    let host = Agent::holding(CaudraId::generate());
+    let host = Agent::holding(SessionId::generate());
     let (stop, _, ended) = run(
         store,
         NodeParts {

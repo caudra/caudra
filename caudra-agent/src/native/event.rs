@@ -9,7 +9,7 @@ use caudra_providers::{
     PeerMessageOrigin, TaskEventOrigin, TokenUsage,
 };
 use caudra_storage::goal_log::GoalEvaluationOutcome;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::sessions::{StoredSubagentTaskSpec, UnrecordedCall};
 use caudra_workflow::WorkflowEvent;
 use serde::{Deserialize, Serialize};
@@ -46,19 +46,19 @@ use crate::types::{
 #[strum(serialize_all = "snake_case")]
 pub enum WireEvent {
     UserExchangeAdmitted {
-        group_id: CaudraId,
+        group_id: MessageId,
     },
     ChildUserMessage {
-        id: CaudraId,
+        id: MessageId,
         text: String,
     },
     UserDocumentsStored {
-        group_id: CaudraId,
+        group_id: MessageId,
         documents: Vec<DocumentSource>,
     },
     TaskAdmitted(TaskCard),
     MessageStarted {
-        id: CaudraId,
+        id: MessageId,
         model: String,
         thinking: Option<String>,
     },
@@ -208,7 +208,7 @@ pub enum WireEvent {
     },
     QueueItemConsumed {
         id: QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         text: String,
         images: Vec<ImageSource>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -219,7 +219,7 @@ pub enum WireEvent {
     },
     QueueItemRemoved {
         id: QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<String>,
     },
@@ -228,11 +228,11 @@ pub enum WireEvent {
     },
     QueueCompactStarted {
         id: QueueItemId,
-        message_id: CaudraId,
+        message_id: MessageId,
     },
     QueueCompactFinished {
         id: QueueItemId,
-        message_id: CaudraId,
+        message_id: MessageId,
         outcome: WireCompactOutcome,
     },
     TaskGuidanceQueued {
@@ -458,7 +458,7 @@ impl FromWire for crate::types::TurnCompleteEvent {
 
 wire_struct!(WireQueueConsumedItem from QueueConsumedItem {
     id: QueueItemId,
-    message_id: Option<CaudraId>,
+    message_id: Option<MessageId>,
     text: String,
     images: Vec<ImageSource>,
 });
@@ -1506,6 +1506,7 @@ pub(crate) mod tests {
         ToolAccounting, ToolDoneEvent, ToolOutput, ToolOutputLimits, ToolStartEvent,
         TurnCompleteEvent,
     };
+    use caudra_storage::id::{ControllerId, ItemId, SessionId};
 
     pub(crate) const FRAME_SEQUENCE: u64 = 42;
     pub(crate) const FRAME_EPOCH: u64 = 3;
@@ -1708,7 +1709,7 @@ pub(crate) mod tests {
     fn queue_item_consumed() -> AgentEvent {
         AgentEvent::QueueItemConsumed {
             id: QueueItemId::new(),
-            message_id: Some(CaudraId::generate()),
+            message_id: Some(MessageId::generate()),
             text: TEXT.to_owned(),
             images: vec![image()],
             replaced: false,
@@ -1830,19 +1831,19 @@ pub(crate) mod tests {
     pub(crate) fn samples() -> Vec<AgentEvent> {
         vec![
             AgentEvent::UserExchangeAdmitted {
-                group_id: CaudraId::generate(),
+                group_id: MessageId::generate(),
             },
             AgentEvent::ChildUserMessage {
-                id: CaudraId::generate(),
+                id: MessageId::generate(),
                 text: TEXT.to_owned(),
             },
             AgentEvent::UserDocumentsStored {
-                group_id: CaudraId::generate(),
+                group_id: MessageId::generate(),
                 documents: vec![document()],
             },
             AgentEvent::TaskAdmitted(task_card()),
             AgentEvent::MessageStarted {
-                id: CaudraId::generate(),
+                id: MessageId::generate(),
                 model: MODEL.to_owned(),
                 thinking: Some(TEXT.to_owned()),
             },
@@ -2033,11 +2034,11 @@ pub(crate) mod tests {
             AgentEvent::QueueChanged { revision: 2 },
             AgentEvent::QueueCompactStarted {
                 id: QueueItemId::new(),
-                message_id: CaudraId::generate(),
+                message_id: MessageId::generate(),
             },
             AgentEvent::QueueCompactFinished {
                 id: QueueItemId::new(),
-                message_id: CaudraId::generate(),
+                message_id: MessageId::generate(),
                 outcome: CompactOutcome::Failed {
                     reason: TEXT.to_owned(),
                 },
@@ -2116,7 +2117,7 @@ pub(crate) mod tests {
                 thread_id: 2,
                 task_id: None,
                 controller: Some(Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: TEXT.to_owned(),
                 }),
                 clarifying: true,
@@ -2142,7 +2143,7 @@ pub(crate) mod tests {
             },
             AgentEvent::Unrecorded {
                 gap: UnrecordedCall {
-                    at: CaudraId::generate(),
+                    at: ItemId::generate(),
                     call_id: TOOL_ID.to_owned(),
                     reason: TEXT.to_owned(),
                 },
@@ -2251,7 +2252,7 @@ pub(crate) mod tests {
                 phase: None,
             }),
             task: Some(Arc::new(TaskProvenance {
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 task_id: TASK_ID.to_owned(),
                 invocation_id: TEXT.to_owned(),
             })),

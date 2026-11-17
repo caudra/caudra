@@ -1,13 +1,23 @@
-import { formatElapsed } from "@/chat/clock"
+import { memo, useContext, useMemo } from "react"
+
 import { Markdown } from "@/chat/markdown"
 import { ChildControls } from "@/chat/subagent-card"
 import { Details } from "@/chat/tools/bodies/kit"
-import type { Subagent } from "@/chat/types"
-import { Badge } from "@/components/ui/badge"
+import { Qualifier } from "@/chat/tools/header"
+import { ServicesContext, useChildCalls, useShownItem } from "@/chat/transcript"
+import type { Subagent, ToolCallState } from "@/chat/types"
 import { TaskLink } from "@/orchestration/task-link"
 
-import { useParent } from "../source"
+import { ChildFacts, ChildFrame, ChildTime, ChildUsage, COMPACT_LINK, Ending, NESTED_DEPTH, StandingIcons, StepLine, StepList } from "../delegation-card"
+import { useDelegated, useParent, useSubagent } from "../source"
+import { childAsking, childStanding } from "../standing"
+import { DELEGATED, DELEGATING } from "../words"
 import { cardKind } from "./links"
+
+/** How the server titles a child's call on its parent's transcript: the child's label, then the call's own title. */
+const TITLE_SEPARATOR = ": "
+/** What heads the report a working child sent last. */
+const AGENT_REPORT = "Agent report"
 
 /** The Vendor child the delegating call started, where it started one. */
 export function useVendorChild(subagentId: string | undefined): Subagent | undefined {
@@ -17,32 +27,67 @@ export function useVendorChild(subagentId: string | undefined): Subagent | undef
   })
 }
 
-/** A Vendor child's card, a row of the parent's timeline, or under the call that started it after a reload. */
-export function VendorCard({ subagent }: { subagent: Subagent }) {
+/** The call titled as the child's own conversation titles it, without the label the parent's transcript adds. */
+function ownTitled(call: ToolCallState, label: string): ToolCallState {
+  const prefix = `${label}${TITLE_SEPARATOR}`
+  return call.title.startsWith(prefix) ? { ...call, title: call.title.slice(prefix.length) } : call
+}
+
+/** A Vendor child's call, with the calls of any child it started under it. */
+const VendorStep = memo(function VendorStep({ id, label, depth }: { id: string; label: string; depth: number }) {
+  const item = useShownItem(id)
+  const nested = useDelegated(item, useContext(ServicesContext).sessionId)
+  const nestedLabel = useSubagent(nested ?? "")?.label
+  const call = item?.type === "tool" ? item.call : null
+  const own = useMemo(() => (call === null ? null : ownTitled(call, label)), [call, label])
+  if (own === null) return null
   return (
-    <section className="flex flex-col gap-2 rounded-lg border p-3 text-xs" data-testid="subagent" data-state={subagent.state}>
-      <div className="flex items-center gap-2">
-        <span className="min-w-0 flex-1 break-words font-medium">{subagent.label}</span>
-        <Badge variant={subagent.state === "failed" ? "destructive" : "secondary"}>{subagent.state}</Badge>
-      </div>
-      <p className="font-mono text-muted-foreground">{subagent.id}</p>
-      <p className="text-muted-foreground">
-        {subagent.model}
-        {subagent.toolCalls !== undefined && ` · ${subagent.toolCalls} calls`}
-        {subagent.durationMs !== undefined && ` · ${formatElapsed(subagent.durationMs)}`}
-        {subagent.promptId && ` · prompt ${subagent.promptId}`}
-      </p>
-      {subagent.activity && <p>{subagent.activity}</p>}
-      {subagent.tokens !== null && <p>{subagent.tokens.toLocaleString()} tokens</p>}
-      {subagent.error && <p className="text-destructive">{subagent.error}</p>}
-      <ChildControls id={subagent.id} kind="subagent" active={subagent.state === "working"} />
-      <TaskLink taskId={subagent.id} />
-      {subagent.state === "working" && <TaskLink taskId={subagent.id}>Guide</TaskLink>}
-      {subagent.output && (
-        <Details title="Agent report">
+    <StepLine call={own}>
+      {nested !== undefined && depth < NESTED_DEPTH && <VendorSteps subagentId={nested} label={nestedLabel ?? nested} depth={depth + 1} />}
+    </StepLine>
+  )
+})
+
+/** The latest calls of the Vendor child `subagentId`, titled without its `label`. */
+function VendorSteps({ subagentId, label, depth }: { subagentId: string; label: string; depth: number }) {
+  const keys = useChildCalls(subagentId)
+  return <StepList keys={keys} depth={depth} step={(key) => <VendorStep key={key} id={key} label={label} depth={depth} />} />
+}
+
+/** A Vendor child's card, drawn as a delegation's is, with its latest calls:
+ * under the call that started it, whose verb its head leaves out but whose
+ * restored title may not name the child; or a row of its own until the page
+ * knows that call. Its id is in the Tasks panel it links to. */
+export function VendorCard({ subagent, underCall = false }: { subagent: Subagent; underCall?: boolean }) {
+  const asking = useParent((session) => childAsking(session, subagent.id))
+  const standing = useMemo(() => childStanding(subagent, asking), [subagent, asking])
+  const working = subagent.state === "working"
+  return (
+    <ChildFrame data-testid="subagent" data-child={subagent.id} data-state={subagent.state} data-standing={standing.word} tone={standing.tone} head={
+      <>
+        <StandingIcons standing={standing} />
+        {!underCall && <span className="tool-verb">{working ? DELEGATING : DELEGATED}</span>}
+        <span className="tool-target delegation-label" title={subagent.label}>{subagent.label}</span>
+        <Qualifier text={standing.word} hidden />
+        <ChildTime subagent={subagent} />
+      </>
+    }>
+      <ChildFacts subagent={subagent} />
+      {working && subagent.activity && <p className="child-facts">{subagent.activity}</p>}
+      <VendorSteps subagentId={subagent.id} label={subagent.label} depth={0} />
+      {subagent.error && subagent.state !== "failed" && <p className="delegation-error">{subagent.error}</p>}
+      {working && subagent.output && (
+        <Details title={AGENT_REPORT}>
           <Markdown text={subagent.output} />
         </Details>
       )}
-    </section>
+      <Ending subagent={subagent} />
+      <ChildUsage subagent={subagent} />
+      <ChildControls id={subagent.id} kind="subagent" active={working} />
+      <div className="delegation-actions">
+        <TaskLink taskId={subagent.id} className={COMPACT_LINK} />
+        {working && <TaskLink taskId={subagent.id} className={COMPACT_LINK}>Guide</TaskLink>}
+      </div>
+    </ChildFrame>
   )
 }

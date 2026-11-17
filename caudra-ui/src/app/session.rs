@@ -54,7 +54,7 @@ use caudra_providers::{
     TokenUsage, UserOrigin, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
     SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
     StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
@@ -265,7 +265,7 @@ fn restored_subagent_outcome(outcome: StoredSubagentOutcome) -> (TaskOutcome, &'
 /// than the stamp left by the one it replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Sent {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub revision: u64,
     pub content_revision: u64,
     pub at: Instant,
@@ -1428,7 +1428,7 @@ impl App {
             .inspect_err(|_| self.state.plan = plan)
     }
 
-    pub(crate) fn discard_unstarted_session(&self, id: CaudraId) {
+    pub(crate) fn discard_unstarted_session(&self, id: SessionId) {
         if let Err(error) = self.storage_writer.delete_sync(id) {
             tracing::warn!(%error, session_id = %id, "failed to discard unstarted session");
         }
@@ -1586,7 +1586,7 @@ impl App {
         }
     }
 
-    pub(crate) fn rewind_message(&self, entry: &RewindEntry) -> Result<CaudraId, String> {
+    pub(crate) fn rewind_message(&self, entry: &RewindEntry) -> Result<MessageId, String> {
         let history = crate::active_session_history(&self.state.session)
             .map_err(|error| format!("Failed to read session history: {error}"))?;
         history
@@ -1605,7 +1605,7 @@ impl App {
         }
     }
 
-    fn rewind_prompt(&self, message: Option<CaudraId>) -> Result<BeforePrompt, RewindError> {
+    fn rewind_prompt(&self, message: Option<MessageId>) -> Result<BeforePrompt, RewindError> {
         let history = crate::active_session_history(&self.state.session)?;
         let message = message
             .or_else(|| last_prompt(&history))
@@ -1615,7 +1615,7 @@ impl App {
 
     /// Reverts to `item_id` once the step it starts lands. A file revert previews first and
     /// runs when the same action is repeated; a conflict aborts both halves.
-    pub fn revert_to(&mut self, item_id: CaudraId, mode: RestoreMode) {
+    pub fn revert_to(&mut self, item_id: ItemId, mode: RestoreMode) {
         self.restore_natively(Restore::Revert { item_id, mode });
     }
 
@@ -1752,7 +1752,7 @@ impl App {
     fn ask_runtime_to_restore(
         &mut self,
         restore: Restore,
-        previous_head: Option<CaudraId>,
+        previous_head: Option<ItemId>,
         finish: Finish,
     ) -> Option<Restoring> {
         let unrevert = matches!(restore, Restore::Unrevert);
@@ -1851,7 +1851,7 @@ impl App {
     fn finish_restore(
         &mut self,
         step: RestoreStep,
-        previous_head: Option<CaudraId>,
+        previous_head: Option<ItemId>,
         save_conversation: bool,
     ) -> (RestoreOutcome, Vec<Action>) {
         if step.files_moved {
@@ -1888,7 +1888,7 @@ impl App {
 
     fn finish_conversation_restore(
         &mut self,
-        previous_head: Option<CaudraId>,
+        previous_head: Option<ItemId>,
         draft: Option<(String, Vec<ImageSource>)>,
     ) -> Vec<Action> {
         self.update_context_for_head(previous_head);
@@ -1950,7 +1950,7 @@ impl App {
     /// fresh one in this session's directory and workspace.
     pub(crate) fn control_fork(
         &mut self,
-        item_id: Option<CaudraId>,
+        item_id: Option<ItemId>,
         into: Option<ForkInto>,
     ) -> Result<ForkedSession, String> {
         let busy = self.status == Status::Streaming || self.awaiting_input();
@@ -1986,7 +1986,7 @@ impl App {
 
     fn fork_at_item(
         &self,
-        item_id: CaudraId,
+        item_id: ItemId,
         into: Option<ForkInto>,
     ) -> Result<ForkedSession, String> {
         if self.cancelling_run.is_some() {
@@ -2241,7 +2241,7 @@ impl App {
         ))
     }
 
-    fn update_context_for_head(&mut self, previous_head: Option<CaudraId>) {
+    fn update_context_for_head(&mut self, previous_head: Option<ItemId>) {
         let previous = history_tokens(self.state.session.messages(), previous_head);
         let baseline = self.state.context_size.saturating_sub(previous);
         let current = crate::active_session_history(&self.state.session)
@@ -2421,7 +2421,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn load_session(&mut self, session_id: CaudraId) -> Vec<Action> {
+    pub(crate) fn load_session(&mut self, session_id: SessionId) -> Vec<Action> {
         let session = match crate::load_app_session(session_id, &self.storage) {
             Ok(s) => s,
             Err(e) => {
@@ -2450,7 +2450,7 @@ fn starts_run(kind: &HistoryItemKind) -> bool {
     )
 }
 
-pub(crate) fn source_target_id(source: DisplaySource) -> CaudraId {
+pub(crate) fn source_target_id(source: DisplaySource) -> ItemId {
     match source {
         DisplaySource::User(id)
         | DisplaySource::AssistantText(id)
@@ -2695,7 +2695,7 @@ fn is_sanitizer_only_unavailable_extension(
         && candidate.starts_with(original)
 }
 
-fn history_tokens(items: &[HistoryItem], head: Option<CaudraId>) -> u32 {
+fn history_tokens(items: &[HistoryItem], head: Option<ItemId>) -> u32 {
     let Ok(history) = active_history_items(items, head) else {
         return 0;
     };
@@ -2871,7 +2871,7 @@ impl App {
 
     fn session_rows(&self) -> Vec<SessionRow> {
         let live = self.live_sessions.load();
-        let seen: HashSet<CaudraId> = live.iter().map(|row| row.id).collect();
+        let seen: HashSet<SessionId> = live.iter().map(|row| row.id).collect();
         let stored = if self.workspace_session.is_some() {
             let Some(binding) = self.state.session.workspace_binding() else {
                 tracing::warn!("failed to list remote sessions without a workspace identity");
@@ -2921,7 +2921,7 @@ impl App {
             .collect()
     }
 
-    fn other_checkout_rows(&self, seen: &HashSet<CaudraId>) -> Vec<SessionRow> {
+    fn other_checkout_rows(&self, seen: &HashSet<SessionId>) -> Vec<SessionRow> {
         worktrees::sibling_sessions(&self.storage, Path::new(&self.state.session.cwd))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "failed to list sessions of other checkouts");

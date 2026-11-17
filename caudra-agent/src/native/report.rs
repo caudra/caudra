@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use caudra_automation::event::StartedBy;
 use caudra_providers::{AutomationEventOrigin, WorkflowEventOrigin};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::{PendingConversationRevert, UnrecordedCall};
 use flume::Receiver;
 use futures_lite::future;
@@ -425,13 +425,13 @@ pub struct TabReports {
     latch_moves: Receiver<()>,
     restored: RestoredInterruption,
     offer_moves: Receiver<()>,
-    attached: Option<CaudraId>,
+    attached: Option<ControllerId>,
     sections: TabSections,
 }
 
 impl TabReports {
     /// Follows `channels` for the attachment of the controller `attached` names.
-    pub fn new(channels: &TabReportChannels, attached: Option<CaudraId>) -> Self {
+    pub fn new(channels: &TabReportChannels, attached: Option<ControllerId>) -> Self {
         let (reconciled, reconcile) = channels.reconcile.follow();
         let (started, run_starts) = channels.run_starts.follow();
         let stop_latch = Arc::clone(&channels.stop_latch);
@@ -585,7 +585,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::time::Instant;
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::ControllerId;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -735,7 +735,7 @@ mod tests {
 
     fn controller(label: &str) -> Controller {
         Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: label.to_owned(),
         }
     }
@@ -864,7 +864,7 @@ mod tests {
             WireTabReport::Delivery(DeliveryReport::StopFailed(ERROR.to_owned()).project()),
             WireTabReport::PersonPrompt {
                 controller: Some(Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: ASKER.to_owned(),
                 })
                 .project(),

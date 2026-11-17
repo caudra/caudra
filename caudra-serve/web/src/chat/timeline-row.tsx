@@ -1,10 +1,14 @@
-import { CheckIcon, CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon } from "lucide-react"
+import { CircleAlertIcon, CopyIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
+import type { TaskReport } from "@/acp/tasks"
 import { attend } from "@/chat/attention"
 import { brief } from "@/chat/budget"
+import { isOpen } from "@/chat/calls"
+import { ChildFrame, COMPACT_LINK, Facts } from "@/chat/children/delegation-card"
 import { observationParts } from "@/chat/children/observation"
 import { VendorCard } from "@/chat/children/vendor/card"
+import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
@@ -13,25 +17,37 @@ import { Thinking } from "@/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "@/chat/show-more"
 import { ChildControls } from "@/chat/subagent-card"
-import { OutputBody } from "@/chat/tools/bodies/output"
 import { WorkGroup } from "@/chat/tools/group"
+import { Qualifier, StateSlot } from "@/chat/tools/header"
+import { STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, TranscriptContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
-import type { Ask, MessageItem, NoticeItem, Transcript } from "@/chat/types"
+import type { Ask, Execution, MessageItem, NoticeItem, Transcript } from "@/chat/types"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MediaRow } from "@/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "@/composer/prompt-actions"
 import { TaskLink } from "@/orchestration/task-link"
-import { useCopied } from "@/hooks/use-copied"
+import { copy } from "@/lib/clipboard"
 import "@/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
 export const ASK_CLOSED = "Closed"
+export const BACKGROUND_TASK = "Background task"
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+/** The state a background task reports before it says one. */
+const RUNNING_TASK = "running"
+const TASK_EXECUTIONS: Readonly<Record<string, Execution>> = {
+  queued: "queued",
+  running: "running",
+  cancelling: "cancelling",
+  completed: "succeeded",
+  failed: "failed",
+  cancelled: "cancelled",
+}
+const COMMAND_LANGUAGE = "shellscript"
 
 function messageOf(transcript: Transcript, id: string): MessageItem | undefined {
   const item = transcript.entities[id]
@@ -43,35 +59,36 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
 
-/** A prompt on a quiet ground with a rail at its left, or an answer as flat
- * prose; each copies itself from a control that shows on hover or focus. */
+/** A prompt on a quiet ground, or an answer as flat prose; each copies
+ * itself from an icon that shows on hover or focus, and always to a finger.
+ * The icon comes first, so a finger's text can wrap around it. */
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const media = useTranscript((shown) => messageOf(shown, id)?.media)
-  const copied = useCopied()
   const what = prompt ? "Prompt" : "Response"
+  const label = `Copy ${what.toLowerCase()}`
   return (
     <article
       className={prompt ? "chat-prompt" : "chat-reply"}
       data-testid={prompt ? "user-message" : "agent-message"}
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
     >
+      <div className="chat-actions">
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          title={label}
+          aria-label={label}
+          onClick={() => copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
+        >
+          <CopyIcon />
+        </Button>
+      </div>
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
-      <div className="chat-actions">
-        <Button
-          size="xs"
-          variant="ghost"
-          className="text-muted-foreground pointer-coarse:min-h-11"
-          title={copied.said ?? undefined}
-          aria-label={copied.said ?? `Copy ${what.toLowerCase()}`}
-          onClick={() => void copied.copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
-        >
-          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
-        </Button>
-      </div>
     </article>
   )
 })
@@ -120,7 +137,7 @@ function askSubject(ask: Ask): string {
  * this page answered. */
 function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?: string }) {
   const asked = useItem(ask.kind === "permission" ? toolKey(ask.toolCall.toolCallId) : "")
-  if (!settled && asked?.type === "tool" && asked.call.execution === "awaitingApproval") return null
+  if (!settled && asked?.type === "tool" && asked.call.execution === "awaitingApproval" && !projected(asked)) return null
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
   return (
     <div className="chat-ask" data-testid="inline-ask" data-settled={settled}>
@@ -138,6 +155,42 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   )
 }
 
+/** A command the agent left running, drawn as a child's card is: how it
+ * stands and the first line of what it runs, then the whole command, what it
+ * printed and how it ended. */
+function BackgroundTaskRow({ task }: { task: TaskReport }) {
+  const execution = TASK_EXECUTIONS[task.state ?? RUNNING_TASK] ?? "unknown"
+  const label = STATE_LABELS[execution]
+  const target = task.command?.split("\n", 1)[0] ?? task.taskId
+  return (
+    <ChildFrame data-testid="background-task" data-state={task.state ?? RUNNING_TASK} tone={execution === "failed" ? "failed" : null} head={
+      <>
+        <StateSlot execution={execution} label={label} />
+        <SquareTerminalIcon className="tool-icon" aria-hidden />
+        <span className="tool-verb">{BACKGROUND_TASK}</span>
+        <span className="tool-target font-mono" title={target}>{target}</span>
+        <Qualifier text={label} hidden />
+        <span className="tool-clock" />
+      </>
+    }>
+      {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
+      {task.output && <BoundedText text={task.output} className="tool-tail" />}
+      <Facts
+        facts={[
+          task.command ? task.taskId : undefined,
+          task.exitCode != null ? `Exit ${task.exitCode}` : undefined,
+          task.signal != null ? `Signal ${task.signal}` : undefined,
+          task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
+        ]}
+      />
+      <ChildControls id={task.taskId} kind="task" active={isOpen(execution)} />
+      <div className="delegation-actions">
+        <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
+      </div>
+    </ChildFrame>
+  )
+}
+
 /** Every other kind of row, which shows one item whole. */
 const EventRow = memo(function EventRow({ id }: { id: string }) {
   const item = useItem(id)
@@ -152,50 +205,10 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
           {item.complete ? "Context compacted" : "Compacting context…"}
         </p>
       )
-    case "plan":
-      return (
-        <div data-testid="plan">
-          <OutputBody output={{ TodoList: item.entries }} scope={item.key} />
-        </div>
-      )
     case "subagent":
       return <VendorCard subagent={item.subagent} />
     case "task":
-      return (
-        <section
-          className="flex flex-col gap-2 rounded-lg border p-3 text-xs"
-          data-testid="background-task"
-        >
-          <div className="flex items-center justify-between">
-            <span className="font-mono">{item.task.taskId}</span>
-            <Badge variant="secondary">{item.task.state ?? "running"}</Badge>
-          </div>
-          {item.task.command && <CodeBlock text={item.task.command} language="shellscript" />}
-          {item.task.output && (
-            <BoundedText
-              text={item.task.output}
-              className="max-h-64 overflow-auto whitespace-pre-wrap"
-            />
-          )}
-          {item.task.exitCode !== null && item.task.exitCode !== undefined && (
-            <p>Exit {item.task.exitCode}</p>
-          )}
-          {item.task.signal !== null && item.task.signal !== undefined && (
-            <p>Signal {item.task.signal}</p>
-          )}
-          {item.task.truncated && (
-            <p>Output truncated · {item.task.outputTotalBytes?.toLocaleString()} bytes total</p>
-          )}
-          <ChildControls
-            id={item.task.taskId}
-            kind="task"
-            active={
-              !item.task.state || ["queued", "running", "cancelling"].includes(item.task.state)
-            }
-          />
-          <TaskLink taskId={item.task.taskId} />
-        </section>
-      )
+      return <BackgroundTaskRow task={item.task} />
     case "ask":
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "deferred-event":

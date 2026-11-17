@@ -1,8 +1,8 @@
 import { useContext, useLayoutEffect, useState, type KeyboardEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react"
 
+import { AT_END_PX } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 
-const AT_END_PX = 2
 /** Keys that scroll a focused window toward what it showed earlier, which stop it following. */
 const EARLIER_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "PageUp", "Home"])
 /** Set on a window while it takes the wheel and the keys, which the timeline then leaves to it. */

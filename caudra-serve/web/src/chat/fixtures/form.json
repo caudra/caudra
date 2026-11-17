@@ -4,7 +4,7 @@
   "method": "elicitation/create",
   "params": {
     "mode": "form",
-    "sessionId": "CgK3cLHyhgY3m6T8Tjx34",
+    "sessionId": "ses_01m5m6c9w1ec5tf0fggeh7qcy3",
     "toolCallId": "call_1792752888555",
     "requestedSchema": {
       "type": "object",

@@ -18,7 +18,7 @@ export interface BtwExchange {
   threadId?: number
   /** The task it asks about, or none for the conversation. */
   taskId?: string
-  /** It asks about a question form the terminal shows. */
+  /** It asks about a question form this page or the terminal shows. */
   clarifying?: boolean
   steps: BtwStep[]
   outcome: "pending" | BtwEnded["outcome"]
@@ -32,7 +32,7 @@ export interface BtwThread {
 }
 
 export type BtwAction =
-  | { type: "asked"; key: string; question: string; taskId?: string }
+  | { type: "asked"; key: string; question: string; taskId?: string; clarifying?: boolean }
   | { type: "accepted"; key: string; asideId: string; runId?: number }
   | { type: "refused"; key: string; error: string }
   | { type: "started"; started: BtwStarted }
@@ -125,11 +125,12 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
             question: action.question,
             asideId: null,
             ...(action.taskId === undefined ? {} : { taskId: action.taskId }),
+            ...(action.clarifying && { clarifying: true }),
             steps: [],
             outcome: "pending"
           }
         ],
-        fresh: false
+        fresh: action.clarifying ? thread.fresh : false
       }
     case "accepted": {
       const early = thread.exchanges.find((exchange) => exchange.asideId === action.asideId)

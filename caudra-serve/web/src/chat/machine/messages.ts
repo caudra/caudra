@@ -7,6 +7,7 @@ import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
+import type { AskDraft } from "@/chat/question"
 import type { Ask, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
@@ -53,6 +54,10 @@ export type Intent =
   | { type: "KeptEditing"; sessionId: string }
   | { type: "ClickedStop"; sessionId: string }
   | { type: "AnsweredAsk"; requestId: RequestId; answer: AskAnswer }
+  | { type: "EditedAsk"; sessionId: string; key: string; change: Partial<AskDraft> }
+  /** Stop agent on an ask: the asker stops, the child `asker` or else the
+   * session's run, and the ask's note goes to the composer, never to the agent. */
+  | { type: "StoppedFromAsk"; sessionId: string; requestId: RequestId; asker: string | null }
   | { type: "ClickedReopen"; sessionId: string }
   | { type: "PickedDirectory"; sessionId: string; cwd: string }
   | { type: "ClickedReconnectNode"; target: InstanceTarget }

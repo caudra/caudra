@@ -24,7 +24,7 @@ use caudra_agent::{
 };
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, SessionId};
 
 use super::session_tasks::SessionTasks;
 use super::{Action, App, Status};
@@ -214,7 +214,7 @@ pub(crate) struct PromptSubmission {
 
 pub(super) struct PendingPlanSubmission {
     submission: PlanSubmissionSource,
-    session: CaudraId,
+    session: SessionId,
     generation: Option<u64>,
 }
 
@@ -766,7 +766,7 @@ impl App {
 
     pub(crate) fn withdraw_controller_prompts(
         &mut self,
-        controller: CaudraId,
+        controller: ControllerId,
     ) -> Vec<QueueRemoval> {
         self.queue
             .snapshot_entries()
@@ -2796,7 +2796,7 @@ mod tests {
     use caudra_agent::session::scheduler::STOP_FAILED_REFUSAL;
     use caudra_agent::{AgentMode, McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{ControllerId, MessageId};
     use caudra_storage::sessions::{SessionMeta, StoredMode, StoredQueuedPrompt};
     use test_case::test_case;
 
@@ -2911,7 +2911,7 @@ mod tests {
             paste_ranges: Vec::new(),
         };
         let controller = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: CONTROLLER.into(),
         };
         let outcome =
@@ -2979,7 +2979,7 @@ mod tests {
             paste_ranges: Vec::new(),
         });
         replacement.fast = !app.state.fast;
-        replacement.message_id = Some(CaudraId::generate());
+        replacement.message_id = Some(MessageId::generate());
         assert!(app.edit_main_queue_item(id, Box::new(replacement)));
         let (_, input) = app.queue.shared.as_ref().unwrap().held(id).unwrap();
         let input = input.unwrap();
@@ -3005,10 +3005,10 @@ mod tests {
             paste_ranges: Vec::new(),
         };
         let mut input = app.build_agent_input(&message);
-        input.message_id = Some(app.state.session.id);
+        input.message_id = Some(MessageId::generate());
         let original = input.clone();
         let controller = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: CONTROLLER.into(),
         };
         let SubmitOutcome::Queued(Some(QueuedSubmission { receipt, .. })) = app
@@ -3028,7 +3028,7 @@ mod tests {
         } else {
             EDITED.into()
         };
-        replacement.message_id = Some(CaudraId::generate());
+        replacement.message_id = Some(MessageId::generate());
         replacement.fast = !original.fast;
         replacement.documents.push(DocumentSource {
             url: DOCUMENT.into(),
@@ -3066,7 +3066,7 @@ mod tests {
             paste_ranges: Vec::new(),
         };
         let mut input = app.build_agent_input(&message);
-        input.message_id = Some(app.state.session.id);
+        input.message_id = Some(MessageId::generate());
         input.documents.push(DocumentSource {
             url: DOCUMENT.into(),
             filename: Some(DOCUMENT.into()),
@@ -3085,7 +3085,7 @@ mod tests {
                 Box::new(input),
                 PromptAdmission::Queue,
                 Some(Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label: CONTROLLER.into(),
                 }),
                 None,

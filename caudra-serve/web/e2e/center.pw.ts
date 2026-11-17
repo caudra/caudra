@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { chooseTab, closeTabList, expectTabCount, openNewTab, openTabActions, tabPaths, tabsOf } from "./tabs"
+
 const DRAG_STEPS = 8
 const EDGE_INSET = 12
 const SIZE_TOLERANCE = 2
@@ -53,8 +55,7 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await signIn(page)
   const panes = page.getByTestId("center-pane")
   await expect(panes).toHaveCount(1)
-  await page.getByRole("button", { name: "New tab", exact: true }).click()
-  await page.getByTestId("new-terminal").click()
+  await openNewTab(page, "new-terminal")
   const terminalTab = page.getByTestId("terminal-tab")
   await expect(terminalTab).toHaveAttribute("aria-selected", "true")
   await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
@@ -82,7 +83,7 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await expect(page.getByTestId("terminal-screen")).toBeVisible()
   await expect.poll(async () => Math.abs((await first.boundingBox())!.width - resized)).toBeLessThan(SIZE_TOLERANCE)
 
-  await second.getByRole("button", { name: "Tab actions", exact: true }).click()
+  await openTabActions(page, second)
   await page.getByRole("menuitem", { name: "Move to pane 1", exact: true }).click()
   await expect(panes).toHaveCount(1)
   await expect(terminalTab).toHaveAttribute("aria-selected", "true")
@@ -167,8 +168,13 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   const session = new URL(page.url()).pathname
   const tree = page.getByRole("tree", { name: "Worktree files" })
   const pinned = page.getByTestId("pinned-tabs")
-  const fileTab = (path: string) => page.locator(`[data-testid="file-tab"][data-path="${path}"]`)
-  const paths = () => page.locator('[data-testid="file-tab"]').evaluateAll((tabs) => tabs.map((tab) => tab.getAttribute("data-path")))
+  const fileTab = (path: string, scope: Page | Locator = page) => scope.locator(`[data-testid="file-tab"][data-path="${path}"]`)
+  const paths = () => tabPaths(page, '[data-testid="file-tab"]')
+  const expectPinned = async (find: (tabs: Locator) => Locator, count: number) => {
+    const tabs = phone ? (await tabsOf(page)).locator("[data-tab-id]").filter({ has: page.getByTestId("unpin-tab") }) : pinned
+    await expect(find(tabs)).toHaveCount(count)
+    await closeTabList(page)
+  }
   const showFiles = () => page.goto(`${session}?panel=files`)
   const open = async (path: string) => {
     await showFiles()
@@ -177,8 +183,8 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   }
   const choose = async (path: string, item: string) => {
     if (phone) {
-      await fileTab(path).click()
-      await page.getByRole("button", { name: "Tab actions", exact: true }).click()
+      await chooseTab(page, (scope) => fileTab(path, scope))
+      await openTabActions(page)
     } else await fileTab(path).click({ button: "right" })
     await page.getByRole("menuitem", { name: item }).click()
   }
@@ -187,11 +193,11 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
     await open(path)
     await choose(path, "Pin tab")
   }
-  await expect(pinned.getByTestId("unpin-tab")).toHaveCount(2)
+  await expectPinned((tabs) => tabs.getByTestId("unpin-tab"), 2)
   await open("c.ts")
   await expect(fileTab("c.ts")).toHaveAttribute("data-preview", "true")
   expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts"])
-  await expect(pinned.locator('[data-path="c.ts"]')).toHaveCount(0)
+  await expectPinned((tabs) => tabs.locator('[data-path="c.ts"]'), 0)
   const editor = page.getByRole("textbox", { name: "Editor for c.ts", exact: true })
   await editor.press("Control+End")
   await page.keyboard.type(DRAFT)
@@ -210,11 +216,11 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   await expect(fileTab("c.ts")).toHaveAttribute("aria-selected", "true")
   expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts", "d.ts"])
   await choose("c.ts", "Close others")
-  await expect.poll(async () => (await dialog.isVisible()) || (await fileTab("d.ts").count()) === 0).toBe(true)
+  await expect.poll(async () => (await dialog.isVisible()) || !(await paths()).includes("d.ts")).toBe(true)
   if (await dialog.isVisible()) await dialog.getByRole("button", { name: "Close tabs", exact: true }).click()
-  await expect(fileTab("d.ts")).toHaveCount(0)
+  await expectTabCount(page, (scope) => fileTab("d.ts", scope), 0)
   expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts"])
-  await expect(page.getByTestId("chat-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("chat-tab"), 0)
   await page.goto(session)
   await expect(page.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
 
@@ -239,15 +245,17 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   }
   const kept = phone ? ["a.ts", "b.ts"] : ["a.ts"]
   await page.reload()
-  await expect(pinned.locator('[data-testid="file-tab"]')).toHaveCount(kept.length)
-  for (const path of kept) await expect(pinned.locator(`[data-path="${path}"]`)).toHaveCount(1)
+  await expectPinned((tabs) => tabs.locator('[data-testid="file-tab"]'), kept.length)
+  for (const path of kept) await expectPinned((tabs) => tabs.locator(`[data-path="${path}"]`), 1)
 
-  await fileTab("c.ts").click()
+  await chooseTab(page, (scope) => fileTab("c.ts", scope))
   await fileTab("c.ts").focus()
   await page.keyboard.press("Alt+Shift+P")
-  await expect(pinned.locator('[data-path="c.ts"]')).toHaveCount(1)
+  await expectPinned((tabs) => tabs.locator('[data-path="c.ts"]'), 1)
   await page.keyboard.press("Alt+W")
-  await expect(fileTab("c.ts")).toHaveAttribute("aria-selected", "false")
-  await expect(fileTab("c.ts")).toHaveCount(1)
+  const tabs = await tabsOf(page)
+  await expect(fileTab("c.ts", tabs)).toHaveAttribute("aria-selected", "false")
+  await expect(fileTab("c.ts", tabs)).toHaveCount(1)
+  await closeTabList(page)
   expect(errors).toEqual([])
 })

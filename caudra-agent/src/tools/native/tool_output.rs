@@ -21,9 +21,9 @@ use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, val
 use crate::tools::{DescriptionContext, TOOL_OUTPUT_TOOL_NAME, ToolAudience, ToolContext};
 use crate::types::{TextOutput, ToolOutput};
 use caudra_providers::{estimate_tokens, token_label};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{Output, OutputId, SessionId, canonical_slug};
 use caudra_storage::tool_outputs::{
-    ToolOutputError, ToolOutputGrepResult, ToolOutputId, ToolOutputReadResult, ToolOutputStore,
+    ToolOutputError, ToolOutputGrepResult, ToolOutputReadResult, ToolOutputStore,
 };
 
 pub const DESCRIPTION: &str = "Page or search managed tool output owned by the current session. \
@@ -123,7 +123,7 @@ impl Tool for ToolOutputTool {
     /// otherwise read the match list as one.
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         let input = validate(&SCHEMA, input.clone())?;
-        let output_id = required_str(&input, "output_id")?;
+        let output_id = canonical_slug::<Output>(&required_str(&input, "output_id")?);
         let offset = usize_field(&input, "offset");
         let limit = usize_field(&input, "limit");
         let Some(pattern) = optional_str(&input, "pattern") else {
@@ -238,14 +238,14 @@ fn page_result(page: Result<String, ToolError>) -> ToolExecResult {
     }
 }
 
-fn access(ctx: &ToolContext) -> Result<(CaudraId, Arc<ToolOutputStore>), String> {
+fn access(ctx: &ToolContext) -> Result<(SessionId, Arc<ToolOutputStore>), String> {
     let session = ctx.session_id.as_ref().ok_or(SESSION_REQUIRED)?;
     let store = ctx.tool_output_store.as_ref().ok_or(STORE_UNAVAILABLE)?;
     Ok((session.id(), Arc::clone(store)))
 }
 
-fn parse_id(raw: &str) -> Result<ToolOutputId, ToolError> {
-    raw.parse::<ToolOutputId>().map_err(|e| {
+fn parse_id(raw: &str) -> Result<OutputId, ToolError> {
+    raw.parse::<OutputId>().map_err(|e| {
         ToolError::new(
             ToolFailure::InvalidInput,
             format!("invalid tool output ID: {e}"),
@@ -408,9 +408,10 @@ mod tests {
     const SESSION: &str = "CNK1hV6GWoysH3KQMm5wv";
     const OTHER_SESSION: &str = "CNK1hV6GWoysH3KQMm5ww";
     const NO_MATCHES: &str = "No matches.";
-    const OUTPUT_ID: &str = "output-file-read-588";
+    const OUTPUT_ID: &str = "out_output-file-read-588";
+    const BARE_OUTPUT_ID: &str = "output-file-read-588";
     const SEARCH_PATTERN: &str = "beta";
-    const SEARCH_HEADER: &str = "beta in output-file-read-588";
+    const SEARCH_HEADER: &str = "beta in out_output-file-read-588";
     const PAGE_TEXT: &str = "alpha\nbeta\nbeta\n";
 
     struct Fixture {
@@ -445,10 +446,11 @@ mod tests {
         }
     }
 
-    #[test_case(None, OUTPUT_ID ; "read_handle")]
-    #[test_case(Some(SEARCH_PATTERN), SEARCH_HEADER ; "search_pattern_and_handle")]
-    fn headers_identify_the_output(pattern: Option<&str>, expected: &str) {
-        let mut input = json!({ "output_id": OUTPUT_ID });
+    #[test_case(OUTPUT_ID, None, OUTPUT_ID ; "read_handle")]
+    #[test_case(BARE_OUTPUT_ID, None, OUTPUT_ID ; "read_bare_handle")]
+    #[test_case(OUTPUT_ID, Some(SEARCH_PATTERN), SEARCH_HEADER ; "search_pattern_and_handle")]
+    fn headers_identify_the_output(output_id: &str, pattern: Option<&str>, expected: &str) {
+        let mut input = json!({ "output_id": output_id });
         if let Some(pattern) = pattern {
             input["pattern"] = json!(pattern);
         }

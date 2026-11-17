@@ -1,5 +1,5 @@
 import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo, useState } from "react"
+import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
@@ -8,10 +8,11 @@ import { Details } from "@/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
 import { headerOf } from "@/chat/tools/model"
+import { Nest, useNestingDepth } from "@/chat/tools/nesting"
 import { toolEntry } from "@/chat/tools/registry"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
-import type { Subagent, Transcript } from "@/chat/types"
+import type { Subagent, ToolCallState, Transcript } from "@/chat/types"
 import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -27,12 +28,14 @@ import "./children.css"
 /** How many of a child's latest steps its card lists; the rest it counts. */
 export const SHOWN_STEPS = 6
 /** How deep the card lists the steps of children its child started. */
-const NESTED_DEPTH = 2
+export const NESTED_DEPTH = 2
 /** How the server says a child does not think, the configured level or the one a model reports, which the card leaves unsaid. */
 const NO_THINKING = new Set(["off", "none"])
 /** Names the button that opened a child's conversation, for focus to return to. */
 export const OPENS_CHILD = "data-opens-child"
 const NO_STEPS: readonly string[] = []
+/** A link in a child's frame: a row tall under a fine pointer, a touch target under any other. */
+export const COMPACT_LINK = "pointer-fine:min-h-6"
 /** Each conversation's calls by its turns, which are new whenever an item
  * joins, so a store change elsewhere walks no transcript. */
 const stepsByTurns = new WeakMap<Turns, readonly string[]>()
@@ -51,7 +54,8 @@ export function stepKeys(transcript: Transcript | undefined): readonly string[] 
   return keys
 }
 
-function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
+/** A line of facts about a child or a task, leaving out the ones it does not know. */
+export function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
   const shown = facts.filter((fact) => fact !== undefined)
   if (shown.length === 0) return null
   return (
@@ -110,12 +114,9 @@ export function StandingIcons({ standing }: { standing: Standing }) {
   )
 }
 
-const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string; id: string; depth: number }) {
-  const item = useParent((session) => session?.childConversations[subagentId]?.shown.entities[id])
-  const call = item?.type === "tool" ? item.call : null
-  const nested = useDelegated(item, useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId))))
-  const parts = useMemo(() => (call === null ? null : headerOf(call)), [call])
-  if (call === null || parts === null) return null
+/** One call of a child, as a line of its card, with what goes under it. */
+export function StepLine({ call, children }: { call: ToolCallState; children?: ReactNode }) {
+  const parts = useMemo(() => headerOf(call), [call])
   const Icon = toolEntry(call.structured?.card?.family, call.toolName).icon
   return (
     <li data-testid="delegation-step" data-status={call.execution}>
@@ -127,8 +128,31 @@ const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string;
         {parts.qualifier && <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />}
         <span className="tool-clock" aria-hidden />
       </div>
-      {nested !== undefined && nested !== subagentId && depth < NESTED_DEPTH && <Steps subagentId={nested} depth={depth + 1} />}
+      {children}
     </li>
+  )
+}
+
+/** The latest of a child's calls `keys` names, each a line `step` draws, and how many came before them. */
+export function StepList({ keys, depth, step }: { keys: readonly string[]; depth: number; step: (key: string) => ReactNode }) {
+  if (keys.length === 0) return null
+  const earlier = Math.max(0, keys.length - SHOWN_STEPS)
+  return (
+    <ol className="delegation-steps" data-depth={depth}>
+      {earlier > 0 && <li className="delegation-earlier">{earlierSteps(earlier)}</li>}
+      {keys.slice(earlier).map(step)}
+    </ol>
+  )
+}
+
+const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string; id: string; depth: number }) {
+  const item = useParent((session) => session?.childConversations[subagentId]?.shown.entities[id])
+  const nested = useDelegated(item, useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId))))
+  if (item?.type !== "tool") return null
+  return (
+    <StepLine call={item.call}>
+      {nested !== undefined && nested !== subagentId && depth < NESTED_DEPTH && <Steps subagentId={nested} depth={depth + 1} />}
+    </StepLine>
   )
 })
 
@@ -136,21 +160,30 @@ const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string;
  * any child it started under the call that started it. */
 function Steps({ subagentId, depth }: { subagentId: string; depth: number }) {
   const keys = useParent((session) => stepKeys(session?.childConversations[subagentId]?.shown), sameKeys)
-  if (keys.length === 0) return null
-  const earlier = Math.max(0, keys.length - SHOWN_STEPS)
+  return <StepList keys={keys} depth={depth} step={(key) => <Step key={key} subagentId={subagentId} id={key} depth={depth} />} />
+}
+
+/** The frame every card of work done apart shares, a delegation's, a Vendor
+ * child's and a background task's: its `head` line, then what it holds one
+ * level deeper. On the timeline it is a box; under another row, a row whose
+ * body hangs on one rail. */
+export function ChildFrame({ head, tone, children, ...section }: { head: ReactNode; tone: Standing["tone"]; children: ReactNode } & Omit<ComponentProps<"section">, "className">) {
+  const depth = useNestingDepth()
   return (
-    <ol className="delegation-steps" data-depth={depth}>
-      {earlier > 0 && <li className="delegation-earlier">{earlierSteps(earlier)}</li>}
-      {keys.slice(earlier).map((key) => (
-        <Step key={key} subagentId={subagentId} id={key} depth={depth} />
-      ))}
-    </ol>
+    <section {...section} className="delegation" data-nested={depth > 0 || undefined}>
+      <div className="tool-header delegation-head" data-tone={tone ?? undefined}>
+        {head}
+      </div>
+      <Nest>
+        <div className="delegation-body">{children}</div>
+      </Nest>
+    </section>
   )
 }
 
 /** What the child said last, folded under what it is: its result, its
  * blocker, how it failed, or a report it sent. A failure says why unfolded. */
-function Ending({ subagent }: { subagent: Subagent }) {
+export function Ending({ subagent }: { subagent: Subagent }) {
   const ending = childEnding(subagent)
   if (ending === null) return null
   return (
@@ -184,14 +217,15 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
   const label = subagent?.label || subagentId
   const [said, setSaid] = useState<string | null>(null)
   return (
-    <section ref={held} className="delegation" data-testid="delegation-card" data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined}>
-      <div className="tool-header delegation-head" data-tone={standing.tone ?? undefined}>
+    <ChildFrame ref={held} data-testid="delegation-card" data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
+      <>
         <StandingIcons standing={standing} />
         <span className="tool-verb">{working && !subagent?.background ? DELEGATING : DELEGATED}</span>
         <span className="tool-target delegation-label" title={label}>{label}</span>
         <Qualifier text={standing.word} hidden />
         {subagent && <ChildTime subagent={subagent} />}
-      </div>
+      </>
+    }>
       {subagent && <ChildFacts subagent={subagent} />}
       {subagent?.prompt && (
         <div className="delegation-brief">
@@ -221,6 +255,6 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
           {said}
         </p>
       )}
-    </section>
+    </ChildFrame>
   )
 })

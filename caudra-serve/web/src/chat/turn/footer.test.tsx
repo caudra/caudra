@@ -5,8 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
-import { BILLED_LABELS, BILLED_TOKENS, TURN_ACTIONS } from "@/chat/turn/facts"
-import { TurnFooter } from "@/chat/turn/footer"
+import { TURN_ACTIONS, TURN_DETAILS, TURN_LABELS, turnDetails, turnSummary } from "@/chat/turn/facts"
+import { COPY_PROMPT, COPY_RESPONSE, TurnFooter } from "@/chat/turn/footer"
 import type { ChatEvent } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -17,6 +17,7 @@ const STARTED: ChatEvent[] = [
   { type: "turn-started", promptId: PROMPT_ID },
 ]
 const ENDED: ChatEvent = { type: "turn-ended", promptId: PROMPT_ID, stopReason: "end_turn", error: null }
+const REPLIED: ChatEvent = { type: "update", update: { sessionUpdate: "agent_message_chunk", messageId: "r1", content: { type: "text", text: "Fixed." } } }
 
 const USED: ChatEvent = {
   type: "structured",
@@ -71,19 +72,53 @@ test("a finished turn shows its facts beside the menu", () => {
   expect(markup).toContain('data-testid="turn-usage"')
 })
 
-test("a finished turn's tokens open the provider's exact billed counts, cache apart", async () => {
+function mount(events: readonly ChatEvent[]): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(footer([...STARTED, USED, ENDED])))
+  act(() => root.render(footer(events)))
+  return container
+}
 
-  await act(async () => container.querySelector<HTMLElement>('[data-testid="turn-tokens"]')!.click())
-  const details = document.querySelector('[data-testid="turn-tokens-details"]')
+test("a finished turn says only how long it ran, on a button whose click opens who answered and the exact billed counts", async () => {
+  const container = mount([...STARTED, USED, ENDED])
+  const summary = container.querySelector<HTMLButtonElement>('[data-testid="turn-facts"]')!
 
-  expect(container.querySelector('[data-testid="turn-tokens"]')?.textContent).toBe("12.4k in, 820 out")
-  expect(details?.querySelector("p")?.textContent).toBe(BILLED_TOKENS)
+  expect(summary.tagName).toBe("BUTTON")
+  expect(summary.getAttribute("aria-label")).toBe(`<0.1s · ${TURN_DETAILS}`)
+  expect(summary.getAttribute("aria-haspopup")).toBe("dialog")
+  expect(summary.getAttribute("aria-expanded")).toBe("false")
+  expect(container.querySelector(".turn-facts")?.textContent).toBe("<0.1s")
+  await act(async () => summary.click())
+  const details = document.querySelector('[data-testid="turn-facts-details"]')
+
+  expect(summary.getAttribute("aria-expanded")).toBe("true")
+  expect(details?.querySelector("p")?.textContent).toBe(TURN_DETAILS)
   expect([...details!.querySelectorAll("dt, dd")].map((cell) => cell.textContent)).toEqual([
-    BILLED_LABELS.input, "12,400", BILLED_LABELS.cacheRead, "9,000", BILLED_LABELS.cacheWrite, "300", BILLED_LABELS.output, "820", BILLED_LABELS.cost, "$0.04",
+    TURN_LABELS.model, "test/model", TURN_LABELS.input, "12,400", TURN_LABELS.cacheRead, "9,000", TURN_LABELS.cacheWrite, "300", TURN_LABELS.output, "820", TURN_LABELS.cost, "$0.04",
   ])
+})
+
+test("a turn whose summary names the model leaves it out of the details", () => {
+  const facts = { running: false, model: "test/model", thinking: "high" }
+
+  expect(turnSummary(facts)).toBe("test/model")
+  expect(turnDetails(facts)).toEqual([{ label: TURN_LABELS.thinking, value: "high" }])
+})
+
+test("the turn's menu copies its prompt, and its answer once there is one", async () => {
+  const items = async (events: readonly ChatEvent[]) => {
+    const container = mount(events)
+    const trigger = container.querySelector<HTMLElement>(`[aria-label^="${TURN_ACTIONS}"]`)!
+    await act(async () => trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
+    const shown = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
+    for (const root of mounted.splice(0)) act(() => root.unmount())
+    document.body.replaceChildren()
+    return shown
+  }
+
+  expect(await items([...STARTED, ENDED])).toContain(COPY_PROMPT)
+  expect(await items([...STARTED, ENDED])).not.toContain(COPY_RESPONSE)
+  expect(await items([...STARTED, REPLIED, ENDED])).toEqual(expect.arrayContaining([COPY_PROMPT, COPY_RESPONSE]))
 })

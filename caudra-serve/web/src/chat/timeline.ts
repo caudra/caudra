@@ -12,7 +12,6 @@ export type SingleKind =
   | "usage"
   | "compaction"
   | "notice"
-  | "plan"
   | "subagent"
   | "task"
   | "ask"
@@ -80,8 +79,10 @@ function groups(item: ChatItem): boolean {
   return !card?.write && toolEntry(card?.family, item.call.toolName).work !== undefined
 }
 
-/** Usage reports are summed into their turn's footer, so they take no row. */
+/** Usage reports are summed into their turn's footer, so they take no row,
+ * and neither does a Vendor child's card while the call that started it draws the card. */
 function shown(item: ChatItem): boolean {
+  if (item.type === "subagent") return item.anchored === undefined
   return item.type !== "usage"
 }
 
@@ -186,7 +187,6 @@ function itemText(item: ChatItem | undefined): string {
   if (item === undefined) return ""
   if (item.type === "message" || item.type === "notice") return item.text
   if (item.type === "tool") return `${item.call.toolName} ${item.call.title}`
-  if (item.type === "plan") return item.entries.map((entry) => entry.content).join(" ")
   if (item.type === "subagent") return `${item.subagent.label} ${item.subagent.activity ?? ""}`
   if (item.type === "task") return `${item.task.command ?? item.task.taskId} ${item.task.output ?? ""}`
   return ""

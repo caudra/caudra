@@ -7,6 +7,7 @@ import {
   GitGraphIcon,
   GitPullRequestIcon,
   GlobeIcon,
+  KanbanIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
   MessageSquarePlusIcon,
@@ -51,6 +52,13 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
 import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -61,11 +69,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import type { TitlePart } from "@/lib/document-title"
+import { ALL_TABS, TAB_SWITCHER } from "@/lib/menu-labels"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { COARSE_POINTER } from "@/lib/soft-keyboard"
 import { NO_PROJECTS } from "@/projects/api"
-import { sessionTitle } from "@/chat/chat-pane"
+import { sessionTitle, UNTITLED_SESSION } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
@@ -83,9 +92,11 @@ export const SYNC_NOTE = "Shows the latest screen rather than every byte"
 const PROGRESS_FAILED = 2
 const PROGRESS_PAUSED = 4
 export const UNSAVED = "Unsaved changes"
+const NEW_TAB = "New tab"
 const ALL_PROJECTS = "All projects"
 const NEW_BROWSER_TAB = "New tab"
 const GRAPH = "Graph"
+const BOARD = "Board"
 const ZONE_CLASS: Record<DropZone, string> = {
   left: "inset-y-0 left-0 w-1/2",
   right: "inset-y-0 right-0 w-1/2",
@@ -96,12 +107,15 @@ const ZONE_CLASS: Record<DropZone, string> = {
 const MIDDLE_BUTTON = 1
 const TAB_ACTION =
   "flex min-h-8.5 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
+const BACK = (index: number, count: number) => (index - 1 + count) % count
+const FORTH = (index: number, count: number) => (index + 1) % count
 const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
-  ArrowLeft: (index, count) => (index - 1 + count) % count,
-  ArrowRight: (index, count) => (index + 1) % count,
+  ArrowLeft: BACK,
+  ArrowRight: FORTH,
   Home: () => 0,
   End: (_, count) => count - 1,
 }
+const VERTICAL_STEP: Record<string, (index: number, count: number) => number> = { ...FOCUS_STEP, ArrowUp: BACK, ArrowDown: FORTH }
 
 /** A program's progress report, as its tab shows it. */
 function ProgressNote({ progress }: { progress: Progress }) {
@@ -121,7 +135,7 @@ function ProgressNote({ progress }: { progress: Progress }) {
 }
 
 function moveTabFocus(event: KeyboardEvent<HTMLElement>) {
-  const step = FOCUS_STEP[event.key]
+  const step = (event.currentTarget.getAttribute("aria-orientation") === "vertical" ? VERTICAL_STEP : FOCUS_STEP)[event.key]
   const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
   const index = tabs.indexOf(document.activeElement as HTMLElement)
   if (step === undefined || index < 0) return
@@ -193,7 +207,7 @@ export function useTabFace(tab: CenterTab): TabFace {
       return {
         icon: pill === "working" ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <MessageSquareIcon aria-hidden />,
         label: sessionTitle({ title: chatTitle }),
-        title: chatTitle ?? undefined,
+        title: [chatTitle || UNTITLED_SESSION, machine, chatCwd].filter((line) => line !== null).join("\n"),
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
@@ -285,6 +299,10 @@ export function useTabFace(tab: CenterTab): TabFace {
       const name = worktreeName ?? GRAPH
       return { icon: <GitGraphIcon aria-hidden />, label: name, title: `Graph of ${name}`, data: { "data-testid": "graph-tab" }, heading: GRAPH, place: [worktreeName] }
     }
+    case "board": {
+      const name = worktreeName ?? BOARD
+      return { icon: <KanbanIcon aria-hidden />, label: name, title: `Board of ${name}`, data: { "data-testid": "board-tab" }, heading: BOARD, place: [worktreeName] }
+    }
     case "commit": {
       const short = tab.id.slice(0, SHORT_HASH)
       const summary = commit?.kind === "ready" ? commit.value.summary : null
@@ -332,17 +350,26 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
   )
 }
 
-function NewTabMenu({ group }: { group: GroupId }) {
+/** The New tab menu: a plus button in a tab bar, or a labelled one that `wide` stretches across a list. */
+function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: boolean; opened?: () => void }) {
   const opening = useRef(false)
   const items = useNewTabItems(group, () => {
     opening.current = true
+    opened?.()
   })
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label="New tab">
-          <PlusIcon />
-        </Button>
+        {wide ? (
+          <Button className="min-h-11 justify-start" variant="outline">
+            <PlusIcon />
+            {NEW_TAB}
+          </Button>
+        ) : (
+          <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label={NEW_TAB}>
+            <PlusIcon />
+          </Button>
+        )}
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"
@@ -376,7 +403,12 @@ function useWaiting(sessionId: string | null): number {
   return useApp((state) => (sessionId !== null ? (state.drafts[sessionId]?.attachments.length ?? 0) : 0))
 }
 
-function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: GroupId; shown: boolean; insertBefore: boolean }) {
+type TabLayout = "strip" | "fill" | "row"
+
+/** A tab with its close or unpin button. `strip` sits among others in a tab
+ * bar, `fill` takes a phone's bar alone, and `row` is a line of the phone's
+ * list of every tab. Choosing it runs `chosen`. */
+function TabButton({ id, group, shown, insertBefore = false, layout = "strip", chosen }: { id: TabId; group: GroupId; shown: boolean; insertBefore?: boolean; layout?: TabLayout; chosen?: () => void }) {
   const { flat } = useCenter()
   const tab = useApp((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
@@ -395,8 +427,11 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
         <div
           data-tab-id={id}
           className={cn(
-            "flex max-w-60 shrink-0 items-center border-b-2 border-r",
-            shown ? "border-b-primary bg-accent text-foreground" : "border-b-transparent text-muted-foreground",
+            "flex items-center",
+            layout === "strip" && "max-w-60 shrink-0",
+            layout === "fill" && "min-w-0 flex-1",
+            layout === "row" ? "border-b" : "border-b-2 border-r",
+            layout === "row" ? shown && "bg-accent text-foreground" : shown ? "border-b-primary bg-accent text-foreground" : "border-b-transparent text-muted-foreground",
             insertBefore && "shadow-[inset_2px_0_0_0_var(--primary)]"
           )}
         >
@@ -408,7 +443,10 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
             draggable={!flat && !coarse}
             onDragStart={(event) => startTabDrag(event.dataTransfer, id)}
             onDragEnd={endDrag}
-            onClick={() => focus(id)}
+            onClick={() => {
+              focus(id)
+              chosen?.()
+            }}
             onDoubleClick={() => keep(id)}
             onMouseDown={(event) => {
               if (event.button === MIDDLE_BUTTON) event.preventDefault()
@@ -418,7 +456,11 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
               event.preventDefault()
               close([id])
             }}
-            className="flex min-h-8.5 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
+            className={cn(
+              "flex min-h-8.5 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0",
+              layout !== "strip" && "flex-1",
+              layout === "row" && "px-4 text-sm"
+            )}
             aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
             title={face.title}
             data-preview={preview || undefined}
@@ -469,10 +511,62 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
   )
 }
 
+/** A phone's list of every tab, which opens from the count of tabs in its tab bar, with New tab above the list. */
+function TabSwitcher({ tabs, pinnedCount, shown, group }: { tabs: TabId[]; pinnedCount: number; shown: TabId | undefined; group: GroupId }) {
+  const [open, setOpen] = useState(false)
+  const chose = useRef(false)
+  const choose = () => {
+    chose.current = true
+    setOpen(false)
+  }
+  return (
+    <>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        className="min-h-11 min-w-11"
+        aria-label={`${ALL_TABS}, ${tabs.length}`}
+        aria-haspopup="dialog"
+        data-testid={TAB_SWITCHER}
+        onClick={() => setOpen(true)}
+      >
+        <span aria-hidden className="flex size-5 items-center justify-center rounded-sm border-2 border-current text-[0.65rem] font-semibold tabular-nums">
+          {tabs.length}
+        </span>
+      </Button>
+      <Sheet open={open} onOpenChange={setOpen}>
+        <SheetContent
+          side="bottom"
+          className="max-h-[80dvh] gap-0 pb-[env(safe-area-inset-bottom)]"
+          onCloseAutoFocus={(event) => {
+            if (chose.current) event.preventDefault()
+            chose.current = false
+          }}
+        >
+          <SheetHeader>
+            <SheetTitle>{ALL_TABS}</SheetTitle>
+            <SheetDescription className="sr-only">Choose a tab to show, or open a new one.</SheetDescription>
+          </SheetHeader>
+          <div className="flex flex-col px-4 pb-3">
+            <NewTabMenu group={group} wide opened={choose} />
+          </div>
+          <div role="tablist" aria-label={ALL_TABS} aria-orientation="vertical" onKeyDown={moveTabFocus} className="min-h-0 overflow-y-auto border-t">
+            {tabs.map((id, position) => (
+              <div key={id} className={cn(position === pinnedCount - 1 && pinnedCount < tabs.length && "border-b-2")}>
+                <TabButton id={id} group={group} shown={id === shown} layout="row" chosen={choose} />
+              </div>
+            ))}
+          </div>
+        </SheetContent>
+      </Sheet>
+    </>
+  )
+}
+
 /** A pane: its tab bar, and the slot its tabs' contents move into. Without
  * a `group`, every tab of every pane in one, for a narrow screen. */
 export function TabGroupView({ group }: { group: GroupId | null }) {
-  const { host, edges } = useCenter()
+  const { host, edges, flat } = useCenter()
   const tabs = useApp(useShallow((state) => (group === null ? flatTabs(state.center) : (state.center.groups[group]?.tabs ?? []))))
   const pinnedCount = useApp((state) => state.center.groups[group ?? groupOrder(state.center.root)[0]!]?.pinned ?? 0)
   const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
@@ -559,23 +653,30 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
         }}
       >
         {edges && <edges.Start />}
-        <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-0 flex-1" data-testid="main-tabs">
-          {pinnedCount > 0 && (
-            <div
-              ref={pinnedList}
-              className={cn("flex max-w-1/2 shrink-0 overflow-x-auto", pinnedCount < tabs.length && "border-r-2")}
-              data-testid="pinned-tabs"
-            >
-              {tabs.slice(0, pinnedCount).map(tabButton)}
-            </div>
+        <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-1/3 flex-1" data-testid="main-tabs">
+          {flat ? (
+            shown !== undefined && <TabButton id={shown} group={ownGroup} shown layout="fill" />
+          ) : (
+            <>
+              {pinnedCount > 0 && (
+                <div
+                  ref={pinnedList}
+                  className={cn("flex max-w-1/2 shrink-0 overflow-x-auto", pinnedCount < tabs.length && "border-r-2")}
+                  data-testid="pinned-tabs"
+                >
+                  {tabs.slice(0, pinnedCount).map(tabButton)}
+                </div>
+              )}
+              <div ref={list} className={cn("flex min-w-0 flex-1 overflow-x-auto", insertAt === tabs.length && "shadow-[inset_-2px_0_0_0_var(--primary)]")}>
+                {tabs.slice(pinnedCount).map((id, position) => tabButton(id, pinnedCount + position))}
+              </div>
+            </>
           )}
-          <div ref={list} className={cn("flex min-w-0 flex-1 overflow-x-auto", insertAt === tabs.length && "shadow-[inset_-2px_0_0_0_var(--primary)]")}>
-            {tabs.slice(pinnedCount).map((id, position) => tabButton(id, pinnedCount + position))}
-          </div>
         </div>
-        {shown !== undefined && <FileTabTools id={shown} />}
-        <NewTabMenu group={ownGroup} />
-        {shown !== undefined && (
+        {flat && <TabSwitcher tabs={tabs} pinnedCount={pinnedCount} shown={shown} group={ownGroup} />}
+        {shown !== undefined && <div className="no-scrollbar flex min-w-0 overflow-x-auto"><FileTabTools id={shown} /></div>}
+        {!flat && <NewTabMenu group={ownGroup} />}
+        {!flat && shown !== undefined && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label="Tab actions">

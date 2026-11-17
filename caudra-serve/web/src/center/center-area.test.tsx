@@ -5,11 +5,12 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { attachmentsWaiting } from "@/browser/target"
 import { CenterArea } from "@/center/center-area"
-import { chatTab, chatTabId, FIRST_CHAT_TAB, tabId } from "@/center/model"
+import { activeTab, chatTab, chatTabId, FIRST_CHAT_TAB, tabId } from "@/center/model"
 import { sessionTitle } from "@/chat/chat-pane"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { contextAttachment } from "@/composer/draft"
+import { ALL_TABS, TAB_SWITCHER } from "@/lib/menu-labels"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
@@ -27,6 +28,10 @@ const UNPIN = '[data-testid="unpin-tab"]'
 const MIDDLE = 1
 const CHAT = '[data-testid="chat"]'
 const PANEL_TOGGLE = '[aria-label="Open right panel"]'
+const LONG_TITLE = "Find why the nightly release job uploads its artifacts twice and stop the second upload"
+const TITLE_INPUT = 'input[aria-label="Session title"]'
+const TAB_ACTIONS = "Tab actions"
+const NEW_TAB = "New tab"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -203,6 +208,30 @@ test("the chat tab counts the attachments waiting in the open chat while another
   expect(chat().getAttribute("aria-label")).toBeNull()
 })
 
+test("a chat tab names its whole title and directory in its tooltip, and its session's rename dialog opens once the store names it", async () => {
+  const store = signedOutStore()
+  store.setState({
+    connection: "online",
+    refreshTerminals: async () => undefined,
+    refresh: async () => undefined,
+    reached: () => undefined,
+    sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: LONG_TITLE, readiness: "ready" as const } },
+  })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().focusCenterTab(chatTabId(SESSION))
+  await mount(store)
+  const tab = document.querySelector<HTMLElement>(`[data-tab-id="${chatTabId(SESSION)}"] ${TAB}`)!
+  expect(tab.title).toBe(`${LONG_TITLE}\n${DIR}`)
+  expect(document.querySelector(TITLE_INPUT)).toBeNull()
+
+  await act(async () => {
+    await import("@/sessions/rename-form")
+    store.getState().setRenaming(SESSION)
+  })
+
+  expect(document.querySelector<HTMLInputElement>(TITLE_INPUT)!.value).toBe(LONG_TITLE)
+})
+
 test("pinned tabs lead the bar, and their pin button unpins them", async () => {
   const store = signedOutStore()
   store.getState().pinCenterTab(tabId(SECOND))
@@ -236,22 +265,46 @@ test.each([
   expect(closeTerminal).toHaveBeenCalledTimes(closed)
 })
 
-test("a narrow screen shows every pane's tabs in one", async () => {
-  const store = signedOutStore()
-  store.getState().splitCenterTab(tabId(FIRST), "main", "bottom")
-  await mount(store, true)
+const switcher = () => document.querySelector<HTMLElement>(`[data-testid="${TAB_SWITCHER}"]`)!
+const allTabs = () => document.querySelector<HTMLElement>(`[role="tablist"][aria-label="${ALL_TABS}"]`)
 
-  const panes = document.querySelectorAll(PANE)
-  expect(panes).toHaveLength(1)
-  expect(tabNames(panes[0]!)).toEqual(["New chat", "Terminal", "Terminal"])
-})
-
-test("a narrow screen keeps the first pane's pinned tabs in view", async () => {
+test("a narrow screen's bar shows the shown tab, and its count opens every pane's tabs, pinned first", async () => {
   const store = signedOutStore()
   store.getState().pinCenterTab(tabId(SECOND))
   store.getState().splitCenterTab(tabId(FIRST), "main", "bottom")
+  store.getState().focusCenterTab(tabId(FIRST))
   await mount(store, true)
 
-  expect(tabNames(document.querySelector(PINNED)!)).toEqual(["Terminal"])
-  expect(tabNames(document.querySelector(PANE)!)).toHaveLength(3)
+  const pane = document.querySelector(PANE)!
+  expect(document.querySelectorAll(PANE)).toHaveLength(1)
+  expect([...pane.querySelectorAll(TAB)].map((tab) => tab.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([tabId(FIRST)])
+  expect(pane.querySelector(`[aria-label="${TAB_ACTIONS}"], [aria-label="${NEW_TAB}"]`)).toBeNull()
+  expect(switcher().getAttribute("aria-label")).toBe(`${ALL_TABS}, 3`)
+  expect(allTabs()).toBeNull()
+
+  await act(async () => switcher().click())
+
+  const rows = [...allTabs()!.querySelectorAll<HTMLElement>(TAB)]
+  expect(rows.map((row) => row.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([tabId(SECOND), FIRST_CHAT_TAB, tabId(FIRST)])
+  expect(rows.map((row) => row.getAttribute("aria-selected"))).toEqual(["false", "false", "true"])
+  expect(document.querySelector(`[role="dialog"] button[aria-haspopup="menu"]`)!.textContent).toBe(NEW_TAB)
+
+  await act(async () => rows[0]!.click())
+
+  expect(activeTab(store.getState().center)).toBe(tabId(SECOND))
+  expect(allTabs()).toBeNull()
+})
+
+test.each([
+  ["ArrowDown", 1],
+  ["ArrowUp", 2],
+])("%s moves the keyboard down the list of every tab", async (key, focused) => {
+  await mount(signedOutStore(), true)
+  await act(async () => switcher().click())
+  const rows = [...allTabs()!.querySelectorAll<HTMLElement>(TAB)]
+  rows[0]!.focus()
+
+  await act(async () => rows[0]!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
+
+  expect(document.activeElement).toBe(rows[focused]!)
 })

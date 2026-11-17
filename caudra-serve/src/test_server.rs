@@ -20,7 +20,7 @@ use caudra_agent::worktree::Backend;
 use caudra_docs::Library;
 use caudra_integrations::transport::{Request, Response, Transport, TransportError};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use flate2::read::GzDecoder;
 use futures_lite::future;
@@ -585,8 +585,8 @@ impl TestServer {
 pub(crate) struct Echo {
     detached: Sender<()>,
     open: Vec<OpenSession>,
-    stopping: Vec<CaudraId>,
-    visible: Mutex<Option<HashSet<CaudraId>>>,
+    stopping: Vec<SessionId>,
+    visible: Mutex<Option<HashSet<SessionId>>>,
     controllers: Mutex<Vec<Option<String>>>,
 }
 
@@ -601,7 +601,7 @@ impl Echo {
 
     pub(crate) fn hosting_stopping(
         open: Vec<OpenSession>,
-        stopping: Vec<CaudraId>,
+        stopping: Vec<SessionId>,
     ) -> (Arc<Self>, Receiver<()>) {
         let (detached, detaches) = mpsc::channel();
         let echo = Self {
@@ -619,7 +619,7 @@ impl Echo {
         self.controllers.lock().unwrap().clone()
     }
 
-    pub(crate) fn show_only(&self, sessions: impl IntoIterator<Item = CaudraId>) {
+    pub(crate) fn show_only(&self, sessions: impl IntoIterator<Item = SessionId>) {
         *self.visible.lock().unwrap() = Some(sessions.into_iter().collect());
     }
 }
@@ -641,7 +641,7 @@ impl HostSessions for Echo {
         Some(HostClaim::new(|_, _| IdleClose::Closed))
     }
 
-    fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
+    fn stopping(&self, sessions: &[SessionId]) -> Vec<SessionId> {
         sessions
             .iter()
             .copied()
@@ -693,7 +693,7 @@ impl HostSessions for Stops {
         Some(HostClaim::new(|_, _| IdleClose::Closed))
     }
 
-    fn stopping(&self, _: &[CaudraId]) -> Vec<CaudraId> {
+    fn stopping(&self, _: &[SessionId]) -> Vec<SessionId> {
         Vec::new()
     }
 }
@@ -727,7 +727,7 @@ pub(crate) struct FakeHost {
 #[derive(Default)]
 struct FakeState {
     hosted: Mutex<Vec<Hosted>>,
-    closed: Mutex<Vec<CaudraId>>,
+    closed: Mutex<Vec<SessionId>>,
     stops_when_asked: AtomicBool,
     answers: Mutex<Option<IdleClose>>,
     stopping: AtomicBool,
@@ -792,7 +792,7 @@ impl FakeHost {
     }
 
     /// The sessions a removal had it close, in order.
-    pub(crate) fn closed(&self) -> Vec<CaudraId> {
+    pub(crate) fn closed(&self) -> Vec<SessionId> {
         self.state.closed.lock().unwrap().clone()
     }
 
@@ -804,7 +804,7 @@ impl FakeHost {
 }
 
 impl FakeClaim {
-    fn close_idle(&self, sessions: &[CaudraId], destination: Option<&Path>) -> IdleClose {
+    fn close_idle(&self, sessions: &[SessionId], destination: Option<&Path>) -> IdleClose {
         let state = &self.state;
         state
             .destinations
@@ -819,7 +819,7 @@ impl FakeClaim {
         }
         let mut hosted = state.hosted.lock().unwrap();
         let asked = |session: &Hosted| sessions.contains(&session.open.id);
-        let held = |holding: fn(&Hosted) -> bool| -> Vec<CaudraId> {
+        let held = |holding: fn(&Hosted) -> bool| -> Vec<SessionId> {
             hosted
                 .iter()
                 .filter(|session| holding(session) && asked(session))
@@ -861,7 +861,7 @@ impl HostSessions for FakeHost {
         Some(hosted.iter().map(|session| session.open.clone()).collect())
     }
 
-    fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
+    fn stopping(&self, sessions: &[SessionId]) -> Vec<SessionId> {
         let hosted = self.state.hosted.lock().unwrap();
         hosted
             .iter()

@@ -1350,13 +1350,13 @@ const WEB_GUIDANCE: &str = "also check the headers";
 
 /// A tab whose task holds the tab's own guidance, then a present web controller's, and the
 /// change that ended the task without reading either.
-fn ended_with_web_guidance() -> (App, QueueItemId, CaudraId, TaskGuidanceChange) {
+fn ended_with_web_guidance() -> (App, QueueItemId, ControllerId, TaskGuidanceChange) {
     let (mut app, steer_queue, _receiver) = running_task_chat();
     app.subagent_input_box.set_input(TASK_GUIDANCE.into());
     app.update(Msg::Key(key(KeyCode::Enter)));
     let own = steer_queue.entries()[0].id;
     let registry = app.task_guidance.clone().expect(REGISTRY_HELD);
-    let web = CaudraId::generate();
+    let web = ControllerId::generate();
     let _present = registry.present(web);
     let mut input = app.continuation_input();
     input.message = WEB_GUIDANCE.into();
@@ -1387,7 +1387,7 @@ fn a_tab_keeps_only_guidance_it_owns_when_a_task_ends() {
 fn guidance_the_web_sent_in_a_tab_session_returns_to_the_web() {
     let (_, own, web, ended) = ended_with_web_guidance();
 
-    let withdrawn: Vec<(&str, Option<CaudraId>)> = ended
+    let withdrawn: Vec<(&str, Option<ControllerId>)> = ended
         .withdrawn
         .iter()
         .map(|guidance| (guidance.text.as_str(), guidance.to))

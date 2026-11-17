@@ -6,7 +6,7 @@ use super::{
     permission_rule_covers_request, permission_rule_intersects_request, review::review_for_rule,
 };
 use crate::types::Answerer;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::RuleId;
 use caudra_storage::now_epoch;
 use caudra_storage::permission_state::mutation::{
     PermissionMutation, PermissionOwner, PermissionRecordIdentity, PermissionSnapshot,
@@ -346,7 +346,7 @@ impl PermissionManager {
                     _ => None,
                 };
                 Ok(PermissionRuleRecord {
-                    id: CaudraId::generate().to_string(),
+                    id: RuleId::generate().to_string(),
                     project,
                     review: Some(review_for_rule(request, &rule)),
                     rule,

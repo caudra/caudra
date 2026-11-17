@@ -8,7 +8,7 @@ use caudra_agent::native::WireDirectory;
 use caudra_automation::snapshot::AutomationState;
 use caudra_config::ToolKey;
 use caudra_providers::Message;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ItemId;
 use caudra_storage::prompt_stash::StashEntry;
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
@@ -314,7 +314,7 @@ const SURFACES: &[Surface] = &[
     Surface {
         name: "message_actions",
         open: |app, _| {
-            app.open_message_actions_at(DisplaySource::AssistantText(CaudraId::generate()), None);
+            app.open_message_actions_at(DisplaySource::AssistantText(ItemId::generate()), None);
         },
         shown: |app| app.message_actions.is_open(),
     },
@@ -342,7 +342,7 @@ const SURFACES: &[Surface] = &[
         name: "review",
         open: |app, _| {
             app.review.open(
-                DisplaySource::AssistantText(CaudraId::generate()),
+                DisplaySource::AssistantText(ItemId::generate()),
                 ReviewTarget {
                     lines: vec![Line::raw(REVIEW_TEXT)],
                     provenance: None,

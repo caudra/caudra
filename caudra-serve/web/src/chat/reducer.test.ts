@@ -29,6 +29,31 @@ test("a refused answer reopens the pending card and shows why until its native a
   expect(settled.entities[`ask:${REQUEST}`]).toMatchObject({ settled: true })
 })
 
+test("a turn's end closes the asks it waited on, and a question put off waits on past it", () => {
+  const blocking: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [] }
+  const deferred: Ask = {
+    kind: "question",
+    requestId: REQUEST + 1,
+    nativeId: "q",
+    message: "",
+    questions: [],
+    source: null,
+    subagentId: null,
+    delivery: { kind: "deferred", task_id: "question", docked: false },
+  }
+
+  const ended = reduce(emptySession(SESSION, DIR), [
+    { type: "turn-started", promptId: PROMPT },
+    { type: "ask", ask: blocking },
+    { type: "ask", ask: deferred },
+    { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null },
+  ])
+
+  expect(ended.asks).toEqual([deferred])
+  expect(ended.entities[`ask:${REQUEST}`]).toMatchObject({ settled: true })
+  expect(ended.entities[`ask:${REQUEST + 1}`]).toMatchObject({ settled: false })
+})
+
 test("prompt image and document metadata survives replay without changing row identity", () => {
   const events = mediaPrompt.map(update => ({ type: "update" as const, update: update as SessionUpdate }))
   const first = reduce(emptySession(SESSION, DIR), events)
@@ -88,7 +113,7 @@ function toolDone(toolCallId: string): ChatEvent {
 }
 
 const executions = (session: ChatSession) =>
-  itemsOf(session).filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.execution])
+  Object.values(session.entities).filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.execution])
 
 test("a turn's end leaves every call it left running with no known end, but a working subagent's", () => {
   const running = reduce(emptySession(SESSION, DIR), [
@@ -97,7 +122,7 @@ test("a turn's end leaves every call it left running with no known end, but a wo
     toolCall("done"),
     toolDone("done"),
     { type: "subagent", report: { sessionId: SESSION, subagentId: "child", state: "working" } },
-    toolCall("child-call", "child"),
+    toolCall("child:child-call", "child"),
   ])
 
   const ended = reduce(running, [{ type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }])
@@ -106,10 +131,10 @@ test("a turn's end leaves every call it left running with no known end, but a wo
   expect(executions(ended)).toEqual([
     ["missed-end", "unknown"],
     ["done", "succeeded"],
-    ["child-call", "running"],
+    ["child:child-call", "running"],
   ])
-  expect(running.openCalls).toEqual(["tool:missed-end", "tool:child-call"])
-  expect(ended.openCalls).toEqual(["tool:child-call"])
+  expect(running.openCalls).toEqual(["tool:missed-end", "tool:child:child-call"])
+  expect(ended.openCalls).toEqual(["tool:child:child-call"])
 })
 
 test("a subagent's end leaves the calls it left running with no known end, after its turn's end too, but not another's", () => {
@@ -122,19 +147,19 @@ test("a subagent's end leaves the calls it left running with no known end, after
     subagent("child", "working"),
     subagent("sibling", "working"),
     { type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null },
-    toolCall("missed-end", "child"),
-    toolCall("sibling-call", "sibling"),
+    toolCall("child:missed-end", "child"),
+    toolCall("sibling:sibling-call", "sibling"),
   ])
 
   const finished = reduce(running, [subagent("child", "completed")])
 
   expect(running.turn).toBeNull()
-  expect(executions(running)[0]).toEqual(["missed-end", "running"])
+  expect(executions(running)[0]).toEqual(["child:missed-end", "running"])
   expect(executions(finished)).toEqual([
-    ["missed-end", "unknown"],
-    ["sibling-call", "running"],
+    ["child:missed-end", "unknown"],
+    ["sibling:sibling-call", "running"],
   ])
-  expect(finished.children).toEqual({ child: ["tool:missed-end"], sibling: ["tool:sibling-call"] })
+  expect(finished.children).toEqual({ child: ["tool:child:missed-end"], sibling: ["tool:sibling:sibling-call"] })
 })
 
 test("a settings list the host cut short counts the settings left out, and a full list clears it", () => {
@@ -409,4 +434,28 @@ test("a reply inherits its writer from the thinking that came first under the sa
   expect(session.entities["thought:m1"]).toMatchObject({ model: MODEL, thinking: null })
   expect(session.entities["agent:m1"]).toMatchObject({ model: MODEL, thinking: null })
   expect(session.entities["agent:m2"]).not.toHaveProperty("model")
+})
+
+const REPLY = "m1"
+const THOUGHT_RUN = ":thought:"
+const PART_DURATIONS = [1200, 3400]
+
+function thoughtPart(index: number): ChatEvent {
+  return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId: `${REPLY}${THOUGHT_RUN}${index}`, content: { type: "text", text: `**Part ${index}**\n\nBody.` } } }
+}
+
+function thinkingDuration(durationMs: number): ChatEvent {
+  return { type: "structured", notification: { sessionId: SESSION, runId: null, event: { type: "thinkingDuration", messageId: REPLY, durationMs } } }
+}
+
+/** The server closes each part with its own notice, sent after the part's
+ * last chunk and before the next part's first, so a notice is the latest part's. */
+test.each([
+  ["a single part keeps its duration", PART_DURATIONS.slice(0, 1)],
+  ["each of two parts keeps its own duration", PART_DURATIONS],
+])("%s", (_name, durations) => {
+  const events = durations.flatMap((durationMs, index) => [thoughtPart(index), thinkingDuration(durationMs)])
+  const session = reduce(emptySession(SESSION, DIR), [{ type: "turn-started", promptId: PROMPT }, ...events])
+
+  expect(durations.map((_, index) => session.entities[`thought:${REPLY}${THOUGHT_RUN}${index}`])).toMatchObject(durations.map((durationMs) => ({ durationMs })))
 })

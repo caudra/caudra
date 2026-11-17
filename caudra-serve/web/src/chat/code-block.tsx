@@ -10,6 +10,8 @@ import { FollowOutput } from "@/chat/follow-output"
 import { useHighlightNear } from "@/chat/highlight-near"
 import { Streaming } from "@/chat/streaming"
 import type { incrementalHighlight } from "@/chat/highlight"
+import { useNestingDepth } from "@/chat/tools/nesting"
+import { cn } from "@/lib/utils"
 
 const CodeLine = memo(function CodeLine({ line, number }: { line: ThemedTokenWithVariants[]; number?: number }) {
   return (
@@ -38,6 +40,7 @@ export const CodeBlock = memo(function CodeBlock({
   const copied = useCopied()
   const streaming = useContext(Streaming)
   const follow = useContext(FollowOutput)
+  const framed = useNestingDepth() > 0
   const { ref, near } = useHighlightNear()
   const worker = useMemo<{ promise?: ReturnType<typeof incrementalHighlight> }>(() => ({}), [language])
   const [tokens, setTokens] = useState<{ text: string; language: string; lines: ThemedTokenWithVariants[][] } | null>(
@@ -71,8 +74,8 @@ export const CodeBlock = memo(function CodeBlock({
     ? previous.lines
     : plain.map((line, index) => previous && index < previous.lines.length - 1 ? previous.lines[index]! : line)
   return (
-    <div ref={ref} className="min-w-0 overflow-hidden rounded-md border bg-muted/30" data-testid="code-block">
-      <div className="flex items-center gap-2 border-b px-2 text-xs text-muted-foreground">
+    <div ref={ref} className={cn("min-w-0 overflow-hidden rounded-md bg-muted/30", !framed && "border")} data-testid="code-block" data-framed-by-parent={framed || undefined}>
+      <div className={cn("flex items-center gap-2 px-2 text-xs text-muted-foreground", !framed && "border-b")}>
         <span className="mr-auto font-mono">
           {language}
           {startLine !== undefined && ` · lines ${startLine}–${startLine + lines.length - 1}`}

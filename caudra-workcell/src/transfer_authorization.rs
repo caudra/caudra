@@ -19,7 +19,7 @@ use caudra_agent::{
     },
 };
 use caudra_config::ToolKey;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::CallId;
 use caudra_workspace::{
     DirectoryPublicationRequest, LocalTransferAuthorization, LocalTransferCondition,
     LocalTransferReview, PreparedDirectoryPublication, PreparedTransferPublication, TransferDigest,
@@ -111,7 +111,7 @@ impl NativeTransferAuthorization {
                 &input,
                 &self.events,
                 Some(&AnswerBroker::default()),
-                &CaudraId::generate().to_string(),
+                &CallId::generate().to_string(),
                 &self.cancel,
                 None,
                 Some(identity),

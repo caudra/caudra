@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use tracing::warn;
 
 use super::control::TransitionReceipt;
@@ -64,7 +64,7 @@ pub struct SwapRuntimes {
 /// The parts of a live session a transition changes, borrowed from the loop
 /// that runs its turns.
 pub struct LiveSession<'a> {
-    pub session_id: Option<CaudraId>,
+    pub session_id: Option<SessionId>,
     pub assembler: &'a mut TurnAssembler,
     pub sidecars: &'a mut SessionSidecars,
     pub history: &'a mut History,

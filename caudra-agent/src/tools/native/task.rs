@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use caudra_config::{AgentConfig, resolve_task_background};
+use caudra_storage::id::{Task, canonical_slug};
 use caudra_storage::thinking::StoredThinking;
 use serde_json::{Value, json};
 
@@ -85,7 +86,7 @@ static PROMPT_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static TASK_ID_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Resume a settled task, not an active one. Continues its existing history with locked mode, profile, model, and thinking. Unknown task IDs fail.",
+    description: "Resume a settled task, such as `tsk_find-auth-middleware`, not an active one. Continues its existing history with locked mode, profile, model, and thinking. Unknown task IDs fail.",
 };
 static MODE_PARAM: ParamSchema = ParamSchema::Enum {
     variants: MODES,
@@ -228,7 +229,7 @@ impl Tool for TaskTool {
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         let input = validate(&SCHEMA, input.clone())?;
         let field = |name: &str| input.get(name).and_then(Value::as_str).map(str::to_owned);
-        let task_id = field("task_id");
+        let task_id = field("task_id").map(|id| canonical_slug::<Task>(&id));
         let prompt = field("prompt");
         if prompt.is_none() && task_id.is_none() {
             return Err(ParseError::custom(PROMPT_REQUIRED_ERROR));

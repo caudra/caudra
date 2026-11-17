@@ -17,7 +17,7 @@ use caudra_agent::session::control::{
 };
 use caudra_providers::{HistoryItem, Message};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ItemId;
 use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::RecordCoverage;
 use caudra_workcell::WorkcellHost;
@@ -78,7 +78,7 @@ impl Recorded {
                 client: serde_json::to_value(RecordClient {
                     call_id: CALL_ID.into(),
                     root_call_id: CALL_ID.into(),
-                    at: CaudraId::generate(),
+                    at: ItemId::generate(),
                 })
                 .unwrap(),
                 limits: LIMITS,
@@ -114,7 +114,7 @@ impl Recorded {
         }
     }
 
-    fn prompt(&self) -> CaudraId {
+    fn prompt(&self) -> ItemId {
         self.items[0].id
     }
 

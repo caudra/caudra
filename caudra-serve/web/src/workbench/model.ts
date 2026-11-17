@@ -1,5 +1,5 @@
 import type { DiffTarget } from "@/center/model"
-import { placeLabel, type Project, type Worktree } from "@/projects/api"
+import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
 
@@ -31,6 +31,17 @@ export function selectedWorktree(projects: Project[] | null, sessionId: string |
   if (listed) return listed
   return worktrees.filter(tree => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))
     .sort((a, b) => b.root.length - a.root.length)[0] ?? null
+}
+
+/** The worktree whose board the palette opens: `worktree`, else the main
+ * checkout of the first git project among `places` that holds its directory. */
+export function boardWorktree(worktree: Worktree | null, places: { projects: Project[] | null; cwd: string | null }[]): Worktree | null {
+  if (worktree !== null) return worktree
+  for (const { projects, cwd } of places) {
+    const main = cwd === null ? undefined : projects?.find(project => project.worktrees !== null && inProject(project, cwd))?.worktrees?.find(tree => tree.main)
+    if (main !== undefined) return main
+  }
+  return null
 }
 
 /** Why {@link selectedWorktree} found none, or null while the projects are listed. */

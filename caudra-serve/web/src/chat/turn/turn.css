@@ -17,22 +17,22 @@
   padding: 0;
 }
 .timeline-row[data-kind="prompt"] {
-  padding-top: 2rem;
+  padding-top: 1.25rem;
 }
 .timeline-row[data-row-index="0"] {
   padding-top: 0.5rem;
 }
 .timeline-row[data-kind="reply"] {
-  padding-top: 0.875rem;
+  padding-top: 0.5rem;
 }
-.timeline-row:is([data-kind="notice"], [data-kind="ask"], [data-kind="compaction"], [data-kind="plan"], [data-kind="task"], [data-kind="subagent"]) {
+.timeline-row:is([data-kind="notice"], [data-kind="ask"], [data-kind="compaction"], [data-kind="task"], [data-kind="subagent"]) {
   padding-top: 0.5rem;
 }
 [data-density="compact"] .timeline-row[data-kind="prompt"]:not([data-row-index="0"]) {
-  padding-top: 1.25rem;
+  padding-top: 0.875rem;
 }
 [data-density="compact"] .timeline-row[data-kind="reply"] {
-  padding-top: 0.5rem;
+  padding-top: 0.25rem;
 }
 
 .chat-prompt,
@@ -43,9 +43,8 @@
   overflow-wrap: anywhere;
 }
 .chat-prompt {
-  padding: 0.5rem 2.75rem 0.5rem 0.875rem;
-  border-left: 2px solid color-mix(in oklab, var(--foreground) 28%, transparent);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  padding: 0.5rem 2.25rem 0.5rem 0.875rem;
+  border-radius: var(--radius-lg);
   background: color-mix(in oklab, var(--muted) 75%, transparent);
 }
 .chat-prompt > .chat-actions {
@@ -73,42 +72,40 @@
   opacity: 1;
 }
 
-.turn-footer {
+/* What a turn changed and its footer share one line; the list of changed
+ * files, once opened, takes a line of its own. */
+.turn-end {
   display: flex;
-  min-height: 1.75rem;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
-  margin-top: 0.375rem;
+  margin-top: 0.25rem;
   font-size: 0.75rem;
   color: var(--muted-foreground);
 }
-/* Each fact's separator sits in the margin of the fact before it. A fact that
- * starts a line puts its separator left of the box, where the clip hides it,
- * so no line starts or ends with one. The clip leaves room for focus rings. */
+.turn-end:empty {
+  display: none;
+}
+.turn-changes {
+  margin-right: 0.75rem;
+}
+.turn-changes:has([aria-expanded="true"]) {
+  flex-basis: 100%;
+  margin-right: 0;
+}
+.turn-footer {
+  display: flex;
+  min-width: 0;
+  min-height: 1.5rem;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 0.5rem;
+}
 .turn-facts {
-  --turn-fact-gap: 1rem;
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
-  flex-wrap: wrap;
-  margin-right: calc(-1 * var(--turn-fact-gap));
-  clip-path: inset(-100vmax -100vmax -100vmax -0.25rem);
+  align-items: center;
   font-variant-numeric: tabular-nums;
-}
-.turn-facts > span {
-  position: relative;
-  min-width: 0;
-  margin-right: var(--turn-fact-gap);
-  overflow-wrap: anywhere;
-}
-.turn-facts > span + span::before {
-  content: "·";
-  position: absolute;
-  top: 0;
-  right: 100%;
-  width: var(--turn-fact-gap);
-  text-align: center;
-  opacity: 0.6;
 }
 
 .chat-notice {
@@ -200,17 +197,41 @@
   color: var(--muted-foreground);
 }
 
+/* A finger has no hover, so each message's copy icon stays in its corner,
+ * where the first line of text wraps around it rather than taking a line. */
 @media (pointer: coarse) {
   .chat-actions,
   .turn-menu {
     opacity: 1;
   }
-  .chat-prompt > .chat-actions,
-  .chat-reply > .chat-actions {
-    position: static;
-    margin-top: 0.25rem;
+  .chat-prompt,
+  .chat-reply {
+    display: flow-root;
   }
   .chat-prompt {
     padding-right: 0.875rem;
+  }
+  .chat-prompt > .chat-actions,
+  .chat-reply > .chat-actions {
+    display: flex;
+    position: static;
+    float: right;
+  }
+  .chat-prompt > .chat-actions {
+    margin: -0.5rem -0.5rem -0.5rem 0.25rem;
+  }
+  .chat-reply > .chat-actions {
+    margin: -0.5rem 0 -0.75rem 0.25rem;
+  }
+  /* The footer is a finger's height already, so its count takes all of it,
+   * its words where the reply's start.
+   * The list places the next row on a whole pixel, which can cover the last
+   * fraction of this one, so the line keeps a little room below. */
+  .turn-facts > .count-details {
+    min-height: 2.75rem;
+    text-align: start;
+  }
+  .turn-end {
+    padding-bottom: 0.125rem;
   }
 }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
 use caudra_workspace::PlanRef;
 use serde::Serialize;
@@ -19,7 +19,7 @@ use crate::{AgentMode, GoalSnapshot};
 /// State at a subscription's publication boundary. The first stream item follows `sequence`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionSnapshot {
-    pub session_id: Option<CaudraId>,
+    pub session_id: Option<SessionId>,
     pub sequence: u64,
     pub run_id: u64,
     pub first_run_id: u64,

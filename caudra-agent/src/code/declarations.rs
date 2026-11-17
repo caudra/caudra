@@ -50,6 +50,7 @@ mod tests {
 
     use super::declarations;
     use crate::AgentMode;
+    use crate::code::board::BoardModule;
     use crate::code::decide::DecisionsModule;
     use crate::code::history::HistoryModule;
     use crate::code::module::HostModule;
@@ -72,6 +73,13 @@ mod tests {
 const page = await history.search("flaky test", { kinds: ["user", "summary"], sort: "newest", limit: 5 });
 const item = await history.read(page.hits[0].ref, { around: 2 });
 const sessions = await history.sessions({ scope: "all", title: "fix" });
+const cards = await board.list({ lane: "Todo", label: "bug", query: "login", archived: false });
+const card = await board.create({ title: "Fix login", labels: ["bug"] });
+await board.read(card.id);
+await board.update(card.id, { revision: card.revision, description: "Reproduce first" });
+await board.move(card.id, { lane: "In progress" });
+await board.link(card.id);
+await board.unlink(card.id);
 const found = await mcp.search("issues", { server: "github", limit: 3 });
 const servers = await mcp.servers();
 const resources = await mcp.resources("github");
@@ -195,6 +203,7 @@ return issues.total_count;
         let ctx = stub_ctx(&AgentMode::Build);
         vec![
             Arc::new(HistoryModule::new(None)),
+            Arc::new(BoardModule::for_session(&ctx)),
             Arc::new(McpModule::presenting(
                 stub_session_replying(&[], None),
                 servers(),
@@ -226,6 +235,9 @@ return issues.total_count;
     #[test_case("await github.list_issues({ owner: \"o\", nope: 1 });", EXCESS_PROPERTY ; "tool_argument_the_schema_lacks")]
     #[test_case("await github.list_issues({ owner: \"o\", state: \"merged\" });", ASSIGNABILITY ; "tool_argument_outside_its_enum")]
     #[test_case("await help(1);", ARGUMENT ; "help_topic_of_the_wrong_type")]
+    #[test_case("await board.create({ title: 42 });", ASSIGNABILITY ; "board_title_must_be_text")]
+    #[test_case("await board.update('id', { title: 'fix' });", ARGUMENT ; "board_update_requires_revision")]
+    #[test_case("await board.link('id', 'another_session');", ARGUMENT_COUNT ; "board_links_only_caller")]
     fn a_wrong_call_is_a_type_error(snippet: &str, code: u32) {
         let codes: Vec<u32> = check(snippet)
             .iter()

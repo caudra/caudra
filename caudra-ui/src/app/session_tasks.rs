@@ -11,7 +11,7 @@ use caudra_agent::session::control::{TaskControl, TaskFuture, TaskOperation, Tas
 use caudra_agent::{Envelope, TaskCard};
 use caudra_providers::Message;
 use caudra_storage::background::BackgroundCursor;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use futures_lite::future::Boxed;
 
 use super::App;
@@ -24,7 +24,7 @@ pub(crate) enum SessionTasks<'a> {
 }
 
 impl SessionTasks<'_> {
-    pub(crate) fn session_id(self) -> CaudraId {
+    pub(crate) fn session_id(self) -> SessionId {
         match self {
             Self::Local(tasks) => tasks.session_id(),
             Self::Remote(tasks) => tasks.session_id(),

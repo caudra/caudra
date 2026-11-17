@@ -30,7 +30,7 @@ export function SendButton({
 }) {
   if (!defers)
     return (
-      <Button type="submit" className="h-11 shrink-0" disabled={disabled} data-testid="send" data-keeps-keyboard aria-keyshortcuts={SEND_SHORTCUTS.next}>
+      <Button type="submit" className="h-8 shrink-0 pointer-coarse:h-11" disabled={disabled} data-testid="send" data-keeps-keyboard aria-keyshortcuts={SEND_SHORTCUTS.next}>
         <ArrowUpIcon />
         <span>{SEND_LABEL}</span>
       </Button>
@@ -39,7 +39,7 @@ export function SendButton({
     <div className="flex shrink-0" role="group" aria-label="Send">
       <Button
         type="submit"
-        className="h-11 rounded-r-none"
+        className="h-8 rounded-r-none pointer-coarse:h-11"
         disabled={disabled}
         data-testid="send"
         data-keeps-keyboard
@@ -54,7 +54,7 @@ export function SendButton({
         <DropdownMenuTrigger asChild>
           <Button
             type="button"
-            className="h-11 w-8 rounded-l-none border-l border-l-primary-foreground/25 px-0 pointer-coarse:w-11"
+            className="h-8 w-8 rounded-l-none border-l border-l-primary-foreground/25 px-0 pointer-coarse:size-11"
             disabled={disabled}
             aria-label="More ways to send"
             data-testid="send-menu"

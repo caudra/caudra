@@ -534,7 +534,7 @@ mod tests {
     use caudra_providers::{ImageMediaType, ImageSource};
     #[cfg(unix)]
     use caudra_storage::{
-        id::CaudraId, private_file::PrivateFileError, workspace_binding::StoredWorkspaceBinding,
+        id::SandboxId, private_file::PrivateFileError, workspace_binding::StoredWorkspaceBinding,
     };
     use caudra_workbench::{Workbench, WorkbenchStyles};
     #[cfg(unix)]
@@ -665,7 +665,7 @@ mod tests {
         assert!(!app.sandbox_network_reconciliation_pending());
         assert!(app.sandbox_live.network_queue.is_empty());
         assert!(app.sandbox_live.network_reply.is_none());
-        let id = CaudraId::generate();
+        let id = SandboxId::generate();
         {
             let gate = app.sandbox_live.network_gate.lock().unwrap();
             assert_eq!(gate.pending, 0);
@@ -1336,7 +1336,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .with_sandbox_record(CaudraId::generate())
+        .with_sandbox_record(SandboxId::generate())
         .unwrap();
         app.state.session = Arc::new(AppSession::new_with_workspace("test", ".", binding.clone()));
         app.sandbox_live.name = Some(SandboxName::parse("test").unwrap());

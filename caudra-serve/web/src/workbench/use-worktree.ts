@@ -8,7 +8,7 @@ import { isLocalNode, projectsOf, sessionNode, useApp, type AppState } from "@/s
 import type { CaudraWorktree } from "@/store/center"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "./client"
-import { noWorktreeReason, selectedWorktree } from "./model"
+import { boardWorktree, noWorktreeReason, selectedWorktree } from "./model"
 import type { CaudraKind } from "./schema"
 
 /** The session's directory, else the picked row's while `sessionId` is null,
@@ -30,6 +30,15 @@ export function useWorktree() {
   const failed = useApp(state => sessionId !== null && state.sessions[sessionId]?.readiness === "failed")
   const placed = failed || (session.cwd !== null && session.projects !== null)
   return selectedWorktree(session.projects, sessionId, session.cwd) ?? (placed ? selectedWorktree(row.projects, null, row.cwd) : null)
+}
+
+/** The worktree whose board the palette opens, as {@link boardWorktree} picks
+ * it from what {@link useWorktree} found. */
+export function useBoardWorktree(worktree: Worktree | null) {
+  const { sessionId } = usePanel()
+  const session = usePlace(sessionId)
+  const row = usePlace(null)
+  return boardWorktree(worktree, [session, row])
 }
 
 export function useNoWorktreeReason() {

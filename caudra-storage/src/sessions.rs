@@ -21,12 +21,12 @@ use tracing::warn;
 
 use crate::autopilot::StoredAutopilot;
 use crate::goal_log::StoredGoalCursor;
-use crate::id::CaudraId;
+use crate::id::OutputId;
+use crate::id::{ItemId, MessageId, SessionId};
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
-use crate::tool_outputs::ToolOutputId;
 use crate::turn_totals::TurnTotals;
 use crate::usage_ledger::LedgerPurpose;
 use crate::workspace_binding::StoredWorkspaceBinding;
@@ -106,7 +106,7 @@ pub fn next_epoch() -> u64 {
 /// Records that the user opened `id`, which counts as activity for retention.
 /// Separate from loading: startup recovery scans and retitling load sessions
 /// nobody opened.
-pub fn mark_opened(id: CaudraId, dir: &StateDir) -> Result<(), SessionError> {
+pub fn mark_opened(id: SessionId, dir: &StateDir) -> Result<(), SessionError> {
     SessionDatabase::open(dir)?.mark_opened(id)
 }
 
@@ -118,8 +118,8 @@ pub enum SessionError {
     VersionMismatch { found: u32, expected: u32 },
     #[error("session ID mismatch: log owns {log_id}, got {given_id}")]
     IdMismatch {
-        log_id: CaudraId,
-        given_id: CaudraId,
+        log_id: SessionId,
+        given_id: SessionId,
     },
     #[error(transparent)]
     Sqlite(#[from] SqliteError),
@@ -166,15 +166,15 @@ pub enum SessionError {
     )]
     RuntimeMigrationRequired { found: i64, supported: i64 },
     #[error("session {id} already exists")]
-    AlreadyExists { id: CaudraId },
+    AlreadyExists { id: SessionId },
     #[error("session {id} is already open in another Caudra instance")]
-    SessionInUse { id: CaudraId },
+    SessionInUse { id: SessionId },
     /// A process that stopped responding may keep the lock every session
     /// lease takes for as long as it lives.
     #[error("another process kept the session lease lock for {within:?}; try again shortly")]
     LeaseLockBusy { within: Duration },
     #[error("session {id} has active or undelivered background tasks")]
-    BackgroundTasksPending { id: CaudraId },
+    BackgroundTasksPending { id: SessionId },
     #[error(
         "child invocation {invocation_id} is already checkpointed for a different task than {task_id}"
     )]
@@ -186,7 +186,7 @@ pub enum SessionError {
         "session {id} was modified concurrently: expected write version {expected}, found {actual}"
     )]
     ConcurrentSessionWriter {
-        id: CaudraId,
+        id: SessionId,
         expected: i64,
         actual: i64,
     },
@@ -218,7 +218,7 @@ pub enum SessionError {
          large tool outputs, snapshots and rewind archives"
     )]
     LoadBudgetExceeded {
-        id: CaudraId,
+        id: SessionId,
         logical_bytes: usize,
         maximum: usize,
     },
@@ -231,7 +231,7 @@ pub enum SessionError {
     #[error("session relocation selection changed; refresh the confirmation")]
     RelocationSelectionChanged,
     #[error("cannot relocate session {id}: {reason}")]
-    RelocationBlocked { id: CaudraId, reason: &'static str },
+    RelocationBlocked { id: SessionId, reason: &'static str },
     #[error("session relocation requires an absolute local destination directory")]
     InvalidRelocationDestination,
     #[error("project usage relocation requires an absolute local source directory")]
@@ -537,7 +537,7 @@ pub struct SessionActivity {
     pub subagent_model_turns: u64,
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_user_group: Option<CaudraId>,
+    pub last_user_group: Option<MessageId>,
 }
 
 impl SessionActivity {
@@ -548,7 +548,7 @@ impl SessionActivity {
         }
     }
 
-    pub fn record_user_exchange(&mut self, group_id: CaudraId) {
+    pub fn record_user_exchange(&mut self, group_id: MessageId) {
         if self.last_user_group == Some(group_id) {
             return;
         }
@@ -576,7 +576,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history_head: Option<CaudraId>,
+    pub history_head: Option<ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_revert: Option<PendingConversationRevert>,
     /// How many times the conversation was rewritten: each compaction,
@@ -727,7 +727,7 @@ impl SessionMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnrecordedCall {
     /// When the record would have been opened, on the clock history ids use.
-    pub at: CaudraId,
+    pub at: ItemId,
     pub call_id: String,
     pub reason: String,
 }
@@ -742,15 +742,15 @@ pub struct RecordCoverage {
     /// When the store took over, on the clock history ids use. `None` when it
     /// holds every record the session made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<CaudraId>,
+    pub since: Option<ItemId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingConversationRevert {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_head: Option<CaudraId>,
+    pub original_head: Option<ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_head: Option<CaudraId>,
+    pub target_head: Option<ItemId>,
     /// The session's copy of the change store's pending reverts, which stay
     /// the truth for the file half.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -799,7 +799,7 @@ impl<M> Default for HistorySnapshot<M> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session<M, U, T> {
     pub version: u32,
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub model: String,
@@ -816,7 +816,7 @@ pub struct Session<M, U, T> {
     /// What each user turn spent and how long it took, by the id of the
     /// message that prompted it.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    turn_totals: HashMap<CaudraId, TurnTotals>,
+    turn_totals: HashMap<MessageId, TurnTotals>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
@@ -892,8 +892,8 @@ struct RewriteStamps {
 
 #[derive(Debug, PartialEq, Eq)]
 struct ForkedOutputs {
-    source: CaudraId,
-    ids: Vec<ToolOutputId>,
+    source: SessionId,
+    ids: Vec<OutputId>,
 }
 
 impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
@@ -943,7 +943,7 @@ fn new_write_version() -> Arc<AtomicI64> {
 
 #[derive(Serialize)]
 pub struct SessionSummary {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub updated_at: u64,
 }
@@ -972,7 +972,7 @@ pub enum Pin {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLocation {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub updated_at: u64,
@@ -983,7 +983,7 @@ pub struct SessionLocation {
 /// their order, then the rest newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionListing {
-    pub id: CaudraId,
+    pub id: SessionId,
     pub title: String,
     pub cwd: String,
     pub model: String,
@@ -1010,7 +1010,7 @@ impl SessionListing {
 pub struct ListingKey {
     pub pin_order: Option<i64>,
     pub updated_at: u64,
-    pub id: CaudraId,
+    pub id: SessionId,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1018,7 +1018,7 @@ pub struct ListingKey {
 pub struct InvalidListingCursor(String);
 
 impl ListingKey {
-    fn order(&self) -> (bool, i64, Reverse<u64>, Reverse<CaudraId>) {
+    fn order(&self) -> (bool, i64, Reverse<u64>, Reverse<SessionId>) {
         (
             self.pin_order.is_none(),
             self.pin_order.unwrap_or_default(),
@@ -1265,7 +1265,7 @@ pub trait TitleSource {
 
     /// The user turn the item belongs to, as turn totals are keyed. An item
     /// that names none keeps no turn's totals.
-    fn turn(&self) -> Option<CaudraId> {
+    fn turn(&self) -> Option<MessageId> {
         None
     }
 }
@@ -1308,7 +1308,7 @@ enum LogRecord<M, U, T> {
     #[serde(rename = "header")]
     Header {
         v: u32,
-        id: CaudraId,
+        id: SessionId,
         model: String,
         cwd: String,
         created_at: u64,
@@ -1505,7 +1505,7 @@ where
         let now = now_epoch();
         Self {
             version: SESSION_VERSION,
-            id: CaudraId::generate(),
+            id: SessionId::generate(),
             title: DEFAULT_TITLE.into(),
             cwd: cwd.into(),
             model: model.into(),
@@ -1555,12 +1555,12 @@ where
         &self.tool_records
     }
 
-    pub fn turn_totals(&self) -> &HashMap<CaudraId, TurnTotals> {
+    pub fn turn_totals(&self) -> &HashMap<MessageId, TurnTotals> {
         &self.turn_totals
     }
 
     /// Adds one model request to the totals of the turn `prompt` started.
-    pub fn add_turn_request(&mut self, prompt: CaudraId, request: TurnTotals) {
+    pub fn add_turn_request(&mut self, prompt: MessageId, request: TurnTotals) {
         match self.turn_totals.entry(prompt) {
             Entry::Occupied(mut totals) => totals.get_mut().add(request),
             Entry::Vacant(totals) => {
@@ -1572,7 +1572,7 @@ where
 
     /// Ends the turn `prompt` started after `duration_ms`. A turn that made
     /// no request has no totals to end.
-    pub fn end_turn(&mut self, prompt: CaudraId, duration_ms: u64) {
+    pub fn end_turn(&mut self, prompt: MessageId, duration_ms: u64) {
         if let Some(totals) = self.turn_totals.get_mut(&prompt) {
             totals.duration_ms = Some(duration_ms);
             self.touch();
@@ -1581,7 +1581,7 @@ where
 
     /// Keeps `totals` for the turn `prompt` started, as another session
     /// kept them.
-    pub fn set_turn_totals(&mut self, prompt: CaudraId, totals: TurnTotals) {
+    pub fn set_turn_totals(&mut self, prompt: MessageId, totals: TurnTotals) {
         self.turn_totals.insert(prompt, totals);
         self.touch();
     }
@@ -1680,7 +1680,7 @@ where
         if self.turn_totals.is_empty() {
             return;
         }
-        let kept: HashSet<CaudraId> = self.messages.iter().filter_map(M::turn).collect();
+        let kept: HashSet<MessageId> = self.messages.iter().filter_map(M::turn).collect();
         self.turn_totals.retain(|prompt, _| kept.contains(prompt));
     }
 
@@ -1802,7 +1802,7 @@ where
     /// Has the save that first stores this session copy `ids` from `source`'s
     /// saved outputs in its own transaction, so a fork never exists without
     /// the outputs its history references.
-    pub fn copy_saved_outputs_from(&mut self, source: CaudraId, ids: Vec<ToolOutputId>) {
+    pub fn copy_saved_outputs_from(&mut self, source: SessionId, ids: Vec<OutputId>) {
         self.forked_outputs = (!ids.is_empty()).then(|| Arc::new(ForkedOutputs { source, ids }));
     }
 
@@ -1958,7 +1958,7 @@ where
 
     pub fn set_conversation_state(
         &mut self,
-        history_head: Option<CaudraId>,
+        history_head: Option<ItemId>,
         pending_revert: Option<PendingConversationRevert>,
     ) {
         if self.meta.history_head == history_head && self.meta.pending_revert == pending_revert {
@@ -2132,7 +2132,7 @@ where
         Ok(())
     }
 
-    pub fn load(id: CaudraId, dir: &StateDir) -> Result<Self, SessionError> {
+    pub fn load(id: SessionId, dir: &StateDir) -> Result<Self, SessionError> {
         SessionDatabase::open(dir)?.load(id)
     }
 
@@ -2182,12 +2182,12 @@ where
         }
     }
 
-    pub fn delete(id: CaudraId, dir: &StateDir) -> Result<(), SessionError> {
+    pub fn delete(id: SessionId, dir: &StateDir) -> Result<(), SessionError> {
         Self::delete_with_version(id, dir, None)
     }
 
     pub fn delete_with_version(
-        id: CaudraId,
+        id: SessionId,
         dir: &StateDir,
         expected_write_version: Option<i64>,
     ) -> Result<(), SessionError> {
@@ -2199,7 +2199,7 @@ where
     }
 
     pub fn delete_for_recreation(
-        id: CaudraId,
+        id: SessionId,
         dir: &StateDir,
         expected_write_version: Option<i64>,
     ) -> Result<SessionRecreation, SessionError> {
@@ -2207,7 +2207,7 @@ where
     }
 
     fn delete_impl(
-        id: CaudraId,
+        id: SessionId,
         dir: &StateDir,
         expected_write_version: Option<i64>,
     ) -> Result<SessionRecreation, SessionError> {
@@ -2239,7 +2239,7 @@ mod tests {
         TitleSource, UnrecordedCall,
     };
     use crate::StateDir;
-    use crate::id::CaudraId;
+    use crate::id::{ItemId, MessageId, SessionId};
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::fs;
@@ -2276,7 +2276,7 @@ mod tests {
             complete,
             ..SessionActivity::default()
         };
-        let group = CaudraId::generate();
+        let group = MessageId::generate();
         activity.record_user_exchange(group);
         activity.record_user_exchange(group);
         activity.record_model_turn(false);
@@ -2717,8 +2717,8 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrips_active_head_and_pending_revert() {
-        let original_head = CaudraId::generate();
-        let target_head = CaudraId::generate();
+        let original_head = ItemId::generate();
+        let target_head = ItemId::generate();
         let meta = SessionMeta {
             history_head: Some(target_head),
             pending_revert: Some(PendingConversationRevert {
@@ -2739,11 +2739,7 @@ mod tests {
     /// and a change to the file half alone count none.
     #[test]
     fn only_a_revert_or_an_unrevert_counts_as_a_rewrite() {
-        let (original, target, next) = (
-            CaudraId::generate(),
-            CaudraId::generate(),
-            CaudraId::generate(),
-        );
+        let (original, target, next) = (ItemId::generate(), ItemId::generate(), ItemId::generate());
         let pending = PendingConversationRevert {
             original_head: Some(original),
             target_head: Some(target),
@@ -2789,7 +2785,7 @@ mod tests {
         save: fn(&mut TestSession, &HistorySnapshot<Value>),
     ) {
         let mut session = TestSession::new("model", "/project");
-        session.set_conversation_state(Some(CaudraId::generate()), None);
+        session.set_conversation_state(Some(ItemId::generate()), None);
         let stale = session.meta.clone();
         let produced = HistorySnapshot {
             rewrite_generation: 3,
@@ -2819,7 +2815,7 @@ mod tests {
     fn unrecorded_calls_keep_the_newest_by_when_they_happened(reversed: bool) {
         const GAP_REASON: &str = "refused";
         let mut ats: Vec<_> = (0..=MAX_UNRECORDED_CALLS)
-            .map(|_| CaudraId::generate())
+            .map(|_| ItemId::generate())
             .collect();
         let newest = ats[1..].to_vec();
         if reversed {
@@ -3430,14 +3426,14 @@ mod tests {
         assert!(loaded.subagent_messages().is_empty());
     }
 
-    fn archive_dir_for(dir: &StateDir, id: CaudraId) -> PathBuf {
+    fn archive_dir_for(dir: &StateDir, id: SessionId) -> PathBuf {
         dir.path()
             .join(SESSIONS_DIR)
             .join(ARCHIVE_DIR)
             .join(id.to_string())
     }
 
-    fn archive_paths(dir: &StateDir, id: CaudraId) -> Vec<PathBuf> {
+    fn archive_paths(dir: &StateDir, id: SessionId) -> Vec<PathBuf> {
         let mut paths = fs::read_dir(archive_dir_for(dir, id))
             .unwrap()
             .flatten()
@@ -3627,7 +3623,7 @@ mod tests {
     #[test]
     fn load_nonexistent_returns_not_found() {
         let (_temp, state_dir) = state_dir();
-        let err = TestSession::load(CaudraId::generate(), &state_dir).unwrap_err();
+        let err = TestSession::load(SessionId::generate(), &state_dir).unwrap_err();
         assert!(matches!(
             err,
             SessionError::Storage(StorageError::NotFound(_))
@@ -3781,7 +3777,7 @@ mod tests {
     #[test]
     fn delete_nonexistent_returns_not_found() {
         let (_temp, state_dir) = state_dir();
-        let err = TestSession::delete(CaudraId::generate(), &state_dir).unwrap_err();
+        let err = TestSession::delete(SessionId::generate(), &state_dir).unwrap_err();
         assert!(matches!(
             err,
             SessionError::Storage(StorageError::NotFound(_))
@@ -3932,7 +3928,7 @@ mod tests {
         *cursor = Some(database.save(session, cursor.as_ref()).unwrap());
     }
 
-    fn load_from(database: &SessionDatabase, id: CaudraId) -> TestSession {
+    fn load_from(database: &SessionDatabase, id: SessionId) -> TestSession {
         database.load(id).unwrap()
     }
 

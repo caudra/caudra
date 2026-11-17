@@ -947,7 +947,7 @@ fn composed(mirror: &Mirror) -> QueueListing {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::MessageId;
     use test_case::test_case;
 
     use smol::future;
@@ -1057,7 +1057,7 @@ mod tests {
     #[test_case(QueueLane::Held; "held")]
     fn a_copy_shows_a_host_prompt_as_its_host_listed_it(lane: QueueLane) {
         let listed = QueueEntrySnapshot {
-            message_id: Some(CaudraId::generate()),
+            message_id: Some(MessageId::generate()),
             lane,
             mode: Some(QueuedMode::Plan),
             ..entry(QueueItemId::new(), FIRST)

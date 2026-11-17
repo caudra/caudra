@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo } from "react"
+import { memo, useContext, useMemo, type ReactNode } from "react"
 
 import { askAbout, attend, attendCall } from "@/chat/attention"
 import { isOpen } from "@/chat/calls"
@@ -14,7 +14,8 @@ import { CallBody } from "@/chat/tools/bodies/call"
 import { placeOf } from "@/chat/tools/bodies/registry"
 import { ToolHeader } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
-import { headerOf, tierOf } from "@/chat/tools/model"
+import { frameOf, headerOf, tierOf } from "@/chat/tools/model"
+import { Nest, useNestingDepth } from "@/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
 import { toolEntry } from "@/chat/tools/registry"
@@ -33,9 +34,11 @@ export const REVIEW_APPROVAL = "Review"
  * write, a diff, a call that `standsOut`) never does. The chevron only opens and closes
  * it; `Open full` takes its file or change to the workbench. While it runs,
  * and after that for as long as it is the last row, its body never gets
- * shorter. */
-export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
+ * shorter. Under another row it draws no box (`frameOf`), and `children`, a
+ * Vendor child's card, go under its body one level deeper. */
+export const ToolView = memo(function ToolView({ item, children }: { item: ToolItem; children?: ReactNode }) {
   const { sessionId = "" } = useContext(ServicesContext)
+  const depth = useNestingDepth()
   const transcript = useContext(TranscriptContext)
   const { call } = item
   const parts = useMemo(() => headerOf(call), [call])
@@ -56,6 +59,8 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
       ref={away.ref}
       className="tool"
       data-tier={tier}
+      data-frame={frameOf(tier, depth)}
+      data-nested={depth > 0 || undefined}
       data-open={open}
       data-testid="tool-card"
       data-cite={toolCiteLabel(call.toolName)}
@@ -82,18 +87,22 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
           )
         }
       />
-      {open && (
-        <div ref={held} className="tool-body">
-          <CallBody item={item} tier={tier} />
-          <ProvenanceNote call={call} />
-        </div>
-      )}
+      <Nest>
+        {open && (
+          <div ref={held} className="tool-body">
+            <CallBody item={item} tier={tier} />
+            <ProvenanceNote call={call} />
+          </div>
+        )}
+        {children && <div className="tool-child">{children}</div>}
+      </Nest>
     </section>
   )
 })
 
 /** The call `id` names in the transcript around it, or the card of the child
- * it started, with the documents it made. A Vendor child's card goes under the call. */
+ * it started, with the documents it made. A Vendor child's card goes under
+ * the call, inside its frame. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
   const delegated = useDelegated(item, useContext(ServicesContext).sessionId)
@@ -101,8 +110,11 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   if (item?.type !== "tool") return null
   return (
     <>
-      {delegated === undefined || vendorChild !== undefined ? <ToolView item={item} /> : <DelegationCard subagentId={delegated} />}
-      {vendorChild && <VendorCard subagent={vendorChild} />}
+      {delegated === undefined || vendorChild !== undefined ? (
+        <ToolView item={item}>{vendorChild && <VendorCard subagent={vendorChild} underCall />}</ToolView>
+      ) : (
+        <DelegationCard subagentId={delegated} />
+      )}
       {documentMedia(item.call.structured?.documents).map((document) => (
         <MediaRow key={mediaKey(document)} item={document} />
       ))}

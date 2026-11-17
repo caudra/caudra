@@ -23,7 +23,7 @@ use caudra_agent::types::Answerer;
 use caudra_config::PermissionReviewCandidate;
 use caudra_providers::Model;
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{OperationId, SessionId, SessionRef};
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionMutationError, PermissionOwner, PermissionSnapshot,
@@ -65,7 +65,7 @@ const PERMISSION_EDITOR_DISCONNECTED: &str =
 
 pub(crate) struct SessionPermissionPublication {
     storage: StateDir,
-    session: CaudraId,
+    session: SessionId,
     writer: PermissionMutationWriter,
     snapshot: Arc<ArcSwap<PermissionSnapshot>>,
 }
@@ -104,7 +104,7 @@ impl PermissionPublication for SessionPermissionPublication {
 
     fn receipt(
         &self,
-        operation_id: CaudraId,
+        operation_id: OperationId,
     ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
         SessionDatabase::open_read_only(&self.storage)
             .map_err(|error| PermissionEditError::Storage(error.to_string()))?
@@ -267,7 +267,7 @@ struct ValidatedDraft {
 #[derive(Clone)]
 struct PermissionReplyGuard {
     owner: Weak<PermissionManager>,
-    session: CaudraId,
+    session: SessionId,
     context: (PathBuf, u64),
     revision: Option<u64>,
     epoch: u64,
@@ -439,7 +439,7 @@ pub(super) struct PermissionUi {
     clock: Option<Instant>,
     epoch: u64,
     authority_context: Option<PermissionAuthorityContext>,
-    editor_owner: Option<CaudraId>,
+    editor_owner: Option<SessionId>,
     deferred_answer: Option<PermissionDecision>,
     pub(super) show_discovery: bool,
 }
@@ -1553,7 +1553,7 @@ pub(super) mod tests {
     };
     use caudra_agent::tools::{DescriptionContext, ToolFilter};
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{OperationId as PermissionOperationId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::permission_patterns::{ArgumentRole, PatternToken, SlotCombinations};
     use caudra_storage::permission_state::mutation::{
@@ -2436,7 +2436,7 @@ pub(super) mod tests {
         }
         fn receipt(
             &self,
-            _: CaudraId,
+            _: PermissionOperationId,
         ) -> Result<Option<PermissionCommitReceipt>, PermissionEditError> {
             Ok(None)
         }

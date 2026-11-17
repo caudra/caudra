@@ -52,7 +52,7 @@ use caudra_providers::{
     DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
 };
 use caudra_storage::autopilot::AutopilotStopper;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CompactionId as StoredCompactionId, MessageId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
@@ -155,6 +155,9 @@ pub(crate) struct SessionState {
     pub(crate) shares_mcp: bool,
     /// A native tab opened the session, so its agent asks its questions itself.
     pub(crate) tab: bool,
+    /// The client that started the session announced `caudra/nativeQuestions`, so its agent asks
+    /// its own questions too, and an MCP server's still go out as elicitations.
+    pub(crate) native_questions: bool,
     /// The tab holds a [`crate::tabs::Publication`] for the session, so a host serving tabs
     /// shows it to its clients.
     pub(crate) published: bool,
@@ -218,6 +221,12 @@ impl SessionState {
 
     pub(crate) fn mode_id(&self) -> &'static str {
         acp_mode_id(self.current_mode.get().is_planning())
+    }
+
+    /// Whether the session asks its clients the agent's questions as `_caudra/question`, whose
+    /// form a side question may be about.
+    pub(crate) fn asks_natively(&self) -> bool {
+        self.tab || self.native_questions
     }
 
     /// The modes a response carries, whose current one the client holds from then on, as does
@@ -376,7 +385,7 @@ impl SessionState {
     pub(crate) fn submission(
         &self,
         blocks: &[ContentBlock],
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
     ) -> Result<Submission, AcpError> {
         let link_root = (!self.remote)
             .then(|| self.cwd.canonicalize().ok())
@@ -433,12 +442,12 @@ impl SessionState {
         &self,
         message: String,
         images: Vec<ImageSource>,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
     ) -> AgentInput {
         AgentInput {
             mentions: mentions_in(&message, &self.cwd, self.remote),
             message,
-            message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
+            message_id: Some(message_id.unwrap_or_else(MessageId::generate)),
             mode: self.current_mode.get(),
             plan: self.plan.clone(),
             images,
@@ -704,6 +713,7 @@ impl SessionState {
             resources: handle.resources.clone(),
             media: MediaStore::new(&handle.state_dir),
             tab: self.tab,
+            native_questions: self.native_questions,
             slot: self.tab && self.stop_fence.is_some(),
         }
     }
@@ -855,6 +865,9 @@ pub(crate) struct PumpSource {
     /// client's question tools, so the pump shows them to the session's clients and tells
     /// them who settled each.
     tab: bool,
+    /// The agent asks its own questions, as a tab's does, but an MCP server's question reaches
+    /// the clients as the elicitation its call sends, so the pump shows only the agent's.
+    native_questions: bool,
     /// A tab runs the session in a slot it may publish, so the pump shows the session's clients
     /// the prompts the tab sends itself.
     slot: bool,
@@ -976,6 +989,7 @@ impl EventPump {
         // those whose prompt was answered without them. Their events name no
         // prompt, and their end, should it ever come, answers nothing.
         let mut answerless: HashSet<u64> = HashSet::new();
+        let mut shown_questions: HashSet<String> = HashSet::new();
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
@@ -1198,9 +1212,11 @@ impl EventPump {
             if let AgentEvent::AsideStep(_) = &event {
                 continue;
             }
-            if source.tab && !(subagent.is_some() && child.sessions()) {
+            if (source.tab || source.native_questions) && !(subagent.is_some() && child.sessions())
+            {
                 match &event {
-                    AgentEvent::Question(question) => {
+                    AgentEvent::Question(question) if source.tab || question.source.is_none() => {
+                        shown_questions.insert(question.request_id.clone());
                         present_native_question(
                             &outbound,
                             &pending,
@@ -1210,7 +1226,9 @@ impl EventPump {
                         );
                         continue;
                     }
-                    AgentEvent::QuestionResolved { request_id, by } => {
+                    AgentEvent::QuestionResolved { request_id, by }
+                        if shown_questions.remove(request_id) || source.tab =>
+                    {
                         resolve_presented_question(&outbound, &pending, request_id);
                         outbound.notify_ext(
                             NATIVE_QUESTION_RESOLVED,
@@ -1223,7 +1241,9 @@ impl EventPump {
                         );
                         continue;
                     }
-                    AgentEvent::QuestionClosed { request_id } => {
+                    AgentEvent::QuestionClosed { request_id }
+                        if shown_questions.remove(request_id) || source.tab =>
+                    {
                         resolve_presented_question(&outbound, &pending, request_id);
                         outbound.notify_ext(
                             NATIVE_QUESTION_RESOLVED,
@@ -1236,7 +1256,7 @@ impl EventPump {
                         );
                         continue;
                     }
-                    AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
+                    AgentEvent::PermissionRequestResolved { request_id, by, .. } if source.tab => {
                         resolve_presented_permission(&outbound, &pending, request_id);
                         if let Some(update) = calls.answered(request_id) {
                             turn.update(update, !answerless.contains(&run_id), run);
@@ -1366,6 +1386,10 @@ impl EventPump {
                 },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
+                AgentEvent::ThinkingBoundary => {
+                    interrupt(&mut reply);
+                    continue;
+                }
                 AgentEvent::ToolPending { id, name } => {
                     let Some(update) = calls.pending(&registry, &id, &name) else {
                         continue;
@@ -1487,7 +1511,7 @@ impl EventPump {
                     continue;
                 }
                 AgentEvent::Compacting if updates.compaction => {
-                    let id = CompactionId::new(CaudraId::generate().to_string());
+                    let id = CompactionId::new(StoredCompactionId::generate().to_string());
                     let update =
                         translate::compaction_update(&id, CompactionStatus::InProgress, None);
                     compaction = Some(id);
@@ -1890,7 +1914,7 @@ impl TurnOutput<'_> {
     /// `run`, which took `taken` of it, and announces the queue. A prompt sent to start a turn
     /// is announced only to structured connections, which the queue's own change notice showed
     /// it waiting before the run claimed it.
-    fn consumed(&self, message_id: Option<CaudraId>, taken: Option<Taken<'_>>, run: u64) {
+    fn consumed(&self, message_id: Option<MessageId>, taken: Option<Taken<'_>>, run: u64) {
         let waited = message_id.and_then(|message_id| self.admit(message_id, run, taken));
         let reach = if waited == Some(false) {
             QueueReach::Structured
@@ -1905,7 +1929,7 @@ impl TurnOutput<'_> {
     /// `taken`, what the run took, whatever edit reached the queue before it,
     /// after the start of its turn when it leads one. Whether it was sent to
     /// wait in the queue, when the session owes it an answer.
-    fn admit(&self, group: CaudraId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
+    fn admit(&self, group: MessageId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
         let admission = locked(self.pending).turns.admitted(group, run)?;
         if admission.starts {
             self.outbound
@@ -1933,7 +1957,7 @@ impl TurnOutput<'_> {
     /// replays it, after the start of the turn it leads when `run` `answers`.
     fn admitted(
         &self,
-        group: CaudraId,
+        group: MessageId,
         run: u64,
         answers: bool,
         registry: &ToolRegistry,
@@ -1994,7 +2018,7 @@ fn is_run_activity(event: &AgentEvent) -> bool {
 /// The message deltas belong to. One that arrives with no message announced
 /// gets an id of its own.
 fn streamed(message: &mut Option<MessageCursor>) -> &mut MessageCursor {
-    message.get_or_insert_with(|| MessageCursor::new(CaudraId::generate().to_string()))
+    message.get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
 }
 
 fn interrupt(message: &mut Option<MessageCursor>) {
@@ -2148,6 +2172,7 @@ mod tests {
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
+    use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
     use caudra_agent::session::scheduler::{DELIVERY_NOTICE_AFTER, DeliveryRetry};
     use caudra_agent::session::{
         EnvelopeSender, SessionEvents, SessionGoal, SessionReadResources,
@@ -2171,7 +2196,7 @@ mod tests {
         Billing, ContentBlock as MsgBlock, HistoryItem, Message, Role, TokenUsage,
         expand_message_in,
     };
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::sessions::{PermissionMode, StoredMode};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -2195,10 +2220,11 @@ mod tests {
     use crate::server::SessionSlot;
     use crate::test_support::{
         ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
-        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
-        caller, history_items, no_server, owe, owe_named, permission_manager, permission_request,
-        settled, state_dir, stored_local_plan,
+        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, THOUGHT_CHUNK, TestServer, ZIP_MIME,
+        blob_block, caller, history_items, no_server, owe, owe_named, permission_manager,
+        permission_request, settled, state_dir, stored_local_plan, thought_timeline,
     };
+    use crate::translate::tests::{FIRST_PART, SECOND_PART};
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
     const PLAN_CONTENT: &str = "# Plan\nShip it.";
@@ -2226,6 +2252,9 @@ mod tests {
     const OPEN_CALL: &str = "open-call";
     const TASK_CALL: &str = "task-call";
     const CHUNK_SUFFIX: &str = "_chunk";
+    /// Where [`FIRST_PART`] splits into two deltas, inside its title.
+    const FIRST_PART_SPLIT: usize = 5;
+    const FIRST_PART_DELTAS: (&str, &str) = FIRST_PART.split_at(FIRST_PART_SPLIT);
     const USAGE_UPDATE: &str = "usage_update";
     const AUTH_FAILURE: &str =
         "authentication failed: invalid x-api-key, run `caudra auth login` or check your API key";
@@ -2448,6 +2477,7 @@ mod tests {
                 }),
                 media: MediaStore::new(&state_dir()),
                 tab: false,
+                native_questions: false,
                 slot: false,
             },
             drain_timeout: DRAIN_TIMEOUT,
@@ -2620,6 +2650,39 @@ mod tests {
         }));
     }
 
+    /// Where an agent asks its questions as `_caudra/question`.
+    #[derive(Clone, Copy)]
+    enum NativeAsker {
+        /// A tab, whose MCP servers ask through it too.
+        Tab,
+        /// A session a client that announced `caudra/nativeQuestions` started, which shows only
+        /// the agent's own questions natively.
+        Flagged,
+    }
+
+    impl NativeAsker {
+        fn session(self) -> Box<TestServer> {
+            let mut test = Box::new(TestServer::with_session());
+            match self {
+                Self::Tab => test.session_mut().tab = true,
+                Self::Flagged => test.session_mut().native_questions = true,
+            }
+            test
+        }
+
+        /// A secret and a yes-or-no question, from an MCP server where the asker shows its
+        /// servers' questions natively and from the agent's own tool where it does not.
+        fn question(self, delivery: QuestionDelivery) -> QuestionEvent {
+            match self {
+                Self::Tab => native_question(delivery),
+                Self::Flagged => QuestionEvent {
+                    source: None,
+                    ..native_question(delivery)
+                },
+            }
+        }
+    }
+
     fn native_question(delivery: QuestionDelivery) -> QuestionEvent {
         QuestionEvent {
             questions: vec![
@@ -2661,17 +2724,30 @@ mod tests {
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
-        native_questions_replay_and_resolve(native_wins, subagent, delivery);
+        native_questions_replay_and_resolve(NativeAsker::Tab, native_wins, subagent, delivery);
+    }
+
+    /// A session a flagged client started asks every client attached, one that cannot render
+    /// the question included, and the first answer from any of them settles it once.
+    #[test_case(false, QuestionDelivery::Blocking; "acp_answers_blocking")]
+    #[test_case(true, QuestionDelivery::Blocking; "native_answers_blocking")]
+    #[test_case(false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
+    #[test_case(true, QuestionDelivery::Deferred { task_id: TASK_CALL.into(), docked: true }; "native_answers_deferred")]
+    fn flagged_native_questions_replay_and_resolve_without_broadcasting_answers(
+        native_wins: bool,
+        delivery: QuestionDelivery,
+    ) {
+        native_questions_replay_and_resolve(NativeAsker::Flagged, native_wins, false, delivery);
     }
 
     fn native_questions_replay_and_resolve(
+        asker: NativeAsker,
         native_wins: bool,
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
         smol::block_on(async {
-            let mut test = Box::new(TestServer::with_session());
-            test.session_mut().tab = true;
+            let mut test = asker.session();
             let (publisher, _, events) = SessionEvents::channel(Default::default());
             let pump = EventPump {
                 events,
@@ -2681,7 +2757,7 @@ mod tests {
             let (broker_tx, broker_rx) = flume::unbounded();
             let sender = EventSender::new(broker_tx, PROMPTED_RUN);
             let broker = test.session().owner.answers();
-            let mut question = native_question(delivery);
+            let mut question = asker.question(delivery);
             let answer = broker.ask(&sender, question.clone()).await;
             question.request_id = answer.request_id().to_owned();
             let mut asked = broker_rx.try_recv().unwrap();
@@ -2786,16 +2862,13 @@ mod tests {
         });
     }
 
-    #[test_case(true; "answered_natively")]
-    #[test_case(false; "withdrawn_natively")]
-    fn tab_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
-        native_questions_dismiss_cards(answered);
-    }
-
-    fn native_questions_dismiss_cards(answered: bool) {
+    #[test_case(NativeAsker::Tab, true; "tab_answered_natively")]
+    #[test_case(NativeAsker::Tab, false; "tab_withdrawn_natively")]
+    #[test_case(NativeAsker::Flagged, true; "flagged_answered_natively")]
+    #[test_case(NativeAsker::Flagged, false; "flagged_withdrawn_natively")]
+    fn native_questions_dismiss_cards_without_an_acp_response(asker: NativeAsker, answered: bool) {
         smol::block_on(async {
-            let mut test = Box::new(TestServer::with_session());
-            test.session_mut().tab = true;
+            let mut test = asker.session();
             let (other, other_frames) = test.connect();
             assert!(
                 test.session()
@@ -2814,7 +2887,7 @@ mod tests {
             let sender = EventSender::new(publisher, PROMPTED_RUN);
             let broker = test.session().owner.answers();
             let answer = broker
-                .ask(&sender, native_question(QuestionDelivery::Blocking))
+                .ask(&sender, asker.question(QuestionDelivery::Blocking))
                 .await;
             let request_id = answer.request_id().to_owned();
             let opener = native_question_frame(&test.frames).await;
@@ -2899,6 +2972,71 @@ mod tests {
             let methods: Vec<_> = asked.iter().map(|frame| &frame["method"]).collect();
             assert_eq!(methods, [ELICITATION_METHOD], "{ASKED_ONCE}");
             drop(publisher);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
+    }
+
+    /// A session a flagged client started asks the agent's own questions natively, but an MCP
+    /// server's still go out as the form its call sends, and only once.
+    #[test]
+    fn a_flagged_session_asks_an_mcp_servers_question_once_as_a_form() {
+        smol::block_on(async {
+            let mut test = NativeAsker::Flagged.session();
+            test.session().outbound.renders(&AskCaps {
+                form: true,
+                ..AskCaps::default()
+            });
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = smol::spawn(
+                EventPump {
+                    events,
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run(),
+            );
+            let client = ClientProfile {
+                elicits_form: true,
+                native_questions: true,
+                ..ClientProfile::default()
+            };
+            let mut ctx = stub_ctx(&AgentMode::Build);
+            ctx.session_id = Some(test.session().owner.session().clone());
+            ctx.answers = Some(test.session().owner.answers());
+            ctx.event_tx = EventSender::new(publisher.clone(), PROMPTED_RUN);
+            let elicitor = client
+                .mcp_elicitors(&test.session().outbound, &test.session().pending)
+                .and_then(|elicitors| elicitors.for_call(&ctx))
+                .unwrap();
+            let request = ElicitRequest {
+                mode: ElicitMode::Form {
+                    schema: json!({"type": "object", "properties": {TITLE: {"type": "string"}}}),
+                },
+                message: TITLE.into(),
+                kind: None,
+            };
+            let (_, asked) = future::zip(elicitor.elicit(SHELL_TOOL, request), async {
+                let mut asked = vec![native_question_frame(&test.frames).await];
+                publisher
+                    .send(envelope(AgentEvent::TextDelta {
+                        text: END_MARKER.into(),
+                    }))
+                    .unwrap();
+                loop {
+                    let frame = native_question_frame(&test.frames).await;
+                    if frame["params"]["update"]["content"]["text"] == END_MARKER {
+                        break;
+                    }
+                    asked.push(frame);
+                }
+                test.server.handle_response(
+                    &json!({"id": asked[0]["id"], "result": {"action": "cancel"}}),
+                );
+                asked
+            })
+            .await;
+            let methods: Vec<_> = asked.iter().map(|frame| &frame["method"]).collect();
+            assert_eq!(methods, [ELICITATION_METHOD], "{ASKED_ONCE}");
+            drop((publisher, ctx, elicitor));
             settled(PUMP_DID_NOT_CLOSE, pump).await;
         });
     }
@@ -3275,22 +3413,35 @@ mod tests {
         }
     }
 
-    /// The live stream of `blocks`, as the agent sends it for message `id`.
-    fn streamed_blocks(id: CaudraId, blocks: &[MsgBlock]) -> Vec<AgentEvent> {
-        iter::once(AgentEvent::MessageStarted {
+    /// The live stream of `blocks`, as the agent sends it for message `id`:
+    /// a reasoning block that follows another opens behind a boundary, and an
+    /// empty one streams nothing.
+    fn streamed_blocks(id: MessageId, blocks: &[MsgBlock]) -> Vec<AgentEvent> {
+        let mut events = vec![AgentEvent::MessageStarted {
             id,
             model: String::new(),
             thinking: None,
-        })
-        .chain(blocks.iter().map(|block| match block {
-            MsgBlock::Text { text } => AgentEvent::TextDelta { text: text.clone() },
-            MsgBlock::Thinking { thinking, .. } => AgentEvent::ThinkingDelta {
-                text: thinking.clone(),
-            },
-            MsgBlock::ToolUse { id, .. } => shell_start(id),
-            _ => panic!("only streamed blocks"),
-        }))
-        .collect()
+        }];
+        let mut reasoning = false;
+        for block in blocks {
+            if matches!(block, MsgBlock::Thinking { thinking, .. } if thinking.is_empty()) {
+                continue;
+            }
+            let thinking = matches!(block, MsgBlock::Thinking { .. });
+            if thinking && reasoning {
+                events.push(AgentEvent::ThinkingBoundary);
+            }
+            reasoning = thinking;
+            events.push(match block {
+                MsgBlock::Text { text } => AgentEvent::TextDelta { text: text.clone() },
+                MsgBlock::Thinking { thinking, .. } => AgentEvent::ThinkingDelta {
+                    text: thinking.clone(),
+                },
+                MsgBlock::ToolUse { id, .. } => shell_start(id),
+                _ => panic!("only streamed blocks"),
+            });
+        }
+        events
     }
 
     /// Each chunk as its kind, message id, and text.
@@ -3324,12 +3475,18 @@ mod tests {
         MsgBlock::tool_use(id, SHELL_TOOL, serde_json::json!({}))
     }
 
+    /// A stored empty reasoning block replays as an empty chunk that draws
+    /// nothing, so only the chunks that say something are compared.
     #[test_case(vec![said("hi")] ; "text_only")]
     #[test_case(vec![thought("plan"), said("answer")] ; "thought_then_text")]
     #[test_case(vec![thought("a"), said("b"), thought("c"), said("d")] ; "interleaved_thoughts")]
     #[test_case(vec![thought("a"), said("b"), called("call-1"), thought("c")] ; "thought_after_a_call")]
+    #[test_case(vec![thought(FIRST_PART), thought(SECOND_PART), said("c")] ; "reasoning_parts")]
+    #[test_case(vec![thought("a"), thought(""), thought("b"), said("c")] ; "an_empty_part_between_reasoning_parts")]
+    #[test_case(vec![thought("a"), said("b"), thought("c"), thought("d")] ; "reasoning_parts_after_text")]
+    #[test_case(vec![thought("a"), called("call-1"), thought("c"), thought("d")] ; "reasoning_parts_after_a_call")]
     fn live_chunks_carry_the_ids_their_replay_does(blocks: Vec<MsgBlock>) {
-        let id = CaudraId::generate();
+        let id = MessageId::generate();
         let live = pump_frames(|pump| pump, streamed_blocks(id, &blocks));
         let message = Message {
             role: Role::Assistant,
@@ -3348,9 +3505,96 @@ mod tests {
         .map(|update| serde_json::to_value(update).unwrap())
         .collect();
 
+        let saying = |chunks: Vec<(Value, Value, Value)>| -> Vec<_> {
+            chunks.into_iter().filter(|(.., text)| text != "").collect()
+        };
         let live = chunks(live.iter().map(|frame| &frame["params"]["update"]));
         assert!(!live.is_empty());
-        assert_eq!(live, chunks(&replayed));
+        assert_eq!(saying(live), saying(chunks(&replayed)));
+    }
+
+    /// The ids the thought chunks of `updates` carry, in order.
+    fn thought_ids<'a>(updates: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
+        chunks(updates)
+            .into_iter()
+            .filter(|(kind, ..)| kind == THOUGHT_CHUNK)
+            .map(|(_, id, _)| id)
+            .collect()
+    }
+
+    /// Each summary part a provider marks off is a thought of its own, as the
+    /// TUI draws it, and a part never splits on its own deltas.
+    #[test_case(&[&[FIRST_PART]], &[0] ; "one_part_stays_one_thought")]
+    #[test_case(&[&[FIRST_PART_DELTAS.0, FIRST_PART_DELTAS.1]], &[0, 0] ; "one_part_over_two_deltas_stays_one_thought")]
+    #[test_case(&[&[FIRST_PART], &[SECOND_PART]], &[0, 1] ; "two_parts_are_two_thoughts")]
+    fn a_thinking_boundary_starts_the_next_thought(parts: &[&[&str]], runs: &[usize]) {
+        let id = MessageId::generate();
+        let mut events = vec![AgentEvent::MessageStarted {
+            id,
+            model: String::new(),
+            thinking: None,
+        }];
+        for (index, deltas) in parts.iter().enumerate() {
+            if index > 0 {
+                events.push(AgentEvent::ThinkingBoundary);
+            }
+            events.extend(deltas.iter().map(|text| AgentEvent::ThinkingDelta {
+                text: (*text).into(),
+            }));
+        }
+        events.push(AgentEvent::TextDelta {
+            text: REPLY_TEXT.into(),
+        });
+
+        let frames = pump_frames(|pump| pump, events);
+
+        let expected: Vec<Value> = runs
+            .iter()
+            .map(|run| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX)))
+            .collect();
+        assert_eq!(
+            thought_ids(frames.iter().map(|frame| &frame["params"]["update"])),
+            expected
+        );
+    }
+
+    /// A structured client hears how long each thought took right after its
+    /// last chunk, before the next thought begins.
+    #[test]
+    fn each_thoughts_duration_follows_its_own_chunks() {
+        let id = MessageId::generate();
+        let events = vec![
+            AgentEvent::MessageStarted {
+                id,
+                model: String::new(),
+                thinking: None,
+            },
+            AgentEvent::ThinkingDelta {
+                text: FIRST_PART.into(),
+            },
+            AgentEvent::ThinkingBoundary,
+            AgentEvent::ThinkingDelta {
+                text: SECOND_PART.into(),
+            },
+            AgentEvent::TextDelta {
+                text: REPLY_TEXT.into(),
+            },
+        ];
+
+        let frames = pump_frames(
+            |pump| {
+                pump.outbound.structured(true);
+                pump
+            },
+            events,
+        );
+
+        let thought = |run: usize| json!(format!("{id}{}{run}", translate::THOUGHT_ID_INFIX));
+        let took = json!(structured::THINKING_DURATION);
+        assert_eq!(
+            thought_timeline(&frames),
+            [thought(0), took.clone(), thought(1), took]
+        );
     }
 
     #[test_case(vec![done(DoneReason::Cancelled)] ; "stopped_turn")]
@@ -3358,7 +3602,7 @@ mod tests {
     #[test_case(vec![turn_complete(TURN_COST), done(DoneReason::EndTurn)] ; "completed_turn")]
     fn a_summary_after_a_turn_ended_never_reuses_its_reply_id(end: Vec<AgentEvent>) {
         let pending = prompted();
-        let reply = CaudraId::generate();
+        let reply = MessageId::generate();
         let events = streamed_blocks(reply, &[said(REPLY_TEXT)])
             .into_iter()
             .chain(end)
@@ -3470,7 +3714,7 @@ mod tests {
         AgentEvent::ToolDone(Box::new(done))
     }
 
-    fn reply_started(id: CaudraId) -> AgentEvent {
+    fn reply_started(id: MessageId) -> AgentEvent {
         AgentEvent::MessageStarted {
             id,
             model: REPLY_MODEL.into(),
@@ -3597,7 +3841,7 @@ mod tests {
     #[test_case(vec![drafted(), closed(), asked(), answered(), finished(ToolOutcome::Denied, RAN_MS)] ; "a_call_denied")]
     #[test_case(vec![drafted(), written(Some(DRAFT_TITLE), None, false), retry(), drafted(), started(), done(DoneReason::EndTurn)] ; "a_retried_stream")]
     #[test_case(vec![started(), done(DoneReason::Cancelled)] ; "a_call_the_turn_ended_under")]
-    #[test_case(vec![reply_started(CaudraId::generate()), AgentEvent::ThinkingDelta { text: REPLY_TEXT.into() }, AgentEvent::TextDelta { text: REPLY_TEXT.into() }] ; "a_reply")]
+    #[test_case(vec![reply_started(MessageId::generate()), AgentEvent::ThinkingDelta { text: REPLY_TEXT.into() }, AgentEvent::TextDelta { text: REPLY_TEXT.into() }] ; "a_reply")]
     #[test_case(vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_early_call_adopted_while_it_ran")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true), done(DoneReason::EndTurn)] ; "an_early_call_adopted_with_revised_arguments")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::NotClaimed, true), done(DoneReason::EndTurn)] ; "an_early_call_nothing_claimed")]
@@ -3605,7 +3849,7 @@ mod tests {
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::TurnEnded, true), done(DoneReason::Cancelled)] ; "an_early_call_done_when_its_turn_ended")]
     #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, drafted(), closed(), started(), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_abandoned_early_call_a_retry_wrote_again")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), AgentEvent::StreamReset, drafted(), written(Some(DRAFT_TITLE), None, false), adopted(false), done(DoneReason::EndTurn)] ; "a_finished_early_call_a_retry_adopted")]
-    #[test_case(vec![AgentEvent::UserExchangeAdmitted { group_id: CaudraId::generate() }, request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), request(usage(SECOND_REQUEST_INPUT), None, REPLY_MODEL), done(DoneReason::EndTurn)] ; "a_turn_of_two_requests")]
+    #[test_case(vec![AgentEvent::UserExchangeAdmitted { group_id: MessageId::generate() }, request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), request(usage(SECOND_REQUEST_INPUT), None, REPLY_MODEL), done(DoneReason::EndTurn)] ; "a_turn_of_two_requests")]
     fn a_plain_client_is_sent_the_lines_it_was_before(events: Vec<AgentEvent>) {
         let before = events
             .iter()
@@ -3845,7 +4089,7 @@ mod tests {
         history: Vec<HistoryItem>,
         events: &[AgentEvent],
         kept: bool,
-    ) -> (TempDir, StateDir, CaudraId) {
+    ) -> (TempDir, StateDir, CaudraSessionId) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = StoredSession::new(FAST_SPEC, &temp.path().to_string_lossy());
@@ -4256,7 +4500,7 @@ mod tests {
     #[test_case(false ; "plain_client")]
     fn the_first_chunk_of_a_reply_names_its_model_to_structured_clients_only(structured: bool) {
         let events = vec![
-            reply_started(CaudraId::generate()),
+            reply_started(MessageId::generate()),
             AgentEvent::ThinkingDelta {
                 text: REPLY_TEXT.into(),
             },
@@ -4401,7 +4645,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join(PLAN_FILE);
         std::fs::write(&path, PLAN_CONTENT).unwrap();
-        let session_ref = SessionRef::from(CaudraId::generate());
+        let session_ref = SessionRef::from(CaudraSessionId::generate());
         let plan = restored_plan(
             Some(&stored_local_plan(&path)),
             None,
@@ -4881,10 +5125,10 @@ mod tests {
             pump.source.tab = true;
             pump.source.slot = true;
             pump.with_runs(runs).spawn();
-            let led = CaudraId::generate();
+            let led = MessageId::generate();
 
             for (run, group, automatic) in [
-                (AUTOMATIC_RUN, CaudraId::generate(), true),
+                (AUTOMATIC_RUN, MessageId::generate(), true),
                 (PROMPTED_RUN, led, false),
             ] {
                 run_tx.send(started_run(run, automatic)).unwrap();

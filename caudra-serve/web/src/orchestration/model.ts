@@ -1,6 +1,7 @@
 import type { z } from "zod"
 
 import type { Subagent } from "@/chat/types"
+import { currentTaskId, PREFIX_SEPARATOR, prefixedLegacyId } from "@/lib/typeid"
 import type {
   taskBackgroundResultSchema,
   taskGuideResultSchema,
@@ -31,6 +32,9 @@ export const SEND_GUIDANCE = "Send guidance"
 export const REPLACE = "Replace…"
 export const REPLACE_CURRENT = "Replace current turn"
 export const ACTIVE_STATES = new Set(["queued", "running"])
+const WORKFLOW_SELECTION = "workflow:"
+const INVOCATION_PREFIX = "inv"
+const RUN_PREFIX = "run"
 const SETTLED_STATES: Partial<Record<Subagent["state"], string>> = {
   completed: "completed",
   failed: "failed",
@@ -43,7 +47,8 @@ export interface TaskNode {
   missingParent: boolean
 }
 
-function parentInvocation(task: Task): string | null {
+/** The invocation of the child that started `task`, where a child started it. */
+export function parentInvocation(task: Task): string | null {
   const owner = task.owner
   return owner &&
     typeof owner === "object" &&
@@ -78,6 +83,29 @@ export function lineage(tasks: readonly Task[]): TaskNode[] {
     }
   }
   return roots
+}
+
+/** What the Tasks panel's address selects to show `workflow`. */
+export function workflowSelection(workflow: Pick<Workflow, "run_id">): string {
+  return `${WORKFLOW_SELECTION}${workflow.run_id}`
+}
+
+/** Whether the Tasks panel's address `selection` names `task`, or a link
+ * from before ids had prefixes does: a bare task slug or base58 invocation. */
+export function selectsTask(task: Pick<Task, "task_id" | "invocation_id">, selection: string): boolean {
+  return (
+    task.task_id === selection ||
+    task.invocation_id === selection ||
+    task.task_id === currentTaskId(selection) ||
+    task.invocation_id === prefixedLegacyId(INVOCATION_PREFIX, selection)
+  )
+}
+
+/** Whether `selection` names `workflow`, or a link from before run ids had prefixes does. */
+export function selectsWorkflow(workflow: Pick<Workflow, "run_id">, selection: string): boolean {
+  if (!selection.startsWith(WORKFLOW_SELECTION)) return false
+  const run = selection.slice(WORKFLOW_SELECTION.length)
+  return workflow.run_id === run || workflow.run_id === `${RUN_PREFIX}${PREFIX_SEPARATOR}${run}`
 }
 
 export function taskAgent(task: Task, agents: readonly Subagent[]): Subagent | undefined {

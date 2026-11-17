@@ -33,7 +33,7 @@ use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::Message;
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use flume::Receiver;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -176,7 +176,7 @@ impl LinkControllers {
             .entry(label.clone())
             .or_insert_with(|| NamedController {
                 controller: Controller {
-                    id: CaudraId::generate(),
+                    id: ControllerId::generate(),
                     label,
                 },
                 operations: Arc::default(),

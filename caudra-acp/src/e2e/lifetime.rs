@@ -14,7 +14,7 @@ use caudra_agent::native::WireMcp;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_link::Channel;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
 use serde_json::json;
 use smol::{Task, Timer, future};
@@ -99,7 +99,7 @@ fn next_mcp_servers(hub: &mut Channel) -> Vec<String> {
 
 /// A session a link joined, of which the client that opened it kept only what stops it.
 struct Joined {
-    id: CaudraId,
+    id: SessionId,
     /// The tab's own session, for a session a tab attached.
     session: Option<AttachedSession>,
     publication: Option<Publication>,
@@ -160,7 +160,7 @@ fn ended(serving: Task<()>) -> bool {
 
 /// Stops `id` as its host's clients do: a client attached to a session the host spawned
 /// closes it, and a tab closes its own `session`.
-fn stop(client: &mut Client, cwd: &Path, id: CaudraId, session: Option<AttachedSession>) {
+fn stop(client: &mut Client, cwd: &Path, id: SessionId, session: Option<AttachedSession>) {
     match session {
         Some(session) => smol::block_on(session.close()),
         None => {

@@ -19,7 +19,7 @@ use caudra_config::providers::UnknownPurpose;
 use caudra_lua_macro::{lua_class, lua_fn, lua_table};
 use caudra_providers::provider;
 use caudra_providers::{Model, ModelPurpose, ThinkingConfig};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::CallId;
 use caudra_storage::thinking::StoredThinking;
 use futures::future::{Either, select};
 use mlua::{Function, IntoLuaMulti, Lua, Result as LuaResult, Table, Value as LuaValue};
@@ -717,7 +717,7 @@ async fn dispatch_racing_live(
     rx: Option<flume::Receiver<ToolLive>>,
     cbs: &LiveCallbacks<'_>,
 ) -> ToolDoneEvent {
-    let call_id = CaudraId::generate().to_string();
+    let call_id = CallId::generate().to_string();
     let run = tool_dispatch::run(
         &tctx.registry,
         tctx.mcp.as_ref(),

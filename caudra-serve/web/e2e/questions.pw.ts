@@ -1,0 +1,120 @@
+import { execFile } from "node:child_process"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { expect, test, type Page } from "@playwright/test"
+
+import {
+  ASK_LONG,
+  ASK_REGION,
+  WEB_ASK_ABOUT_PROMPT,
+  WEB_ASK_LATER_PROMPT,
+  WEB_ASK_LONG_PROMPT,
+  WEB_ASK_NOTE_PROMPT,
+  WEB_ASK_REPLY,
+  WEB_ASK_SIDE_ANSWER,
+  WEB_ASK_SIDE_QUESTION,
+} from "./model"
+import { DEFERRED_QUESTION } from "../src/chat/ask-words"
+
+const exec = promisify(execFile)
+const NOTE = "Deploy to the canary hosts first."
+const [EU, US] = ASK_REGION.options.map((option) => option.label)
+const [ASK_LONG_FIRST_LINE] = ASK_LONG.question.split("\n")
+
+interface ModelRequest {
+  turn: { text?: string }
+  userMessages: unknown[]
+  toolResults?: string[]
+}
+
+/** Each request the scripted model was sent about `prompt`, oldest first. */
+async function requestsAbout(prompt: string): Promise<ModelRequest[]> {
+  return (await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8"))
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as ModelRequest)
+    .filter((request) => JSON.stringify(request.userMessages).includes(prompt))
+}
+
+/** Signs in, starts a session from the browser, and sends `prompt`. */
+async function ask(page: Page, prompt: string, header = ASK_REGION.question) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  await page.getByTestId("prompt").fill(prompt)
+  await page.getByTestId("send").click()
+  const seat = page.getByTestId("attention-seat")
+  await expect(seat.getByText(header)).toBeVisible()
+  return seat.locator("[data-shown=true]")
+}
+
+test("a note written on a browser session's question reaches the agent with the answer", async ({ page }) => {
+  const shown = await ask(page, WEB_ASK_NOTE_PROMPT)
+
+  await shown.getByRole("radio").first().check()
+  await shown.getByTestId("ask-note-toggle").click()
+  await shown.getByTestId("ask-note").fill(NOTE)
+  await shown.getByRole("button", { name: "Answer", exact: true }).click()
+
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+  const told = (await requestsAbout(WEB_ASK_NOTE_PROMPT)).flatMap((request) => request.toolResults ?? [])
+  expect(told.some((result) => result.includes(NOTE) && result.includes(`${ASK_REGION.header}: ${EU}`))).toBe(true)
+})
+
+test("a long question scrolls inside its card and keeps the answer buttons in view", async ({ page }) => {
+  const shown = await ask(page, WEB_ASK_LONG_PROMPT, ASK_LONG_FIRST_LINE)
+  const card = shown.getByTestId("question-card")
+  const answer = shown.getByRole("button", { name: "Answer", exact: true })
+
+  await expect(answer).toBeInViewport({ ratio: 1 })
+  const content = card.locator("[data-slot=card-content]")
+  expect(await content.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
+  const header = card.locator("[data-slot=card-header]")
+  expect(await header.evaluate((element) => element.scrollHeight <= element.clientHeight)).toBe(true)
+  const [cardBox, answerBox] = [await card.boundingBox(), await answer.boundingBox()]
+  expect(answerBox!.y + answerBox!.height).toBeLessThanOrEqual(cardBox!.y + cardBox!.height)
+
+  await shown.getByRole("radio").first().check()
+  await answer.click()
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+})
+
+test("Later lets a browser session's agent carry on, and the question put off is answered after", async ({ page }) => {
+  const shown = await ask(page, WEB_ASK_LATER_PROMPT)
+
+  await shown.getByTestId("ask-later").click()
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("attention-seat").getByText(DEFERRED_QUESTION, { exact: true })).toBeVisible()
+  await shown.getByRole("radio").nth(1).check()
+  await shown.getByRole("button", { name: "Answer", exact: true }).click()
+
+  await expect(page.getByTestId("attention-seat")).toHaveCount(0)
+  const answered = `${ASK_REGION.question}: ${US}`
+  await expect.poll(async () => (await requestsAbout(WEB_ASK_LATER_PROMPT)).some((request) => JSON.stringify(request.userMessages).includes(answered))).toBe(true)
+})
+
+test("F2 and Ask about this open a side question that reads the browser session's question form", async ({ page }, info) => {
+  const shown = await ask(page, WEB_ASK_ABOUT_PROMPT)
+  const panel = page.getByTestId("btw-panel")
+
+  if (info.project.name === "phone") await shown.getByTestId("ask-about").click()
+  else await page.keyboard.press("F2")
+  await expect(panel).toBeVisible()
+  await panel.getByTestId("btw-input").fill(WEB_ASK_SIDE_QUESTION)
+  await panel.getByTestId("btw-input").press("Enter")
+  const exchange = panel.getByTestId("btw-exchange").last()
+  await expect(exchange.getByText(WEB_ASK_SIDE_ANSWER, { exact: true })).toBeVisible()
+  await expect(exchange.getByTestId("btw-clarifying")).toBeVisible()
+
+  const side = await requestsAbout(WEB_ASK_SIDE_QUESTION)
+  expect(side.some((request) => JSON.stringify(request.userMessages).includes(ASK_REGION.question))).toBe(true)
+  await panel.getByRole("button", { name: "Close side question", exact: true }).click()
+  await shown.getByRole("radio").first().check()
+  await shown.getByRole("button", { name: "Answer", exact: true }).click()
+  await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
+})

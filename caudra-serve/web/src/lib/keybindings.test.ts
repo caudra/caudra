@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { altNewContext, dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
+import { altLetterContext, CHAT_KEYS, dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
 
 const SHELL: KeyContext = { typing: false, editor: false, terminal: false, dialog: false, online: true }
 
@@ -77,6 +77,14 @@ test.each([
   ["page on a mac", {}, true, true],
   ["terminal", { terminal: true }, false, false],
   ["dialog", { dialog: true }, false, false],
-] as const)("whether Alt+N opens the New picker in a %s", (_, context, mac, opens) => {
-  expect(altNewContext({ ...SHELL, ...context }, mac)).toBe(opens)
+] as const)("whether an Alt+letter key works in a %s", (_, context, mac, opens) => {
+  expect(altLetterContext({ ...SHELL, ...context }, mac)).toBe(opens)
+})
+
+test.each([
+  ["linux", false, { key: "t", code: "KeyT", altKey: true }, true],
+  ["mac option", true, { key: "†", code: "KeyT", altKey: true }, true],
+  ["ctrl, which opens a browser tab", false, { key: "t", code: "KeyT", ctrlKey: true }, false],
+] as const)("the todo list key matches %s", (_, mac, keys, matched) => {
+  expect(matchesKey(new KeyboardEvent("keydown", keys), CHAT_KEYS.todos, mac)).toBe(matched)
 })

@@ -53,7 +53,7 @@ export function Attachments({
   if (!attachments.length) return null
   return (
     <ul
-      className="flex max-h-32 flex-wrap gap-2 overflow-y-auto overscroll-contain px-3 pt-3"
+      className="flex max-h-32 flex-wrap gap-2 overflow-y-auto overscroll-contain px-2 pt-2"
       aria-label="Attachments"
     >
       {attachments.map((attachment) => (

@@ -2,7 +2,7 @@
 //! process that opened it may attach to through the hub, by the node that runs it. The hub
 //! sends it as the channel's one frame, then ends the channel.
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -25,7 +25,7 @@ pub struct WireDirectoryNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireDirectorySession {
-    pub session: CaudraId,
+    pub session: SessionId,
     /// Empty until the session's store saved a title.
     pub title: String,
     /// `None` where the node does not say what the session does.

@@ -23,7 +23,7 @@ use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::worktree::counterpart;
 use caudra_config::{Feature, InboundPolicy};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionLease};
 #[cfg(test)]
 use flume::RecvTimeoutError;
@@ -1374,7 +1374,7 @@ fn departure(index: usize, focused: usize, tabs: usize) -> Departure {
 }
 
 /// The write version of `id`'s last save, none while it was never saved.
-fn stored_write_version(storage: &StateDir, id: CaudraId) -> Result<Option<i64>, String> {
+fn stored_write_version(storage: &StateDir, id: SessionId) -> Result<Option<i64>, String> {
     SessionDatabase::open_state(storage)
         .and_then(|database| database.write_version(id))
         .map_err(|error| error.to_string())
@@ -1485,7 +1485,7 @@ impl Release {
         }
     }
 
-    pub(super) fn session(&self) -> CaudraId {
+    pub(super) fn session(&self) -> SessionId {
         self.request.session()
     }
 
@@ -2394,7 +2394,7 @@ pub(super) fn vacate_tabs(
 /// Tells the removal the tab of `session` moved to `cwd` once `saved`
 /// says the move is stored, or why it is not. The wait runs off the loop.
 fn answer_moved_once_stored(
-    session: CaudraId,
+    session: SessionId,
     cwd: PathBuf,
     saved: SaveAcknowledgment,
     gone: ControlReply<Departed>,
@@ -2763,7 +2763,7 @@ mod tests {
         use caudra_agent::session::control::ControlError;
         use caudra_providers::Message;
         use caudra_storage::StateDir;
-        use caudra_storage::id::CaudraId;
+        use caudra_storage::id::SessionId;
         use caudra_storage::sessions::{SessionLease, hold_lease_catalog};
         use caudra_terminal_host::status::PaneState;
         use caudra_workbench::{Workbench, WorkbenchStyles};
@@ -2911,7 +2911,7 @@ mod tests {
         pub(super) fn pause(writer: &SessionWriter) -> Sender<()> {
             let (entered, on_entered) = flume::bounded(1);
             let (resume, resumed) = flume::bounded(1);
-            writer.delete(CaudraId::generate(), move |_| {
+            writer.delete(SessionId::generate(), move |_| {
                 entered.send(()).unwrap();
                 let _ = resumed.recv_timeout(WAIT);
             });
@@ -2945,7 +2945,7 @@ mod tests {
         }
 
         /// The fresh session `release` reserves for the only tab.
-        fn replacement(release: &Release) -> CaudraId {
+        fn replacement(release: &Release) -> SessionId {
             let Stage::Replacing(replacing) = &release.stage else {
                 panic!("{NOT_REPLACING}");
             };
@@ -2969,7 +2969,7 @@ mod tests {
         }
 
         /// Whether `id`'s lease comes free within [`WAIT`].
-        fn freed(storage: &StateDir, id: CaudraId) -> bool {
+        fn freed(storage: &StateDir, id: SessionId) -> bool {
             let until = Instant::now() + WAIT;
             while Instant::now() < until {
                 if SessionLease::acquire(storage, id).is_ok() {
@@ -3569,7 +3569,7 @@ mod tests {
             let Some(Action::NewSession(fresh)) = runtime.app.reset_session().pop() else {
                 panic!("{NOT_RESET}");
             };
-            let departing = CaudraId::generate();
+            let departing = SessionId::generate();
             runtime.lease = Arc::new(SessionLease::acquire(&storage, departing).unwrap());
             let catalog = hold_catalog(&storage);
 
@@ -3618,7 +3618,7 @@ mod tests {
         fn a_tab_taken_over_lets_go_of_its_lease_off_the_loop() {
             let (mut runtime, _ctx) = idle_runtime_with_context();
             let storage = runtime.app.storage.clone();
-            let retiring = CaudraId::generate();
+            let retiring = SessionId::generate();
             runtime.lease = Arc::new(SessionLease::acquire(&storage, retiring).unwrap());
             let catalog = hold_catalog(&storage);
 

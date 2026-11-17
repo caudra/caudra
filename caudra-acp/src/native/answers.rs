@@ -449,7 +449,7 @@ mod tests {
     use caudra_agent::session::query::BoundPrefix;
     use caudra_agent::tools::ToolAudience;
     use caudra_providers::Message;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{ItemId, MessageId, SessionId};
     use caudra_storage::sessions::PendingConversationRevert;
     use serde::Serialize;
     use serde_json::{Value, json};
@@ -500,9 +500,9 @@ mod tests {
 
     fn before() -> WireBeforePrompt {
         WireBeforePrompt {
-            message: CaudraId::generate(),
-            head: Some(CaudraId::generate()),
-            first: CaudraId::generate(),
+            message: MessageId::generate(),
+            head: Some(ItemId::generate()),
+            first: ItemId::generate(),
             text: DETAIL.into(),
             images: Vec::new(),
             documents: Vec::new(),
@@ -511,7 +511,7 @@ mod tests {
 
     fn pending() -> PendingConversationRevert {
         PendingConversationRevert {
-            original_head: Some(CaudraId::generate()),
+            original_head: Some(ItemId::generate()),
             target_head: None,
             file_status: None,
         }
@@ -580,10 +580,10 @@ mod tests {
         let report = WireRestoreReport {
             notice: Some(DETAIL.into()),
             files_moved: true,
-            history_head: Some(CaudraId::generate()),
+            history_head: Some(ItemId::generate()),
             pending_revert: Some(pending()),
             conversation: Some(WireConversationMove {
-                head: Some(CaudraId::generate()),
+                head: Some(ItemId::generate()),
                 pending: Some(pending()),
                 draft: Some(draft()),
             }),
@@ -673,7 +673,7 @@ mod tests {
         );
         let removal = WireQueueRemoval {
             id: id(),
-            message_id: Some(CaudraId::generate()),
+            message_id: Some(MessageId::generate()),
         };
         assert_eq!(
             WireQueueRemoval::from(QueueRemoval::from(removal.clone())),
@@ -718,7 +718,7 @@ mod tests {
     /// reads back by its message.
     #[test]
     fn each_control_error_reads_back_as_the_session_gave_it() {
-        let session_id = CaudraId::generate();
+        let session_id = SessionId::generate();
         let given = vec![
             WireControlError::Closed,
             WireControlError::Unsupported {
@@ -749,7 +749,9 @@ mod tests {
             WireInvalid::GuideRefused {
                 message: DETAIL.into(),
             },
-            WireInvalid::RewindUnknownPrompt { prompt: session_id },
+            WireInvalid::RewindUnknownPrompt {
+                prompt: MessageId::generate(),
+            },
             WireInvalid::RewindNoPrompt,
             WireInvalid::RewindPromptsWaiting,
             WireInvalid::RewindBusy,

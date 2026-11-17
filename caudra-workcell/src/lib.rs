@@ -5171,7 +5171,7 @@ mod tests {
     use caudra_storage::{
         StateDir,
         background::JobKind,
-        id::{CaudraId, SessionRef},
+        id::{SessionId, SessionRef},
         permission_patterns::{
             ArgumentDomain, ArgumentRole, OptionLikePolicy, PatternToken, SlotCombinations,
         },
@@ -11484,7 +11484,7 @@ mod tests {
         cancel: CancelToken,
     ) -> ToolContext {
         let state = StateDir::from_path(state.to_path_buf());
-        let secrets = SecretVaults::for_session(&state, CaudraId::generate());
+        let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets
             .set(SECRET_NAME, SecretValue::new(SECRET_VALUE.to_owned()))
             .expect("session secret");

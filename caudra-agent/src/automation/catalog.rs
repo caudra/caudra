@@ -674,7 +674,7 @@ mod tests {
     };
     use caudra_automation::meta::MetaError;
     use caudra_storage::automation::session_dir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::topics::{INVALID_PATTERN, INVALID_TOPIC};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -718,7 +718,7 @@ mod tests {
         state_dir: StateDir,
         project: PathBuf,
         config: PathBuf,
-        session_id: CaudraId,
+        session_id: SessionId,
     }
 
     impl Fixture {
@@ -732,7 +732,7 @@ mod tests {
                 state_dir: StateDir::from_path(temp.path().join("state")),
                 project: project.canonicalize().unwrap(),
                 config,
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 _temp: temp,
             }
         }

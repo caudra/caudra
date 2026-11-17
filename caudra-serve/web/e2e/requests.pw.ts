@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { chooseTab, openNewTab } from "./tabs"
+
 /** Long enough for any of the old polls, the slowest every 2 s, to ask
  * several times. */
 const IDLE_MS = 20_000
@@ -77,10 +79,9 @@ test("an idle page asks the server nothing it is told", async ({ page }, info) =
   if (phone) await workspace.getByRole("button", { name: "Tabs", exact: true }).click()
   else await page.getByRole("button", { name: "Close right panel", exact: true }).click()
   await expect(page.getByRole("tree", { name: "Worktree files" })).toHaveCount(0)
-  await page.getByRole("button", { name: "New tab", exact: true }).click()
-  await page.getByTestId("new-browser-tab").click()
+  await openNewTab(page, "new-browser-tab")
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
-  await page.getByTestId("chat-tab").click()
+  await chooseTab(page, (scope) => scope.getByTestId("chat-tab"))
   await expect(page.getByRole("region", { name: "Built-in browser" })).toHaveCount(0)
 
   const seen = record(page)

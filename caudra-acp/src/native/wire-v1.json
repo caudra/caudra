@@ -17,7 +17,7 @@
     { "transcript": { "epoch": 2, "rewrite_generation": 1, "length": 14 } },
     { "buffer": { "buffer_id": 1, "revision": 2, "change": { "Append": { "lines": [ { "spans": [ { "text": "hello", "style": "Default" } ] } ] } } } },
     { "mcp": { "servers": [ { "name": "github", "transport_kind": "stdio", "tool_count": 3, "prompt_count": 1, "status": "running", "config_path": "/work/project/.caudra/mcp.toml", "url": null, "review": { "command": ["npx", "github-mcp"], "url": null, "config_source": "project", "environment_names": ["GITHUB_TOKEN"], "header_names": [] }, "kind": null, "discovery": null } ], "prompts": [ { "display_name": "github:review", "qualified_name": "github__review", "description": "Review a pull request", "arguments": [], "completions": false } ], "resources": [] } },
-    { "peer": {"state": {"registration": 1, "descriptor": {"session_id": "CgvcNK4trPyzzTFvaHx9k", "name": "Fix the parser", "cwd": "/work/project", "mode": "Build", "permission_mode": "ask", "inbound": "hold", "blocked": false, "busy": true}, "controls": {"inbound": "hold", "handle": "parser", "topics": ["ci.*"], "broadcasts": true, "groups": ["triage"]}, "handle": "parser", "held_count": 1, "has_pending": false, "inbox": {"Ok": {"messages": [{"message_id": "msg-1", "sender_name": "Review bot", "reply_target": "@reviewer", "external": false, "workspace": "/work/project", "mode": "build", "audience": {"kind": "topic", "topic": "ci.failures"}, "reason": "held by policy", "epoch": 3, "approval_blocker": null}], "inbound": "hold", "inbound_override": "hold", "project_floor": "accept"}}}, "notices": [{"text": "Took w-1 from triage", "stop": false}], "reports": [{"group": "triage", "work": "w-2", "outcome": "completed", "pause": null, "detail": null}]} }
+    { "peer": {"state": {"registration": 1, "descriptor": {"session_id": "ses_01m74j70wseejvse8rx38arjz7", "name": "Fix the parser", "cwd": "/work/project", "mode": "Build", "permission_mode": "ask", "inbound": "hold", "blocked": false, "busy": true}, "controls": {"inbound": "hold", "handle": "parser", "topics": ["ci.*"], "broadcasts": true, "groups": ["triage"]}, "handle": "parser", "held_count": 1, "has_pending": false, "inbox": {"Ok": {"messages": [{"message_id": "msg-1", "sender_name": "Review bot", "reply_target": "@reviewer", "external": false, "workspace": "/work/project", "mode": "build", "audience": {"kind": "topic", "topic": "ci.failures"}, "reason": "held by policy", "epoch": 3, "approval_blocker": null}], "inbound": "hold", "inbound_override": "hold", "project_floor": "accept"}}}, "notices": [{"text": "Took w-1 from triage", "stop": false}], "reports": [{"group": "triage", "work": "w-2", "outcome": "completed", "pause": null, "detail": null}]} }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }
@@ -34,8 +34,8 @@
     { "type": "set_mode", "mode": "plan", "plan": { "Local": "/projects/feature/plan.md" } },
     { "type": "set_thinking", "thinking": "high" },
     { "type": "set_fast", "fast": true },
-    { "type": "rewind", "message": "CGw4ifARhGjBNex5waXix" },
-    { "type": "revert", "item_id": "CGw4ifARhGjBNex5waXix", "mode": "both" },
+    { "type": "rewind", "message": "msg_01jc000000e008000000000001" },
+    { "type": "revert", "item_id": "itm_01jc000000e008000000000001", "mode": "both" },
     { "type": "unrevert" },
     { "type": "fork", "item_id": null },
     {
@@ -61,7 +61,7 @@
     {
       "type": "guide_task",
       "task_id": "task-1",
-      "prompt": { "text": "go on", "message_id": "CGw4ifARhGjBNex5waXiy", "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "prompt": { "text": "go on", "message_id": "msg_01jc000000e008000000000002", "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] },
       "interrupt": true
     },
     { "type": "run_learner" },
@@ -102,7 +102,7 @@
       "admission": "queue",
       "displayed": true
     },
-    { "type": "queue_compact", "message_id": "CGw4ifARhGjBNex5waXix" },
+    { "type": "queue_compact", "message_id": "msg_01jc000000e008000000000001" },
     {
       "type": "queue_edit",
       "id": 7,
@@ -194,11 +194,11 @@
     { "type": "restored", "outcome": { "type": "applied" }, "report": null },
     {
       "type": "forked",
-      "session": "CGw4ifARhGjBNex5waXiz",
+      "session": "ses_01jc000000e008000000000003",
       "draft": { "text": "the prompt", "images": [], "paste_ranges": [] },
       "warning": null
     },
-    { "type": "implemented", "session": "CGw4ifARhGjBNex5waXiz", "warning": null },
+    { "type": "implemented", "session": "ses_01jc000000e008000000000003", "warning": null },
     { "type": "transitioned", "boundary_run_id": 3, "rewrite_generation": 1 },
     { "type": "aside", "admission": { "type": "busy" } },
     { "type": "goal", "admission": { "type": "pending" } },
@@ -208,7 +208,7 @@
     { "type": "task_switched", "switched": { "type": "live" } },
     { "type": "cancel", "outcome": { "type": "idle" } },
     { "type": "queue_admission", "outcome": { "type": "queued", "id": 7, "position": 1 }, "sequence": 4 },
-    { "type": "queue_withdrawal", "revision": 3, "removed": [{ "id": 7, "message_id": "CGw4ifARhGjBNex5waXix" }] },
+    { "type": "queue_withdrawal", "revision": 3, "removed": [{ "id": 7, "message_id": "msg_01jc000000e008000000000001" }] },
     { "type": "queue_draft", "draft": null },
     { "type": "queue_removed", "removed": null },
     { "type": "query", "revision": 2, "answer": { "type": "pending_request", "request": null } },
@@ -283,9 +283,9 @@
     {
       "type": "rewound",
       "before": {
-        "message": "CGw4ifARhGjBNex5waXix",
+        "message": "msg_01jc000000e008000000000001",
         "head": null,
-        "first": "CGw4ifARhGjBNex5waXiy",
+        "first": "itm_01jc000000e008000000000002",
         "text": "the prompt",
         "images": [],
         "documents": []
@@ -351,7 +351,7 @@
     { "kind": "closed" },
     { "kind": "unsupported", "capability": "fork" },
     { "kind": "reentrant" },
-    { "kind": "busy", "session_id": "CGw4ifARhGjBNex5waXix" },
+    { "kind": "busy", "session_id": "ses_01jc000000e008000000000001" },
     { "kind": "being_removed" },
     { "kind": "stale_task" },
     { "kind": "stale_queue", "expected": 1, "actual": 2 },
@@ -369,7 +369,7 @@
     { "type": "guide_too_large" },
     { "type": "guide_unknown_task", "task": "task-1" },
     { "type": "guide_refused", "message": "the task settled" },
-    { "type": "rewind_unknown_prompt", "prompt": "CGw4ifARhGjBNex5waXix" },
+    { "type": "rewind_unknown_prompt", "prompt": "msg_01jc000000e008000000000001" },
     { "type": "rewind_no_prompt" },
     { "type": "rewind_prompts_waiting" },
     { "type": "rewind_busy" },

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use caudra_storage::id::{WorkflowRun, canonical_slug};
 use caudra_workflow::{
     AgentRosterEntry, CatalogEntry, InvalidEntry, LaunchRequest, RosterState, RunCall, RunCallBody,
     RunDetail, RunHistoryEntry, RunSnapshot, WorkflowCatalog, WorkflowError, WorkflowRequest,
@@ -136,7 +137,7 @@ static AGENT_BUDGET_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static RUN_ID_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Run id, for status, inspect, pause, resume, and stop.",
+    description: "Run id such as `run_quiet-amber-otter`, for status, inspect, pause, resume, and stop.",
 };
 static LIMIT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
@@ -183,7 +184,8 @@ impl Tool for WorkflowTool {
         let input = validate(&SCHEMA, input.clone())?;
         let text = |field: &str| input.get(field).and_then(Value::as_str).map(str::to_owned);
         let name = || text("name").ok_or_else(|| ParseError::custom(NAME_REQUIRED));
-        let run_id = || text("run_id").ok_or_else(|| ParseError::custom(RUN_ID_REQUIRED));
+        let run = || text("run_id").as_deref().map(canonical_slug::<WorkflowRun>);
+        let run_id = || run().ok_or_else(|| ParseError::custom(RUN_ID_REQUIRED));
         let agent_budget = input
             .get("agent_budget")
             .and_then(Value::as_u64)
@@ -204,9 +206,7 @@ impl Tool for WorkflowTool {
                     agent_budget,
                 })
             }
-            ACTION_STATUS => WorkflowRequest::Status {
-                run_id: text("run_id"),
-            },
+            ACTION_STATUS => WorkflowRequest::Status { run_id: run() },
             ACTION_INSPECT => WorkflowRequest::Inspect { run_id: run_id()? },
             ACTION_HISTORY => WorkflowRequest::History {
                 limit: input
@@ -641,7 +641,8 @@ mod tests {
     use crate::tools::test_support::stub_ctx;
 
     const NAME: &str = "review";
-    const RUN_ID: &str = "run-1";
+    const RUN_ID: &str = "run_quiet-amber-otter";
+    const BARE_RUN_ID: &str = "quiet-amber-otter";
     const DIGEST: &str = "abc123";
     const SCRIPT_PATH: &str = "/project/.caudra/workflows/review.ts";
     const PROJECT_WORKFLOWS_DIR: &str = "/project/.caudra/workflows";
@@ -712,6 +713,7 @@ mod tests {
     #[test_case(json!({"action": "start", "name": NAME}), WorkflowRequest::Start(LaunchRequest { name: NAME.into(), args: json!({}), agent_budget: None }); "start_defaults_to_empty_args")]
     #[test_case(json!({"action": "status"}), WorkflowRequest::Status { run_id: None }; "status_of_every_run")]
     #[test_case(json!({"action": "status", "run_id": RUN_ID}), WorkflowRequest::Status { run_id: Some(RUN_ID.into()) }; "status_of_one_run")]
+    #[test_case(json!({"action": "status", "run_id": BARE_RUN_ID}), WorkflowRequest::Status { run_id: Some(RUN_ID.into()) }; "status_of_a_bare_run")]
     #[test_case(json!({"action": "pause", "run_id": RUN_ID}), WorkflowRequest::Pause { run_id: RUN_ID.into() }; "pause")]
     #[test_case(json!({"action": "resume", "run_id": RUN_ID, "agent_budget": 8}), WorkflowRequest::Resume { run_id: RUN_ID.into(), agent_budget: Some(8) }; "resume")]
     #[test_case(json!({"action": "stop", "run_id": RUN_ID}), WorkflowRequest::Stop { run_id: RUN_ID.into() }; "stop")]

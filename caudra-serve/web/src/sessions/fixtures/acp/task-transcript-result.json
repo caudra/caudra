@@ -8,7 +8,7 @@
         "type": "text",
         "text": "Also cover the error path."
       },
-      "messageId": "CUhBfhm2csHNXtpwnyEjF"
+      "messageId": "msg_01k8zpx2scfn79y451pb1x9sfp"
     },
     {
       "sessionUpdate": "agent_message_chunk",
@@ -16,7 +16,7 @@
         "type": "text",
         "text": "Done."
       },
-      "messageId": "CUhBfhm2csHNXtpwnyEjF"
+      "messageId": "msg_01k8zpx2scfn79y451pb1x9sfp"
     }
   ],
   "nextCursor": null,

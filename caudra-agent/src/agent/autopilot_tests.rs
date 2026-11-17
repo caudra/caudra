@@ -8,7 +8,7 @@ mod autopilot_tests {
     #[cfg(unix)]
     use caudra_providers::tag_safe_literal;
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use futures_lite::future::zip;
     use test_case::test_case;
 
@@ -1307,7 +1307,7 @@ mod autopilot_tests {
             let pending = Arc::new(PendingInput(AtomicBool::new(false)));
             let queued = MockInterruptSource::new(Vec::new());
             let terminal = Arc::new(AtomicBool::new(false));
-            let session = CaudraId::generate();
+            let session = SessionId::generate();
             let during = {
                 let (arrival, pending, queued, terminal) = (
                     arrival.clone(),

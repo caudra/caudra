@@ -25,7 +25,7 @@ use caudra_files::scm::repo::{
     HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash, Upstream,
 };
 use caudra_storage::commit_spool::{CommitSpool, SpoolEvent};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -65,6 +65,7 @@ use crate::routes::NO_REFERRER;
 use crate::sessions::tests::Message as TranscriptMessage;
 use crate::test_server::{RawReply, Reply, TestServer, gunzip, projects_of, self_path};
 
+mod board;
 mod caudra;
 mod conflict;
 mod hunk;
@@ -364,6 +365,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("git/refs"; "refs")]
 #[test_case("git/stashes"; "stashes")]
 #[test_case("git/commit?id=abcd"; "commit_detail")]
+#[test_case("board"; "board")]
 fn endpoints_require_a_credential(suffix: &str) {
     let fixture = Fixture::new();
     let reply = fixture
@@ -2738,7 +2740,7 @@ fn file_svg_frame_opens_once_with_its_styles(_: ()) {
 
 fn origin() -> CommitOriginReply {
     CommitOriginReply {
-        session: CaudraId::from_bytes(ORIGIN_SESSION),
+        session: SessionId::from_bytes(ORIGIN_SESSION),
         title: ORIGIN_TITLE.to_owned(),
         cwd: ORIGIN_CWD.to_owned(),
     }

@@ -5,6 +5,9 @@ import { Input } from "@/components/ui/input"
 import type { ListedSession } from "@/sessions/api"
 import { useApp } from "@/store"
 
+/** Renames the focused session. Inside the title field it does nothing, so a question card never takes it. */
+export const RENAME_KEY = "F2"
+
 export default function RenameSession({
   session,
   close,
@@ -38,6 +41,7 @@ export default function RenameSession({
         disabled={saving}
         onChange={(event) => setTitle(event.target.value)}
         onKeyDown={(event) => {
+          if (event.key === RENAME_KEY) event.preventDefault()
           if (event.key === "Escape") {
             event.preventDefault()
             close()

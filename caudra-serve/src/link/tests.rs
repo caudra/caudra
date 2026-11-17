@@ -24,7 +24,7 @@ use caudra_link::{
     LinkOptions, NodeIdentity, Session,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
@@ -706,11 +706,11 @@ struct Agent {
     open: Vec<OpenSession>,
     stopped: AtomicBool,
     connections: AtomicUsize,
-    marker: Option<CaudraId>,
+    marker: Option<SessionId>,
 }
 
 impl Agent {
-    fn holding(session: CaudraId) -> Arc<Self> {
+    fn holding(session: SessionId) -> Arc<Self> {
         Arc::new(Self {
             open: vec![OpenSession {
                 id: session,
@@ -856,10 +856,10 @@ impl SessionSource for NoSessions {
 
 /// The sessions a node shows its hub, as the test adds them.
 #[derive(Default)]
-struct Showing(Mutex<Vec<(CaudraId, Option<Activity>)>>);
+struct Showing(Mutex<Vec<(SessionId, Option<Activity>)>>);
 
 impl Showing {
-    fn add(&self, session: CaudraId) {
+    fn add(&self, session: SessionId) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -867,7 +867,7 @@ impl Showing {
     }
 
     /// Shows `session` doing `activity` from now on.
-    fn tell(&self, session: CaudraId, activity: Activity) {
+    fn tell(&self, session: SessionId, activity: Activity) {
         let mut shown = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         shown.retain(|(id, _)| *id != session);
         shown.push((session, Some(activity)));
@@ -1329,7 +1329,7 @@ fn revocation_closes_the_nodes_sockets() {
 
 #[test]
 fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
-    let session = CaudraId::generate();
+    let session = SessionId::generate();
     let linked = Linked::start(Agent::holding(session));
     let theirs = |status: &Value| status["session"] == session.to_string();
 
@@ -1353,11 +1353,11 @@ fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
 #[test]
 fn a_remote_nodes_session_is_told_saved_once_its_own_store_saves_it() {
     let session = StoredSession::<StoredMessage, Value, Value>::new(MODEL, CWD);
-    let later = CaudraId::generate();
+    let later = SessionId::generate();
     let showing = Arc::new(Showing::default());
     showing.add(session.id);
     let linked = Linked::start_with(TestNode::showing(Arc::clone(&showing) as _));
-    let of = |id: CaudraId| move |status: &Value| status["session"] == id.to_string();
+    let of = |id: SessionId| move |status: &Value| status["session"] == id.to_string();
     let unsaved = told_status(&linked.rig, of(session.id));
 
     SessionDatabase::open_state(linked.node.projects.storage())
@@ -1378,7 +1378,7 @@ fn a_remote_nodes_session_is_told_saved_once_its_own_store_saves_it() {
 
 #[test]
 fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
-    let session = CaudraId::generate();
+    let session = SessionId::generate();
     let subagents: Vec<PaneSubagent> = ["explore", "review"]
         .into_iter()
         .map(|name| PaneSubagent {
@@ -1798,8 +1798,8 @@ fn when_a_node_was_last_linked_is_saved(stopping: bool) {
 async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() {
     let state = private_dir();
     let hub = link_hub(&state.path().canonicalize().unwrap());
-    let shared = CaudraId::generate();
-    let remote = CaudraId::generate();
+    let shared = SessionId::generate();
+    let remote = SessionId::generate();
     for (node, kind, session) in [
         (SHARING_NODE, NodeKind::Local, shared),
         (REMOTE_NODE, NodeKind::Remote, remote),

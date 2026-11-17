@@ -11,6 +11,7 @@ import { NO_PREFILL, type Prefill } from "@/chat/prefill"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { Ask, ChatSession, Subagent } from "@/chat/types"
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { SESSION_MENU } from "@/lib/menu-labels"
 import * as guideModule from "@/orchestration/guide"
 import { LIST_FEATURE } from "@/orchestration/model"
 import { appRouter } from "@/router"
@@ -31,7 +32,7 @@ const DELEGATING_CALL = "delegate"
 const DELEGATING_TOOL = "task"
 const CHILD_ROW: Subagent = { id: CHILD, label: "Map the callees", state: "working", tokens: null, activity: null, error: null, childSessionId: `${SESSION}/${CHILD}`, parentToolCallId: DELEGATING_CALL }
 const DELEGATING: SessionUpdate = { sessionUpdate: "tool_call", toolCallId: DELEGATING_CALL, title: DELEGATING_TOOL, status: "in_progress", rawInput: {}, _meta: { caudra: { toolName: DELEGATING_TOOL } } }
-const ELSEWHERE = '[data-testid="chat"] header button'
+const ELSEWHERE = `[data-testid="chat"] button[aria-label="${SESSION_MENU}"]`
 const ACTIVITY = '[data-testid="status-activity"]'
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "c1" }, options: [] }
 const RealComposer = composerModule.Composer

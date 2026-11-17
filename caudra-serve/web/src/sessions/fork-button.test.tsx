@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client"
 import { useFork } from "@/sessions/fork-button"
 import { createAppStore, StoreContext } from "@/store"
 
-const MESSAGE_ID = "3fVbFqrMhhuSMhtcqfmUXb"
+const MESSAGE_ID = "msg_0nj8mg2eek5xyz0nrz1k90mb9t"
 const SOURCE_SESSION = "source"
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 

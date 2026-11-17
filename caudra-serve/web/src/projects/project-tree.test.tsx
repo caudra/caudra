@@ -22,7 +22,7 @@ import {
   type Project,
   type Worktree,
 } from "@/projects/api"
-import { ProjectTree } from "@/projects/project-tree"
+import { OPEN_BOARD, ProjectTree } from "@/projects/project-tree"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
 import type { ListedSession } from "@/sessions/api"
@@ -386,14 +386,28 @@ test("removing a worktree asks in a dialog first, and Cancel removes nothing", a
 })
 
 test.each([
-  ["a project", PROJECT_ROW, ["New chat", "New worktree…", "Copy path", "Remove…"]],
-  ["a worktree", `${WORKTREE_ROW} button`, ["New chat", "Copy path", "Remove…"]],
+  ["a project", PROJECT_ROW, ["New chat", "New worktree…", OPEN_BOARD, "Copy path", "Remove…"]],
+  ["a worktree", `${WORKTREE_ROW} button`, ["New chat", OPEN_BOARD, "Copy path", "Remove…"]],
 ])("a right click on %s row lists its commands", async (_, row, labels) => {
   const { container } = await shown([APP])
 
   rightClick(container.querySelector(row)!)
 
   expect([...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)).toEqual(labels)
+})
+
+test.each([
+  ["a project row opens the board of its main checkout", PROJECT_ROW, APP.worktrees![0]!.id],
+  ["a worktree row opens its own board", `${WORKTREE_ROW} button`, APP.worktrees![1]!.id],
+])("%s", async (_, row, worktree) => {
+  const { container, store } = await shown([APP])
+
+  rightClick(container.querySelector(row)!)
+  act(() => menuItem(OPEN_BOARD)!.click())
+
+  const board = tabId({ kind: "board", node: SELF_NODE, worktree })
+  expect(store.getState().center.tabs[board]).toBeDefined()
+  expect(Object.values(store.getState().center.groups).some((group) => group.active === board)).toBe(true)
 })
 
 test("a worktree row's menu asks before removing it, as its button does", async () => {

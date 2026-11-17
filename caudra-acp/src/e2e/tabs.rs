@@ -13,7 +13,7 @@ use caudra_agent::session::control::{ControlReply, ModeModel, SessionCommand};
 use caudra_providers::model::Model;
 use caudra_providers::{Message, expand_message};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, hold_lease_catalog,
 };
@@ -78,7 +78,7 @@ const TAB_TITLE: &str = "Renaming foo in a tab";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
 const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
-type TabAsk = (TabOpen, Sender<Result<CaudraId, NewSessionError>>);
+type TabAsk = (TabOpen, Sender<Result<SessionId, NewSessionError>>);
 
 /// A front end that hands each tab a client asks for to the test.
 fn front_end() -> (TabChannel, Receiver<TabAsk>) {
@@ -150,17 +150,17 @@ fn attach_as(
     ))
 }
 
-fn publish(host: &Host, id: CaudraId) -> Publication {
+fn publish(host: &Host, id: SessionId) -> Publication {
     publish_in(host, id, AgentMode::Build)
 }
 
-fn publish_in(host: &Host, id: CaudraId, mode: AgentMode) -> Publication {
+fn publish_in(host: &Host, id: SessionId, mode: AgentMode) -> Publication {
     smol::block_on(host.host.publisher().publish(id, mode)).unwrap()
 }
 
 /// What every client of `host` knows of `id`: whether the host lists it among its sessions,
 /// whether `client` lists it, and how loading it answers.
-fn known(host: &Host, client: &mut Client, id: CaudraId, cwd: &Path) -> (bool, bool, Value) {
+fn known(host: &Host, client: &mut Client, id: SessionId, cwd: &Path) -> (bool, bool, Value) {
     let hosted = smol::block_on(host.host.sessions())
         .iter()
         .any(|open| open.id == id);
@@ -702,7 +702,7 @@ fn a_stored_session_no_tab_serves_is_as_unknown_as_one_never_stored(method: &str
             .save(&stored, None)
             .unwrap();
 
-        let answers = [stored.id, CaudraId::generate()].map(|id| {
+        let answers = [stored.id, SessionId::generate()].map(|id| {
             let asked = client.request(
                 method,
                 json!({"sessionId": id.to_string(), "cwd": cwd, "mcpServers": []}),

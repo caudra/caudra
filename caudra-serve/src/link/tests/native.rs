@@ -19,7 +19,7 @@ use caudra_link::{
     NodeIdentity, OpenHeader, Session,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{Session as StoredSession, SessionDatabase};
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt, copy};
 use futures_util::FutureExt;
@@ -55,10 +55,10 @@ const SAVED: &str = "saved";
 /// A host that joins every session it is asked for, serving the client by
 /// echoing what it sends, and notes each join.
 #[derive(Default)]
-pub(super) struct Echo(Mutex<Vec<(CaudraId, String)>>);
+pub(super) struct Echo(Mutex<Vec<(SessionId, String)>>);
 
 impl Echo {
-    pub(super) fn joined(&self) -> Vec<(CaudraId, String)> {
+    pub(super) fn joined(&self) -> Vec<(SessionId, String)> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -75,7 +75,7 @@ impl Node for Echo {
         future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
     }
 
-    fn join_native(&self, session: CaudraId, controller: String) -> Option<NativeJoin> {
+    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -91,7 +91,7 @@ impl Node for Echo {
 }
 
 /// The one session the node shows its hub.
-pub(super) struct Shown(pub(super) CaudraId);
+pub(super) struct Shown(pub(super) SessionId);
 
 impl SessionSource for Shown {
     fn sessions(&self) -> Vec<NodeSession> {
@@ -107,7 +107,7 @@ impl SessionSource for Shown {
 /// One session titled by how often the node asked for it, so the node
 /// announces an inventory each time it asks.
 struct Retitled {
-    id: CaudraId,
+    id: SessionId,
     asked: AtomicUsize,
 }
 
@@ -223,7 +223,7 @@ impl NativeLink {
             .expect(NEVER_ANSWERED)
     }
 
-    fn address(&self, session: CaudraId) -> Option<String> {
+    fn address(&self, session: SessionId) -> Option<String> {
         Some(format!("{}/{session}", self.node_key))
     }
 }
@@ -237,7 +237,7 @@ fn refusal(opened: Result<Channel, LinkError>) -> CloseCode {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shown_session_opens_on_the_host_as_its_controller() {
-    let shown = CaudraId::generate();
+    let shown = SessionId::generate();
     let link = NativeLink::start(Arc::new(Shown(shown))).await;
 
     let mut channel = link
@@ -261,7 +261,7 @@ async fn a_guessed_private_id_is_refused_before_the_host_hears_of_it() {
 
     let refused = link
         .open(
-            link.address(CaudraId::generate()),
+            link.address(SessionId::generate()),
             Some(NATIVE_PROTOCOL_VERSION),
         )
         .await;
@@ -274,7 +274,7 @@ async fn a_guessed_private_id_is_refused_before_the_host_hears_of_it() {
 #[test_case(Some(NATIVE_PROTOCOL_VERSION + 1) ; "a_later_one")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mismatched_native_version_is_refused_over_the_link(native_version: Option<u32>) {
-    let shown = CaudraId::generate();
+    let shown = SessionId::generate();
     let link = NativeLink::start(Arc::new(Shown(shown))).await;
 
     let refused = link.open(link.address(shown), native_version).await;

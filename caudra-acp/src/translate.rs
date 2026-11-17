@@ -19,9 +19,10 @@ use caudra_agent::types::{
 };
 use caudra_agent::{DoneReason, History};
 use caudra_providers::{
-    CaudraId, ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message,
-    PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
+    ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message, PDF_MEDIA_TYPE,
+    Role as MsgRole, TokenUsage, add_cost,
 };
+use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_calls::{Provenance, ToolCallRecord};
 use caudra_storage::tool_ledger::ToolOutcome;
@@ -134,6 +135,8 @@ pub struct MessageCursor {
     id: String,
     thoughts: usize,
     thinking: bool,
+    /// Whether the open run of thinking holds any text yet.
+    thought_said: bool,
     /// The model and thinking level the message's request carried, until its
     /// first chunk has said them.
     stamp: Option<Meta>,
@@ -148,6 +151,7 @@ impl MessageCursor {
             id,
             thoughts: 0,
             thinking: false,
+            thought_said: false,
             stamp: None,
         }
     }
@@ -176,11 +180,25 @@ impl MessageCursor {
     pub fn thought(&mut self, text: &str) -> SessionUpdate {
         if !self.thinking {
             self.thinking = true;
+            self.thought_said = false;
             self.thoughts += 1;
         }
+        self.thought_said |= !text.is_empty();
         let id = format!("{}{THOUGHT_ID_INFIX}{}", self.id, self.thoughts - 1);
         let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &id);
         SessionUpdate::AgentThoughtChunk(self.stamp(chunk))
+    }
+
+    /// A stored reasoning block. Live, a block that says anything after
+    /// another reasoning block that said anything streamed behind a boundary,
+    /// so it opens a thought of its own. An empty block streamed nothing and
+    /// splits nothing, but after text or a tool it still opens a run, as
+    /// [`Self::thought`] does.
+    pub(crate) fn thought_block(&mut self, text: &str) -> SessionUpdate {
+        if self.thought_said && !text.is_empty() {
+            self.interrupt();
+        }
+        self.thought(text)
     }
 
     fn stamp(&mut self, chunk: ContentChunk) -> ContentChunk {
@@ -206,7 +224,7 @@ fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
 /// `store` when they carry no bytes. Its PDFs, mentioned ones included,
 /// follow as [`documents_update`] once the agent stores them.
 pub(crate) fn prompt_echo(
-    message_id: CaudraId,
+    message_id: MessageId,
     text: &str,
     images: &[ImageSource],
     store: &MediaStore,
@@ -750,13 +768,13 @@ pub fn retry_notice(attempt: u32, message: String, delay_ms: u64) -> SessionUpda
 /// The id each message of `history` was committed under: the group its
 /// items share, which is also the id its live chunks carried. A history whose
 /// items do not line up with its messages has none.
-fn message_ids(history: &History) -> Option<Vec<CaudraId>> {
+fn message_ids(history: &History) -> Option<Vec<MessageId>> {
     message_spans(history).map(|spans| spans.into_iter().map(|(id, _)| id).collect())
 }
 
 /// Each message of `history` as the id it was committed under and how many
 /// items it holds, which grows as a message gains items.
-pub fn message_spans(history: &History) -> Option<Vec<(CaudraId, usize)>> {
+pub fn message_spans(history: &History) -> Option<Vec<(MessageId, usize)>> {
     let spans: Vec<_> = history
         .active_items()
         .chunk_by(|a, b| a.group_id == b.group_id)
@@ -808,7 +826,7 @@ pub(crate) fn replay_history_indexed(
     for (index, msg) in history.as_slice().iter().enumerate() {
         let id = ids
             .as_ref()
-            .map_or_else(CaudraId::generate, |ids| ids[index])
+            .map_or_else(MessageId::generate, |ids| ids[index])
             .to_string();
         let shown = replay.updates.len();
         match msg.role {
@@ -984,7 +1002,9 @@ impl<'a> Replay<'a> {
         for block in &msg.content {
             match block {
                 MsgBlock::Text { text } => self.updates.push(cursor.text(text)),
-                MsgBlock::Thinking { thinking, .. } => self.updates.push(cursor.thought(thinking)),
+                MsgBlock::Thinking { thinking, .. } => {
+                    self.updates.push(cursor.thought_block(thinking));
+                }
                 MsgBlock::ToolUse {
                     id, name, input, ..
                 } => {
@@ -1052,7 +1072,7 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
@@ -1085,6 +1105,8 @@ mod tests {
     const REPLY_MODEL: &str = "claude-test";
     const REPLY_SPEC: &str = "anthropic/claude-test";
     const REPLY_THINKING: &str = "high";
+    pub(crate) const FIRST_PART: &str = "**First**\n\nOne.";
+    pub(crate) const SECOND_PART: &str = "**Second**\n\nTwo.";
 
     #[test_case("1: mod render\n2: mod segment", "```\n1: mod render\n2: mod segment\n```" ; "plain_text_gets_default_fence")]
     #[test_case("has ```rust\ncode\n``` inside", "````\nhas ```rust\ncode\n``` inside\n````" ; "fence_longer_than_inner_backticks")]
@@ -1235,7 +1257,7 @@ mod tests {
     fn a_prompts_pdf_echoes_and_replays_as_the_web_reads_it() {
         let temp = TempDir::new().unwrap();
         let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
-        let message_id: CaudraId = FIXTURE_MESSAGE_ID.parse().unwrap();
+        let message_id: MessageId = FIXTURE_MESSAGE_ID.parse().unwrap();
         let mut document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
         document.store_in(&store).unwrap();
         let message = Message {
@@ -1907,7 +1929,7 @@ mod tests {
             unstamped,
         ] {
             let parent = items.last().map(|item: &HistoryItem| item.id);
-            items.extend(expand_message_in(&message, parent, CaudraId::generate()));
+            items.extend(expand_message_in(&message, parent, MessageId::generate()));
         }
         let history = History::restored(items).unwrap();
 
@@ -1929,6 +1951,38 @@ mod tests {
         );
     }
 
+    /// Each stored reasoning block that says anything streamed as a thought
+    /// of its own, and an empty one streamed nothing to split on.
+    #[test_case(&[FIRST_PART], &[0] ; "one_block_stays_one_thought")]
+    #[test_case(&[FIRST_PART, SECOND_PART], &[0, 1] ; "two_blocks_are_two_thoughts")]
+    #[test_case(&["", FIRST_PART], &[0, 0] ; "an_empty_block_splits_nothing_before")]
+    #[test_case(&[FIRST_PART, "", SECOND_PART], &[0, 0, 1] ; "an_empty_block_splits_nothing_between")]
+    fn replayed_reasoning_blocks_are_separate_thoughts(blocks: &[&str], runs: &[usize]) {
+        let reply = MessageId::generate();
+        let content = blocks
+            .iter()
+            .map(|text| MsgBlock::thinking((*text).into(), None))
+            .collect();
+        let history = History::restored(expand_message_in(&assistant(content), None, reply));
+
+        let ids: Vec<Value> = replay_history(
+            &ToolRegistry::default(),
+            &history.unwrap(),
+            Path::new(CWD),
+            None,
+            None,
+        )
+        .into_iter()
+        .map(|update| serde_json::to_value(update).unwrap()["messageId"].clone())
+        .collect();
+
+        let expected: Vec<Value> = runs
+            .iter()
+            .map(|run| json!(format!("{reply}{THOUGHT_ID_INFIX}{run}")))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
     #[test_case(DoneReason::EndTurn, StopReason::EndTurn ; "end_turn")]
     #[test_case(DoneReason::Refusal, StopReason::Refusal ; "refusal")]
     #[test_case(DoneReason::Cancelled, StopReason::Cancelled ; "cancelled")]
@@ -1939,8 +1993,8 @@ mod tests {
     /// The ids a replay gives, which must be the ones the stored groups carry.
     #[test]
     fn replayed_chunks_carry_their_stored_message_ids() {
-        let user = CaudraId::generate();
-        let reply = CaudraId::generate();
+        let user = MessageId::generate();
+        let reply = MessageId::generate();
         let mut items = expand_message_in(&Message::user("hello".into()), None, user);
         let parent = items.last().map(|item| item.id);
         items.extend(expand_message_in(

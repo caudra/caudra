@@ -285,7 +285,7 @@ impl Overlay for MessageActions {
 mod tests {
     use super::*;
     use crate::components::producer::Producer;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::ItemId;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use jiff::ToSpan;
     use ratatui::Terminal;
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn selection_preserves_source() {
-        let source = DisplaySource::Reasoning(CaudraId::generate());
+        let source = DisplaySource::Reasoning(ItemId::generate());
         let mut actions = MessageActions::new();
         actions.open(offer(source, false, None), None);
 
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn unrevert_is_only_present_for_pending_revert() {
-        let source = DisplaySource::User(CaudraId::generate());
+        let source = DisplaySource::User(ItemId::generate());
         let mut actions = MessageActions::new();
         actions.open(offer(source, false, None), None);
         assert_eq!(actions.picker.selected_index(), Some(0));
@@ -351,7 +351,7 @@ mod tests {
     fn file_reverts_follow_the_reason(withheld: Option<&str>, offered: bool) {
         let mut actions = MessageActions::new();
         actions.open(
-            offer(DisplaySource::User(CaudraId::generate()), false, withheld),
+            offer(DisplaySource::User(ItemId::generate()), false, withheld),
             None,
         );
         for kind in [
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn opening_without_details_clears_the_last_ones() {
         let mut actions = MessageActions::new();
-        let source = DisplaySource::User(CaudraId::generate());
+        let source = DisplaySource::User(ItemId::generate());
         let line = details_lines(&details(false, true, None), ClockFormat::Hour24, created());
         actions.open(offer(source, false, None), line);
         assert_eq!(

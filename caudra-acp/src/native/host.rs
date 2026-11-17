@@ -39,7 +39,7 @@ use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::background::BackgroundCursor;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
@@ -128,7 +128,7 @@ pub trait HostIntents: Send + Sync {
     /// runtime selected for one of them.
     fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId>;
     /// Starts `plan`'s implementation on `input` in a fresh session the host runs, answering
     /// the session it started.
     fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented>;
@@ -140,7 +140,7 @@ pub trait HostIntents: Send + Sync {
     /// once its lease records it.
     fn set_private(&self, private: bool) -> Resolving<()>;
     /// The sessions the host holds private, which a link never reads of the host's sessions.
-    fn private_sessions(&self) -> Resolving<HashSet<CaudraId>>;
+    fn private_sessions(&self) -> Resolving<HashSet<SessionId>>;
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -1790,6 +1790,7 @@ mod tests {
     use caudra_agent::task_guidance::GuidanceEnd;
 
     use super::*;
+    use caudra_storage::id::{ControllerId, ItemId, MessageId};
     use caudra_storage::permission_state::PermissionLifetime;
 
     use crate::native::backlog::reply_bytes;
@@ -1910,7 +1911,7 @@ mod tests {
             Kind::SetFast => Row::Remote(Op::SetFast { fast: true }),
             Kind::Rewind => Row::Remote(Op::Rewind { message: None }),
             Kind::Revert => Row::Remote(Op::Revert {
-                item_id: CaudraId::generate(),
+                item_id: ItemId::generate(),
                 mode: WireRestoreMode::Both,
             }),
             Kind::Unrevert => Row::Remote(Op::Unrevert),
@@ -2043,7 +2044,7 @@ mod tests {
                 displayed: false,
             }),
             Kind::Compact => Row::Remote(Op::QueueCompact {
-                message_id: CaudraId::generate(),
+                message_id: MessageId::generate(),
             }),
             Kind::Edit => Row::Remote(Op::QueueEdit {
                 id,
@@ -2203,7 +2204,7 @@ mod tests {
             *self.mode.lock().expect("the mode lock holds") = mode;
         }
 
-        fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
+        fn adopt_fork(&self, _: ForkedSession) -> Resolving<SessionId> {
             ready(Err(NO_FORK.into()))
         }
 
@@ -2219,7 +2220,7 @@ mod tests {
             ready(Ok(()))
         }
 
-        fn private_sessions(&self) -> Resolving<HashSet<CaudraId>> {
+        fn private_sessions(&self) -> Resolving<HashSet<SessionId>> {
             ready(Ok(HashSet::new()))
         }
     }
@@ -2273,7 +2274,7 @@ mod tests {
 
     fn controller() -> Controller {
         Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: CONTROLLER_LABEL.into(),
         }
     }
@@ -2780,7 +2781,7 @@ mod tests {
         smol::block_on(async {
             let host = Host::new();
             let queue = SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None));
-            let staying = CaudraId::generate();
+            let staying = ControllerId::generate();
             queue.allow_next_turn(staying, false);
             let (requests, incoming) = flume::unbounded();
             let (outgoing, replies) = flume::unbounded();
@@ -2969,7 +2970,7 @@ mod tests {
     /// A remote restore's reply carries what the runtime that ran it left for the tab to follow.
     #[test]
     fn a_restore_reply_carries_the_report_its_runtime_left() {
-        let head = CaudraId::generate();
+        let head = ItemId::generate();
         let report = || RestoreReport {
             notice: Some(RESTORE_NOTICE.into()),
             files_moved: true,

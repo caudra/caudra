@@ -108,7 +108,7 @@ mod tests {
     use std::fmt;
     use std::sync::Mutex;
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::PermissionMode;
     use caudra_terminal_host::workspaces::{HostLocation, HostPane, Located, Opened};
     use tempfile::TempDir;
@@ -224,7 +224,7 @@ mod tests {
                 Outcome::StartsButFails => {
                     let id = shell_words::split(command_line).unwrap().pop().unwrap();
                     let lease =
-                        SessionLease::acquire(&self.storage, id.parse::<CaudraId>().unwrap())
+                        SessionLease::acquire(&self.storage, id.parse::<SessionId>().unwrap())
                             .unwrap();
                     *self.started.lock().unwrap() = Some(lease);
                     Err(Self::refusal())
@@ -263,7 +263,7 @@ mod tests {
             }
         }
 
-        fn launch(&self, host: &FakeHost) -> (CaudraId, ForkLaunch) {
+        fn launch(&self, host: &FakeHost) -> (SessionId, ForkLaunch) {
             let mut session = AppSession::new(MODEL, CWD);
             session.set_title(TITLE.into());
             session.meta.input_draft = Some(DRAFT.into());
@@ -274,7 +274,7 @@ mod tests {
             (id, launch)
         }
 
-        fn in_use(&self, id: CaudraId) -> bool {
+        fn in_use(&self, id: SessionId) -> bool {
             matches!(
                 SessionLease::acquire(&self.storage, id),
                 Err(SessionError::SessionInUse { .. })
@@ -282,7 +282,7 @@ mod tests {
         }
     }
 
-    fn expected_calls(id: CaudraId) -> Vec<String> {
+    fn expected_calls(id: SessionId) -> Vec<String> {
         vec![
             format!("{:?}", PaneSite::NewTab(Path::new(CWD))),
             format!("{} {:?}", resume_command_line(&id.to_string()), Some(TITLE)),

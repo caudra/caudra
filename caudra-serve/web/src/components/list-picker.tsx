@@ -30,6 +30,7 @@ export function ListPicker({ title, description, label, items, close, back }: {
   const [query, setQuery] = useState("")
   const [selection, setSelection] = useState(0)
   const list = useRef<HTMLDivElement>(null)
+  const filter = useRef<HTMLInputElement>(null)
   const prefix = useId()
   const shown = items.filter((item) => item.label.toLowerCase().includes(query.trim().toLowerCase()))
   const enabled = shown.flatMap((item, index) => (item.disabled ? [] : [index]))
@@ -49,12 +50,25 @@ export function ListPicker({ title, description, label, items, close, back }: {
   }, [selected])
   return (
     <Dialog open onOpenChange={(open) => !open && close()}>
-      <DialogContent className="flex max-h-[85dvh] flex-col sm:max-w-md">
+      <DialogContent className="flex max-h-[85dvh] flex-col sm:max-w-md" onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || (event.target !== filter.current && event.target !== event.currentTarget)) return
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault()
+          step(event.key === "ArrowDown" ? 1 : -1)
+        } else if (event.key === "Enter") {
+          event.preventDefault()
+          choose(shown[selected])
+        } else if (event.key === "Backspace" && query === "" && back) {
+          event.preventDefault()
+          back()
+        }
+      }}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <Input
+          ref={filter}
           autoFocus
           role="combobox"
           aria-expanded
@@ -68,19 +82,6 @@ export function ListPicker({ title, description, label, items, close, back }: {
           autoCorrect="off" autoComplete="off"
           spellCheck={false}
           onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault()
-              step(event.key === "ArrowDown" ? 1 : -1)
-            } else if (event.key === "Enter") {
-              event.preventDefault()
-              choose(shown[selected])
-            } else if (event.key === "Backspace" && query === "" && back) {
-              event.preventDefault()
-              back()
-            }
-          }}
         />
         <div ref={list} id={`${prefix}-list`} role="listbox" aria-label={title} className="min-h-0 flex-1 overflow-auto overscroll-contain">
           {shown.map((item, index) => (

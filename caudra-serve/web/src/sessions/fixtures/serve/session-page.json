@@ -1,10 +1,14 @@
 {
   "sessions": [
     {
-      "id": "CUhBfhm2csHNXtpwnyEjF",
+      "id": "ses_01k8zpx2scfn79y451pb1x9sfp",
       "cwd": "/work/project",
       "title": "Ship the release",
       "name": "rotate the deploy keys before the deploy",
+      "updatedAt": "2026-10-26T07:33:20Z",
+      "model": "test/model",
+      "firstPrompt": "rotate the deploy keys before the deploy",
+      "lastPrompt": "check the keys",
       "pinned": true,
       "pinOrder": 4,
       "archivedAt": null

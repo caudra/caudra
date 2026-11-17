@@ -1,11 +1,14 @@
 import type { AskAnswer } from "@/acp/connection"
-import { answeredText, questionReply } from "@/acp/controls"
+import { answeredText, QUESTION_DEFERRED_REPLY, questionReply } from "@/acp/controls"
 import { answerSummary } from "@/chat/answered"
+import { askDraftKey, freshAskDraft } from "@/chat/question"
 import type { Ask, RequestId } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
-import { deliverFrom, deliverSession, emit, live, without, type Ctx } from "@/chat/machine/ctx"
+import type { PendingAsk } from "@/chat/machine/model"
+import { deliverFrom, deliverSession, emit, live, openAsks, putDraft, without, type Ctx } from "@/chat/machine/ctx"
 import { childOf, deliverOwn } from "@/chat/machine/inbound"
+import { stopRun } from "@/chat/machine/prompts"
 
 export function cancelAnswer(ask: Ask): AskAnswer {
   return ask.kind === "permission"
@@ -25,6 +28,16 @@ function askKey(requestId: RequestId): string {
   return String(requestId)
 }
 
+/** A form put off comes back under a new request with the same draft, so
+ * only another answer, or its withdrawal, ends the draft; and only once no
+ * other open ask shares it. */
+function settleDraft(ctx: Ctx, open: PendingAsk, answer: AskAnswer | null) {
+  if (answer !== null && "reply" in answer && answer.reply === QUESTION_DEFERRED_REPLY) return
+  const key = askDraftKey(open.ask)
+  const shared = openAsks(ctx.m, open.sessionId).some((other) => askDraftKey(other) === key)
+  if (!shared && ctx.m.askDrafts[open.sessionId]?.[key] !== undefined) putDraft(ctx, open.sessionId, key, null)
+}
+
 /** Answers a question waiting on the person, as cancelled when `answer` is
  * null, and tells every session it was settled. */
 export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null) {
@@ -32,6 +45,7 @@ export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null)
   const open = ctx.m.pendingAsks[key]
   if (open === undefined) return
   ctx.m.pendingAsks = without(ctx.m.pendingAsks, key)
+  settleDraft(ctx, open, answer)
   ctx.m.settledAsks = { ...ctx.m.settledAsks, [open.sessionId]: { ...ctx.m.settledAsks[open.sessionId], [key]: true } }
   if (answer !== null && open.ask.kind === "question") ctx.m.answeredHere = { ...ctx.m.answeredHere, [open.ask.nativeId]: true }
   emit(ctx, { type: "AnswerAsk", requestId: open.ask.requestId, answer: answer ?? cancelAnswer(open.ask) })
@@ -52,7 +66,34 @@ function askArrived(ctx: Ctx, msg: Extract<Msg, { type: "AskArrived" }>) {
     return
   }
   ctx.m.pendingAsks = { ...ctx.m.pendingAsks, [key]: { sessionId, ask } }
+  if (ask.kind === "question" && ask.delivery?.kind === "deferred") {
+    const draftKey = askDraftKey(ask)
+    putDraft(ctx, sessionId, draftKey, { ...(ctx.m.askDrafts[sessionId]?.[draftKey] ?? freshAskDraft(ask)), aside: !ask.delivery.docked })
+  }
   deliverFrom(ctx, msg.key, sessionId, { type: "ask", ask })
+}
+
+/** A change to what the person holds on an ask the session shows, over a
+ * fresh draft where none was held. */
+function editedAsk(ctx: Ctx, msg: Extract<Msg, { type: "EditedAsk" }>) {
+  const ask = ctx.m.sessions[msg.sessionId]?.asks.find((each) => askDraftKey(each) === msg.key)
+  if (ask === undefined) return
+  putDraft(ctx, msg.sessionId, msg.key, { ...(ctx.m.askDrafts[msg.sessionId]?.[msg.key] ?? freshAskDraft(ask)), ...msg.change })
+}
+
+/** The note the person wrote on the ask goes to the composer, after what it
+ * holds, once a stop went out: to the child that asked, which the store
+ * stops, or to the session's run. */
+function stoppedFromAsk(ctx: Ctx, msg: Extract<Msg, { type: "StoppedFromAsk" }>) {
+  if (msg.asker === null && !stopRun(ctx, msg.sessionId)) return
+  const open = ctx.m.pendingAsks[askKey(msg.requestId)]
+  if (open === undefined) return
+  const key = askDraftKey(open.ask)
+  const draft = ctx.m.askDrafts[open.sessionId]?.[key]
+  const note = draft?.note.trim() ?? ""
+  if (draft === undefined || note === "") return
+  putDraft(ctx, open.sessionId, key, { ...draft, note: "", noting: false })
+  emit(ctx, { type: "ReturnDraft", sessionId: open.sessionId, draft: { text: note, attachments: [] } })
 }
 
 export function handleAsk(ctx: Ctx, msg: Msg): boolean {
@@ -66,6 +107,12 @@ export function handleAsk(ctx: Ctx, msg: Msg): boolean {
       return true
     case "AnsweredAsk":
       settle(ctx, msg.requestId, msg.answer)
+      return true
+    case "EditedAsk":
+      editedAsk(ctx, msg)
+      return true
+    case "StoppedFromAsk":
+      stoppedFromAsk(ctx, msg)
       return true
     case "RequestRefused": {
       const requestId = scopedRequestId(msg.key, msg.requestId)

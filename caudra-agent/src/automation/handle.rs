@@ -21,7 +21,7 @@ use caudra_automation::snapshot::{
     MAX_RECENT_FIRINGS, OutboxItem,
 };
 use caudra_storage::automation::{AutomationActionEnd, AutomationRelease};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use flume::{RecvError, TrySendError};
 use tracing::{debug, warn};
 
@@ -109,7 +109,7 @@ pub(super) enum Command {
 
 /// What the actor, the handles and the registry share.
 pub(super) struct Shared {
-    pub(super) session_id: CaudraId,
+    pub(super) session_id: SessionId,
     pub(super) commands: flume::Sender<Command>,
     /// Set before the actor drops the commands still waiting when it stops. Nothing answers a
     /// command sent after that, so its sender looks here once it sent.
@@ -143,7 +143,7 @@ pub(super) struct Inbox {
 
 impl Shared {
     pub(super) fn new(
-        session_id: CaudraId,
+        session_id: SessionId,
         commands: flume::Sender<Command>,
         store: AutomationStore,
         outbox: Outbox,
@@ -364,11 +364,11 @@ impl AutomationHandle {
     }
 
     /// The runtime of a session open in this process.
-    pub fn lookup(session_id: CaudraId) -> Option<Self> {
+    pub fn lookup(session_id: SessionId) -> Option<Self> {
         registry::lookup(session_id).map(Self)
     }
 
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.0.session_id
     }
 

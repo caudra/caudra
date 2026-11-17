@@ -1,6 +1,7 @@
 import { SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { Fragment, lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -12,10 +13,19 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
+import { useNow } from "@/hooks/use-now"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
-import { shownOrder, type Section } from "@/sessions/organization"
+import { recentGroups, shownOrder, type Section } from "@/sessions/organization"
 import { picked, selectedLabel, SelectionContext, type Selection } from "@/sessions/selection"
-import { actionFailed, ARCHIVE, PIN_DRAG_TYPE, SESSION_ROW, SessionRow } from "@/sessions/session-row"
+import {
+  actionFailed,
+  ARCHIVE,
+  PIN_DRAG_TYPE,
+  rowHints,
+  RowHintsContext,
+  SESSION_ROW,
+  SessionRow,
+} from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { useApp } from "@/store"
 
@@ -35,6 +45,7 @@ const HEADING =
   "sticky top-0 z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
 const SHELF_KEY = "caudra-sidebar-shelf-"
 const SHELF_CLOSED = "closed"
+const SHELF_OPEN = "open"
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
@@ -177,31 +188,58 @@ function Rows({ items }: { items: ListedSession[] }) {
   )
 }
 
-function SectionHeading({ label, count }: { label: string; count: number }) {
+/** Recent's rows under a heading for each day group they span, when they span more than one. */
+function RecentRows({ items }: { items: ListedSession[] }) {
+  const groups = recentGroups(items, useNow())
+  if (groups.length < 2) return <Rows items={items} />
+  return groups.map((group) => (
+    <Fragment key={group.rows[0]!.id}>
+      <h4 className="px-2 pt-2 pb-0.5 text-xs text-muted-foreground/80" data-testid="recent-divider">
+        {group.group}
+      </h4>
+      <Rows items={group.rows} />
+    </Fragment>
+  ))
+}
+
+function SectionHeading({ label, count }: { label: string; count?: number }) {
   return (
     <>
-      {label} <span className="tabular-nums opacity-70">{count}</span>
+      {label} {count !== undefined && <span className="tabular-nums opacity-70">{count}</span>}
     </>
   )
 }
 
 /** A section that folds to its heading, and stays as the user left it until
- * `holdsOpen`, the open session when one of its rows shows it, changes. */
+ * `holdsOpen`, the open session when one of its rows shows it, changes. A
+ * drop the section takes opens it. A `deferred` one renders its rows only while
+ * open. */
 function Shelf({
   name,
   label,
   count,
-  holdsOpen,
+  holdsOpen = null,
+  defaultOpen = true,
+  deferred = false,
+  onDragOver,
+  onDrop,
   children,
 }: {
   name: Section
   label: string
-  count: number
-  holdsOpen: string | null
+  count?: number
+  holdsOpen?: string | null
+  defaultOpen?: boolean
+  deferred?: boolean
+  onDragOver?: (event: DragEvent<HTMLElement>) => void
+  onDrop?: (event: DragEvent<HTMLElement>) => void
   children: ReactNode
 }) {
   const key = `${SHELF_KEY}${name}`
-  const [open, setOpen] = useState(() => localStorage.getItem(key) !== SHELF_CLOSED)
+  const [open, setOpen] = useState(() => {
+    const stored = localStorage.getItem(key)
+    return stored === null ? defaultOpen : stored === SHELF_OPEN
+  })
   const [held, setHeld] = useState<string | null>(null)
   if (holdsOpen !== held) {
     setHeld(holdsOpen)
@@ -212,19 +250,29 @@ function Shelf({
       open={open}
       aria-label={label}
       data-section={name}
+      onDragOver={onDragOver}
+      onDrop={(event) => {
+        onDrop?.(event)
+        if (event.defaultPrevented) setOpen(true)
+      }}
       onToggle={(event) => {
         const next = event.currentTarget.open
         setOpen(next)
-        if (next) localStorage.removeItem(key)
-        else localStorage.setItem(key, SHELF_CLOSED)
+        if (next === defaultOpen) localStorage.removeItem(key)
+        else localStorage.setItem(key, next ? SHELF_OPEN : SHELF_CLOSED)
       }}
     >
-      <summary className={cn(HEADING, "min-h-8 cursor-default")}>
+      <summary className={cn(HEADING, "min-h-8 cursor-default pointer-coarse:min-h-11")}>
         <SectionHeading label={label} count={count} />
       </summary>
-      {children}
+      {(open || !deferred) && children}
     </details>
   )
+}
+
+/** The open session when `rows` lists it, which holds their section open. */
+function holding(rows: ListedSession[], activeId: string | null): string | null {
+  return rows.some((row) => row.id === activeId) ? activeId : null
 }
 
 const NOTHING: ReadonlySet<string> = new Set()
@@ -235,13 +283,16 @@ const STEPS: Record<string, (at: number, last: number) => number> = {
   End: (_at, last) => last,
 }
 
+/** The rows within `list` that no folded section hides, from the top down. */
+function visibleRows(list: HTMLElement): HTMLElement[] {
+  return [...list.querySelectorAll<HTMLElement>(SESSION_ROW)].filter((row) => row.closest("details:not([open])") === null)
+}
+
 /** Moves the focus between the rows shown, when it is on one of them. */
 function moveFocus(event: KeyboardEvent<HTMLElement>) {
   const step = Object.hasOwn(STEPS, event.key) ? STEPS[event.key] : undefined
   if (step === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-  const rows = [...event.currentTarget.querySelectorAll<HTMLElement>(SESSION_ROW)].filter(
-    (row) => row.closest("details:not([open])") === null
-  )
+  const rows = visibleRows(event.currentTarget)
   const at = rows.findIndex((row) => row === document.activeElement)
   if (at < 0) return
   event.preventDefault()
@@ -255,10 +306,13 @@ function OrganizedSessions() {
   const reorder = useApp((state) => state.reorderPin)
   const archive = useApp((state) => state.archiveSessions)
   const activeId = useApp((state) => state.activeSessionId)
+  const more = useApp((state) => state.nextCursor !== null)
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
+  const list = useRef<HTMLDivElement>(null)
   const shown = shownOrder(organized)
   const chosen = shown.filter((row) => selected.has(row.id))
+  const hints = useApp(useShallow((state) => rowHints(state, shown)))
   const clear = () => {
     anchor.current = null
     setSelected(NOTHING)
@@ -266,101 +320,111 @@ function OrganizedSessions() {
   const selection: Selection = {
     selected,
     pick: (id, range) => {
-      setSelected(picked(selected, shown.map((row) => row.id), id, range ? anchor.current : null))
+      const order = visibleRows(list.current!).map((row) => row.dataset.sessionId!)
+      setSelected(picked(selected, order, id, range ? anchor.current : null))
       if (!range) anchor.current = id
     },
     clear,
   }
+  const showMore = more && (
+    <SidebarMenu>
+      <ShowMore />
+    </SidebarMenu>
+  )
   return (
     <SelectionContext.Provider value={selection}>
-      <div
-        data-testid="sessions"
-        className="space-y-3"
-        onKeyDown={(event) => {
-          if (!event.currentTarget.contains(event.target as Node)) return
-          if (event.key === "Escape") clear()
-          else moveFocus(event)
-        }}
-      >
-        {chosen.length > 0 && (
-          <div
-            role="toolbar"
-            aria-label={SELECTION}
-            className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
-            data-testid="selection"
-          >
-            <span className="flex-1">{selectedLabel(chosen.length)}</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 text-xs"
-              onClick={() => {
-                clear()
-                void archive(chosen).catch(actionFailed)
-              }}
-              data-testid="archive-selected"
+      <RowHintsContext.Provider value={hints}>
+        <div
+          ref={list}
+          data-testid="sessions"
+          className="space-y-3"
+          onKeyDown={(event) => {
+            if (!event.currentTarget.contains(event.target as Node)) return
+            if (event.key === "Escape") clear()
+            else moveFocus(event)
+          }}
+        >
+          {chosen.length > 0 && (
+            <div
+              role="toolbar"
+              aria-label={SELECTION}
+              className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
+              data-testid="selection"
             >
-              {ARCHIVE}
-            </Button>
-            <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
-              {CLEAR}
-            </Button>
-          </div>
-        )}
-        {organized.needs.length > 0 && (
-          <section aria-label={NEEDS_YOU} data-section="needs">
-            <h3 className={HEADING}>
-              <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
-            </h3>
-            <Rows items={organized.needs} />
-          </section>
-        )}
-        {organized.pinned.length > 0 && (
-          <section
-            aria-label={PINNED}
-            data-section="pinned"
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
-            }}
-            onDrop={(event) => {
-              const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-              if (id) {
-                event.preventDefault()
-                void reorder(id, null).catch(actionFailed)
-              }
-            }}
-          >
-            <h3 className={HEADING}>{PINNED}</h3>
-            <Rows items={organized.pinned} />
-          </section>
-        )}
-        {organized.working.length > 0 && (
-          <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={organized.working.some((row) => row.id === activeId) ? activeId : null}>
-            <Rows items={organized.working} />
-          </Shelf>
-        )}
-        {organized.recent.length > 0 && (
-          <section aria-label={RECENT} data-section="recent">
-            <h3 className={HEADING}>{RECENT}</h3>
-            <Rows items={organized.recent} />
-          </section>
-        )}
-      </div>
+              <span className="flex-1">{selectedLabel(chosen.length)}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 text-xs"
+                onClick={() => {
+                  clear()
+                  void archive(chosen).catch(actionFailed)
+                }}
+                data-testid="archive-selected"
+              >
+                {ARCHIVE}
+              </Button>
+              <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
+                {CLEAR}
+              </Button>
+            </div>
+          )}
+          {organized.needs.length > 0 && (
+            <section aria-label={NEEDS_YOU} data-section="needs">
+              <h3 className={HEADING}>
+                <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
+              </h3>
+              <Rows items={organized.needs} />
+            </section>
+          )}
+          {organized.pinned.length > 0 && (
+            <Shelf
+              name="pinned"
+              label={PINNED}
+              count={organized.pinned.length}
+              holdsOpen={holding(organized.pinned, activeId)}
+              onDragOver={(event) => {
+                if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+              }}
+              onDrop={(event) => {
+                const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+                if (id) {
+                  event.preventDefault()
+                  void reorder(id, null).catch(actionFailed)
+                }
+              }}
+            >
+              <Rows items={organized.pinned} />
+            </Shelf>
+          )}
+          {organized.working.length > 0 && (
+            <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
+              <Rows items={organized.working} />
+            </Shelf>
+          )}
+          {organized.recent.length > 0 ? (
+            <Shelf name="recent" label={RECENT} count={organized.recent.length} holdsOpen={holding(organized.recent, activeId)}>
+              <RecentRows items={organized.recent} />
+              {showMore}
+            </Shelf>
+          ) : (
+            showMore
+          )}
+        </div>
+      </RowHintsContext.Provider>
     </SelectionContext.Provider>
   )
 }
 
 function ArchivedSessions() {
-  const [expanded, setExpanded] = useState(false)
   return (
-    <details className="mt-3" onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary className={cn(HEADING, "min-h-8 cursor-default")}>{ARCHIVED}</summary>
-      {expanded && (
+    <div className="mt-3">
+      <Shelf name="archived" label={ARCHIVED} defaultOpen={false} deferred>
         <Suspense fallback={<Note text="Loading archived sessions…" />}>
           <ArchivedRows />
         </Suspense>
-      )}
-    </details>
+      </Shelf>
+    </div>
   )
 }
 
@@ -386,14 +450,7 @@ export function SessionList() {
         ) : listed.length === 0 && !more ? (
           <Note text={NO_SESSIONS} />
         ) : (
-          <>
-            <OrganizedSessions />
-            {more && (
-              <SidebarMenu>
-                <ShowMore />
-              </SidebarMenu>
-            )}
-          </>
+          <OrganizedSessions />
         )}
         {!searching && <ArchivedSessions key={group} />}
       </SidebarGroupContent>

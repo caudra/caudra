@@ -17,7 +17,7 @@ use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::control::Controller;
 use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use caudra_terminal_host::status::BlockKind;
 #[cfg(test)]
 use flume::Receiver;
@@ -90,7 +90,7 @@ impl ConnectionId {
     /// `caudra acp` client is.
     fn unnamed(self) -> Controller {
         Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: format!("{UNNAMED_PREFIX}{self}"),
         }
     }
@@ -1627,7 +1627,7 @@ impl Outbound {
                 "dropped guidance a task ended without reading, whose author detached"
             );
         }
-        let told: Vec<(ConnectionId, Option<CaudraId>)> = keepers()
+        let told: Vec<(ConnectionId, Option<ControllerId>)> = keepers()
             .filter(|(_, member)| {
                 member
                     .task_revisions
@@ -1643,7 +1643,7 @@ impl Outbound {
                 (id, author.then_some(controller))
             })
             .collect();
-        let mut lines: Vec<(Option<CaudraId>, Line)> = Vec::new();
+        let mut lines: Vec<(Option<ControllerId>, Line)> = Vec::new();
         for &(_, to) in &told {
             if lines.iter().any(|(shown, _)| *shown == to) {
                 continue;
@@ -2463,7 +2463,7 @@ mod tests {
         }
     }
 
-    fn withdrawn_to(text: &str, to: Option<CaudraId>) -> WithdrawnGuidance {
+    fn withdrawn_to(text: &str, to: Option<ControllerId>) -> WithdrawnGuidance {
         WithdrawnGuidance {
             id: QueueItemId::new(),
             text: text.into(),

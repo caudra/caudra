@@ -11,7 +11,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use caudra_providers::{CaudraId, HistoryItem};
+use caudra_providers::{HistoryItem, ItemId};
 use caudra_storage::StateDir;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::memory_journal::{EntryMeta, EntryOrigin};
@@ -33,12 +33,12 @@ pub struct MemoryBaseline {
     view: Option<String>,
     /// How many entries the view accounts for.
     through: u64,
-    key: Option<CaudraId>,
+    key: Option<ItemId>,
 }
 
 impl MemoryBaseline {
     /// Takes the store's view as it is now. Reads the disk and the database.
-    pub fn adopt(store: Option<Arc<MemoryStore>>, key: Option<CaudraId>) -> Self {
+    pub fn adopt(store: Option<Arc<MemoryStore>>, key: Option<ItemId>) -> Self {
         let block = store.as_deref().and_then(|store| {
             if let Err(error) = store.reconcile() {
                 warn!(scope = store.scope(), %error, "memory notes not reconciled");
@@ -73,7 +73,7 @@ impl MemoryBaseline {
     /// reminder. Reads the disk and the database.
     pub fn drift(
         &mut self,
-        key: Option<CaudraId>,
+        key: Option<ItemId>,
         session: Option<&str>,
         announced: Option<&str>,
     ) -> Option<String> {
@@ -165,7 +165,7 @@ pub fn open_store(
 
 /// What takes the view again: the compaction summary heading the
 /// conversation. Appends and rewinds within it keep the view.
-pub fn compaction_key(items: &[HistoryItem]) -> Option<CaudraId> {
+pub fn compaction_key(items: &[HistoryItem]) -> Option<ItemId> {
     items
         .first()
         .filter(|item| item.supersedes.is_some())
@@ -247,7 +247,7 @@ mod tests {
         }
     }
 
-    fn compacted() -> Option<CaudraId> {
+    fn compacted() -> Option<ItemId> {
         let mut history = History::new(vec![Message::user(FIRST.into())]);
         let seam = history.item_at_message_boundary(1);
         history.replace_superseding(vec![Message::user(SUMMARY.into())], seam);

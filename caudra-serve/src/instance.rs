@@ -519,7 +519,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, Sender};
 
     use caudra_agent::peers::ReleaseWhen;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::OpenSession;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process::{ProcessError, ProcessGroups, run_apart};
@@ -1090,7 +1090,7 @@ mod tests {
             )
             .unwrap();
 
-        let moved = move_to_server(&state_dir, CaudraId::generate(), ReleaseWhen::Now);
+        let moved = move_to_server(&state_dir, SessionId::generate(), ReleaseWhen::Now);
 
         assert_eq!(moved, Err(TakeOverRefusal::Unknown.to_string()));
         Client::new()
@@ -1104,7 +1104,7 @@ mod tests {
     fn moving_a_session_without_a_server_says_none_runs() {
         let (_temp, state_dir) = state_dir();
 
-        let moved = move_to_server(&state_dir, CaudraId::generate(), ReleaseWhen::Idle);
+        let moved = move_to_server(&state_dir, SessionId::generate(), ReleaseWhen::Idle);
 
         assert_eq!(moved, Err(NOT_SERVING.to_owned()));
     }

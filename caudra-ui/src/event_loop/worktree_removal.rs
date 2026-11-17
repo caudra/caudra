@@ -11,7 +11,7 @@ use caudra_agent::worktree::{
     CLOSING_WITHIN, CloseRequest, RemoveRequest, Request as WorktreeRequest,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, own_sessions, session_holders};
 use flume::{Receiver, TryRecvError};
 use smol::Task;
@@ -27,7 +27,7 @@ pub(super) const REMOVAL_UNDER_WAY: &str =
 /// leave it, asked for from the tab of `requester`.
 pub(super) struct LocalRemoval {
     request: WorktreeRequest,
-    requester: CaudraId,
+    requester: SessionId,
     stage: Stage,
 }
 
@@ -56,11 +56,11 @@ pub(super) enum Progress {
     /// Every other tab left the worktree, so the removal goes on.
     Vacated {
         request: WorktreeRequest,
-        requester: CaudraId,
+        requester: SessionId,
     },
     /// A tab stayed, so nothing is removed, `reason` saying why.
     Kept {
-        requester: CaudraId,
+        requester: SessionId,
         reason: String,
     },
 }
@@ -172,7 +172,7 @@ impl LocalRemoval {
     }
 }
 
-fn kept(requester: CaudraId, label: &str, error: &ControlError) -> Progress {
+fn kept(requester: SessionId, label: &str, error: &ControlError) -> Progress {
     Progress::Kept {
         requester,
         reason: format!("{TAB_STAYED} “{label}”: {error}"),
@@ -187,8 +187,8 @@ pub(super) fn works_in(runtime: &SessionRuntime, root: &Path) -> bool {
 /// Refuses the removal of the checkout at `root` while another process has
 /// a session saved there open, which this one cannot move out.
 pub(super) fn refuse_open_elsewhere(storage: &StateDir, root: &Path) -> Result<(), String> {
-    let own: HashSet<CaudraId> = own_sessions(storage).into_iter().collect();
-    let held: HashSet<CaudraId> = session_holders(storage)
+    let own: HashSet<SessionId> = own_sessions(storage).into_iter().collect();
+    let held: HashSet<SessionId> = session_holders(storage)
         .into_iter()
         .map(|held| held.id)
         .filter(|id| !own.contains(id))
@@ -226,7 +226,7 @@ mod tests {
 
     use caudra_agent::worktree::{Changes, RemoveRequest, Request as WorktreeRequest};
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{SessionDatabase, SessionLease, session_holders};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -328,7 +328,7 @@ mod tests {
     struct LeaseHolder(Child);
 
     impl LeaseHolder {
-        fn spawn(storage: &StateDir, id: CaudraId) -> Self {
+        fn spawn(storage: &StateDir, id: SessionId) -> Self {
             let mut child = Command::new(env::current_exe().unwrap())
                 .args(["--exact", HOLDER_TEST, "--nocapture"])
                 .env(HOLDER_STATE_ENV, storage.path())
@@ -360,7 +360,7 @@ mod tests {
     }
 
     /// A session saved in `cwd` in a state directory of its own.
-    fn saved_in(cwd: &Path) -> (TempDir, StateDir, CaudraId) {
+    fn saved_in(cwd: &Path) -> (TempDir, StateDir, SessionId) {
         let state = TempDir::new().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let mut session = AppSession::new(MODEL, &cwd.to_string_lossy());
@@ -369,7 +369,7 @@ mod tests {
         (state, storage, session.id)
     }
 
-    fn is_held(storage: &StateDir, id: CaudraId) -> bool {
+    fn is_held(storage: &StateDir, id: SessionId) -> bool {
         session_holders(storage).iter().any(|held| held.id == id)
     }
 

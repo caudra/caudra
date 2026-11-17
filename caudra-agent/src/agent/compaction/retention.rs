@@ -702,16 +702,16 @@ mod tests {
     const SHADOW_KEPT_SUMMARY: &str =
         "would have kept 3 of 6 tool results, 1 of them older than the newest 3";
     const KEPT_DETAILS: [&str; RESULT_COUNT] = [
-        "0.02  shell output-00  kept",
-        "0.02  shell output-01  kept",
-        "0.02  shell output-02  dropped",
-        "0.02  shell output-03  dropped",
-        "0.90  shell output-04  kept",
-        "0.02  shell output-05  dropped",
+        "0.02  shell out_output-00  kept",
+        "0.02  shell out_output-01  kept",
+        "0.02  shell out_output-02  dropped",
+        "0.02  shell out_output-03  dropped",
+        "0.90  shell out_output-04  kept",
+        "0.02  shell out_output-05  dropped",
     ];
     const EXCERPT_SUMMARY: &str = "excerpted 1 long result";
     const SHADOW_EXCERPT_SUMMARY: &str = "would have excerpted 1 long result";
-    const EXCERPT_DETAIL_PREFIX: &str = "0.90  shell output-00  excerpted lines ";
+    const EXCERPT_DETAIL_PREFIX: &str = "0.90  shell out_output-00  excerpted lines ";
     const LINE_RANGE_SEPARATOR: char = '-';
     /// After the head line and the filler above it.
     const NEEDLE_LINE: usize = SHORT_MIDDLE_LINES + 2;
@@ -795,7 +795,7 @@ mod tests {
     }
 
     fn output_id(index: usize) -> String {
-        format!("output-{index:02}")
+        format!("out_output-{index:02}")
     }
 
     fn results(retrievable: &[bool]) -> Vec<(String, bool)> {

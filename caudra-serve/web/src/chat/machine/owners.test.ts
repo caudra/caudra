@@ -158,7 +158,7 @@ test("the first status snapshot routes a restored tab to its owner before nodes 
   )
 })
 
-const CHILD = "find-the-callers"
+const CHILD = "tsk_find-the-callers"
 const CHILD_SESSION = `${SESSION}/${CHILD}`
 const FOUND = "Found one caller."
 

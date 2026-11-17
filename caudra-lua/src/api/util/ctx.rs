@@ -10,9 +10,9 @@ use caudra_agent::tools::{
     Deadline, FileReadTracker, LocalTools, ToolAudience, ToolContext, ToolLive,
 };
 use caudra_config::{AgentConfig, ToolOutputLines};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{OutputId, SessionId, SessionRef};
 use caudra_storage::tool_outputs::{
-    TOOL_OUTPUT_CONTROL_RESERVE_BYTES, ToolOutputId, ToolOutputRef, ToolOutputSink, ToolOutputStore,
+    TOOL_OUTPUT_CONTROL_RESERVE_BYTES, ToolOutputRef, ToolOutputSink, ToolOutputStore,
 };
 use mlua::{LuaSerdeExt, MultiValue, UserData, UserDataMethods, Value as LuaValue};
 
@@ -487,7 +487,10 @@ impl LuaCtx {
         (None, Some(self.cap_err(method)))
     }
 
-    fn tool_output_access(&self, method: &str) -> Result<(CaudraId, Arc<ToolOutputStore>), String> {
+    fn tool_output_access(
+        &self,
+        method: &str,
+    ) -> Result<(SessionId, Arc<ToolOutputStore>), String> {
         let Some(agent) = self.agent() else {
             return Err(self.cap_err(method));
         };
@@ -610,7 +613,7 @@ impl UserData for LuaCtx {
                     Ok(access) => access,
                     Err(error) => return Ok(err_pair(error)),
                 };
-                let id = match raw_id.parse::<ToolOutputId>() {
+                let id = match raw_id.parse::<OutputId>() {
                     Ok(id) => id,
                     Err(error) => return Ok(err_pair(format!("invalid tool output ID: {error}"))),
                 };
@@ -665,7 +668,7 @@ impl UserData for LuaCtx {
                     Ok(access) => access,
                     Err(error) => return Ok(err_pair(error)),
                 };
-                let id = match raw_id.parse::<ToolOutputId>() {
+                let id = match raw_id.parse::<OutputId>() {
                     Ok(id) => id,
                     Err(error) => return Ok(err_pair(format!("invalid tool output ID: {error}"))),
                 };
@@ -1032,10 +1035,10 @@ mod tests {
         );
     }
 
-    #[test_case(Some("file_grep"), false, "output-file-grep"; "plugin_caller")]
-    #[test_case(Some("task"), true, "output-task"; "bundled_caller")]
-    #[test_case(Some("shell"), false, "output-shell"; "no_command_inference")]
-    #[test_case(None, false, "output"; "unknown_caller")]
+    #[test_case(Some("file_grep"), false, "out_output-file-grep"; "plugin_caller")]
+    #[test_case(Some("task"), true, "out_output-task"; "bundled_caller")]
+    #[test_case(Some("shell"), false, "out_output-shell"; "no_command_inference")]
+    #[test_case(None, false, "out_output"; "unknown_caller")]
     fn tool_output_sink_uses_caller_label(caller: Option<&str>, bundled: bool, expected_id: &str) {
         let temp = tempfile::tempdir().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());

@@ -19,7 +19,7 @@ use caudra_config::UiConfig;
 use caudra_config::decisions::FeatureMode;
 use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -714,7 +714,7 @@ fn prompt_media_stays_inline_only_for_plain_clients(replay: bool) {
             resume: false,
         };
         let updates =
-            translate::prompt_echo(CaudraId::generate(), &input.message, &input.images, &store);
+            translate::prompt_echo(MessageId::generate(), &input.message, &input.images, &store);
         let (plain, plain_frames) =
             Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES);
         let (rich, rich_frames) =

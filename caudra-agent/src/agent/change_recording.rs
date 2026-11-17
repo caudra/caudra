@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arc_swap::ArcSwapOption;
 use caudra_config::SnapshotsConfig;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ItemId;
 use caudra_storage::sessions::{RecordCoverage, UnrecordedCall};
 use caudra_workspace::{
     RecordHolder, RecordLimits, RecordRequest, RecordScope, RecordTicket, WorkspaceChangeService,
@@ -36,7 +36,7 @@ pub struct RecordClient {
     /// The call in the root conversation that this one ran under.
     pub root_call_id: String,
     /// On the clock history ids use, so "after a message" is `at > id`.
-    pub at: CaudraId,
+    pub at: ItemId,
 }
 
 /// Where a recorder finds the change records of the session directory.
@@ -132,7 +132,7 @@ impl ChangeRecorder {
                 .local_root_tool_use_id
                 .clone()
                 .unwrap_or_else(|| call_id.to_owned()),
-            at: CaudraId::generate(),
+            at: ItemId::generate(),
         };
         let Some(service) = self.service(ctx) else {
             self.report_gap(&ctx.event_tx, client, NO_CHANGE_RECORDS.to_owned());
@@ -260,7 +260,7 @@ pub fn cover_records(session: &mut StoredSession, store: Option<String>) {
 /// revert left behind may be newer than the head and its changes are still on
 /// disk. A copy whose original is unknown counts from when it was made, which
 /// is never earlier than its original.
-fn newest_happened_at(session: &StoredSession) -> Option<CaudraId> {
+fn newest_happened_at(session: &StoredSession) -> Option<ItemId> {
     session
         .messages()
         .iter()
@@ -620,7 +620,7 @@ mod tests {
     use std::time::Duration;
 
     use caudra_config::SnapshotsConfig;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::ItemId;
     use caudra_workspace::{
         RecordLimits, RecordScope, TransportErrorKind, WorkspaceCapability, WorkspaceError,
     };
@@ -828,7 +828,7 @@ mod tests {
             );
             let (mut ctx, _events) = recording_ctx(recorder);
             ctx.local_root_tool_use_id = root_call.map(str::to_owned);
-            let message = CaudraId::generate();
+            let message = ItemId::generate();
 
             let recording = begin(&ctx, CALL, whole_workspace).await.unwrap();
             recording.around(&ctx, async {}).await;

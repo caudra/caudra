@@ -5027,7 +5027,7 @@ mod tests {
             peers::{MAX_HISTORY_PAGE, PeerDecision, PeerDescriptor, PeerHost, PeerSession},
         };
         use caudra_config::InboundPolicy;
-        use caudra_storage::{id::CaudraId, sessions::PermissionMode};
+        use caudra_storage::{id::SessionId, sessions::PermissionMode};
         use crossterm::event::{
             KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
         };
@@ -5052,7 +5052,7 @@ mod tests {
                 PeerHost::start_in(directory.path().to_owned(), Arc::new(AtomicUsize::new(0)))
                     .unwrap();
             let descriptor = PeerDescriptor {
-                session_id: CaudraId::generate(),
+                session_id: SessionId::generate(),
                 name: TITLE.into(),
                 cwd: directory.path().to_owned(),
                 mode: AgentMode::Build,
@@ -5064,7 +5064,7 @@ mod tests {
             let receiver = host.register(descriptor.clone()).unwrap();
             let sender = host
                 .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     ..descriptor
                 })
                 .unwrap();

@@ -1,7 +1,42 @@
 import type { AskedQuestion } from "@/acp/controls"
+import type { Ask } from "@/chat/types"
 
 export const REQUIRED_TEXT = "Answer this question"
 const OPENABLE_PROTOCOLS = new Set(["http:", "https:"])
+
+export type QuestionAsk = Extract<Ask, { kind: "question" }>
+
+/** What the person holds on an ask while it waits, which the chat keeps so it
+ * survives putting the ask off, putting it aside, and drawing it again. */
+export interface AskDraft {
+  /** One per question of a native form; none for any other ask. */
+  answers: QuestionDraft[]
+  /** The note for the agent, sent with the answer or the dismissal. */
+  note: string
+  noting: boolean
+  /** It waits off the seat until the person opens it. */
+  aside: boolean
+}
+
+/** What keys an ask's draft: the call that asked, which a form put off asks
+ * again under a new request, else the request. */
+export function askDraftKey(ask: Ask): string {
+  return ask.kind === "question" && ask.callId !== undefined ? ask.callId : String(ask.requestId)
+}
+
+export function freshAskDraft(ask: Ask): AskDraft {
+  return { answers: ask.kind === "question" ? ask.questions.map(initialDraft) : [], note: "", noting: false, aside: false }
+}
+
+/** The agent's own question takes a note; a server's form or a secret does not. */
+export function takesNote(ask: Ask): boolean {
+  return ask.kind === "question" && ask.source === null && secretQuestion(ask.questions) === null
+}
+
+/** The person put it off, or the agent asked without waiting: nothing waits on it. */
+export function isDeferred(ask: Ask): boolean {
+  return ask.kind === "question" && ask.delivery?.kind === "deferred"
+}
 
 /** What one question of a native form holds while the user fills it: the
  * labels picked and the words typed, which a choice adds as one more label. */

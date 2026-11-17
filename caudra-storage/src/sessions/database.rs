@@ -56,6 +56,23 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Schema 56 changes data, not the table layout.
+#[cfg(test)]
+macro_rules! prefixed_ids_downgrade {
+    () => {
+        "DELETE FROM state WHERE scope = 'global' AND key = 'migration.prefixed_ids.pending';"
+    };
+}
+
+/// Undoes schema 55.
+#[cfg(test)]
+macro_rules! board_downgrade {
+    () => {
+        "DROP TABLE board_card_refs; DROP TABLE board_card_sessions; DROP TABLE board_cards; \
+         DROP TABLE board_lanes; DROP TABLE board_clocks;"
+    };
+}
+
 /// Undoes schema 54.
 #[cfg(test)]
 macro_rules! commit_origins_downgrade {
@@ -72,12 +89,14 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 54, 53 and 52, for the tests here and in the modules below
-/// that start from an older schema.
+/// Undoes schemas 56 to 52, for the tests here and in the modules below that
+/// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            prefixed_ids_downgrade!(),
+            board_downgrade!(),
             commit_origins_downgrade!(),
             tool_call_record_downgrade!(),
             "ALTER TABLE sessions DROP COLUMN archived_at; ALTER TABLE sessions DROP COLUMN pin_order;"
@@ -89,6 +108,8 @@ macro_rules! session_arrangement_downgrade {
 mod fresh_database;
 #[path = "media_payloads.rs"]
 mod media_payloads;
+#[path = "prefixed_ids.rs"]
+mod prefixed_ids;
 #[path = "runtime_pool.rs"]
 mod runtime_pool;
 #[path = "source_code_rename.rs"]
@@ -112,7 +133,7 @@ use crate::automation::{
 };
 use crate::background::{JobOwner, accept_owned_job_event};
 use crate::backups::{database_migration_backup, permission_review_backup};
-use crate::id::CaudraId;
+use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
 use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
@@ -138,7 +159,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 54;
+const SCHEMA_VERSION: i64 = prefixed_ids::VERSION;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -273,7 +294,8 @@ const COLUMN_GAP: &str = "  ";
 const TABLE_INDENT: &str = "  ";
 const MAX_HOLDER_TITLE_BYTES: usize = 60;
 const TITLE_ELLIPSIS: &str = "...";
-const MAX_BASE58_UUID_BYTES: usize = 22;
+/// Bounds the id parser: a prefixed item id is 30 bytes, a legacy one at most 22.
+const MAX_HISTORY_ID_BYTES: usize = 30;
 /// Rich tool output rows at or below this size survive a trim so old
 /// transcripts keep their todo panels and other small structured records.
 const TRIM_KEEP_OUTPUT_BYTES: i64 = 4096;
@@ -1096,6 +1118,16 @@ const MIGRATIONS: &[Migration] = &[
         to: 54,
         sql: crate::commit_origins::TABLE,
     },
+    Migration {
+        from: 54,
+        to: 55,
+        sql: crate::board::TABLES,
+    },
+    Migration {
+        from: 55,
+        to: prefixed_ids::VERSION,
+        sql: "",
+    },
 ];
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
@@ -1397,7 +1429,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1425,7 +1457,8 @@ fn full_schema() -> String {
         crate::script_runs::TABLES,
         crate::script_runs::STORE_COLUMNS,
         crate::script_runs::REPORTS_TABLE,
-        crate::commit_origins::TABLE
+        crate::commit_origins::TABLE,
+        crate::board::TABLES
     )
 }
 
@@ -1500,7 +1533,7 @@ pub struct HistoryReadReport {
 
 #[derive(Debug, Serialize)]
 pub struct HistorySessionReadReport {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub rows: usize,
     pub bytes: usize,
     pub row_cutoff: bool,
@@ -1509,11 +1542,11 @@ pub struct HistorySessionReadReport {
 /// Borrowed, bounded JSON with source identity. The timestamp is the history
 /// UUIDv7 creation time, not an execution time; cwd is the session's current value.
 pub struct HistoryRecord<'a> {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub current_cwd: &'a str,
     pub subagent_id: Option<&'a str>,
     pub ordinal: u64,
-    pub history_id: CaudraId,
+    pub history_id: ItemId,
     pub timestamp_ms: u64,
     pub payload: &'a Value,
 }
@@ -1542,7 +1575,7 @@ pub struct UsageBucket {
 
 #[derive(Debug, Clone)]
 pub struct SessionCursor {
-    session_id: CaudraId,
+    session_id: SessionId,
     write_version: i64,
     lineage: Arc<AtomicI64>,
     saved_epoch: u64,
@@ -1576,7 +1609,7 @@ struct RowDigests {
     auxiliary: Option<RowDigest>,
     /// Kept whole rather than digested: a turn's row is smaller than its
     /// encoding, and only the turn under way changes between saves.
-    turn_totals: HashMap<CaudraId, TurnTotals>,
+    turn_totals: HashMap<MessageId, TurnTotals>,
 }
 
 /// Where a stored session works, and whether that is a remote workspace,
@@ -1589,7 +1622,7 @@ pub struct StoredCwd {
 
 #[derive(Debug)]
 pub struct SessionRecreation {
-    session_id: CaudraId,
+    session_id: SessionId,
     deleted_write_version: i64,
     removed_existing: bool,
     permissions: Option<String>,
@@ -1742,7 +1775,7 @@ struct PreparedHistory {
 /// restart-reconciled so process death cannot accumulate final archives or
 /// consume retention for a rolled-back rewrite.
 struct PreparedArchive {
-    session_id: CaudraId,
+    session_id: SessionId,
     expected_write_version: i64,
     pending_name: String,
     pending_path: PathBuf,
@@ -1781,7 +1814,7 @@ struct RootRow {
 /// returns, so `hold` bounds lock ownership from above rather than proving it.
 pub(crate) struct WriteTiming {
     operation: &'static str,
-    session_id: Option<CaudraId>,
+    session_id: Option<SessionId>,
     prepared: Instant,
     started: Instant,
     acquired: Option<Instant>,
@@ -1809,7 +1842,7 @@ impl WritePhases {
 }
 
 impl WriteTiming {
-    pub(crate) fn start(operation: &'static str, session_id: Option<CaudraId>) -> Self {
+    pub(crate) fn start(operation: &'static str, session_id: Option<SessionId>) -> Self {
         let now = Instant::now();
         Self {
             operation,
@@ -1907,7 +1940,7 @@ pub enum SessionOpenEvent {
 }
 
 pub struct SessionOpenRetry<'a> {
-    id: CaudraId,
+    id: SessionId,
     progress: &'a dyn Fn(SessionOpenEvent),
     cancelled: &'a dyn Fn() -> bool,
     waited: Cell<Duration>,
@@ -1916,7 +1949,7 @@ pub struct SessionOpenRetry<'a> {
 
 impl<'a> SessionOpenRetry<'a> {
     pub fn new(
-        id: CaudraId,
+        id: SessionId,
         progress: &'a dyn Fn(SessionOpenEvent),
         cancelled: &'a dyn Fn() -> bool,
     ) -> Self {
@@ -2243,7 +2276,7 @@ impl SessionDatabase {
         &self,
         retry: &RuntimeRetry<'_>,
         operation: &'static str,
-        session_id: Option<CaudraId>,
+        session_id: Option<SessionId>,
         mut write: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
         self.connection.busy_timeout(Duration::ZERO)?;
@@ -2834,7 +2867,7 @@ impl SessionDatabase {
 
     /// Records that a session was opened without touching `updated_at` or
     /// `write_version`, so list order and in-flight delta saves are unaffected.
-    pub fn mark_opened(&self, id: CaudraId) -> Result<(), SessionError> {
+    pub fn mark_opened(&self, id: SessionId) -> Result<(), SessionError> {
         self.connection.execute(
             "UPDATE sessions SET last_opened_at = unixepoch() WHERE id = ?1",
             params![id.as_bytes().as_slice()],
@@ -2844,7 +2877,7 @@ impl SessionDatabase {
 
     pub fn mark_opened_for_session(
         &self,
-        id: CaudraId,
+        id: SessionId,
         retry: &SessionOpenRetry<'_>,
     ) -> Result<(), SessionError> {
         self.connection.busy_timeout(Duration::ZERO)?;
@@ -2852,13 +2885,13 @@ impl SessionDatabase {
     }
 
     /// `caudra storage pin` and `unpin`: a pin keeps the place it has.
-    pub fn set_pinned(&self, id: CaudraId, pinned: bool) -> Result<(), SessionError> {
+    pub fn set_pinned(&self, id: SessionId, pinned: bool) -> Result<(), SessionError> {
         self.set_pin(id, if pinned { Pin::Pinned } else { Pin::Unpinned })
     }
 
     /// Writes `pinned` and `pin_order` together, so the one is set exactly
     /// while the other is.
-    pub fn set_pin(&self, id: CaudraId, pin: Pin) -> Result<(), SessionError> {
+    pub fn set_pin(&self, id: SessionId, pin: Pin) -> Result<(), SessionError> {
         let id_bytes = id.as_bytes().as_slice();
         let changed = match pin {
             Pin::Unpinned => self.connection.execute(
@@ -2899,7 +2932,7 @@ impl SessionDatabase {
     }
 
     /// Archiving an archived session keeps when it was first archived.
-    pub fn set_archived(&self, id: CaudraId, archived: bool) -> Result<(), SessionError> {
+    pub fn set_archived(&self, id: SessionId, archived: bool) -> Result<(), SessionError> {
         let changed = self.connection.execute(
             "UPDATE sessions SET archived_at = \
              CASE WHEN ?2 THEN coalesce(archived_at, unixepoch()) END WHERE id = ?1",
@@ -2913,7 +2946,7 @@ impl SessionDatabase {
 
     /// Every session pinned or archived. Read whole, since few ever are; any
     /// other session has the default arrangement.
-    pub fn arrangements(&self) -> Result<HashMap<CaudraId, SessionArrangement>, SessionError> {
+    pub fn arrangements(&self) -> Result<HashMap<SessionId, SessionArrangement>, SessionError> {
         let mut statement = self.connection.prepare(
             "SELECT id, pin_order, archived_at FROM sessions \
              WHERE pin_order IS NOT NULL OR archived_at IS NOT NULL",
@@ -3079,7 +3112,7 @@ impl SessionDatabase {
 
     /// What session `id` holds uncompressed, read without loading it: the
     /// figure its next load weighs itself against.
-    pub fn logical_bytes(&self, id: CaudraId) -> Result<usize, SessionError> {
+    pub fn logical_bytes(&self, id: SessionId) -> Result<usize, SessionError> {
         let bytes = self
             .connection
             .query_row(
@@ -3174,7 +3207,7 @@ impl SessionDatabase {
 
     /// Bytes under every external artifact directory of one session. Change
     /// records are shared between sessions, so none of them count.
-    pub fn artifact_bytes(&self, id: CaudraId) -> u64 {
+    pub fn artifact_bytes(&self, id: SessionId) -> u64 {
         let archive = self
             .state_dir
             .path()
@@ -3198,7 +3231,7 @@ impl SessionDatabase {
 
     pub fn checkpoint_job_owner<M: Serialize>(
         &self,
-        session: CaudraId,
+        session: SessionId,
         owner_invocation_id: &str,
         task_id: &str,
         messages: &[M],
@@ -3208,7 +3241,7 @@ impl SessionDatabase {
 
     pub fn checkpoint_job_owner_runtime<M: Serialize>(
         &self,
-        session: CaudraId,
+        session: SessionId,
         owner_invocation_id: &str,
         task_id: &str,
         messages: &[M],
@@ -3225,7 +3258,7 @@ impl SessionDatabase {
 
     fn checkpoint_job_owner_inner<M: Serialize>(
         &self,
-        session: CaudraId,
+        session: SessionId,
         owner_invocation_id: &str,
         task_id: &str,
         messages: &[M],
@@ -3311,7 +3344,7 @@ impl SessionDatabase {
 
     pub fn load_job_owner_checkpoint<M: DeserializeOwned>(
         &self,
-        session: CaudraId,
+        session: SessionId,
         owner_invocation_id: &str,
         task_id: &str,
     ) -> Result<Option<Vec<M>>, SessionError> {
@@ -3706,7 +3739,7 @@ impl SessionDatabase {
         ))
     }
 
-    pub fn load<M, U, T>(&self, id: CaudraId) -> Result<Session<M, U, T>, SessionError>
+    pub fn load<M, U, T>(&self, id: SessionId) -> Result<Session<M, U, T>, SessionError>
     where
         M: DeserializeOwned + Send,
         U: DeserializeOwned + Default + Send,
@@ -3717,7 +3750,7 @@ impl SessionDatabase {
 
     pub fn load_with_cursor<M, U, T>(
         &self,
-        id: CaudraId,
+        id: SessionId,
     ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
     where
         M: DeserializeOwned + Send,
@@ -3736,7 +3769,7 @@ impl SessionDatabase {
     /// this build cannot read is none, as a load leaves it out.
     pub fn tool_output<T: DeserializeOwned>(
         &self,
-        session: CaudraId,
+        session: SessionId,
         tool_id: &str,
     ) -> Result<Option<T>, SessionError> {
         let Some(stored) = self
@@ -3759,7 +3792,7 @@ impl SessionDatabase {
 
     pub fn tool_record(
         &self,
-        session: CaudraId,
+        session: SessionId,
         tool_id: &str,
     ) -> Result<Option<ToolCallRecord>, SessionError> {
         let stored: Option<String> = self
@@ -3778,7 +3811,7 @@ impl SessionDatabase {
 
     pub fn load_with_cursor_for_session<M, U, T>(
         &self,
-        id: CaudraId,
+        id: SessionId,
         retry: &SessionOpenRetry<'_>,
     ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
     where
@@ -3924,8 +3957,8 @@ impl SessionDatabase {
     pub fn relocation_revert_blocker(
         &self,
         cwd: &str,
-        moving: &[CaudraId],
-    ) -> Result<Option<CaudraId>, SessionError> {
+        moving: &[SessionId],
+    ) -> Result<Option<SessionId>, SessionError> {
         relocation_revert_blocker_on(&self.connection, cwd, |id| moving.contains(&id))
     }
 
@@ -3961,7 +3994,7 @@ impl SessionDatabase {
             }
         }
         let local = StoredWorkspaceBinding::local_from_cwd("");
-        let mut sources: HashMap<&str, HashSet<CaudraId>> = HashMap::new();
+        let mut sources: HashMap<&str, HashSet<SessionId>> = HashMap::new();
         for expected in &request.sessions {
             ensure_write_version(&transaction, expected.id, expected.write_version)?;
             let root = root_on(&transaction, expected.id)?;
@@ -4101,8 +4134,8 @@ impl SessionDatabase {
     /// The sessions among `ids` that were saved.
     pub fn saved_among(
         &self,
-        ids: impl IntoIterator<Item = CaudraId>,
-    ) -> Result<HashSet<CaudraId>, SessionError> {
+        ids: impl IntoIterator<Item = SessionId>,
+    ) -> Result<HashSet<SessionId>, SessionError> {
         let mut statement = self
             .connection
             .prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")?;
@@ -4115,7 +4148,7 @@ impl SessionDatabase {
         Ok(saved)
     }
 
-    pub fn latest_id(&self, cwd: &str) -> Result<Option<CaudraId>, SessionError> {
+    pub fn latest_id(&self, cwd: &str) -> Result<Option<SessionId>, SessionError> {
         self.connection
             .query_row(
                 "SELECT id FROM sessions WHERE cwd = ?1 \
@@ -4161,7 +4194,7 @@ impl SessionDatabase {
     pub fn latest_id_for_workspace(
         &self,
         binding: &StoredWorkspaceBinding,
-    ) -> Result<Option<CaudraId>, SessionError> {
+    ) -> Result<Option<SessionId>, SessionError> {
         self.connection
             .query_row(
                 "SELECT id FROM sessions WHERE workspace_source = ?1 \
@@ -4244,7 +4277,7 @@ impl SessionDatabase {
         Ok(hasher.finish())
     }
 
-    pub fn write_version(&self, id: CaudraId) -> Result<Option<i64>, SessionError> {
+    pub fn write_version(&self, id: SessionId) -> Result<Option<i64>, SessionError> {
         Ok(self
             .connection
             .query_row(
@@ -4257,7 +4290,7 @@ impl SessionDatabase {
 
     /// Where a local session works. `None` for a session bound to a remote
     /// workspace, whose cwd is not a path on this machine, or for no session.
-    pub fn local_session_cwd(&self, id: CaudraId) -> Result<Option<String>, SessionError> {
+    pub fn local_session_cwd(&self, id: SessionId) -> Result<Option<String>, SessionError> {
         Ok(self
             .session_cwd(id)?
             .filter(|stored| !stored.remote)
@@ -4266,7 +4299,7 @@ impl SessionDatabase {
 
     /// Where a session works, and whether that is in a remote workspace.
     /// `None` for no session.
-    pub fn session_cwd(&self, id: CaudraId) -> Result<Option<StoredCwd>, SessionError> {
+    pub fn session_cwd(&self, id: SessionId) -> Result<Option<StoredCwd>, SessionError> {
         let local = StoredWorkspaceBinding::local_from_cwd("");
         Ok(self
             .connection
@@ -4285,7 +4318,7 @@ impl SessionDatabase {
 
     pub fn delete(
         &mut self,
-        id: CaudraId,
+        id: SessionId,
         expected_write_version: Option<i64>,
     ) -> Result<SessionRecreation, SessionError> {
         let transaction = self
@@ -4342,7 +4375,7 @@ impl SessionDatabase {
         })
     }
 
-    pub fn tombstone_version(&self, id: CaudraId) -> Result<Option<i64>, SessionError> {
+    pub fn tombstone_version(&self, id: SessionId) -> Result<Option<i64>, SessionError> {
         Ok(self
             .connection
             .query_row(
@@ -4353,7 +4386,7 @@ impl SessionDatabase {
             .optional()?)
     }
 
-    pub fn persisted_session_ids(&self) -> Result<Vec<CaudraId>, SessionError> {
+    pub fn persisted_session_ids(&self) -> Result<Vec<SessionId>, SessionError> {
         let mut statement = self
             .connection
             .prepare("SELECT id FROM sessions ORDER BY id")?;
@@ -4366,7 +4399,7 @@ impl SessionDatabase {
     }
 
     /// Every session with the directory it works in.
-    pub fn session_directories(&self) -> Result<Vec<(CaudraId, String)>, SessionError> {
+    pub fn session_directories(&self) -> Result<Vec<(SessionId, String)>, SessionError> {
         let mut statement = self
             .connection
             .prepare("SELECT id, cwd FROM sessions ORDER BY id")?;
@@ -4394,7 +4427,7 @@ impl SessionDatabase {
 
     pub(crate) fn visit_payload_json(
         &self,
-        id: CaudraId,
+        id: SessionId,
         mut visit: impl FnMut(&str),
     ) -> Result<(), SessionError> {
         // Orphan cleanup treats this as a reference snapshot. Separate
@@ -4480,7 +4513,7 @@ impl SessionDatabase {
         Ok(completed)
     }
 
-    fn cleanup_guard(&self, id: CaudraId, kind: &str) -> Result<CleanupGuard, SessionError> {
+    fn cleanup_guard(&self, id: SessionId, kind: &str) -> Result<CleanupGuard, SessionError> {
         let guard = self
             .connection
             .query_row(
@@ -4508,7 +4541,7 @@ impl SessionDatabase {
     /// Deletes one session's artifact directory for `kind`. The caller holds
     /// the session lease when the session still exists. Returns whether the
     /// job completed.
-    fn run_cleanup_job(&mut self, id: CaudraId, kind: &str) -> Result<bool, SessionError> {
+    fn run_cleanup_job(&mut self, id: SessionId, kind: &str) -> Result<bool, SessionError> {
         // Recreation takes the same artifact lock. It therefore cannot
         // publish a new generation between this guard check and the
         // filesystem deletion, while unrelated SQLite writers stay free.
@@ -4558,7 +4591,7 @@ impl SessionDatabase {
         }
     }
 
-    fn remove_cleanup_job(&self, id: CaudraId, kind: &str) -> Result<(), SessionError> {
+    fn remove_cleanup_job(&self, id: SessionId, kind: &str) -> Result<(), SessionError> {
         self.connection.execute(
             "DELETE FROM cleanup_jobs WHERE session_id = ?1 AND kind = ?2",
             params![id.as_bytes().as_slice(), kind],
@@ -4568,7 +4601,7 @@ impl SessionDatabase {
 
     fn record_cleanup_failure(
         &mut self,
-        id: CaudraId,
+        id: SessionId,
         kind: &str,
         error: &str,
     ) -> Result<(), SessionError> {
@@ -4831,7 +4864,7 @@ impl SessionDatabase {
 
     fn prepare_archive(
         &self,
-        id: CaudraId,
+        id: SessionId,
         new_count: usize,
         expected_write_version: i64,
     ) -> Result<Option<PreparedArchive>, SessionError> {
@@ -4851,7 +4884,7 @@ impl SessionDatabase {
             .expect("create=true returns an archive directory");
         let pending_name = format!(
             ".pending-{expected_write_version}-{}.jsonl",
-            CaudraId::generate()
+            SessionId::generate()
         );
         let pending_path = archive_dir.join(&pending_name);
         let mut file = NamedTempFile::new_in(&archive_dir).map_err(StorageError::from)?;
@@ -4900,7 +4933,8 @@ impl SessionDatabase {
             let mut rows = statement.query([])?;
             let mut registered = HashSet::new();
             while let Some(row) = rows.next()? {
-                registered.insert((id_from_row(row, 0)?, row.get::<_, String>(1)?));
+                let session: SessionId = id_from_row(row, 0)?;
+                registered.insert((session, row.get::<_, String>(1)?));
             }
             registered
         };
@@ -4950,7 +4984,7 @@ impl SessionDatabase {
 
     fn finalize_registered_archive(
         &mut self,
-        id: CaudraId,
+        id: SessionId,
         pending_name: &str,
     ) -> Result<(), SessionError> {
         let _artifact_lock = lock_session_artifacts(&self.state_dir)?;
@@ -5031,15 +5065,12 @@ impl Drop for PreparedArchive {
     }
 }
 
-fn history_record_identity(payload: &Value) -> Option<(CaudraId, u64)> {
+fn history_record_identity(payload: &Value) -> Option<(ItemId, u64)> {
     let text = payload.get("id")?.as_str()?;
-    if text.len() > MAX_BASE58_UUID_BYTES {
+    if text.len() > MAX_HISTORY_ID_BYTES {
         return None;
     }
-    let id = text.parse::<CaudraId>().ok()?;
-    if id.to_string() != text {
-        return None;
-    }
+    let id = text.parse::<ItemId>().ok()?;
     Some((id, id.created_ms()?))
 }
 
@@ -5278,7 +5309,7 @@ fn session_location_from_row(row: &rusqlite::Row<'_>) -> Result<SessionLocation,
 
 fn load_on<M, U, T>(
     connection: &Connection,
-    id: CaudraId,
+    id: SessionId,
     limit: usize,
 ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
 where
@@ -5448,7 +5479,7 @@ where
     Ok((session, cursor))
 }
 
-fn root_on(connection: &Connection, id: CaudraId) -> Result<RootRow, SessionError> {
+fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionError> {
     connection
         .query_row(
             "SELECT format_version, title, cwd, model, created_at, updated_at, \
@@ -5549,7 +5580,7 @@ fn root_on(connection: &Connection, id: CaudraId) -> Result<RootRow, SessionErro
 }
 
 impl SessionCursor {
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.session_id
     }
 
@@ -5665,13 +5696,13 @@ impl RowDigests {
     fn changed_turns<'a>(
         &'a self,
         saved: &'a RowDigests,
-    ) -> impl Iterator<Item = (&'a CaudraId, &'a TurnTotals)> {
+    ) -> impl Iterator<Item = (&'a MessageId, &'a TurnTotals)> {
         self.turn_totals
             .iter()
             .filter(|(prompt, totals)| saved.turn_totals.get(*prompt) != Some(*totals))
     }
 
-    fn dropped_turns<'a>(&'a self, saved: &'a RowDigests) -> impl Iterator<Item = &'a CaudraId> {
+    fn dropped_turns<'a>(&'a self, saved: &'a RowDigests) -> impl Iterator<Item = &'a MessageId> {
         saved
             .turn_totals
             .keys()
@@ -5730,7 +5761,7 @@ impl SerializedRoot {
     fn fence_permissions(
         &mut self,
         connection: &Connection,
-        id: CaudraId,
+        id: SessionId,
     ) -> Result<(), SessionError> {
         let stored: Option<Option<String>> = connection
             .query_row(
@@ -6063,7 +6094,8 @@ fn open_writable_connection(
             supported: SCHEMA_VERSION,
         });
     }
-    let cutover = version > 0 && version < SCHEMA_VERSION;
+    let cutover = (version > 0 && version < SCHEMA_VERSION)
+        || (version == SCHEMA_VERSION && prefixed_ids::pending(&connection)?);
     if cutover {
         migration_lock
             .try_lock()
@@ -6101,6 +6133,7 @@ fn open_writable_connection(
         initialize(&mut connection, state_dir, None)?;
     }
     if cutover {
+        prefixed_ids::finish_files(&connection, state_dir)?;
         migration_lock.lock_shared().map_err(StorageError::from)?;
     }
     retry.run(|| configure(&connection))?;
@@ -6218,7 +6251,7 @@ fn archive_root(state_dir: &StateDir, create: bool) -> Result<Option<PathBuf>, S
 
 fn archive_directory(
     state_dir: &StateDir,
-    id: CaudraId,
+    id: SessionId,
     create: bool,
 ) -> Result<Option<PathBuf>, SessionError> {
     let Some(mut path) = archive_root(state_dir, create)? else {
@@ -6488,7 +6521,7 @@ pub fn describe_open_sessions(state_dir: &StateDir) -> String {
 
 /// The title of every session in the persistent database of `state_dir`,
 /// read-only and best effort, for naming the sessions that hold a lock.
-pub fn persistent_session_titles(state_dir: &StateDir) -> HashMap<CaudraId, String> {
+pub fn persistent_session_titles(state_dir: &StateDir) -> HashMap<SessionId, String> {
     session_names(&state_dir.persistent_path().join(SESSIONS_DB_FILE))
         .into_iter()
         .map(|(id, names)| (id, names.title))
@@ -6503,7 +6536,7 @@ struct SessionNames {
 /// Reads names straight from the old schema. Every version of `sessions` has
 /// carried `id`, `title` and `cwd`, so this works without the migration that is
 /// being blocked, and a failure to read simply leaves the ids unadorned.
-fn session_names(path: &Path) -> HashMap<CaudraId, SessionNames> {
+fn session_names(path: &Path) -> HashMap<SessionId, SessionNames> {
     let Ok(connection) = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -6715,6 +6748,9 @@ fn migrate_to_current(
         }
         if step.to == media_payloads::MEDIA_SCHEMA {
             media_payloads::store_inline_images(&transaction, state_dir)?;
+        }
+        if step.to == prefixed_ids::VERSION {
+            prefixed_ids::rewrite_stored(&transaction)?;
         }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
@@ -7329,7 +7365,7 @@ fn update_root<M, U, T>(
 
 fn ensure_write_version(
     connection: &Connection,
-    id: CaudraId,
+    id: SessionId,
     expected: i64,
 ) -> Result<(), SessionError> {
     let actual = connection
@@ -7436,7 +7472,7 @@ fn update_root_values<M, U, T>(
 
 fn enqueue_cleanup_jobs(
     transaction: &Transaction<'_>,
-    id: CaudraId,
+    id: SessionId,
     kinds: &[&str],
 ) -> Result<(), SessionError> {
     for kind in kinds {
@@ -7543,7 +7579,7 @@ fn deleted_bytes(
     Ok(bytes)
 }
 
-fn clear_children(transaction: &Transaction<'_>, id: CaudraId) -> Result<(), SessionError> {
+fn clear_children(transaction: &Transaction<'_>, id: SessionId) -> Result<(), SessionError> {
     for table in [
         "main_history_items",
         "tool_outputs",
@@ -7569,8 +7605,8 @@ fn clear_children(transaction: &Transaction<'_>, id: CaudraId) -> Result<(), Ses
 fn relocation_revert_blocker_on(
     connection: &Connection,
     cwd: &str,
-    is_moving: impl Fn(CaudraId) -> bool,
-) -> Result<Option<CaudraId>, SessionError> {
+    is_moving: impl Fn(SessionId) -> bool,
+) -> Result<Option<SessionId>, SessionError> {
     let local = StoredWorkspaceBinding::local_from_cwd("");
     let mut statement = connection.prepare(
         "SELECT id, json_extract(metadata, '$.pending_revert.file_status') IS NOT NULL \
@@ -7587,7 +7623,7 @@ fn relocation_revert_blocker_on(
     Ok(None)
 }
 
-fn is_tombstoned(transaction: &Transaction<'_>, id: CaudraId) -> Result<bool, SessionError> {
+fn is_tombstoned(transaction: &Transaction<'_>, id: SessionId) -> Result<bool, SessionError> {
     Ok(transaction
         .query_row(
             "SELECT 1 FROM session_tombstones WHERE session_id = ?1",
@@ -7600,7 +7636,7 @@ fn is_tombstoned(transaction: &Transaction<'_>, id: CaudraId) -> Result<bool, Se
 
 fn deleted_version(
     transaction: &Transaction<'_>,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<Option<i64>, SessionError> {
     Ok(transaction
         .query_row(
@@ -7640,8 +7676,8 @@ fn insert_children<M, U, T>(
 
 fn upsert_turn_totals<'a>(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
-    turns: impl IntoIterator<Item = (&'a CaudraId, &'a TurnTotals)>,
+    session_id: SessionId,
+    turns: impl IntoIterator<Item = (&'a MessageId, &'a TurnTotals)>,
 ) -> Result<(), SessionError> {
     let mut statement = transaction.prepare_cached(
         "INSERT INTO turn_totals (\
@@ -7683,8 +7719,8 @@ fn upsert_turn_totals<'a>(
 
 fn delete_turn_totals<'a>(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
-    prompts: impl IntoIterator<Item = &'a CaudraId>,
+    session_id: SessionId,
+    prompts: impl IntoIterator<Item = &'a MessageId>,
 ) -> Result<(), SessionError> {
     let mut statement = transaction
         .prepare_cached("DELETE FROM turn_totals WHERE session_id = ?1 AND prompt_id = ?2")?;
@@ -7699,8 +7735,8 @@ fn delete_turn_totals<'a>(
 
 fn query_turn_totals(
     connection: &Connection,
-    id: CaudraId,
-) -> Result<HashMap<CaudraId, TurnTotals>, SessionError> {
+    id: SessionId,
+) -> Result<HashMap<MessageId, TurnTotals>, SessionError> {
     let mut statement = connection.prepare(
         "SELECT prompt_id, input_tokens, output_tokens, cache_creation_input_tokens, \
          cache_read_input_tokens, cost_usd, model, provider, duration_ms \
@@ -7733,7 +7769,7 @@ fn query_turn_totals(
 
 fn insert_history(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
+    session_id: SessionId,
     ordinal: usize,
     history: &PreparedHistory,
 ) -> Result<(), SessionError> {
@@ -7788,7 +7824,7 @@ fn insert_tool_output<M, U, T>(
 
 fn upsert_streams<'a>(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
+    session_id: SessionId,
     streams: impl IntoIterator<Item = &'a String>,
     task_specs: &HashMap<String, String>,
 ) -> Result<(), SessionError> {
@@ -7807,7 +7843,7 @@ fn upsert_streams<'a>(
 
 fn insert_subagent_history(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
+    session_id: SessionId,
     subagent_id: &str,
     ordinal: usize,
     payload: &PreparedPayload,
@@ -7894,7 +7930,7 @@ fn replace_auxiliary<M, U, T>(
 fn query_json_rows<T: DeserializeOwned + Send>(
     connection: &Connection,
     sql: &str,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<Vec<T>, SessionError> {
     let mut statement = connection.prepare(sql)?;
     let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
@@ -7917,7 +7953,7 @@ struct StoredToolOutputs<T> {
 /// keeps its model-facing result in history, which is what is shown.
 fn query_tool_outputs<T: DeserializeOwned + Send>(
     connection: &Connection,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<StoredToolOutputs<T>, SessionError> {
     let mut statement = connection.prepare(
         "SELECT tool_id, payload, record FROM tool_outputs WHERE session_id = ?1 \
@@ -7966,7 +8002,7 @@ fn query_tool_outputs<T: DeserializeOwned + Send>(
 /// small subagents paid serial cost for nearly all of its rows.
 fn query_subagent_histories<T: DeserializeOwned + Send>(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<HashMap<String, Vec<T>>, SessionError> {
     let mut statement = connection.prepare(
         "SELECT subagent_id, payload FROM subagent_history_items \
@@ -7989,7 +8025,7 @@ fn query_subagent_histories<T: DeserializeOwned + Send>(
 
 fn query_subagents(
     connection: &Connection,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<Vec<StoredSubagent>, SessionError> {
     let mut statement = connection.prepare(
         "SELECT tool_use_id, parent_tool_use_id, root_tool_use_id, name, model, outcome,\
@@ -8028,7 +8064,7 @@ fn query_subagents(
 fn replace_usage(
     transaction: &Transaction<'_>,
     table: &UsageTable,
-    id: CaudraId,
+    id: SessionId,
     usage: &HashMap<String, StoredTokenUsage>,
 ) -> Result<(), SessionError> {
     let UsageTable { name, key, fields } = table;
@@ -8065,7 +8101,7 @@ fn replace_usage(
 fn query_usage(
     connection: &Connection,
     table: &UsageTable,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<HashMap<String, StoredTokenUsage>, SessionError> {
     let UsageTable { name, key, fields } = table;
     let [input, output, cache_creation, cache_read] = fields;
@@ -8168,7 +8204,7 @@ pub(crate) fn merge_tool_bucket(
 
 fn query_tool_usage(
     connection: &Connection,
-    id: CaudraId,
+    id: SessionId,
 ) -> Result<Vec<StoredToolUsage>, SessionError> {
     let mut statement = connection.prepare(
         "SELECT tool, source, outcome, calls, duration_ms, tokens, latency \
@@ -8196,19 +8232,22 @@ fn query_tool_usage(
     Ok(values)
 }
 
-pub(crate) fn id_from_row(row: &rusqlite::Row<'_>, index: usize) -> Result<CaudraId, SessionError> {
+pub(crate) fn id_from_row<K: IdKind>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> Result<Id<K>, SessionError> {
     let bytes: Vec<u8> = row.get(index)?;
-    id_from_bytes(&bytes, "session id")
+    id_from_bytes(&bytes, "id")
 }
 
-fn id_from_bytes(bytes: &[u8], field: &'static str) -> Result<CaudraId, SessionError> {
+fn id_from_bytes<K: IdKind>(bytes: &[u8], field: &'static str) -> Result<Id<K>, SessionError> {
     let bytes: [u8; 16] = bytes
         .try_into()
         .map_err(|_| SessionError::CorruptDatabaseValue {
             field,
             reason: format!("expected 16 bytes, found {}", bytes.len()),
         })?;
-    Ok(CaudraId::from_bytes(bytes))
+    Ok(Id::from_bytes(bytes))
 }
 
 pub(crate) fn to_i64(value: impl TryInto<i64>, field: &'static str) -> Result<i64, SessionError> {
@@ -8333,7 +8372,7 @@ mod tests {
     use crate::autopilot::{DECISIONS_TABLE_V24, StoredAutopilotDecision};
     use crate::background::{JobPayload, ShellJobMetadata, TaskEvent, TaskRecord};
     use crate::backups::BACKUPS_DIR;
-    use crate::id::{UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
+    use crate::id::{Item, RuleId, UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
     use crate::permission_state::StructuredPermissionEffect;
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
@@ -8465,7 +8504,7 @@ mod tests {
     const RELOCATION_DRAFT: &str = "draft with /project/reference";
     const RELOCATION_PLAN: &str = "/project/plan.md";
     const RELOCATION_FAILURE: &str = "injected relocation failure";
-    const RELOCATION_RUN: &str = "relocation-run";
+    const RELOCATION_RUN: &str = "run_relocation-run";
     const RELOCATION_STORE: &str = "source-workspace-key";
     const RELOCATION_FIRING: &str = "relocation-firing";
     const RELOCATION_PROJECT_AUTOMATION: &str = "project-automation";
@@ -8494,10 +8533,15 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const COMMIT_ORIGINS_DOWNGRADE: &str = commit_origins_downgrade!();
+    const BOARD_DOWNGRADE: &str = board_downgrade!();
+    const BOARD_PREVIOUS_SCHEMA: i64 = 54;
+    const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(board_downgrade!(), commit_origins_downgrade!());
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
-    const TOOL_CALL_RECORD_DOWNGRADE: &str =
-        concat!(commit_origins_downgrade!(), tool_call_record_downgrade!());
+    const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        board_downgrade!(),
+        commit_origins_downgrade!(),
+        tool_call_record_downgrade!()
+    );
     const TOOL_CALL_RECORD_PREVIOUS_SCHEMA: i64 = 52;
     const RECORDED_CALL: &str = "recorded-call";
     const TURN_MODEL: &str = "turn-model";
@@ -8523,7 +8567,7 @@ mod tests {
     const RHAI_RUNS_PREVIOUS_SCHEMA: i64 = 48;
     const RHAI_LANGUAGE_VERSION: u32 = 1;
     const SCRIPT_LANGUAGE_VERSION: u32 = 2;
-    const MIGRATED_RUN: &str = "run-before-49";
+    const MIGRATED_RUN: &str = "run_run-before-49";
     const MIGRATED_LOG: &str = "logged before 49";
     const WORKFLOW_CHILD_TABLES: [&str; 3] =
         ["workflow_calls", "workflow_run_events", "workflow_receipts"];
@@ -8543,7 +8587,7 @@ mod tests {
     const RHAI_AUTOMATIONS_DROPPED: &str = "schema 50 must drop every Rhai-era automation row";
     const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
     const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
-    const RUNNING_SCRIPT_RUN: &str = "running-before-48";
+    const RUNNING_SCRIPT_RUN: &str = "run_running-before-48";
     const SCRIPT_RUN_START: &str = r#"{"seed":1}"#;
     macro_rules! script_runs_downgrade {
         () => {
@@ -8826,12 +8870,12 @@ CREATE TABLE usage_ledger (
     const WORKFLOW_CALL_REQUEST: &str = r#"{"question":"évaluer"}"#;
     const WORKFLOW_CALL_RESULT: &str = r#"{"answer":true}"#;
     const WORKFLOW_CALL_ERROR: &str = "retained error";
-    const WORKFLOW_CALL_TASK: &str = "retained-task";
+    const WORKFLOW_CALL_TASK: &str = "tsk_retained-task";
     const INVALID_CALL_KIND: &str = "unknown_call_kind";
     const DECISION_CALL_KEY: i64 = 4;
     const MISSING_WORKFLOW_RUN: &str = "missing-workflow-run";
     const SHELL_INVOCATION: &str = "shell-invocation";
-    const SHELL_TASK: &str = "shell-task";
+    const SHELL_TASK: &str = "tsk_shell-task";
     const SHELL_EVENT: &str = "shell-event";
     const INVALID_SHELL_EVENT: &str = "invalid-shell-event";
     const SHELL_COMMAND: &str = "printf checkpoint";
@@ -8910,7 +8954,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn session_open_retry_recovers_typed_busy(code: c_int) {
         let events = RefCell::new(Vec::new());
         let progress = |event| events.borrow_mut().push(event);
-        let retry = SessionOpenRetry::new(CaudraId::generate(), &progress, &|| false);
+        let retry = SessionOpenRetry::new(SessionId::generate(), &progress, &|| false);
         let started = Instant::now();
         let clock = Cell::new(started);
         let recovery = started + RUNTIME_CONTENTION_BUDGET / 2;
@@ -8948,7 +8992,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(ffi::SQLITE_READONLY; "read_only")]
     #[test_case(ffi::SQLITE_CONSTRAINT; "constraint")]
     fn session_open_retry_rejects_permanent_errors(code: c_int) {
-        let retry = SessionOpenRetry::new(CaudraId::generate(), &|_| unreachable!(), &|| false);
+        let retry = SessionOpenRetry::new(SessionId::generate(), &|_| unreachable!(), &|| false);
         let attempts = Cell::new(0);
         let result: Result<(), _> = retry.run_with_clock(
             SESSION_OPEN_READ,
@@ -8969,7 +9013,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn session_open_retry_budget_is_cumulative_and_excludes_loading() {
         let events = RefCell::new(Vec::new());
         let progress = |event| events.borrow_mut().push(event);
-        let retry = SessionOpenRetry::new(CaudraId::generate(), &progress, &|| false);
+        let retry = SessionOpenRetry::new(SessionId::generate(), &progress, &|| false);
         let clock = Cell::new(Instant::now());
         let recovery = clock.get() + RUNTIME_CONTENTION_BUDGET / 2;
         retry
@@ -9028,7 +9072,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let cancelled = Cell::new(initially_cancelled);
         let is_cancelled = || cancelled.get();
         let progress = |_| cancelled.set(true);
-        let retry = SessionOpenRetry::new(CaudraId::generate(), &progress, &is_cancelled);
+        let retry = SessionOpenRetry::new(SessionId::generate(), &progress, &is_cancelled);
         let attempts = Cell::new(0);
         let result: Result<(), _> = retry.run_with_clock(
             SESSION_OPEN_MARK,
@@ -9169,7 +9213,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             },
             ffi::SQLITE_OK
         );
-        let retry = SessionOpenRetry::new(CaudraId::generate(), &|_| unreachable!(), &|| false);
+        let retry = SessionOpenRetry::new(SessionId::generate(), &|_| unreachable!(), &|| false);
         let result: Result<(), _> =
             database.session_read_transaction(&retry, |_| Err(sqlite_failure(ffi::SQLITE_BUSY)));
         assert!(matches!(
@@ -9228,7 +9272,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .pragma_update(None, "user_version", OWNER_CHECKPOINT_PREVIOUS_SCHEMA)
             .unwrap();
-        let retry = SessionOpenRetry::new(CaudraId::generate(), &|_| unreachable!(), &|| false);
+        let retry = SessionOpenRetry::new(SessionId::generate(), &|_| unreachable!(), &|| false);
         assert!(matches!(
             SessionDatabase::open_for_session(&state, &retry),
             Err(SessionError::MigrationBlocked { .. })
@@ -9909,7 +9953,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             Some(&self.0)
         }
 
-        fn turn(&self) -> Option<CaudraId> {
+        fn turn(&self) -> Option<MessageId> {
             self.0.parse().ok()
         }
     }
@@ -10309,7 +10353,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
         root.save(&session, Some(&cursor)).unwrap();
         let mut fork = session.clone();
-        fork.id = CaudraId::generate();
+        fork.id = SessionId::generate();
         fork.set_persisted_write_version(None);
         root.save(&fork, None).unwrap();
         drop(child);
@@ -10559,7 +10603,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     ) -> (RawPermissionSnapshot, RawPermissionSnapshot) {
         let record = |lifetime: &str| {
             json!({
-                "id": CaudraId::generate().to_string(), "created_at": 1,
+                "id": RuleId::generate().to_string(), "created_at": 1,
                 "review": {"input_summary": OLD_REVIEW}, "unknown_record_field": [1, 2],
                 "rule": {"subject": {"kind": "native", "owner": "workcell", "contract": "file.read.v1"},
                     "executor": "native", "resources": [], "arguments": {"constraint": "unconstrained"},
@@ -10710,7 +10754,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(report.truncated || report.oversized_rows > 0);
     }
 
-    #[test_case("valid", true; "canonical_base58_uuidv7")]
+    #[test_case("valid", true; "prefixed_uuidv7")]
+    #[test_case("legacy", true; "legacy_base58_uuidv7")]
     #[test_case("version", false; "wrong_uuid_version")]
     #[test_case("variant", false; "wrong_uuid_variant")]
     #[test_case("zero_time", false; "zero_creation_timestamp")]
@@ -10723,11 +10768,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "zero_time" => bytes[..UUID_VERSION_BYTE].fill(0),
             _ => {}
         }
-        let id = CaudraId::from_bytes(bytes);
-        let text = if case == "oversized" {
-            "x".repeat(MAX_BASE58_UUID_BYTES + 1)
-        } else {
-            id.to_string()
+        let id = ItemId::from_bytes(bytes);
+        let text = match case {
+            "oversized" => "x".repeat(MAX_HISTORY_ID_BYTES + 1),
+            "legacy" => id.legacy_base58(),
+            _ => id.to_string(),
         };
         let identity = history_record_identity(&json!({"id": text}));
         assert_eq!(identity.is_some(), valid);
@@ -10757,7 +10802,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         session.push_message(TestMessage(ARTIFACT_NAME.into()));
         session.push_message(TestMessage(ARTIFACT_NAME.into()));
         database.save(&session, None).unwrap();
-        let id = CaudraId::from_bytes(HISTORY_UUID.to_be_bytes());
+        let id = ItemId::from_bytes(HISTORY_UUID.to_be_bytes());
         let payload = json!({"id": id, "type": "tool_call"}).to_string();
         database
             .connection
@@ -10810,9 +10855,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         serial: u64,
         main_rows: usize,
         subagent_rows: usize,
-    ) -> CaudraId {
+    ) -> SessionId {
         let mut session = TestSession::new(MODEL, CWD);
-        session.id = CaudraId::from_bytes((HISTORY_UUID + u128::from(serial)).to_be_bytes());
+        session.id = SessionId::from_bytes((HISTORY_UUID + u128::from(serial)).to_be_bytes());
         session.replace_messages(vec![TestMessage(ARTIFACT_NAME.into()); main_rows]);
         if subagent_rows > 0 {
             session.set_subagent_messages(
@@ -10822,7 +10867,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
         session.updated_at = serial;
         database.save(&session, None).unwrap();
-        let payload = json!({"id": session.id, "type": "tool_call"}).to_string();
+        let payload = json!({"id": session.id.cast::<Item>(), "type": "tool_call"}).to_string();
         for table in ["main_history_items", "subagent_history_items"] {
             database
                 .connection
@@ -10967,7 +11012,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 limits.max_row_bytes = MAX_IDENTIFIER_BYTES;
                 Some(
                     json!({
-                        "id": newest,
+                        "id": newest.cast::<Item>(),
                         "type": "tool_call",
                         "content": "x".repeat(MAX_IDENTIFIER_BYTES + 1),
                     })
@@ -11087,7 +11132,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             CWD, &limits, Some(cap), &mut report, || false,
             |row| {
                 if row.session_id == newest {
-                    let payload = json!({"id": older, "type": "tool_call"}).to_string();
+                    let payload = json!({"id": older.cast::<Item>(), "type": "tool_call"}).to_string();
                     database.connection.execute(
                         "INSERT INTO main_history_items (session_id, ordinal, payload, byte_count) VALUES (?1, 1, ?2, ?3)",
                         params![
@@ -11289,7 +11334,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         session.set_cwd(SWITCHED_CWD.into());
     }
 
-    fn stored_rows(database: &SessionDatabase, id: CaudraId) -> Vec<String> {
+    fn stored_rows(database: &SessionDatabase, id: SessionId) -> Vec<String> {
         let mut rows = Vec::new();
         for sql in [
             "SELECT CAST(ordinal AS TEXT), payload, byte_count FROM main_history_items \
@@ -11474,7 +11519,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     fn relocation_workflow(
         database: &SessionDatabase,
-        session_id: CaudraId,
+        session_id: SessionId,
         status: WorkflowRunStatus,
     ) -> WorkflowRunRow {
         database.connection.execute(
@@ -12239,7 +12284,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database.save(&TestSession::new(MODEL, CWD), None).unwrap();
         let mut request = relocation_request(&database, CWD, bulk);
         if missing {
-            request.sessions[1].id = CaudraId::generate();
+            request.sessions[1].id = SessionId::generate();
         } else {
             let mut other = SessionDatabase::open(&state_dir).unwrap();
             let mut changed: TestSession = other.load(request.sessions[1].id).unwrap();
@@ -12720,7 +12765,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
         assert_eq!(database.local_session_cwd(remote.id).unwrap(), None);
         assert_eq!(
-            database.local_session_cwd(CaudraId::generate()).unwrap(),
+            database.local_session_cwd(SessionId::generate()).unwrap(),
             None
         );
     }
@@ -12752,7 +12797,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 remote: true
             })
         );
-        assert_eq!(database.session_cwd(CaudraId::generate()).unwrap(), None);
+        assert_eq!(database.session_cwd(SessionId::generate()).unwrap(), None);
     }
 
     #[test]
@@ -13158,7 +13203,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn state_dir_apis_ignore_jsonl_sessions() {
         let (_temp, state_dir) = state_dir();
         let sessions_dir = state_dir.ensure_subdir(super::super::SESSIONS_DIR).unwrap();
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let source = sessions_dir.join(format!("{id}.jsonl"));
         fs::write(
             &source,
@@ -13320,7 +13365,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .join(super::super::ARCHIVE_DIR)
             .join(session.id.to_string());
         fs::create_dir_all(&archive_dir).unwrap();
-        let pending_name = format!(".pending-0-{}.jsonl", CaudraId::generate());
+        let pending_name = format!(".pending-0-{}.jsonl", SessionId::generate());
         fs::write(archive_dir.join(&pending_name), b"recovery").unwrap();
         let connection = Connection::open(state_dir.path().join(SESSIONS_DB_FILE)).unwrap();
         connection
@@ -13362,8 +13407,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .join(super::super::ARCHIVE_DIR)
             .join(session.id.to_string());
         fs::create_dir_all(&archive_dir).unwrap();
-        let first = format!(".pending-0-{}.jsonl", CaudraId::generate());
-        let second = format!(".pending-1-{}.jsonl", CaudraId::generate());
+        let first = format!(".pending-0-{}.jsonl", SessionId::generate());
+        let second = format!(".pending-1-{}.jsonl", SessionId::generate());
         fs::write(archive_dir.join(&first), b"first").unwrap();
         fs::write(archive_dir.join(&second), b"second").unwrap();
         let connection = Connection::open(state_dir.path().join(SESSIONS_DB_FILE)).unwrap();
@@ -13399,7 +13444,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .join(session.id.to_string());
         fs::create_dir_all(&archive_dir).unwrap();
         fs::write(
-            archive_dir.join(format!(".pending-0-{}.jsonl", CaudraId::generate())),
+            archive_dir.join(format!(".pending-0-{}.jsonl", SessionId::generate())),
             b"uncommitted",
         )
         .unwrap();
@@ -13439,8 +13484,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
-        let other = CaudraId::generate().to_string();
-        let stores = held_stores(&[session.id.to_string(), other.clone()]);
+        let other = SessionId::generate().legacy_base58();
+        let stores = held_stores(&[session.id.legacy_base58(), other.clone()]);
 
         database.delete(session.id, Some(0)).unwrap();
         assert_eq!(
@@ -13471,7 +13516,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
-        let stores = held_stores(&[session.id.to_string()]);
+        let stores = held_stores(&[session.id.legacy_base58()]);
         stores.refusing.store(true, Ordering::SeqCst);
         database.change_stores = Some(stores.clone());
         database.delete(session.id, Some(0)).unwrap();
@@ -13493,7 +13538,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn a_pending_snapshot_job_is_dropped() {
         let (_temp, state_dir) = state_dir();
         let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         database
             .connection
             .execute(
@@ -13654,7 +13699,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn change_stores_count_toward_the_state_but_toward_no_session() {
         let (_temp, state_dir) = state_dir();
         let database = SessionDatabase::open(&state_dir).unwrap();
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         seed_artifacts(&state_dir, id);
         let session_bytes = database.artifact_bytes(id);
         let store = state_dir
@@ -13793,7 +13838,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn logical_bytes_of_a_session_never_stored_is_not_found() {
         let (_temp, state_dir) = state_dir();
         let database = SessionDatabase::open(&state_dir).unwrap();
-        let missing = CaudraId::generate();
+        let missing = SessionId::generate();
 
         let read = database.logical_bytes(missing);
 
@@ -13833,7 +13878,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     /// The refusal is a dead end unless it says how to get out of it.
     #[test]
     fn load_budget_refusal_names_its_remedies() {
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let message = SessionError::LoadBudgetExceeded {
             id,
             logical_bytes: DEFAULT_MAX_EAGER_LOAD_BYTES + 1,
@@ -14311,7 +14356,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(database_file_snapshot(&state_dir), before);
     }
 
-    fn artifact_paths(state_dir: &StateDir, id: CaudraId) -> [PathBuf; 2] {
+    fn artifact_paths(state_dir: &StateDir, id: SessionId) -> [PathBuf; 2] {
         let name = id.to_string();
         [
             state_dir
@@ -14323,7 +14368,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         ]
     }
 
-    fn seed_artifacts(state_dir: &StateDir, id: CaudraId) -> [PathBuf; 2] {
+    fn seed_artifacts(state_dir: &StateDir, id: SessionId) -> [PathBuf; 2] {
         let paths = artifact_paths(state_dir, id);
         for path in &paths {
             fs::create_dir_all(path).unwrap();
@@ -14344,7 +14389,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     /// The `change_records` job of `id` and its last error, if it is queued.
-    fn change_records_job(database: &SessionDatabase, id: CaudraId) -> Option<Option<String>> {
+    fn change_records_job(database: &SessionDatabase, id: SessionId) -> Option<Option<String>> {
         database
             .connection
             .query_row(
@@ -14453,7 +14498,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .unwrap();
     }
 
-    fn seed_schema_eighteen_wal(state: &StateDir) -> CaudraId {
+    fn seed_schema_eighteen_wal(state: &StateDir) -> SessionId {
         let (_source_temp, source) = state_dir();
         let mut database = SessionDatabase::open_state(&source).unwrap();
         database
@@ -16307,6 +16352,40 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn board_migration_adds_the_tables_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.connection.execute_batch(BOARD_DOWNGRADE).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", BOARD_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(
+            state
+                .path()
+                .join(BACKUPS_DIR)
+                .join(format!("{SESSIONS_DB_FILE}.v{BOARD_PREVIOUS_SCHEMA}.bak")),
+        )
+        .unwrap();
+        assert!(
+            backup.prepare("SELECT 1 FROM board_cards").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+    }
+
     fn turn_request(cost_usd: Option<f64>) -> TurnTotals {
         TurnTotals {
             input_tokens: 10,
@@ -16326,7 +16405,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let mut session = TestSession::new(MODEL, CWD);
-        let (prompt, later) = (CaudraId::generate(), CaudraId::generate());
+        let (prompt, later) = (MessageId::generate(), MessageId::generate());
         session.push_message(TestMessage(prompt.to_string()));
         session.add_turn_request(prompt, turn_request(Some(TURN_COST_USD)));
         let cursor = database.save(&session, None).unwrap();
@@ -16515,7 +16594,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database.set_archived(session.id, false).unwrap();
         assert!(database.arrangements().unwrap().is_empty());
         assert!(matches!(
-            database.set_archived(CaudraId::generate(), true),
+            database.set_archived(SessionId::generate(), true),
             Err(SessionError::Storage(StorageError::NotFound(_)))
         ));
     }
@@ -16577,7 +16656,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(database.stats().unwrap().schema_version, SCHEMA_VERSION);
         assert!(
             !database
-                .workflow_receipt_exists(CaudraId::generate(), RUN_ID, 0)
+                .workflow_receipt_exists(SessionId::generate(), RUN_ID, 0)
                 .unwrap()
         );
     }
@@ -16983,7 +17062,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     /// A database as the previous release left it: schema 1, no ledger.
-    fn seed_v1_database(state_dir: &StateDir) -> CaudraId {
+    fn seed_v1_database(state_dir: &StateDir) -> SessionId {
         let path = state_dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
@@ -17005,7 +17084,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .pragma_update(None, "application_id", APPLICATION_ID)
             .unwrap();
         connection.pragma_update(None, "user_version", 1).unwrap();
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         connection
             .execute(
                 "INSERT INTO sessions (id, format_version, title, cwd, model, created_at,\
@@ -17042,7 +17121,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .unwrap();
         let mut session = TestSession::new(MODEL, CWD);
         session.meta.structured_permission_rules = serde_json::from_value(json!([{
-            "id": CaudraId::generate().to_string(), "created_at": 1,
+            "id": RuleId::generate().to_string(), "created_at": 1,
             "rule": {"subject": {"kind": "native", "owner": "workcell", "contract": "file.read.v1"},
                 "executor": "native", "resources": [], "arguments": {"constraint": "unconstrained"},
                 "lifetime": "conversation", "effect": "deny"}
@@ -17304,7 +17383,7 @@ CREATE TABLE subagent_history_items (
     /// A database as the release before payload compression left it: schema 9,
     /// carrying one session whose transcript, tool output and subagent stream
     /// are all stored as text.
-    fn seed_v9_database(state_dir: &StateDir) -> (CaudraId, String) {
+    fn seed_v9_database(state_dir: &StateDir) -> (SessionId, String) {
         let path = state_dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
@@ -17318,6 +17397,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")
                     .replace(SESSION_ARRANGEMENT_COLUMNS, "")
@@ -17431,7 +17511,7 @@ CREATE TABLE subagents (
 
     /// A database as the release before the request columns left it: schema 10,
     /// carrying one session with a task that recorded no level of its own.
-    fn seed_v10_database(state_dir: &StateDir) -> CaudraId {
+    fn seed_v10_database(state_dir: &StateDir) -> SessionId {
         let path = state_dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
@@ -17442,6 +17522,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")
                     .replace(SESSION_ARRANGEMENT_COLUMNS, "")
@@ -18144,7 +18225,7 @@ CREATE TABLE subagents (
     #[test_case(session_secrets_dir, false; "deletion_removes_secrets")]
     #[test_case(session_secrets_dir, true; "trim_keeps_secrets")]
     fn session_owned_cleanup_is_deletion_only(
-        directory: fn(&StateDir, CaudraId) -> PathBuf,
+        directory: fn(&StateDir, SessionId) -> PathBuf,
         trim: bool,
     ) {
         let (_temp, state) = state_dir();
@@ -18181,7 +18262,7 @@ CREATE TABLE subagents (
         let session = session_with_outputs();
         let cursor = database.save(&session, None).unwrap();
         let paths = seed_artifacts(&state_dir, session.id);
-        let stores = held_stores(&[session.id.to_string()]);
+        let stores = held_stores(&[session.id.legacy_base58()]);
         database.change_stores = Some(stores.clone());
         let lease = SessionLease::acquire(&state_dir, session.id).unwrap();
 
@@ -18288,7 +18369,7 @@ CREATE TABLE subagents (
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = session_with_outputs();
         database.save(&session, None).unwrap();
-        database.change_stores = Some(held_stores(&[session.id.to_string()]));
+        database.change_stores = Some(held_stores(&[session.id.legacy_base58()]));
         let lease = SessionLease::acquire(&state_dir, session.id).unwrap();
         let transaction = database
             .connection
@@ -18344,7 +18425,7 @@ CREATE TABLE subagents (
         database.set_pinned(session.id, false).unwrap();
         assert!(!database.session_facts(None).unwrap()[0].pinned);
         assert!(matches!(
-            database.set_pinned(CaudraId::generate(), true),
+            database.set_pinned(SessionId::generate(), true),
             Err(SessionError::Storage(StorageError::NotFound(_)))
         ));
     }

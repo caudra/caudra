@@ -1215,14 +1215,14 @@ fn total_rows(lines: &[Line<'_>], width: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caudra_providers::CaudraId;
+    use caudra_providers::ItemId;
     use test_case::test_case;
 
     const TOOL_LABEL: &str = "tool result";
 
     fn note(quote: &str, comment: &str, label: &'static str) -> ReviewNote {
         ReviewNote {
-            source: DisplaySource::AssistantText(CaudraId::generate()),
+            source: DisplaySource::AssistantText(ItemId::generate()),
             label,
             rows: (0, 0),
             width: 40,
@@ -1268,7 +1268,7 @@ mod tests {
     fn modal_with_rows(rows: u16) -> ReviewModal {
         let mut modal = ReviewModal::new();
         modal.open(
-            DisplaySource::AssistantText(CaudraId::generate()),
+            DisplaySource::AssistantText(ItemId::generate()),
             ReviewTarget {
                 lines: (0..rows).map(|i| Line::raw(format!("line {i}"))).collect(),
                 provenance: None,

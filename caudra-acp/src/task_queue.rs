@@ -6,7 +6,7 @@ use caudra_agent::task_guidance::{
     GuidanceRefusal, TaskGuidance, TaskGuidanceChange, TaskGuidanceListing,
 };
 use caudra_agent::{PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ControllerId;
 use flume::Receiver;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -194,7 +194,11 @@ fn delivery(delivery: QueueDelivery) -> &'static str {
 
 /// `_caudra/task/queue/changed` for session `sid`, carrying what the task ended without
 /// reading of the guidance the controller `to` sent, where it names one.
-pub(crate) fn changed(sid: &SessionId, change: &TaskGuidanceChange, to: Option<CaudraId>) -> Value {
+pub(crate) fn changed(
+    sid: &SessionId,
+    change: &TaskGuidanceChange,
+    to: Option<ControllerId>,
+) -> Value {
     let mut params = task_queue(&change.task_id, &change.listing);
     params["sessionId"] = json!(sid);
     if change.ended {

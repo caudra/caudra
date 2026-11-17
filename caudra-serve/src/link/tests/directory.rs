@@ -12,7 +12,7 @@ use caudra_agent::native::{
 use caudra_link::control::{Counter, Message, Policy};
 use caudra_link::{ChannelKind, CloseCode, LinkError, OpenHeader};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionLease;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -47,7 +47,7 @@ enum Unlisted {
 }
 
 /// The sessions the hub's own host shows, each titled.
-struct Titled(Vec<CaudraId>);
+struct Titled(Vec<SessionId>);
 
 impl SessionSource for Titled {
     fn sessions(&self) -> Vec<NodeSession> {
@@ -64,7 +64,7 @@ impl SessionSource for Titled {
 }
 
 /// A hub whose own host shows `shown`.
-fn hub_showing(shown: &[CaudraId]) -> (Arc<LinkHub>, TempDir) {
+fn hub_showing(shown: &[SessionId]) -> (Arc<LinkHub>, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     hub.host_natively(Arc::new(Echo::default()), Arc::new(Titled(shown.to_vec())));
@@ -102,7 +102,7 @@ async fn listed(process: &Process) -> Result<WireDirectory, LinkError> {
         .expect(NEVER_ANSWERED)
 }
 
-fn own_node(hub: &LinkHub, shown: CaudraId) -> WireDirectoryNode {
+fn own_node(hub: &LinkHub, shown: SessionId) -> WireDirectoryNode {
     WireDirectoryNode {
         node: node_id(hub.acceptor.identity()),
         label: None,
@@ -115,7 +115,7 @@ fn own_node(hub: &LinkHub, shown: CaudraId) -> WireDirectoryNode {
 }
 
 /// Waits until the hub no longer routes `session` to the process of node `key` that held it.
-async fn offline(hub: &LinkHub, key: &str, session: CaudraId) {
+async fn offline(hub: &LinkHub, key: &str, session: SessionId) {
     time::timeout(WAIT, async {
         while hub
             .linked()
@@ -138,10 +138,10 @@ fn refusal(listed: Result<WireDirectory, LinkError>) -> CloseCode {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_granted_process_hears_the_hubs_sessions_and_each_announced_one_by_node() {
-    let shown = CaudraId::generate();
+    let shown = SessionId::generate();
     let (hub, _state) = hub_showing(&[shown]);
     let holder = holder(&hub, true, false).await;
-    let held = CaudraId::generate();
+    let held = SessionId::generate();
     holder.announce(&hub, held).await;
     let asker = Process::granted(&hub).await;
 
@@ -167,7 +167,7 @@ async fn a_granted_process_hears_the_hubs_sessions_and_each_announced_one_by_nod
 #[test_case(Unlisted::LeasedPrivate ; "announced_then_hidden_by_a_private_lease")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_is_left_out(unlisted: Unlisted) {
-    let (shown, held) = (CaudraId::generate(), CaudraId::generate());
+    let (shown, held) = (SessionId::generate(), SessionId::generate());
     let (hub, state) = match unlisted {
         Unlisted::Private => hub_showing(&[shown, held]),
         _ => hub_showing(&[shown]),
@@ -203,7 +203,7 @@ async fn a_session_is_left_out(unlisted: Unlisted) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_without_the_tui_grant_is_refused() {
-    let (hub, _state) = hub_showing(&[CaudraId::generate()]);
+    let (hub, _state) = hub_showing(&[SessionId::generate()]);
     let asker = Process::link(&hub).await;
 
     assert_eq!(refusal(listed(&asker).await), CloseCode::PolicyDenied);
@@ -213,7 +213,7 @@ async fn a_process_without_the_tui_grant_is_refused() {
 #[test_case(Some(NATIVE_PROTOCOL_VERSION + 1) ; "a_later_one")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mismatched_native_version_is_refused(native_version: Option<u32>) {
-    let (hub, _state) = hub_showing(&[CaudraId::generate()]);
+    let (hub, _state) = hub_showing(&[SessionId::generate()]);
     let asker = Process::granted(&hub).await;
     let header = OpenHeader {
         native_version,

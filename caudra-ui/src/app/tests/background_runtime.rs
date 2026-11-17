@@ -49,7 +49,7 @@ use caudra_providers::{
     ModelInfo, ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason,
     StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
     PermissionMode, StoredActiveGoal, StoredGoalVerdict, StoredGoalWait, StoredMode, StoredOpenRun,
     StoredQueuedPrompt, StoredTokenUsage,
@@ -1071,7 +1071,7 @@ mod ledgered_once {
         Boundary, CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome,
     };
     use caudra_storage::deferred;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::token_calibration::{StoredCalibration, TokenCalibrationStore};
     use caudra_storage::tool_ledger::ToolLedger;
@@ -1294,7 +1294,7 @@ mod ledgered_once {
             }
         }
 
-        fn rows(self, dir: &StateDir, session_id: CaudraId) -> usize {
+        fn rows(self, dir: &StateDir, session_id: SessionId) -> usize {
             match self {
                 Self::Usage => UsageLedger::open(dir)
                     .unwrap()
@@ -1561,7 +1561,7 @@ mod ledgered_once {
         }
 
         /// The rows the runtime wrote for this change.
-        fn written(self, dir: &StateDir, session_id: CaudraId) -> usize {
+        fn written(self, dir: &StateDir, session_id: SessionId) -> usize {
             let database = SessionDatabase::open(dir).unwrap();
             let decisions = database.load_autopilot_decisions(session_id).unwrap();
             let engagements = database.load_autopilot_engagements(session_id).unwrap();
@@ -5647,11 +5647,11 @@ fn session_event_provenance_is_validated(change: &str, accepted: bool) {
         });
         match change {
             "session" => {
-                Arc::make_mut(envelope.task.as_mut().unwrap()).session_id = CaudraId::generate()
+                Arc::make_mut(envelope.task.as_mut().unwrap()).session_id = SessionId::generate()
             }
             "invocation" => {
                 Arc::make_mut(envelope.task.as_mut().unwrap()).invocation_id =
-                    CaudraId::generate().to_string()
+                    SessionId::generate().to_string()
             }
             "child" => envelope.subagent.as_mut().unwrap().parent_tool_use_id = REPORT_CALL.into(),
             "missing" => envelope.task = None,

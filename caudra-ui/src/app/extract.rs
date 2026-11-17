@@ -6,7 +6,7 @@ use caudra_agent::agent::side_model::{self, SideModel};
 use caudra_agent::session::control::ClientSpend;
 use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, DoneReason};
 use caudra_providers::{AgentError, ModelPurpose, ProviderEvent, Timeouts};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use crossterm::event::{KeyEvent, MouseEvent};
 use flume::{Receiver, Sender};
@@ -321,7 +321,7 @@ async fn run_extract(
     cancel: CancelToken,
 ) {
     let started = AgentEvent::MessageStarted {
-        id: CaudraId::generate(),
+        id: MessageId::generate(),
         model: side.model.spec(),
         thinking: None,
     };

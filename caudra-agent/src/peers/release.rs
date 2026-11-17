@@ -6,7 +6,7 @@
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, SystemTime};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use serde::{Deserialize, Serialize};
 
 /// Whether a terminal can be asked to let go of a session here: only where
@@ -73,7 +73,7 @@ pub(super) type ReleaseAnswer = Result<Option<i64>, String>;
 /// Another process of this user asks this one to let go of `session`, and
 /// waits for the answer until `deadline`.
 pub struct ReleaseRequest {
-    session: CaudraId,
+    session: SessionId,
     when: ReleaseWhen,
     deadline: SystemTime,
     cancelled: bool,
@@ -83,7 +83,7 @@ pub struct ReleaseRequest {
 impl ReleaseRequest {
     #[cfg(unix)]
     pub(super) fn new(
-        session: CaudraId,
+        session: SessionId,
         when: ReleaseWhen,
         deadline: SystemTime,
     ) -> (Self, flume::Receiver<ReleaseAnswer>) {
@@ -102,14 +102,14 @@ impl ReleaseRequest {
     /// comes on the receiver, and dropping it abandons the request.
     #[cfg(all(debug_assertions, unix))]
     pub fn asked(
-        session: CaudraId,
+        session: SessionId,
         when: ReleaseWhen,
         deadline: SystemTime,
     ) -> (Self, flume::Receiver<Result<Option<i64>, String>>) {
         Self::new(session, when, deadline)
     }
 
-    pub fn session(&self) -> CaudraId {
+    pub fn session(&self) -> SessionId {
         self.session
     }
 
@@ -182,7 +182,7 @@ pub(super) fn answered(answer: Option<Result<ReleaseAnswer, flume::RecvError>>) 
 /// Only that process is asked, so no other terminal listing the session
 /// acts on it.
 pub async fn release_session(
-    session: CaudraId,
+    session: SessionId,
     holder: u32,
     when: ReleaseWhen,
     within: Duration,
@@ -205,7 +205,7 @@ pub async fn release_session(
 #[cfg(all(debug_assertions, unix))]
 pub async fn release_session_in(
     directory: std::path::PathBuf,
-    session: CaudraId,
+    session: SessionId,
     holder: u32,
     when: ReleaseWhen,
     within: Duration,
@@ -240,7 +240,7 @@ mod tests {
     fn listed() -> (tempfile::TempDir, PeerHost, PeerPresence) {
         let directory = directory();
         let host = PeerHost::listed_in(directory.path().to_owned()).unwrap();
-        let mut presence = host.show(CaudraId::generate()).unwrap();
+        let mut presence = host.show(SessionId::generate()).unwrap();
         presence.report(
             TITLE,
             directory.path(),
@@ -261,7 +261,7 @@ mod tests {
 
     fn ask(
         directory: &tempfile::TempDir,
-        session: CaudraId,
+        session: SessionId,
         holder: u32,
         when: ReleaseWhen,
         within: Duration,
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn release_now_of_an_idle_session_closes_it_at_once() {
         let (mut request, _answer) =
-            ReleaseRequest::new(CaudraId::generate(), ReleaseWhen::Now, SystemTime::now());
+            ReleaseRequest::new(SessionId::generate(), ReleaseWhen::Now, SystemTime::now());
 
         assert_eq!(request.step(true), ReleaseStep::Close);
     }
@@ -348,7 +348,7 @@ mod tests {
 
             let answered = ask(
                 &directory,
-                CaudraId::generate(),
+                SessionId::generate(),
                 process::id(),
                 ReleaseWhen::Now,
                 WAIT,
@@ -463,7 +463,7 @@ mod tests {
     #[test]
     fn release_past_its_deadline_is_abandoned() {
         let (request, _answer) = ReleaseRequest::new(
-            CaudraId::generate(),
+            SessionId::generate(),
             ReleaseWhen::Idle,
             SystemTime::now() - SHORT_WAIT,
         );
@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn release_whose_asker_hung_up_is_abandoned() {
         let (request, answer) = ReleaseRequest::new(
-            CaudraId::generate(),
+            SessionId::generate(),
             ReleaseWhen::Idle,
             SystemTime::now() + WAIT,
         );

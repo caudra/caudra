@@ -1435,9 +1435,10 @@ mod tests {
     use crate::providers::ResolvedAuth;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
     use crate::{
-        CaudraId, ContentBlock, EMPTY_RESPONSE_MARKER, INVALID_TOOL_JSON_KEY, ProviderEvent, Role,
+        ContentBlock, EMPTY_RESPONSE_MARKER, INVALID_TOOL_JSON_KEY, ProviderEvent, Role,
         StopReason, ThinkingConfig, TokenUsage,
     };
+    use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::{Value, json};
     use shared::build_wire_messages;
@@ -2284,7 +2285,7 @@ data: {\"type\":\"content_block_stop\"}\n";
 
     fn output_ref() -> ToolOutputRef {
         ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: STORED_OUTPUT.len(),
             line_count: STORED_OUTPUT.lines().count(),
         }

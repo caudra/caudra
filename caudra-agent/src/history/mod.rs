@@ -80,7 +80,7 @@ pub(crate) mod tests {
     use std::path::Path;
 
     use caudra_providers::HistoryItem;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::{Id, IdKind, Item, Message, SessionId};
     use serde_json::json;
     use test_case::test_case;
 
@@ -108,17 +108,16 @@ pub(crate) mod tests {
 
     /// Saves one session in `cwd` under the state directory `root`, holding a user message per
     /// `(at_ms, text)`, and returns its id.
-    pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> CaudraId {
+    pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> SessionId {
         let mut session = StoredSession::new(MODEL, cwd);
         session.set_title(TITLE.to_owned());
         session.replace_messages(
             items
                 .iter()
                 .map(|(at_ms, text)| {
-                    let id = id_at(*at_ms).to_string();
                     serde_json::from_value::<HistoryItem>(json!({
-                        "id": id,
-                        "group_id": id,
+                        "id": id_at::<Item>(*at_ms),
+                        "group_id": id_at::<Message>(*at_ms),
                         "type": "user",
                         "text": text,
                         "origin": "turn",
@@ -136,11 +135,11 @@ pub(crate) mod tests {
     }
 
     /// A fresh UUIDv7 stamped `at_ms`.
-    fn id_at(at_ms: u64) -> CaudraId {
-        let mut bytes = *CaudraId::generate().as_bytes();
+    fn id_at<K: IdKind>(at_ms: u64) -> Id<K> {
+        let mut bytes = *Id::<K>::generate().as_bytes();
         bytes[..TIMESTAMP_BYTES]
             .copy_from_slice(&at_ms.to_be_bytes()[MILLIS_BYTES - TIMESTAMP_BYTES..]);
-        CaudraId::from_bytes(bytes)
+        Id::from_bytes(bytes)
     }
 
     #[test_case(DAY_MS, "2026-01-01T00:00:00Z"; "midnight")]

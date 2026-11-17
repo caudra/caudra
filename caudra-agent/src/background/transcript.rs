@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use caudra_providers::{DocumentSource, HistoryItem, Message, ReasoningSource, project_messages};
 use caudra_storage::background::TranscriptWrite;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{GenerationId, MessageId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -35,7 +35,7 @@ impl From<TranscriptWrite> for Pending {
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
-    pub generation: CaudraId,
+    pub generation: GenerationId,
     hashes: Arc<[[u8; 32]]>,
 }
 
@@ -77,8 +77,8 @@ impl Snapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MessageIdentity {
-    pub id: CaudraId,
-    pub generation: CaudraId,
+    pub id: MessageId,
+    pub generation: GenerationId,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -96,7 +96,7 @@ pub struct TranscriptMessage {
 }
 
 pub fn encode(items: &[HistoryItem]) -> Result<Vec<TranscriptMessage>, String> {
-    let generation = CaudraId::generate();
+    let generation = GenerationId::generate();
     let messages = project_messages(items).map_err(|error| error.to_string())?;
     let ids: Vec<_> = items
         .chunk_by(|left, right| left.group_id == right.group_id)
@@ -132,7 +132,7 @@ pub fn history(messages: Vec<TranscriptMessage>) -> History {
     history
 }
 
-pub fn snapshot(messages: &[TranscriptMessage]) -> Option<CaudraId> {
+pub fn snapshot(messages: &[TranscriptMessage]) -> Option<GenerationId> {
     let generation = messages.first()?.caudra_identity.as_ref()?.generation;
     messages
         .iter()
@@ -148,7 +148,7 @@ pub fn snapshot(messages: &[TranscriptMessage]) -> Option<CaudraId> {
 #[cfg(test)]
 mod tests {
     use caudra_providers::{ContentBlock, Message, Role};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::MessageId;
     use serde_json::json;
     use test_case::test_case;
 
@@ -195,8 +195,8 @@ mod tests {
     #[test_case(false; "current_transcript")]
     #[test_case(true; "legacy_reader")]
     fn task_transcript_keeps_announced_message_and_call_ids(legacy: bool) {
-        let prompt = CaudraId::generate();
-        let assistant = CaudraId::generate();
+        let prompt = MessageId::generate();
+        let assistant = MessageId::generate();
         let mut original = History::default();
         original.push_in(Message::user(PROMPT.into()), prompt);
         let mut answer = Message::user(ANSWER.into());

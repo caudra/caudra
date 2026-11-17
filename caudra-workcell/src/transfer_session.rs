@@ -10,7 +10,7 @@ use caudra_agent::{
     },
 };
 use caudra_config::sandbox::TransferPolicy;
-use caudra_storage::{StateDir, id::CaudraId};
+use caudra_storage::{StateDir, id::OperationId as StoredOperationId};
 use caudra_workspace::{TransferDigest, WorkspacePath};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -209,7 +209,7 @@ impl TransferSession {
         plan_id: Option<TransferDigest>,
     ) -> Result<TransferReport, TransferError> {
         Ok(TransferReport {
-            result_id: CaudraId::generate().to_string(),
+            result_id: StoredOperationId::generate().to_string(),
             plan_id,
             outcomes: json!(run.outcomes),
             stopped: run.stopped.map(|error| error.to_string()),

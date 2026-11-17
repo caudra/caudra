@@ -8,7 +8,7 @@ use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{ArmOrigin, PauseSource};
 use caudra_config::ModelPolicy;
 use caudra_storage::autopilot::AutopilotStopper;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::ItemId;
 use caudra_workflow::{LaunchRequest, WorkflowRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -204,7 +204,7 @@ enum AutopilotAction {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Revert {
-    item_id: CaudraId,
+    item_id: ItemId,
     mode: Restore,
 }
 
@@ -454,9 +454,7 @@ mod tests {
     use crate::errors::INITIALIZE_FIRST;
     use crate::outbound::ConnectionId;
     use crate::owner::OwnerFuture;
-    use crate::test_support::{
-        FIXTURE_MESSAGE_ID, PROMPT_ID, SELECTED_SPEC, TestServer, control_request,
-    };
+    use crate::test_support::{PROMPT_ID, SELECTED_SPEC, TestServer, control_request};
 
     const NAME: &str = "review";
     const RUN: &str = "workflow-run";
@@ -466,6 +464,7 @@ mod tests {
     const EDITED: &str = "a reverted file changed since";
     const BUDGET: u32 = 4;
     const REVISION: u64 = 7;
+    const ITEM_ID: &str = "itm_01k8zpx2scfn79y451pb1x9sfp";
 
     fn send(test: &mut TestServer, method: &str, mut params: Value) {
         params["sessionId"] = json!(test.sid);
@@ -551,10 +550,8 @@ mod tests {
     #[test_case("files", RestoreMode::Files; "files")]
     #[test_case("both", RestoreMode::Both; "both")]
     fn revert_preserves_the_requested_restore_mode(mode: &str, expected: RestoreMode) {
-        let (operation, requests) = operate(
-            SESSION_REVERT,
-            json!({"itemId": FIXTURE_MESSAGE_ID, "mode": mode}),
-        );
+        let (operation, requests) =
+            operate(SESSION_REVERT, json!({"itemId": ITEM_ID, "mode": mode}));
         let SessionRequest::Command(SessionCommand::Revert {
             item_id,
             mode,
@@ -563,7 +560,7 @@ mod tests {
         else {
             panic!("expected revert request")
         };
-        assert_eq!(item_id.to_string(), FIXTURE_MESSAGE_ID);
+        assert_eq!(item_id.to_string(), ITEM_ID);
         assert_eq!(mode, expected);
         reply.send(Ok(Restored::unreported(RestoreOutcome::Preview)));
         assert_eq!(answered(operation).unwrap(), json!({"status": "preview"}));

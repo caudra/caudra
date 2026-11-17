@@ -1,44 +1,38 @@
-import { EllipsisVerticalIcon, MessageSquareIcon, SlidersHorizontalIcon, SquareTerminalIcon } from "lucide-react"
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
 
-import { BTW_FEATURE } from "@/acp/btw"
 import type { EditRequest } from "@/acp/changes"
 import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
 
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
 import { AttentionSeat } from "@/chat/attention-seat"
+import { ChatActions, offersSideQuestion } from "@/chat/chat-actions"
 import { ChildView, useChildMode } from "@/chat/children/child-view"
 import { ParentContext, useParentSource } from "@/chat/children/source"
 import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
-import { SESSION_CONTROLS, SessionControls, SessionControlsPanel } from "@/controls/button"
+import { NO_TODOS, todosOf } from "@/chat/todos/model"
+import { TodoPanel } from "@/chat/todos/panel"
+import { SessionControlsPanel } from "@/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "@/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { SESSION_MENU } from "@/lib/menu-labels"
 import { baseName } from "@/lib/paths"
-import { MachineChip } from "@/nodes/machine"
 import { HeldBanner } from "@/sessions/held-banner"
-import { SessionTitle } from "@/sessions/session-title"
+import { RenameSessionDialog } from "@/sessions/rename-dialog"
 import { StatusStrip } from "@/status/strip"
 import {
   chatConnectionOf,
   linkEndedText,
   machineOf,
-  sessionFeatures,
   sessionNode,
   sessionWritable,
-  terminalRefusal,
   useApp,
-  type AppState,
   type Reach,
 } from "@/store"
 
@@ -115,89 +109,14 @@ function ClosedBanner({ sessionId, worktree }: { sessionId: string; worktree: st
   )
 }
 
-export const OPEN_IN_TERMINAL = "Open in terminal"
-
-/** Opens the session in Caudra's terminal UI, in a browser terminal, once
- * nothing else holds it. */
-function OpenInTerminal({ session }: { session: ChatSession }) {
-  const openInTerminal = useApp((state) => state.openInTerminal)
-  const refusal = useApp((state) => terminalRefusal(state, session))
-  return (
-    <Button
-      size="sm"
-      variant="outline"
-      disabled={refusal !== null}
-      title={refusal ?? OPEN_IN_TERMINAL}
-      onClick={() => void openInTerminal(session.id)}
-      data-testid="open-in-terminal"
-    >
-      <SquareTerminalIcon />
-      <span className="@max-3xl:sr-only">{OPEN_IN_TERMINAL}</span>
-    </Button>
-  )
-}
-
-/** The header's name for `session`: its title's start, or a stand-in while
+/** The tab's name for `session`: its title's start, or a stand-in while
  * it has no title or an empty one. */
 export function sessionTitle({ title }: Pick<ChatSession, "title">): string {
   return brief(title || UNTITLED_SESSION)
 }
 
-export const SIDE_QUESTION = "Side question"
-
-const offersSideQuestion = (state: AppState, sessionId: string) => sessionFeatures(state, sessionId).includes(BTW_FEATURE)
-
-function SideQuestion({ sessionId }: { sessionId: string }) {
-  const supported = useApp((state) => offersSideQuestion(state, sessionId))
-  const setBtwOpen = useApp((state) => state.setBtwOpen)
-  if (!supported) return null
-  return (
-    <Button size="sm" variant="outline" title={SIDE_QUESTION} onClick={() => setBtwOpen(sessionId)} data-testid="open-btw">
-      <MessageSquareIcon />
-      <span className="@max-3xl:sr-only">{SIDE_QUESTION}</span>
-    </Button>
-  )
-}
-
-/** The phone's header buttons, in a menu that also shows the whole directory, so the header keeps one row. */
-function SessionMenu({ session, openControls }: { session: ChatSession; openControls: () => void }) {
-  const sideQuestion = useApp((state) => offersSideQuestion(state, session.id))
-  const setBtwOpen = useApp((state) => state.setBtwOpen)
-  const openInTerminal = useApp((state) => state.openInTerminal)
-  const refusal = useApp((state) => terminalRefusal(state, session))
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon-sm" aria-label={SESSION_MENU}>
-          <EllipsisVerticalIcon />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-w-[calc(100vw-2rem)]">
-        {session.cwd !== null && <DropdownMenuLabel className="font-mono text-xs font-normal break-all text-muted-foreground">{session.cwd}</DropdownMenuLabel>}
-        {sideQuestion && (
-          <DropdownMenuItem onSelect={() => setBtwOpen(session.id)} data-testid="open-btw">
-            <MessageSquareIcon />
-            {SIDE_QUESTION}
-          </DropdownMenuItem>
-        )}
-        <DropdownMenuItem onSelect={openControls} data-testid="open-controls">
-          <SlidersHorizontalIcon />
-          {SESSION_CONTROLS}
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={refusal !== null} onSelect={() => void openInTerminal(session.id)} data-testid="open-in-terminal">
-          <SquareTerminalIcon />
-          <span className="flex flex-col">
-            {OPEN_IN_TERMINAL}
-            {refusal !== null && <span className="text-xs text-muted-foreground">{refusal}</span>}
-          </span>
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
-
 /** The side question panel, which loads the first time it opens. It is fixed
- * to the page, so it mounts outside the header row that sizes its button. */
+ * to the page, so it mounts outside the status strip that holds its button. */
 function SideQuestionPanel({ sessionId }: { sessionId: string }) {
   const supported = useApp((state) => offersSideQuestion(state, sessionId))
   const open = useApp((state) => state.btwOpen === sessionId)
@@ -254,16 +173,19 @@ function Session({ session }: { session: ChatSession }) {
   )
   const turnFooter = useCallback(
     (messageId: string) => (
-      <>
+      <div className="turn-end">
         <TurnChanges sessionId={session.id} messageId={messageId} />
         <TurnFooter sessionId={session.id} messageId={messageId} />
-      </>
+      </div>
     ),
     [session.id]
   )
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
-  const phone = usePhoneLayout()
+  const actions = useMemo(
+    () => <ChatActions sessionId={session.id} node={session.node} cwd={session.cwd} openControls={() => setControlsOpen(true)} />,
+    [session.id, session.node, session.cwd]
+  )
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
   const child = useApp((state) => state.openChildren[session.id] ?? null)
@@ -275,42 +197,28 @@ function Session({ session }: { session: ChatSession }) {
   // closes. Hiding the parent instead would leave its buttons unfocusable for
   // a frame after, while their visibility transitions back.
   const covered = child !== null && mode === "inplace"
+  const todoPanel = useId()
+  const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
     <fieldset disabled={!writable} className="contents">
-      <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
+      <AttentionSeat sessionId={session.id} asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
     </fieldset>
   )
-  const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} />
+  const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />
   return (
     <ParentContext value={parent}>
       <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-session-id={session.id} data-busy={running}>
-        <header className="chat-header border-b px-4 py-1">
-          <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1">
-            <div className="flex min-w-0 flex-1 basis-40 items-center gap-2">
-              <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
-              <MachineChip node={session.node} sessionId={session.id} />
-              <p className="min-w-0 flex-1 basis-24 truncate font-mono text-xs text-muted-foreground" title={session.cwd ?? undefined} data-testid="session-cwd">
-                {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
-              </p>
-            </div>
-            {phone ? (
-              <SessionMenu session={session} openControls={() => setControlsOpen(true)} />
-            ) : (
-              <>
-                <SideQuestion sessionId={session.id} />
-                <SessionControls open={() => setControlsOpen(true)} />
-                <OpenInTerminal session={session} />
-              </>
-            )}
-          </div>
-          <SideQuestionPanel sessionId={session.id} />
-          {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
-        </header>
+        <SideQuestionPanel sessionId={session.id} />
+        {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
+        <RenameSessionDialog
+          session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node, instance: session.instance }}
+        />
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
               <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
             </ServicesContext>
+            <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">
               {session.readiness === "held" && session.blockedBy !== null && (
                 <HeldBanner session={session} holder={session.blockedBy} />
@@ -325,7 +233,7 @@ function Session({ session }: { session: ChatSession }) {
               )}
               {!seatInChild && seat}
             </div>
-            <StatusStrip session={session} />
+            <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
             <Composer session={session} ready={ready} />
           </div>
           {mode !== "sheet" && childView}

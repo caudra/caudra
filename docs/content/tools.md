@@ -285,7 +285,7 @@ Tasks wait for their final result by default. In the TUI, ACP, and the persisten
 |-----------|------|----------|-------------|
 | `description` | string | yes | Short (3-5 words) description of the task |
 | `prompt` | string | no | Detailed task prompt for the agent. Required for a new task; omit it to resume a task_id with no new work. |
-| `task_id` | string | no | Resume a settled task, not an active one. Continues its existing history with locked mode, profile, model, and thinking. Unknown task IDs fail. |
+| `task_id` | string | no | Resume a settled task, such as `tsk_find-auth-middleware`, not an active one. Continues its existing history with locked mode, profile, model, and thinking. Unknown task IDs fail. |
 | `mode` | string | no | Subagent mode. A new task defaults to the caller's own mode and is capped by it; omitted continuations retain their stored mode. |
 | `profile` | string | no | System prompt profile. Defaults to the parent profile for a new task; use "builtin" explicitly for Caudra's built-in prompt. Omitted continuations retain their stored profile. |
 | `model` | string | no | Model for a new task: `provider/model`, or a short name such as `opus`, `sonnet 5.5`, or `gpt-6.1-sol`, resolved to the user's favorite model that matches it, else the newest matching model this session can use. Omit it to use the session's subagent model. Omitted continuations keep the stored model. |

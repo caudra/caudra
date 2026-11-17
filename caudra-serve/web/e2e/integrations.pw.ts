@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
 import { LIVE_SERVICE } from "./live"
+import { appAction } from "./menus"
 import { CHANGE_REQUEST_COMPOSED } from "./model"
 
 const exec = promisify(execFile)
@@ -272,7 +273,7 @@ test("the palette opens repository search, filters by label, loads more and open
   await settings.getByRole("button", { name: "Close", exact: true }).click()
   await hideSidebarSheet(page)
   await page.goto(`${session}?panel=changes`)
-  await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+  await appAction(page, "Search everything")
   const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
   await palette.getByRole("combobox").fill(">Pull requests")
   await palette.getByRole("option", { name: "Pull requests", exact: true }).click()
@@ -328,7 +329,7 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await page.getByRole("button", { name: "Open chat", exact: true }).click()
     await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toContainText("ACME-1")
 
-    await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+    await appAction(page, "Search everything")
     const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
     await palette.getByRole("combobox").fill(">Find an issue")
     await palette.getByRole("option", { name: "Find an issue", exact: true }).click()

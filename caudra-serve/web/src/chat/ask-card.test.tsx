@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { FormCard, PermissionCard } from "@/chat/ask-card"
 import type { Ask } from "@/chat/types"
+import { LONE_SEAT, seated } from "@/test/seat"
 
 /** The `session/request_permission` frames `caudra serve` sent in Ask mode for
  * a file edit and a file write outside the project and a deleting shell
@@ -121,7 +122,7 @@ describe("a form card", () => {
       params: CreateElicitationRequest & { message: string; requestedSchema: ElicitationSchema }
     }
     const ask: Ask = { kind: "form", requestId: frame.id, message: frame.params.message, schema: frame.params.requestedSchema }
-    const markup = renderToStaticMarkup(<FormCard ask={ask} answer={() => undefined} />)
+    const markup = renderToStaticMarkup(seated(<FormCard ask={ask} answer={() => undefined} seat={LONE_SEAT} />))
 
     expect(fieldOf(markup, "confirm")).toMatch(/type="checkbox"[^>]*checked=""/)
     expect(fieldOf(markup, "count")).toMatch(/type="number"[^>]*step="1"[^>]*value="3"/)

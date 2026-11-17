@@ -17,7 +17,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
     ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_terminal_host::status::PaneState;
@@ -67,7 +67,7 @@ pub(super) const RUNS_ELSEWHERE: &str = "Only the node that runs this tab's sess
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionAddress {
     pub node: String,
-    pub session: CaudraId,
+    pub session: SessionId,
 }
 
 impl FromStr for SessionAddress {
@@ -105,7 +105,7 @@ pub type TabAttacher =
 /// Hands a session this process runs to the server of its state directory, which takes it
 /// over as a browser's take-over does, as `ReleaseWhen` says, and names where it runs there.
 pub type ServerMover =
-    Arc<dyn Fn(CaudraId, ReleaseWhen) -> Boxed<Result<SessionAddress, String>> + Send + Sync>;
+    Arc<dyn Fn(SessionId, ReleaseWhen) -> Boxed<Result<SessionAddress, String>> + Send + Sync>;
 
 /// Lists every session this process may attach to through the hubs it links to, by node.
 pub type AttachLister = Arc<dyn Fn() -> Boxed<Result<WireDirectory, String>> + Send + Sync>;
@@ -114,7 +114,7 @@ pub type AttachLister = Arc<dyn Fn() -> Boxed<Result<WireDirectory, String>> + S
 #[derive(Clone, Copy)]
 enum ListedFor {
     /// The `/attach` picker of the tab with this session.
-    Picker(CaudraId),
+    Picker(SessionId),
     /// The slash palette's `/attach` slot.
     Palette,
 }
@@ -168,7 +168,7 @@ pub(super) struct TabStart {
 
 /// A move to the server that ended: where the session runs now, or why it stayed.
 pub(super) struct Moved {
-    session: CaudraId,
+    session: SessionId,
     landed: Result<SessionAddress, String>,
 }
 
@@ -267,7 +267,7 @@ impl Attachments {
         }
     }
 
-    fn lease(&mut self, storage: &StateDir, id: CaudraId) -> Result<Arc<SessionLease>, String> {
+    fn lease(&mut self, storage: &StateDir, id: SessionId) -> Result<Arc<SessionLease>, String> {
         let leases = match &mut self.leases {
             Some(leases) => leases,
             None => {
@@ -509,7 +509,7 @@ impl EventLoop<'_> {
         &mut self,
         index: usize,
         source: SessionAddress,
-        item_id: Option<CaudraId>,
+        item_id: Option<ItemId>,
     ) {
         let Some(forking) = self.sessions[index].handles.fork_on_host(item_id) else {
             return self.sessions[index].app.flash(RUNS_ELSEWHERE.into());
@@ -849,7 +849,7 @@ mod tests {
     use caudra_providers::provider::Provider;
     use caudra_providers::{HistoryItemKind, Message};
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{SessionLease, StoredMode};
     use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
@@ -1181,7 +1181,7 @@ mod tests {
             Box::pin(async { Ok(false) })
         }
 
-        fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
+        fn adopt_fork(&self, _: ForkedSession) -> Resolving<SessionId> {
             Box::pin(async { Err(NO_HOST_LUA.into()) })
         }
 
@@ -1571,7 +1571,7 @@ mod tests {
                 0,
                 vec![Action::Attach(SessionAddress {
                     node: NODE.to_owned(),
-                    session: CaudraId::generate(),
+                    session: SessionId::generate(),
                 })],
             );
 
@@ -1676,7 +1676,7 @@ mod tests {
     fn a_completion_describes_its_session_by_node_title_and_state() {
         let address = SessionAddress {
             node: NODE.to_owned(),
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
         };
 
         let offered = completions(&listing(&address));
@@ -1694,7 +1694,7 @@ mod tests {
     fn a_typed_prefix_completes_to_a_listed_sessions_address() {
         let address = SessionAddress {
             node: NODE.to_owned(),
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
         };
 
         with_listing_loop(None, Some(lister(Ok(listing(&address)))), |event_loop| {
@@ -1719,7 +1719,7 @@ mod tests {
     /// what it was asked.
     fn mover(
         landed: Result<SessionAddress, String>,
-        asked: Sender<(CaudraId, ReleaseWhen)>,
+        asked: Sender<(SessionId, ReleaseWhen)>,
     ) -> ServerMover {
         Arc::new(move |session, when| {
             let _ = asked.send((session, when));
@@ -1793,7 +1793,7 @@ mod tests {
         let fork = hosted.address();
         let source = SessionAddress {
             node: NODE.to_owned(),
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
         };
 
         with_loop(Some(hosted.attacher()), None, |event_loop| {
@@ -2017,7 +2017,7 @@ mod tests {
 
     #[test]
     fn an_address_names_its_node_and_session_and_reads_back_as_written() {
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let written = format!("{NODE}/{session}");
 
         let address: SessionAddress = written.parse().unwrap();

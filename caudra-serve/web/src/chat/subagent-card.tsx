@@ -6,6 +6,10 @@ import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, useChildCalls } from "@/chat/transcript"
 import { Button } from "@/components/ui/button"
 
+export function openTranscriptText(calls: number): string {
+  return `Open transcript · ${calls} calls`
+}
+
 /** A child's calls, and the ways to stop it or move it to the background while it works. */
 export function ChildControls({ id, kind, active, background = false }: { id: string; kind: "subagent" | "task"; active: boolean; background?: boolean }) {
   const { sessionId, stopChild } = useContext(ServicesContext)
@@ -15,7 +19,7 @@ export function ChildControls({ id, kind, active, background = false }: { id: st
   return (
     <div className="flex flex-col gap-2">
       {tools.length > 0 && (
-        <Details title={`Open transcript · ${tools.length} calls`}>
+        <Details title={openTranscriptText(tools.length)}>
           <Entries entries={tools}>{(key) => <ToolRow key={key} id={key} />}</Entries>
         </Details>
       )}

@@ -17,7 +17,7 @@ pub use manifest::{
 };
 
 use async_trait::async_trait;
-use caudra_storage::{id::CaudraId, private_file::PrivateFileError};
+use caudra_storage::{id::OperationId as PermissionOperationId, private_file::PrivateFileError};
 use caudra_workspace::{
     ByteRange, CollectionRevision, ContinuationToken, LocalTransferPath, LocalTransferService,
     LocalTransferSource, OperationId, PreparedDirectoryPublication, PreparedTransferPublication,
@@ -1116,7 +1116,7 @@ fn byte_digest(bytes: &[u8]) -> Result<TransferDigest, TransferError> {
 }
 
 fn operation_id() -> Result<OperationId, TransferError> {
-    OperationId::new(format!("transfer-{}", CaudraId::generate()))
+    OperationId::new(format!("transfer-{}", PermissionOperationId::generate()))
         .map_err(|_| TransferError::Journal)
 }
 

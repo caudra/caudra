@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use caudra_decision::DecisionError;
 use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{SessionId, Task, WorkflowRunId, canonical_slug};
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::workflow::{
     WorkflowCallFinish, WorkflowCallKind, WorkflowCallStart, WorkflowEventKind, WorkflowRunPatch,
@@ -66,7 +66,7 @@ const SCRATCH_CONTENT_FIELD: &str = "content";
 pub(super) struct RunEnv {
     pub store: WorkflowStore,
     pub state_dir: StateDir,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub decisions: Option<Decisions>,
     pub project: String,
     pub runner: Arc<dyn TaskRunner>,
@@ -254,7 +254,7 @@ pub(super) fn launch(
 /// over.
 fn open_journal(
     state_dir: &StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
     run_id: &str,
     program: &Program,
 ) -> Result<(StoredJournal, Journal), ScriptJournalError> {
@@ -1077,8 +1077,11 @@ fn label_in_roster(snapshot: &RunSnapshot, key: CallKey) -> String {
         )
 }
 
+/// The task id of an agent that never got one of its own, after its run.
 pub(super) fn task_id(run_id: &str, key: CallKey) -> String {
-    format!("{run_id}{TASK_ID_SEPARATOR}{}", key.0)
+    let run = run_id.parse::<WorkflowRunId>();
+    let body = run.as_ref().map_or(run_id, WorkflowRunId::body);
+    canonical_slug::<Task>(&format!("{body}{TASK_ID_SEPARATOR}{}", key.0))
 }
 
 fn stored_call_kind(kind: CallKind) -> WorkflowCallKind {

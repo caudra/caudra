@@ -15,7 +15,7 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::WorkflowRunCard;
 use caudra_agent::{History, TaskCard};
 use caudra_providers::{ContentBlock, Message};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{GenerationId, SessionId as CaudraSessionId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateDir, paths};
@@ -188,7 +188,7 @@ struct TranscriptPage {
 #[serde(rename_all = "camelCase")]
 struct ReconcileRequest {
     #[serde(default)]
-    snapshot_id: Option<CaudraId>,
+    snapshot_id: Option<GenerationId>,
     #[serde(default)]
     have: Vec<String>,
 }
@@ -215,7 +215,7 @@ impl ReconcileRequest {
 struct ChildTranscriptPage {
     #[serde(flatten)]
     page: TranscriptPage,
-    snapshot_id: Option<CaudraId>,
+    snapshot_id: Option<GenerationId>,
     snapshot_changed: bool,
     stable_ids: bool,
     start: usize,
@@ -245,7 +245,7 @@ pub(crate) struct TranscriptSaves {
     parent: SessionId,
     told: HashMap<String, (Instant, u64)>,
     sessions: bool,
-    snapshots: HashMap<String, CaudraId>,
+    snapshots: HashMap<String, GenerationId>,
 }
 
 impl TranscriptSaves {
@@ -265,7 +265,7 @@ impl TranscriptSaves {
     pub(crate) fn observe_snapshots(
         &mut self,
         saves: &HashMap<String, TranscriptSave>,
-        snapshots: HashMap<String, CaudraId>,
+        snapshots: HashMap<String, GenerationId>,
         now: Instant,
     ) -> (Vec<Value>, Option<Instant>) {
         if !self.sessions {
@@ -513,7 +513,7 @@ fn transcript_page(
 struct Reconciled {
     updates: Vec<SessionUpdate>,
     span: PageSpan,
-    snapshot_id: Option<CaudraId>,
+    snapshot_id: Option<GenerationId>,
     snapshot_changed: bool,
     stable_ids: bool,
     saved: Vec<String>,
@@ -527,7 +527,7 @@ fn child_transcript_page(
     options: &ReconcileRequest,
     cwd: &Path,
     storage: &StateDir,
-    session: CaudraId,
+    session: CaudraSessionId,
 ) -> Result<Reconciled, AcpError> {
     let snapshot_id = transcript::snapshot(&messages);
     let stable_ids = messages
@@ -668,6 +668,7 @@ mod tests {
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, TestServer, web_fixture,
     };
+    use caudra_storage::id::MessageId;
 
     const TASK: &str = "task-7";
     const INVOCATION: &str = "invocation-7";
@@ -790,7 +791,7 @@ mod tests {
         });
         stored.save(&storage).unwrap();
         let mut history = History::default();
-        let id = CaudraId::generate();
+        let id = MessageId::generate();
         history.push_in(
             Message {
                 role: Role::Assistant,
@@ -866,7 +867,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().into());
         let mut history = History::default();
-        let first = CaudraId::generate();
+        let first = MessageId::generate();
         history.push_in(Message::user(GUIDANCE.into()), first);
         for _ in 0..TRANSCRIPT_PAGE_MESSAGES {
             history.push(Message::user(REPLY.into()));
@@ -881,7 +882,7 @@ mod tests {
         };
         let options = ReconcileRequest {
             snapshot_id: Some(if stale {
-                CaudraId::generate()
+                GenerationId::generate()
             } else {
                 snapshot
             }),
@@ -898,7 +899,7 @@ mod tests {
             &options,
             Path::new(STORED_CWD),
             &storage,
-            CaudraId::generate(),
+            CaudraSessionId::generate(),
         )
         .unwrap();
         assert_eq!(page.snapshot_changed, stale);
@@ -923,7 +924,7 @@ mod tests {
         let storage = StateDir::from_path(temp.path().into());
         let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
         stored.save(&storage).unwrap();
-        let id = CaudraId::generate();
+        let id = MessageId::generate();
         let mut history = History::default();
         history.push_in(
             Message {
@@ -971,8 +972,12 @@ mod tests {
     #[test_case(true; "rewrite_is_immediate")]
     fn child_snapshot_rewrites_bypass_the_save_notice_interval(rewritten: bool) {
         let now = Instant::now();
-        let old = CaudraId::generate();
-        let next = if rewritten { CaudraId::generate() } else { old };
+        let old = GenerationId::generate();
+        let next = if rewritten {
+            GenerationId::generate()
+        } else {
+            old
+        };
         let mut saves = HashMap::from([(
             INVOCATION.to_owned(),
             TranscriptSave {
@@ -1026,7 +1031,7 @@ mod tests {
                 ended: false,
             },
         );
-        let snapshot = CaudraId::generate();
+        let snapshot = GenerationId::generate();
         let (sent, _) =
             notices.observe_snapshots(&saves, HashMap::from([(INVOCATION.into(), snapshot)]), now);
         assert_eq!(sent.len(), 1);

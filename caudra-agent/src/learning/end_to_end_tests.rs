@@ -18,7 +18,7 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryScope};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::learning::LearningStore;
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
@@ -211,7 +211,7 @@ fn run_isolated(home: &Path) {
 }
 
 /// Two saved sessions of `project`, an hour old, each with two typed messages about `QUERY`.
-fn seed_sessions(state: &StateDir, project: &str) -> Vec<CaudraId> {
+fn seed_sessions(state: &StateDir, project: &str) -> Vec<SessionId> {
     let base = u64::try_from(now_ms()).unwrap() - HOUR_MS;
     (0..2)
         .map(|session| {

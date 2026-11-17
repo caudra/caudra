@@ -7,6 +7,7 @@ import { request as httpsRequest } from "node:https"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
+import { appAction } from "./menus"
 
 /** The Gitea or Forgejo server the live run writes to, `name[:port]`. Unset, the spec skips. */
 const HOST = process.env.CAUDRA_E2E_FORGE_LIVE_HOST
@@ -351,7 +352,7 @@ test("creates, reviews, merges and cleans up its own pull request on a live Gite
     })
 
     await test.step("Find the issue and show its attachment through the server", async () => {
-      await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+      await appAction(page, "Search everything")
       const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
       await palette.getByRole("combobox").fill(">Find an issue")
       await palette.getByRole("option", { name: "Find an issue", exact: true }).click()

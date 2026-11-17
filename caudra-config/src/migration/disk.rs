@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use caudra_storage::backups::{BackupScope, back_up_config};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::{InstanceLock, StateDir, open_instances, try_instance_lock};
 use jiff::Timestamp;
@@ -48,7 +48,7 @@ pub enum Outcome {
         file: &'static str,
         from: u32,
         latest: u32,
-        holders: Vec<CaudraId>,
+        holders: Vec<SessionId>,
     },
     /// Left as it is on disk, because it does not read, parse, or upgrade to
     /// text that loads. Its loader reports `error` as well.
@@ -99,7 +99,7 @@ enum Guard {
     },
     /// The caller holds the lock for the whole run.
     Held,
-    Busy(Vec<CaudraId>),
+    Busy(Vec<SessionId>),
     Unavailable(String),
 }
 
@@ -377,7 +377,7 @@ mod tests {
     use std::slice;
 
     use caudra_storage::backups::BackupScope;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::projects::project_id;
     use caudra_storage::sessions::SessionLease;
     use caudra_storage::{StateDir, hold_instance, try_instance_lock};
@@ -521,7 +521,7 @@ mod tests {
         }]
     }
 
-    fn blocked(holders: Vec<CaudraId>) -> Outcome {
+    fn blocked(holders: Vec<SessionId>) -> Outcome {
         Outcome::Blocked {
             file: BEHIND_FILE,
             from: 1,
@@ -648,7 +648,7 @@ mod tests {
     #[test_case(false ; "an_instance_hold")]
     fn another_running_caudra_blocks_a_format_change_but_not_a_stamp(lease: bool) {
         let fixture = Fixture::new(&[(BEHIND_FILE, LEGACY), (UNSTAMPED_FILE, UNSTAMPED)]);
-        let id = CaudraId::generate();
+        let id = SessionId::generate();
         let _lease = lease.then(|| SessionLease::acquire(&fixture.state_dir, id).unwrap());
         let _hold = (!lease).then(|| hold_instance(&fixture.state_dir).unwrap());
 

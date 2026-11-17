@@ -38,6 +38,7 @@ import {
 } from "@/sessions/held-banner"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { shownList } from "@/test/plain-list"
+import { LONE_SEAT, seated } from "@/test/seat"
 import { sourceOf } from "@/test/transcript"
 
 const SHOW_MORE = '[data-testid="show-more"]'
@@ -168,7 +169,7 @@ describe("a question's form", () => {
       type: "object",
       properties: { note: { type: "string", description: long } },
     } as ElicitationSchema
-    const { container } = mount(<FormCard ask={{ kind: "form", requestId: 1, message: long, schema }} answer={answer} />)
+    const { container } = mount(seated(<FormCard ask={{ kind: "form", requestId: 1, message: long, schema }} answer={answer} seat={LONE_SEAT} />))
     let submitted = 0
     container.querySelector("form")!.addEventListener("submit", () => submitted++)
 
@@ -662,7 +663,7 @@ describe("a form that stands in for one too long to show", () => {
   test("offers only to decline, and an enter that would submit sends nothing", () => {
     const answer = mock((_: unknown, __: unknown) => undefined)
     const { container } = mount(
-      <FormCard ask={{ kind: "form", requestId: 1, message: STOOD_IN, schema, replaced: true }} answer={answer} />
+      seated(<FormCard ask={{ kind: "form", requestId: 1, message: STOOD_IN, schema, replaced: true }} answer={answer} seat={LONE_SEAT} />)
     )
 
     act(() => {

@@ -34,7 +34,7 @@ use caudra_providers::{
     Timeouts, expand_message,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
@@ -57,6 +57,7 @@ use crate::outbound::{
 use crate::ownership::SessionOwnership;
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
+use crate::structured;
 use crate::translate::META_NAMESPACE;
 use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
@@ -102,8 +103,8 @@ const CHAT_FIXTURES: &str = "../caudra-serve/web/src/chat/fixtures/acp";
 /// Set to `1`, rewrites the web client's fixtures instead of checking them.
 const BLESS: &str = "CAUDRA_ACP_BLESS";
 /// Stand for the ids every test makes up anew, in a fixture.
-pub(crate) const FIXTURE_SESSION_ID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
-pub(crate) const FIXTURE_MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+pub(crate) const FIXTURE_SESSION_ID: &str = "ses_0vkjvr2phecyyz4a0pmkzqbyq8";
+pub(crate) const FIXTURE_MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
 /// A one-page PDF, as a prompt's `resource` block carries it.
 pub(crate) const PDF_DATA: &str = "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvUGFnZSA+PgplbmRvYmoK";
 pub(crate) const PDF_NAME: &str = "Q3 report.pdf";
@@ -111,6 +112,7 @@ pub(crate) const PDF_NAME: &str = "Q3 report.pdf";
 pub(crate) const PDF_URI: &str = "attachment:0c1d/Q3%20report.pdf";
 pub(crate) const PDF_QUESTION: &str = "What does the report conclude?";
 pub(crate) const ZIP_MIME: &str = "application/zip";
+pub(crate) const THOUGHT_CHUNK: &str = "agent_thought_chunk";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Wire {
@@ -189,6 +191,27 @@ pub(crate) fn blob_block(data: &str, mime: Option<&str>) -> Value {
     json!({"type": "resource", "resource": {"uri": PDF_URI, "blob": data, "mimeType": mime}})
 }
 
+/// What `frames` tell of thinking, in order: the message id of each thought
+/// chunk, and the type of each notice saying how long a thought took.
+pub(crate) fn thought_timeline(frames: &[Value]) -> Vec<Value> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let event = &frame["params"]["event"];
+            let update = &frame["params"]["update"];
+            if frame["method"] == structured::EVENT_METHOD
+                && event["type"] == structured::THINKING_DURATION
+            {
+                Some(event["type"].clone())
+            } else if update["sessionUpdate"] == THOUGHT_CHUNK {
+                Some(update["messageId"].clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// What `settling` comes to, which `what` names, failing the test once
 /// [`SETTLE_TIMEOUT`] passes rather than waiting on it for good.
 pub(crate) async fn settled<T>(what: &str, settling: impl Future<Output = T>) -> T {
@@ -225,7 +248,7 @@ pub(crate) struct Held {
 impl HeldStarts {
     pub(crate) fn hold(
         params: &mut AcpParams,
-        held: impl Fn(CaudraId, StartStep) -> bool + Send + Sync + 'static,
+        held: impl Fn(CaudraSessionId, StartStep) -> bool + Send + Sync + 'static,
     ) -> Self {
         let (entered_tx, entered) = flume::unbounded();
         let sized = Arc::new(AtomicUsize::new(0));
@@ -409,7 +432,7 @@ pub(crate) const OWED_RUN: u64 = 1;
 /// Makes `pending` owe request `id`, which named its prompt `prompt_id`, the
 /// answer of the turn run [`OWED_RUN`] took its prompt in.
 pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
-    let group = CaudraId::generate();
+    let group = MessageId::generate();
     let prompt = Prompt::new(
         group,
         caller(id),
@@ -420,7 +443,7 @@ pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
             plan_choice: None,
         },
         Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: String::new(),
         },
         false,
@@ -432,7 +455,7 @@ pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
 
 /// [`owe_named`], as a client without a prompt id would send it.
 pub(crate) fn owe(pending: &PendingState, id: i64) {
-    owe_named(pending, id, &CaudraId::generate().to_string());
+    owe_named(pending, id, &MessageId::generate().to_string());
 }
 
 /// Request `id` on the one connection a test speaks for.
@@ -821,7 +844,7 @@ impl TestServer {
         if self.server.sessions.is_empty() {
             self.answers = pending_answer(&answers);
         }
-        let session = SessionRef::from(CaudraId::generate());
+        let session = SessionRef::from(CaudraSessionId::generate());
         let lease = Arc::new(SessionLease::acquire(&state_dir(), session.id()).unwrap());
         let handle = prepare(InteractiveHandle::for_test(
             state_dir(),
@@ -834,6 +857,7 @@ impl TestServer {
             mcp: Live::default(),
             shares_mcp: false,
             tab: false,
+            native_questions: false,
             published: false,
             private: false,
             stop_fence: None,

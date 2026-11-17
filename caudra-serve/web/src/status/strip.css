@@ -6,7 +6,7 @@
   display: flex;
   height: 1.75rem;
   flex: none;
-  overflow: hidden;
+  overflow-x: clip;
   font-size: 0.75rem;
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
@@ -27,7 +27,7 @@
   align-items: center;
   gap: 0.5rem;
 }
-.status-activity:has(+ .status-usage:not(:empty))::after {
+.status-activity:has(+ :is(.status-usage:not(:empty), .todo-chip, .status-actions))::after {
   content: "";
   flex: none;
   align-self: stretch;
@@ -72,7 +72,9 @@
   padding-inline-start: 0.5rem;
 }
 
-.status-usage {
+.status-usage,
+.todo-chip,
+.status-action {
   display: flex;
   flex: none;
   height: 1.5rem;
@@ -81,12 +83,37 @@
   padding: 0 0.375rem;
   border-radius: var(--radius-md);
 }
+.todo-chip {
+  gap: 0.375rem;
+  margin-inline-start: auto;
+}
+.status-actions {
+  display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 0.125rem;
+  margin-inline-start: auto;
+}
+.status-action {
+  position: relative;
+  min-width: 1.5rem;
+  justify-content: center;
+}
+:is(.todo-chip, .status-action) svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
 .status-usage:hover,
-.status-usage[data-state="open"] {
+.status-usage[data-state="open"],
+.todo-chip:hover,
+.todo-chip[aria-expanded="true"],
+.status-action:hover,
+.status-action[data-state="open"] {
   background: var(--muted);
   color: var(--foreground);
 }
-.status-usage:focus-visible {
+:is(.status-usage, .todo-chip, .status-action):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
@@ -165,11 +192,27 @@
   .status-strip {
     height: 2.25rem;
   }
-  .status-usage {
+  .status-usage,
+  .todo-chip,
+  .status-action {
     height: 2.25rem;
   }
-  [data-short-viewport] :is(.status-strip, .status-usage) {
+  [data-short-viewport] :is(.status-strip, .status-usage, .todo-chip, .status-action) {
     height: 1.75rem;
+  }
+  /* A finger's target reaches above and below the strip rather than making it taller. */
+  .status-action {
+    --touch-target: 2.75rem;
+    min-width: var(--touch-target);
+  }
+  .status-action::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 100%;
+    height: var(--touch-target);
+    translate: 0 -50%;
   }
 }
 .status-prefill {
@@ -219,6 +262,11 @@
   }
 }
 @container status-activity (max-width: 17rem) {
+  .status-prefill-label {
+    display: none;
+  }
+}
+@container status-activity (max-width: 12rem) {
   .status-prefill-counts {
     display: none;
   }

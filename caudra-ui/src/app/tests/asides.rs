@@ -224,7 +224,7 @@ fn following_up_at_once_runs_only_the_first_follow_up() {
             None,
             AsidePrompt::Question(BTW_FOLLOW_UP.into()),
             Some(Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: label.into(),
             }),
         )
@@ -1908,7 +1908,7 @@ fn the_extract_header_names_the_model_once_it_is_resolved() {
     assert!(!waiting.contains(EXTRACT_SPEC), "{waiting}");
 
     tx.send(AgentEvent::MessageStarted {
-        id: CaudraId::generate(),
+        id: MessageId::generate(),
         model: EXTRACT_SPEC.into(),
         thinking: None,
     })

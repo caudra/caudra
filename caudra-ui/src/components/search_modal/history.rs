@@ -10,7 +10,7 @@ use caudra_grab::grab_scope;
 use caudra_storage::history_search::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryRef, HistorySort, HistoryStream, NeighbourPreview,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_workbench::PointerShape;
 use caudra_workbench::keys::{LIST_FIRST, LIST_LAST};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -117,7 +117,7 @@ pub(crate) struct HistoryPane {
     preview_rows: u16,
     preview_height: u16,
     preview_anchored: bool,
-    this_session: Option<CaudraId>,
+    this_session: Option<SessionId>,
     this_project: String,
     list_area: Rect,
     preview_area: Rect,
@@ -158,7 +158,7 @@ impl HistoryPane {
 
     /// Where the search runs from: hits in this session are marked, and hits in this project
     /// leave their project out.
-    pub(super) fn bind(&mut self, session: Option<CaudraId>, project: String, rerank: bool) {
+    pub(super) fn bind(&mut self, session: Option<SessionId>, project: String, rerank: bool) {
         self.this_session = session;
         self.this_project = project;
         self.rerank_available = rerank;

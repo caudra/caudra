@@ -19,7 +19,7 @@ use caudra_providers::{
     HistoryItem, HistoryItemKind, Message, PeerAssignment, PeerAudience, PeerMessageOrigin,
     UserOrigin,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{PeerMessage, PeerMessageId, SessionId, canonical_slug};
 pub use caudra_storage::messages::{
     ChannelSummary, HistoryVersion, MessageChannel, QueuedWork, WorkGroup, WorkItem, WorkOutcome,
     WorkState,
@@ -181,13 +181,13 @@ const STATUS_DROPPED: &str = "dropped";
 const UNAVAILABLE: &str = "Local peer messaging is unavailable on this platform";
 #[cfg(all(debug_assertions, unix))]
 const TEST_HISTORY_DIRECTORY: &str = "history";
-static REGISTRATIONS: OnceLock<Mutex<HashMap<CaudraId, Weak<SessionInner>>>> = OnceLock::new();
+static REGISTRATIONS: OnceLock<Mutex<HashMap<SessionId, Weak<SessionInner>>>> = OnceLock::new();
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static PROCESS_BYTES: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct PeerDescriptor {
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub name: String,
     pub cwd: PathBuf,
     pub mode: AgentMode,
@@ -200,7 +200,7 @@ pub struct PeerDescriptor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub target: String,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
@@ -544,9 +544,9 @@ struct HostInner {
     /// Whether this process takes and sends messages, or only lists what its
     /// sessions do.
     messaging: bool,
-    sessions: Mutex<HashMap<CaudraId, Weak<SessionInner>>>,
-    presences: Mutex<HashMap<CaudraId, Presence>>,
-    reserved: Mutex<HashMap<CaudraId, HandleClaim>>,
+    sessions: Mutex<HashMap<SessionId, Weak<SessionInner>>>,
+    presences: Mutex<HashMap<SessionId, Presence>>,
+    reserved: Mutex<HashMap<SessionId, HandleClaim>>,
     bytes: Arc<AtomicUsize>,
     changed: Event,
     #[cfg(unix)]
@@ -565,7 +565,7 @@ struct HostInner {
 /// messages, until the presence drops.
 pub struct PeerPresence {
     host: Arc<HostInner>,
-    session: CaudraId,
+    session: SessionId,
     generation: String,
     /// What was last listed, so reporting it again costs a comparison only.
     listed: Option<Presence>,
@@ -632,7 +632,7 @@ struct Arrival {
     at: Instant,
     /// The sending session, which outlives its routes, so a restart or a
     /// new script run resets neither its rate nor its duplicates.
-    session: CaudraId,
+    session: SessionId,
     text: [u8; 32],
 }
 
@@ -947,7 +947,7 @@ pub struct PeerClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Route {
     host: String,
-    session: CaudraId,
+    session: SessionId,
     generation: String,
 }
 
@@ -1139,7 +1139,7 @@ impl Delivery {
     }
 
     fn has_valid_metadata(&self) -> bool {
-        (valid_name(&self.message_id, MESSAGE_WORDS) || valid_token(&self.message_id))
+        (message_id(&self.message_id).is_some() || valid_token(&self.message_id))
             && valid_token(&self.sender.route.host)
             && valid_token(&self.sender.route.generation)
             && !self.text.is_empty()
@@ -1190,7 +1190,7 @@ enum Request {
     Release {
         version: u32,
         host: String,
-        session: CaudraId,
+        session: SessionId,
         when: ReleaseWhen,
         deadline_ms: u64,
     },
@@ -1259,7 +1259,7 @@ fn process_bytes() -> Arc<AtomicUsize> {
         .clone()
 }
 
-fn registrations() -> &'static Mutex<HashMap<CaudraId, Weak<SessionInner>>> {
+fn registrations() -> &'static Mutex<HashMap<SessionId, Weak<SessionInner>>> {
     REGISTRATIONS.get_or_init(Mutex::default)
 }
 
@@ -1315,31 +1315,46 @@ fn handle_in_use(handle: &str) -> String {
 
 /// The messaging name a session that never stored one answers to while it
 /// is free: the first it tries, the same on every run.
-pub fn default_handle(session: CaudraId) -> String {
+pub fn default_handle(session: SessionId) -> String {
     generated_handle(session, 0)
 }
 
 /// The names a session without a free stored name tries, in order. The
 /// first is its [`default_handle`], so it needs no saving; the rest only
 /// matter while the same session is open twice.
-fn generated_handles(session: CaudraId) -> impl Iterator<Item = String> {
+fn generated_handles(session: SessionId) -> impl Iterator<Item = String> {
     iter::once(default_handle(session))
         .chain((1..MAX_NAME_ATTEMPTS as u64).map(move |attempt| generated_handle(session, attempt)))
 }
 
-fn generated_handle(session: CaudraId, attempt: u64) -> String {
+fn generated_handle(session: SessionId, attempt: u64) -> String {
     derived_phrase(
         HANDLE_DOMAIN,
         &[session.as_bytes().as_slice(), &attempt.to_be_bytes()].concat(),
     )
 }
 
-fn message_name() -> Result<String, String> {
+fn words() -> Result<String, String> {
     random_task_id().map_err(|error| format!("Peer randomness unavailable: {error}"))
 }
 
+fn message_name() -> Result<String, String> {
+    PeerMessageId::from_body(&words()?)
+        .map(PeerMessageId::into_string)
+        .map_err(|error| error.to_string())
+}
+
 fn peer_name() -> Result<String, String> {
-    Ok(format!("{}-{}", message_name()?, message_name()?))
+    Ok(format!("{}-{}", words()?, words()?))
+}
+
+/// `value` as the message name it spells, with or without the prefix older
+/// peers send it without.
+fn message_id(value: &str) -> Option<PeerMessageId> {
+    value
+        .parse::<PeerMessageId>()
+        .ok()
+        .filter(|id| valid_name(id.body(), MESSAGE_WORDS))
 }
 
 impl<T> NameTable<T> {
@@ -1768,7 +1783,7 @@ impl PeerHost {
 
     /// Lists `session` to every process of this user that asks, until the
     /// presence drops, with what it does once [`PeerPresence::report`] says.
-    pub fn show(&self, session: CaudraId) -> Result<PeerPresence, String> {
+    pub fn show(&self, session: SessionId) -> Result<PeerPresence, String> {
         Ok(PeerPresence {
             host: Arc::clone(&self.0),
             session,
@@ -1889,7 +1904,7 @@ impl PeerHost {
 
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
-    pub async fn reserve_handle(&self, session: CaudraId, handle: &str) -> Result<(), String> {
+    pub async fn reserve_handle(&self, session: SessionId, handle: &str) -> Result<(), String> {
         if let Some(claim) = self.0.claim(session, handle)? {
             lock(&self.0.reserved).insert(session, claim);
             return Ok(());
@@ -1910,7 +1925,7 @@ impl PeerHost {
 }
 
 impl PeerPresence {
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.session
     }
 
@@ -1942,7 +1957,7 @@ impl PeerPresence {
         self.listed = Some(presence);
     }
 
-    fn withdraw(&self, presences: &mut HashMap<CaudraId, Presence>) {
+    fn withdraw(&self, presences: &mut HashMap<SessionId, Presence>) {
         if presences
             .get(&self.session)
             .is_some_and(|listed| listed.generation == self.generation)
@@ -1959,13 +1974,13 @@ impl Drop for PeerPresence {
 }
 
 impl PeerSession {
-    pub fn lookup(id: CaudraId) -> Option<Self> {
+    pub fn lookup(id: SessionId) -> Option<Self> {
         let session = lock(registrations()).get(&id).and_then(Weak::upgrade)?;
         let open = lock(&session.state).open;
         open.then_some(Self(session))
     }
 
-    pub fn session_id(&self) -> CaudraId {
+    pub fn session_id(&self) -> SessionId {
         self.0.route.session
     }
 
@@ -2154,7 +2169,7 @@ impl PeerSession {
     /// shares stays unlisted all the same, as it addresses no one session.
     pub async fn list_named_without(
         &self,
-        hidden: &HashSet<CaudraId>,
+        hidden: &HashSet<SessionId>,
     ) -> Result<Vec<PeerSummary>, String> {
         let mut peers = self.list().await?;
         forget_shared_handles(&mut peers);
@@ -2198,7 +2213,7 @@ impl PeerSession {
                 .map(|name| {
                     state
                         .message_names
-                        .get(name)
+                        .get(&canonical_slug::<PeerMessage>(name))
                         .filter(|identity| identity.involves(&route))
                         .cloned()
                         .ok_or(UNKNOWN_REPLY)
@@ -3250,14 +3265,15 @@ impl SessionState {
             message_id: delivery.message_id.clone(),
             recipients: Vec::new(),
         };
-        let preferred =
-            valid_name(&delivery.message_id, MESSAGE_WORDS).then_some(delivery.message_id.as_str());
+        let preferred = message_id(&delivery.message_id);
         let alias = (!delivery.sender.external && delivery.sender.handle.is_none())
             .then(|| self.peer_names.name(sender.as_str(), None, peer_name))
             .transpose()?;
-        let name = self
-            .message_names
-            .name(&identity, preferred, message_name)?;
+        let name = self.message_names.name(
+            &identity,
+            preferred.as_ref().map(PeerMessageId::as_str),
+            message_name,
+        )?;
         Ok(Naming {
             sender,
             identity,
@@ -3819,7 +3835,7 @@ impl Drop for PeerClaim {
 
 impl HostInner {
     /// `None` when another live session holds the name.
-    fn claim(&self, session: CaudraId, handle: &str) -> Result<Option<HandleClaim>, String> {
+    fn claim(&self, session: SessionId, handle: &str) -> Result<Option<HandleClaim>, String> {
         let handle = parse_handle(handle)?;
         if let Some(claim) = lock(&self.reserved).remove(&session)
             && claim.handle == handle
@@ -3886,7 +3902,7 @@ impl HostInner {
                 })
             })
             .collect();
-        let registered: HashSet<CaudraId> = peers.iter().map(|peer| peer.session_id).collect();
+        let registered: HashSet<SessionId> = peers.iter().map(|peer| peer.session_id).collect();
         let mut unregistered: Vec<_> = presences
             .iter()
             .filter(|(session, _)| !registered.contains(session))
@@ -3923,7 +3939,7 @@ impl HostInner {
     /// Whether this host lists `session`, for messaging or only for what it
     /// does.
     #[cfg(unix)]
-    fn lists(&self, session: CaudraId) -> bool {
+    fn lists(&self, session: SessionId) -> bool {
         lock(&self.presences).contains_key(&session)
             || lock(&self.sessions)
                 .get(&session)
@@ -3935,7 +3951,7 @@ impl HostInner {
     /// [`PeerHost::take_releases`], and answers as it does, or that it did not
     /// by the deadline.
     #[cfg(unix)]
-    async fn release(&self, session: CaudraId, when: ReleaseWhen, deadline_ms: u64) -> Response {
+    async fn release(&self, session: SessionId, when: ReleaseWhen, deadline_ms: u64) -> Response {
         let refused = |reason: &str| Response::Error {
             reason: reason.into(),
         };
@@ -4044,7 +4060,7 @@ mod tests {
         MessagingConfig,
     };
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     use caudra_terminal_host::status::{PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
@@ -4086,11 +4102,11 @@ mod tests {
     const REFUSED: &str = "refused";
     const RATE_LIMITED: &str = "rate_limited";
     const UNKNOWN: &str = "unknown";
-    const MESSAGE_NAME: &str = "brisk-calm-otter";
-    const OTHER_MESSAGE_NAME: &str = "gentle-bright-falcon";
-    const THIRD_MESSAGE_NAME: &str = "quiet-keen-wren";
-    const FOURTH_MESSAGE_NAME: &str = "steady-warm-heron";
-    const FREE_MESSAGE_NAME: &str = "amber-swift-lark";
+    const MESSAGE_NAME: &str = "pmsg_brisk-calm-otter";
+    const OTHER_MESSAGE_NAME: &str = "pmsg_gentle-bright-falcon";
+    const THIRD_MESSAGE_NAME: &str = "pmsg_quiet-keen-wren";
+    const FOURTH_MESSAGE_NAME: &str = "pmsg_steady-warm-heron";
+    const FREE_MESSAGE_NAME: &str = "pmsg_amber-swift-lark";
     const PEER_NAME: &str = "brisk-calm-otter-gentle-bright-falcon";
     const OTHER_PEER_NAME: &str = "gentle-bright-falcon-brisk-calm-otter";
     const REQUEST_ID: &str = "named-request";
@@ -4157,7 +4173,7 @@ mod tests {
 
     pub(super) fn descriptor(cwd: &Path, inbound: InboundPolicy) -> PeerDescriptor {
         PeerDescriptor {
-            session_id: CaudraId::generate(),
+            session_id: SessionId::generate(),
             name: "peer".into(),
             cwd: cwd.to_owned(),
             mode: AgentMode::Build,
@@ -4184,6 +4200,11 @@ mod tests {
         (directory, host, session)
     }
 
+    fn minted_message_name(name: &str) -> bool {
+        name.strip_prefix("pmsg_")
+            .is_some_and(|words| valid_name(words, MESSAGE_WORDS))
+    }
+
     fn delivery(session: &PeerSession) -> Delivery {
         let message_id = lock(&session.0.state)
             .message_names
@@ -4200,7 +4221,7 @@ mod tests {
             sender: Sender {
                 route: Route {
                     host: token().unwrap(),
-                    session: CaudraId::generate(),
+                    session: SessionId::generate(),
                     generation: token().unwrap(),
                 },
                 name: "sender".into(),
@@ -4405,7 +4426,7 @@ mod tests {
             reused.message_id = evicted.message_id.clone();
             let renamed = receive_and_commit(&session, reused);
             assert_ne!(renamed.message_id, evicted.message_id);
-            assert!(valid_name(&renamed.message_id, MESSAGE_WORDS));
+            assert!(minted_message_name(&renamed.message_id));
             assert!(lock(&session.0.state).outgoing.is_empty());
         });
     }
@@ -4523,12 +4544,9 @@ mod tests {
         let claim = session.claim().unwrap();
         let observation = claim.messages()[0].clone();
         let origin = observation.peer_event.as_ref().unwrap();
-        assert!(valid_name(&origin.message_id, MESSAGE_WORDS));
+        assert!(minted_message_name(&origin.message_id));
         assert!(valid_name(&origin.reply_target, PEER_WORDS));
-        assert!(valid_name(
-            origin.reply_to.as_deref().unwrap(),
-            MESSAGE_WORDS
-        ));
+        assert!(minted_message_name(origin.reply_to.as_deref().unwrap()));
         let framed = observation.first_text_content().unwrap();
         for raw in [
             delivery.message_id.clone(),
@@ -4576,7 +4594,7 @@ mod tests {
         assert_eq!(held.len(), 2);
         assert_eq!(held[0].message_id, MESSAGE_NAME);
         assert_ne!(held[0].message_id, held[1].message_id);
-        assert!(valid_name(&held[1].message_id, MESSAGE_WORDS));
+        assert!(minted_message_name(&held[1].message_id));
         session.approve(&held[1].message_id).unwrap();
         let claim = session.claim().unwrap();
         let origin = claim.messages()[0].peer_event.as_ref().unwrap();
@@ -5178,7 +5196,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
-            assert!(valid_name(&receipt.message_id, MESSAGE_WORDS));
+            assert!(minted_message_name(&receipt.message_id));
             assert_eq!(
                 sender
                     .send_named(target, TEXT, None, REQUEST_ID)
@@ -5737,7 +5755,7 @@ mod tests {
             let peer = messaging
                 .register(descriptor(directory.path(), InboundPolicy::Auto))
                 .unwrap();
-            let session = CaudraId::generate();
+            let session = SessionId::generate();
             let mut presence = listed.show(session).unwrap();
             presence.report(SHOWN_TITLE, directory.path(), working());
 
@@ -5784,7 +5802,7 @@ mod tests {
             let mut kept = HashSet::new();
             for (index, host) in listed.iter().enumerate() {
                 for _ in 0..SHOWN_PER_HOST {
-                    let session = CaudraId::generate();
+                    let session = SessionId::generate();
                     let mut presence = host.show(session).unwrap();
                     presence.report(SHOWN_TITLE, directory.path(), working());
                     presences.push(presence);
@@ -5805,7 +5823,7 @@ mod tests {
                 .collect();
 
             let others = sessions[0].list().await.unwrap();
-            let shown: HashSet<CaudraId> = listed_sessions(directory.path())
+            let shown: HashSet<SessionId> = listed_sessions(directory.path())
                 .await
                 .into_iter()
                 .filter(|listed| listed.status_only)
@@ -5828,7 +5846,7 @@ mod tests {
         smol::block_on(async {
             let directory = directory();
             let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
-            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            let mut presence = listed.show(SessionId::generate()).unwrap();
             presence.report(SHOWN_TITLE, directory.path(), working());
             let sender_host = host(directory.path());
             let sender = sender_host
@@ -5886,7 +5904,7 @@ mod tests {
                 .collect();
             let presences: Vec<_> = (0..super::MAX_SESSIONS)
                 .map(|_| {
-                    let mut presence = listed.show(CaudraId::generate()).unwrap();
+                    let mut presence = listed.show(SessionId::generate()).unwrap();
                     presence.report(
                         SHOWN_TITLE,
                         directory.path(),
@@ -5921,8 +5939,8 @@ mod tests {
             let directory = directory();
             let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
             let cwd = PathBuf::from(cwd_unit.repeat(LONG_CWD_BYTES / cwd_unit.len()));
-            let mut sessions: Vec<CaudraId> = (0..super::MAX_SESSIONS)
-                .map(|_| CaudraId::generate())
+            let mut sessions: Vec<SessionId> = (0..super::MAX_SESSIONS)
+                .map(|_| SessionId::generate())
                 .collect();
             let _presences: Vec<_> = sessions
                 .iter()
@@ -5947,7 +5965,7 @@ mod tests {
                 .into_iter()
                 .filter(|listed| listed.status_only)
                 .collect();
-            let shown: Vec<CaudraId> = roster.iter().map(|listed| listed.session_id).collect();
+            let shown: Vec<SessionId> = roster.iter().map(|listed| listed.session_id).collect();
             assert!(!shown.is_empty() && shown.len() < sessions.len());
             let fits = super::fits_frame(&roster);
             let next = roster.last().cloned().map(|last| PeerInfo {
@@ -6005,7 +6023,7 @@ mod tests {
         smol::block_on(async {
             let directory = directory();
             let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
-            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            let mut presence = listed.show(SessionId::generate()).unwrap();
             presence.report(SHOWN_TITLE, directory.path(), working());
             let cwd = moved_to.map_or_else(
                 || directory.path().to_owned(),
@@ -6029,7 +6047,7 @@ mod tests {
         smol::block_on(async {
             let (directory, _host, session) = fixture(InboundPolicy::Auto);
             let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
-            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            let mut presence = listed.show(SessionId::generate()).unwrap();
             presence.report(&unit.repeat(repeats), directory.path(), working());
 
             let sessions = listed_sessions(directory.path()).await;
@@ -6057,7 +6075,7 @@ mod tests {
         smol::block_on(async {
             let (directory, _host, session) = fixture(InboundPolicy::Auto);
             let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
-            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            let mut presence = listed.show(SessionId::generate()).unwrap();
             if listed_first {
                 presence.report(SHOWN_TITLE, directory.path(), working());
             }
@@ -6167,7 +6185,7 @@ mod tests {
 
     #[test]
     fn generated_names_are_pinned_to_their_session() {
-        let session = CaudraId::from_bytes(PINNED_SESSION);
+        let session = SessionId::from_bytes(PINNED_SESSION);
         assert_eq!(
             generated_handles(session).next().as_deref(),
             Some(GENERATED_HANDLE)
@@ -6176,7 +6194,7 @@ mod tests {
 
     #[test]
     fn generated_names_are_distinct_three_word_messaging_names() {
-        let names: Vec<_> = generated_handles(CaudraId::from_bytes(PINNED_SESSION)).collect();
+        let names: Vec<_> = generated_handles(SessionId::from_bytes(PINNED_SESSION)).collect();
         assert_eq!(names.len(), MAX_NAME_ATTEMPTS);
         assert!(
             names
@@ -6321,7 +6339,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 second
-                    .reserve_handle(CaudraId::generate(), HANDLE)
+                    .reserve_handle(SessionId::generate(), HANDLE)
                     .await
                     .unwrap_err(),
                 handle_in_use(HANDLE)
@@ -6330,7 +6348,7 @@ mod tests {
             holder.claim_handle().unwrap();
             assert!(lock(&first.0.reserved).is_empty());
             let conflict = second
-                .reserve_handle(CaudraId::generate(), HANDLE)
+                .reserve_handle(SessionId::generate(), HANDLE)
                 .await
                 .unwrap_err();
             assert!(conflict.contains(&descriptor.name), "{conflict}");
@@ -6453,7 +6471,7 @@ mod tests {
         let snapshot = session.inbox_snapshot().unwrap();
         assert_eq!(snapshot.messages.len(), 1);
         let summary = &snapshot.messages[0];
-        assert!(valid_name(&summary.message_id, MESSAGE_WORDS));
+        assert!(minted_message_name(&summary.message_id));
         assert_ne!(summary.message_id, delivery.message_id);
         assert_eq!(summary.sender_name, delivery.sender.name);
         assert_eq!(summary.workspace, delivery.sender.canonical_cwd);
@@ -8159,7 +8177,7 @@ mod tests {
             Cause::RecipientGone => {
                 let gone = Route {
                     host: token().unwrap(),
-                    session: CaudraId::generate(),
+                    session: SessionId::generate(),
                     generation: token().unwrap(),
                 };
                 (automation, word_target(&sender, &gone), TEXT, None)

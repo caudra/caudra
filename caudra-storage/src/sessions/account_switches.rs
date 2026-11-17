@@ -7,7 +7,7 @@
 
 use rusqlite::{Row, Transaction, TransactionBehavior, params};
 
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 
 /// Rows each session keeps. An insert past it drops the oldest.
@@ -55,7 +55,7 @@ impl SessionDatabase {
     /// transaction.
     pub fn insert_account_switches(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         switches: &[StoredAccountSwitch],
     ) -> Result<(), SessionError> {
         if switches.is_empty() {
@@ -98,7 +98,7 @@ impl SessionDatabase {
     /// A session's rows, oldest first.
     pub fn load_account_switches(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<StoredAccountSwitch>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {ACCOUNT_SWITCH_COLUMNS} FROM account_switches WHERE session_id = ?1 \
@@ -152,7 +152,7 @@ mod tests {
 
     type TestSession = Session<Value, Value, Value>;
 
-    fn open() -> (TempDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let mut database =
             SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf())).unwrap();

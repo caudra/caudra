@@ -111,7 +111,7 @@ Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK
 
 ### Rewind, retry, and fork (experimental)
 
-A session can go back to before one of its prompts, named by the `messageId` its `user_message_chunk` carries when a load replays it. A client can choose that id when it sends the prompt, in `_meta.caudra.messageId`, so it can rewind to the prompt before any reload. The id is a Caudra id, 16 bytes in base58 like a session id, and any other value fails with `invalid_params`. So does an id the conversation already holds or a waiting prompt already has. A retry may reuse the id of the prompt it rewinds.
+A session can go back to before one of its prompts, named by the `messageId` its `user_message_chunk` carries when a load replays it. A client can choose that id when it sends the prompt, in `_meta.caudra.messageId`, so it can rewind to the prompt before any reload. The id is a Caudra message id, such as `msg_01k8zpx2scfn79y451pb1x9sfp`, or the bare base58 form older clients sent. Any other value fails with `invalid_params`, an id of another kind such as a `ses_` session id included. So does an id the conversation already holds or a waiting prompt already has. A retry may reuse the id of the prompt it rewinds.
 
 | Method | What it does |
 | --- | --- |
@@ -129,7 +129,7 @@ A side question asks about a session's conversation without adding to it, as `/b
 
 | Method | What it does |
 | --- | --- |
-| `_caudra/btw/ask` | Takes `sessionId`, `question`, and optionally `newThread`. Answers `{"asideId", "runId"}` at once, then streams the answer as notifications. A follow-up continues the earlier questions and answers while the conversation has not moved. Once it has moved, the side conversation starts again from the conversation as it stands and quotes the earlier side questions, as the TUI does. `newThread: true` starts it again without them |
+| `_caudra/btw/ask` | Takes `sessionId`, `question`, and optionally `newThread` or `clarify`. Answers `{"asideId", "runId"}` at once, then streams the answer as notifications. A follow-up continues the earlier questions and answers while the conversation has not moved. Once it has moved, the side conversation starts again from the conversation as it stands and quotes the earlier side questions, as the TUI does. `newThread: true` starts it again without them |
 | `_caudra/btw/cancel` | Takes `sessionId`, and optionally `runId`. Stops the side question being answered and answers `{"cancelled": true}`, or `{"cancelled": false}` when none was running. With `runId`, it stops only that run |
 
 Every connection attached to the session gets each notification, whichever connection asked. Each one carries `sessionId`, `asideId`, and:
@@ -142,6 +142,8 @@ Every connection attached to the session gets each notification, whichever conne
 
 One side question runs at a time per session, and a second fails with `invalid_request`: `a side question is still being answered`. A side question reuses the request settings the session bound last. The session binds them when it opens, so a side question works before the first prompt. An empty question, or one over 64 KiB, fails with `invalid_params`.
 
+`clarify: {"context"}` asks about a question form that waits for an answer, as **Ask about this** does in the [web UI](/docs/serve/#chat). `context` is the form as the client shows it, with its questions and choices. The model answers with that form in view, and the notifications carry `clarifying: true`. Each ask with `clarify` continues one clarifying thread per conversation, kept apart from the other side questions. `newThread` has no effect beside `clarify`, so a client cannot start a fresh clarifying thread. An empty `context`, one over 64 KiB, or `clarify` in a session that does not list `btw/clarify` fails with `invalid_params`. Sessions list `btw/clarify` in their features only when they send their questions as `_caudra/question`. A session a TUI tab holds does, and so does a session started by a client that sets [`caudra/nativeQuestions`](#permissions-and-questions).
+
 ### Changed files (experimental)
 
 | Method | What it does |
@@ -151,6 +153,10 @@ One side question runs at a time per session, and a second fails with `invalid_r
 | `_caudra/diff` | Takes one edit as `path`, `before`, and `after`, or as a unified `patch`. Answers `{"before", "after", "structure"}`, with an `excerpt` for a patch. An edit over 256 KiB fails with `invalid_params` |
 
 `structure` has the shape the [Workbench API](/docs/serve/#workbench-api-experimental) describes. The two session methods read the session as saved. `source` is `toolOutputs`, because the list comes from the results that file edit tools saved, including those inside `batch`. A shell command, a task, or a `code` snippet can change files without saying which, so a turn that ran one has `mayMissEdits: true` and appears in the list even when it shows no files. A `messageId` that names no prompt of the session fails with `invalid_params`, and so does a diff of a path that turn did not edit.
+
+`unreportedBy`, when present, counts by tool name the calls that ran and could change files without reporting which, such as `[{"tool": "shell", "count": 2}]`. Refused, rejected and cancelled calls are left out, as are failed file edits. A `batch` counts its successful children, including children that finished before the batch was cancelled. A shell command is counted even when it only read files, because the session does not save how its command was classified. The counts do not mean that these calls changed files.
+
+When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty array means no unreported calls were counted, so clients should show no extra notice. If the field is absent, clients can use a generic explanation for older servers. Turns with no listed files need no notice either.
 
 ### MCP resources (experimental)
 
@@ -207,13 +213,13 @@ Every request below takes `sessionId`. A `?` marks an optional field. Workflow, 
 | `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation. A running task takes the change at its next request, and a stopped task keeps it for its next continuation |
 | `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
 | `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, `{status: "notIssued"}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner has handed out but not started yet is answered `cancelled`, and that run starts cancelled. An id the owner has not handed out is answered `notIssued` and cancels nothing, so it never stops the run that takes that id later |
-| `_caudra/btw/ask` | `question`, `taskId?`, `newThread?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
+| `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
 | `_caudra/btw/cancel` | `runId?` | `{cancelled}`. With `runId`, it stops only that run, so a late stop cannot cancel its replacement. Without it, it stops the last side question a client asked in the session |
 
 Every connection attached to a native session gets the same `_caudra/btw/started`, `_caudra/btw/update`, and `_caudra/btw/ended` notifications as above for every side question the owner runs. That includes questions asked in the TUI or by another connection. `controller` is left out when the question was asked in the TUI, and the notifications can also carry:
 
 - `taskId`, the task whose conversation the question reads. It is left out for the main conversation.
-- `clarifying: true` when the question asks about a question form waiting in the TUI. Only the TUI takes a follow-up in that thread.
+- `clarifying: true` when the question asks about a question form waiting for an answer, asked in the TUI or with `clarify`. A client continues that thread only by asking with `clarify` again.
 
 The owner runs one side question at a time. An ask while one runs fails with `invalid_request`: `a side question is still being answered`. So when two clients ask at once, only the first question runs, and the TUI keeps nothing of the refused one. Either client can stop the running question with its `runId`, and every client then gets `_caudra/btw/ended` with `outcome: "cancelled"`.
 
@@ -485,6 +491,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `queue/content` | `_caudra/queue/get` |
 | `btw/tasks` | Native side questions targeted at a task |
 | `btw/newThread` | `newThread: true` on `_caudra/btw/ask`. Only sessions started by ACP list it |
+| `btw/clarify` | `clarify` on `_caudra/btw/ask`, in a session that sends its questions as `_caudra/question` |
 
 ### Bounded output pages
 
@@ -547,6 +554,8 @@ The `request_secret` card becomes a form with a masked field when the editor sup
 
 A shared native session sends its questions as `_caudra/question` requests with `{sessionId, question, subagentId}`. The native `question` object carries `request_id`, `questions`, optional `call_id` and `source`, and optional `delivery`. An omitted delivery means blocking. Otherwise it has `{kind: "deferrable"}` or `{kind: "deferred", task_id, docked}`. Answer the JSON-RPC request with `result: {reply}`. A string reply passes through unchanged, and another JSON value is serialized for the native question to decode. Secret fields must remain masked.
 
+A client with [structured output](#structured-output-experimental) that sets `clientCapabilities._meta["caudra/nativeQuestions"]: true` in `initialize` gets the questions of the sessions it starts the same way, as `_caudra/question`. Those sessions keep the `question` and `request_secret` tools whatever forms the client supports. A reply can carry a note for the agent, and a question with a `deferrable` delivery can be answered later, as in the TUI. Questions an MCP server asks still arrive as form elicitations. Other connections attached to the session get the same `_caudra/question`, and the first `reply` settles it. A connection that fails the request leaves the question to the others. When every connection has failed it, the question waits for a connection that answers it, or for a cancel.
+
 The first native or remote answer wins. `$/cancel_request` or `_caudra/request/resolved` dismisses the other open copies, as the next paragraph describes. `_caudra/question/resolved` carries `{sessionId, requestId, status, by}`, where `status` is `answered` or `closed`. `_caudra/permission/resolved` carries `{sessionId, requestId, by}`. `by` is `"user"`, `"autopilot"`, or `{controller: {label}}`, and is `null` for a closed question. Resolution notifications never contain the answer or secret value.
 
 When several connections share sessions, as in `caudra serve`, a session keeps the client capabilities of the connection that opened it. Which updates it sends and which questions its agent may ask stay the same as other connections attach and leave. A permission prompt or question goes to every attached connection that advertised it can show one, including a connection that attaches while it is open. The first answer settles it, and the other connections get `_caudra/request/resolved`, as does the answering connection when it has a line limit, after any copy of the prompt still queued for it. A prompt or question asked while no such connection is attached waits for the next one. It is answered `cancelled` at once only when no connection can be sent it: every connection attached was too small for even a stand-in, or its session or tool call id alone is longer than any browser connection takes and no stdio connection is attached.
@@ -571,7 +580,7 @@ Caudra picks one of three ways to show this work, from the editor's `initialize`
 
 Caudra advertises `agentCapabilities._meta.caudra.childWork: true`. An editor that advertises both gets subagent sessions, and the same work is never shown twice.
 
-**Subagent sessions.** Each subagent gets its own session, with the id `<parent session id>/<subagent id>`. Before anything from the subagent arrives, the parent session gets a `subagent_update` naming the child session, with the subagent's label as `title`, its prompt as `description`, the state `running`, and `capabilities.cancel`. Then the subagent's messages, thoughts, and tool calls stream on the child session. When it ends, another `subagent_update` moves it to `idle` with stop reason `end_turn`, `cancelled`, or `error`. `session/cancel` naming the child session cancels only that subagent.
+**Subagent sessions.** Each subagent gets its own session, with the id `<parent session id>/<subagent id>`, such as `ses_01k8zpx2scfn79y451pb1x9sfp/tsk_find-the-callers`. Before anything from the subagent arrives, the parent session gets a `subagent_update` naming the child session, with the subagent's label as `title`, its prompt as `description`, the state `running`, and `capabilities.cancel`. Then the subagent's messages, thoughts, and tool calls stream on the child session. When it ends, another `subagent_update` moves it to `idle` with stop reason `end_turn`, `cancelled`, or `error`. `session/cancel` naming the child session cancels only that subagent.
 
 **Tool calls on the parent.** A subagent's tool calls appear in the parent session with the id `<subagent id>:<tool call id>`. The title starts with the subagent's label, and `_meta.caudra.subagentId` names the subagent. Its messages and thoughts are not shown.
 
@@ -675,5 +684,5 @@ A desktop app or orchestrator such as [Orca](https://github.com/stablyai/orca) r
 - **Steering.** Cancel and prompt again at once, and the new prompt starts as soon as the cancelled turn ends. A host that wants the message to join the running turn instead sends it with `_meta.caudra.delivery: "steer"`.
 - **Child work.** Advertise `clientCapabilities._meta["caudra/childWork"]: true` for `_caudra/*` subagent and background task notifications, with `_caudra/subagent/cancel` and `_caudra/task/kill` to stop one. Advertise `clientCapabilities.subagents` for ACP subagent sessions instead. See [Subagents and background tasks](#subagents-and-background-tasks).
 - **Task guidance.** With structured output, set `clientCapabilities._meta["caudra/taskQueue"]: true` to list, edit, reorder, and delete the guidance waiting for each subagent, and to get back the guidance a subagent ends without reading. See [Task guidance queue](#task-guidance-queue-experimental).
-- **Questions.** Advertise form elicitation, or set `clientCapabilities._meta["caudra/questionsViaPermission"]: true` and claim permission requests whose tool call id starts with `interaction_`, so a full-access host does not answer them on its own. See [Permissions and questions](#permissions-and-questions).
+- **Questions.** Advertise form elicitation, or set `clientCapabilities._meta["caudra/questionsViaPermission"]: true` and claim permission requests whose tool call id starts with `interaction_`, so a full-access host does not answer them on its own. With structured output, set `clientCapabilities._meta["caudra/nativeQuestions"]: true` instead to get them as `_caudra/question`, with notes and answers given later. See [Permissions and questions](#permissions-and-questions).
 - **History.** `session/list` lists the sessions, and `caudra storage sessions --json` lists them without a running server, with each session's `model`, `first_prompt`, and `last_prompt`. To continue a chat in a terminal, close it with `session/close` and run `caudra --resume <id>` in its directory, or `session/fork` it and resume the copy while the chat stays open.

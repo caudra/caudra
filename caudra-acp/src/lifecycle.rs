@@ -34,7 +34,7 @@ use caudra_config::{Feature, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
@@ -401,7 +401,7 @@ pub(crate) enum StartRequest {
         source: SessionRef,
         request: ForkSessionRequest,
         /// The prompt the fork stops short of; `None` forks the whole conversation.
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
     },
     LiveFork(Box<LiveFork>),
     /// A tab's own session as the tab holds it, under the lease the tab holds, planning in the
@@ -423,7 +423,7 @@ pub(crate) struct LiveFork {
     /// The directory the source runs in.
     pub(crate) cwd: PathBuf,
     pub(crate) request: ForkSessionRequest,
-    pub(crate) before: Option<CaudraId>,
+    pub(crate) before: Option<MessageId>,
 }
 
 /// What a fork is written from: a session this server runs, which writes it
@@ -782,7 +782,7 @@ fn stored_cwd(runtime: &AcpRuntime, cwd: &Path) -> String {
 async fn write_fork(
     ctx: &StartContext,
     source: SessionId,
-    before: Option<CaudraId>,
+    before: Option<MessageId>,
     into: ForkInto,
 ) -> Result<(), AcpError> {
     let (reply, written) = flume::bounded(1);
@@ -807,7 +807,7 @@ fn create_fork(
     storage: &StateDir,
     stored: &StoredSession,
     target: ForkTarget<'_>,
-    before: Option<CaudraId>,
+    before: Option<MessageId>,
 ) -> Result<(), AcpError> {
     let target = ForkTarget {
         permission_mode: target
@@ -900,7 +900,7 @@ pub(crate) enum StartStep {
 /// Runs on the thread of the start, as it reaches a [`StartStep`] of the
 /// session it opens.
 #[cfg(test)]
-pub(crate) type StartHook = Arc<dyn Fn(CaudraId, StartStep) + Send + Sync>;
+pub(crate) type StartHook = Arc<dyn Fn(CaudraSessionId, StartStep) + Send + Sync>;
 
 /// Runs on the loop as a start is about to get its thread, which it gets
 /// only if this succeeds.
@@ -1088,7 +1088,7 @@ impl Starter<'_> {
         session: &SessionRef,
         source: &SessionRef,
         request: ForkSessionRequest,
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         #[cfg(test)]
@@ -1135,7 +1135,7 @@ impl Starter<'_> {
         lease: Arc<SessionLease>,
         source: ForkSource,
         request: ForkSessionRequest,
-        before: Option<CaudraId>,
+        before: Option<MessageId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let workspace = ctx.tab_workspace();
@@ -1377,6 +1377,7 @@ impl Starter<'_> {
             mcp,
             shares_mcp,
             tab: self.ctx.tab.is_some(),
+            native_questions: self.ctx.client.native_questions,
             published: false,
             private: false,
             stop_fence: None,
@@ -1783,14 +1784,17 @@ pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Re
         .map_err(|text| auth_required(&text))
 }
 
-fn acquire_session_lease(storage: &StateDir, id: CaudraId) -> Result<Arc<SessionLease>, AcpError> {
+fn acquire_session_lease(
+    storage: &StateDir,
+    id: CaudraSessionId,
+) -> Result<Arc<SessionLease>, AcpError> {
     require_public(storage, id)?;
     SessionLease::acquire(storage, id)
         .map(Arc::new)
         .map_err(session_lease_error)
 }
 
-fn require_public(storage: &StateDir, id: CaudraId) -> Result<(), AcpError> {
+fn require_public(storage: &StateDir, id: CaudraSessionId) -> Result<(), AcpError> {
     if private_sessions(storage)
         .map_err(|error| internal(&error))?
         .contains(&id)
@@ -1865,6 +1869,7 @@ async fn resolve_runtime(
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::id::SandboxId;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use agent_client_protocol_schema::v1::ErrorCode;
@@ -1908,7 +1913,7 @@ mod tests {
                 .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
         )
         .unwrap()
-        .with_sandbox_record(CaudraId::generate())
+        .with_sandbox_record(SandboxId::generate())
         .unwrap()
     }
 
@@ -2067,7 +2072,7 @@ mod tests {
 
     #[test]
     fn session_in_use_has_a_distinct_server_error() {
-        let id = CaudraId::generate();
+        let id = CaudraSessionId::generate();
 
         let error = session_lease_error(SessionError::SessionInUse { id });
 

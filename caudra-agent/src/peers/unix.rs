@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_io::{Async, Timer};
 use async_lock::Semaphore;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -867,7 +867,7 @@ fn hosts(directory: &Directory) -> Result<Vec<String>, String> {
 /// refuses to act once it wakes.
 pub(super) async fn release(
     directory: &Directory,
-    session: CaudraId,
+    session: SessionId,
     holder: u32,
     when: ReleaseWhen,
     within: Duration,
@@ -1107,7 +1107,7 @@ mod tests {
     use async_io::Async;
     use caudra_config::InboundPolicy;
     use caudra_providers::PeerAudience;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::{AsyncReadExt, AsyncWriteExt, future};
     use serde::{Deserialize, Serialize};
@@ -1611,7 +1611,7 @@ mod tests {
     }
 
     /// A session of `host` that only says what it does.
-    fn shown_by(host: &str, session: CaudraId) -> PeerInfo {
+    fn shown_by(host: &str, session: SessionId) -> PeerInfo {
         PeerInfo {
             target: Route {
                 host: host.to_owned(),
@@ -1636,7 +1636,7 @@ mod tests {
 
     fn shown_sessions(host: &str, count: usize) -> Vec<PeerInfo> {
         (0..count)
-            .map(|_| shown_by(host, CaudraId::generate()))
+            .map(|_| shown_by(host, SessionId::generate()))
             .collect()
     }
 
@@ -1662,7 +1662,7 @@ mod tests {
         })
     }
 
-    fn shown_in(peers: &[PeerInfo]) -> BTreeSet<CaudraId> {
+    fn shown_in(peers: &[PeerInfo]) -> BTreeSet<SessionId> {
         peers
             .iter()
             .filter(|peer| peer.status_only)
@@ -1687,7 +1687,7 @@ mod tests {
         .target();
         listing[1].name = "x".repeat(MAX_LABEL_BYTES + 1);
         listing[2].target = MISNAMED_HOST.into();
-        let valid: BTreeSet<CaudraId> = listing[INVALID_LISTED..]
+        let valid: BTreeSet<SessionId> = listing[INVALID_LISTED..]
             .iter()
             .map(|peer| peer.session_id)
             .take(MAX_SESSIONS)
@@ -1801,7 +1801,7 @@ mod tests {
                     .unwrap();
             let sender = host
                 .register(PeerDescriptor {
-                    session_id: CaudraId::generate(),
+                    session_id: SessionId::generate(),
                     name: "sender".into(),
                     cwd: directory.path().to_owned(),
                     mode: AgentMode::Build,
@@ -1815,7 +1815,7 @@ mod tests {
             let (_endpoint, listener) = Endpoint::bind(open(&directory), &id).unwrap();
             let route = Route {
                 host: id,
-                session: CaudraId::generate(),
+                session: SessionId::generate(),
                 generation: token().unwrap(),
             };
             let target = lock(&sender.0.state).peer_name(&route.target()).unwrap();
@@ -1829,7 +1829,11 @@ mod tests {
                 })
                 .await;
             assert_eq!(receipt.unwrap().status, UNKNOWN);
-            assert!(valid_name(&first_id, MESSAGE_WORDS));
+            assert!(
+                first_id
+                    .strip_prefix("pmsg_")
+                    .is_some_and(|words| valid_name(words, MESSAGE_WORDS))
+            );
             let (receipt, retry_id) =
                 future::zip(sender.send_named(&target, "text", None, "request"), async {
                     let (mut stream, _) = listener.accept().await.unwrap();
@@ -1865,7 +1869,7 @@ mod tests {
         let (endpoint, listener) = Endpoint::bind(open(directory), &id).unwrap();
         let route = Route {
             host: id,
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
             generation: token().unwrap(),
         };
         let target = lock(&sender.0.state).peer_name(&route.target()).unwrap();

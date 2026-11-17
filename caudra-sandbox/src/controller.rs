@@ -8,7 +8,7 @@ use caudra_config::{
 };
 use caudra_storage::{
     StateDir,
-    id::CaudraId,
+    id::SandboxId,
     remote_operation_journal::RemoteOperationJournal,
     sandbox_auth::load_sandbox_api_key,
     sessions::{SessionDatabase, SessionLease, session_holder},
@@ -259,9 +259,9 @@ impl Controller {
             return Err(Error::ReviewChanged);
         }
         let request = create_request(&launch)?;
-        let key = Uuid::from_bytes(*CaudraId::generate().as_bytes()).to_string();
+        let key = Uuid::from_bytes(*SandboxId::generate().as_bytes()).to_string();
         let record = InstanceRecord {
-            id: CaudraId::generate(),
+            id: SandboxId::generate(),
             name,
             ownership: Ownership::Owned,
             provider_name: profile.provider.clone(),
@@ -455,7 +455,7 @@ impl Controller {
             return Err(Error::Protocol);
         }
         let record = InstanceRecord {
-            id: CaudraId::generate(),
+            id: SandboxId::generate(),
             name,
             ownership: Ownership::Borrowed,
             provider_name,

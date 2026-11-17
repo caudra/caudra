@@ -13,7 +13,7 @@ use caudra_automation::request::{
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::{Billing, HistoryItem, Message, Model, ThinkingConfig, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
     SessionLease, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission,
     StoredQueuedDraft, StoredQueuedPrompt, StoredSubagentTaskSpec,
@@ -228,7 +228,7 @@ pub enum ControlError {
     #[error("A session request is already being handled")]
     Reentrant,
     #[error("session {session_id} has active or queued work")]
-    Busy { session_id: CaudraId },
+    Busy { session_id: SessionId },
     #[error("{BEING_REMOVED}")]
     BeingRemoved,
     #[error("The session changed before task control began")]
@@ -623,10 +623,12 @@ pub enum AsidePrompt {
     /// A catch-up, as [`AsideAsk::catch_up`] asks it, which needs a prompt in
     /// the conversation to catch up on.
     CatchUp(AsideAsk),
-    /// A question about the question form waiting on an answer, asked in a
-    /// thread of its own with `context`, the form as it stands. Only a front
-    /// end that shows the form asks one: the session's own, or a native
-    /// client across a link, which mirrors it.
+    /// A question about the question form waiting on an answer, with
+    /// `context`, the form as it stands. It continues the clarifying thread
+    /// its conversation keeps apart from the plain one, and never starts a new
+    /// one. Only a front end that shows the form asks one: the session's own,
+    /// a native client across a link, or an ACP client shown the form as
+    /// `_caudra/question`.
     Clarify {
         ask: AsideAsk,
         context: String,
@@ -840,7 +842,7 @@ pub struct ForkedSession {
 /// A fork the host of a session that runs in another process made of it and runs itself:
 /// the session it became there, and what its tab starts from.
 pub struct HostFork {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub draft: Option<ForkDraft>,
     pub warning: Option<String>,
 }
@@ -860,7 +862,7 @@ pub struct PlanImplementation {
 /// implementation in, and why the plan did not come over whole, when it did not.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostImplemented {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub warning: Option<String>,
 }
 
@@ -925,11 +927,11 @@ pub enum SessionCommand {
         reply: ControlReply<()>,
     },
     Rewind {
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         reply: ControlReply<Restored>,
     },
     Revert {
-        item_id: CaudraId,
+        item_id: ItemId,
         mode: RestoreMode,
         reply: ControlReply<Restored>,
     },
@@ -937,7 +939,7 @@ pub enum SessionCommand {
         reply: ControlReply<Restored>,
     },
     Fork {
-        item_id: Option<CaudraId>,
+        item_id: Option<MessageId>,
         into: Option<Box<ForkInto>>,
         reply: ControlReply<ForkedSession>,
     },
@@ -1451,7 +1453,7 @@ pub trait SessionControl: RunControl + TaskControl + WorkflowControl + Automatio
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
     /// Forks the session on the host that runs it in another process, which runs the fork
     /// too. `None` for a session that runs in this process, where the tab forks it itself.
-    fn fork_on_host(&self, _item_id: Option<CaudraId>) -> Option<HostForking> {
+    fn fork_on_host(&self, _item_id: Option<MessageId>) -> Option<HostForking> {
         None
     }
     /// Starts `plan`'s implementation in a fresh session of the host that runs this session in
@@ -1597,7 +1599,7 @@ impl QueuedMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Controller {
-    pub id: CaudraId,
+    pub id: ControllerId,
     pub label: String,
 }
 
@@ -1651,7 +1653,7 @@ impl From<&AgentInput> for QueueAttachments {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEntrySnapshot {
     pub id: QueueItemId,
-    pub message_id: Option<CaudraId>,
+    pub message_id: Option<MessageId>,
     pub lane: QueueLane,
     pub controller: Option<Controller>,
     pub summary: String,
@@ -1677,7 +1679,7 @@ pub struct QueueWithdrawal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueRemoval {
     pub id: QueueItemId,
-    pub message_id: Option<CaudraId>,
+    pub message_id: Option<MessageId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1752,7 +1754,7 @@ pub enum QueueRequest {
         reply: ControlReply<QueueListing>,
     },
     WithdrawController {
-        controller: CaudraId,
+        controller: ControllerId,
         reply: ControlReply<QueueWithdrawal>,
     },
     Submit {
@@ -1764,7 +1766,7 @@ pub enum QueueRequest {
         reply: ControlReply<QueueAdmission>,
     },
     Compact {
-        message_id: CaudraId,
+        message_id: MessageId,
         controller: Controller,
         reply: ControlReply<QueueAdmission>,
     },
@@ -1848,7 +1850,7 @@ pub enum QueueRequest {
     /// says whether it took effect: a change from an older attachment of the controller, or
     /// from one that already let go, is ignored.
     ControllerHold {
-        controller: CaudraId,
+        controller: ControllerId,
         generation: u64,
         change: HoldChange,
         reply: ControlReply<bool>,
@@ -2022,7 +2024,7 @@ pub enum QueueItem {
     },
     Compact {
         run_id: u64,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         controller: Option<Controller>,
     },
 }
@@ -2036,7 +2038,7 @@ impl QueueItem {
         }
     }
 
-    pub fn message_id(&self) -> Option<CaudraId> {
+    pub fn message_id(&self) -> Option<MessageId> {
         match self {
             Self::Message { input, .. } => input.message_id,
             Self::Compact { message_id, .. } => *message_id,

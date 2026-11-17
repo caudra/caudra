@@ -7,6 +7,7 @@ import { FONT_SIZE_KEY } from "../src/store/terminals"
 import { COPY, PASTE, SELECT_ALL, pasteKeys } from "../src/terminal/clipboard"
 import { DEFAULT_FONT_SIZE } from "../src/terminal/touch"
 import { finger, pinch } from "./finger"
+import { expectTabCount, openNewTab } from "./tabs"
 
 const TITLE = "osc title"
 const KEY_PASTED = "pasted with keys"
@@ -48,8 +49,7 @@ async function signIn(page: Page) {
 }
 
 async function openTerminal(page: Page) {
-  await page.getByRole("button", { name: "New tab", exact: true }).click()
-  await page.getByTestId("new-terminal").click()
+  await openNewTab(page, "new-terminal")
   await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
 }
 
@@ -177,8 +177,7 @@ test("a finger scrolls the scrollback or turns a program's wheel, and a pinch si
     if (request.method() === "PUT" && /\/api\/n\/self\/terminals\/\d+$/.test(request.url())) columns.push(request.postDataJSON().cols)
   })
   await signIn(page)
-  await page.getByRole("button", { name: "New tab", exact: true }).click()
-  await page.getByTestId("new-terminal").click()
+  await openNewTab(page, "new-terminal")
   const field = page.locator(".xterm-helper-textarea")
   const screen = page.getByTestId("terminal-screen").locator(".xterm-screen")
   const rows = page.locator(".xterm-rows > div")
@@ -213,6 +212,6 @@ test("a finger scrolls the scrollback or turns a program's wheel, and a pinch si
   await expect(page.locator(".xterm-rows")).toHaveCSS("font-size", `${kept}px`)
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
-  await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+  await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
   expect(errors).toEqual([])
 })

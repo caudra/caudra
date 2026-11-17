@@ -1,11 +1,10 @@
 import { EllipsisIcon } from "lucide-react"
-import { memo, useState } from "react"
+import { memo, useContext, useState } from "react"
 
 import { NEWER_SERVER } from "@/acp/composer"
-import { formatElapsed } from "@/chat/clock"
-import { useTranscript } from "@/chat/transcript"
+import { TranscriptContext, useTranscript } from "@/chat/transcript"
 import { CountDetails } from "@/chat/count-details"
-import { BILLED_TOKENS, billedFacts, formatCost, formatTokens, MENU_PROMPT_CHARS, sameFacts, turnActionsLabel, turnFacts, type TurnFacts } from "@/chat/turn/facts"
+import { MENU_PROMPT_CHARS, sameFacts, TURN_DETAILS, turnActionsLabel, turnDetails, turnFacts, turnReply, turnSummary, type TurnFacts } from "@/chat/turn/facts"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -22,28 +21,44 @@ import {
   usePromptRetry,
   usePromptRevert,
 } from "@/composer/prompt-actions"
+import { copy } from "@/lib/clipboard"
 import { useFork } from "@/sessions/fork-button"
 import "@/chat/turn/turn.css"
 
 const TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 /** Marks the footer once it holds the finished turn's facts. */
 const TURN_USAGE = "turn-usage"
+export const COPY_PROMPT = "Copy prompt"
+export const COPY_RESPONSE = "Copy response"
 
+/** How long the turn ran, which opens the rest of its facts on hover, click or tap. */
 function Facts({ facts }: { facts: TurnFacts }) {
-  const parts = [
-    facts.model && <span key="model">{facts.model}</span>,
-    facts.thinking && <span key="thinking">thinking {facts.thinking}</span>,
-    facts.tokens && (
-      <span key="tokens">
-        <CountDetails title={BILLED_TOKENS} facts={billedFacts(facts.tokens, facts.costUsd)} testId="turn-tokens">
-          {formatTokens(facts.tokens.inputTokens)} in, {formatTokens(facts.tokens.outputTokens)} out
+  const summary = turnSummary(facts)
+  const details = turnDetails(facts)
+  return (
+    <span className="turn-facts">
+      {details.length === 0 ? (
+        summary
+      ) : (
+        <CountDetails title={TURN_DETAILS} facts={details} testId="turn-facts" label={summary === null ? TURN_DETAILS : `${summary} · ${TURN_DETAILS}`}>
+          {summary ?? TURN_DETAILS}
         </CountDetails>
-      </span>
-    ),
-    facts.costUsd !== undefined && <span key="cost">{formatCost(facts.costUsd)}</span>,
-    facts.durationMs !== undefined && <span key="duration">{formatElapsed(facts.durationMs)}</span>,
-  ].filter(Boolean)
-  return <span className="turn-facts">{parts}</span>
+      )}
+    </span>
+  )
+}
+
+/** Copies the prompt or the turn's answer, read when the menu opens. */
+function CopyItems({ promptKey }: { promptKey: string }) {
+  const transcript = useContext(TranscriptContext).get()
+  const prompt = transcript.entities[promptKey]
+  const reply = turnReply(transcript, promptKey)
+  return (
+    <>
+      {prompt?.type === "message" && <DropdownMenuItem onSelect={() => copy(prompt.text, "Prompt", true)}>{COPY_PROMPT}</DropdownMenuItem>}
+      {reply !== "" && <DropdownMenuItem onSelect={() => copy(reply, "Response", true)}>{COPY_RESPONSE}</DropdownMenuItem>}
+    </>
+  )
 }
 
 /** The prompt's actions, and when it was sent. Edit and revert ask first in
@@ -90,6 +105,8 @@ function TurnMenu({ sessionId, promptKey, sentAt }: { sessionId: string; promptK
               {fork.label}
             </DropdownMenuItem>
           )}
+          {(edit.shown || retry.shown || revert.shown || fork.shown) && <DropdownMenuSeparator />}
+          <CopyItems promptKey={promptKey} />
         </DropdownMenuContent>
       </DropdownMenu>
       {edit.shown && <EditPromptDialog sessionId={sessionId} messageKey={promptKey} open={dialog === "edit"} onOpenChange={dialogOpen("edit")} />}
@@ -99,8 +116,8 @@ function TurnMenu({ sessionId, promptKey, sentAt }: { sessionId: string; promptK
 }
 
 /** The line under a turn: the prompt's menu throughout, and once the turn
- * ends, who answered, at what thinking level, the tokens and price it took,
- * and how long it ran. */
+ * ends, how long it ran, with who answered, at what thinking level, and the
+ * tokens and price it took behind that. */
 export const TurnFooter = memo(function TurnFooter({ sessionId, messageId }: { sessionId: string; messageId: string }) {
   const promptKey = `user:${messageId}`
   const facts = useTranscript((transcript) => turnFacts(transcript, promptKey), sameFacts)

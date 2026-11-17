@@ -260,7 +260,7 @@ pub fn kept_note(name: &str) -> String {
     format!("The value stays out of the chat. This session's shell commands receive it as ${name}.")
 }
 
-fn saved(name: &str) -> String {
+pub fn saved(name: &str) -> String {
     format!(
         "${name} is set for this session's shell commands. Use it as ${name} and never print it."
     )
@@ -335,7 +335,7 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_config::shell_env::GlobalShellEnvFile;
     use caudra_storage::StateDir;
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use flume::Receiver;
     use futures_lite::future;
     use tempfile::TempDir;
@@ -396,7 +396,7 @@ mod tests {
             ctx.event_tx = EventSender::new(raw_tx, 0);
             let replies = Arc::default();
             ctx.answers = Some(Arc::clone(&replies));
-            ctx.secrets = Some(SecretVaults::for_session(&state, CaudraId::generate()));
+            ctx.secrets = Some(SecretVaults::for_session(&state, SessionId::generate()));
             ctx.tool_use_id = Some(TOOL_USE_ID.into());
             ctx.root_tool_use_id = Some(TOOL_USE_ID.into());
             ctx.local_root_tool_use_id = Some(TOOL_USE_ID.into());
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn a_subagent_saves_into_the_vault_its_parent_reads() {
         let mut asked = Asked::new();
-        let root = CaudraId::generate();
+        let root = SessionId::generate();
         asked.ctx.secrets = Some(SecretVaults::for_session(&asked.state, root));
         asked.ctx.audience = ToolAudience::GENERAL_SUB;
         asked.ctx.root_tool_use_id = Some(PARENT_CALL.into());

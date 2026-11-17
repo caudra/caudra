@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize, de};
 #[cfg(test)]
@@ -155,7 +155,7 @@ impl WireQueueAttachments {
 
 wire_struct!(WireQueueEntry from QueueEntrySnapshot {
     id: QueueItemId,
-    message_id: Option<CaudraId>,
+    message_id: Option<MessageId>,
     lane: WireQueueLane,
     controller: Option<WireController>,
     summary: String,
@@ -261,7 +261,7 @@ wire_struct!(WireSessionState from SessionState {
 wire_struct!(
     /// The session as its event hub held it once the event at `sequence` was published.
     WireSessionSnapshot from SessionSnapshot {
-        session_id: Option<CaudraId>,
+        session_id: Option<SessionId>,
         sequence: u64,
         run_id: u64,
         first_run_id: u64,
@@ -471,6 +471,7 @@ impl WireSessionState {
 pub(crate) mod tests {
     use std::iter;
 
+    use caudra_storage::id::ControllerId;
     use caudra_storage::tool_calls::AbandonReason;
     use serde_json::Value;
     use test_case::test_case;
@@ -544,7 +545,7 @@ pub(crate) mod tests {
             thread_id: THREAD,
             task_id: None,
             controller: Some(Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: ASKER.to_owned(),
             }),
             clarifying: false,
@@ -799,7 +800,7 @@ pub(crate) mod tests {
     #[test_case("/run_boundary" ; "run_boundary")]
     fn a_boundary_frame_carries_the_snapshot_a_front_end_installs(section: &str) {
         let hub = SessionEvents::new(SessionSnapshot {
-            session_id: Some(CaudraId::generate()),
+            session_id: Some(SessionId::generate()),
             first_run_id: FIRST_RUN,
             run_id: FIRST_RUN,
             cwd: Some(PathBuf::from(FIRST_CWD)),
@@ -812,7 +813,7 @@ pub(crate) mod tests {
         let mut mirror = WireSnapshot::new(&tab.snapshot, host_sections(), tab_sections());
         let at_attach = json(&mirror.session);
         hub.reset_with(
-            Some(CaudraId::generate()),
+            Some(SessionId::generate()),
             BOUNDARY_RUN,
             REWRITE_GENERATION,
             Some(PathBuf::from(MOVED_TO)),

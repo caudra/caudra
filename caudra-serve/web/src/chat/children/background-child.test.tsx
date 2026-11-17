@@ -17,7 +17,7 @@ const PARENT = "parent"
 const REFUSED = "only an agent task moves to the background"
 const BACKGROUND_METHOD = "_caudra/task/background"
 const SPAWNED = "_caudra/subagent/spawned"
-const CHILD: Subagent = { id: "find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null }
+const CHILD: Subagent = { id: "tsk_find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null }
 
 const mounted: Root[] = []
 afterEach(() => {

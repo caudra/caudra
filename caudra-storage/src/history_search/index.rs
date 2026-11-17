@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::extract::{call_id, classify, index_body, item_id};
 use super::{CatchUp, HistoryKind, HistoryScope, INDEX_VERSION, source};
-use crate::id::CaudraId;
+use crate::id::{ItemId, SessionId};
 use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, WriteTiming, decompress_payload, from_i64_usize,
     id_from_row, to_i64,
@@ -35,7 +35,7 @@ const BUSY_TIMEOUT_PRAGMA: &str = "busy_timeout";
 /// One stream of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StreamKey {
-    session: CaudraId,
+    session: SessionId,
     stream: String,
 }
 
@@ -52,7 +52,7 @@ struct StreamStep {
 
 struct Indexed {
     ordinal: usize,
-    item: Option<CaudraId>,
+    item: Option<ItemId>,
     bytes: i64,
 }
 
@@ -118,7 +118,7 @@ fn catch_up(
         | Err(SessionError::RuntimeDeadline { .. } | SessionError::RuntimeContention { .. }) => {}
         Err(error) => return Err(error),
     }
-    let pending: HashSet<CaudraId> = queue.iter().map(|key| key.session).collect();
+    let pending: HashSet<SessionId> = queue.iter().map(|key| key.session).collect();
     Ok(CatchUp {
         indexed_items,
         pending_sessions: pending.len(),
@@ -395,7 +395,7 @@ fn extends(
     Ok(stored_item_id(&stored)?.is_some_and(|item| item.as_bytes().as_slice() == last_item))
 }
 
-fn stored_item_id(stored: &[u8]) -> Result<Option<CaudraId>, SessionError> {
+fn stored_item_id(stored: &[u8]) -> Result<Option<ItemId>, SessionError> {
     let text = decompress_payload(stored, PAYLOAD_FIELD)?;
     Ok(serde_json::from_str::<Value>(&text)
         .ok()
@@ -408,7 +408,7 @@ fn index_item(
     key: &StreamKey,
     batch_start: usize,
     ordinal: usize,
-    item: CaudraId,
+    item: ItemId,
     payload: &Value,
     calls: &mut HashMap<String, String>,
 ) -> Result<(), SessionError> {

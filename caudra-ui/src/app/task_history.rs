@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use caudra_agent::{TaskCard, Tracked, background::TaskHistoryPage};
 use caudra_storage::{
     background::{BackgroundCursor, JobKind},
-    id::CaudraId,
+    id::SessionId,
 };
 
 use crate::chat::{Chat, attach_card_decisions, decision_inserts, interleaved_history_to_display};
@@ -26,7 +26,7 @@ struct ArchivedChat {
 
 #[derive(Default)]
 pub(super) struct TaskHistory {
-    owner: Option<(CaudraId, u64)>,
+    owner: Option<(SessionId, u64)>,
     cards: Tracked<Vec<TaskCard>>,
     next: Option<BackgroundCursor>,
     page: Option<HistoryLoad<TaskHistoryPage>>,

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
 #[cfg(test)]
 use caudra_storage::workflow::WorkflowRunStatus;
@@ -32,7 +32,7 @@ enum Command {
 struct Worker {
     database: SessionDatabase,
     state_dir: StateDir,
-    session_id: CaudraId,
+    session_id: SessionId,
 }
 
 /// Cloneable handle to the storage thread. Dropping every handle without
@@ -46,7 +46,7 @@ pub struct WorkflowStore {
 }
 
 impl WorkflowStore {
-    pub fn spawn(state_dir: StateDir, session_id: CaudraId) -> Result<Self, WorkflowError> {
+    pub fn spawn(state_dir: StateDir, session_id: SessionId) -> Result<Self, WorkflowError> {
         let database = SessionDatabase::open(&state_dir).map_err(storage)?;
         let worker = Worker {
             database,
@@ -374,7 +374,7 @@ mod tests {
     const CONNECTIONS_SHARE_ONE_DATABASE: &str =
         "a second connection in the same process must see the actor's writes";
 
-    fn open() -> (TempDir, StateDir, CaudraId) {
+    fn open() -> (TempDir, StateDir, SessionId) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let mut session = StoredSession::new(MODEL, CWD);
@@ -382,7 +382,7 @@ mod tests {
         (temp, state_dir, session.id)
     }
 
-    fn run(session_id: CaudraId) -> WorkflowRunRow {
+    fn run(session_id: SessionId) -> WorkflowRunRow {
         WorkflowRunRow {
             run_id: RUN_ID.into(),
             session_id,
@@ -533,7 +533,8 @@ mod tests {
     #[test_case(true; "different_sessions")]
     fn workflow_name_collisions_keep_both_durable_runs(other_session: bool) {
         const PHRASE: &str = "neat-wanted-cowbird";
-        const SECOND: &str = "neat-wanted-cowbird-2";
+        const FIRST: &str = "run_neat-wanted-cowbird";
+        const SECOND: &str = "run_neat-wanted-cowbird-2";
         smol::block_on(async {
             let (_temp, state_dir, session_id) = open();
             let first = WorkflowStore::spawn(state_dir.clone(), session_id).unwrap();
@@ -552,11 +553,11 @@ mod tests {
             let (a, b) = zip(first.insert_named_run(a), second.insert_named_run(b)).await;
             let mut ids = vec![a.unwrap(), b.unwrap()];
             ids.sort();
-            assert_eq!(ids, [PHRASE, SECOND]);
+            assert_eq!(ids, [FIRST, SECOND]);
             first.shutdown().await;
             second.shutdown().await;
             let database = SessionDatabase::open(&state_dir).unwrap();
-            assert!(database.load_workflow_run(PHRASE).unwrap().is_some());
+            assert!(database.load_workflow_run(FIRST).unwrap().is_some());
             assert!(database.load_workflow_run(SECOND).unwrap().is_some());
         });
     }

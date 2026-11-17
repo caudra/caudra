@@ -11,7 +11,7 @@ use caudra_sandbox::{
     dto::{Instance, InstanceState},
     local_admin::{AdminRequest, ImageProbe, ProbedImage},
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{SandboxId, SessionId};
 use caudra_storage::private_file::{FileRevision, PrivateFile, PrivateFileError};
 use caudra_storage::{
     StateDir,
@@ -90,21 +90,21 @@ pub(crate) struct SandboxWorkers {
 pub(crate) struct NetworkGate {
     pub pending: usize,
     pub running: bool,
-    pub failed: HashSet<CaudraId>,
+    pub failed: HashSet<SandboxId>,
     pub unknown: bool,
     pub latest_report: Option<Arc<NetworkReconcileReport>>,
 }
 
 impl NetworkGate {
     /// [`Self::blocker`] of the gate `gate` guards, which refuses every sandbox once poisoned.
-    pub(crate) fn shared_blocker(gate: &Mutex<Self>, id: CaudraId) -> Option<&'static str> {
+    pub(crate) fn shared_blocker(gate: &Mutex<Self>, id: SandboxId) -> Option<&'static str> {
         match gate.lock() {
             Ok(gate) => gate.blocker(id),
             Err(_) => Some(NETWORK_RECOVERY),
         }
     }
 
-    pub(crate) fn blocker(&self, id: CaudraId) -> Option<&'static str> {
+    pub(crate) fn blocker(&self, id: SandboxId) -> Option<&'static str> {
         if self.pending > 0 {
             Some(NETWORK_PENDING)
         } else if self.unknown || self.failed.contains(&id) {
@@ -173,7 +173,7 @@ pub enum NetworkReconcileStatus {
 }
 
 pub struct NetworkInstanceResult {
-    pub id: CaudraId,
+    pub id: SandboxId,
     pub name: SandboxName,
     pub status: NetworkReconcileStatus,
     pub detail: String,
@@ -344,7 +344,7 @@ fn network_error_status(error: &SandboxError) -> NetworkReconcileStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxSnapshotRequest {
-    pub conversation: CaudraId,
+    pub conversation: SessionId,
     pub manager_session: u64,
     pub configuration_revision: Revision,
     pub configuration_epoch: u64,
@@ -1049,7 +1049,7 @@ mod tests {
     use caudra_sandbox::LifecycleAction;
     use caudra_storage::{
         StateDir,
-        id::CaudraId,
+        id::{SandboxId, SessionId},
         sandbox_auth::{SandboxApiKey, SandboxCredentialRef, save_sandbox_api_key},
     };
     use std::{fs::Permissions, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
@@ -1104,7 +1104,7 @@ mod tests {
                 draft_revision: 1,
             },
             scope: SandboxSnapshotRequest {
-                conversation: CaudraId::generate(),
+                conversation: SessionId::generate(),
                 manager_session: 1,
                 configuration_revision: revision.clone(),
                 configuration_epoch: 1,
@@ -1205,7 +1205,7 @@ mod tests {
         let report = NetworkReconcileReport {
             revision: loaded.saved().revision().clone(),
             instances: vec![NetworkInstanceResult {
-                id: CaudraId::generate(),
+                id: SandboxId::generate(),
                 name: SandboxName::parse(NAME).unwrap(),
                 status,
                 detail: DETAIL.into(),
@@ -1241,7 +1241,7 @@ mod tests {
                 .unwrap(),
         );
         let request = SandboxSnapshotRequest {
-            conversation: CaudraId::generate(),
+            conversation: SessionId::generate(),
             manager_session: 4,
             configuration_revision: loaded.saved().revision().clone(),
             configuration_epoch: 2,

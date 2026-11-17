@@ -18,6 +18,7 @@
         "sessions",
         "messaging",
         "worktrees",
+        "board",
         "review",
         "workbench",
         "code-intelligence",

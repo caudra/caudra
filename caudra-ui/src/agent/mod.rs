@@ -49,7 +49,7 @@ use caudra_config::ResumeInterrupted;
 #[cfg(test)]
 use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, ItemId, SessionId};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowState};
 use futures_lite::future;
@@ -215,7 +215,7 @@ pub(crate) struct AgentHandles {
     session: Mutex<Option<AttachedSession>>,
     shares: SessionShares,
     /// The controller the tab holds the session's next turn as, until the app is ready for it.
-    turn_gate: CaudraId,
+    turn_gate: ControllerId,
     pub(crate) runtimes: SessionRuntimes,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
@@ -259,7 +259,7 @@ pub(crate) struct AgentHandles {
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
-    session_id: CaudraId,
+    session_id: SessionId,
     /// What the tab's copy keeps current of the host's runtimes, `None` when the session's
     /// runtime runs in the tab's process, where the tab reads what the runtime shares in place
     /// of asking it.
@@ -318,9 +318,11 @@ impl AgentHandles {
             .then(|| Arc::clone(&self.control))
     }
 
-    /// Forks the session on the host that runs it, when that is another process.
-    pub(crate) fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
-        self.control.fork_on_host(item_id)
+    /// Forks the session on the host that runs it, when that is another process. The fork
+    /// command types its id as the message a headless host forks before, and a TUI host reads
+    /// the same bytes as the item a tab forks at, which is what this passes.
+    pub(crate) fn fork_on_host(&self, item_id: Option<ItemId>) -> Option<HostForking> {
+        self.control.fork_on_host(item_id.map(ItemId::cast))
     }
 
     pub(crate) fn implement_on_host(&self, plan: PlanImplementation) -> Option<HostImplementing> {
@@ -398,7 +400,7 @@ pub(crate) struct ReopenAttach {
 struct Attaching {
     mcp_handle: Option<McpHandle>,
     mcp_config_errors: McpConfigErrors,
-    turn_gate: CaudraId,
+    turn_gate: ControllerId,
     client_automations: Arc<ClientAutomations>,
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     run_starts: flume::Receiver<InteractiveRun>,
@@ -411,7 +413,7 @@ struct Attaching {
 impl Attaching {
     fn new(tab: &mut TabParams, mcp_config_errors: McpConfigErrors) -> Self {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
-        let turn_gate = CaudraId::generate();
+        let turn_gate = ControllerId::generate();
         tab.runtime.controller = Some(turn_gate);
         let client_automations = Arc::<ClientAutomations>::default();
         tab.runtime.client_automations = Some(Arc::clone(&client_automations));
@@ -1166,12 +1168,12 @@ impl AgentHandles {
         }
     }
 
-    pub(crate) fn runs_session(&self, id: CaudraId) -> bool {
+    pub(crate) fn runs_session(&self, id: SessionId) -> bool {
         self.session_id == id
     }
 
     #[cfg(test)]
-    pub(crate) fn session_id(&self) -> CaudraId {
+    pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
     }
 
@@ -1547,6 +1549,7 @@ mod tests {
     use super::shared_queue::{QueueItem, QueuedMessage};
 
     use super::*;
+    use caudra_storage::id::MessageId;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const HOLD_RETOLD: &str = "a copy's tab must tell its host each change of a hold once";
@@ -1969,12 +1972,12 @@ mod tests {
                     &[Message::user(RESUMED_HISTORY_TEXT.into())],
                     turns_only(),
                 ));
-                let message_id = CaudraId::generate();
+                let message_id = MessageId::generate();
                 let id = runtime_queue(&handles).sender().push(QueueItem::Compact {
                     run_id: FIRST_RUN,
                     message_id: Some(message_id),
                     controller: Some(Controller {
-                        id: CaudraId::generate(),
+                        id: ControllerId::generate(),
                         label: PROBE_TEXT.into(),
                     }),
                 });
@@ -2440,7 +2443,7 @@ mod tests {
     }
 
     /// A tab over `state_dir`, a session it opened there, and the test's share of its lease.
-    fn leased_session(state_dir: &StateDir) -> (Tab, AgentHandles, CaudraId, Arc<SessionLease>) {
+    fn leased_session(state_dir: &StateDir) -> (Tab, AgentHandles, SessionId, Arc<SessionLease>) {
         let app = test_app();
         let tab = Tab::new(state_dir, &app, Arc::new(StubProvider(None)));
         let session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
@@ -2457,7 +2460,7 @@ mod tests {
 
     /// Whether `id`'s lease comes free within [`LONG_TIMEOUT`], since the
     /// last share is let go of on a thread of its own.
-    fn lease_freed(state_dir: &StateDir, id: CaudraId) -> bool {
+    fn lease_freed(state_dir: &StateDir, id: SessionId) -> bool {
         let until = Instant::now() + LONG_TIMEOUT;
         while Instant::now() < until {
             if SessionLease::acquire(state_dir, id).is_ok() {

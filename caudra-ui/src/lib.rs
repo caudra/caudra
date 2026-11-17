@@ -67,7 +67,7 @@ use caudra_providers::{
     resolve_history_head, transcript_history_items,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{ItemId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, SessionCursor, SessionLease, SessionRelocation,
@@ -174,7 +174,7 @@ pub(crate) fn test_pattern_discovery_report(
     })
 }
 
-pub(crate) fn load_app_session(id: CaudraId, storage: &StateDir) -> Result<AppSession> {
+pub(crate) fn load_app_session(id: SessionId, storage: &StateDir) -> Result<AppSession> {
     caudra_agent::load_stored_session(id, storage).context("load persisted session")
 }
 
@@ -182,14 +182,14 @@ pub(crate) fn load_app_session(id: CaudraId, storage: &StateDir) -> Result<AppSe
 /// cursor comes back too, so the first save stays a delta.
 #[cfg(test)]
 pub(crate) fn open_app_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<(AppSession, SessionCursor)> {
     open_app_session_with_cursor_reporting(id, storage, LoadProgress::SILENT)
 }
 
 pub(crate) fn open_app_session_with_cursor_reporting(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: LoadProgress<'_>,
 ) -> Result<(AppSession, SessionCursor)> {
@@ -199,7 +199,7 @@ pub(crate) fn open_app_session_with_cursor_reporting(
     .context("load persisted session")
 }
 
-pub(crate) fn session_history_head(session: &AppSession) -> Option<CaudraId> {
+pub(crate) fn session_history_head(session: &AppSession) -> Option<ItemId> {
     resolve_history_head(
         session.messages(),
         session.meta.history_head,
@@ -315,7 +315,7 @@ pub fn await_stops(
 
 pub struct SessionRelocationHandoff {
     pub request: SessionRelocation,
-    pub donor: Option<(CaudraId, String)>,
+    pub donor: Option<(SessionId, String)>,
     pub leases: Vec<Arc<SessionLease>>,
 }
 

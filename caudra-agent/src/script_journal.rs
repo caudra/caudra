@@ -3,7 +3,7 @@
 //! it returns, which is the write-ahead order [`JournalSink`] asks for: a call
 //! is on disk before anything dispatches it.
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::script_runs::{
     ScriptCall, ScriptRunRow, ScriptRunStart, ScriptRunStatus, ScriptSettlement, ScriptSurface,
 };
@@ -41,7 +41,7 @@ impl StoredJournal {
     pub fn begin(
         database: SessionDatabase,
         run_id: String,
-        session_id: CaudraId,
+        session_id: SessionId,
         owner: Option<String>,
         tool_use_id: Option<String>,
         start: StartRecord,
@@ -266,7 +266,7 @@ return { a, b, now: Date.now() };
     fn begin(
         state_dir: &StateDir,
         run_id: &str,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> (DurableRun<StoredJournal>, Vec<HostCall>) {
         let database = SessionDatabase::open(state_dir).expect("open database");
         let (sink, journal) = StoredJournal::begin(

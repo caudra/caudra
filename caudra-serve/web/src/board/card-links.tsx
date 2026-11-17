@@ -1,0 +1,204 @@
+import { useEffect, useState, type ReactNode } from "react"
+import { GitCommitHorizontalIcon, GitBranchIcon, GitPullRequestIcon, LinkIcon, PlayIcon, XIcon } from "lucide-react"
+
+import { UNTITLED } from "@/browser/target"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { useOpenChangeRequest } from "@/integrations/change-requests/open"
+import { projectGroup, worktreeGroup, type Worktree } from "@/projects/api"
+import { sessionLabel, sessionsApi, type ListedSession } from "@/sessions/api"
+import { nodeOf } from "@/lib/node"
+import { projectsOf, useApp } from "@/store"
+import type { workbenchClient } from "@/workbench/client"
+import { errorMessage, SHORT_HASH } from "@/workbench/model"
+import { useOpenInTab } from "@/workbench/open"
+import { originTarget } from "@/workbench/source-control/graph/origin"
+import { worktreeRefOf } from "@/workbench/use-worktree"
+import type { Board, BoardApi, BoardCard, CardCommit, CardRef, CardSession } from "./api"
+import { activityOf, changeRequestRef, LINK_HOW, type Activity } from "./model"
+import { PickList } from "./pick-list"
+import { useSettledSessions } from "./use-board"
+
+const ACTIVITY: Record<Activity, string> = { working: "Working", waiting: "Waiting for you", open: "Open" }
+const REF_KINDS = { branch: "Branch", change_request: "Change request" } as const
+type AddedKind = keyof typeof REF_KINDS
+
+type CardLinksProps = {
+  card: BoardCard
+  /** The commits the linked sessions made, null while they are read. */
+  commits: CardCommit[] | null
+  api: BoardApi
+  client: ReturnType<typeof workbenchClient>
+  tree: Worktree
+  apply: (board: Board) => void
+  /** Starts a session from the card. */
+  start: () => void
+  /** Closes the card, as anything opened from it shows elsewhere. */
+  close: () => void
+}
+
+/** What a card is linked to: sessions, the commits they made and those
+ * pinned, and branches and change requests. Changes apply at once. */
+export function CardLinks({ card, commits, api, client, tree, apply, start, close }: CardLinksProps) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const open = useApp(state => state.open)
+  const openInTab = useOpenInTab()
+  const openChangeRequest = useOpenChangeRequest()
+  const change = (run: () => Promise<Board>) => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    run().then(apply, (failure: unknown) => setError(errorMessage(failure))).finally(() => setBusy(false))
+  }
+  const leave = (go: () => void) => { close(); go() }
+  const openSession = (made: { session: string; title: string; cwd: string }) => leave(() => open(originTarget(made, client), "tab"))
+  const openCommit = (commit: string) => leave(() => openInTab.commit(worktreeRefOf(tree), commit))
+  const pinned = card.refs.filter(ref => ref.kind === "commit")
+  const others = card.refs.filter(ref => ref.kind !== "commit")
+
+  return <div className="space-y-4" data-testid="card-links">
+    <Section title="Sessions" actions={<>
+      <Button type="button" size="xs" variant="outline" disabled={busy} onClick={start}><PlayIcon />Start session</Button>
+      <LinkSession tree={tree} linked={card.sessions} disabled={busy} link={session => change(() => api.linkSession(card.id, session))} />
+    </>}>
+      {card.sessions.length === 0 ? <Empty>No linked sessions.</Empty>
+        : card.sessions.map(link => <Row key={link.session} remove={{ label: `Unlink ${link.title || UNTITLED}`, run: () => change(() => api.unlinkSession(card.id, link.session)), disabled: busy }}>
+          <button type="button" className="min-w-0 truncate text-left hover:underline" aria-label={`Open session ${link.title || UNTITLED}`} onClick={() => openSession(link)}>{link.title || UNTITLED}</button>
+          <SessionState session={link.session} />
+          <span className="shrink-0 text-xs text-muted-foreground">{LINK_HOW[link.how]}</span>
+        </Row>)}
+    </Section>
+    <Section title="Commits">
+      <p className="text-xs text-muted-foreground">Made in linked sessions</p>
+      {commits === null ? <Empty>Loading commits…</Empty> : commits.length === 0 ? <Empty>None yet.</Empty>
+        : commits.map(made => <Row key={made.commit}>
+          <CommitButton commit={made.commit} open={openCommit} />
+          <button type="button" className="min-w-0 truncate text-xs text-muted-foreground hover:underline" onClick={() => openSession(made)}>{made.title || UNTITLED}</button>
+        </Row>)}
+      <p className="text-xs text-muted-foreground">Pinned</p>
+      {pinned.length === 0 ? <Empty>None. Pin one from its commit page.</Empty>
+        : pinned.map(ref => <Row key={ref.value} remove={{ label: `Unpin ${ref.value.slice(0, SHORT_HASH)}`, run: () => change(() => api.removeRef(card.id, ref)), disabled: busy }}>
+          <CommitButton commit={ref.value} open={openCommit} />
+        </Row>)}
+    </Section>
+    <Section title="Branches and change requests">
+      {others.length > 0 && <ul className="flex flex-wrap gap-1" aria-label="References">
+        {others.map(ref => <li key={`${ref.kind}:${ref.value}`} className="inline-flex max-w-full items-center rounded-full border pl-1.5 text-xs">
+          <RefLabel reference={ref} open={request => leave(() => openChangeRequest(request))} remote={tree.remote} />
+          <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove ${ref.value}`} disabled={busy} onClick={() => change(() => api.removeRef(card.id, ref))}><XIcon /></Button>
+        </li>)}
+      </ul>}
+      <AddRef disabled={busy} add={ref => change(() => api.addRef(card.id, ref))} />
+    </Section>
+    {error && <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">{error}</p>}
+  </div>
+}
+
+/** The commits the card's linked sessions made, read again as the board's
+ * `clock` or the sessions of `tree`'s node change. */
+export function useCardCommits(api: BoardApi, card: string, clock: number, tree: Worktree): CardCommit[] | null {
+  const sessions = useSettledSessions(nodeOf(tree))
+  const [commits, setCommits] = useState<CardCommit[] | null>(null)
+  useEffect(() => {
+    let current = true
+    api.cardCommits(card).then(found => { if (current) setCommits(found) }, (failure: unknown) => {
+      if (current) setCommits([])
+      console.debug("Caudra did not read the card's commits", failure)
+    })
+    return () => { current = false }
+  }, [api, card, clock, sessions])
+  return commits
+}
+
+function Section({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
+  return <section aria-label={title} className="space-y-1.5">
+    <div className="flex flex-wrap items-center gap-2">
+      <h3 className="flex-1 text-sm font-medium">{title}</h3>
+      {actions}
+    </div>
+    {children}
+  </section>
+}
+
+function Empty({ children }: { children: ReactNode }) {
+  return <p className="text-sm text-muted-foreground">{children}</p>
+}
+
+function Row({ remove, children }: { remove?: { label: string; run: () => void; disabled: boolean }; children: ReactNode }) {
+  return <div className="flex min-h-8 min-w-0 items-center gap-2 text-sm">
+    {children}
+    <span className="flex-1" />
+    {remove && <Button type="button" variant="ghost" size="icon-xs" aria-label={remove.label} disabled={remove.disabled} onClick={remove.run}><XIcon /></Button>}
+  </div>
+}
+
+function CommitButton({ commit, open }: { commit: string; open: (commit: string) => void }) {
+  return <button type="button" className="inline-flex shrink-0 items-center gap-1 font-mono text-xs hover:underline" aria-label={`Open commit ${commit.slice(0, SHORT_HASH)}`} onClick={() => open(commit)}>
+    <GitCommitHorizontalIcon aria-hidden className="size-3.5" />{commit.slice(0, SHORT_HASH)}
+  </button>
+}
+
+function SessionState({ session }: { session: string }) {
+  const activity = useApp(state => activityOf(state.statuses[session]))
+  return activity && <span className="shrink-0 rounded-full bg-muted px-1.5 text-xs" data-testid="session-activity">{ACTIVITY[activity]}</span>
+}
+
+/** A branch, or a change request that opens in its tab where the text names
+ * one, else on its page when it is a link. */
+function RefLabel({ reference, remote, open }: { reference: CardRef; remote: Worktree["remote"]; open: (request: NonNullable<ReturnType<typeof changeRequestRef>>) => void }) {
+  if (reference.kind === "branch") return <span className="inline-flex min-w-0 items-center gap-1"><GitBranchIcon aria-hidden className="size-3 shrink-0" /><span className="truncate">{reference.value}</span></span>
+  const request = changeRequestRef(reference.value, remote)
+  const label = <><GitPullRequestIcon aria-hidden className="size-3 shrink-0" /><span className="truncate">{reference.value}</span></>
+  if (request) return <button type="button" className="inline-flex min-w-0 items-center gap-1 hover:underline" onClick={() => open(request)}>{label}</button>
+  if (URL.canParse(reference.value)) return <a className="inline-flex min-w-0 items-center gap-1 hover:underline" href={reference.value} target="_blank" rel="noopener noreferrer">{label}</a>
+  return <span className="inline-flex min-w-0 items-center gap-1">{label}</span>
+}
+
+function AddRef({ disabled, add }: { disabled: boolean; add: (ref: CardRef) => void }) {
+  const [kind, setKind] = useState<AddedKind>("branch")
+  const [value, setValue] = useState("")
+  const submit = () => {
+    if (!value.trim()) return
+    add({ kind, value: value.trim() })
+    setValue("")
+  }
+  return <div className="flex gap-2">
+    <Select value={kind} disabled={disabled} onValueChange={next => setKind(next as AddedKind)}>
+      <SelectTrigger aria-label="Reference kind" className="w-40 shrink-0"><SelectValue /></SelectTrigger>
+      <SelectContent>{Object.entries(REF_KINDS).map(([id, name]) => <SelectItem key={id} value={id}>{name}</SelectItem>)}</SelectContent>
+    </Select>
+    <Input aria-label={`Add ${REF_KINDS[kind].toLowerCase()}`} placeholder={kind === "branch" ? "feature/login" : "URL or owner/repo#12"} value={value} disabled={disabled} className="h-8 text-sm"
+      onChange={event => setValue(event.target.value)}
+      onKeyDown={event => {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing) return
+        event.preventDefault()
+        submit()
+      }} />
+    <Button type="button" size="sm" variant="outline" disabled={disabled || !value.trim()} onClick={submit}>Add</Button>
+  </div>
+}
+
+/** Picks a session of the worktree's project to link, newest first. */
+function LinkSession({ tree, linked, disabled, link }: { tree: Worktree; linked: CardSession[]; disabled: boolean; link: (session: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const [sessions, setSessions] = useState<ListedSession[] | null>(null)
+  const project = useApp(state => projectsOf(state, nodeOf(tree))?.find(item => item.worktrees?.some(other => other.id === tree.id)))
+  const group = project ? projectGroup(project) : worktreeGroup(tree)
+  useEffect(() => {
+    if (!open) return
+    sessionsApi(fetch, localStorage, nodeOf(tree), tree.instance).grouped(group.sessions).then(page => setSessions(page.sessions), (failure: unknown) => {
+      setSessions([])
+      console.debug("Caudra did not list the sessions to link", failure)
+    })
+  }, [open, group.sessions, tree])
+  const items = sessions?.filter(session => !linked.some(link => link.session === session.id)).map(session => ({ id: session.id, label: sessionLabel(session, null), detail: session.cwd }))
+  return <Popover open={open} onOpenChange={setOpen}>
+    <PopoverTrigger asChild><Button type="button" size="xs" variant="outline" disabled={disabled}><LinkIcon />Link session…</Button></PopoverTrigger>
+    <PopoverContent align="end" className="w-80">
+      <PickList label="Sessions" items={items ?? null} empty="No other sessions in this project" pick={session => { setOpen(false); link(session) }} />
+    </PopoverContent>
+  </Popover>
+}

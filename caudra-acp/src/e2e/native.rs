@@ -28,7 +28,7 @@ use caudra_config::{Feature, InboundPolicy};
 use caudra_link::Channel;
 use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -268,7 +268,7 @@ fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let storage = StateDir::resolve().unwrap();
-        let other = Arc::new(SessionLease::acquire(&storage, CaudraId::generate()).unwrap());
+        let other = Arc::new(SessionLease::acquire(&storage, SessionId::generate()).unwrap());
         let session = Box::new(StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy()));
 
         let refused = smol::block_on(host.host.open_native(
@@ -345,7 +345,7 @@ fn a_tab_attaches_the_conversation_it_holds(stored: bool) {
 }
 
 /// Whether the host lists `id` among the sessions it hosts.
-fn listed(host: &Host, id: CaudraId) -> bool {
+fn listed(host: &Host, id: SessionId) -> bool {
     smol::block_on(host.host.sessions())
         .iter()
         .any(|open| open.id == id)
@@ -409,7 +409,7 @@ fn a_native_fork_attaches_to_the_fork_from_its_first_event(stored: bool) {
             let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
             client.response(close);
         }
-        let source: CaudraId = sid.as_str().unwrap().parse().unwrap();
+        let source: SessionId = sid.as_str().unwrap().parse().unwrap();
 
         let fork = open_tab(
             &host,
@@ -619,7 +619,7 @@ fn messaging(mut params: AcpParams) -> AcpParams {
 }
 
 /// A peer of `session`, working in `cwd`, as another process would register it.
-fn peer(session: CaudraId, cwd: PathBuf) -> PeerDescriptor {
+fn peer(session: SessionId, cwd: PathBuf) -> PeerDescriptor {
     PeerDescriptor {
         session_id: session,
         name: PEER_NAME.into(),
@@ -754,12 +754,12 @@ fn a_link_s_peer_directory_leaves_out_private_sessions(named: bool) {
             ..TabParams::default()
         };
         let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
-        let private = CaudraId::generate();
+        let private = SessionId::generate();
         let _private_lease =
             SessionLease::acquire_private(&StateDir::resolve().unwrap(), private, true).unwrap();
         let _registrations = [
             peers
-                .register(peer(CaudraId::generate(), cwd.clone()))
+                .register(peer(SessionId::generate(), cwd.clone()))
                 .unwrap(),
             peers
                 .register(PeerDescriptor {

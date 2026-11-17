@@ -7,7 +7,7 @@
 use rusqlite::{Row, Transaction, TransactionBehavior, params};
 
 use crate::StorageError;
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{
     SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
 };
@@ -122,7 +122,7 @@ impl SessionDatabase {
     /// transaction.
     pub fn insert_engine_decisions(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         decisions: &[StoredEngineDecision],
     ) -> Result<(), SessionError> {
         if decisions.is_empty() {
@@ -175,7 +175,7 @@ impl SessionDatabase {
     /// A session's rows, oldest first.
     pub fn load_engine_decisions(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<StoredEngineDecision>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {ENGINE_DECISION_COLUMNS} FROM engine_decisions WHERE session_id = ?1 \
@@ -271,7 +271,7 @@ mod tests {
 
     type TestSession = Session<Value, Value, Value>;
 
-    fn open() -> (TempDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let mut database =
             SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf())).unwrap();
@@ -318,7 +318,7 @@ mod tests {
 
     /// Fills a session with `count` rows numbered from one in one statement, so
     /// a trim test does not pay a commit per row.
-    fn seed(database: &SessionDatabase, session_id: CaudraId, count: usize) {
+    fn seed(database: &SessionDatabase, session_id: SessionId, count: usize) {
         database
             .connection()
             .execute(
@@ -344,7 +344,7 @@ mod tests {
 
     fn insert_raw(
         database: &SessionDatabase,
-        session_id: CaudraId,
+        session_id: SessionId,
         outcome: &str,
         details: &str,
         tool_use_id: Option<&str>,
@@ -370,7 +370,7 @@ mod tests {
         )
     }
 
-    fn seqs(database: &SessionDatabase, session_id: CaudraId) -> Vec<u64> {
+    fn seqs(database: &SessionDatabase, session_id: SessionId) -> Vec<u64> {
         database
             .load_engine_decisions(session_id)
             .unwrap()

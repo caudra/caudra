@@ -900,7 +900,7 @@ mod tests {
         CacheKey, ContentBlock, Message, Model, ProviderEvent, ReasoningSource, RequestOptions,
         Role, StopReason, StreamResponse, TokenUsage,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
     use caudra_workspace::PlanRef;
     use serde_json::Value;
@@ -2087,7 +2087,7 @@ mod tests {
     #[test]
     fn strip_old_tool_results_uses_output_id_in_old_placeholder() {
         let output_ref = ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: 10_000,
             line_count: 100,
         };
@@ -2120,7 +2120,7 @@ mod tests {
     #[test]
     fn strip_old_tool_results_bounds_utf8_newest_result_by_bytes() {
         let output_ref = ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: 5_000,
             line_count: 1,
         };
@@ -2196,12 +2196,12 @@ mod tests {
     #[test]
     fn compaction_carries_unique_current_and_prior_output_refs() {
         let current = ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: 10,
             line_count: 1,
         };
         let prior = ToolOutputRef {
-            id: CaudraId::generate().to_string().parse().unwrap(),
+            id: SessionId::generate().legacy_base58().parse().unwrap(),
             byte_count: 20,
             line_count: 2,
         };

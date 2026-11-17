@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::shell_runs::reading::SessionContext;
 
 const RECENT_RUNS: usize = 5;
@@ -10,7 +10,7 @@ const MAX_SESSIONS: usize = 256;
 /// The last few runs each session finished, so a call can be read with what
 /// its session had just been doing.
 #[derive(Default)]
-pub(super) struct Sessions(HashMap<CaudraId, VecDeque<Finished>>);
+pub(super) struct Sessions(HashMap<SessionId, VecDeque<Finished>>);
 
 struct Finished {
     at: Instant,
@@ -18,7 +18,7 @@ struct Finished {
 }
 
 impl Sessions {
-    pub(super) fn context(&self, session: CaudraId, now: Instant) -> Option<SessionContext> {
+    pub(super) fn context(&self, session: SessionId, now: Instant) -> Option<SessionContext> {
         let runs = self.0.get(&session)?;
         let previous = runs.back()?;
         Some(SessionContext {
@@ -28,7 +28,7 @@ impl Sessions {
         })
     }
 
-    pub(super) fn record(&mut self, session: CaudraId, at: Instant, elapsed_ms: u64) {
+    pub(super) fn record(&mut self, session: SessionId, at: Instant, elapsed_ms: u64) {
         if self.0.len() >= MAX_SESSIONS && !self.0.contains_key(&session) {
             self.forget_stalest();
         }
@@ -60,7 +60,7 @@ fn millis(duration: Duration) -> u64 {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::shell_runs::reading::SessionContext;
 
     use super::{MAX_SESSIONS, RECENT_RUNS, Sessions};
@@ -74,14 +74,14 @@ mod tests {
     fn a_session_without_finished_runs_has_no_context() {
         let mut sessions = Sessions::default();
         let now = Instant::now();
-        sessions.record(CaudraId::generate(), now, SHORT_MS);
-        assert_eq!(sessions.context(CaudraId::generate(), now), None);
+        sessions.record(SessionId::generate(), now, SHORT_MS);
+        assert_eq!(sessions.context(SessionId::generate(), now), None);
     }
 
     #[test]
     fn context_names_the_previous_run_and_the_longest() {
         let mut sessions = Sessions::default();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let start = Instant::now();
         sessions.record(session, start, LONG_MS);
         sessions.record(session, start + STEP, SHORT_MS);
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn only_the_last_few_runs_count_toward_the_longest() {
         let mut sessions = Sessions::default();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let start = Instant::now();
         sessions.record(session, start, LONG_MS);
         let mut at = start;
@@ -115,16 +115,16 @@ mod tests {
     fn a_new_session_past_the_cap_forgets_the_stalest() {
         let mut sessions = Sessions::default();
         let start = Instant::now();
-        let refreshed = CaudraId::generate();
+        let refreshed = SessionId::generate();
         sessions.record(refreshed, start, SHORT_MS);
         let mut at = start;
-        let others: Vec<CaudraId> = (1..MAX_SESSIONS).map(|_| CaudraId::generate()).collect();
+        let others: Vec<SessionId> = (1..MAX_SESSIONS).map(|_| SessionId::generate()).collect();
         for session in &others {
             at += STEP;
             sessions.record(*session, at, SHORT_MS);
         }
         sessions.record(refreshed, at, SHORT_MS);
-        let newest = CaudraId::generate();
+        let newest = SessionId::generate();
         sessions.record(newest, at + STEP, SHORT_MS);
         assert!(sessions.context(refreshed, at).is_some());
         assert!(sessions.context(others[0], at).is_none());

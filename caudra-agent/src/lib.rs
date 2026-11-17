@@ -112,7 +112,7 @@ pub use subagent_history::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::MessageId;
 use serde::{Deserialize, Serialize};
 use tools::native::plan::PlanTarget;
 
@@ -208,7 +208,7 @@ pub enum ExtractedCommand {
     Compact {
         run_id: u64,
         id: QueueItemId,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
     },
 }
 
@@ -237,7 +237,7 @@ pub struct AgentInput {
     pub message: String,
     /// The id `message` is stored under, for a caller that shows it before
     /// the agent takes it. Without one the agent picks it.
-    pub message_id: Option<CaudraId>,
+    pub message_id: Option<MessageId>,
     pub mode: AgentMode,
     /// The session's plan, which outlives planning. A planning `mode` names
     /// its own target, and that one wins while planning.

@@ -59,6 +59,7 @@ mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
+mod questions;
 pub(crate) mod remote;
 mod reverts;
 mod start_stack;
@@ -229,6 +230,12 @@ enum Reply {
         id: &'static str,
         patch: &'static str,
     },
+    /// Calls the tool `name` with `input`, as the model wrote them.
+    Call {
+        id: &'static str,
+        name: &'static str,
+        input: Value,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
@@ -326,6 +333,7 @@ impl Provider for ScriptedModel {
                     FILE_APPLY_PATCH_TOOL_NAME,
                     json!({ "patchText": patch }),
                 ),
+                Reply::Call { id, name, input } => call(event_tx, id, name, input),
                 Reply::Task { id } => call(
                     event_tx,
                     id,
@@ -1342,7 +1350,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::now_epoch;
     use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
@@ -2156,7 +2164,7 @@ mod tests {
     /// `replies`: a prompt is answered before storage holds its run, and
     /// stdio replays what storage holds.
     fn until_stored(sid: &Value, cwd: &Path, replies: &[&str]) {
-        let session: CaudraId = sid.as_str().unwrap().parse().unwrap();
+        let session: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
         let storage = StateDir::resolve().unwrap();
         let registry = ToolRegistry::default();
         let deadline = Instant::now() + FRAME_TIMEOUT;
@@ -2793,7 +2801,7 @@ mod tests {
         let first = opener.prompt(&sid, PROMPT);
         opener.until_response(first);
         script.reply(Reply::Text(OTHER_REPLY));
-        let message = CaudraId::generate().to_string();
+        let message = MessageId::generate().to_string();
         let mut second = prompt_params(&sid, STEER);
         second["_meta"] = json!({"caudra": {"messageId": message}});
         let second = opener.request(methods::SESSION_PROMPT, second);
@@ -3343,7 +3351,7 @@ mod tests {
             let (refused, _) = answered(
                 &mut client,
                 SESSION_CHANGES_DIFF,
-                json!({"sessionId": sid, "messageId": CaudraId::generate(), "path": "a.rs"}),
+                json!({"sessionId": sid, "messageId": MessageId::generate(), "path": "a.rs"}),
             );
             host.shutdown();
 
@@ -4293,7 +4301,7 @@ mod tests {
             let (cwd, script) = opener.project(PROJECT);
             let (sid, _) = opener.open(&cwd);
             observer.load(&sid, &cwd);
-            let message = CaudraId::generate().to_string();
+            let message = MessageId::generate().to_string();
             let refused = opener.request(
                 methods::SESSION_PROMPT,
                 pdf_prompt(&sid, &too_long, &message),
@@ -4316,7 +4324,7 @@ mod tests {
             let mut client = host.connect_as(&structured);
             let loaded = client.load(&sid, &cwd);
             script.reply(Reply::Text(RETRIED_REPLY));
-            let retried = CaudraId::generate().to_string();
+            let retried = MessageId::generate().to_string();
             let retry = client.request(
                 methods::SESSION_RETRY,
                 json!({"sessionId": sid, "_meta": {"caudra": {"messageId": retried}}}),
@@ -4359,14 +4367,14 @@ mod tests {
             let mut client = host.connect();
             let (cwd, script) = client.project(PROJECT);
             let (sid, _) = client.open(&cwd);
-            let mut zipped = pdf_prompt(&sid, PDF_DATA, &CaudraId::generate().to_string());
+            let mut zipped = pdf_prompt(&sid, PDF_DATA, &MessageId::generate().to_string());
             zipped["prompt"][1] = blob_block(PDF_DATA, Some(ZIP_MIME));
             let refused = client.request(methods::SESSION_PROMPT, zipped);
             let refused = client.response(refused);
             script.reply(Reply::Text(REPLY));
             let id = client.request(
                 methods::SESSION_PROMPT,
-                pdf_prompt(&sid, PDF_DATA, &CaudraId::generate().to_string()),
+                pdf_prompt(&sid, PDF_DATA, &MessageId::generate().to_string()),
             );
             client.until_response(id);
             let sent = script.last_sent();
@@ -4404,7 +4412,7 @@ mod tests {
             fs::write(cwd.join(LINKED_PDF), &pdf).unwrap();
             let link = Url::from_file_path(cwd.canonicalize().unwrap().join(LINKED_PDF)).unwrap();
             let (sid, _) = client.open(&cwd);
-            let message = CaudraId::generate().to_string();
+            let message = MessageId::generate().to_string();
             script.reply(Reply::Text(REPLY));
             let id = client.request(
                 methods::SESSION_PROMPT,
@@ -4432,7 +4440,7 @@ mod tests {
                 json!({
                     "sessionId": sid,
                     "prompt": prompt,
-                    "_meta": {"caudra": {"messageId": CaudraId::generate().to_string()}},
+                    "_meta": {"caudra": {"messageId": MessageId::generate().to_string()}},
                 }),
             );
             client.until_response(resend);
@@ -4478,7 +4486,7 @@ mod tests {
             let link = Url::from_file_path(cwd.canonicalize().unwrap().join(LINKED_PDF)).unwrap();
             let (sid, _) = opener.open(&cwd);
             observer.load(&sid, &cwd);
-            let message = CaudraId::generate().to_string();
+            let message = MessageId::generate().to_string();
             script.reply(Reply::Text(REPLY));
             let id = opener.request(
                 methods::SESSION_PROMPT,
@@ -5606,7 +5614,7 @@ mod tests {
             let mut client = host.connect();
             let (cwd, script) = client.project(PROJECT);
             let sid = prompted(&mut client, &cwd, &script);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
             let claim = smol::block_on(host.host.claim(&cwd)).unwrap();
 
             if prompt_first {
@@ -5706,12 +5714,12 @@ mod tests {
     }
 
     /// Has the host close `id` for a removal of `cwd`, and returns its answer.
-    fn close_for_removal(host: &Host, cwd: &Path, id: CaudraId) -> IdleClose {
+    fn close_for_removal(host: &Host, cwd: &Path, id: CaudraSessionId) -> IdleClose {
         let claim = smol::block_on(host.host.claim(cwd)).unwrap();
         smol::block_on(claim.close_idle(&[id], None, Instant::now() + CLOSING_WITHIN))
     }
 
-    fn still_stopping(id: CaudraId) -> IdleClose {
+    fn still_stopping(id: CaudraSessionId) -> IdleClose {
         IdleClose::Busy {
             working: Vec::new(),
             stopping: vec![id],
@@ -5728,7 +5736,7 @@ mod tests {
         isolated(|| {
             let (host, SlowStops { release, stopped }, mut client, cwd, sid) =
                 slow_to_stop(Ending::Stops);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
 
             let first = close_for_removal(&host, &cwd, id);
             let listed = smol::block_on(host.host.sessions());
@@ -5771,7 +5779,7 @@ mod tests {
     fn a_shutdown_while_a_session_is_still_stopping_fails(closed_before: bool) {
         isolated(|| {
             let (host, SlowStops { release, .. }, _client, cwd, sid) = slow_to_stop(Ending::Stops);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
             if closed_before {
                 assert_eq!(close_for_removal(&host, &cwd, id), still_stopping(id));
             }
@@ -5793,7 +5801,7 @@ mod tests {
         isolated(|| {
             let (host, SlowStops { release, stopped }, _client, cwd, sid) =
                 slow_to_stop(Ending::Fails);
-            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let id: CaudraSessionId = sid.as_str().unwrap().parse().unwrap();
             assert_eq!(close_for_removal(&host, &cwd, id), still_stopping(id));
             drop(release);
             let settled = stopped
@@ -6030,7 +6038,7 @@ mod tests {
     }
 
     impl StoredOnAHost {
-        fn new(held: impl Fn(CaudraId, StartStep) -> bool + Send + Sync + 'static) -> Self {
+        fn new(held: impl Fn(CaudraSessionId, StartStep) -> bool + Send + Sync + 'static) -> Self {
             let mut holding = None;
             let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
                 let mut params = params(SELECTED_SPEC, models);

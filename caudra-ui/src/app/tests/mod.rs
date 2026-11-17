@@ -210,7 +210,7 @@ use caudra_storage::changelog;
 
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, ItemId, MessageId, SandboxId};
 
 use caudra_storage::local_documents::LocalDocumentStore;
 
@@ -1392,7 +1392,7 @@ pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
     )
     .unwrap();
     if sandbox {
-        binding.with_sandbox_record(CaudraId::generate()).unwrap()
+        binding.with_sandbox_record(SandboxId::generate()).unwrap()
     } else {
         binding
     }
@@ -1971,7 +1971,7 @@ fn sandboxed_app(connected: bool) -> App {
         None,
     )
     .unwrap()
-    .with_sandbox_record(CaudraId::generate())
+    .with_sandbox_record(SandboxId::generate())
     .unwrap();
     app.state.session = Arc::new(AppSession::new_with_workspace("test", ".", binding));
     app.workspace_session = Some(workspace);
@@ -2808,7 +2808,7 @@ fn published_asides(received: &flume::Receiver<Envelope>) -> Vec<AsideEvent> {
 
 fn remote_controller() -> Controller {
     Controller {
-        id: CaudraId::generate(),
+        id: ControllerId::generate(),
         label: REMOTE_ASKER.into(),
     }
 }

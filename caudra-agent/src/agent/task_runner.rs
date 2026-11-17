@@ -23,7 +23,7 @@ use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
 use caudra_providers::{RequestOptions, Timeouts, ToolNameAliases};
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{SessionRef, Task, canonical_slug};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::RuntimeRetry;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -919,11 +919,11 @@ impl TaskRunner for SubagentTaskRunner {
         label: &str,
     ) -> Result<SubagentHistoryLease, String> {
         let history = &self.host.subagent_history;
-        match task_id {
-            Some(id) if history.snapshot().records().contains_key(id) => history
-                .continue_task_with(id, SubagentTaskSpecCandidate::default())
+        match task_id.map(canonical_slug::<Task>) {
+            Some(id) if history.snapshot().records().contains_key(&id) => history
+                .continue_task_with(&id, SubagentTaskSpecCandidate::default())
                 .map_err(|error| error.to_string()),
-            Some(id) => history.reserve_unconfigured(id),
+            Some(id) => history.reserve_unconfigured(&id),
             None => subagent::reserve_task_identity(
                 history,
                 label,
@@ -1012,7 +1012,7 @@ mod tests {
         AgentEvent, AgentInput, SettingsChange, StoredSession, SubagentEnd, ThinkingConfig,
         ToolDoneEvent,
     };
-    use caudra_storage::{StateDir, id::CaudraId};
+    use caudra_storage::{StateDir, id::SessionId};
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
     };
@@ -1021,8 +1021,8 @@ mod tests {
     const CALL_ID: &str = "toolu_01";
     const FRESH_ID: &str = "wf-run-1-call-7";
     const LABEL: &str = "find auth";
-    const LABEL_ID: &str = "find-auth";
-    const SECOND_LABEL_ID: &str = "find-auth-2";
+    const LABEL_ID: &str = "tsk_find-auth";
+    const SECOND_LABEL_ID: &str = "tsk_find-auth-2";
     const PROMPT: &str = "search the codebase";
     const SUMMARY: &str = "found the middleware in src/auth.rs:12";
     const REQUIRED_FIELD: &str = "answer";
@@ -1118,7 +1118,7 @@ mod tests {
         let replay = runner.reserve_task(Some(LABEL_ID), PROMPT).unwrap();
         assert_eq!(replay.task_id(), LABEL_ID);
         let legacy = runner.reserve_task(Some(FRESH_ID), LABEL).unwrap();
-        assert_eq!(legacy.task_id(), FRESH_ID);
+        assert_eq!(legacy.task_id(), format!("tsk_{FRESH_ID}"));
         drop((second, replay, legacy));
         assert_eq!(ctx.subagent_history.active_count(), 0);
     }
@@ -1192,7 +1192,7 @@ mod tests {
                 text_response(SUMMARY, SECOND_TURN),
             ]));
             let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(CALL_ID));
-            ctx.session_id = Some(SessionRef::from(CaudraId::generate()));
+            ctx.session_id = Some(SessionRef::from(SessionId::generate()));
             let state_dir = StateDir::from_path(temp.path().into());
             let binding =
                 caudra_storage::workspace_binding::StoredWorkspaceBinding::new_with_cursor(

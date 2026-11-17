@@ -45,7 +45,7 @@ use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_lua::WinView;
 use caudra_providers::calibration;
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotMessageKind, CaudraId, HistoryItem, HistoryItemKind,
+    AutomationEventOrigin, AutopilotMessageKind, HistoryItem, HistoryItemKind, ItemId, MessageId,
     ReasoningSource, SteeringKind, SteeringOrigin, TokenScale, UserOrigin,
 };
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
@@ -769,7 +769,7 @@ impl Chat {
         self.messages_panel.set_highlight_segment(idx);
     }
 
-    pub fn message_for_item(&self, item: CaudraId) -> Option<(usize, bool)> {
+    pub fn message_for_item(&self, item: ItemId) -> Option<(usize, bool)> {
         self.messages_panel.message_for_item(item)
     }
 
@@ -1564,7 +1564,7 @@ pub fn interleaved_history_to_display(
     let mut decisions = decisions.into_iter().peekable();
     let results = build_tool_results_map(items);
     let mut group_text = build_user_text_map(items);
-    let mut group_images: HashMap<CaudraId, Vec<ImageSource>> = HashMap::new();
+    let mut group_images: HashMap<MessageId, Vec<ImageSource>> = HashMap::new();
     for item in items {
         if let HistoryItemKind::User { images, .. } = &item.kind
             && !images.is_empty()
@@ -1911,10 +1911,10 @@ pub(crate) fn format_with_images(text: &str, image_count: usize) -> String {
 enum UserGroupText<'a> {
     Hidden,
     Pending,
-    Visible(CaudraId, &'a str),
+    Visible(ItemId, &'a str),
 }
 
-fn build_user_text_map(items: &[HistoryItem]) -> HashMap<CaudraId, UserGroupText<'_>> {
+fn build_user_text_map(items: &[HistoryItem]) -> HashMap<MessageId, UserGroupText<'_>> {
     let mut groups = HashMap::new();
     for item in items {
         let HistoryItemKind::User {
@@ -2088,7 +2088,7 @@ fn build_loaded_tool(
 }
 
 struct ToolResultRef<'a> {
-    id: CaudraId,
+    id: ItemId,
     content: &'a str,
     is_error: bool,
 }
@@ -3987,7 +3987,7 @@ mod tests {
         assert_eq!(display[3].role, DisplayRole::Assistant);
     }
 
-    fn id_time(id: CaudraId) -> Option<Timestamp> {
+    fn id_time(id: ItemId) -> Option<Timestamp> {
         Timestamp::from_millisecond(i64::try_from(id.created_ms()?).ok()?).ok()
     }
 
@@ -3996,9 +3996,9 @@ mod tests {
     fn a_restored_message_keeps_its_time(copied: bool) {
         const ORIGINAL_MS: u64 = 1_700_000_000_000;
         const TIME_BYTES: usize = 6;
-        let mut bytes = *CaudraId::generate().as_bytes();
+        let mut bytes = *ItemId::generate().as_bytes();
         bytes[..TIME_BYTES].copy_from_slice(&ORIGINAL_MS.to_be_bytes()[2..]);
-        let original = CaudraId::from_bytes(bytes);
+        let original = ItemId::from_bytes(bytes);
         let mut items = crate::history_items(&[Message::user(USER_TEXT.into())]);
         if copied {
             items[0].stands_for = Some(original);
@@ -5250,8 +5250,8 @@ mod tests {
 
     fn reference_visible_user_text(
         items: &[HistoryItem],
-        group_id: CaudraId,
-    ) -> Option<(CaudraId, &str)> {
+        group_id: MessageId,
+    ) -> Option<(ItemId, &str)> {
         let mut users = items.iter().filter(|item| item.group_id == group_id);
         let first = users
             .clone()
@@ -5378,10 +5378,10 @@ mod tests {
             .collect();
         let mut items = crate::history_items(&msgs);
         for (item, at_ms) in items.iter_mut().zip(ITEM_AT_MS) {
-            let mut bytes = *CaudraId::generate().as_bytes();
+            let mut bytes = *ItemId::generate().as_bytes();
             bytes[..ID_TIMESTAMP_BYTES]
                 .copy_from_slice(&at_ms.to_be_bytes()[MILLIS_BYTES - ID_TIMESTAMP_BYTES..]);
-            item.id = CaudraId::from_bytes(bytes);
+            item.id = ItemId::from_bytes(bytes);
         }
         items
     }
@@ -5842,7 +5842,7 @@ mod tests {
     fn a_live_change_is_noted_and_stamped_as_a_restore_would() {
         let mut chat = chat();
         let started = |source: &ReasoningSource| AgentEvent::MessageStarted {
-            id: CaudraId::generate(),
+            id: MessageId::generate(),
             model: source.spec(),
             thinking: source.thinking.clone(),
         };

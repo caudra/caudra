@@ -240,7 +240,7 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
   await page.getByTestId("prompt").fill(HOLD_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
-  const promptBox = await page.getByText(HOLD_PROMPT, { exact: true }).boundingBox()
+  const promptBox = await page.getByTestId("message-list").getByText(HOLD_PROMPT, { exact: true }).boundingBox()
   const viewportBox = await page.getByTestId("message-list").boundingBox()
   expect(promptBox!.y - viewportBox!.y).toBeLessThan(HELD_PROMPT_TOP_PX)
   expect(promptBox!.y - viewportBox!.y).toBeGreaterThanOrEqual(0)

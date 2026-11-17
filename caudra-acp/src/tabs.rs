@@ -7,7 +7,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::AgentMode;
 use caudra_agent::session::control::ForkedSession;
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::SessionLease;
 use flume::WeakSender;
 #[cfg(debug_assertions)]
@@ -29,7 +29,7 @@ const WITHDRAWN: &str = "withdrawn";
 pub(crate) const TAB_SESSION: &str = "a tab runs this session; close the tab to delete it";
 const WRONG_SESSION: &str = "the session's event hub names a different session";
 
-pub type TabFuture = BoxFuture<'static, Result<CaudraId, NewSessionError>>;
+pub type TabFuture = BoxFuture<'static, Result<CaudraSessionId, NewSessionError>>;
 
 /// What a host serving tabs asks of the front end whose tabs they are: the model a new session
 /// opens on, and a tab for each session a client creates or forks. The front end opens the tab
@@ -190,7 +190,7 @@ impl Publisher {
     /// prompts run in `mode`, the tab's own, until [`Publication::follow_mode`] says otherwise.
     pub fn publish(
         &self,
-        session: CaudraId,
+        session: CaudraSessionId,
         mode: AgentMode,
     ) -> impl Future<Output = Result<Publication, PublishError>> + Send + use<> {
         let (reply, answer) = flume::bounded(1);
@@ -407,7 +407,7 @@ impl Server {
         &self,
         caller: Caller,
         request: ForkSessionRequest,
-        item_id: Option<CaudraId>,
+        item_id: Option<MessageId>,
     ) {
         let channel = match &self.ownership {
             SessionOwnership::Tabs(Some(channel)) => channel.clone(),

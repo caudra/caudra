@@ -10,12 +10,17 @@ import {
   JUST_NOW,
   organize,
   pinOrder,
+  PLACE_HUES,
+  placeHue,
   railRows,
+  recentGroup,
+  recentGroups,
   rollUp,
   section,
   shownOrder,
   stepped,
   type Attention,
+  type RecentGroup,
   type Section,
 } from "@/sessions/organization"
 import type { SessionStatus } from "@/events/stream"
@@ -228,4 +233,50 @@ test.each<[string | null, -1 | 1, string]>([
 
   expect(stepped(rows, from, direction)?.id).toBe(expected)
   expect(stepped([], from, direction)).toBeNull()
+})
+
+const CHECKOUTS = 64
+
+test("a checkout gets the same colour every time, and many checkouts use every colour", () => {
+  const roots = Array.from({ length: CHECKOUTS }, (_, index) => `/work/project-${index}`)
+
+  expect(roots.map((root) => placeHue("self", root))).toEqual(roots.map((root) => placeHue("self", root)))
+  expect(new Set(roots.map((root) => placeHue("self", root))).size).toBe(PLACE_HUES.length)
+})
+
+const LOCAL_NOW = new Date(2026, 10, 16, 0, 30).getTime()
+
+test.each<[string, string | undefined, RecentGroup]>([
+  ["later today", new Date(2026, 10, 16, 23, 0).toISOString(), "Today"],
+  ["just after midnight", new Date(2026, 10, 16, 0, 0).toISOString(), "Today"],
+  ["just before midnight", new Date(2026, 10, 15, 23, 59).toISOString(), "Yesterday"],
+  ["two days back", new Date(2026, 10, 14, 12, 0).toISOString(), "This week"],
+  ["eight days back", new Date(2026, 10, 8, 0, 0).toISOString(), "This week"],
+  ["nine days back", new Date(2026, 10, 7, 23, 59).toISOString(), "Older"],
+  ["no time", undefined, "Older"],
+  ["an unreadable time", "soon", "Older"],
+])("a row updated %s lists under its day group", (_case, updatedAt, group) => {
+  expect(recentGroup(updatedAt, LOCAL_NOW)).toBe(group)
+})
+
+test("rows group in runs of their order", () => {
+  const at = (id: string, day: number): ListedSession => ({ id, cwd: "/work/app", title: null, name: id, updatedAt: new Date(2026, 10, day, 12).toISOString() })
+  const rows = [at("a", 16), at("b", 16), at("c", 15), at("d", 1), at("e", 16)]
+
+  expect(recentGroups(rows, LOCAL_NOW).map(({ group, rows }) => [group, rows.map((row) => row.id)])).toEqual([
+    ["Today", ["a", "b"]],
+    ["Yesterday", ["c"]],
+    ["Older", ["d"]],
+    ["Today", ["e"]],
+  ])
+})
+
+test("a session's listing parses its latest prompt and model", () => {
+  const listed = listedSession({
+    sessionId: "s1",
+    cwd: "/work/app",
+    _meta: { caudra: { model: "a/b", firstPrompt: "first", lastPrompt: "last" } },
+  })
+
+  expect([listed.firstPrompt, listed.lastPrompt, listed.model]).toEqual(["first", "last", "a/b"])
 })

@@ -5,7 +5,7 @@ use caudra_agent::worktree::{
     Changes, ClosePlan, CloseRequest, CreateRequest, RemoveRequest, Request, label,
 };
 use caudra_grab::grab_scope;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::worktrees::CheckoutSessions;
 use caudra_workbench::keys::list_end;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
@@ -95,7 +95,7 @@ pub enum WorktreeAction {
 /// The repository as `/worktree` shows it.
 #[derive(Clone, Debug)]
 pub struct WorktreeOverview {
-    pub session: CaudraId,
+    pub session: SessionId,
     pub cwd: PathBuf,
     /// The checkout the session works in.
     pub current: PathBuf,
@@ -745,7 +745,7 @@ mod tests {
     use caudra_agent::worktree::{
         Changes, ClosePlan, CloseRequest, CreateRequest, RemoveRequest, Request,
     };
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::worktrees::CheckoutSessions;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use test_case::test_case;
@@ -777,7 +777,7 @@ mod tests {
 
     fn overview(dirty: bool) -> WorktreeOverview {
         WorktreeOverview {
-            session: CaudraId::generate(),
+            session: SessionId::generate(),
             cwd: CWD.into(),
             current: MAIN.into(),
             main_root: MAIN.into(),

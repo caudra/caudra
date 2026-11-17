@@ -29,7 +29,7 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
@@ -208,7 +208,7 @@ impl SessionControls<'_> {
     /// restore the tab runs holds them, until the runtime lets go of the hold. `reply` hears
     /// the hold once they are held off the loop, `None` while one of them works, the tab's wait
     /// on this very restore aside.
-    fn hold_for_runtime_restore(&mut self, session: CaudraId, reply: Sender<Option<SiblingHold>>) {
+    fn hold_for_runtime_restore(&mut self, session: SessionId, reply: Sender<Option<SiblingHold>>) {
         let Some(index) = self
             .sessions
             .iter()
@@ -330,7 +330,7 @@ impl EventLoop<'_> {
     /// See [`SessionControls::hold_for_runtime_restore`].
     pub(super) fn hold_for_runtime_restore(
         &mut self,
-        session: CaudraId,
+        session: SessionId,
         reply: Sender<Option<SiblingHold>>,
     ) {
         self.controls().hold_for_runtime_restore(session, reply);
@@ -665,7 +665,7 @@ impl SessionRuntime {
             } => {
                 reply.send(
                     self.app
-                        .control_fork(item_id, into.map(|into| *into))
+                        .control_fork(item_id.map(MessageId::cast), into.map(|into| *into))
                         .map_err(ControlError::Failed),
                 );
             }
@@ -1880,7 +1880,7 @@ mod tests {
         ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     };
     use caudra_storage::background::TaskRecord;
-    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
     #[cfg(unix)]
@@ -2989,7 +2989,7 @@ mod tests {
     #[test_case(true; "unknown_prompt")]
     fn rewind_control_keeps_missing_prompt_errors_typed(named: bool) {
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let message = named.then(CaudraId::generate);
+        let message = named.then(MessageId::generate);
         let result = runtime.control(|reply| SessionCommand::Rewind { message, reply }, &ctx);
         if let Some(message) = message {
             assert!(
@@ -3194,7 +3194,7 @@ mod tests {
             ctx: &ctx,
         }
         .apply_own(0, |reply| SessionCommand::Fork {
-            item_id,
+            item_id: item_id.map(ItemId::cast),
             into: None,
             reply,
         })
@@ -4467,7 +4467,7 @@ mod tests {
 
     /// The record's write version and the saves of the runtime's writer, which the record has
     /// moved with only while no other writer touched it.
-    fn record_writes(storage: &StateDir, id: CaudraId, runtime: &SessionWriter) -> (i64, u64) {
+    fn record_writes(storage: &StateDir, id: SessionId, runtime: &SessionWriter) -> (i64, u64) {
         runtime.flushed().recv().unwrap().unwrap();
         let version = SessionDatabase::open_read_only(storage)
             .unwrap()
@@ -6003,7 +6003,7 @@ mod tests {
         let items = History::new(vec![Message::user(REMOTE_PROMPT.into())]).into_items();
         let message = items[0].group_id;
         let controller = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: EARLIER_TITLE.into(),
         };
         if stored {
@@ -6071,10 +6071,10 @@ mod tests {
         let mut runtime = Box::new(runtime);
         let generation = generation(&runtime);
         let controller = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: EARLIER_TITLE.into(),
         };
-        let message_id = CaudraId::generate();
+        let message_id = MessageId::generate();
         let receipt = runtime
             .control(
                 |reply| {
@@ -6161,7 +6161,7 @@ mod tests {
         use caudra_providers::{
             ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage,
         };
-        use caudra_storage::id::CaudraId;
+        use caudra_storage::id::{ItemId, MessageId};
         use caudra_storage::sessions::PermissionMode;
         use caudra_storage::usage_ledger::LedgerPurpose;
         use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
@@ -7883,7 +7883,7 @@ mod tests {
                         ),
                         "session/rewind" => (
                             "_caudra/session/rewind",
-                            json!({"messageId": CaudraId::generate()}),
+                            json!({"messageId": MessageId::generate()}),
                         ),
                         "session/retry" => ("_caudra/session/retry", json!({})),
                         "session/rename" => {
@@ -7909,6 +7909,10 @@ mod tests {
                             "_caudra/btw/ask",
                             json!({"taskId": MARKER, "question": REMOTE_PROMPT}),
                         ),
+                        "btw/clarify" => (
+                            "_caudra/btw/ask",
+                            json!({"question": REMOTE_PROMPT, "clarify": {"context": FEATURE_TITLE}}),
+                        ),
                         "session/changes" => ("_caudra/session/changes", json!({})),
                         "diff" => (
                             "_caudra/diff",
@@ -7925,7 +7929,7 @@ mod tests {
                         ),
                         "session/revert" => (
                             "_caudra/session/revert",
-                            json!({"itemId": CaudraId::generate(), "mode": "files"}),
+                            json!({"itemId": ItemId::generate(), "mode": "files"}),
                         ),
                         "session/unrevert" => ("_caudra/session/unrevert", json!({})),
                         "session/liveSwitch" => {
@@ -8329,7 +8333,7 @@ mod tests {
                 drive(&mut runtime, script.requests.recv_async())
                     .await
                     .unwrap();
-                let message_id = CaudraId::generate();
+                let message_id = MessageId::generate();
                 client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": REMOTE_PROMPT}], "_meta": {"caudra": {"messageId": message_id, "delivery": "queue"}}}})).await;
                 client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": sid}})).await;
                 let listed = drive(&mut runtime, client.response(LIST)).await;
@@ -8431,7 +8435,7 @@ mod tests {
             prompt: QueuePrompt::Draft(queued_message(text)),
             admission,
             controller: (text == REMOTE_PROMPT).then(|| Controller {
-                id: CaudraId::generate(),
+                id: ControllerId::generate(),
                 label: EARLIER_TITLE.into(),
             }),
             plan_choice,
@@ -8477,7 +8481,7 @@ mod tests {
     fn queue_listing_includes_every_lane_and_hidden_pending_inputs() {
         let (mut runtime, ctx) = paused_runtime();
         let controller = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: EARLIER_TITLE.into(),
         };
         let lanes = [
@@ -8533,11 +8537,11 @@ mod tests {
             (runtime, ctx, None)
         };
         let owner = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: EARLIER_TITLE.into(),
         };
         let other = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: owner.label.clone(),
         };
         let owned = controller_entry(&mut runtime, Some(owner.clone()), &lane);
@@ -8596,7 +8600,7 @@ mod tests {
         let mut input = runtime
             .app
             .build_agent_input(&queued_message(REMOTE_PROMPT));
-        input.message_id = Some(runtime.id());
+        input.message_id = Some(MessageId::generate());
         input.documents.push(DocumentSource {
             url: DOCUMENT_NAME.into(),
             filename: Some(DOCUMENT_NAME.into()),
@@ -8619,7 +8623,7 @@ mod tests {
                         prompt: QueuePrompt::Prepared(Box::new(input)),
                         admission,
                         controller: Some(Controller {
-                            id: CaudraId::generate(),
+                            id: ControllerId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
                         plan_choice: None,
@@ -8663,11 +8667,11 @@ mod tests {
         let mut original = runtime
             .app
             .build_agent_input(&queued_message(REMOTE_PROMPT));
-        original.message_id = Some(CaudraId::generate());
+        original.message_id = Some(MessageId::generate());
         original.fast = true;
         let identity = original.clone();
         let controller = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: EARLIER_TITLE.into(),
         };
         let QueueOutcome::Queued(item) = runtime
@@ -8703,7 +8707,7 @@ mod tests {
         let before = queue_revision(&runtime);
         let mut replacement = identity.clone();
         replacement.message = EDITED_PROMPT.into();
-        replacement.message_id = Some(CaudraId::generate());
+        replacement.message_id = Some(MessageId::generate());
         replacement.mode = AgentMode::Build;
         replacement.fast = false;
         replacement.resume = !identity.resume;
@@ -9003,7 +9007,7 @@ mod tests {
                         prompt: QueuePrompt::Prepared(Box::new(input)),
                         admission: PromptAdmission::Queue,
                         controller: Some(Controller {
-                            id: CaudraId::generate(),
+                            id: ControllerId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
                         plan_choice: None,
@@ -9684,7 +9688,7 @@ mod tests {
                         prompt: QueuePrompt::Draft(queued_message(REMOTE_PROMPT)),
                         admission,
                         controller: Some(Controller {
-                            id: CaudraId::generate(),
+                            id: ControllerId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
                         plan_choice: None,

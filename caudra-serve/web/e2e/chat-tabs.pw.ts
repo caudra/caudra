@@ -5,11 +5,14 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { IMAGE_PROMPT, IMAGE_REPLY, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { RENAME_SESSION, SESSION_MENU } from "../src/lib/menu-labels"
+import { chooseTab, expectTabCount, openNewTab, openTabActions } from "./tabs"
 
 const exec = promisify(execFile)
 const DRAG_STEPS = 8
 const EDGE_INSET = 12
 const MIDDLE = "middle"
+const RENAMED = "Stop the second artifact upload"
 
 async function signIn(page: Page, cwd: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -30,7 +33,7 @@ async function startHere(page: Page, cwd: string) {
 
 const shownChat = (page: Page) => page.getByTestId("chat").filter({ visible: true })
 const chatOf = (page: Page, session: string) => page.locator(`[data-testid="chat"][data-session-id="${session}"]`)
-const tabOf = (page: Page, session: string) => page.locator(`[data-testid="chat-tab"][data-session-id="${session}"]`)
+const tabOf = (scope: Page | Locator, session: string) => scope.locator(`[data-testid="chat-tab"][data-session-id="${session}"]`)
 const routed = (page: Page) => new URL(page.url()).pathname.split("/").at(-1)!
 
 async function prompt(chat: Locator, text: string) {
@@ -46,8 +49,7 @@ async function projectRoot(name: string) {
 }
 
 async function newChat(page: Page) {
-  await page.getByRole("button", { name: "New tab", exact: true }).filter({ visible: true }).first().click()
-  await page.getByTestId("new-chat").click()
+  await openNewTab(page, "new-chat")
 }
 
 test("chats open as tabs side by side, stream at once, and outlive their tabs and a reload", async ({ page }, info) => {
@@ -68,7 +70,7 @@ test("chats open as tabs side by side, stream at once, and outlive their tabs an
   await expect(tabOf(page, first)).toHaveCount(1)
   await expect(tabOf(page, second)).toHaveAttribute("aria-selected", "true")
 
-  await page.getByRole("button", { name: "Tab actions", exact: true }).click()
+  await openTabActions(page)
   await page.getByRole("menuitem", { name: "Split right", exact: true }).click()
   const panes = page.getByTestId("center-pane")
   await expect(panes).toHaveCount(2)
@@ -137,14 +139,39 @@ test("a phone switches between chat tabs, and closing one leaves its session lis
   await prompt(shownChat(page), SMOKE_PROMPT)
   await expect(chatOf(page, second).getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
 
-  await tabOf(page, first).click()
+  await chooseTab(page, (scope) => tabOf(scope, first))
   await expect.poll(() => routed(page)).toBe(first)
   await expect(shownChat(page)).toHaveAttribute("data-session-id", first)
 
-  await tabOf(page, second).click()
+  await chooseTab(page, (scope) => tabOf(scope, second))
   await tabOf(page, second).locator("..").getByTestId("close-tab").click()
-  await expect(page.getByTestId("chat-tab")).toHaveCount(1)
+  await expectTabCount(page, (scope) => scope.getByTestId("chat-tab"), 1)
   await expect.poll(() => routed(page)).toBe(first)
   await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${second}"]`)).toBeVisible()
+})
+
+test("a chat tab's tooltip names its directory, and the tab's and the strip's menus rename its session", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a tab's context menu needs a mouse")
+  const root = await projectRoot(`chat-tab-rename-${info.project.name}`)
+  await signIn(page, root)
+  const tab = tabOf(page, routed(page))
+  await expect.poll(async () => (await tab.getAttribute("title"))?.split("\n").at(-1)).toBe(root)
+
+  await tab.click({ button: "right" })
+  await page.getByRole("menuitem", { name: RENAME_SESSION, exact: true }).click()
+  const title = page.getByRole("textbox", { name: "Session title", exact: true })
+  await title.fill(RENAMED)
+  await title.press("Enter")
+  await expect(tab).toContainText(RENAMED)
+  await expect(title).toHaveCount(0)
+  await expect(tab).toBeFocused()
+
+  const sessionMenu = shownChat(page).getByRole("button", { name: SESSION_MENU, exact: true })
+  await sessionMenu.click()
+  await page.getByRole("menuitem", { name: RENAME_SESSION, exact: true }).click()
+  await expect(title).toHaveValue(RENAMED)
+  await page.keyboard.press("Escape")
+  await expect(title).toHaveCount(0)
+  await expect(sessionMenu).toBeFocused()
 })

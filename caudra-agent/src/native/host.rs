@@ -8,7 +8,7 @@ use caudra_automation::snapshot::AutomationState;
 use caudra_config::InboundPolicy;
 use caudra_providers::HistoryItem;
 use caudra_storage::background::{JobKind, JobOwner};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
 use caudra_workflow::WorkflowState;
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,7 @@ impl Project for ModelSlot {
 }
 
 wire_struct!(WirePeerDescriptor from PeerDescriptor {
-    session_id: CaudraId,
+    session_id: SessionId,
     name: String,
     cwd: PathBuf,
     mode: WireSelectedMode,

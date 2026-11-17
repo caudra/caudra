@@ -40,7 +40,7 @@ use caudra_automation::snapshot::{
 use caudra_automation::untrusted::Untrusted;
 use caudra_config::{Feature, ToolKey};
 use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -87,7 +87,7 @@ pub(crate) struct AutomationLink {
 /// A host's automations as a remote tab reads them: the mirror its copy keeps, and the control
 /// its requests and signals go out through.
 pub(crate) struct RemoteAutomations {
-    pub(crate) session_id: CaudraId,
+    pub(crate) session_id: SessionId,
     pub(crate) state: Arc<ArcSwapOption<AutomationState>>,
     pub(crate) control: Arc<dyn AutomationControl>,
 }
@@ -101,7 +101,7 @@ enum Served {
 }
 
 impl Served {
-    fn session_id(&self) -> CaudraId {
+    fn session_id(&self) -> SessionId {
         match self {
             Self::Local(automations) => automations.handle().session_id(),
             Self::Remote(remote) => remote.session_id,
@@ -157,7 +157,7 @@ enum ReplyTo {
 
 /// The runtime's answer to `request`, from the session whose runtime gave it.
 struct AutomationReply {
-    session_id: CaudraId,
+    session_id: SessionId,
     to: ReplyTo,
     request: AutomationRequest,
     result: Result<AutomationResponse, AutomationError>,

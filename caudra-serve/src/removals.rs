@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::paths::incremental_canonicalize;
 use caudra_storage::sessions::{OpenSession, StoredCwd};
 use tokio::sync::Notify;
@@ -23,7 +23,7 @@ pub(crate) const WORKTREE_WAIT: Duration = Duration::from_secs(5);
 
 /// Closes the given sessions, all at once unless one is busy, or moves the
 /// tabs of those another process owns to the main checkout given.
-type CloseIdle = Box<dyn Fn(&[CaudraId], Option<&Path>) -> IdleClose + Send>;
+type CloseIdle = Box<dyn Fn(&[SessionId], Option<&Path>) -> IdleClose + Send>;
 
 #[derive(Default)]
 pub(crate) struct Removals {
@@ -69,7 +69,7 @@ struct Running {
 struct Claimed {
     root: PathBuf,
     resolved: PathBuf,
-    moving: Vec<CaudraId>,
+    moving: Vec<SessionId>,
 }
 
 /// Why a read of a session's directory gave no answer.
@@ -155,23 +155,23 @@ pub enum IdleClose {
     /// Each left the worktree: these by their owner moving their tab out of
     /// it in place, so they keep their lease and save where they moved to,
     /// and the rest by closing.
-    Moved(Vec<CaudraId>),
+    Moved(Vec<SessionId>),
 }
 
 /// The sessions asked about that the host still has open in the worktree.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Holders {
     /// Run a turn, wait on their client, or are starting.
-    pub working: Vec<CaudraId>,
+    pub working: Vec<SessionId>,
     /// Closed, but have not stopped yet.
-    pub stopping: Vec<CaudraId>,
+    pub stopping: Vec<SessionId>,
     /// Idle, or doing what the host could not say in time.
-    pub open: Vec<CaudraId>,
+    pub open: Vec<SessionId>,
 }
 
 impl Holders {
     /// Open, doing what the host did not say.
-    pub fn open(open: Vec<CaudraId>) -> Self {
+    pub fn open(open: Vec<SessionId>) -> Self {
         Self {
             open,
             ..Self::default()
@@ -325,7 +325,7 @@ impl Removals {
     /// session works nowhere a removal here reaches.
     pub(crate) async fn settled<E, F>(
         &self,
-        session: CaudraId,
+        session: SessionId,
         within: Duration,
         mut read: impl FnMut() -> F,
     ) -> Result<Option<StoredCwd>, Unsettled<E>>
@@ -372,7 +372,7 @@ impl Removals {
 impl Running {
     /// Whether a removal running is moving `session`, recorded as moving it
     /// or working where it was read to work.
-    fn moves(&self, session: CaudraId, working: Option<&Working>) -> bool {
+    fn moves(&self, session: SessionId, working: Option<&Working>) -> bool {
         self.removing.iter().any(|claimed| {
             claimed.moving.contains(&session)
                 || working.is_some_and(|working| {
@@ -384,7 +384,7 @@ impl Running {
 
 impl Removing {
     /// Records `sessions` as the saved ones this removal moves out.
-    pub(crate) fn moving(&self, sessions: impl IntoIterator<Item = CaudraId>) {
+    pub(crate) fn moving(&self, sessions: impl IntoIterator<Item = SessionId>) {
         let mut running = self.removals.running();
         if let Some(claimed) = running
             .removing
@@ -431,14 +431,14 @@ impl HostClaim {
     /// tabs their owners have to the main checkout given, and answers once
     /// each has left.
     pub fn new(
-        close_idle: impl Fn(&[CaudraId], Option<&Path>) -> IdleClose + Send + 'static,
+        close_idle: impl Fn(&[SessionId], Option<&Path>) -> IdleClose + Send + 'static,
     ) -> Self {
         Self {
             close_idle: Box::new(close_idle),
         }
     }
 
-    pub fn close_idle(&self, sessions: &[CaudraId], destination: Option<&Path>) -> IdleClose {
+    pub fn close_idle(&self, sessions: &[SessionId], destination: Option<&Path>) -> IdleClose {
         (self.close_idle)(sessions, destination)
     }
 }
@@ -447,7 +447,7 @@ impl HostClaim {
 /// `root`, each counted where its directory is written or leads now, as the
 /// host refuses a start inside a claimed worktree. One with no directory, a
 /// stored session the host deletes, holds nothing by path.
-pub(crate) fn inside(open: Vec<OpenSession>, root: &Path) -> Vec<CaudraId> {
+pub(crate) fn inside(open: Vec<OpenSession>, root: &Path) -> Vec<SessionId> {
     let resolved = judged(root);
     open.into_iter()
         .filter(|session| {
@@ -496,7 +496,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use caudra_storage::id::CaudraId;
+    use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{OpenSession, StoredCwd};
     use futures_lite::future;
     use tempfile::TempDir;
@@ -541,8 +541,8 @@ mod tests {
         }
     }
 
-    fn open_in(cwd: Option<PathBuf>) -> (CaudraId, Vec<OpenSession>) {
-        let id = CaudraId::generate();
+    fn open_in(cwd: Option<PathBuf>) -> (SessionId, Vec<OpenSession>) {
+        let id = SessionId::generate();
         (id, vec![OpenSession { id, cwd }])
     }
 
@@ -778,7 +778,7 @@ mod tests {
 
         thread::scope(|scope| {
             let settled = scope.spawn(|| {
-                block_on(removals.settled(CaudraId::generate(), HEARD_WITHIN, || {
+                block_on(removals.settled(SessionId::generate(), HEARD_WITHIN, || {
                     future::ready(stored.read())
                 }))
             });
@@ -804,7 +804,7 @@ mod tests {
         let (stored, _read) = stored(&layout.worktree);
         let first = AtomicBool::new(true);
 
-        let settled = block_on(removals.settled(CaudraId::generate(), HEARD_WITHIN, || {
+        let settled = block_on(removals.settled(SessionId::generate(), HEARD_WITHIN, || {
             let read = future::ready(stored.read());
             if first.swap(false, Ordering::SeqCst) {
                 stored.moved(&layout.outside);
@@ -826,7 +826,7 @@ mod tests {
         let alias = layout.base.join(LINK);
         symlink(&layout.worktree, &alias).unwrap();
         let (removals, waiting) = heard();
-        let session = CaudraId::generate();
+        let session = SessionId::generate();
         let removing = removals.claim(&layout.worktree).unwrap();
         removing.moving([session]);
         fs::remove_dir_all(&layout.worktree).unwrap();
@@ -857,7 +857,7 @@ mod tests {
         let _removing = removals.claim(&layout.worktree).unwrap();
         let (stored, _read) = stored(&layout.worktree.join(NESTED));
 
-        let settled = block_on(removals.settled(CaudraId::generate(), SHORT_WAIT, || {
+        let settled = block_on(removals.settled(SessionId::generate(), SHORT_WAIT, || {
             future::ready(stored.read())
         }));
 
@@ -875,7 +875,7 @@ mod tests {
         let (stored, read) = stored(&layout.worktree.join(NESTED));
         let runtime = Builder::new_current_thread().enable_time().build().unwrap();
 
-        let mut settling = Box::pin(removals.settled(CaudraId::generate(), HEARD_WITHIN, || {
+        let mut settling = Box::pin(removals.settled(SessionId::generate(), HEARD_WITHIN, || {
             future::ready(stored.read())
         }));
         let pending = runtime.block_on(future::poll_once(&mut settling)).is_none();
@@ -898,7 +898,7 @@ mod tests {
         let (mut stored, _read) = stored(&layout.worktree.join(NESTED));
         stored.remote = true;
 
-        let settled = block_on(removals.settled(CaudraId::generate(), SHORT_WAIT, || {
+        let settled = block_on(removals.settled(SessionId::generate(), SHORT_WAIT, || {
             future::ready(stored.read())
         }));
 
@@ -912,7 +912,7 @@ mod tests {
         let _removing = removals.claim(&layout.worktree).unwrap();
         let (stored, read) = stored(&layout.outside);
 
-        let settled = block_on(removals.settled(CaudraId::generate(), HEARD_WITHIN, || {
+        let settled = block_on(removals.settled(SessionId::generate(), HEARD_WITHIN, || {
             future::ready(stored.read())
         }));
 

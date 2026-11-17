@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use caudra_storage::background::{BackgroundCursor, JobOwner, MAX_HISTORY_PAGE};
+use caudra_storage::id::{Task, canonical_slug};
 use serde_json::{Value, json};
 
 use crate::{
@@ -125,7 +126,7 @@ impl Tool for TaskControl {
         let task_id = input
             .get("task_id")
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .map(canonical_slug::<Task>);
         if action != "list" && task_id.is_none() {
             return Err(ParseError::custom("task_id is required"));
         }

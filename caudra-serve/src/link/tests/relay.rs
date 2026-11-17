@@ -19,7 +19,7 @@ use caudra_link::{
     Channel, ChannelKind, CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions,
     NodeIdentity, OpenHeader, Session,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use futures_lite::io::split;
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use futures_util::join;
@@ -148,7 +148,7 @@ impl Process {
     }
 
     /// Announces `session` as held here, and waits until the hub heard it.
-    pub(super) async fn announce(&self, hub: &LinkHub, session: CaudraId) {
+    pub(super) async fn announce(&self, hub: &LinkHub, session: SessionId) {
         let announced = InventorySession {
             session: session.to_string(),
             title: String::new(),
@@ -183,7 +183,7 @@ impl Process {
 
     /// Opens a native channel through the hub to `session` on the node
     /// whose key is `node_key`.
-    async fn open(&self, node_key: &str, session: CaudraId) -> Result<Channel, LinkError> {
+    async fn open(&self, node_key: &str, session: SessionId) -> Result<Channel, LinkError> {
         time::timeout(WAIT, open_native(&self.link, node_key, session, CONTROLLER))
             .await
             .expect(NEVER_ANSWERED)
@@ -232,7 +232,7 @@ fn refusal(opened: Result<Channel, LinkError>) -> CloseCode {
 }
 
 /// A hub and its own host, which shows `shown` and echoes every channel.
-fn hub_hosting(shown: CaudraId) -> (Arc<LinkHub>, Arc<Echo>, TempDir) {
+fn hub_hosting(shown: SessionId) -> (Arc<LinkHub>, Arc<Echo>, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let host = Arc::new(Echo::default());
@@ -270,10 +270,10 @@ async fn ended(channel: &mut Channel) -> Option<CloseCode> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_without_the_tui_grant_is_refused_before_any_host_hears_of_it() {
-    let shown = CaudraId::generate();
+    let shown = SessionId::generate();
     let (hub, host, _state) = hub_hosting(shown);
     let mut holder = Process::link(&hub).await;
-    let held = CaudraId::generate();
+    let held = SessionId::generate();
     holder.announce(&hub, held).await;
     let opener = Process::link(&hub).await;
 
@@ -290,7 +290,7 @@ async fn a_link_without_the_tui_grant_is_refused_before_any_host_hears_of_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_node_granted_tui_is_served_and_taking_the_grant_refuses_it_again() {
-    let shown = CaudraId::generate();
+    let shown = SessionId::generate();
     let (hub, _host, _state) = hub_hosting(shown);
     let opener = Process::link(&hub).await;
     let hub_key = node_id(hub.acceptor.identity());
@@ -308,9 +308,9 @@ async fn only_a_node_granted_tui_is_served_and_taking_the_grant_refuses_it_again
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relayed_channel_carries_its_header_and_every_byte_unchanged() {
-    let (hub, _host, _state) = hub_hosting(CaudraId::generate());
+    let (hub, _host, _state) = hub_hosting(SessionId::generate());
     let mut holder = Process::link(&hub).await;
-    let session = CaudraId::generate();
+    let session = SessionId::generate();
     holder.announce(&hub, session).await;
     let opener = Process::granted(&hub).await;
     let (up, down) = (pattern(UP_SEED), pattern(DOWN_SEED));
@@ -335,12 +335,12 @@ async fn a_relayed_channel_carries_its_header_and_every_byte_unchanged() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guessed_private_id_is_refused_before_the_holder_hears_of_it() {
-    let (hub, _host, _state) = hub_hosting(CaudraId::generate());
+    let (hub, _host, _state) = hub_hosting(SessionId::generate());
     let mut holder = Process::link(&hub).await;
-    holder.announce(&hub, CaudraId::generate()).await;
+    holder.announce(&hub, SessionId::generate()).await;
     let opener = Process::granted(&hub).await;
 
-    let guessed = opener.open(&holder.key, CaudraId::generate()).await;
+    let guessed = opener.open(&holder.key, SessionId::generate()).await;
 
     assert_eq!(refusal(guessed), CloseCode::PolicyDenied);
     assert!(holder.held_none());
@@ -348,7 +348,7 @@ async fn a_guessed_private_id_is_refused_before_the_holder_hears_of_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hubs_own_session_is_joined_on_its_own_host() {
-    let shown = CaudraId::generate();
+    let shown = SessionId::generate();
     let (hub, host, _state) = hub_hosting(shown);
     let opener = Process::granted(&hub).await;
 
@@ -376,8 +376,12 @@ async fn the_hubs_own_session_is_joined_on_its_own_host() {
 #[test_case(false ; "still_held_by_the_process")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_on_the_servers_key_is_opened_where_its_lease_is(moved: bool) {
-    let session = CaudraId::generate();
-    let shown = if moved { session } else { CaudraId::generate() };
+    let session = SessionId::generate();
+    let shown = if moved {
+        session
+    } else {
+        SessionId::generate()
+    };
     let (hub, host, state) = hub_hosting(shown);
     let hub_key = node_id(hub.acceptor.identity());
     let mut holder = Process::sharing(&hub, &state.path().canonicalize().unwrap()).await;
@@ -404,9 +408,9 @@ async fn a_session_on_the_servers_key_is_opened_where_its_lease_is(moved: bool) 
 #[test_case(false ; "the_holder")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_ends_when_either_side_drops(opener_drops: bool) {
-    let (hub, _host, _state) = hub_hosting(CaudraId::generate());
+    let (hub, _host, _state) = hub_hosting(SessionId::generate());
     let mut holder = Process::link(&hub).await;
-    let session = CaudraId::generate();
+    let session = SessionId::generate();
     holder.announce(&hub, session).await;
     let opener = Process::granted(&hub).await;
     let mut opened = opener.open(&holder.key, session).await.unwrap();
@@ -430,10 +434,10 @@ async fn a_relay_ends_when_either_side_drops(opener_drops: bool) {
 /// ending can end the wait and tell the opener.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_ends_with_its_holders_link_while_its_read_awaits_an_advisory() {
-    let (hub, _host, _state) = hub_hosting(CaudraId::generate());
+    let (hub, _host, _state) = hub_hosting(SessionId::generate());
     hub.hold_link_clocks();
     let mut holder = Process::link(&hub).await;
-    let session = CaudraId::generate();
+    let session = SessionId::generate();
     holder.announce(&hub, session).await;
     let opener = Process::granted(&hub).await;
     let mut opened = opener.open(&holder.key, session).await.unwrap();

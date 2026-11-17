@@ -1,20 +1,27 @@
-import { describe, expect, test } from "bun:test"
+import { beforeEach, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 
 import type { SubagentReport } from "@/acp/meta"
 import { childEnding, childStanding, type Ending } from "@/chat/children/standing"
+import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { cardKind } from "@/chat/children/vendor/links"
 import { CHILD_STATES, ENDINGS, IN_BACKGROUND } from "@/chat/children/words"
+import { toolKey } from "@/chat/draft"
 import { chatStory, effects, given, LOAD_SIDE_EFFECTS, message, model, opens, says, SELF, selfReady, SESSION, staysPut, type ChatStep } from "@/chat/machine/fixtures"
 import type { ChatModel } from "@/chat/machine/model"
 import { itemsOf } from "@/chat/reducer"
+import { useStreaming } from "@/chat/streaming"
+import { rowDeriver } from "@/chat/timeline"
+import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import type { ChildBackground, ChildTier, Subagent } from "@/chat/types"
 import { LIST_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
 import { NO_CONTROLS } from "@/store/controls"
 
-const CHILD = "find-the-callers"
+const CHILD = "tsk_find-the-callers"
 const DELEGATING_CALL = "delegate"
 const LISTING = { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [LIST_FEATURE] } } }
 
@@ -58,12 +65,12 @@ function readsPage(tier: ChildTier): ChatStep[] {
   ]
 }
 
-/** The cards that draw the child: its timeline row, and each delegating call that draws it in its place. */
+/** The cards that draw the child: its own row while no call shown draws it, and each delegating call that does. */
 function cards(current: ChatModel): string[] {
   const session = current.sessions[SESSION]!
   const row = session.subagents.find((candidate) => candidate.id === CHILD)
   return itemsOf(session).flatMap((item) => {
-    if (item.type === "subagent" && item.subagent.id === CHILD) return ["vendor"]
+    if (item.type === "subagent" && item.subagent.id === CHILD) return item.anchored ? [] : ["vendor"]
     if (item.type === "tool" && item.call.toolName === "task" && session.delegations[item.id] === CHILD) return [cardKind(row)]
     return []
   })
@@ -96,7 +103,15 @@ const TIERS: ChildTier[] = ["vendor", "sessions"]
 const otherSpawned: ChatStep = (run) =>
   message({ type: "ReceivedSubagent", key: SELF, channel: run.model.links[SELF]!.channel!, report: { sessionId: SESSION, subagentId: "other", label: "Other" } })(run)
 
+/** Answers the read a load starts and the one another child's `spawned` starts, as no call is known to have started that child. */
+function answersBoth(tasks: Task[]): ChatStep[] {
+  return [listsTasks(tasks), listsTasks(tasks)]
+}
+
 describe.each(TIERS)("a %s session's child draws the same card", (tier) => {
+  /** A Vendor `spawned` names no call, so the page asks the task list which call started the child. */
+  const linksLive: ChatStep[] = tier === "vendor" ? [listsTasks([task("running")]), ...flushed] : []
+
   test("live, as it runs and once it ends", () => {
     chatStory(
       given({}, LISTING),
@@ -105,6 +120,7 @@ describe.each(TIERS)("a %s session's child draws the same card", (tier) => {
       delegates("in_progress"),
       reports(tier, "working"),
       ...flushed,
+      ...linksLive,
       oneCard(tier),
       reports(tier, "completed", false),
       delegates("completed"),
@@ -124,7 +140,7 @@ describe.each(TIERS)("a %s session's child draws the same card", (tier) => {
   })
 
   test("where the task list links it before its spawned arrives", () => {
-    chatStory(given({}, LISTING), ...reloads(delegates("in_progress")), listsTasks([task("running")]), ...flushed, reports(tier, "working"), ...flushed, oneCard(tier))
+    chatStory(given({}, LISTING), ...reloads(delegates("in_progress")), listsTasks([task("running")]), ...flushed, reports(tier, "working"), ...flushed, ...linksLive, oneCard(tier))
   })
 })
 
@@ -134,7 +150,7 @@ test("a session another child's spawned told draws a child whose spawned never c
     ...reloads(delegates("completed")),
     otherSpawned,
     ...flushed,
-    listsTasks([task("succeeded")]),
+    ...answersBoth([task("succeeded")]),
     message({ type: "FlushDue" }),
     effects.ignore("ScheduleFlush"),
     effects.expectNo("ReadChildPage"),
@@ -148,7 +164,7 @@ test("a Vendor child the task list drew at its call keeps one card once its own 
     ...reloads(delegates("in_progress")),
     otherSpawned,
     ...flushed,
-    listsTasks([task("running")]),
+    ...answersBoth([task("running")]),
     ...flushed,
     oneCard("vendor"),
     reports("vendor", "working"),
@@ -280,4 +296,218 @@ test("a closed session forgets the child it showed, so reopening it shows the pa
     effects.ignore("ScheduleFlush"),
     model((current) => expect(current.openChildren).toEqual({}))
   )
+})
+
+/** A Vendor session's child, as `caudra-acp/src/child_work.rs` sends it to a
+ * session a terminal opened: a `spawned` that names no call (`announce`), and
+ * each of its calls on the parent's transcript under `<subagentId>:<callId>`,
+ * titled with its label and naming the child in `_meta` (`project`). */
+describe("a Vendor child's calls", () => {
+  const SIBLING = "map-the-callees"
+  const SIBLING_CALL = "delegate-2"
+  const CHILD_CALL = "fixture-3-0"
+  const NEXT_PROMPT = "next-prompt"
+  const GRANDCHILD = "trace-the-callers"
+  const LABELS: Record<string, string> = { [CHILD]: "Find the callers", [SIBLING]: "Map the callees", [GRANDCHILD]: "Trace the callers" }
+
+  const listed = (subagentId: string, callId: string): Task => ({ ...task("running"), task_id: subagentId, call_id: callId, root_call_id: callId })
+  const startsChild = (subagentId: string, callId: string): ChatStep[] => [
+    says(SESSION, { sessionUpdate: "tool_call", toolCallId: callId, title: LABELS[subagentId], status: "in_progress", _meta: { caudra: { toolName: "task" } } } as SessionUpdate),
+    (run) => message({ type: "ReceivedSubagent", key: SELF, channel: run.model.links[SELF]!.channel!, report: { sessionId: SESSION, subagentId, label: LABELS[subagentId], state: "working" } })(run),
+  ]
+  const progresses = (subagentId: string): ChatStep => (run) =>
+    message({ type: "ReceivedSubagent", key: SELF, channel: run.model.links[SELF]!.channel!, report: { sessionId: SESSION, subagentId, activity: "responding" } })(run)
+  const calls = (subagentId: string, callId: string = CHILD_CALL): ChatStep =>
+    says(SESSION, { sessionUpdate: "tool_call", toolCallId: `${subagentId}:${callId}`, title: `${LABELS[subagentId]}: fixture.txt`, status: "completed", _meta: { caudra: { toolName: "file_read", subagentId } } } as SessionUpdate)
+  const PROMPT_TEXT = "Read the fixture."
+  const prompts: ChatStep = says(SESSION, { sessionUpdate: "user_message_chunk", messageId: NEXT_PROMPT, content: { type: "text", text: PROMPT_TEXT } })
+
+  const session = (current: ChatModel) => current.sessions[SESSION]!
+  /** Derives rows step after step, as the page does, so each story also checks what a step changed. */
+  let derive = rowDeriver()
+  beforeEach(() => {
+    derive = rowDeriver()
+  })
+  /** Every item key a row of the timeline shows, by turn. */
+  const rowKeys = (current: ChatModel): string[][] => {
+    const byTurn = new Map<string, string[]>()
+    for (const row of derive(session(current))) byTurn.set(row.turn, [...(byTurn.get(row.turn) ?? []), ...(row.kind === "work-group" ? row.ids : [row.id])])
+    return [...byTurn.values()]
+  }
+  /** Where the child's card shows: as a row of its own, or under the delegating call. */
+  const placed = (subagentId: string, callId: string, where: "row" | "call"): ChatStep =>
+    model((current) => {
+      const shown = rowKeys(current).flat()
+      expect({ row: shown.includes(vendorCardKey(subagentId)), call: shown.includes(toolKey(callId)) && session(current).delegations[callId] === subagentId }).toEqual({ row: where === "row", call: where === "call" })
+    })
+  const noCallRows: ChatStep = model((current) => expect(rowKeys(current).flat().filter((key) => key.includes(`${CHILD}:`) || key.includes(`${SIBLING}:`))).toEqual([]))
+
+  test("live, its calls stay off the timeline, and its card leaves its own row for the call that started it once the task list names that call", () => {
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      ...startsChild(CHILD, DELEGATING_CALL),
+      calls(CHILD),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "row"),
+      noCallRows,
+      listsTasks([listed(CHILD, DELEGATING_CALL)]),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "call"),
+      noCallRows,
+      model((current) => expect(session(current).children[CHILD]).toEqual([toolKey(`${CHILD}:${CHILD_CALL}`)]))
+    )
+  })
+
+  test("a background child's calls and reports after later turns join none of those turns", () => {
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      ...startsChild(CHILD, DELEGATING_CALL),
+      ...flushed,
+      listsTasks([{ ...listed(CHILD, DELEGATING_CALL), background: true }]),
+      ...flushed,
+      prompts,
+      calls(CHILD),
+      progresses(CHILD),
+      reports("vendor", "completed", false),
+      ...flushed,
+      effects.ignore("ListTasks"),
+      placed(CHILD, DELEGATING_CALL, "call"),
+      noCallRows,
+      model((current) => expect(rowKeys(current).at(-1)).toEqual([`user:${NEXT_PROMPT}`]))
+    )
+  })
+
+  test("after a reload, the task list draws it at its call, and calls it makes then stay off the timeline", () => {
+    chatStory(
+      given({}, LISTING),
+      ...reloads(says(SESSION, { sessionUpdate: "tool_call", toolCallId: DELEGATING_CALL, title: LABELS[CHILD], status: "in_progress", _meta: { caudra: { toolName: "task" } } } as SessionUpdate), progresses(CHILD)),
+      listsTasks([listed(CHILD, DELEGATING_CALL)]),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "call"),
+      calls(CHILD),
+      ...flushed,
+      noCallRows,
+      model((current) => expect(session(current).children[CHILD]).toHaveLength(1))
+    )
+  })
+
+  test("a child whose call the page has not shown yet keeps its own row until that call arrives", () => {
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      (run) => message({ type: "ReceivedSubagent", key: SELF, channel: run.model.links[SELF]!.channel!, report: { sessionId: SESSION, subagentId: CHILD, label: LABELS[CHILD], state: "working" } })(run),
+      calls(CHILD),
+      ...flushed,
+      listsTasks([listed(CHILD, DELEGATING_CALL)]),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "row"),
+      says(SESSION, { sessionUpdate: "tool_call", toolCallId: DELEGATING_CALL, title: LABELS[CHILD], status: "in_progress", _meta: { caudra: { toolName: "task" } } } as SessionUpdate),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "call"),
+      noCallRows
+    )
+  })
+
+  test("two children that number their calls alike each keep their own", () => {
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      ...startsChild(CHILD, DELEGATING_CALL),
+      ...startsChild(SIBLING, SIBLING_CALL),
+      calls(CHILD),
+      calls(SIBLING),
+      ...flushed,
+      listsTasks([listed(CHILD, DELEGATING_CALL), listed(SIBLING, SIBLING_CALL)]),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "call"),
+      placed(SIBLING, SIBLING_CALL, "call"),
+      noCallRows,
+      model((current) => {
+        expect(session(current).children[CHILD]).toEqual([toolKey(`${CHILD}:${CHILD_CALL}`)])
+        expect(session(current).children[SIBLING]).toEqual([toolKey(`${SIBLING}:${CHILD_CALL}`)])
+      })
+    )
+  })
+
+  test("a reply streaming while a background child calls stays one message, and still streams", () => {
+    const replies = (text: string) => says(SESSION, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+    const streaming = (current: ChatModel) => {
+      const [reply] = rowKeys(current).at(-1)!.filter((key) => key.startsWith("agent:"))
+      const Probe = () => String(useStreaming(reply))
+      return renderToStaticMarkup(createElement(TranscriptContext, { value: fixedTranscript(session(current)) }, createElement(Probe)))
+    }
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      ...startsChild(CHILD, DELEGATING_CALL),
+      ...flushed,
+      listsTasks([{ ...listed(CHILD, DELEGATING_CALL), background: true }]),
+      ...flushed,
+      message({ type: "SentPrompt", sessionId: SESSION, promptId: NEXT_PROMPT, messageId: NEXT_PROMPT, text: PROMPT_TEXT, content: [{ type: "text", text: PROMPT_TEXT }] }),
+      effects.ignore("Send"),
+      prompts,
+      replies("Reading "),
+      calls(CHILD),
+      replies("the fixture."),
+      ...flushed,
+      model((current) => {
+        expect(rowKeys(current).at(-1)).toHaveLength(2)
+        expect(streaming(current)).toBe("true")
+      })
+    )
+  })
+
+  test("a linked child whose call ends while it works moves to the background once the task list says so, and keeps its card at that call", () => {
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      ...startsChild(CHILD, DELEGATING_CALL),
+      ...flushed,
+      listsTasks([listed(CHILD, DELEGATING_CALL)]),
+      ...flushed,
+      says(SESSION, { sessionUpdate: "tool_call_update", toolCallId: DELEGATING_CALL, status: "completed" }),
+      ...flushed,
+      listsTasks([{ ...listed(CHILD, DELEGATING_CALL), background: true }]),
+      ...flushed,
+      model((current) => expect(childStanding(session(current).subagents.find((row) => row.id === CHILD), false).word).toBe(IN_BACKGROUND)),
+      placed(CHILD, DELEGATING_CALL, "call")
+    )
+  })
+
+  test("a child a child started draws under the call that started it, never as a row of its own", () => {
+    const NESTED_CALL = "delegate-on"
+    const CHILD_INVOCATION = "invocation-child"
+    const nestedCall = `${CHILD}:${NESTED_CALL}`
+    const tasks: Task[] = [
+      { ...listed(CHILD, DELEGATING_CALL), owner: { kind: "main" }, invocation_id: CHILD_INVOCATION },
+      { ...listed(GRANDCHILD, NESTED_CALL), owner: { kind: "child", invocation_id: CHILD_INVOCATION }, invocation_id: "invocation-grandchild" },
+    ]
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      ...startsChild(CHILD, DELEGATING_CALL),
+      says(SESSION, { sessionUpdate: "tool_call", toolCallId: nestedCall, title: `${LABELS[CHILD]}: ${LABELS[GRANDCHILD]}`, status: "in_progress", _meta: { caudra: { toolName: "task", subagentId: CHILD } } } as SessionUpdate),
+      (run) => message({ type: "ReceivedSubagent", key: SELF, channel: run.model.links[SELF]!.channel!, report: { sessionId: SESSION, subagentId: GRANDCHILD, label: LABELS[GRANDCHILD], state: "working" } })(run),
+      calls(GRANDCHILD),
+      ...flushed,
+      listsTasks(tasks),
+      ...flushed,
+      placed(CHILD, DELEGATING_CALL, "call"),
+      noCallRows,
+      model((current) => {
+        expect(rowKeys(current).flat()).not.toContain(vendorCardKey(GRANDCHILD))
+        expect(rowKeys(current).flat().filter((key) => key.includes(`${GRANDCHILD}:`))).toEqual([])
+        expect(session(current).delegations).toEqual({ [DELEGATING_CALL]: CHILD, [nestedCall]: GRANDCHILD })
+      })
+    )
+  })
 })

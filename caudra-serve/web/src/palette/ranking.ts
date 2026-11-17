@@ -1,6 +1,6 @@
 import type { ListedSession } from "@/sessions/api"
 
-const VISITS_KEY = "caudra.session-visits"
+export const VISITS_KEY = "caudra.session-visits"
 const VISIT_LIMIT = 200
 const DAY_MS = 86_400_000
 export type Visits = Record<string, { count: number; last: number }>

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use caudra_providers::Message;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{ControllerId, MessageId};
 use caudra_storage::sessions::{SessionMeta, StoredMode, StoredPromptAdmission};
 use tracing::warn;
 
@@ -78,7 +78,7 @@ struct HeldPrompt {
     /// Whether this queue began the edit, as opposed to a listing it mirrors saying so.
     edited_here: bool,
     /// The message id its host listed of a copy's prompt, which holds no input.
-    listed_message_id: Option<CaudraId>,
+    listed_message_id: Option<MessageId>,
 }
 
 type MirroredDetails = (Option<QueuedMode>, QueueAttachments);
@@ -104,7 +104,7 @@ pub struct SessionQueue {
     vacates: Arc<AtomicU64>,
     /// The controllers that gate each queued turn on facts only they hold, and whether each
     /// let the next one go.
-    turn_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
+    turn_gates: Arc<Mutex<HashMap<ControllerId, bool>>>,
     /// The selection a pick asked the session to put in force, waiting for the gating
     /// controllers to let the next turn go.
     held_adoption: Arc<Mutex<Option<AgentInput>>>,
@@ -119,11 +119,11 @@ pub struct SessionQueue {
 #[derive(Default)]
 struct Controllers {
     /// The attachment generation each controller's holds stand at, and whether it let go.
-    fences: Mutex<HashMap<CaudraId, (u64, bool)>>,
+    fences: Mutex<HashMap<ControllerId, (u64, bool)>>,
     /// Why each controller refuses a person's prompt and goal now.
-    refusals: Mutex<HashMap<CaudraId, Refusals>>,
+    refusals: Mutex<HashMap<ControllerId, Refusals>>,
     /// The controllers that decide what the session implements, with what each replied last.
-    implements: Mutex<HashMap<CaudraId, Option<ClientImplement>>>,
+    implements: Mutex<HashMap<ControllerId, Option<ClientImplement>>>,
     /// How many times a controller replied on an implement or stopped deciding them.
     implement_steps: AtomicU64,
     /// How many times a controller let a turn or a run nobody prompted go, or let go of the
@@ -140,11 +140,11 @@ struct Refusals {
 #[derive(Default)]
 struct AutomaticGates {
     /// Whether each controller lets the next run nobody prompted go.
-    ready: HashMap<CaudraId, bool>,
+    ready: HashMap<ControllerId, bool>,
     /// The run that started last, which a controller must have heard of to let the next go.
     started: Option<u64>,
     /// Every controller that ever said, withdrawn or not.
-    heard: HashSet<CaudraId>,
+    heard: HashSet<ControllerId>,
 }
 
 impl AutomaticGates {
@@ -286,7 +286,7 @@ impl SessionQueue {
     /// prompts and compactions through this.
     pub fn admit<T>(
         &self,
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         history: &SharedHistory,
         queue: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
@@ -299,7 +299,7 @@ impl SessionQueue {
 
     fn message_refusal(
         &self,
-        message: Option<CaudraId>,
+        message: Option<MessageId>,
         history: &SharedHistory,
     ) -> Option<String> {
         let message = message?;
@@ -436,7 +436,7 @@ impl SessionQueue {
 
     pub fn compact(
         &self,
-        message_id: Option<CaudraId>,
+        message_id: Option<MessageId>,
         controller: Option<Controller>,
     ) -> Result<QueueItemId, ControlError> {
         self.ensure_open()?;
@@ -745,7 +745,7 @@ impl SessionQueue {
             .count()
     }
 
-    pub fn withdraw_controller(&self, controller: CaudraId) -> QueueWithdrawal {
+    pub fn withdraw_controller(&self, controller: ControllerId) -> QueueWithdrawal {
         let removed = self
             .entries()
             .into_iter()
@@ -765,7 +765,7 @@ impl SessionQueue {
     }
 
     /// Lets go of every hold `controller` has on the session.
-    pub fn release_holds(&self, controller: CaudraId) {
+    pub fn release_holds(&self, controller: ControllerId) {
         let mut gates = lock(&self.turn_gates);
         if gates.remove(&controller).is_some() {
             if gates.is_empty() {
@@ -800,7 +800,7 @@ impl SessionQueue {
     }
 
     /// Holds the run that implements a plan for `controller`'s reply while it `decides`.
-    pub fn decides_implement(&self, controller: CaudraId, decides: bool) {
+    pub fn decides_implement(&self, controller: ControllerId, decides: bool) {
         let mut implements = lock(&self.controllers.implements);
         let changed = if decides {
             match implements.entry(controller) {
@@ -820,7 +820,7 @@ impl SessionQueue {
     }
 
     /// `controller`'s reply on the plan a run chose to implement, if it decides them.
-    pub fn decide_implement(&self, controller: CaudraId, decided: ClientImplement) {
+    pub fn decide_implement(&self, controller: ControllerId, decided: ClientImplement) {
         let mut implements = lock(&self.controllers.implements);
         let Some(reply) = implements.get_mut(&controller) else {
             return;
@@ -865,7 +865,12 @@ impl SessionQueue {
 
     /// Applies `change` from `controller`'s attachment `generation`, unless an attachment
     /// after it already spoke or that one already let go. Says whether it applied.
-    pub fn change_holds(&self, controller: CaudraId, generation: u64, change: HoldChange) -> bool {
+    pub fn change_holds(
+        &self,
+        controller: ControllerId,
+        generation: u64,
+        change: HoldChange,
+    ) -> bool {
         let mut fences = lock(&self.controllers.fences);
         if let Some(&(standing, released)) = fences.get(&controller)
             && (generation < standing || (generation == standing && released))
@@ -929,14 +934,14 @@ impl SessionQueue {
     /// Gates queued turns on `controller`, which lets the next one go once `ready`: from then on
     /// each claim holds the turn after it until every gating controller lets it go again, as
     /// the TUI's own loop does. Withdrawing the controller lifts its gate.
-    pub fn allow_next_turn(&self, controller: CaudraId, ready: bool) {
+    pub fn allow_next_turn(&self, controller: ControllerId, ready: bool) {
         self.gate_next_turn(controller, ready, QueueSender::allow_next_turn_locked);
     }
 
     /// Records what `controller` said of the next turn, and has `allow` say what every gating
     /// controller said together. A controller across a link hears no run finish to say it
     /// again, so [`QueueSender::allow_next_turn_unwoken_locked`] speaks for it.
-    fn gate_next_turn(&self, controller: CaudraId, ready: bool, allow: fn(&QueueSender, bool)) {
+    fn gate_next_turn(&self, controller: ControllerId, ready: bool, allow: fn(&QueueSender, bool)) {
         let _dispatch = self.sender.lock_dispatch();
         let mut gates = lock(&self.turn_gates);
         let previous = gates.insert(controller, ready);
@@ -957,7 +962,7 @@ impl SessionQueue {
         self.adopt_once_released(&gates);
     }
 
-    fn adopt_once_released(&self, gates: &HashMap<CaudraId, bool>) {
+    fn adopt_once_released(&self, gates: &HashMap<ControllerId, bool>) {
         if gates.values().all(|ready| *ready)
             && let Some(input) = lock(&self.held_adoption).take()
         {
@@ -980,7 +985,7 @@ impl SessionQueue {
     /// settles still lets the wake that delivers that work go. It lets one go only once it has
     /// `heard` of the run that started last, so a word it said before that run is not taken
     /// for one about what the run left.
-    pub fn allow_automatic_runs(&self, controller: CaudraId, ready: bool, heard: Option<u64>) {
+    pub fn allow_automatic_runs(&self, controller: ControllerId, ready: bool, heard: Option<u64>) {
         let mut gates = lock(&self.automatic_gates);
         let ready = ready && heard >= gates.started;
         gates.heard.insert(controller);
@@ -992,7 +997,7 @@ impl SessionQueue {
     }
 
     /// Whether `controller` ever said whether runs nobody prompted may go.
-    pub fn heard_from(&self, controller: CaudraId) -> bool {
+    pub fn heard_from(&self, controller: ControllerId) -> bool {
         lock(&self.automatic_gates).heard.contains(&controller)
     }
 
@@ -1468,7 +1473,7 @@ mod tests {
     #[test_case(Kind::Dispatch; "dispatch")]
     fn a_controller_letting_go_lifts_its_own_hold_only(kind: Kind) {
         let (queue, automations) = held_queue();
-        let (leaving, staying) = (CaudraId::generate(), CaudraId::generate());
+        let (leaving, staying) = (ControllerId::generate(), ControllerId::generate());
         for controller in [leaving, staying] {
             queue.change_holds(controller, FIRST_ATTACHMENT, holding(kind, true));
         }
@@ -1484,7 +1489,7 @@ mod tests {
     #[test]
     fn a_change_from_a_stale_attachment_is_ignored() {
         let (queue, automations) = held_queue();
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         queue.change_holds(controller, LATER_ATTACHMENT, holding(Kind::NextTurn, true));
 
         let stale = [
@@ -1511,7 +1516,7 @@ mod tests {
         const DECIDED: &str =
             "an implement starts only once no controller decides it or one replied on its plan";
         let (queue, _) = held_queue();
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         let reply = |chosen_by| ClientImplement {
             chosen_by,
             opening: None,
@@ -1532,7 +1537,7 @@ mod tests {
     fn input() -> AgentInput {
         AgentInput {
             message: String::new(),
-            message_id: Some(CaudraId::generate()),
+            message_id: Some(MessageId::generate()),
             mode: AgentMode::Build,
             plan: None,
             images: Vec::new(),
@@ -1624,7 +1629,7 @@ mod tests {
     fn a_withdrawal_and_a_claim_take_a_prompt_once(withdraw_first: bool) {
         let (queue, receiver, _) = announcing();
         let owner = Controller {
-            id: CaudraId::generate(),
+            id: ControllerId::generate(),
             label: PROMPT.into(),
         };
         let id = queue
@@ -2116,7 +2121,7 @@ mod tests {
         let (queue, _receiver, _) = announcing();
         let history = SharedHistory::default();
         for _ in 0..RACES {
-            let message = CaudraId::generate();
+            let message = MessageId::generate();
             let start = Barrier::new(CONTENDERS);
             let admit = || {
                 start.wait();
@@ -2201,7 +2206,7 @@ mod tests {
         automatic_ready: Option<bool>,
     ) -> bool {
         let (queue, _receiver, _) = announcing();
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         queue.allow_next_turn(controller, turn_ready);
         if let Some(ready) = automatic_ready {
             queue.allow_automatic_runs(controller, ready, None);
@@ -2212,7 +2217,7 @@ mod tests {
     #[test]
     fn a_started_run_holds_the_next_automatic_one_only_for_a_controller_that_gates_them() {
         let (queue, receiver, _) = announcing();
-        let (turns, automatic) = (CaudraId::generate(), CaudraId::generate());
+        let (turns, automatic) = (ControllerId::generate(), ControllerId::generate());
         queue.allow_next_turn(turns, true);
         queue.allow_automatic_runs(automatic, true, None);
 
@@ -2239,7 +2244,7 @@ mod tests {
         heard: Option<u64>,
     ) -> bool {
         let (queue, _receiver, _) = announcing();
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         queue.hold_automatic_runs(STARTED_RUN);
 
         queue.allow_automatic_runs(controller, true, heard);
@@ -2254,7 +2259,7 @@ mod tests {
     #[test_case(false => false ; "in_process_it_waits_to_be_said_again")]
     fn readiness_said_while_a_run_processes(across: bool) -> bool {
         let (queue, receiver, _) = announcing();
-        let controller = CaudraId::generate();
+        let controller = ControllerId::generate();
         queue.allow_next_turn(controller, true);
         queue.prompt(prompt(PROMPT)).unwrap();
         queue.prompt(prompt(EDITED)).unwrap();

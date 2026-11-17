@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 
 use super::handle::Shared;
 
-type Runtimes = HashMap<CaudraId, Weak<Shared>>;
+type Runtimes = HashMap<SessionId, Weak<Shared>>;
 
 static RUNTIMES: OnceLock<Mutex<Runtimes>> = OnceLock::new();
 
@@ -29,7 +29,7 @@ pub(super) fn unregister(shared: &Arc<Shared>) {
     }
 }
 
-pub(super) fn lookup(session_id: CaudraId) -> Option<Arc<Shared>> {
+pub(super) fn lookup(session_id: SessionId) -> Option<Arc<Shared>> {
     runtimes().get(&session_id).and_then(Weak::upgrade)
 }
 

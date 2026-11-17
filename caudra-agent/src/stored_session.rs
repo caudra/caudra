@@ -1,6 +1,6 @@
 use caudra_providers::{HistoryItem, HistoryItemKind, TokenUsage, UserOrigin};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
     Session, SessionActivity, SessionCursor, SessionDatabase, SessionError, SessionOpenEvent,
     SessionOpenRetry,
@@ -57,7 +57,7 @@ pub fn record_tool_call<'a>(event: &AgentEvent, session: impl FnOnce() -> &'a mu
 /// started it and when that prompt was admitted. Work no prompt started,
 /// such as a wake for a delivered result, belongs to no turn.
 #[derive(Debug, Default)]
-pub struct OpenTurn(Option<(CaudraId, Instant)>);
+pub struct OpenTurn(Option<(MessageId, Instant)>);
 
 impl OpenTurn {
     /// Keeps in `session` what `envelope` adds to the open turn: each model
@@ -296,7 +296,7 @@ pub async fn resume_workspace_session(
 }
 
 pub fn load_stored_session(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<StoredSession, SessionError> {
     StoredSession::load(id, storage)
@@ -305,7 +305,7 @@ pub fn load_stored_session(
 /// [`load_stored_session`] keeping the cursor the load produced, as
 /// [`open_stored_session_with_cursor`] does for an open.
 pub fn load_stored_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionCursor), SessionError> {
     read_stored_session_with_cursor(id, storage, &|_| {}, false)
@@ -315,14 +315,14 @@ pub fn load_stored_session_with_cursor(
 /// write the session back should hand this to its writer: without it the first
 /// save has no cursor to diff against and rewrites every payload.
 pub fn open_stored_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionCursor), SessionError> {
     open_stored_session_with_cursor_observed(id, storage, &|_| {})
 }
 
 pub fn open_stored_session_with_cursor_observed(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: &dyn Fn(SessionOpenEvent),
 ) -> Result<(StoredSession, SessionCursor), SessionError> {
@@ -330,7 +330,7 @@ pub fn open_stored_session_with_cursor_observed(
 }
 
 pub fn load_stored_session_observed(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: &dyn Fn(SessionOpenEvent),
 ) -> Result<StoredSession, SessionError> {
@@ -338,7 +338,7 @@ pub fn load_stored_session_observed(
 }
 
 fn read_stored_session_with_cursor(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
     progress: &dyn Fn(SessionOpenEvent),
     record_open: bool,
@@ -359,7 +359,7 @@ fn read_stored_session_with_cursor(
 /// A load that is the user opening the session: resume, `--continue`, the
 /// picker, an ACP `session/load`. Records the activity retention keys on.
 pub fn open_stored_session(
-    id: CaudraId,
+    id: SessionId,
     storage: &StateDir,
 ) -> Result<StoredSession, SessionError> {
     open_stored_session_with_cursor(id, storage).map(|(session, _)| session)
@@ -392,6 +392,7 @@ pub(crate) mod tests {
     };
     use crate::{McpBlock, McpOutput};
     use caudra_providers::{Billing, ContentBlock, Message, Role};
+    use caudra_storage::id::ItemId;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::sessions::StoredSubagentTaskSpec;
     use caudra_storage::tool_ledger::ToolOutcome;
@@ -551,7 +552,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn admitted(prompt: CaudraId) -> AgentEvent {
+    fn admitted(prompt: MessageId) -> AgentEvent {
         AgentEvent::UserExchangeAdmitted { group_id: prompt }
     }
 
@@ -626,10 +627,10 @@ pub(crate) mod tests {
         ; "a_turn_that_made_no_request"
     )]
     fn a_turn_keeps_what_its_requests_spent_and_how_long_it_ran(
-        events: fn(CaudraId, CaudraId) -> Vec<AgentEvent>,
-        kept: fn(CaudraId, CaudraId) -> Vec<(CaudraId, TurnTotals)>,
+        events: fn(MessageId, MessageId) -> Vec<AgentEvent>,
+        kept: fn(MessageId, MessageId) -> Vec<(MessageId, TurnTotals)>,
     ) {
-        let (first, later) = (CaudraId::generate(), CaudraId::generate());
+        let (first, later) = (MessageId::generate(), MessageId::generate());
         let mut session = StoredSession::new(MODEL, CWD);
         let mut turn = OpenTurn::default();
 
@@ -652,7 +653,7 @@ pub(crate) mod tests {
         session.amend_tool_record(STORED_CALL, |record| *record = finished(ToolOutcome::Ok));
 
         for event in [
-            admitted(CaudraId::generate()),
+            admitted(MessageId::generate()),
             call_started(true),
             turn_done(),
         ] {
@@ -686,10 +687,10 @@ pub(crate) mod tests {
         ])
         .into_items();
         let mut copy = history[0].clone();
-        copy.id = CaudraId::generate();
+        copy.id = ItemId::generate();
         history.push(copy.clone());
-        copy.id = CaudraId::generate();
-        copy.group_id = CaudraId::generate();
+        copy.id = ItemId::generate();
+        copy.group_id = MessageId::generate();
         copy.stands_for = Some(history[0].id);
         history.push(copy);
         session.replace_messages(history);

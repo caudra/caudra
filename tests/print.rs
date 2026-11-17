@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use caudra_agent::StoredSession;
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wait_timeout::ChildExt;
@@ -135,7 +135,7 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
     assert_eq!(output.status.code(), Some(FAILED), "{said}");
     let result: Value = serde_json::from_slice(&output.stdout).expect("a JSON result");
     assert_eq!(result[IS_ERROR], true, "{result}");
-    let session: CaudraId = result[SESSION_ID]
+    let session: SessionId = result[SESSION_ID]
         .as_str()
         .and_then(|id| id.parse().ok())
         .expect("the result names its session");

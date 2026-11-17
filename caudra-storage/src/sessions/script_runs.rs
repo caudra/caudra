@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
-use crate::id::CaudraId;
+use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
@@ -130,7 +130,7 @@ text_enum! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRunStart {
     pub run_id: String,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub surface: ScriptSurface,
     /// The workflow run or automation the script runs for, if any.
     pub owner: Option<String>,
@@ -143,7 +143,7 @@ pub struct ScriptRunStart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRunRow {
     pub run_id: String,
-    pub session_id: CaudraId,
+    pub session_id: SessionId,
     pub surface: ScriptSurface,
     pub owner: Option<String>,
     pub start: String,
@@ -349,7 +349,7 @@ impl SessionDatabase {
     /// restart may resume.
     pub fn running_script_runs(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<ScriptRunRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM script_runs \
@@ -366,7 +366,7 @@ impl SessionDatabase {
     /// is kept.
     pub fn newest_script_store(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
         surface: ScriptSurface,
         tool_use_ids: &[String],
     ) -> Result<Option<String>, SessionError> {
@@ -434,7 +434,7 @@ impl SessionDatabase {
     /// first, each with its run.
     pub fn owed_script_reports(
         &self,
-        session_id: CaudraId,
+        session_id: SessionId,
     ) -> Result<Vec<OwedScriptReport>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {RUN_COLUMNS}, \
@@ -490,7 +490,7 @@ impl SessionDatabase {
 /// since a trimmed session never resumes one.
 pub(crate) fn trim_script_runs(
     connection: &Connection,
-    session_id: CaudraId,
+    session_id: SessionId,
 ) -> Result<(), SessionError> {
     connection.execute(
         "DELETE FROM script_runs WHERE session_id = ?1",
@@ -623,7 +623,7 @@ mod tests {
 
     type TestSession = Session<Value, Value, Value>;
 
-    fn open() -> (TempDir, StateDir, SessionDatabase, CaudraId) {
+    fn open() -> (TempDir, StateDir, SessionDatabase, SessionId) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let mut database = SessionDatabase::open(&state_dir).unwrap();
@@ -632,7 +632,7 @@ mod tests {
         (temp, state_dir, database, session.id)
     }
 
-    fn run(session_id: CaudraId, run_id: &str, owner: Option<&str>) -> ScriptRunStart {
+    fn run(session_id: SessionId, run_id: &str, owner: Option<&str>) -> ScriptRunStart {
         ScriptRunStart {
             run_id: run_id.to_owned(),
             session_id,
@@ -812,7 +812,7 @@ mod tests {
 
     fn finished_code_run(
         database: &SessionDatabase,
-        session_id: CaudraId,
+        session_id: SessionId,
         tool_use_id: &str,
         end_store: Option<&str>,
     ) {
@@ -876,7 +876,7 @@ mod tests {
         );
     }
 
-    fn owed(database: &SessionDatabase, session_id: CaudraId) -> Vec<(String, Option<String>)> {
+    fn owed(database: &SessionDatabase, session_id: SessionId) -> Vec<(String, Option<String>)> {
         database
             .owed_script_reports(session_id)
             .unwrap()

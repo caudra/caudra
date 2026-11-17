@@ -19,7 +19,8 @@ export const turnChangesSchema = z.object({
   messageId: z.string(),
   files: z.array(fileChangeSchema),
   omittedFiles: z.number().int().nonnegative(),
-  mayMissEdits: z.boolean()
+  mayMissEdits: z.boolean(),
+  unreportedBy: z.array(z.object({ tool: z.string(), count: z.number().int().positive() })).optional()
 })
 export const changesRequestSchema = z.object({
   sessionId: z.string(),

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use async_io::Timer;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::SessionId;
 use caudra_storage::script_runs::ScriptRunStatus;
 use caudra_storage::sessions::SessionDatabase;
 use futures_lite::future;
@@ -216,7 +216,7 @@ impl ScriptHost for FakeHost {
 struct Stored {
     _temp: TempDir,
     state_dir: StateDir,
-    session: CaudraId,
+    session: SessionId,
 }
 
 impl Stored {
