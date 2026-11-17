@@ -75,7 +75,7 @@ export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
   Partial<Pick<TerminalDeps, "openTerminalSocket">> &
-  Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">> & { page?: PageLocation }
+  Partial<Pick<StatusDeps, "bundleVersion" | "bundleBuild" | "announceUpdate">> & { page?: PageLocation }
 
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()(devtools((...slice) => ({
@@ -92,7 +92,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createReviewSlice(...slice),
-    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: updateToast, ...deps })(...slice),
+    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: updateToast, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),

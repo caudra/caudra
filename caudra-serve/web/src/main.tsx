@@ -11,6 +11,8 @@ import { frameScheduler } from "@/lib/frame"
 import { takeLoginCode } from "@/lib/login-link"
 import { treatPenHoverAsMouse } from "@/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
+import { recoverStaleBuild } from "@/lib/stale-build"
+import { BUILD_META, pageBuild } from "@/lib/version"
 import { createAppStore, StoreContext } from "@/store"
 import { migrateStoredIds } from "@/store/stored-ids"
 
@@ -26,6 +28,16 @@ if (styleNonce) {
 }
 
 treatPenHoverAsMouse(window)
+
+const bundleBuild = pageBuild(document.querySelector<HTMLMetaElement>(`meta[name="${BUILD_META}"]`)?.content)
+recoverStaleBuild({
+  target: window,
+  fetch: (path, init) => fetch(path, init),
+  storage: sessionStorage,
+  now: Date.now,
+  reload: () => location.reload(),
+  pageBuild: bundleBuild,
+})
 
 function later(run: () => void, ms: number): () => void {
   const timer = setTimeout(run, ms)
@@ -44,6 +56,7 @@ const store = createAppStore({
   schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), setTimeout: later }),
   newPromptId: randomId,
   setTimeout: later,
+  bundleBuild,
 })
 const redeem = () => void store.getState().connect(takeLoginCode())
 syncSessionRoute(router, store)

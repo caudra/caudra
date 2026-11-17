@@ -1,11 +1,12 @@
 import { createRootRoute, createRoute, createRouter, useRouter, useRouterState, type RouterHistory } from "@tanstack/react-router"
 
 import { App } from "@/App"
+import { AppError } from "@/components/app-error"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "@/lib/layout"
 import { currentSessionId } from "@/lib/typeid"
 import type { AppStore, SessionRoute, TokenStorage } from "@/store"
 
-const rootRoute = createRootRoute({ component: App, validateSearch: panelSearch })
+const rootRoute = createRootRoute({ component: App, errorComponent: AppError, validateSearch: panelSearch })
 const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" })
 const sessionRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sessions/$sessionId" })
 const routeTree = rootRoute.addChildren([homeRoute, sessionRoute])

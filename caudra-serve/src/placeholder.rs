@@ -12,6 +12,11 @@ const STYLE: &str = include_str!("placeholder/placeholder.css");
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 
+/// A build without the web UI embeds no build to name.
+pub(crate) fn web_ui_build() -> Option<&'static str> {
+    None
+}
+
 /// The page a build without the `web-ui` feature serves in place of the web UI.
 pub(crate) fn pages<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
     router

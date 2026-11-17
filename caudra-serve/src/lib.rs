@@ -96,6 +96,8 @@ use url::{Host, Url};
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
 use acp_socket::{SocketLimits, Sockets};
+#[cfg(feature = "web-ui")]
+use assets::web_ui_build;
 use auth::{Auth, Hosts, Secret};
 use connect::Connect;
 use devices::Devices;
@@ -106,6 +108,8 @@ use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
 use link::{HostedSessions, LinkHub};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
+#[cfg(not(feature = "web-ui"))]
+use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
@@ -597,6 +601,7 @@ impl Server {
             pid: process::id(),
             started_at: Timestamp::now(),
             ephemeral: state_dir.is_ephemeral(),
+            web_ui: web_ui_build(),
         };
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
