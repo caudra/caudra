@@ -314,7 +314,7 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },
     { tool: { name: "file_read", arguments: { filePath: "timeline.ts" } } },
     { tool: { name: "file_grep", arguments: { pattern: "answer", include: "timeline.ts" } } },
-    { tool: { name: "shell", arguments: { command: "printf 'timeline shell output\\n'; printf 'timeline diagnostic\\n' >&2" } } },
+    { tool: { name: "shell", arguments: { command: "sh <<'SH'\nprintf 'timeline shell output\\n'; printf 'timeline diagnostic\\n' >&2\nSH" } } },
     { tool: { name: "todo_write", arguments: { todos: [{ content: "Verify the structured timeline", status: "completed", priority: "high" }] } } },
     { tool: { name: "task", arguments: { description: "Check timeline child", prompt: CHILD_PROMPT, background: false, model: "scripted/scripted" } } },
     { text: TIMELINE_REPLY },

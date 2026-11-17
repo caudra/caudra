@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { createHighlighterCore } from "shiki/core"
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript"
 import { bundledLanguages, type BundledLanguage } from "shiki/langs"
+import type { ThemedTokenWithVariants } from "shiki"
 
 import { HIGHLIGHT_BATCH_LINES, HIGHLIGHT_CACHE_CHARS, HIGHLIGHT_CACHE_ENTRIES, highlight, incrementalHighlight } from "@/chat/highlight"
 
@@ -84,6 +85,78 @@ describe("incremental highlighting", () => {
     const text = "const x = 1\r\nconst y = 2"
     expect(await stream.append(text)).toEqual((await reference).codeToTokensWithThemes(text, { lang: "typescript", themes: { light: "github-light", dark: "github-dark" } }))
     expect((await highlight("hello\nworld", "unknown-language")).flat().map((token) => token.content)).toEqual(["hello", "world"])
+  })
+})
+
+describe("heredocs", () => {
+  const PYTHON_BODY = "import os\nprint(os.sep)\n"
+  const PYTHON_HEREDOC = `python3 - <<'PY'\n${PYTHON_BODY}PY\necho done\n`
+  const colours = (lines: ThemedTokenWithVariants[][]) => lines.map((line) => line.map(({ content, variants }) => ({ content, variants })))
+  const shellOnly = async (code: string) => (await reference).codeToTokensWithThemes(code, { lang: "shellscript", themes: { light: "github-light", dark: "github-dark" }, tokenizeMaxLineLength: 2000 })
+
+  beforeAll(() => compile("shellscript", PYTHON_HEREDOC), GRAMMAR_COMPILE_TIMEOUT_MS)
+
+  test("a body is coloured in the language it feeds and the delimiter returns to shell", async () => {
+    const lines = await highlight(PYTHON_HEREDOC, "shellscript")
+    const shell = await shellOnly(PYTHON_HEREDOC)
+    expect(colours(lines.slice(1, 3))).toEqual(colours((await highlight(PYTHON_BODY, "python")).slice(0, 2)))
+    expect(colours(lines.slice(1, 3))).not.toEqual(colours(shell.slice(1, 3)))
+    expect([lines[0], ...lines.slice(3)]).toEqual([shell[0], ...shell.slice(3)])
+  })
+
+  test("the shell reads the body it does not colour", async () => {
+    const code = 'python3 - <<PY\nx = "$(date\nPY\n)"\necho done\n'
+    expect((await highlight(code, "bash")).slice(2)).toEqual((await shellOnly(code)).slice(2))
+  })
+
+  test("a tab-stripped delimiter ends the body", async () => {
+    const code = "python3 - <<-PY\n\timport os\n\tPY\necho done\n"
+    const lines = await highlight(code, "sh")
+    expect(colours([lines[1]!])).toEqual(colours(await highlight("\timport os\n", "python")).slice(0, 1))
+    expect(lines.slice(2)).toEqual((await shellOnly(code)).slice(2))
+  })
+
+  test.each([
+    ["a command with no language", "cat <<EOF > notes.md\nimport os\nEOF\n"],
+    ["a heredoc written inside one", "cat <<EOF\npython3 - <<PY\nimport os\nPY\nEOF\n"],
+    ["a here-string", "python3 - <<<'import os'\nimport os\n"],
+  ])("%s stays shell", async (_name, code) => {
+    expect(await highlight(code, "shellscript")).toEqual(await shellOnly(code))
+  })
+
+  test("other languages never open one", async () => {
+    const code = `x = 1 <<PY\n${PYTHON_BODY}`
+    expect(colours(await highlight(code, "python"))).toEqual(colours((await reference).codeToTokensWithThemes(code, { lang: "python", themes: { light: "github-light", dark: "github-dark" } })))
+  })
+
+  test("a streamed body keeps its language before the delimiter arrives, at every split", async () => {
+    const whole = await highlight(PYTHON_HEREDOC, "shellscript")
+    for (let split = 0; split <= PYTHON_HEREDOC.length; split++) {
+      const stream = await incrementalHighlight("shellscript")
+      await stream.append(PYTHON_HEREDOC.slice(0, split))
+      expect(await stream.append(PYTHON_HEREDOC)).toEqual(whole)
+    }
+    const open = (await (await incrementalHighlight("shellscript")).append(`python3 - <<'PY'\n${PYTHON_BODY}`))!
+    expect(colours(open.slice(1, 3))).toEqual(colours(whole.slice(1, 3)))
+  })
+
+  test.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ])("lines and text survive the stitching with %s endings", async (_name, ending) => {
+    const code = [
+      "python3 - <<'EOF'",
+      "p='src/components/app-sidebar.tsx'",
+      "s=open(p).read()",
+      "open(p,'w').write(s)",
+      "EOF",
+      'grep -n "use-hover-cards\\|^import" src/components/app-sidebar.tsx | head -20; sed -n 470,492p src/orchestration/panel.tsx',
+      "",
+    ].join(ending)
+    const lines = await highlight(code, "shellscript")
+    expect(lines.map((line) => line.map((token) => token.content).join(""))).toEqual(code.split(ending))
+    for (const line of lines) for (const token of line) expect(code.startsWith(token.content, token.offset)).toBe(true)
+    expect(lines[2]!.length).toBeGreaterThan(1)
   })
 })
 
