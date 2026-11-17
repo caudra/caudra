@@ -24,6 +24,9 @@ static WEB_UI: Dir<'static> = include_dir!("$CAUDRA_WEB_UI_EMBED");
 const INDEX_PAGE: &str = include_str!(concat!(env!("CAUDRA_WEB_UI_EMBED"), "/index.html"));
 /// What `web/index.html` holds where each load's style nonce goes.
 const NONCE_PLACEHOLDER: &str = "__CAUDRA_STYLE_NONCE__";
+/// What `web/index.html` holds where the embedded build's stamp goes, which
+/// the page compares with the one the server reports to notice a rebuild.
+const BUILD_PLACEHOLDER: &str = "__CAUDRA_WEB_UI_BUILD__";
 const INDEX: &str = "index.html";
 /// Vite names every file here after a hash of its contents.
 const HASHED_DIR: &str = "assets/";
@@ -266,7 +269,7 @@ fn index(uri: &Uri, headers: &HeaderMap) -> Response {
     let host = request_host(uri, headers);
     let mut response = (
         [(CONTENT_TYPE, HTML), (CACHE_CONTROL, REVALIDATE)],
-        INDEX_PAGE.replace(NONCE_PLACEHOLDER, &nonce),
+        page(&nonce),
     )
         .into_response();
     if let Ok(policy) = HeaderValue::from_str(&page_policy(host, &nonce)) {
@@ -275,6 +278,21 @@ fn index(uri: &Uri, headers: &HeaderMap) -> Response {
             .insert(CONTENT_SECURITY_POLICY, policy);
     }
     response
+}
+
+fn page(nonce: &str) -> String {
+    INDEX_PAGE
+        .replace(NONCE_PLACEHOLDER, nonce)
+        .replace(BUILD_PLACEHOLDER, web_ui_build().unwrap_or_default())
+}
+
+/// The stamp of the embedded web UI, which names the sources and version it
+/// was built from.
+pub(crate) fn web_ui_build() -> Option<&'static str> {
+    WEB_UI
+        .get_file(STAMP_FILE)
+        .and_then(File::contents_utf8)
+        .map(str::trim)
 }
 
 /// The page may open a WebSocket back to the host it came from. `'self'`
@@ -308,9 +326,9 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML, INDEX, INDEX_PAGE, INFLATIONS,
-        JAVASCRIPT, NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip,
-        asset, page_policy, serve,
+        BUILD_PLACEHOLDER, ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML, INDEX,
+        INDEX_PAGE, INFLATIONS, JAVASCRIPT, NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST,
+        WEB_UI, accepts_gzip, asset, page, page_policy, serve, web_ui_build,
     };
     use crate::stamp::STAMP_FILE;
     use crate::test_server::{PAGE_PATH, TestServer};
@@ -321,6 +339,7 @@ mod tests {
     const MANIFEST_PATH: &str = "/manifest.webmanifest";
     const NONCE_ATTRIBUTE: &str = "nonce=\"";
     const NONCE_SOURCE: &str = "'nonce-";
+    const BUILD_META: &str = "<meta name=\"caudra-web-ui\" content=\"";
     const TEST_NONCE: &str = "test-nonce";
     const MIN_GZIP_BYTES: usize = 1024;
     const SOURCE_DIST: &str = match option_env!("CAUDRA_WEB_UI_DIST") {
@@ -634,7 +653,7 @@ mod tests {
 
         let nonce = nonce(&reply.body);
         assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(reply.body, INDEX_PAGE.replace(NONCE_PLACEHOLDER, nonce));
+        assert_eq!(reply.body, page(nonce));
         assert_eq!(reply.headers[CACHE_CONTROL], REVALIDATE);
         assert_eq!(
             reply.headers[CONTENT_SECURITY_POLICY],
@@ -656,11 +675,12 @@ mod tests {
             .into_parts();
         let body = runtime.block_on(to_bytes(body, usize::MAX)).unwrap();
 
-        let page = str::from_utf8(&body).unwrap();
-        assert!(!page.contains(NONCE_PLACEHOLDER));
+        let served = str::from_utf8(&body).unwrap();
+        assert!(!served.contains(NONCE_PLACEHOLDER));
+        assert_eq!(served, page(nonce(served)));
         assert_eq!(
             parts.headers[CONTENT_SECURITY_POLICY],
-            page_policy(Some(TEST_HOST), nonce(page)).as_str()
+            page_policy(Some(TEST_HOST), nonce(served)).as_str()
         );
     }
 
@@ -672,9 +692,24 @@ mod tests {
 
         assert!(WEB_UI.get_file(STAMP_FILE).is_some());
         assert_eq!(reply.headers[CONTENT_TYPE], HTML);
+        assert_eq!(page(nonce(&reply.body)), reply.body);
+    }
+
+    #[test]
+    fn the_page_names_the_web_ui_build_it_belongs_to() {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, PAGE_PATH, |request| request);
+
+        let build = web_ui_build().unwrap();
+        assert_eq!(INDEX_PAGE.matches(BUILD_PLACEHOLDER).count(), 1);
+        assert!(!reply.body.contains(BUILD_PLACEHOLDER));
+        assert!(reply.body.contains(&format!("{BUILD_META}{build}\"")));
         assert_eq!(
-            INDEX_PAGE.replace(NONCE_PLACEHOLDER, nonce(&reply.body)),
-            reply.body
+            build,
+            fs::read_to_string(Path::new(SOURCE_DIST).join(STAMP_FILE))
+                .unwrap()
+                .trim()
         );
     }
 

@@ -30,6 +30,7 @@ import {
   UNAUTHORIZED,
   WORKING_GRACE_MS,
   type ServerInfo,
+  type Update,
 } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 
@@ -54,7 +55,9 @@ const LINKED: LinkedNode = {
   last_seen: SEEN,
   revoked_at: null,
 }
-const INFO: ServerInfo = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false }
+const BUILD = "b".repeat(64)
+const OLD_BUILD = "a".repeat(64)
+const INFO: ServerInfo = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false, web_ui: BUILD }
 const OLD_VERSION = "0.1.9"
 const RESTARTED_AT = "2026-11-09T01:00:00Z"
 const PROJECT: Project = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
@@ -242,41 +245,54 @@ test("a linked node's projects name the node and the process that listed them", 
   ])
 })
 
-test("a server on another version is announced once, across reconnects", async () => {
+test.each<[string, Pick<StoreDeps, "bundleVersion" | "bundleBuild">, ServerInfo, Update]>([
+  ["another version", { bundleVersion: OLD_VERSION, bundleBuild: BUILD }, INFO, { kind: "version", version: INFO.version }],
+  [
+    "another build on the same version",
+    { bundleVersion: INFO.version, bundleBuild: OLD_BUILD },
+    INFO,
+    { kind: "build", build: BUILD },
+  ],
+])("a server on %s is announced once, across reconnects", async (_, bundle, info, update) => {
   const first = stream()
   const second = stream()
-  const announced: string[] = []
+  const announced: Update[] = []
   const { store, timers } = statusStore([async () => first.response, async () => second.response], {
-    bundleVersion: OLD_VERSION,
-    announceUpdate: (version) => void announced.push(version),
+    ...bundle,
+    announceUpdate: (update) => void announced.push(update),
   })
   store.getState().followEvents()
-  first.send(frame(INFO_EVENT, INFO))
+  first.send(frame(INFO_EVENT, info))
   first.send(frame(SNAPSHOT_EVENT, []))
   await until(() => store.getState().statusLive)
   first.end()
   await until(() => timers.length === 1)
   timers[0]!.run()
-  second.send(frame(INFO_EVENT, { ...INFO, pid: INFO.pid + 1 }))
+  second.send(frame(INFO_EVENT, { ...info, pid: info.pid + 1 }))
   second.send(frame(SNAPSHOT_EVENT, []))
-  await until(() => store.getState().info?.pid === INFO.pid + 1)
+  await until(() => store.getState().info?.pid === info.pid + 1)
 
-  expect(announced).toEqual([INFO.version])
+  expect(announced).toEqual([update])
 })
 
-test("a server restarted on the page's version is announced nowhere", async () => {
+test.each<[string, string | null, ServerInfo]>([
+  ["its own build", BUILD, INFO],
+  ["a build the page cannot name", null, INFO],
+  ["no build it names", OLD_BUILD, { ...INFO, web_ui: undefined }],
+])("a server restarted on the page's version and %s is announced nowhere", async (_, bundleBuild, info) => {
   const opened = stream()
-  const announced: string[] = []
+  const announced: Update[] = []
   const { store } = statusStore([async () => opened.response], {
     bundleVersion: INFO.version,
-    announceUpdate: (version) => void announced.push(version),
+    bundleBuild,
+    announceUpdate: (update) => void announced.push(update),
   })
   store.getState().followEvents()
-  opened.send(frame(INFO_EVENT, { ...INFO, pid: INFO.pid + 1, started_at: RESTARTED_AT }))
+  opened.send(frame(INFO_EVENT, { ...info, pid: info.pid + 1, started_at: RESTARTED_AT }))
   opened.send(frame(SNAPSHOT_EVENT, []))
   await until(() => store.getState().statusLive)
 
-  expect(store.getState().info).toMatchObject({ pid: INFO.pid + 1, started_at: RESTARTED_AT })
+  expect(store.getState().info).toMatchObject({ pid: info.pid + 1, started_at: RESTARTED_AT })
   expect(announced).toEqual([])
 })
 

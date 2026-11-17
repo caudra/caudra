@@ -19,7 +19,7 @@ import {
 import { shownSessions } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
-import { UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
+import { UNAUTHORIZED, type Fetch, type ServerInfo, type TokenStorage } from "@/store/shell"
 
 export const STATUS_RETRY_FIRST_MS = 1000
 export const STATUS_RETRY_MAX_MS = 15000
@@ -55,9 +55,16 @@ export interface StatusDeps {
   setTimeout: (run: () => void, ms: number) => () => void
   /** The version this page was built for, `null` when the build names none. */
   bundleVersion: string | null
-  /** Tells the user the server runs `version`, which this page was not built for. */
-  announceUpdate: (version: string) => void
+  /** The stamp of the web UI build this page came from, `null` when the
+   * page names none, as the Vite dev server serves it. */
+  bundleBuild: string | null
+  /** Tells the user the server runs something this page was not built for. */
+  announceUpdate: (update: Update) => void
 }
+
+/** What the server runs that this page was not built for: another version,
+ * or another build of the web UI on the same version. */
+export type Update = { kind: "version"; version: string } | { kind: "build"; build: string }
 
 export interface StatusState {
   unseenSessions: Record<string, true>
@@ -124,16 +131,26 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     /** The session clock each node last told on this stream and the ones it
      * renewed into, so a renewed stream's opening lists nothing again. */
     const clocks = new Map<NodeId, number>()
-    /** The versions the user was told of, once each for the page's life. */
+    /** The versions and builds the user was told of, once each for the page's life. */
     const announced = new Set<string>()
     /** The sessions that stopped working less than {@link WORKING_GRACE_MS}
      * ago, each with what it does now, which the page hears once its hold ends. */
     const holds = new Map<string, Hold>()
 
-    function announce(version: string) {
-      if (deps.bundleVersion === null || version === deps.bundleVersion || announced.has(version)) return
-      announced.add(version)
-      deps.announceUpdate(version)
+    function update(info: ServerInfo): Update | null {
+      if (deps.bundleVersion === null) return null
+      if (info.version !== deps.bundleVersion) return { kind: "version", version: info.version }
+      if (deps.bundleBuild === null || info.web_ui === undefined || info.web_ui === deps.bundleBuild) return null
+      return { kind: "build", build: info.web_ui }
+    }
+
+    function announce(info: ServerInfo) {
+      const news = update(info)
+      if (news === null) return
+      const key = news.kind === "version" ? `version:${news.version}` : `build:${news.build}`
+      if (announced.has(key)) return
+      announced.add(key)
+      deps.announceUpdate(news)
     }
 
     function nameNodes(statuses: SessionStatus[]) {
@@ -182,7 +199,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     function hear(event: StreamEvent) {
       if (event.kind === INFO_EVENT) {
         set({ info: event.info })
-        announce(event.info.version)
+        announce(event.info)
       } else if (event.kind === SNAPSHOT_EVENT) {
         dropHolds()
         retryMs = STATUS_RETRY_FIRST_MS
