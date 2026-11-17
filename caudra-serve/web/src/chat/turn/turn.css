@@ -43,44 +43,26 @@
   overflow-wrap: anywhere;
 }
 .chat-prompt {
-  padding: 0.5rem calc(2 * var(--reply-action) + 0.5rem) 0.5rem 0.875rem;
+  padding: 0.5rem calc(var(--reply-action) + 0.5rem) 0.5rem 0.875rem;
   border-radius: var(--radius-lg);
   background: color-mix(in oklab, var(--muted) 75%, transparent);
 }
-.chat-prompt > .chat-actions {
-  position: absolute;
-  top: 0.25rem;
-  right: 0.25rem;
-}
-.chat-reply > .chat-actions {
-  position: absolute;
-  top: -0.25rem;
-  right: 0;
-  border-radius: var(--radius-md);
-  background: var(--background);
-}
 
-/* An answer's ⋮ sits beside its Copy icon, which takes a finger's width on
- * a narrow screen, or in front of its first line where the gutter takes it. */
+/* A message's ⋮ sits at the end of its first line, or in front of it where
+ * the gutter takes it. */
 .chat-prompt,
 .chat-reply {
   --reply-action: 1.5rem;
 }
-@media (pointer: coarse) {
-  .chat-prompt,
-  .chat-reply {
-    --reply-action: 44px;
-  }
-}
 .chat-prompt > .row-details {
   position: absolute;
   top: 0.25rem;
-  right: calc(var(--reply-action) + 0.25rem);
+  right: 0.25rem;
 }
 .chat-reply > .row-details {
   position: absolute;
   top: -0.25rem;
-  right: var(--reply-action);
+  right: 0;
   background: var(--background);
 }
 @media (pointer: fine) {
@@ -90,15 +72,6 @@
       translate: none;
     }
   }
-}
-
-.chat-actions {
-  opacity: 0;
-  transition: opacity 120ms ease-out;
-}
-.timeline-row:hover .chat-actions,
-.chat-actions:focus-within {
-  opacity: 1;
 }
 
 /* What a turn changed and its footer share one line; the list of changed
@@ -226,12 +199,12 @@
   color: var(--muted-foreground);
 }
 
-/* A finger has no hover, so each message's copy icon stays in its corner,
- * where the first line of text wraps around it rather than taking a line. */
+/* A finger has no hover, so each message's ⋮ stays in its corner, where the
+ * first line of text wraps around it rather than taking a line. The text's
+ * frame stays in the message's flow: a flex box beside the float would be
+ * narrowed for its whole height, not just its first line. The text's box then
+ * runs under the ⋮ and is positioned, so the ⋮ stacks above it to take taps. */
 @media (pointer: coarse) {
-  .chat-actions {
-    opacity: 1;
-  }
   .chat-prompt,
   .chat-reply {
     display: flow-root;
@@ -239,24 +212,21 @@
   .chat-prompt {
     padding-right: 0.875rem;
   }
-  .chat-prompt > .chat-actions,
-  .chat-reply > .chat-actions {
-    display: flex;
-    position: static;
-    float: right;
-  }
-  .chat-prompt > .chat-actions {
-    margin: -0.5rem -0.5rem -0.5rem 0.25rem;
-  }
-  .chat-reply > .chat-actions {
-    margin: -0.5rem 0 -0.75rem 0.25rem;
-  }
   .chat-prompt > .row-details,
   .chat-reply > .row-details {
-    position: static;
+    position: relative;
+    z-index: 1;
     float: right;
-    margin: -0.5rem 0 -0.75rem;
     background: none;
+  }
+  .chat-prompt > .row-details {
+    margin: -0.5rem -0.5rem -0.5rem 0.25rem;
+  }
+  .chat-reply > .row-details {
+    margin: -0.5rem 0 -0.75rem 0.25rem;
+  }
+  :is(.chat-prompt, .chat-reply) > .markdown-frame {
+    display: block;
   }
   /* The footer is a finger's height already, so its count takes all of it,
    * its words where the reply's start.
