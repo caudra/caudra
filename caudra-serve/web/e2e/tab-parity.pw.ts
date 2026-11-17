@@ -37,6 +37,9 @@ const SESSION_PROMPT = "session/prompt"
 const TUI_COMPACTED = "Context compacted - the turns above were replaced by the summary below."
 const ASK_NOTE = "Deploy to the canary hosts first."
 const STOP_NOTE = "Hold the deploy until the freeze ends."
+/** Just over the sidebar panel's smallest width, which it keeps open. */
+const NARROW_SIDEBAR_PX = 190
+const LAYOUT_SLACK_PX = 0.5
 
 /** `text` as a terminal draws it, where moving the cursor stands in for spaces. */
 const drawn = (text: string) => text.replace(/\s/g, "")
@@ -89,6 +92,24 @@ async function openHeld(page: Page, info: TestInfo, name: string, prompt: string
     throw error
   }
   return tui
+}
+
+/** Narrows the sidebar until a terminal-held row runs out of room, then checks how far its
+ * holder's text reaches past the holder's box, and the box past what follows it on the line. */
+async function holderOverflow(page: Page): Promise<{ text: number; box: number }> {
+  const handle = (await page.getByRole("separator", { name: "Resize sidebar" }).boundingBox())!
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(NARROW_SIDEBAR_PX, handle.y + handle.height / 2, { steps: 5 })
+  await page.mouse.up()
+  const holder = page.getByTestId("session-row").locator('[data-testid="session-status"][data-holder="terminal"]').first()
+  await expect(holder).toBeVisible()
+  return holder.evaluate((box) => {
+    const right = box.getBoundingClientRect().right
+    const text = Math.max(...[...box.querySelectorAll("*")].map((inner) => inner.getBoundingClientRect().right))
+    const next = box.nextElementSibling?.getBoundingClientRect().left ?? right
+    return { text: text - right, box: right - next }
+  })
 }
 
 test("a TUI tab and the browser agree on a steer, a queue edit and a compaction", async ({ page }, info) => {
@@ -251,6 +272,12 @@ test("a note written on a TUI tab's question reaches the agent with the answer",
 
     await expect(page.getByText(ASK_ANSWER_REPLY, { exact: true })).toBeVisible()
     await expect.poll(async () => (await toolResults()).some((result) => result.includes(ASK_NOTE) && result.includes(ASK_REGION.options[0].label))).toBe(true)
+
+    if (info.project.name !== "phone") {
+      const overflow = await holderOverflow(page)
+      expect(overflow.text).toBeLessThanOrEqual(LAYOUT_SLACK_PX)
+      expect(overflow.box).toBeLessThanOrEqual(LAYOUT_SLACK_PX)
+    }
   } finally {
     await tui.stop()
     await info.attach("ask-note-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })

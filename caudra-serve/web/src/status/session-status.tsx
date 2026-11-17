@@ -59,21 +59,21 @@ export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
   }
   return (
     <span
-      className="flex min-w-0 shrink items-center gap-1.5"
+      className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden"
       data-testid="session-status"
       data-holder={status?.holder ?? (held ? "terminal" : undefined)}
       data-offline={offline || undefined}
     >
       {offline ? (
-        <span className="flex shrink-0 items-center gap-1">
-          <CloudOffIcon aria-hidden className="size-3" />
-          {OFFLINE}
+        <span className="flex min-w-0 items-center gap-1">
+          <CloudOffIcon aria-hidden className="size-3 shrink-0" />
+          <span className="truncate">{OFFLINE}</span>
         </span>
       ) : (
         terminal && (
-          <span className="flex shrink-0 items-center gap-1">
-            <TerminalIcon aria-hidden className="size-3" />
-            {IN_TERMINAL}
+          <span className="flex min-w-0 items-center gap-1">
+            <TerminalIcon aria-hidden className="size-3 shrink-0" />
+            <span className="truncate">{IN_TERMINAL}</span>
           </span>
         )
       )}
