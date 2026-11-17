@@ -26,6 +26,9 @@ use crate::{
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
 pub const ADDRESSES_FEATURE: &str = "addresses";
+pub const LOCAL_CONTROL_SERVICE: &str = "local-control";
+const MOVE_RESULT_STATE: &str = "move";
+const INVALID_MOVE_RESULT: &str = "invalid move result";
 pub const CONTROL_LANE_BYTES: usize = 64 * 1024;
 pub const MAX_INVENTORY_ENTRIES: usize = 10_000;
 pub const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
@@ -132,6 +135,11 @@ pub struct Hello {
 }
 
 /// The initial policy travels in Hello, before a process becomes routable.
+/// A policy with only [`LOCAL_CONTROL_SERVICE`], no scopes and no new sessions
+/// restricts both directions to inventory, status and owner-requested Move,
+/// their replies and link liveness. It admits no data channels. The host must
+/// authenticate the same UID and state directory and authorize each Move;
+/// advertising this service alone does not prove local ownership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub revision: Counter,
@@ -157,6 +165,21 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    pub fn is_local_control(&self) -> bool {
+        self.services.contains(LOCAL_CONTROL_SERVICE)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.is_local_control()
+            && (self.services.len() != 1 || !self.scopes.is_empty() || self.allow_new_sessions)
+        {
+            return Err(LinkError::Closed(CloseCode::PolicyDenied));
+        }
+        Ok(())
+    }
+}
+
 impl Hello {
     pub fn verify_identity(&self, identity: &PublicIdentity) -> Result<()> {
         if self.node_key != identity.ed25519_public || self.noise_key != identity.x25519_public {
@@ -171,11 +194,17 @@ impl Hello {
         {
             return Err(LinkError::Closed(CloseCode::VersionMismatch));
         }
-        let features: BTreeSet<_> = self
+        self.policy.validate()?;
+        peer.policy.validate()?;
+        let mut features: BTreeSet<_> = self
             .features
             .intersection(&peer.features)
             .cloned()
             .collect();
+        features.remove(LOCAL_CONTROL_SERVICE);
+        if self.policy.is_local_control() || peer.policy.is_local_control() {
+            features = BTreeSet::from([LOCAL_CONTROL_SERVICE.to_owned()]);
+        }
         if !self.required_features.is_subset(&features)
             || !peer.required_features.is_subset(&features)
         {
@@ -208,6 +237,12 @@ pub struct HelloAck {
     pub native_version: Option<u32>,
     pub features: BTreeSet<String>,
     pub link_epoch: Counter,
+}
+
+impl HelloAck {
+    pub fn is_local_control(&self) -> bool {
+        self.features.contains(LOCAL_CONTROL_SERVICE)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +283,35 @@ pub enum UrgentAction {
     Cancel,
     PermissionResponse { id: String, answer: Value },
     QuestionResponse { id: String, answer: Value },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveWhen {
+    /// Wait for the current turn to finish before saving and closing.
+    Idle,
+    /// Cancel the current turn, then save and close once it stops.
+    Now,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveRefusal {
+    UnsavedEdits,
+    BusyTurn,
+    StaleEpoch,
+    NotHeld,
+}
+
+/// The holder answers Released only after saving and releasing the session.
+/// A missing write version means the session had no stored save, as with a
+/// newly opened session. TimedOut leaves ownership unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum MoveOutcome {
+    Released { write_version: Option<i64> },
+    Refused { reason: MoveRefusal },
+    TimedOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -310,7 +374,13 @@ pub enum Message {
         session: String,
         from_instance: Locator,
         to_instance: Locator,
+        /// The holder's monotonically increasing session tenure, not a PID
+        /// or link epoch. The holder refuses a stale tenure before acting.
         expected_epoch: Counter,
+        /// Unix time in milliseconds. Bounds waiting and the final save;
+        /// the holder must not release after this deadline or disconnection.
+        deadline_ms: Counter,
+        when: MoveWhen,
     },
     OperationStatus {
         op_id: Locator,
@@ -344,6 +414,45 @@ struct Envelope<T> {
 }
 
 impl Message {
+    pub fn move_result(op_id: Locator, outcome: MoveOutcome) -> Result<Self> {
+        Ok(Self::Result {
+            op_id,
+            state: MOVE_RESULT_STATE.to_owned(),
+            value: Some(serde_json::to_value(outcome)?),
+            code: None,
+        })
+    }
+
+    pub fn move_outcome(&self) -> Result<Option<MoveOutcome>> {
+        match self {
+            Self::Result {
+                state, value, code, ..
+            } if state == MOVE_RESULT_STATE => {
+                if code.is_some() {
+                    return Err(LinkError::Protocol(INVALID_MOVE_RESULT));
+                }
+                let value = value
+                    .as_ref()
+                    .ok_or(LinkError::Protocol(INVALID_MOVE_RESULT))?;
+                Ok(Some(serde_json::from_value(value.clone())?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn validate_local_control(&self) -> Result<()> {
+        match self {
+            Self::Inventory { .. }
+            | Self::Status { .. }
+            | Self::Move { .. }
+            | Self::Ping { .. }
+            | Self::Pong { .. }
+            | Self::ChannelClosed { .. } => Ok(()),
+            Self::Result { .. } if self.move_outcome()?.is_some() => Ok(()),
+            _ => Err(LinkError::Closed(CloseCode::PolicyDenied)),
+        }
+    }
+
     pub fn encode(&self) -> Result<Bytes> {
         if matches!(self, Self::Inventory { sessions, .. } if sessions.iter().any(|session| session.private))
         {
@@ -692,4 +801,186 @@ pub(crate) async fn write_json(
         return Err(LinkError::Oversized);
     }
     write_bytes(writer, &bytes).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::{
+        Counter, Hello, INVALID_MOVE_RESULT, LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message,
+        MoveOutcome, MoveRefusal, MoveWhen, Policy, ProcessKind,
+    };
+    use crate::{CloseCode, LinkError, NodeIdentity, WIRE_VERSION, identity::random_id};
+
+    const SESSION: &str = "session";
+    const DEADLINE_MS: Counter = Counter(1_800_000_000_000);
+    const HOLDER_EPOCH: Counter = Counter(42);
+    const WRITE_VERSION: i64 = 17;
+    const NATIVE_SERVICE: &str = "native";
+    const SESSIONS_SCOPE: &str = "sessions";
+    const APP_VERSION: &str = "test";
+    const NATIVE_PROTOCOL: u32 = 7;
+    const PROCESS_ID: u32 = 3141;
+    const UNKNOWN_OUTCOME: &str = "unknown";
+    const DEADLINE_FIELD: &str = "deadline_ms";
+    const EPOCH_FIELD: &str = "expected_epoch";
+    const WHEN_FIELD: &str = "when";
+
+    fn move_request(when: MoveWhen) -> Message {
+        Message::Move {
+            op_id: random_id().unwrap(),
+            session: SESSION.into(),
+            from_instance: random_id().unwrap(),
+            to_instance: random_id().unwrap(),
+            expected_epoch: HOLDER_EPOCH,
+            deadline_ms: DEADLINE_MS,
+            when,
+        }
+    }
+
+    fn hello() -> Hello {
+        let identity = NodeIdentity::generate().unwrap();
+        Hello {
+            node_key: identity.public().ed25519_public.clone(),
+            noise_key: identity.public().x25519_public.clone(),
+            instance: random_id().unwrap(),
+            process_kind: ProcessKind::Tui,
+            pid: PROCESS_ID,
+            app_version: APP_VERSION.into(),
+            link_versions: BTreeSet::from([WIRE_VERSION]),
+            native_version: Some(NATIVE_PROTOCOL),
+            features: BTreeSet::from([NATIVE_SERVICE.into()]),
+            required_features: BTreeSet::new(),
+            policy: Policy::default(),
+            label: None,
+        }
+    }
+
+    #[test_case(MoveWhen::Idle; "idle")]
+    #[test_case(MoveWhen::Now; "now")]
+    fn move_round_trip(when: MoveWhen) {
+        let message = move_request(when);
+        let encoded = message.encode().unwrap();
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+        let wire: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(wire[DEADLINE_FIELD], DEADLINE_MS.0.to_string());
+        assert_eq!(wire[EPOCH_FIELD], HOLDER_EPOCH.0.to_string());
+        message.validate_local_control().unwrap();
+    }
+
+    #[test_case(DEADLINE_FIELD; "deadline")]
+    #[test_case(EPOCH_FIELD; "epoch")]
+    #[test_case(WHEN_FIELD; "when")]
+    fn move_requires_release_fields(field: &str) {
+        let mut wire: Value =
+            serde_json::from_slice(&move_request(MoveWhen::Idle).encode().unwrap()).unwrap();
+        wire.as_object_mut().unwrap().remove(field);
+        assert!(Message::decode(&serde_json::to_vec(&wire).unwrap()).is_err());
+    }
+
+    #[test_case(MoveOutcome::Released { write_version: Some(WRITE_VERSION) }; "saved")]
+    #[test_case(MoveOutcome::Released { write_version: None }; "never_saved")]
+    #[test_case(MoveOutcome::Refused { reason: MoveRefusal::UnsavedEdits }; "unsaved_edits")]
+    #[test_case(MoveOutcome::Refused { reason: MoveRefusal::BusyTurn }; "busy_turn")]
+    #[test_case(MoveOutcome::Refused { reason: MoveRefusal::StaleEpoch }; "stale_epoch")]
+    #[test_case(MoveOutcome::Refused { reason: MoveRefusal::NotHeld }; "not_held")]
+    #[test_case(MoveOutcome::TimedOut; "timed_out")]
+    fn move_result_round_trip(outcome: MoveOutcome) {
+        let message = Message::move_result(random_id().unwrap(), outcome.clone()).unwrap();
+        let decoded = Message::decode(&message.encode().unwrap()).unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(decoded.move_outcome().unwrap(), Some(outcome));
+        decoded.validate_local_control().unwrap();
+    }
+
+    #[test_case(None, None; "missing_value")]
+    #[test_case(Some(json!({ "outcome": UNKNOWN_OUTCOME })), None; "unknown_outcome")]
+    #[test_case(Some(serde_json::to_value(MoveOutcome::TimedOut).unwrap()), Some(UNKNOWN_OUTCOME.into()); "unexpected_code")]
+    fn invalid_move_results_are_refused(value: Option<Value>, code: Option<String>) {
+        let message = Message::Result {
+            op_id: random_id().unwrap(),
+            state: MOVE_RESULT_STATE.into(),
+            value,
+            code,
+        };
+        assert!(message.validate_local_control().is_err());
+        if let Err(LinkError::Protocol(reason)) = message.move_outcome() {
+            assert_eq!(reason, INVALID_MOVE_RESULT);
+        }
+    }
+
+    #[test_case(false; "node_requests")]
+    #[test_case(true; "hub_requests")]
+    fn local_control_negotiation_restricts_both_directions(reverse: bool) {
+        let mut local = hello();
+        let mut peer = hello();
+        local.policy.services.insert(LOCAL_CONTROL_SERVICE.into());
+        if reverse {
+            std::mem::swap(&mut local, &mut peer);
+        }
+        let selected = local.negotiate(&peer, HOLDER_EPOCH).unwrap();
+        assert_eq!(selected, peer.negotiate(&local, HOLDER_EPOCH).unwrap());
+        assert!(selected.is_local_control());
+        assert_eq!(selected.native_version, None);
+        assert_eq!(
+            selected.features,
+            BTreeSet::from([LOCAL_CONTROL_SERVICE.into()])
+        );
+        for message in [Message::Hello(local), Message::HelloAck(selected)] {
+            assert_eq!(
+                Message::decode(&message.encode().unwrap()).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test_case(false; "local_requires_native")]
+    #[test_case(true; "peer_requires_native")]
+    fn local_control_does_not_satisfy_required_data_features(peer_requires: bool) {
+        let mut local = hello();
+        let mut peer = hello();
+        local.policy.services.insert(LOCAL_CONTROL_SERVICE.into());
+        let requires = if peer_requires { &mut peer } else { &mut local };
+        requires.required_features.insert(NATIVE_SERVICE.into());
+        assert!(matches!(
+            local.negotiate(&peer, HOLDER_EPOCH),
+            Err(LinkError::Closed(CloseCode::VersionMismatch))
+        ));
+    }
+
+    #[test_case(true, false, false; "extra_service")]
+    #[test_case(false, true, false; "scope")]
+    #[test_case(false, false, true; "new_sessions")]
+    fn local_control_rejects_broader_policy(service: bool, scope: bool, allow_new_sessions: bool) {
+        let mut local = hello();
+        local.policy.services.insert(LOCAL_CONTROL_SERVICE.into());
+        if service {
+            local.policy.services.insert(NATIVE_SERVICE.into());
+        }
+        if scope {
+            local.policy.scopes.insert(SESSIONS_SCOPE.into());
+        }
+        local.policy.allow_new_sessions = allow_new_sessions;
+        assert!(matches!(
+            local.negotiate(&hello(), HOLDER_EPOCH),
+            Err(LinkError::Closed(CloseCode::PolicyDenied))
+        ));
+    }
+
+    #[test_case(Message::Policy(Policy::default()); "policy_cannot_upgrade")]
+    #[test_case(Message::Saved { session: SESSION.into() }; "saved")]
+    #[test_case(Message::Addresses { addresses: Vec::new() }; "addresses")]
+    #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
+    #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
+    #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]
+    fn local_control_refuses_other_operations(message: Message) {
+        assert!(matches!(
+            message.validate_local_control(),
+            Err(LinkError::Closed(CloseCode::PolicyDenied))
+        ));
+    }
 }

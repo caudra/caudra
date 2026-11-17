@@ -83,7 +83,8 @@ impl OpenHeader {
         if self.v != WIRE_VERSION {
             return Err(LinkError::Closed(CloseCode::VersionMismatch));
         }
-        if self.request_id.is_empty() || self.controller.is_empty() {
+        if negotiated.is_local_control() || self.request_id.is_empty() || self.controller.is_empty()
+        {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
@@ -250,12 +251,14 @@ impl Link {
                         return Err(error);
                     }
                 };
+                let local_control = negotiated.selected.is_local_control();
                 let _ = ready_send.send(Ok(negotiated));
                 drive_control(
                     stream,
                     &driver_link.control,
                     &liveness,
                     &driver_link.closures,
+                    local_control,
                 )
                 .await
             };
@@ -626,11 +629,15 @@ async fn drive_control(
     control: &Control,
     liveness: &Liveness,
     closures: &Closures,
+    local_control: bool,
 ) -> Result<()> {
     let (mut reader, mut writer) = AsyncReadExt::split(stream);
     let read = async {
         loop {
             let message = Message::decode(&read_bytes(&mut reader, MAX_CONTROL_MESSAGE).await?)?;
+            if local_control {
+                message.validate_local_control()?;
+            }
             match message {
                 Message::Hello(_) | Message::HelloAck(_) => {
                     return Err(LinkError::Protocol("duplicate hello"));
@@ -655,6 +662,9 @@ async fn drive_control(
     let write = async {
         loop {
             let message = control.outgoing.pop().await?;
+            if local_control {
+                message.validate_local_control()?;
+            }
             write_bytes(&mut writer, &message.encode()?).await?;
         }
     };

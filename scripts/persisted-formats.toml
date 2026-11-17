@@ -31,7 +31,7 @@ kind = "record"
 name = "link-wire"
 path = "caudra-link/src/lib.rs"
 const = "WIRE_VERSION"
-# v5 adds the mail channel; peers must use the same wire version.
+# v6 adds fenced take-over requests and restricted local control links.
 kind = "protocol"
 
 [[tracked]]
@@ -361,6 +361,11 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_MAIL_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_LOCAL_CONTROL_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]

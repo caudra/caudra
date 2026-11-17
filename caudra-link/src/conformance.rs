@@ -38,8 +38,9 @@ use crate::{
     clock::{Clock, SystemClock},
     control::{
         Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
-        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, NodeLabel, PING_INTERVAL,
-        Policy, ProcessKind, StatusActivity, StatusSubagent, read_json, write_json,
+        LOCAL_CONTROL_SERVICE, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
+        MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, StatusActivity,
+        StatusSubagent, read_json, write_json,
     },
     handshake::HANDSHAKE_DEADLINE,
     identity::{Encoded, Locator, random_id},
@@ -72,9 +73,11 @@ const STATE_PARENT: &str = "/home/user/.local/state";
 const PRE_PID_WIRE_VERSION: u16 = 2;
 const PRE_CHANGED_WIRE_VERSION: u16 = 3;
 const PRE_MAIL_WIRE_VERSION: u16 = 4;
+const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
 const REFUSED_RESPONSE: &str = "refused";
 const PROTOCOL_ERROR: &str = "protocol_error";
+const POLICY_DENIED: &str = "policy_denied";
 const LABEL_FIELD: &str = "label";
 const MISSING_FEATURE: &str = "missing";
 const PROJECT_ID_BYTES: usize = 64;
@@ -86,6 +89,8 @@ const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
 const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
 const WS_POLICY_CLOSE: u16 = 1008;
 const SAVED_SESSION: &str = "session";
+const HOLDER_EPOCH: Counter = Counter(42);
+const IDLE_STATE: &str = "idle";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
@@ -363,6 +368,110 @@ async fn running_with_clock(node: Session, hub: Session, clock: Box<dyn Clock>) 
 
 async fn channel_pair(node: &Link, hub: &Link) -> (Channel, Channel) {
     channel_pair_kind(node, hub, ChannelKind::Acp).await
+}
+
+#[test_case(false; "node_requests")]
+#[test_case(true; "hub_requests")]
+#[tokio::test]
+async fn local_control_carries_status_and_move_but_no_data(hub_requests: bool) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let mut node_options = options(&node.local);
+        let mut hub_options = options(&hub.local);
+        let restricted = if hub_requests {
+            &mut hub_options
+        } else {
+            &mut node_options
+        };
+        restricted
+            .hello
+            .policy
+            .services
+            .insert(LOCAL_CONTROL_SERVICE.into());
+        let (node, node_driver) = Link::start(node, node_options).unwrap();
+        let (hub, hub_driver) = Link::start(hub, hub_options).unwrap();
+        let running = Running {
+            node,
+            hub,
+            node_driver: tokio::spawn(node_driver),
+            hub_driver: tokio::spawn(hub_driver),
+        };
+        let (node, hub) = futures::try_join!(running.node.ready(), running.hub.ready()).unwrap();
+        assert_eq!(node.selected, hub.selected);
+        assert!(node.selected.is_local_control());
+        for (sender, receiver) in [(&running.node, &running.hub), (&running.hub, &running.node)] {
+            for kind in [
+                ChannelKind::Acp,
+                ChannelKind::Http,
+                ChannelKind::Native,
+                ChannelKind::Mail,
+            ] {
+                let header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into());
+                assert!(matches!(
+                    sender.open(header.clone()).await,
+                    Err(LinkError::Closed(CloseCode::PolicyDenied))
+                ));
+                let mut stream = sender.raw_stream().await.unwrap();
+                write_json(&mut stream, &header, MAX_HANDSHAKE)
+                    .await
+                    .unwrap();
+                let response: Value = read_json(&mut stream, MAX_HANDSHAKE).await.unwrap();
+                assert_eq!(response["type"], REFUSED_RESPONSE);
+                assert_eq!(response["code"], POLICY_DENIED);
+                assert!(matches!(
+                    sender.control().recv().await.unwrap(),
+                    Message::ChannelClosed {
+                        code: CloseCode::PolicyDenied,
+                        ..
+                    }
+                ));
+            }
+            let op_id = random_id().unwrap();
+            for message in [
+                Message::Inventory {
+                    revision: HOLDER_EPOCH,
+                    part: Counter(0),
+                    last: true,
+                    sessions: Vec::new(),
+                },
+                Message::Status {
+                    session: SAVED_SESSION.into(),
+                    revision: HOLDER_EPOCH,
+                    run_id: Counter(0),
+                    epoch: HOLDER_EPOCH,
+                    state: IDLE_STATE.into(),
+                    needs_attention: false,
+                    queue_revision: Counter(0),
+                    activity: None,
+                },
+                Message::Move {
+                    op_id: op_id.clone(),
+                    session: SAVED_SESSION.into(),
+                    from_instance: node.peer.instance.clone(),
+                    to_instance: hub.peer.instance.clone(),
+                    expected_epoch: HOLDER_EPOCH,
+                    deadline_ms: Counter(NOW_MS),
+                    when: MoveWhen::Idle,
+                },
+                Message::move_result(op_id, MoveOutcome::TimedOut).unwrap(),
+            ] {
+                sender.control().send(message.clone()).unwrap();
+                assert_eq!(receiver.control().recv().await.unwrap(), message);
+            }
+        }
+        running
+            .node
+            .control()
+            .send(Message::Policy(Policy::default()))
+            .unwrap();
+        assert!(matches!(
+            running.node.control().recv().await,
+            Err(LinkError::Closed(CloseCode::PolicyDenied))
+        ));
+    })
+    .await
+    .unwrap();
 }
 
 async fn channel_pair_kind(node: &Link, hub: &Link, kind: ChannelKind) -> (Channel, Channel) {
@@ -759,6 +868,7 @@ fn framing_rejects_before_allocating(length: usize) {
 #[test_case(WIRE_VERSION, POLICY_FIELD, CloseCode::ProtocolError; "current_requires_policy")]
 #[test_case(PRE_CHANGED_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v3_hello")]
 #[test_case(PRE_MAIL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v4_hello")]
+#[test_case(PRE_LOCAL_CONTROL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v5_hello")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -1469,13 +1579,14 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 4] = [
+        let mismatches: [fn(&mut Hello); 5] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
             |hello| hello.native_version = Some(NATIVE_PROTOCOL + 1),
             |hello| hello.link_versions = BTreeSet::from([PRE_CHANGED_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_MAIL_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_LOCAL_CONTROL_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();
