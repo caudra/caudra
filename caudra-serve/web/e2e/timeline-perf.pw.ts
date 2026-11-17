@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { jumpToLatest } from "./timeline"
 import { JUMP_TO_LATEST } from "../src/chat/follow"
+import { startSession } from "./actions"
 
 const CALLS = 5000
 const TEXT_BYTES = 2 * 1024 * 1024
@@ -61,11 +62,7 @@ async function newSession(page: Page) {
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
   await expect.poll(() => page.evaluate(() => (window as unknown as FixtureWindow).fixtureLoaded)).toBe(true)
 }
 

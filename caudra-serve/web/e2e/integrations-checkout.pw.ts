@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
 import { LIVE_SERVICE } from "./live"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const HOST = "github.com"
@@ -58,11 +59,7 @@ interface SavedLayout {
 async function openRequest(page: Page, runtime: Runtime, root: string, number: number) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
-  if (!await page.getByTestId("cwd").filter({ visible: true }).isVisible()) await page.getByText("Advanced directory", { exact: true }).filter({ visible: true }).click()
-  await page.getByTestId("cwd").filter({ visible: true }).fill(root)
-  await page.getByTestId("new-session").filter({ visible: true }).click()
-  await expect(page.getByTestId("prompt").filter({ visible: true })).toBeVisible()
+  await startSession(page, root)
   await openSettings(page)
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("dialog", { name: "Integrations", exact: true })

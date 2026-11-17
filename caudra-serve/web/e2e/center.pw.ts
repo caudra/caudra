@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { chooseTab, closeTabList, expectTabCount, openNewTab, openTabActions, tabPaths, tabsOf } from "./tabs"
+import { startSession } from "./actions"
 
 const DRAG_STEPS = 8
 const EDGE_INSET = 12
@@ -16,11 +17,7 @@ async function signIn(page: Page, cwd?: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd ?? runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, cwd ?? runtime.project)
 }
 
 async function repository(name: string, files: string[]): Promise<string> {
@@ -146,13 +143,8 @@ test("files and diffs open as preview tabs that edits keep, split beside the cha
   await expect(page.getByLabel("Diff for c.ts", { exact: true })).toContainText("changed c")
 
   const other = await repository(`center-other-${info.project.name}`, ["z.ts"])
-  await page.getByRole("button", { name: "New session", exact: true }).click()
-  const flow = page.getByRole("dialog", { name: "New session", exact: true })
-  if (!await flow.getByTestId("cwd").isVisible()) await flow.getByText("Advanced directory", { exact: true }).click()
-  await flow.getByTestId("cwd").fill(other)
-  await flow.getByTestId("new-session").click()
-  await expect(flow).not.toBeVisible()
-  await expect.poll(() => new URL(page.url()).pathname).not.toBe(session)
+  await page.getByTestId("sidebar-buttons").getByRole("button", { name: "New session", exact: true }).click()
+  expect(await startSession(page, other)).not.toBe(session)
   await expect(fileTab("a.ts").getByTestId("tab-worktree")).toHaveText(`center-files-${info.project.name}`)
   await fileTab("a.ts").click()
   await expect(editor).toContainText(DRAFT)

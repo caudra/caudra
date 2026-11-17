@@ -14,6 +14,7 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY,
 } from "./model"
+import { sessionAfter, startSession } from "./actions"
 
 const exec = promisify(execFile)
 const SEARCH_WORD = "woven-saffron"
@@ -88,11 +89,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     cwd: runtime.project,
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible()))
-    await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
+  await startSession(page, root)
   const routed = () => new URL(page.url()).pathname.split("/").at(-1)!
   const chatOf = (id: string) => page.locator(`[data-testid="chat"][data-session-id="${id}"]`)
   await expect(page.getByTestId("prompt")).toBeVisible()
@@ -107,14 +104,21 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(chatOf(first).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(first)).toHaveAttribute("data-busy", "false")
 
-  await appAction(page, "New session")
-  const flow = page.getByRole("dialog", { name: "New session", exact: true })
-  await flow
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: `sessions-${info.project.name}` })
+  const flow = page.getByTestId("new-session-flow").filter({ visible: true })
+  const choosePlace = async () => {
+    await appAction(page, "New session")
+    const chip = flow.getByTestId("place-chip")
+    await expect(chip).toBeVisible()
+    if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+    await flow
+      .getByLabel("Project", { exact: true })
+      .selectOption({ label: `sessions-${info.project.name}` })
+  }
+  const firstPath = new URL(page.url()).pathname
+  await choosePlace()
+  await flow.getByTestId("use-place").click()
   await flow.getByTestId("new-session").click()
-  await expect(flow).not.toBeVisible()
-  await expect.poll(routed).not.toBe(first)
+  await sessionAfter(page, firstPath)
   const second = routed()
   input = chatOf(second).getByTestId("prompt")
   await input.fill(IMAGE_PROMPT)
@@ -309,24 +313,21 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(row(first).locator('[data-attention="unseen"]')).toHaveCount(0)
   await hideSidebar()
 
-  const beforeWorktree = routed()
-  await appAction(page, "New session")
-  await flow
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: `sessions-${info.project.name}` })
+  const beforeWorktree = new URL(page.url()).pathname
+  await choosePlace()
   await flow
     .getByLabel("Worktree", { exact: true })
     .selectOption({ label: "Create a new worktree" })
   await flow.getByLabel("New branch", { exact: true }).fill(`session-flow-${info.project.name}`)
   await flow.getByLabel("Base branch", { exact: true }).selectOption(MAIN_BRANCH)
-  await flow.getByLabel("Model for new session", { exact: true }).selectOption("scripted/scripted")
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-new.png`),
     animations: "disabled",
   })
+  await flow.getByTestId("use-place").click()
+  await expect(flow.getByTestId("place-chip")).toHaveAttribute("aria-expanded", "false")
   await flow.getByTestId("new-session").click()
-  await expect(flow).not.toBeVisible()
-  await expect.poll(routed).not.toBe(beforeWorktree)
+  await sessionAfter(page, beforeWorktree)
   const tab = page.locator(`[data-testid="chat-tab"][data-session-id="${routed()}"]`).first()
   const cwdOf = async () => (await tab.getAttribute("title"))?.split("\n").at(-1) ?? ""
   await expect.poll(cwdOf).toMatch(/^\//)

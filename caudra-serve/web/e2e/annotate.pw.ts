@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { SAVE_BUTTON, grabFixture, openBrowserMenu, openBrowserTab, shot } from "./grab-page"
 import { UNSCRIPTED_REPLY } from "./model"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 /** Half the size of the box drawn around the Save button, in page CSS pixels. */
@@ -18,18 +19,14 @@ const sessionOf = (url: string) => decodeURIComponent(new URL(url).pathname.spli
 type Point = { x: number; y: number }
 type Block = { type: string; text?: string; data?: string; mimeType?: string; resource?: { uri: string; text?: string } }
 
-async function startSession(page: Page, name: string) {
+async function startNamed(page: Page, name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const project = join(runtime.project, name)
   await mkdir(project, { recursive: true })
   await exec("git", ["init", "-b", name], { cwd: project, env: runtime.env })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, project)
 }
 
 function recordPrompts(page: Page) {
@@ -87,7 +84,7 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
     if (typeof payload === "string" && payload.startsWith('{"type":"screenshot"')) scales.push(JSON.parse(payload).shot.scale)
   }))
   try {
-    await startSession(page, `annotate-${info.project.name}`)
+    await startNamed(page, `annotate-${info.project.name}`)
     const session = sessionOf(page.url())
     await openBrowserTab(page, app.url)
     await expect(page.frameLocator('iframe[title="DOM browser page"]').locator("#save")).toBeVisible()
@@ -156,7 +153,7 @@ test("an image in the composer takes marks, and deleting them all restores it", 
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
-  await startSession(page, `annotate-composer-${info.project.name}`)
+  await startNamed(page, `annotate-composer-${info.project.name}`)
   const original = await pasteImage(page)
   const chip = page.getByTestId("attachment-chip").filter({ hasText: "clipboard.png" })
   const annotate = page.getByRole("button", { name: "Annotate clipboard.png", exact: true })
@@ -193,7 +190,7 @@ test("Excalidraw's keys pick the tool and style, zoom, duplicate, and list thems
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
-  await startSession(page, `annotate-keys-${info.project.name}`)
+  await startNamed(page, `annotate-keys-${info.project.name}`)
   await pasteImage(page)
   const editor = page.getByRole("dialog").filter({ has: page.getByTestId("annotate-canvas") })
   await page.getByRole("button", { name: "Annotate clipboard.png", exact: true }).click()

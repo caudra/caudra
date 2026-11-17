@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { W8B_PROMPT, W8B_REPLY } from "./model"
 import { openLatestRenderedPage } from "./timeline"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const SEARCH_TOKEN = "DeepLinkNeedle"
@@ -57,9 +58,7 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
   await writeFile(join(cwd, "assets", "session chart.png"), await chartPng(page, "Session chart", "#184f46"))
   await writeFile(join(root, "parent.png"), await chartPng(page, "Parent chart", "#253952"))
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd)
-  await page.getByTestId("new-session").click()
+  await startSession(page, cwd)
   await page.getByTestId("prompt").fill(W8B_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(W8B_REPLY, { exact: true })).toBeVisible()

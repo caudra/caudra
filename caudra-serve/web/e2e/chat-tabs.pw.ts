@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { IMAGE_PROMPT, IMAGE_REPLY, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { RENAME_SESSION, SESSION_MENU } from "../src/lib/menu-labels"
 import { chooseTab, expectTabCount, openNewTab, openTabActions } from "./tabs"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const DRAG_STEPS = 8
@@ -23,11 +24,7 @@ async function signIn(page: Page, cwd: string) {
 
 /** Starts a session in `cwd` from the new chat the page shows. */
 async function startHere(page: Page, cwd: string) {
-  const flow = page.getByTestId("new-session-flow").filter({ visible: true })
-  await expect(flow).toBeVisible()
-  if (!(await flow.getByTestId("cwd").isVisible())) await flow.getByText("Advanced directory", { exact: true }).click()
-  await flow.getByTestId("cwd").fill(cwd)
-  await flow.getByTestId("new-session").click()
+  await startSession(page, cwd)
   await expect(shownChat(page).getByTestId("prompt")).toBeVisible()
 }
 

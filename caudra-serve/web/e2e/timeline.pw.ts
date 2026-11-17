@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { TURN_LABELS } from "../src/chat/turn/facts"
 import { TIMELINE_PROMPT } from "./model"
 import { chooseTheme } from "./settings"
+import { startSession } from "./actions"
 
 const DIAGRAM_WAIT_MS = 15000
 const DONE_FILL = "rgb(46, 125, 50)"
@@ -24,11 +25,7 @@ async function newSession(page: Page) {
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
 }
 
 test("structured cards, highlighted markdown, diagrams and find survive replay", async ({

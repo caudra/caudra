@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { shoot } from "./timeline"
+import { startSession } from "./actions"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
@@ -64,10 +65,7 @@ async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   return runtime
 }
 

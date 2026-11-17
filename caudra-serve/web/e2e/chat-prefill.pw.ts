@@ -7,6 +7,7 @@ import { CHILD_A_LABEL, CHILD_A_WAIT, CHILDREN_PROMPT, HOLD_PROMPT, HOLD_STATUS 
 import { closeConversation, delegationCard, jumpToLatest, openConversation, shoot } from "./timeline"
 import { MS_PER_SECOND, percentOf, rateLabel } from "../src/chat/prefill"
 import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "../src/status/prefill-words"
+import { startSession } from "./actions"
 
 const SHOTS = "prefill"
 const TOTAL = 48_000
@@ -75,10 +76,7 @@ async function openSession(page: Page, prompt: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(prompt)
   await page.getByTestId("send").click()
   return runtime

@@ -21,6 +21,7 @@ import { EDIT_SAVE } from "../src/composer/lanes"
 import { FROM_AGENT_TEXT, GUIDANCE_CAME_BACK, GUIDANCE_ROW_MENU_LABEL, RETURNED_SEPARATOR, TASK_ACTION_LABELS } from "../src/composer/task-lanes"
 import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, STOP_CHILD, UNREAD_GUIDANCE } from "../src/chat/children/words"
 import { GUIDANCE_SENT, GUIDE_FIELD } from "../src/orchestration/model"
+import { startSession } from "./actions"
 
 /** Where the guidance queue shots go, beside the run's other artifacts. */
 const SHOTS = "stage2-task-queue"
@@ -54,10 +55,7 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
   try {
     const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(TASK_QUEUE_PROMPT)
     await page.getByTestId("send").click()
     const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)

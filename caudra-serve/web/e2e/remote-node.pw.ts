@@ -15,7 +15,6 @@ const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
 const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
 const NODE_CONFIG = `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
-const MODEL = "scripted/scripted"
 const FIXTURE = "node-fixture.txt"
 const PWD_FILE = "pwd.txt"
 const NODE_LOG = "node.log"
@@ -161,12 +160,16 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     const projects = page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })
     await test.step("2. start a session in the node's root, prompt, and approve a tool call", async () => {
       await hideSidebar()
-      const flow = page.getByTestId("new-session-flow")
+      const flow = page.getByTestId("new-session-flow").filter({ visible: true })
+      const chip = flow.getByTestId("place-chip")
+      await expect(chip).toBeVisible()
+      if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
       await flow.getByRole("combobox", { name: "Machine", exact: true }).selectOption(id)
       const project = flow.getByRole("combobox", { name: "Project", exact: true })
       await expect(project.getByRole("option", { name: machine.root, exact: true })).toBeAttached()
       await project.selectOption({ label: machine.root })
-      await flow.getByRole("combobox", { name: "Model for new session", exact: true }).selectOption(MODEL)
+      await flow.getByTestId("use-place").click()
+      await expect(chip).toContainText(label)
       await flow.getByTestId("new-session").click()
       await expect(page.getByTestId("prompt")).toBeVisible()
       await checkMachineChip(page, (chip) => expect(chip).toContainText(label))

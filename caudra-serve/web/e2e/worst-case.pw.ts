@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { trayRows } from "./queue"
 import { backToLatest, delegationCard, openConversation, revealEarlier, shoot } from "./timeline"
+import { startSession } from "./actions"
 
 const SHOTS = "p7-worst"
 /** A token with no place to break, as a pasted hash, path or URL can be. */
@@ -59,10 +60,7 @@ async function start(page: Page): Promise<string> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(HOLD_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
