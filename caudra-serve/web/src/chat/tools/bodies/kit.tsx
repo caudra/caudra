@@ -3,6 +3,7 @@ import { createContext, useState, type ReactNode } from "react"
 
 import type { ToolOutput } from "@/acp/structured"
 import { BoundedText } from "@/chat/show-more"
+import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
 import { Nest } from "@/chat/tools/nesting"
 import { Button } from "@/components/ui/button"
 
@@ -61,8 +62,16 @@ export function Caption({ children }: { children: ReactNode }) {
 export function Details({ title, children, open = false }: { title: ReactNode; children: ReactNode; open?: boolean }) {
   const [expanded, setExpanded] = useState(open)
   return (
-    <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)} className="tool-details">
-      <summary>
+    <details
+      open={expanded}
+      onToggle={(event) => {
+        const { open } = event.currentTarget
+        if (!open) keepFoldInSight(event.currentTarget)
+        setExpanded(open)
+      }}
+      className={`tool-details ${STICKY_SCOPE}`}
+    >
+      <summary ref={measureHeader} className={STICKY_HEADER}>
         <ChevronRightIcon className="tool-chevron" aria-hidden />
         {title}
       </summary>

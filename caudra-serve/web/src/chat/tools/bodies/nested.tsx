@@ -5,6 +5,7 @@ import { brief } from "@/chat/budget"
 import { CodeBlock } from "@/chat/code-block"
 import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
 import { CopyMenuItem } from "@/chat/row-menu"
+import { STICKY_SCOPE } from "@/chat/sticky"
 import { copyValue } from "@/chat/tools/model"
 import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
@@ -74,7 +75,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
   const details = toolDetails({ ...call, toolName: call.tool })
   const detailsKey = useRowDetailsKey(details, true)
   return (
-    <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
+    <section className={`tool ${STICKY_SCOPE}`} data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
       <ToolHeader
         parts={shown}
         icon={entry.icon}

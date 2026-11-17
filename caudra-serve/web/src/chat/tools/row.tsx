@@ -11,6 +11,7 @@ import { OpenFull } from "@/chat/file-link"
 import { useFoldOutOfSight } from "@/chat/near"
 import { useRowDetailsKey } from "@/chat/row-details"
 import { ChatRowMenu } from "@/chat/row-menu"
+import { STICKY_SCOPE } from "@/chat/sticky"
 import { endsTimeline } from "@/chat/timeline"
 import { CallBody } from "@/chat/tools/bodies/call"
 import { placeOf } from "@/chat/tools/bodies/registry"
@@ -62,7 +63,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   return (
     <section
       ref={away.ref}
-      className="tool"
+      className={`tool ${STICKY_SCOPE}`}
       data-tier={tier}
       data-frame={frameOf(tier, depth)}
       data-nested={depth > 0 || undefined}

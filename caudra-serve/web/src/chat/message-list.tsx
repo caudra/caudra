@@ -425,7 +425,7 @@ export const MessageList = memo(function MessageList({
           initialScrollIndex={restored < 0 ? undefined : { index: restored, viewOffset: opened.position!.offset }}
           ListHeaderComponent={LIST_TOP}
           estimatedHeaderSize={LIST_TOP_PX}
-          className="min-h-0 flex-1 overflow-y-auto"
+          className="isolate min-h-0 flex-1 overflow-y-auto"
           data-testid="message-list"
           {...TIMELINE_ROLE}
           aria-busy={running}

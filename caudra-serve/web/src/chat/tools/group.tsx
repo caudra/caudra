@@ -3,6 +3,7 @@ import { memo, useContext, useMemo } from "react"
 
 import { foldsAway, standsOut, useDensity } from "@/chat/density"
 import { useFoldOutOfSight } from "@/chat/near"
+import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
 import type { GroupRow } from "@/chat/timeline"
 import { StateSlot } from "@/chat/tools/header"
 import { Nest } from "@/chat/tools/nesting"
@@ -30,10 +31,18 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
   const shown = single || open ? row.ids : tools.flatMap((tool) => (standsOut(tool.call) ? [tool.key] : []))
   const tone = summary.failed > 0 ? "failed" : summary.problems > 0 ? "warning" : undefined
   return (
-    <section ref={away.ref} className="work-group" data-testid="work-group" data-open={single || open} data-single={single || undefined}>
+    <section ref={away.ref} className={single ? "work-group" : `work-group ${STICKY_SCOPE}`} data-testid="work-group" data-open={single || open} data-single={single || undefined}>
       {!single && (
-        <div className="tool-header" data-tone={tone}>
-          <button type="button" className="tool-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <div ref={measureHeader} className={`tool-header ${STICKY_HEADER}`} data-tone={tone}>
+          <button
+            type="button"
+            className="tool-toggle"
+            aria-expanded={open}
+            onClick={(event) => {
+              if (open) keepFoldInSight(event.currentTarget)
+              setOpen(!open)
+            }}
+          >
             <ChevronRightIcon className="tool-chevron" aria-hidden />
             <StateSlot execution={summary.state.execution} label={summary.state.label} problem={summary.state.problem} abandoned={summary.state.abandoned} />
             <LayersIcon className="tool-icon" aria-hidden />

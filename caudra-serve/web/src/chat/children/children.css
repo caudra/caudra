@@ -5,6 +5,7 @@
   gap: 0.125rem;
 }
 .delegation:not([data-nested]) {
+  --sticky-ground: var(--card);
   gap: 0.375rem;
   padding: 0.375rem 0.625rem 0.5rem 0.25rem;
   border: 1px solid var(--border);

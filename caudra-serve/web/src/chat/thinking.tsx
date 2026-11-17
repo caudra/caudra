@@ -10,6 +10,7 @@ import { useFollowingWindow } from "@/chat/following-window"
 import { messageDetails } from "@/chat/message-details"
 import { useRowDetailsKey } from "@/chat/row-details"
 import { ChatRowMenu } from "@/chat/row-menu"
+import { keepFoldInSight, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
 import { useStreaming } from "@/chat/streaming"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { WindowControl } from "@/chat/tools/window"
@@ -52,10 +53,18 @@ export function Thinking({ item }: { item: MessageItem }) {
     </>
   )
   return (
-    <section className="thought" data-testid="thought" data-cite={CITE_THINKING} {...detailsKey.row}>
-      <div className="thought-header">
+    <section className={`thought ${STICKY_SCOPE}`} data-testid="thought" data-cite={CITE_THINKING} {...detailsKey.row}>
+      <div className={`thought-header ${STICKY_HEADER}`}>
         {foldable ? (
-          <button type="button" className="thought-line" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          <button
+            type="button"
+            className="thought-line"
+            aria-expanded={expanded}
+            onClick={(event) => {
+              if (expanded) keepFoldInSight(event.currentTarget)
+              setExpanded(!expanded)
+            }}
+          >
             {line}
           </button>
         ) : (

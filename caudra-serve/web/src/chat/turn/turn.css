@@ -43,6 +43,7 @@
   overflow-wrap: anywhere;
 }
 .chat-prompt {
+  --sticky-ground: color-mix(in srgb, var(--muted) 75%, var(--background));
   padding: 0.5rem calc(var(--reply-action) + 0.5rem) 0.5rem 0.875rem;
   border-radius: var(--radius-lg);
   background: color-mix(in oklab, var(--muted) 75%, transparent);

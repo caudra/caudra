@@ -15,6 +15,7 @@ import type { ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
+import { keepFoldInSight, measureHeader, STICKY_HEADER } from "@/chat/sticky"
 import { BLANK_CLOCK, EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { cn } from "@/lib/utils"
@@ -67,7 +68,8 @@ function ClockColumn({ clock }: { clock: HeaderClock }) {
 /** One line naming a call, the same wherever a call is named: chevron,
  * state, icon, verb, target, why it stands there, what it holds, chips, then
  * outside the toggle its details, and its time. Every slot keeps its width as
- * the state changes, so nothing moves sideways. */
+ * the state changes, so nothing moves sideways. On the timeline it pins while
+ * its row, a `STICKY_SCOPE`, is in sight. */
 export function ToolHeader({
   parts,
   icon: Icon,
@@ -86,8 +88,16 @@ export function ToolHeader({
   action?: ReactNode
 }) {
   return (
-    <div className="tool-header" data-tone={parts.tone ?? undefined} data-has-action={action ? true : undefined}>
-      <button type="button" className="tool-toggle" aria-expanded={open} onClick={onToggle}>
+    <div ref={measureHeader} className={`tool-header ${STICKY_HEADER}`} data-tone={parts.tone ?? undefined} data-has-action={action ? true : undefined}>
+      <button
+        type="button"
+        className="tool-toggle"
+        aria-expanded={open}
+        onClick={(event) => {
+          if (open) keepFoldInSight(event.currentTarget)
+          onToggle()
+        }}
+      >
         <ChevronRightIcon className="tool-chevron" aria-hidden />
         <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />
         <Icon className="tool-icon" aria-hidden />
