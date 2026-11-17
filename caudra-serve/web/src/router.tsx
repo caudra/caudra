@@ -29,12 +29,14 @@ export function routedSession(router: AppRouter): string | null {
 export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {
   return {
     read: () => routedSession(router),
-    write: (sessionId) => {
-      if (routedSession(router) === sessionId) return
+    write: (sessionId, takesOver = false) => {
+      const routed = routedSession(router)
+      if (routed === sessionId) return
       void router.navigate({
         to: "/sessions/$sessionId",
         params: { sessionId },
         search: { panel: readLayout(storage, sessionId).panel },
+        replace: takesOver && routed === null,
       })
     },
   }

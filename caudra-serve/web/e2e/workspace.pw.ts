@@ -12,7 +12,6 @@ import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
 import { closeTabList, openNewTab, openNewTabMenu } from "./tabs"
 import { sessionAfter, startSession } from "./actions"
 
-const HOME_PATH = "/"
 const AA_TEXT = 4.5
 const AA_NON_TEXT = 3
 const TEXT_PAIRS = [
@@ -181,10 +180,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.getByTestId("new-session-flow").filter({ visible: true }).getByTestId("new-session").click()
   const secondSession = await sessionAfter(page, firstSession)
   const path = () => new URL(page.url()).pathname
-  /** Steps through history past the New session tab the second session took over. */
   const step = async (move: () => Promise<unknown>, to: string) => {
-    await move()
-    await expect.poll(path).toBe(HOME_PATH)
     await move()
     await expect.poll(path).toBe(to)
   }
