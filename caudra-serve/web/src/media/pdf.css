@@ -62,6 +62,7 @@
     width: 100%;
     max-width: none;
     height: auto;
+    max-height: none;
     transform: none;
     overflow: visible;
   }
