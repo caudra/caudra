@@ -11,11 +11,13 @@ use caudra_storage::agents::Resolution;
 use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::{AgentId, CommissionId};
 use caudra_storage::messages::{
-    Commission, CommissionError, CommissionState, DEADLINE_EXCEEDED, MessageLog, MessageLogError,
-    MessageRecipient, NewCommission, Requested, Worker,
+    Approval, Commission, CommissionError, CommissionPage, CommissionQuery, DEADLINE_EXCEEDED,
+    ListedCommission, MessageLog, MessageLogError, MessageRecipient, NewCommission, Requested,
+    Worker,
 };
 use caudra_storage::sessions::PermissionMode;
 use futures_lite::future;
+use thiserror::Error;
 use tracing::warn;
 
 use super::super::commission::{CommissionAnswer, CommissionOp, CommissionTag, agent_address};
@@ -23,14 +25,14 @@ use super::super::ledger::LedgerFailure;
 use super::super::mail::{MailError, MailFrame, SenderNode};
 use super::super::script::script_session;
 use super::super::{
-    Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_QUEUED,
+    Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_HELD, STATUS_QUEUED,
     STATUS_UNAVAILABLE, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, lock, message_name,
     parse_handle, token, wall_ms,
 };
 use super::command::{HubHistory, rows};
 use super::{
-    ALIAS_AGENT_REQUIRED, ALIAS_RETIRED, Admission, MailConnection, MailStore, MailTask,
-    NOT_ATTESTED, QUEUED_AT_HUB, Router, RouterState, root,
+    ALIAS_AGENT_REQUIRED, ALIAS_RETIRED, Admission, MailConnection, MailRouter, MailStore,
+    MailTask, NOT_ATTESTED, QUEUED_AT_HUB, Router, RouterState, root,
 };
 
 pub const NO_AGENT: &str =
@@ -39,6 +41,8 @@ pub const NOT_INVOLVED: &str = "Only a commission's requester or assignee may re
 pub const REQUESTER_ONLY: &str = "Only a commission's requester may cancel it";
 pub const SELF_COMMISSION: &str = "An agent cannot commission itself";
 pub const CANCELLED_BY_REQUESTER: &str = "Its requester cancelled it";
+pub const CANCELLED_BY_OWNER: &str = "Its owner cancelled it";
+pub const AWAITING_APPROVAL: &str = "The hub holds it until the assignee's owner approves it";
 /// The name outcome mail goes out under.
 const OUTCOME_SENDER: &str = "commissions";
 /// An assignee whose definition holds every inbound message needs its
@@ -46,6 +50,50 @@ const OUTCOME_SENDER: &str = "commissions";
 const HOLD_POLICY: &str = "hold";
 /// How soon a deadline sweep the hub could not run is tried again.
 const SWEEP_RETRY_MS: u64 = 5_000;
+
+/// Why the hub's owner could not act on a commission.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OwnerRefusal {
+    #[error("no commission {0}")]
+    Unknown(CommissionId),
+    #[error("commission revision {current} is current, not {expected}")]
+    Stale { expected: u32, current: u32 },
+    /// The commission is not in a state that allows it.
+    #[error("{0}")]
+    WrongState(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl OwnerRefusal {
+    /// The refusal `error` answers the owner, unless the history failed.
+    fn of(error: CommissionError) -> Result<Self, MessageLogError> {
+        Ok(match error {
+            CommissionError::Unknown(id) => Self::Unknown(id),
+            CommissionError::RevisionConflict { expected, current } => {
+                Self::Stale { expected, current }
+            }
+            CommissionError::Invalid(_) => Self::Invalid(error.to_string()),
+            CommissionError::Log(MessageLogError::Refused(refusal)) => {
+                Self::WrongState(refusal.to_string())
+            }
+            CommissionError::Log(error) => return Err(error),
+            CommissionError::WrongState { .. }
+            | CommissionError::NotAssignee
+            | CommissionError::ApprovalPending
+            | CommissionError::IdempotencyMismatch
+            | CommissionError::TooManyOpen { .. } => Self::WrongState(error.to_string()),
+        })
+    }
+}
+
+impl From<LedgerFailure> for OwnerRefusal {
+    fn from(failure: LedgerFailure) -> Self {
+        Self::Unavailable(failure.reason())
+    }
+}
 
 /// The agent a session acts as: the one its granted alias is pinned to.
 struct Acting {
@@ -199,6 +247,16 @@ fn outcome_text(commission: &Commission) -> String {
     text
 }
 
+/// What the hub attests about a request for `commission` it mails.
+fn request_tag(commission: &Commission, approved: bool) -> CommissionTag {
+    CommissionTag {
+        id: commission.id,
+        deadline_ms: commission.deadline_ms,
+        outcome: None,
+        approved,
+    }
+}
+
 /// The hub's mail to the requester of a finished `commission`, sent from a
 /// fresh route nothing listens on, so nothing can reply to it.
 fn outcome_delivery(commission: &Commission, hub: &SenderNode) -> Result<Delivery, String> {
@@ -230,9 +288,8 @@ fn outcome_delivery(commission: &Commission, hub: &SenderNode) -> Result<Deliver
         cause: None,
         chain: None,
         commission: Some(CommissionTag {
-            id: commission.id,
-            deadline_ms: commission.deadline_ms,
             outcome: Some(commission.state),
+            ..request_tag(commission, false)
         }),
     })
 }
@@ -285,7 +342,15 @@ impl<S: MailStore> Router<S> {
         let commission = |commission: Commission| CommissionAnswer::Commission {
             commission: Box::new(commission),
         };
-        Ok(match op {
+        let changes = !matches!(
+            op,
+            CommissionOp::Request { .. }
+                | CommissionOp::Show { .. }
+                | CommissionOp::List { .. }
+                | CommissionOp::Renew { .. }
+                | CommissionOp::Progress { .. }
+        );
+        let answer = match op {
             CommissionOp::Request {
                 target,
                 key,
@@ -425,7 +490,48 @@ impl<S: MailStore> Router<S> {
                 }
                 commission(cancelled)
             }
+        };
+        if changes {
+            self.commissions_changed();
+        }
+        Ok(answer)
+    }
+
+    fn commissions_changed(&self) {
+        lock(&self.state).store.commissions_changed();
+    }
+
+    /// Mails the request the owner approved to its assignee, through the
+    /// durable queue as any request. One that cannot go out is cancelled,
+    /// and its requester told why.
+    async fn release(
+        self: &Arc<Self>,
+        commission: Commission,
+        held_mail: &str,
+    ) -> Result<Commission, OwnerRefusal> {
+        let reason = match serde_json::from_str::<Delivery>(held_mail) {
+            Ok(mut delivery) => {
+                delivery.commission = Some(request_tag(&commission, true));
+                let target = delivery.target.clone();
+                let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
+                let receipt = self.mail(delivery, &target, stamp);
+                if receipt.status == STATUS_QUEUED {
+                    return Ok(commission);
+                }
+                receipt.reason.unwrap_or(receipt.status)
+            }
+            Err(error) => error.to_string(),
+        };
+        let (id, now) = (commission.id, (self.options.clock)());
+        let cancelled = owned(self.ledger()?, move |log| {
+            let current = load(log, id)?;
+            log.commissions()
+                .cancel(&id, current.revision, &reason, now)
         })
+        .await?;
+        self.commissions_changed();
+        self.report_outcome(&cancelled).await;
+        Ok(cancelled)
     }
 
     /// Records the request `delivery` carries for the agent `target` names,
@@ -462,6 +568,16 @@ impl<S: MailStore> Router<S> {
             (assignee, address, stamp, needs_approval)
         };
         let entry = delivery.history_entry(now);
+        let held_mail = if needs_approval {
+            delivery.target.clone_from(&address);
+            delivery.chain = Some(stamp.clone());
+            Some(
+                serde_json::to_string(&delivery)
+                    .map_err(|error| LedgerFailure::unavailable(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         let new = NewCommission {
             requester: requester.agent,
             requester_route: requester.address,
@@ -469,7 +585,7 @@ impl<S: MailStore> Router<S> {
             key,
             request: entry.clone(),
             deadline_ms,
-            needs_approval,
+            held_mail,
             chain: Some(stamp.clone()),
             mail_row: None,
         };
@@ -498,11 +614,16 @@ impl<S: MailStore> Router<S> {
         if commission.deadline_ms.is_some() {
             self.deadlines.notify(usize::MAX);
         }
-        delivery.commission = Some(CommissionTag {
-            id: commission.id,
-            deadline_ms: commission.deadline_ms,
-            outcome: None,
-        });
+        self.commissions_changed();
+        if commission.approval == Approval::Pending {
+            let receipt =
+                SendReceipt::new(STATUS_HELD, &delivery.message_id, Some(AWAITING_APPROVAL));
+            return Ok(CommissionAnswer::Requested {
+                commission: Box::new(commission),
+                receipt: Some(receipt),
+            });
+        }
+        delivery.commission = Some(request_tag(&commission, false));
         let receipt = self.mail(delivery, &address, stamp);
         let commission = match receipt.status.as_str() {
             STATUS_QUEUED => commission,
@@ -561,12 +682,9 @@ impl<S: MailStore> Router<S> {
         SendReceipt::new(STATUS_QUEUED, &queued, Some(QUEUED_AT_HUB))
     }
 
-    /// Mails how `commission` finished to its requester's durable queue,
-    /// unless the requester cancelled it itself.
+    /// Mails how `commission` finished to its requester's durable queue.
+    /// Callers skip a requester that cancelled it itself.
     async fn report_outcome(self: &Arc<Self>, commission: &Commission) {
-        if commission.state == CommissionState::Cancelled {
-            return;
-        }
         let Ok(ledger) = self.ledger() else {
             return;
         };
@@ -638,11 +756,111 @@ impl<S: MailStore> Router<S> {
         for (id, holder) in holders {
             self.revoke(id, &holder, DEADLINE_EXCEEDED);
         }
+        if !expired.is_empty() {
+            self.commissions_changed();
+        }
         for commission in &expired {
             self.report_outcome(commission).await;
         }
         next
     }
+}
+
+/// What the hub's owner does with commissions: reads them, approves or
+/// rejects the requests that wait for an approval, and cancels them. The
+/// owner acts as the user, never as an agent.
+impl<S: MailStore> MailRouter<S> {
+    pub async fn commissions(
+        &self,
+        query: CommissionQuery,
+    ) -> Result<CommissionPage, OwnerRefusal> {
+        owned(self.0.ledger()?, move |log| log.commissions().list(&query)).await
+    }
+
+    pub async fn commission(&self, id: CommissionId) -> Result<ListedCommission, OwnerRefusal> {
+        owned(self.0.ledger()?, move |log| {
+            log.commissions()
+                .listed(&id)?
+                .ok_or(CommissionError::Unknown(id))
+        })
+        .await
+    }
+
+    /// Approves the request `id` at revision `expected`, which mails it to
+    /// its assignee. Approval is not acceptance: the assignee still accepts it.
+    pub async fn approve_commission(
+        &self,
+        id: CommissionId,
+        expected: u32,
+    ) -> Result<Commission, OwnerRefusal> {
+        let now = (self.0.options.clock)();
+        let approved = owned(self.0.ledger()?, move |log| {
+            log.commissions().approve(&id, expected, now)
+        })
+        .await?;
+        self.0.commissions_changed();
+        match approved.mail {
+            Some(held_mail) => self.0.release(approved.commission, &held_mail).await,
+            None => Ok(approved.commission),
+        }
+    }
+
+    /// Rejects the request `id` at revision `expected`, which declines it
+    /// and mails its requester why.
+    pub async fn reject_commission(
+        &self,
+        id: CommissionId,
+        expected: u32,
+        reason: String,
+    ) -> Result<Commission, OwnerRefusal> {
+        let now = (self.0.options.clock)();
+        let rejected = owned(self.0.ledger()?, move |log| {
+            log.commissions().reject(&id, expected, &reason, now)
+        })
+        .await?;
+        self.0.commissions_changed();
+        self.0.report_outcome(&rejected).await;
+        Ok(rejected)
+    }
+
+    /// Cancels commission `id` at revision `expected` as its requester's
+    /// cancel does, stopping the turn working on it, and mails its requester.
+    pub async fn cancel_commission(
+        &self,
+        id: CommissionId,
+        expected: u32,
+        reason: &str,
+    ) -> Result<Commission, OwnerRefusal> {
+        let now = (self.0.options.clock)();
+        let reason = format!("{CANCELLED_BY_OWNER}: {reason}");
+        let (cancelled, holder) = owned(self.0.ledger()?, move |log| {
+            let holder = log.commissions().holder(&id)?;
+            let cancelled = log.commissions().cancel(&id, expected, &reason, now)?;
+            Ok((cancelled, holder))
+        })
+        .await?;
+        if let Some(holder) = holder {
+            self.0.revoke(id, &holder, CANCELLED_BY_OWNER);
+        }
+        self.0.commissions_changed();
+        self.0.report_outcome(&cancelled).await;
+        Ok(cancelled)
+    }
+}
+
+/// Runs the owner's `job` on the history after everything queued before it.
+async fn owned<T: Send + 'static>(
+    ledger: &HubHistory,
+    job: impl FnOnce(&mut MessageLog) -> Result<T, CommissionError> + Send + 'static,
+) -> Result<T, OwnerRefusal> {
+    let decided = ledger
+        .history
+        .query(move |log| match job(log) {
+            Ok(value) => Ok(Ok(value)),
+            Err(error) => OwnerRefusal::of(error).map(Err),
+        })
+        .await;
+    decided.map_err(OwnerRefusal::Unavailable)?
 }
 
 /// Fails commissions as their deadlines pass on the hub's clock, for as
@@ -695,14 +913,17 @@ mod tests {
     use super::super::super::mail::{MailFuture, SenderNode};
     use super::super::super::tests::{descriptor, directory};
     use super::super::super::{
-        Delivery, MessageKey, PeerAudience, PeerHost, PeerSession, Route, STATUS_QUEUED,
-        SendOrigin, handle_address, lock, message_name, push_roster, token, wall_ms,
+        Delivery, MessageKey, PeerAudience, PeerHost, PeerSession, Route, STATUS_HELD,
+        STATUS_QUEUED, SendOrigin, handle_address, lock, message_name, push_roster, token, wall_ms,
     };
     use super::super::{
         Budgets, HOP_LIMIT, HOST_LINKED, HubHistory, MailRouter, MailStore, MemoryMailStore,
         RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote, usd_micros,
     };
-    use super::{CANCELLED_BY_REQUESTER, OUTCOME_SENDER, REQUESTER_ONLY};
+    use super::{
+        AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, OUTCOME_SENDER,
+        OwnerRefusal, REQUESTER_ONLY,
+    };
 
     const HUB_NODE: &str = "hub";
     const NODES: [&str; 2] = ["laptop", "desktop"];
@@ -729,6 +950,7 @@ mod tests {
     const ONE_REQUEST: &str = "a replayed key must leave one commission and one request mail";
     const STOPPED: &str = "losing a commission must ask once for the turn working on it to stop";
     const LATE_REPORT: &str = "the hub must refuse a report under a voided lease";
+    const NOT_MAILED: &str = "a request awaiting approval must not reach its assignee";
 
     /// Two instances on machines of their own, linked to one hub whose clock
     /// only the test turns: a requester on one, its assignee on the other.
@@ -1268,12 +1490,18 @@ mod tests {
     }
 
     #[test]
-    fn a_request_awaiting_its_owners_approval_cannot_be_claimed() {
+    fn a_request_awaiting_its_owners_approval_waits_at_the_hub_and_cannot_be_claimed() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
             fixture.define(HOLD, None);
-            let id = fixture.request(TEXT, None).await.unwrap().commission.id;
-            next_message(&fixture.assignee).await;
+            let requested = fixture.request(TEXT, None).await.unwrap();
+            let receipt = requested.receipt.unwrap();
+            assert_eq!(
+                (receipt.status.as_str(), receipt.reason.as_deref()),
+                (STATUS_HELD, Some(AWAITING_APPROVAL))
+            );
+            assert!(fixture.assignee.claim().is_none(), "{NOT_MAILED}");
+            let id = requested.commission.id;
             assert_eq!(
                 fixture.assignee.accept_commission(id).await.unwrap_err(),
                 CommissionError::ApprovalPending.to_string()
@@ -1287,6 +1515,106 @@ mod tests {
             assert_eq!(
                 (waiting.state, waiting.approval),
                 (CommissionState::Requested, Approval::Pending)
+            );
+        });
+    }
+
+    #[test]
+    fn an_approved_request_reaches_its_holding_assignee_who_then_claims_it() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.define(HOLD, None);
+            fixture.assignee.set_inbound(InboundPolicy::Hold).unwrap();
+            let waiting = fixture.request(TEXT, None).await.unwrap().commission;
+            let stale = fixture
+                .hub
+                .approve_commission(waiting.id, waiting.revision - 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(stale, OwnerRefusal::Stale { .. }), "{stale:?}");
+
+            let approved = fixture
+                .hub
+                .approve_commission(waiting.id, waiting.revision)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (approved.state, approved.approval),
+                (CommissionState::Requested, Approval::Approved)
+            );
+            let request = next_message(&fixture.assignee).await;
+            let tag = request.peer_event.unwrap().commission.unwrap();
+            assert_eq!(tag.id, waiting.id.to_string());
+            let claimed = fixture
+                .assignee
+                .accept_commission(waiting.id)
+                .await
+                .unwrap();
+            assert_eq!(claimed.state, CommissionState::InProgress);
+        });
+    }
+
+    #[test]
+    fn a_rejected_request_declines_and_mails_its_requester_once() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.define(HOLD, None);
+            let waiting = fixture.request(TEXT, None).await.unwrap().commission;
+
+            let rejected = fixture
+                .hub
+                .reject_commission(waiting.id, waiting.revision, REASON.into())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (rejected.state, rejected.approval),
+                (CommissionState::Declined, Approval::Rejected)
+            );
+            let outcome = next_message(&fixture.requester).await;
+            let tag = outcome.peer_event.unwrap().commission.unwrap();
+            assert_eq!(
+                tag.outcome.as_deref(),
+                Some(CommissionState::Declined.as_str())
+            );
+            let mailed = fixture
+                .recorded(|message| message.sender.name == OUTCOME_SENDER)
+                .await;
+            assert_eq!(mailed, 1, "{ONE_MAIL}");
+            assert!(fixture.assignee.claim().is_none(), "{NOT_MAILED}");
+        });
+    }
+
+    #[test]
+    fn an_owners_cancel_while_running_voids_the_lease_stops_the_turn_and_mails_the_requester() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            let token = token_of(&fixture.assignee);
+            let running = fixture.hub.commission(id).await.unwrap().commission;
+
+            let cancelled = fixture
+                .hub
+                .cancel_commission(id, running.revision, REASON)
+                .await
+                .unwrap();
+
+            assert_eq!(cancelled.state, CommissionState::Cancelled);
+            assert_eq!(
+                cancelled.reason,
+                Some(format!("{CANCELLED_BY_OWNER}: {REASON}"))
+            );
+            lost_once(&fixture.assignee, CANCELLED_BY_OWNER).await;
+            assert!(
+                complete_with(&fixture.assignee, id, token).await.is_err(),
+                "{LATE_REPORT}"
+            );
+            let outcome = next_message(&fixture.requester).await;
+            let tag = outcome.peer_event.unwrap().commission.unwrap();
+            assert_eq!(
+                tag.outcome.as_deref(),
+                Some(CommissionState::Cancelled.as_str())
             );
         });
     }

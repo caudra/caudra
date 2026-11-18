@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { NO_COMMISSIONS } from "../src/inbox/model"
 import { hideSidebarSheet, openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -29,7 +30,7 @@ async function api(page: Page, path: string, body: unknown): Promise<{ status: n
   )
 }
 
-test("the Inbox lists a webhook message held for a persistent agent, and approving it hands it over", async ({ page }, info) => {
+test("the Inbox lists a webhook message held for a persistent agent, approving it hands it over, and its Commissions filter reads the hub's commissions", async ({ page }, info) => {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const alias = `e2e-inbox-${info.project.name.replace(/[^a-z0-9]/g, "")}-${Date.now()}`
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
@@ -85,6 +86,11 @@ test("the Inbox lists a webhook message held for a persistent agent, and approvi
   await page.keyboard.press("Escape")
   await expect(review).not.toBeVisible()
   await expect(held).toHaveCount(0)
+
+  await sheet.getByTestId("inbox-filter-commissions").click()
+  await expect(sheet.getByText(NO_COMMISSIONS)).toBeVisible()
+  await expect(sheet.getByTestId("inbox-error")).toHaveCount(0)
+  await sheet.getByTestId("inbox-filter-everything").click()
 
   await page.keyboard.press("Escape")
   await expect(sheet).not.toBeVisible()

@@ -3790,7 +3790,9 @@ impl SessionState {
         if let Some(blocker) = self.approval_blocker() {
             return Some(blocker);
         }
-        if approved_epoch == Some(self.epoch) {
+        if approved_epoch == Some(self.epoch)
+            || delivery.commission.as_ref().is_some_and(|tag| tag.approved)
+        {
             return None;
         }
         policy_hold(

@@ -1149,7 +1149,7 @@ mod tests {
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
-    use crate::peers::commission::{CommissionAnswer, CommissionOp};
+    use crate::peers::commission::{CommissionAnswer, CommissionOp, CommissionTag};
 
     use super::{
         HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
@@ -1365,8 +1365,18 @@ mod tests {
 
     #[test_case(|delivery| MailFrame::Send { id: 8, target: HOST.into(), delivery }; "send")]
     #[test_case(|delivery| MailFrame::Deliver { id: 9, delivery, queued_until_ms: None, settlement: None }; "deliver")]
-    fn a_delivery_keeps_its_cause_and_chain_on_the_wire(frame: fn(Box<Delivery>) -> MailFrame) {
-        let sent = chained();
+    fn a_delivery_keeps_its_cause_chain_and_commission_on_the_wire(
+        frame: fn(Box<Delivery>) -> MailFrame,
+    ) {
+        let sent = Delivery {
+            commission: Some(CommissionTag {
+                id: CommissionId::generate(),
+                deadline_ms: Some(ISSUED_MS),
+                outcome: None,
+                approved: true,
+            }),
+            ..chained()
+        };
         let bytes = encode(&frame(Box::new(sent.clone()))).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes)))
             .unwrap()
@@ -1374,7 +1384,10 @@ mod tests {
         let (MailFrame::Send { delivery, .. } | MailFrame::Deliver { delivery, .. }) = read else {
             panic!("expected a delivery, got {read:?}");
         };
-        assert_eq!((delivery.cause, delivery.chain), (sent.cause, sent.chain));
+        assert_eq!(
+            (delivery.cause, delivery.chain, delivery.commission),
+            (sent.cause, sent.chain, sent.commission)
+        );
     }
 
     #[test]

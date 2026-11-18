@@ -28,9 +28,11 @@ use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
-use caudra_storage::id::{AgentId, MailTokenId};
+use caudra_storage::id::{AgentId, CommissionId, MailTokenId};
 use caudra_storage::mail_ingress::TokenPolicy;
-use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
+use caudra_storage::messages::{
+    MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState,
+};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::version::UpdateChannel;
@@ -57,6 +59,9 @@ const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127
 const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 const INVALID_TOKEN_ID: &str = "an ingress token id looks like mtk_01m74j70wseejvse8rx38arjz7";
 const INVALID_AGENT_ID: &str = "an agent id looks like agt_01m74j70wseejvse8rx38arjz7";
+const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wseejvse8rx38arjz7";
+const DEFAULT_COMMISSION_LIMIT: u32 = 20;
+const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -837,6 +842,11 @@ pub enum Command {
         #[command(subcommand)]
         action: AgentAction,
     },
+    /// List, approve, reject, and cancel the commissions agents on this machine's hub request of each other
+    Commissions {
+        #[command(subcommand)]
+        action: CommissionAction,
+    },
 }
 
 impl Command {
@@ -1081,6 +1091,82 @@ pub enum CeilingArg {
     Ask,
     Auto,
     Yolo,
+}
+
+#[derive(Subcommand)]
+pub enum CommissionAction {
+    /// List commissions, newest request first
+    List {
+        /// Only commissions in this state
+        #[arg(long, value_name = "STATE", value_enum)]
+        state: Option<CommissionStateArg>,
+        /// Only requests that wait for your approval
+        #[arg(long)]
+        awaiting_approval: bool,
+        /// Only commissions this agent requested or is assigned, by id or messaging name
+        #[arg(long, value_name = "AGENT", value_parser = parse_agent_name)]
+        agent: Option<String>,
+        /// How many commissions to print
+        #[arg(
+            short = 'n',
+            long,
+            value_name = "COUNT",
+            default_value_t = DEFAULT_COMMISSION_LIMIT,
+            value_parser = value_parser!(u32).range(1..=MAX_COMMISSION_LIMIT)
+        )]
+        limit: u32,
+        /// One JSON object per commission
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one commission and the text of its request
+    Show(CommissionTarget),
+    /// Approve a request that waits for your approval, which mails it to its assignee; the assignee still accepts it
+    Approve(CommissionTarget),
+    /// Reject a request that waits for your approval, which declines it and tells its requester why
+    Reject {
+        #[command(flatten)]
+        target: CommissionTarget,
+        /// Why, which the requester reads
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
+    /// Cancel an unfinished commission, which stops the assignee's work on it and tells its requester why
+    Cancel {
+        #[command(flatten)]
+        target: CommissionTarget,
+        /// Why, which the requester reads
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
+}
+
+#[derive(Args)]
+pub struct CommissionTarget {
+    /// The commission's id
+    #[arg(value_name = "COMMISSION_ID", value_parser = parse_commission_id)]
+    pub commission: CommissionId,
+    /// The revision you decide on; the current one by default
+    #[arg(long, value_name = "N")]
+    pub revision: Option<u32>,
+    /// Print the commission as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CommissionStateArg {
+    Requested,
+    Accepted,
+    InProgress,
+    Completed,
+    Failed,
+    Declined,
+    Cancelled,
+}
+
+fn parse_commission_id(value: &str) -> Result<CommissionId, String> {
+    value.parse().map_err(|_| INVALID_COMMISSION_ID.to_owned())
 }
 
 fn parse_bare_handle(value: &str) -> Result<String, String> {

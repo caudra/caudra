@@ -6,6 +6,7 @@ import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 export const INBOX_PATH = "/api/inbox"
 export const INBOX_EVENTS_PATH = "/api/inbox/events"
 export const INBOX_EVENT = "inbox"
+export const COMMISSIONS_PATH = "/api/commissions"
 /** What a hub with messaging off answers, and what a hub without an inbox does. */
 const MESSAGING_OFF_STATUSES = [404, 503]
 const MAIL_UNAVAILABLE = "mail_unavailable"
@@ -13,6 +14,11 @@ export const ITEM_NOT_FOUND = "inbox_item_not_found"
 export const STALE_REVIEW = "stale_review"
 const HOLDER_UNREACHABLE = "holder_unreachable"
 const DECISION_REFUSED = "decision_refused"
+const COMMISSION_NOT_FOUND = "commission_not_found"
+export const REVISION_CONFLICT = "revision_conflict"
+const WRONG_STATE = "wrong_state"
+const REASON_REQUIRED = "reason_required"
+export const CHANGED_TEXT = "The commission changed since you read it. Look at it again before you decide."
 export const STALE_TEXT = "The message changed since you opened it. Review it again."
 export const GONE_TEXT = "The message is no longer held. Someone may have decided it already."
 export const UNREACHABLE_TEXT = "The machine holding the message is not linked to the hub. Try again once it is."
@@ -22,6 +28,10 @@ const REASONS: Record<string, string> = {
   [HOLDER_UNREACHABLE]: UNREACHABLE_TEXT,
   [DECISION_REFUSED]: "The recipient's inbound policy refused the decision.",
   [MAIL_UNAVAILABLE]: "Messaging is off on the hub, or the hub could not read its queue.",
+  [COMMISSION_NOT_FOUND]: "The hub no longer has this commission.",
+  [REVISION_CONFLICT]: CHANGED_TEXT,
+  [WRONG_STATE]: "The commission moved on, so this no longer applies to it.",
+  [REASON_REQUIRED]: "Give a reason.",
 }
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
@@ -40,6 +50,31 @@ const senderSchema = z.object({
   text: z.string(),
 })
 
+export const commissionStateSchema = z.enum(["requested", "accepted", "in_progress", "completed", "failed", "declined", "cancelled"])
+
+const commissionSchema = z.object({
+  id: z.string(),
+  requester: z.string(),
+  assignee: z.string(),
+  state: commissionStateSchema,
+  approval: z.enum(["none", "pending", "approved", "rejected"]),
+  deadline_ms: millis.nullable(),
+  result: z.string().nullable(),
+  reason: z.string().nullable(),
+  progress: z.string().nullable(),
+  revision: z.number().int().positive(),
+  created_ms: millis,
+  updated_ms: millis,
+  text: z.string().nullable(),
+  requester_alias: z.string().nullable(),
+  assignee_alias: z.string().nullable(),
+})
+
+const commissionListSchema = z.object({
+  items: z.array(commissionSchema),
+  next: z.string().nullable(),
+})
+
 const itemSchema = z.object({
   kind: itemKindSchema,
   row: z.number().int().nullable(),
@@ -54,6 +89,7 @@ const itemSchema = z.object({
   session: z.string().nullable(),
   node: z.string().nullable(),
   block: z.enum(["permission", "question", "auth"]).nullable(),
+  commission: commissionSchema.nullable(),
 })
 
 const listSchema = z.object({
@@ -83,6 +119,11 @@ export type InboxPage = z.infer<typeof listSchema>
 export type HeldReview = z.infer<typeof reviewSchema>
 export type Decision = "approve" | "reject"
 export type Decided = z.infer<typeof decidedSchema>["result"]
+export type CommissionState = z.infer<typeof commissionStateSchema>
+export type CommissionView = z.infer<typeof commissionSchema>
+export type CommissionPage = z.infer<typeof commissionListSchema>
+/** What the owner does with a commission; a rejection and a cancel say why. */
+export type CommissionAction = "approve" | "reject" | "cancel"
 
 /** The hub routes no mail, so it has no inbox. */
 export class MessagingOff extends Error {}
@@ -101,10 +142,16 @@ export interface InboxApi {
   list: (before?: number) => Promise<InboxPage>
   review: (row: number) => Promise<HeldReview>
   decide: (row: number, review: Pick<HeldReview, "token" | "revision">, decision: Decision) => Promise<Decided>
+  commissions: (before?: string) => Promise<CommissionPage>
+  decideCommission: (commission: Pick<CommissionView, "id" | "revision">, action: CommissionAction, reason?: string) => Promise<CommissionView>
 }
 
 export function itemPath(row: number, action: "review" | "decision"): string {
   return `${INBOX_PATH}/${row}/${action}`
+}
+
+export function commissionPath(id: string, action: CommissionAction): string {
+  return `${COMMISSIONS_PATH}/${id}/${action}`
 }
 
 const reasonSchema = z.object({ reason: z.string() })
@@ -142,6 +189,15 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
       const body = JSON.stringify({ decision, token: review.token, revision: review.revision })
       const response = await send(itemPath(row, "decision"), { method: "POST", headers: { "Content-Type": "application/json" }, body })
       return decidedSchema.parse(await response.json()).result
+    },
+    commissions: async (before) => {
+      const query = before === undefined ? "" : `?before=${before}`
+      return commissionListSchema.parse(await (await send(`${COMMISSIONS_PATH}${query}`, undefined, true)).json())
+    },
+    decideCommission: async (commission, action, reason) => {
+      const body = JSON.stringify({ revision: commission.revision, ...(reason === undefined ? {} : { reason }) })
+      const response = await send(commissionPath(commission.id, action), { method: "POST", headers: { "Content-Type": "application/json" }, body })
+      return commissionSchema.parse(await response.json())
     },
   }
 }

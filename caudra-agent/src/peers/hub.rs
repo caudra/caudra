@@ -58,6 +58,7 @@ use super::{
     wall_ms,
 };
 pub use budget::{Budgets, usd_micros};
+pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, OwnerRefusal};
 pub use inbox::{HubReview, InboxRefusal};
 pub use wake::{
     AdmissionRefusal, AdmissionRequest, Stage, WakeAdmission, WakeHost, WakeRequest, WakeSender,
@@ -229,6 +230,9 @@ pub trait MailStore: Send + 'static {
     /// Every persistent agent that is not retired and holds a live alias,
     /// with what its current definition subscribes it to.
     fn subscribers(&mut self) -> Result<Vec<Subscriber>, String>;
+    /// Told after the hub's history changed a commission, which the owner's
+    /// inbox may list.
+    fn commissions_changed(&self) {}
 }
 
 /// A persistent agent whose topic and broadcast mail the hub queues for it.

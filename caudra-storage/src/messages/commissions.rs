@@ -47,11 +47,13 @@ CREATE TABLE commissions (
     progress        TEXT,
     revision        INTEGER NOT NULL CHECK (revision >= 1),
     mail_row        INTEGER,
+    held_mail       TEXT,
     work_id         INTEGER REFERENCES group_work(id) ON DELETE SET NULL,
     created_ms      INTEGER NOT NULL,
     updated_ms      INTEGER NOT NULL,
     UNIQUE (requester_id, idempotency_key),
-    CHECK ((chain_id IS NULL) = (hop IS NULL))
+    CHECK ((chain_id IS NULL) = (hop IS NULL)),
+    CHECK (held_mail IS NULL OR approval = 'pending')
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX commissions_assignee ON commissions(assignee_id, state);
 CREATE INDEX commissions_work ON commissions(work_id) WHERE work_id IS NOT NULL;
@@ -75,6 +77,8 @@ pub const MAX_FINISHED_COMMISSIONS: usize = 10_000;
 pub const COMMISSION_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Commissions one [`Commissions::expire`] call fails, oldest deadline first.
 pub const MAX_EXPIRED_PER_SWEEP: usize = 256;
+/// The most commissions one [`Commissions::list`] page holds.
+pub const MAX_COMMISSION_PAGE: usize = 200;
 /// The mail event every commission change appends.
 pub const COMMISSION_EVENT: &str = "commission";
 /// Why a commission past its deadline failed.
@@ -87,7 +91,11 @@ const COMMISSION_COLUMNS: &str = "c.commission_id, c.requester_id, c.requester_r
      c.assignee_id, c.idempotency_key, c.state, c.approval, c.deadline_ms, c.chain_id, c.hop, \
      c.result, c.evidence, c.reason, c.progress, c.revision, c.mail_row, w.name, c.created_ms, \
      c.updated_ms";
+/// How many columns [`COMMISSION_COLUMNS`] selects.
+const COMMISSION_FIELDS: usize = 19;
 const COMMISSION_FROM: &str = "FROM commissions c LEFT JOIN group_work w ON w.id = c.work_id";
+const LISTED_FROM: &str = "FROM commissions c LEFT JOIN group_work w ON w.id = c.work_id \
+     LEFT JOIN messages m ON m.seq = w.seq";
 const STATE_FIELD: &str = "commissions.state";
 const APPROVAL_FIELD: &str = "commissions.approval";
 const EVIDENCE_FIELD: &str = "commissions.evidence";
@@ -211,7 +219,9 @@ pub struct NewCommission {
     /// The request as history records it, a direct message to the assignee.
     pub request: NewMessage,
     pub deadline_ms: Option<u64>,
-    pub needs_approval: bool,
+    /// The request mail, serialized, when the owner must approve the
+    /// request before it goes out. The hub keeps it until then.
+    pub held_mail: Option<String>,
     pub chain: Option<ChainStamp>,
     pub mail_row: Option<i64>,
 }
@@ -221,6 +231,44 @@ pub enum Requested {
     Created(Commission),
     /// The requester sent the same request under the same key before.
     Replayed(Commission),
+}
+
+/// A commission the owner approved, and the request mail its approval
+/// releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approved {
+    pub commission: Commission,
+    pub mail: Option<String>,
+}
+
+/// Which commissions [`Commissions::list`] answers. Every filter left
+/// `None` matches all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommissionQuery {
+    pub state: Option<CommissionState>,
+    pub approval: Option<Approval>,
+    /// The agent that requested the commission or is assigned it.
+    pub agent: Option<AgentId>,
+    /// The `next` of the page before.
+    pub before: Option<CommissionId>,
+    /// Clamped to `1..=MAX_COMMISSION_PAGE`.
+    pub limit: usize,
+}
+
+/// A listed commission with the text of its request, until message
+/// retention drops it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedCommission {
+    #[serde(flatten)]
+    pub commission: Commission,
+    pub text: Option<String>,
+}
+
+/// Newest first. `next` continues after the last commission when more follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommissionPage {
+    pub commissions: Vec<ListedCommission>,
+    pub next: Option<CommissionId>,
 }
 
 /// A commission the assignee claimed, and the token its lease needs.
@@ -271,6 +319,53 @@ impl Commissions<'_> {
             commissions.push(row??);
         }
         Ok(commissions)
+    }
+
+    /// `id` with the text of its request.
+    pub fn listed(&self, id: &CommissionId) -> Result<Option<ListedCommission>, CommissionError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                &format!(
+                    "SELECT {COMMISSION_COLUMNS}, m.text {LISTED_FROM} WHERE c.commission_id = ?1"
+                ),
+                [id.to_string()],
+                |row| Ok(listed_row(row)),
+            )
+            .optional()?
+            .transpose()?)
+    }
+
+    /// The commissions `query` matches, most recently requested first.
+    pub fn list(&self, query: &CommissionQuery) -> Result<CommissionPage, CommissionError> {
+        let limit = query.limit.clamp(1, MAX_COMMISSION_PAGE);
+        let mut statement = self.database.connection().prepare(&format!(
+            "SELECT {COMMISSION_COLUMNS}, m.text {LISTED_FROM}
+             WHERE (?1 IS NULL OR c.state = ?1) AND (?2 IS NULL OR c.approval = ?2)
+                 AND (?3 IS NULL OR c.requester_id = ?3 OR c.assignee_id = ?3)
+                 AND (?4 IS NULL OR c.commission_id < ?4)
+             ORDER BY c.commission_id DESC LIMIT ?5"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                query.state.map(CommissionState::as_str),
+                query.approval.map(Approval::as_str),
+                query.agent.map(|agent| agent.to_string()),
+                query.before.map(|id| id.to_string()),
+                i64::try_from(limit + 1).unwrap_or(i64::MAX),
+            ],
+            |row| Ok(listed_row(row)),
+        )?;
+        let mut commissions = Vec::new();
+        for row in rows {
+            commissions.push(row??);
+        }
+        let next = (commissions.len() > limit).then(|| {
+            commissions.truncate(limit);
+            commissions[limit - 1].commission.id
+        });
+        Ok(CommissionPage { commissions, next })
     }
 
     /// The earliest deadline of an unfinished commission.
@@ -374,7 +469,7 @@ impl Commissions<'_> {
             |row| row.get(0),
         )?;
         let id = CommissionId::generate();
-        let approval = if new.needs_approval {
+        let approval = if new.held_mail.is_some() {
             Approval::Pending
         } else {
             Approval::None
@@ -382,9 +477,9 @@ impl Commissions<'_> {
         transaction.execute(
             "INSERT INTO commissions (commission_id, requester_id, requester_route, assignee_id,
                 idempotency_key, digest, state, approval, deadline_ms, chain_id, hop, evidence,
-                revision, mail_row, work_id, created_ms, updated_ms)
+                revision, mail_row, work_id, created_ms, updated_ms, held_mail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'requested', ?7, ?8, ?9, ?10, '[]', 1, ?11, ?12,
-                ?13, ?13)",
+                ?13, ?13, ?14)",
             params![
                 id.to_string(),
                 new.requester.to_string(),
@@ -399,6 +494,7 @@ impl Commissions<'_> {
                 new.mail_row,
                 work,
                 now,
+                new.held_mail,
             ],
         )?;
         let commission = commission_on(&transaction, &id)?.ok_or(CommissionError::Unknown(id))?;
@@ -407,18 +503,27 @@ impl Commissions<'_> {
         Ok(Requested::Created(commission))
     }
 
-    /// The owner's approval of a request that needs it.
+    /// The owner's approval of a request that needs it, which hands back
+    /// the request mail it held.
     pub fn approve(
         &mut self,
         id: &CommissionId,
         expected: u32,
         now_ms: u64,
-    ) -> Result<Commission, CommissionError> {
-        self.transition(id, Some(expected), now_ms, |_, commission, _| {
-            pending_approval(commission, "approved")?;
-            commission.approval = Approval::Approved;
-            Ok(())
-        })
+    ) -> Result<Approved, CommissionError> {
+        let mut mail = None;
+        let commission =
+            self.transition(id, Some(expected), now_ms, |transaction, commission, _| {
+                pending_approval(commission, "approved")?;
+                mail = transaction.query_row(
+                    "SELECT held_mail FROM commissions WHERE commission_id = ?1",
+                    [commission.id.to_string()],
+                    |row| row.get(0),
+                )?;
+                commission.approval = Approval::Approved;
+                Ok(())
+            })?;
+        Ok(Approved { commission, mail })
     }
 
     /// The owner's refusal of a request that needs approval, which declines it.
@@ -808,7 +913,7 @@ fn request_digest(new: &NewCommission) -> Vec<u8> {
         bytes[1..].copy_from_slice(&deadline.to_be_bytes());
         bytes
     }));
-    hasher.update([u8::from(new.needs_approval)]);
+    hasher.update([u8::from(new.held_mail.is_some())]);
     hasher.finalize().to_vec()
 }
 
@@ -939,6 +1044,8 @@ fn end_item(
 }
 
 /// Writes `commission` back under the next revision and appends its event.
+/// Mail held for an approval goes once the commission no longer awaits one,
+/// approved or finished.
 fn store(
     connection: &Connection,
     commission: &mut Commission,
@@ -948,7 +1055,8 @@ fn store(
     commission.updated_ms = now_ms;
     connection.execute(
         "UPDATE commissions SET state = ?2, approval = ?3, result = ?4, evidence = ?5,
-            reason = ?6, progress = ?7, revision = ?8, updated_ms = ?9
+            reason = ?6, progress = ?7, revision = ?8, updated_ms = ?9,
+            held_mail = CASE WHEN ?2 = 'requested' AND ?3 = 'pending' THEN held_mail END
          WHERE commission_id = ?1",
         params![
             commission.id.to_string(),
@@ -1007,6 +1115,13 @@ fn parse_id(id: &str) -> Result<CommissionId, SessionError> {
         })
 }
 
+fn listed_row(row: &Row<'_>) -> Result<ListedCommission, SessionError> {
+    Ok(ListedCommission {
+        commission: commission_row(row)?,
+        text: row.get(COMMISSION_FIELDS)?,
+    })
+}
+
 fn commission_row(row: &Row<'_>) -> Result<Commission, SessionError> {
     let time = |column| from_i64(row.get(column)?, TIME_FIELD);
     Ok(Commission {
@@ -1040,7 +1155,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        COMMISSION_EVENT, CommissionError, CommissionState, Commissions, NewCommission, Requested,
+        Approval, COMMISSION_EVENT, CommissionError, CommissionQuery, CommissionState, Commissions,
+        NewCommission, Requested,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
@@ -1064,6 +1180,8 @@ mod tests {
     const UNHELD_TOKEN: &str = "never-issued";
     const RETENTION_DAYS: u64 = 30;
     const MAX_MESSAGES: u64 = 1_000;
+    const HELD_MAIL: &str = "{\"text\":\"Review the change\"}";
+    const PAGE: usize = 2;
 
     #[derive(Debug, Clone, Copy)]
     enum Stage {
@@ -1127,13 +1245,17 @@ mod tests {
         }
 
         fn new_commission(&self, text: &str, needs_approval: bool) -> NewCommission {
+            self.new_keyed(KEY, text, needs_approval)
+        }
+
+        fn new_keyed(&self, key: &str, text: &str, needs_approval: bool) -> NewCommission {
             NewCommission {
                 requester: self.requester,
                 requester_route: ROUTE.into(),
                 assignee: self.assignee,
-                key: KEY.into(),
+                key: key.into(),
                 request: NewMessage {
-                    message_id: KEY.into(),
+                    message_id: key.into(),
                     audience: MessageAudience::Direct,
                     sender: MessageSender {
                         route: ROUTE.into(),
@@ -1155,7 +1277,7 @@ mod tests {
                     created_ms: NOW_MS,
                 },
                 deadline_ms: None,
-                needs_approval,
+                held_mail: needs_approval.then(|| HELD_MAIL.into()),
                 chain: None,
                 mail_row: None,
             }
@@ -1216,6 +1338,18 @@ mod tests {
             (self.current(&id), token)
         }
 
+        fn held_mail(&mut self, id: &CommissionId) -> Option<String> {
+            self.commissions()
+                .database
+                .connection()
+                .query_row(
+                    "SELECT held_mail FROM commissions WHERE commission_id = ?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
         fn current(&mut self, id: &CommissionId) -> Commission {
             self.commissions().commission(id).unwrap().unwrap()
         }
@@ -1230,7 +1364,9 @@ mod tests {
         ) -> Result<Commission, CommissionError> {
             let (id, mut store) = (commission.id, self.commissions());
             match action {
-                Action::Approve => store.approve(&id, revision, NOW_MS),
+                Action::Approve => store
+                    .approve(&id, revision, NOW_MS)
+                    .map(|approved| approved.commission),
                 Action::Reject => store.reject(&id, revision, REASON, NOW_MS),
                 Action::Accept => store.accept(&id, &caller, revision, NOW_MS),
                 Action::Decline => store.decline(&id, &caller, revision, REASON, NOW_MS),
@@ -1551,5 +1687,98 @@ mod tests {
         );
         fixture.commissions().expire(LAPSED_MS).unwrap();
         assert_eq!(fixture.commissions().next_deadline().unwrap(), None);
+    }
+
+    #[test_case(Action::Approve, Some(HELD_MAIL); "approve_hands_it_back")]
+    #[test_case(Action::Reject, None; "reject_drops_it")]
+    #[test_case(Action::Cancel, None; "cancel_drops_it")]
+    fn mail_held_for_an_approval_leaves_with_it(action: Action, handed: Option<&str>) {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(Stage::AwaitingApproval);
+        assert_eq!(
+            fixture.held_mail(&commission.id).as_deref(),
+            Some(HELD_MAIL)
+        );
+        let assignee = fixture.assignee;
+
+        let released = match action {
+            Action::Approve => {
+                fixture
+                    .commissions()
+                    .approve(&commission.id, commission.revision, NOW_MS)
+                    .unwrap()
+                    .mail
+            }
+            _ => {
+                fixture
+                    .act(action, &commission, &token, commission.revision, assignee)
+                    .unwrap();
+                None
+            }
+        };
+
+        assert_eq!(released.as_deref(), handed);
+        assert_eq!(fixture.held_mail(&commission.id), None);
+    }
+
+    #[test]
+    fn a_list_filters_and_pages_newest_first() {
+        let mut fixture = Fixture::new();
+        let keys = ["first", "second", "third"];
+        let mut ids = Vec::new();
+        for (index, key) in keys.into_iter().enumerate() {
+            let new = fixture.new_keyed(key, TEXT, index == 1);
+            let Requested::Created(created) = fixture.commissions().request(&new, NOW_MS).unwrap()
+            else {
+                panic!("a fresh key replayed");
+            };
+            ids.push(created.id);
+        }
+        let ids_of = |page: &super::CommissionPage| {
+            page.commissions
+                .iter()
+                .map(|listed| listed.commission.id)
+                .collect::<Vec<_>>()
+        };
+
+        let first = fixture
+            .commissions()
+            .list(&CommissionQuery {
+                limit: PAGE,
+                ..CommissionQuery::default()
+            })
+            .unwrap();
+        let rest = fixture
+            .commissions()
+            .list(&CommissionQuery {
+                limit: PAGE,
+                before: first.next,
+                ..CommissionQuery::default()
+            })
+            .unwrap();
+        let awaiting = fixture
+            .commissions()
+            .list(&CommissionQuery {
+                state: Some(CommissionState::Requested),
+                approval: Some(Approval::Pending),
+                limit: PAGE,
+                ..CommissionQuery::default()
+            })
+            .unwrap();
+        let strangers = fixture
+            .commissions()
+            .list(&CommissionQuery {
+                agent: Some(AgentId::generate()),
+                limit: PAGE,
+                ..CommissionQuery::default()
+            })
+            .unwrap();
+
+        assert_eq!(ids_of(&first), [ids[2], ids[1]]);
+        assert_eq!(first.next, Some(ids[1]));
+        assert_eq!((ids_of(&rest), rest.next), (vec![ids[0]], None));
+        assert_eq!(ids_of(&awaiting), [ids[1]]);
+        assert_eq!(awaiting.commissions[0].text.as_deref(), Some(TEXT));
+        assert!(strangers.commissions.is_empty());
     }
 }

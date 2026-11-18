@@ -32,6 +32,7 @@ use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, request_host, require_cli,
     require_credential, require_known_host, require_same_origin,
 };
+use crate::commissions;
 use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
@@ -164,6 +165,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(mail_tokens::routes())
         .merge(agents::routes())
         .merge(inbox::routes())
+        .merge(commissions::routes())
         .merge(push::routes())
         .merge(addresses::routes())
         .merge(command_line)

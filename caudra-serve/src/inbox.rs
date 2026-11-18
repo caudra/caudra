@@ -1,6 +1,7 @@
 //! `/api/inbox`: what waits on the hub's owner. Held messages, mail the hub
 //! could not deliver yet with why, mail it gave up on, and the persistent
-//! agents whose conversation waits for an approval. The hub never decides a
+//! agents whose conversation waits for an approval, and the commissions
+//! whose request waits for the owner's approval. The hub never decides a
 //! held message: its review and the owner's decision go to the node holding
 //! it, whose inbound policy stays the authority. `/api/inbox/events` tells
 //! each time the list may have changed. Refusals answer `{"reason"}` as the
@@ -23,6 +24,9 @@ use caudra_agent::peers::hub::InboxRefusal;
 use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail::{InboxCursor, InboxEntry, InboxKind, InboxQuery};
+use caudra_storage::messages::{
+    Approval, CommissionQuery, CommissionState, ListedCommission, MAX_COMMISSION_PAGE,
+};
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
@@ -31,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{Principal, unauthorized};
+use crate::commissions::{CommissionView, view};
 use crate::lifetime::Lifetime;
 use crate::link::LinkHub;
 use crate::mail_ingress::{MailError, MailIngress, service};
@@ -70,7 +75,7 @@ pub enum ItemKind {
     DeadLettered,
     /// A persistent agent's conversation waits for the owner.
     Approval,
-    /// Reserved for commissions, which no hub lists yet.
+    /// A commission whose request waits for the owner's approval.
     Commission,
 }
 
@@ -128,9 +133,12 @@ pub struct InboxItem {
     pub session: Option<SessionId>,
     pub node: Option<String>,
     pub block: Option<BlockKind>,
+    /// The commission that waits, which its own endpoints decide.
+    pub commission: Option<Box<CommissionView>>,
 }
 
-/// Approvals first, then the mail newest first. `next` continues the mail.
+/// Approvals first, then commissions newest first, then the mail newest
+/// first. `next` continues the mail.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct InboxList {
@@ -181,15 +189,28 @@ async fn list(
     let kinds = kinds(query.kinds.as_deref())?;
     let stored: Vec<InboxKind> = kinds.iter().filter_map(|kind| kind.stored()).collect();
     let approvals = query.before.is_none() && kinds.contains(&ItemKind::Approval);
+    let awaiting = if query.before.is_none() && kinds.contains(&ItemKind::Commission) {
+        let awaiting = CommissionQuery {
+            state: Some(CommissionState::Requested),
+            approval: Some(Approval::Pending),
+            limit: MAX_COMMISSION_PAGE,
+            ..CommissionQuery::default()
+        };
+        let page = mail.router.commissions(awaiting).await;
+        page.map_err(MailError::internal)?.commissions
+    } else {
+        Vec::new()
+    };
     let query = (!stored.is_empty()).then(|| InboxQuery {
         kinds: stored,
         agent: None,
         before: query.before.map(InboxCursor),
         limit: query.limit.unwrap_or(DEFAULT_PAGE),
     });
-    let listed = tokio::task::spawn_blocking(move || listed(&mail, &links, query, approvals))
-        .await
-        .map_err(MailError::internal)??;
+    let listed =
+        tokio::task::spawn_blocking(move || listed(&mail, &links, query, approvals, awaiting))
+            .await
+            .map_err(MailError::internal)??;
     Ok(Json(listed))
 }
 
@@ -198,17 +219,34 @@ fn listed(
     links: &LinkHub,
     query: Option<InboxQuery>,
     approvals: bool,
+    awaiting: Vec<ListedCommission>,
 ) -> Result<InboxList, MailError> {
     let registry = AgentRegistry::open(&mail.state).map_err(MailError::internal)?;
-    let mut aliases = Aliases {
-        registry: &registry,
-        known: HashMap::new(),
-    };
+    let mut aliases = Aliases::new(&registry);
     let mut items = if approvals {
         waiting(&mut aliases, links).map_err(MailError::internal)?
     } else {
         Vec::new()
     };
+    for listed in awaiting {
+        let commission = view(listed, &mut aliases).map_err(MailError::internal)?;
+        items.push(InboxItem {
+            kind: ItemKind::Commission,
+            row: None,
+            agent: commission.commission.assignee,
+            alias: commission.assignee_alias.clone(),
+            sender: None,
+            reason: None,
+            created_ms: commission.commission.created_ms,
+            expires_ms: commission.commission.deadline_ms,
+            finished_ms: None,
+            attempts: 0,
+            session: None,
+            node: None,
+            block: None,
+            commission: Some(Box::new(commission)),
+        });
+    }
     let mut next = None;
     if let Some(query) = query {
         let page = mail.router.inbox(&query).map_err(MailError::internal)?;
@@ -226,13 +264,20 @@ fn listed(
 }
 
 /// The live alias of each agent, read once per list.
-struct Aliases<'a> {
+pub(crate) struct Aliases<'a> {
     registry: &'a AgentRegistry,
     known: HashMap<AgentId, Option<String>>,
 }
 
-impl Aliases<'_> {
-    fn of(&mut self, agent: AgentId) -> Result<Option<String>, AgentError> {
+impl<'a> Aliases<'a> {
+    pub(crate) fn new(registry: &'a AgentRegistry) -> Self {
+        Self {
+            registry,
+            known: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn of(&mut self, agent: AgentId) -> Result<Option<String>, AgentError> {
         if let Some(alias) = self.known.get(&agent) {
             return Ok(alias.clone());
         }
@@ -268,6 +313,7 @@ fn waiting(aliases: &mut Aliases, links: &LinkHub) -> Result<Vec<InboxItem>, Age
             session: Some(conversation.session),
             node: Some(agent.node),
             block,
+            commission: None,
         });
     }
     Ok(items)
@@ -295,6 +341,7 @@ fn mailed(entry: InboxEntry, hub: &str, aliases: &mut Aliases) -> Result<InboxIt
         session: None,
         node: None,
         block: None,
+        commission: None,
     })
 }
 
@@ -302,6 +349,7 @@ fn kinds(names: Option<&str>) -> Result<Vec<ItemKind>, MailError> {
     let Some(names) = names else {
         return Ok(vec![
             ItemKind::Approval,
+            ItemKind::Commission,
             ItemKind::Held,
             ItemKind::QueueProblem,
             ItemKind::Expired,

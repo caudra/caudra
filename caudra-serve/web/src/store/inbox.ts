@@ -1,11 +1,23 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { inboxApi, MessagingOff, readInboxEvents, type Decided, type Decision, type HeldReview, type InboxItem } from "@/inbox/api"
+import {
+  inboxApi,
+  MessagingOff,
+  readInboxEvents,
+  type CommissionAction,
+  type CommissionView,
+  type Decided,
+  type Decision,
+  type HeldReview,
+  type InboxItem,
+} from "@/inbox/api"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 /** The hub's inbox as far as the page read it, or `off` while the hub routes no mail. */
 export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null } | { kind: "off" }
+/** The hub's commissions as far as the page read them, newest request first. */
+export type CommissionListing = { items: CommissionView[]; next: string | null }
 
 export interface InboxState {
   /** Once listed. */
@@ -21,6 +33,14 @@ export interface InboxState {
   /** Hands the owner's decision to the machine holding the message, under
    * the review it answers. Throws what the hub said. */
   decideHeld: (row: number, review: HeldReview, decision: Decision) => Promise<Decided>
+  /** Once read: the inbox lists only the commissions awaiting approval. */
+  commissionListing: CommissionListing | null
+  /** Reads the first page of commissions again. */
+  refreshCommissions: () => Promise<void>
+  moreCommissions: () => Promise<void>
+  /** The owner's `action` on `commission` at the revision the page read,
+   * then both lists again. Throws what the hub said. */
+  decideCommission: (commission: CommissionView, action: CommissionAction, reason?: string) => Promise<CommissionView>
   /** Reads the inbox again each time the hub says it may have changed, until
    * the returned function stops it. */
   followInbox: () => () => void
@@ -30,6 +50,7 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
   return (set, get) => {
     const api = inboxApi(fetch, storage)
     let listing = 0
+    let commissionsRead = 0
     let reading: Promise<void> | null = null
     let again = false
 
@@ -45,13 +66,28 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       }
     }
 
+    async function refreshCommissions() {
+      const attempt = ++commissionsRead
+      try {
+        const page = await api.commissions()
+        if (attempt === commissionsRead) set({ commissionListing: { items: page.items, next: page.next }, inboxError: null })
+      } catch (error) {
+        if (attempt === commissionsRead && !(error instanceof MessagingOff)) set({ inboxError: failureText(error, get().refresh) })
+      }
+    }
+
+    /** The inbox, and the commissions once read. */
+    async function readAgain() {
+      await Promise.all([refreshInbox(), get().commissionListing === null ? undefined : refreshCommissions()])
+    }
+
     /** One read at a time, and one more after it when the hub told of a change meanwhile. */
     function changed() {
       if (reading !== null) {
         again = true
         return
       }
-      reading = refreshInbox().finally(() => {
+      reading = readAgain().finally(() => {
         reading = null
         if (again) {
           again = false
@@ -73,6 +109,26 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
           if (attempt === listing) set({ inboxListing: { kind: "listed", items: [...current.items, ...page.items], next: page.next }, inboxError: null })
         } catch (error) {
           if (attempt === listing) set({ inboxError: failureText(error, get().refresh) })
+        }
+      },
+      commissionListing: null,
+      refreshCommissions,
+      moreCommissions: async () => {
+        const current = get().commissionListing
+        if (current === null || current.next === null) return
+        const attempt = commissionsRead
+        try {
+          const page = await api.commissions(current.next)
+          if (attempt === commissionsRead) set({ commissionListing: { items: [...current.items, ...page.items], next: page.next }, inboxError: null })
+        } catch (error) {
+          if (attempt === commissionsRead) set({ inboxError: failureText(error, get().refresh) })
+        }
+      },
+      decideCommission: async (commission, action, reason) => {
+        try {
+          return await api.decideCommission(commission, action, reason)
+        } finally {
+          changed()
         }
       },
       reviewHeld: (row) => api.review(row),

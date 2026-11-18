@@ -2,8 +2,23 @@ import { afterEach, expect, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { INBOX_PATH, inboxEvents, itemPath, STALE_REVIEW, STALE_TEXT, type HeldReview, type InboxItem, type InboxPage } from "@/inbox/api"
-import { EMPTY_INBOX, InboxList, MESSAGING_OFF } from "@/inbox/inbox-panel"
+import {
+  CHANGED_TEXT,
+  COMMISSIONS_PATH,
+  commissionPath,
+  INBOX_PATH,
+  inboxEvents,
+  itemPath,
+  REVISION_CONFLICT,
+  STALE_REVIEW,
+  STALE_TEXT,
+  type CommissionPage,
+  type CommissionView,
+  type HeldReview,
+  type InboxItem,
+  type InboxPage,
+} from "@/inbox/api"
+import { COMMISSION_DECIDED, EMPTY_INBOX, InboxList, MESSAGING_OFF } from "@/inbox/inbox-panel"
 import { SECTIONS, WEBHOOK_LABEL } from "@/inbox/model"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -18,6 +33,11 @@ const REVISION = "0123456789abcdef"
 const TEXT = "Build 1042 failed"
 const MACHINE = "laptop"
 const ITEM = '[data-testid="inbox-item"]'
+const COMMISSION_ITEM = '[data-testid="commission-item"]'
+const COMMISSION_ID = "com_01m74j70wseejvse8rx38arjz7"
+const COMMISSION_REVISION = 3
+const REQUEST = "Fix the flaky linker step"
+const REJECTION = "Not this week"
 
 const HELD: InboxItem = {
   kind: "held",
@@ -33,7 +53,27 @@ const HELD: InboxItem = {
   session: null,
   node: null,
   block: null,
+  commission: null,
 }
+const COMMISSION: CommissionView = {
+  id: COMMISSION_ID,
+  requester: "agt_planner",
+  assignee: "agt_builder",
+  state: "requested",
+  approval: "pending",
+  deadline_ms: SENT + 60_000,
+  result: null,
+  reason: null,
+  progress: null,
+  revision: COMMISSION_REVISION,
+  created_ms: SENT,
+  updated_ms: SENT,
+  text: REQUEST,
+  requester_alias: "planner",
+  assignee_alias: "builder",
+}
+const AWAITING: InboxItem = { ...HELD, kind: "commission", row: null, agent: COMMISSION.assignee, alias: "builder", sender: null, commission: COMMISSION }
+const RUNNING: CommissionView = { ...COMMISSION, id: "com_01m74j70wseejvse8rx38arjz8", state: "in_progress", approval: "none" }
 const PROBLEM: InboxItem = { ...HELD, kind: "queue_problem", row: ROW + 1, reason: "No process of the agent's node is linked; its mail waits until one is" }
 const APPROVAL: InboxItem = { ...HELD, kind: "approval", row: null, sender: null, session: "ses_1", node: "node-hub", block: "permission" }
 const REVIEW: HeldReview = { revision: REVISION, token: TOKEN, text: TEXT, summary: { sender_name: "nightly-ci", external: true, reason: "Held by the webhook's policy" } }
@@ -50,12 +90,13 @@ type Asked = { method: string; path: string; body?: unknown }
 
 /** A hub whose inbox answers `pages` by cursor, that records each request.
  * `decided` answers each decision, the first taking precedence. */
-function fakeHub(pages: Record<string, InboxPage>, decided: Response[] = []) {
+function fakeHub(pages: Record<string, InboxPage | CommissionPage>, decided: Response[] = []) {
   const asked: Asked[] = []
   const fetch = async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET"
     asked.push({ method, path, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
-    if (path.startsWith(INBOX_PATH) && pages[path] !== undefined) return Response.json(pages[path])
+    if (pages[path] !== undefined) return Response.json(pages[path])
+    if (path.startsWith(COMMISSIONS_PATH) && method === "POST") return decided.shift() ?? Response.json(COMMISSION)
     if (path === itemPath(ROW, "review")) return Response.json(REVIEW)
     if (path === itemPath(ROW, "decision")) return decided.shift() ?? Response.json({ result: "queued" })
     return new Promise<Response>(() => undefined)
@@ -190,4 +231,80 @@ test.each([
   ["event: other\ndata: {}\n\n", 0, ""],
 ])("the event stream %p tells %p changes", (text, count, rest) => {
   expect(inboxEvents(text)).toEqual({ count, rest })
+})
+
+test("a commission awaiting approval shows who asked whom and what, and approving it sends the revision read", async () => {
+  const pages: Record<string, InboxPage> = { [INBOX_PATH]: page([AWAITING, HELD]) }
+  const hub = fakeHub(pages)
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  const card = document.querySelector(COMMISSION_ITEM)!
+  expect(card.querySelector('[data-testid="commission-parties"]')?.textContent).toBe("@planner → @builder")
+  expect(card.textContent).toContain(REQUEST)
+  expect(card.querySelector('[data-testid="commission-deadline"]')).not.toBeNull()
+  pages[INBOX_PATH] = page([HELD])
+
+  await click(card.querySelector('[data-testid="approve-commission"]'))
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(COMMISSION_ID, "approve"), body: { revision: COMMISSION_REVISION } })
+  expect(hub.asked.filter((asked) => asked.path === INBOX_PATH)).toHaveLength(2)
+  expect(document.querySelector(COMMISSION_ITEM)).toBeNull()
+  expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.approve)
+})
+
+test("rejecting a commission asks why and sends the reason", async () => {
+  const hub = fakeHub({ [INBOX_PATH]: page([AWAITING]) })
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  await click(document.querySelector('[data-testid="reject-commission"]'))
+  const reason = byTestId("commission-reason") as HTMLTextAreaElement
+  expect((byTestId("confirm-commission") as HTMLButtonElement).disabled).toBe(true)
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(reason, REJECTION)
+    reason.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await click(byTestId("confirm-commission"))
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(COMMISSION_ID, "reject"), body: { revision: COMMISSION_REVISION, reason: REJECTION } })
+  expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.reject)
+})
+
+test("a decision on a commission that changed meanwhile says so", async () => {
+  const hub = fakeHub({ [INBOX_PATH]: page([AWAITING]) }, [Response.json({ reason: REVISION_CONFLICT }, { status: CONFLICT })])
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  await click(document.querySelector('[data-testid="approve-commission"]'))
+
+  expect(byTestId("commission-said")?.textContent).toBe(CHANGED_TEXT)
+})
+
+test("the commissions filter lists every commission and cancels a running one, reading the list again", async () => {
+  const hub = fakeHub({ [INBOX_PATH]: page([HELD]), [COMMISSIONS_PATH]: { items: [RUNNING], next: null } })
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  await click(byTestId("inbox-filter-commissions"))
+
+  expect(document.querySelector(ITEM)).toBeNull()
+  const card = document.querySelector(COMMISSION_ITEM)!
+  expect(card.getAttribute("data-state")).toBe("in_progress")
+  expect(card.querySelector('[data-testid="approve-commission"]')).toBeNull()
+  expect(store.getState().commissionListing?.items).toEqual([RUNNING])
+  await click(card.querySelector('[data-testid="cancel-commission"]'))
+  const reason = byTestId("commission-reason") as HTMLTextAreaElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(reason, REJECTION)
+    reason.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await click(byTestId("confirm-commission"))
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(RUNNING.id, "cancel"), body: { revision: COMMISSION_REVISION, reason: REJECTION } })
+  expect(hub.asked.filter((asked) => asked.path === COMMISSIONS_PATH)).toHaveLength(2)
+  expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.cancel)
 })

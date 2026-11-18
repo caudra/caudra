@@ -12,10 +12,13 @@ use std::thread;
 use caudra_agent::AgentMode;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::hub::{MailStore, SqliteMailStore};
-use caudra_agent::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, handle_address};
+use caudra_agent::peers::{
+    PeerAgent, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD, handle_address,
+};
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
-use caudra_storage::id::{AgentId, SessionRef};
+use caudra_storage::id::{AgentId, CommissionId, SessionRef};
+use caudra_storage::messages::{Approval, CommissionState};
 use caudra_storage::sessions::{OpenSession, PermissionMode};
 use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -32,6 +35,10 @@ use super::{
 use crate::agents::{
     AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent, RECLAIM_MISMATCH,
     REVISION_CONFLICT, ReclaimAlias,
+};
+use crate::commissions::{
+    APPROVE_PATH, COMMISSIONS_PATH, CommissionList, CommissionView, Decision, REASON_REQUIRED,
+    REJECT_PATH,
 };
 use crate::inbox::{
     DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
@@ -75,6 +82,12 @@ const RETIRE_SUFFIX: &str = "/retire";
 const RECLAIM_SUFFIX: &str = "/reclaim";
 const PROTOCOL_VERSION: u64 = 1;
 const WAKES_PER_HOUR: NonZeroU32 = NonZeroU32::new(60).unwrap();
+const REQUESTER_ALIAS: &str = "planner";
+const COMMISSION_KEY: &str = "nightly-fix";
+const HOLD_INBOUND: &str = "hold";
+const REJECTION: &str = "Not this week";
+const UNKNOWN_COMMISSION: &str = "com_01m74j70wseejvse8rx38arjz7";
+const NEVER_CLAIMED: &str = "the requester never received the outcome";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -805,4 +818,180 @@ fn a_retired_alias_is_a_tombstone_until_reclaimed_naming_its_last_agent() {
     );
     let shown: AgentView = serde_json::from_str(&shown.body).unwrap();
     assert_eq!(shown.alias, None);
+}
+
+/// A requester on a linked machine, and a persistent agent answering to
+/// `ALIAS` on another, whose owner approves each request it is sent.
+struct Commissioning {
+    rig: Rig,
+    _machine: AgentMachine,
+    host: Arc<AgentHost>,
+    _node: StopOnDrop,
+    _sender: Machine,
+    requester: PeerSession,
+}
+
+impl Commissioning {
+    fn new() -> Self {
+        let rig = routing_mail(None);
+        let machine = AgentMachine::paired(&rig);
+        let host = AgentHost::new(machine.peers.clone());
+        let node = machine.start(&host);
+        rig.until_online(&machine.id, true);
+        let definition = AgentDefinition {
+            inbound_policy: HOLD_INBOUND.to_owned(),
+            ..machine.definition()
+        };
+        create(&rig, Some(ALIAS), Some(machine.id.clone()), definition);
+        let sender = Machine::linked(&rig);
+        let requester = sender.register(Some(REQUESTER_ALIAS));
+        eventually(NEVER_LINKED, || block_on(requester.list()).is_ok());
+        Self {
+            rig,
+            _machine: machine,
+            host,
+            _node: node,
+            _sender: sender,
+            requester,
+        }
+    }
+
+    /// Requests `TEXT` of the agent, which waits for the owner's approval.
+    fn request(&self) -> CommissionView {
+        let requested = block_on(self.requester.request_commission(
+            &handle_address(ALIAS),
+            TEXT,
+            COMMISSION_KEY,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(requested.receipt.unwrap().status, STATUS_HELD);
+        self.awaiting().unwrap()
+    }
+
+    /// The commission the inbox lists as awaiting the owner's approval.
+    fn awaiting(&self) -> Option<CommissionView> {
+        listed_inbox(&self.rig)
+            .items
+            .into_iter()
+            .find(|item| item.kind == ItemKind::Commission)
+            .and_then(|item| item.commission)
+            .map(|commission| *commission)
+    }
+
+    fn decide(&self, path: &str, id: CommissionId, revision: u32, reason: Option<&str>) -> Reply {
+        let decision = Decision {
+            revision,
+            reason: reason.map(str::to_owned),
+        };
+        self.rig.send(
+            Method::POST,
+            &at(path, &id.to_string()),
+            Some(serde_json::to_value(decision).unwrap()),
+        )
+    }
+}
+
+#[test_case(Method::GET, COMMISSIONS_PATH; "list")]
+#[test_case(Method::POST, APPROVE_PATH; "approve")]
+fn commissions_refuse_a_request_without_a_credential(method: Method, path: &str) {
+    let rig = routing_mail(None);
+
+    let reply = rig
+        .hub
+        .send(method, &at(path, UNKNOWN_COMMISSION), |request| request);
+
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+}
+
+#[test]
+fn an_approved_commission_wakes_its_assignee_which_claims_it_and_leaves_the_inbox() {
+    let commissioning = Commissioning::new();
+    let waiting = commissioning.request();
+    let (id, revision) = (waiting.commission.id, waiting.commission.revision);
+    assert_eq!(
+        (
+            waiting.text.as_deref(),
+            waiting.requester_alias.as_deref(),
+            waiting.assignee_alias.as_deref(),
+            waiting.commission.approval,
+        ),
+        (
+            Some(TEXT),
+            Some(REQUESTER_ALIAS),
+            Some(ALIAS),
+            Approval::Pending
+        )
+    );
+    assert!(commissioning.host.opens().is_empty());
+
+    let stale = commissioning.decide(APPROVE_PATH, id, revision - 1, None);
+    let approved = commissioning.decide(APPROVE_PATH, id, revision, None);
+
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(reason(&stale), REVISION_CONFLICT);
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    let approved: CommissionView = serde_json::from_str(&approved.body).unwrap();
+    assert_eq!(approved.commission.approval, Approval::Approved);
+    let woken = commissioning.host.session();
+    eventually(NEVER_DELIVERED, || {
+        woken.claim().is_some_and(|claim| {
+            claim.commit();
+            true
+        })
+    });
+    let claimed = block_on(woken.accept_commission(id)).unwrap();
+    assert_eq!(claimed.state, CommissionState::InProgress);
+    assert_eq!(commissioning.awaiting(), None);
+    let listed = commissioning.rig.send(
+        Method::GET,
+        &format!("{COMMISSIONS_PATH}?state=in_progress&agent={ALIAS}"),
+        None,
+    );
+    let listed: CommissionList = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(
+        listed
+            .items
+            .iter()
+            .map(|view| view.commission.id)
+            .collect::<Vec<_>>(),
+        [id]
+    );
+}
+
+#[test]
+fn a_rejected_commission_needs_a_reason_and_mails_its_requester() {
+    let commissioning = Commissioning::new();
+    let waiting = commissioning.request();
+    let (id, revision) = (waiting.commission.id, waiting.commission.revision);
+
+    let unexplained = commissioning.decide(REJECT_PATH, id, revision, None);
+    let rejected = commissioning.decide(REJECT_PATH, id, revision, Some(REJECTION));
+
+    assert_eq!(
+        unexplained.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        unexplained.body
+    );
+    assert_eq!(reason(&unexplained), REASON_REQUIRED);
+    assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.body);
+    let rejected: CommissionView = serde_json::from_str(&rejected.body).unwrap();
+    assert_eq!(
+        (
+            rejected.commission.state,
+            rejected.commission.reason.as_deref()
+        ),
+        (CommissionState::Declined, Some(REJECTION))
+    );
+    eventually(NEVER_CLAIMED, || !commissioning.requester.held().is_empty());
+    let outcome = commissioning.requester.held().remove(0).text;
+    assert!(
+        outcome.contains(&id.to_string())
+            && outcome.contains(CommissionState::Declined.as_str())
+            && outcome.contains(REJECTION),
+        "{outcome}"
+    );
+    assert_eq!(commissioning.awaiting(), None);
+    assert!(commissioning.host.opens().is_empty());
 }

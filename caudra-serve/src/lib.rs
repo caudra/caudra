@@ -9,6 +9,7 @@ mod assets;
 mod auth;
 mod browser;
 mod client;
+pub mod commissions;
 mod compression;
 mod connect;
 mod detect_language;

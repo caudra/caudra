@@ -56,6 +56,10 @@ impl SqliteMailStore {
 }
 
 impl MailStore for SqliteMailStore {
+    fn commissions_changed(&self) {
+        self.tell();
+    }
+
     fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String> {
         self.agents
             .resolve(alias, agent)

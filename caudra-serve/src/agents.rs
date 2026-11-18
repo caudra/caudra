@@ -276,7 +276,7 @@ async fn registry<T: Send + 'static>(
 /// The agent `name` names: its id, or the alias it answers to or last did.
 /// The owner reaches a reclaimed alias's agent by the alias alone, which
 /// senders may not.
-fn named(registry: &AgentRegistry, name: &str) -> Result<AgentId, AgentError> {
+pub(crate) fn named(registry: &AgentRegistry, name: &str) -> Result<AgentId, AgentError> {
     if let Ok(id) = name.parse::<AgentId>() {
         return Ok(id);
     }
@@ -328,7 +328,7 @@ fn parsed<T: DeserializeOwned>(name: &str) -> Result<T, MailError> {
         .map_err(|_| MailError::bad(INVALID_DEFINITION))
 }
 
-fn refusal(error: AgentError) -> MailError {
+pub(crate) fn refusal(error: AgentError) -> MailError {
     let (status, reason) = match error {
         AgentError::Session(error) => return MailError::internal(error),
         AgentError::UnknownAgent(_) => (StatusCode::NOT_FOUND, AGENT_NOT_FOUND),

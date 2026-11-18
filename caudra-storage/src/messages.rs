@@ -7,8 +7,9 @@ mod groups;
 
 pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
 pub use commissions::{
-    Approval, COMMISSION_EVENT, Claimed, Commission, CommissionError, CommissionState, Commissions,
-    DEADLINE_EXCEEDED, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_KEY_BYTES,
+    Approval, Approved, COMMISSION_EVENT, Claimed, Commission, CommissionError, CommissionPage,
+    CommissionQuery, CommissionState, Commissions, DEADLINE_EXCEEDED, ListedCommission,
+    MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_KEY_BYTES,
     MAX_OPEN_COMMISSIONS, MAX_OPEN_PER_ASSIGNEE, MAX_PROGRESS_BYTES, MAX_REASON_BYTES,
     MAX_RESULT_BYTES, NewCommission, Requested,
 };

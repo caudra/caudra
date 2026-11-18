@@ -1,14 +1,16 @@
-import type { InboxItem, InboxSender, ItemKind } from "@/inbox/api"
+import type { CommissionState, CommissionView, InboxItem, InboxSender, ItemKind } from "@/inbox/api"
 
 /** The kinds the inbox shows, in its order, each under its heading. */
 export const SECTIONS: { kind: ItemKind; title: string }[] = [
   { kind: "approval", title: "Waiting for you" },
+  { kind: "commission", title: "Commissions to approve" },
   { kind: "held", title: "Held for review" },
   { kind: "queue_problem", title: "Not delivered yet" },
   { kind: "expired", title: "Expired" },
   { kind: "dead_lettered", title: "Undeliverable" },
 ]
 
+export const NO_COMMISSIONS = "No agent has commissioned another yet."
 export const WEBHOOK_LABEL = "Webhook"
 export const SCRIPT_LABEL = "Script"
 const BLOCKS: Record<NonNullable<InboxItem["block"]>, string> = {
@@ -17,6 +19,17 @@ const BLOCKS: Record<NonNullable<InboxItem["block"]>, string> = {
   auth: "Waits for a sign-in",
 }
 const BLOCKED = "Waits for you"
+export const STATE_LABELS: Record<CommissionState, string> = {
+  requested: "Requested",
+  accepted: "Accepted",
+  in_progress: "In progress",
+  completed: "Completed",
+  failed: "Failed",
+  declined: "Declined",
+  cancelled: "Cancelled",
+}
+const FINISHED: CommissionState[] = ["completed", "failed", "declined", "cancelled"]
+const UNNAMED = "an agent without a name"
 
 /** Who sent the mail, as in "deploy-bot (@deployer)". */
 export function senderName(sender: InboxSender): string {
@@ -40,12 +53,29 @@ export function why(item: Pick<InboxItem, "kind" | "reason" | "block">): string 
   return item.reason
 }
 
+/** Who asked whom, as in "@planner → @builder". */
+export function parties(commission: CommissionView): string {
+  const named = (alias: string | null) => (alias ? `@${alias}` : UNNAMED)
+  return `${named(commission.requester_alias)} → ${named(commission.assignee_alias)}`
+}
+
+/** Whether the request waits for the owner's approval, which approves or rejects it. */
+export function awaitsApproval(commission: Pick<CommissionView, "state" | "approval">): boolean {
+  return commission.state === "requested" && commission.approval === "pending"
+}
+
+/** Whether the owner may still cancel it. */
+export function cancellable(commission: Pick<CommissionView, "state">): boolean {
+  return !FINISHED.includes(commission.state)
+}
+
 /** `items` by section, leaving out the empty ones. */
 export function sections(items: InboxItem[]): { kind: ItemKind; title: string; items: InboxItem[] }[] {
   return SECTIONS.map((section) => ({ ...section, items: items.filter((item) => item.kind === section.kind) })).filter((section) => section.items.length > 0)
 }
 
 /** The identity of an item across lists. */
-export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session">): string {
+export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session" | "commission">): string {
+  if (item.commission) return `${item.kind}:${item.commission.id}`
   return item.row === null ? `${item.kind}:${item.agent}:${item.session ?? ""}` : `${item.kind}:${item.row}`
 }

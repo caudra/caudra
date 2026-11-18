@@ -39,6 +39,10 @@ pub struct CommissionTag {
     pub deadline_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<CommissionState>,
+    /// The hub's owner approved the request, which the assignee's policy
+    /// would otherwise hold for that approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
 }
 
 impl CommissionTag {
