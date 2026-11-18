@@ -151,11 +151,18 @@ export function todoTip(items: readonly Todo[], task: string | null): string {
   return task === null ? text : `${taskTitle(task)}\n${text}`
 }
 
-/** The row the reader watches: the step in progress, else the next one to do. */
-export function focusIndex(items: readonly Todo[]): number {
+/** The step in progress, else the next one to do, null once nothing is left
+ * to do. A session's status names the same one as its `focus`. */
+export function focusOf(items: readonly Pick<Todo, "status">[]): number | null {
   const working = items.findIndex((todo) => todo.status === "in_progress")
   if (working >= 0) return working
-  return Math.max(0, items.findIndex((todo) => todo.status === "pending"))
+  const next = items.findIndex((todo) => todo.status === "pending")
+  return next >= 0 ? next : null
+}
+
+/** The row the reader watches: the step in focus, else the first. */
+export function focusIndex(items: readonly Todo[]): number {
+  return focusOf(items) ?? 0
 }
 
 /** The first row shown so that the focused one sits mid-panel, as far as the list allows. */

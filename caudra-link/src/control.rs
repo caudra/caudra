@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::{
     CloseCode, HubAddress, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
     identity::{Locator, random_id},
+    todos::TodoSummary,
 };
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
@@ -234,12 +235,17 @@ pub struct StatusSubagent {
 }
 
 /// What a session runs beside its state: the subagents it lists, oldest
-/// first, how many more it runs, and its shell commands still running.
+/// first, how many more it runs, its shell commands still running, and its
+/// todo list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusActivity {
     pub subagents: Vec<StatusSubagent>,
     pub more: usize,
     pub shells: usize,
+    /// Absent from a node too old to tell it, and where the agent never
+    /// wrote a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos: Option<TodoSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1286,6 +1286,9 @@ impl Starter<'_> {
                 ),
             })
             .await?;
+        state
+            .outbound
+            .todos_restored(&restored.outputs, restored.todos.as_deref());
         if let Some(replayed) = replayed {
             replayed.send();
         }

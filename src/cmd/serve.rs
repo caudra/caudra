@@ -378,16 +378,17 @@ pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
     Arc::new(move |change: ActivityChange| {
         let (session, doing) = match change {
             ActivityChange::Doing(activity) => {
-                let doing = (activity.state, activity.subagents, activity.shells);
+                let doing = StatusActivity {
+                    todos: activity.todos,
+                    ..StatusActivity::new(activity.state, activity.subagents, activity.shells)
+                };
                 (activity.session, Some(doing))
             }
             ActivityChange::Ended { session } => (session, None),
         };
         match session.parse() {
             Ok(id) => match doing {
-                Some((state, subagents, shells)) => {
-                    status.hosted(id, StatusActivity::new(state, subagents, shells))
-                }
+                Some(doing) => status.hosted(id, doing),
                 None => status.ended(id),
             },
             Err(error) => {

@@ -1,7 +1,6 @@
 import { cn } from "cn"
 import { CpuIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 
-import { doneCount, todosOf } from "@/chat/todos/model"
 import { modelsOf } from "@/chat/machine/selectors"
 import type { ChatTarget } from "@/chat/reveal"
 import { formatTokens } from "@/chat/turn/facts"
@@ -9,7 +8,7 @@ import { useNow } from "@/hooks/use-now"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import { age, ATTENTION_LABELS, PLACE_HUES, placeHue, type Attention } from "@/sessions/organization"
+import { age, ATTENTION_LABELS, PLACE_HUES, placeHue, planProgressOf, type Attention } from "@/sessions/organization"
 import { modelShortName, placeRoot, TONES, useSessionLabel } from "@/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "@/status/session-status"
 import { Gauge } from "@/status/strip"
@@ -32,13 +31,9 @@ function Prompt({ label, text, testId }: { label: string; text: string; testId: 
   )
 }
 
-export function planProgress(done: number, total: number): string {
-  return `${done} of ${total} ${total === 1 ? "step" : "steps"}`
-}
-
 /** A session in more words than its row or rail icon: its status, its
- * first and last prompts, its model, what it runs, how far its plan and
- * context are when the page has it loaded, and where it is. */
+ * first and last prompts, its model, what it runs, how far its plan is,
+ * its context when the page has it loaded, and where it is. */
 export function RailCard({ session, pill, onReveal }: { session: ListedSession; pill: Attention | null; onReveal: () => void }) {
   const now = useNow()
   const status = useSessionStatus(session.id)
@@ -47,13 +42,12 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
     onReveal()
     revealInChat(session, target)
   }
-  const plan = useApp((state) => todosOf(state.sessions[session.id], null))
+  const plan = useApp((state) => planProgressOf(state, session.id))
   const usage = useApp((state) => state.sessions[session.id]?.usage ?? null)
   const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
   const listed = status?.subagents.slice(0, CARD_SUBAGENTS) ?? []
   const more = status === undefined ? 0 : status.subagents.length - listed.length + status.more
   const shells = status?.shells ?? 0
-  const done = doneCount(plan)
   const updated = session.updatedAt && age(session.updatedAt, now)
   const title = useSessionLabel(session)
   const hue = useApp((state) => placeHue(nodeOf(session), placeRoot(state, session)))
@@ -98,9 +92,9 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
           </button>
         </p>
       )}
-      {plan.length > 0 && (
+      {plan && (
         <p className="text-muted-foreground" data-testid="card-plan">
-          {planProgress(done, plan.length)}
+          {plan}
         </p>
       )}
       {usage && (

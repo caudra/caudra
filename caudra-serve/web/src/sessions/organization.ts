@@ -1,3 +1,4 @@
+import { doneCount, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
@@ -43,6 +44,23 @@ export function sessionAttention(state: Pick<AppState, "statuses" | "sessions" |
     Object.hasOwn(state.sessions, id) ? state.sessions[id] : undefined,
     Object.hasOwn(state.unseenSessions, id)
   )
+}
+
+export function planProgress(done: number, total: number): string {
+  return `${done} of ${total} ${total === 1 ? "step" : "steps"}`
+}
+
+/** How far along the plan of the session `id` is: its loaded transcript's
+ * list, else the list its status tells while its holder is online. Null
+ * without a list. */
+export function planProgressOf(state: Pick<AppState, "statuses" | "sessions">, id: string): string | null {
+  if (Object.hasOwn(state.sessions, id)) {
+    const plan = todosOf(state.sessions[id], null)
+    return plan.length === 0 ? null : planProgress(doneCount(plan), plan.length)
+  }
+  const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
+  const todos = status?.offline ? undefined : status?.todos
+  return todos === undefined || todos.total === 0 ? null : planProgress(todos.done, todos.total)
 }
 
 /** Whether a session waits on the user rather than works or rests. */

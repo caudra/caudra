@@ -18,6 +18,7 @@ use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
+use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
     AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
@@ -1388,10 +1389,16 @@ fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
             started_at_ms: now_ms(),
         })
         .collect();
+    let todos = TodoSummary::of(&[TodoState::Completed, TodoState::InProgress], |state| {
+        ("Ship it", *state)
+    });
     let showing = Arc::new(Showing::default());
     showing.tell(
         session,
-        Activity::new(PaneState::Working, subagents.clone(), 1),
+        Activity {
+            todos: Some(todos.clone()),
+            ..Activity::new(PaneState::Working, subagents.clone(), 1)
+        },
     );
     let linked = Linked::start_with(TestNode::showing(Arc::clone(&showing) as _));
     let of = |status: &Value| status["session"] == session.to_string();
@@ -1405,10 +1412,15 @@ fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
     let running: SessionStatus = serde_json::from_value(running).unwrap();
     let settled: SessionStatus = serde_json::from_value(settled).unwrap();
     assert_eq!(
-        (running.subagents, running.more, running.shells),
-        (subagents, 0, Some(1))
+        (
+            running.subagents,
+            running.more,
+            running.shells,
+            running.todos
+        ),
+        (subagents, 0, Some(1), Some(todos))
     );
-    assert_eq!(settled.shells, Some(0));
+    assert_eq!((settled.shells, settled.todos), (Some(0), None));
 }
 
 #[test]

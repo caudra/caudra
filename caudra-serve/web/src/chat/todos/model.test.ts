@@ -6,7 +6,8 @@ import { childReads, reduceChildren } from "@/chat/children/session"
 import { projectedId } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
-import { firstShown, focusIndex, hasTodos, MAX_VISIBLE_TODOS, NO_TODOS, progressText, TODO_TOOL, todosBefore, todosOf, todoTarget, todoTip } from "@/chat/todos/model"
+import focusVectors from "@/chat/todos/focus-vectors.json"
+import { firstShown, focusIndex, focusOf, hasTodos, MAX_VISIBLE_TODOS, NO_TODOS, progressText, TODO_TOOL, todosBefore, todosOf, todoTarget, todoTip, type TodoStatus } from "@/chat/todos/model"
 import type { ChatEvent, ChatSession, ToolItem } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 
@@ -211,5 +212,14 @@ describe("the rows the panel shows", () => {
 
   test("start at the top of a list shorter than the panel", () => {
     expect(firstShown(many(3, MAX_VISIBLE_TODOS - 1))).toBe(0)
+  })
+})
+
+describe("the focus a session's status names", () => {
+  test.each(focusVectors.cases.map((vector) => [vector.name, vector] as const))("on %s", (_, vector) => {
+    const items = vector.statuses.map((status) => ({ content: "", status: status as TodoStatus }))
+
+    expect(focusOf(items)).toBe(vector.focus)
+    expect(firstShown(items, focusVectors.window)).toBe(vector.first)
   })
 })

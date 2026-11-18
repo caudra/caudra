@@ -7,11 +7,15 @@ use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, Ses
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{AgentMode, History, StoredSession, ToolOutput, open_stored_session};
+use caudra_agent::types::TodoItem;
+use caudra_agent::{
+    AgentMode, History, StoredSession, ToolOutput, open_stored_session, stored_todos,
+};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
     HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
+    transcript_history_items,
 };
 use caudra_storage::id::{MessageId, SessionId, SessionRef};
 use caudra_storage::media::MediaStore;
@@ -42,6 +46,9 @@ pub(crate) struct Restored {
     /// request since that was kept.
     pub(crate) turn_totals: HashMap<MessageId, TurnTotals>,
     pub(crate) history: Vec<HistoryItem>,
+    /// The todo list the transcript last committed, read across its
+    /// compaction seams. `None` where it never wrote one.
+    pub(crate) todos: Option<Vec<TodoItem>>,
     /// Only set when the session recorded an absolute cwd.
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) usage: TokenUsage,
@@ -157,7 +164,16 @@ pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
         session.meta.pending_revert.is_some(),
     );
     let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
+    let todos = transcript_history_items(session.messages(), head)
+        .inspect_err(|error| warn!(%error, "the transcript's todo list was not read"))
+        .ok()
+        .and_then(|transcript| {
+            stored_todos(transcript.iter(), |call_id| {
+                session.tool_outputs().get(call_id).map(Arc::as_ref)
+            })
+        });
     Ok(Restored {
+        todos,
         outputs: session.tool_outputs().clone(),
         records: session.tool_records().clone(),
         turn_totals: session.turn_totals().clone(),
@@ -389,7 +405,8 @@ mod tests {
     use std::thread;
 
     use caudra_agent::permissions::PermissionRequest;
-    use caudra_agent::tools::ToolEffect;
+    use caudra_agent::tools::{TODOWRITE_TOOL_NAME, ToolEffect};
+    use caudra_agent::types::{TodoPriority, TodoStatus};
     use caudra_agent::{BatchToolEntry, BatchToolStatus, PatchedFile, ToolAccounting, ToolOutput};
     use caudra_providers::{
         ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role,
@@ -578,6 +595,26 @@ mod tests {
     fn replayed_call(tool: &str, output: ToolOutput, record: ToolCallRecord) -> Value {
         let tmp = TempDir::new().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = stored_call(tool, output);
+        session.amend_tool_record(RECORDED_CALL, |kept| *kept = record);
+        session.save(&storage).unwrap();
+
+        replay_stored(
+            &ToolRegistry::default(),
+            &storage,
+            session.id,
+            Path::new(PROJECT),
+            false,
+        )
+        .unwrap()
+        .iter()
+        .map(|update| serde_json::to_value(update).unwrap())
+        .rfind(|update| update["toolCallId"] == RECORDED_CALL)
+        .unwrap()
+    }
+
+    /// A session whose one call to `tool` ended with `output`.
+    fn stored_call(tool: &str, output: ToolOutput) -> StoredSession {
         let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
         session.replace_messages(history_items(&[
             Message::user(RESTORED_PROMPT.into()),
@@ -603,21 +640,33 @@ mod tests {
             },
         ]));
         session.insert_tool_output(RECORDED_CALL.into(), output);
-        session.amend_tool_record(RECORDED_CALL, |kept| *kept = record);
+        session
+    }
+
+    /// A loaded session starts from the todo list its transcript last
+    /// committed, and from none where it never wrote one.
+    #[test_case(Some(TodoStatus::InProgress) ; "a_written_list")]
+    #[test_case(None ; "no_list")]
+    fn a_loaded_session_reads_the_todo_list_it_committed(written: Option<TodoStatus>) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let todos = written.map(|status| {
+            vec![TodoItem {
+                content: RESTORED_PROMPT.into(),
+                status,
+                priority: TodoPriority::default(),
+            }]
+        });
+        let output = todos.clone().map_or_else(
+            || ToolOutput::Plain(RECORDED_OUTPUT.into()),
+            ToolOutput::TodoList,
+        );
+        let mut session = stored_call(TODOWRITE_TOOL_NAME, output);
         session.save(&storage).unwrap();
 
-        replay_stored(
-            &ToolRegistry::default(),
-            &storage,
-            session.id,
-            Path::new(PROJECT),
-            false,
-        )
-        .unwrap()
-        .iter()
-        .map(|update| serde_json::to_value(update).unwrap())
-        .rfind(|update| update["toolCallId"] == RECORDED_CALL)
-        .unwrap()
+        let restored = load_history_from(&storage, session.id).unwrap();
+
+        assert_eq!(restored.todos, todos);
     }
 
     fn replied() -> Message {

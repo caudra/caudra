@@ -1137,7 +1137,8 @@ impl EventPump {
                 event,
                 subagent,
                 run_id,
-                ..
+                workflow,
+                task,
             } = match wake {
                 Ok(envelope)
                     if envelope.subagent.is_none()
@@ -1163,6 +1164,7 @@ impl EventPump {
                         }
                     }
                     outbound.boundary(&sid, &snapshot);
+                    outbound.todos_reread(&source.resources.load().history.load());
                     outbound.runs_ended_before(snapshot.first_run_id);
                     outbound.plan_settled();
                     planning_runs.clear();
@@ -1555,6 +1557,9 @@ impl EventPump {
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
                         turn.update(plan, answers, run);
+                    }
+                    if task.is_none() && workflow.is_none() {
+                        outbound.todo_call_done(&event);
                     }
                     translate::tool_done(&event, &cwd, home.as_deref())
                 }
@@ -2262,6 +2267,7 @@ mod tests {
     use std::sync::Mutex;
 
     use agent_client_protocol_schema::v1::ErrorCode;
+    use arc_swap::ArcSwap;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
@@ -2272,18 +2278,22 @@ mod tests {
         SessionState as RuntimeState,
     };
     use caudra_agent::tools::test_support::stub_ctx;
-    use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
+    use caudra_agent::tools::{
+        QUESTION_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native,
+    };
     use caudra_agent::types::{
         AbandonReason, AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent,
-        QuestionSource, ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
+        QuestionSource, TaskProvenance, TodoItem, TodoPriority, TodoStatus, ToolDoneEvent,
+        ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use caudra_agent::{
-        DoneReason, EventSender, History, OpenTurn, StoredSession, SubagentEnd,
+        DoneReason, EventSender, History, HistorySnapshot, OpenTurn, StoredSession, SubagentEnd,
         SubagentHistoryStore, SubagentInfo, ToolAccounting, record_tool_call,
     };
     use caudra_automation::meta::TriggerKind;
     use caudra_automation::snapshot::{FiringStatus, FiringSummary};
     use caudra_config::FeatureFlags;
+    use caudra_link::todos::TodoSummary;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
         Billing, ContentBlock as MsgBlock, HistoryItem, Message, Role, TokenUsage,
@@ -2344,6 +2354,10 @@ mod tests {
     const SHELL_TOOL: &str = "shell";
     const OPEN_CALL: &str = "open-call";
     const TASK_CALL: &str = "task-call";
+    const TODO_CALL: &str = "todo-call";
+    const ROOT_TODO: &str = "Ship the main agent's plan";
+    const CHILD_TODO: &str = "A child's own step";
+    const TODOS_TOLD: &str = "the todo list told";
     const CHUNK_SUFFIX: &str = "_chunk";
     /// Where [`FIRST_PART`] splits into two deltas, inside its title.
     const FIRST_PART_SPLIT: usize = 5;
@@ -5084,6 +5098,7 @@ mod tests {
                 state: PaneState::Idle,
                 subagents: Vec::new(),
                 shells: 0,
+                todos: None,
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))
@@ -5239,6 +5254,156 @@ mod tests {
                 states,
                 [PaneState::Idle, PaneState::Working, PaneState::Idle]
             );
+        });
+    }
+
+    fn todos(content: &str) -> Vec<TodoItem> {
+        vec![TodoItem {
+            content: content.into(),
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::default(),
+        }]
+    }
+
+    fn todo_written(content: &str) -> AgentEvent {
+        let mut done = ToolDoneEvent::error(TODO_CALL.into(), String::new());
+        done.tool = Arc::from(TODOWRITE_TOOL_NAME);
+        done.output = ToolOutput::TodoList(todos(content));
+        done.is_error = false;
+        AgentEvent::ToolDone(Box::new(done))
+    }
+
+    /// The items of the first todo list `told` carries.
+    async fn todos_until_told(told: &Receiver<Option<TodoSummary>>) -> Vec<String> {
+        loop {
+            if let Some(summary) = told.recv_async().await.unwrap() {
+                return summary.items.into_iter().map(|item| item.text).collect();
+            }
+        }
+    }
+
+    fn telling_todos(outbound: &Outbound) -> Receiver<Option<TodoSummary>> {
+        let (told_tx, told) = flume::unbounded();
+        outbound.report_activity(
+            &SessionId::from(String::new()),
+            Arc::new(move |change| {
+                if let ActivityChange::Doing(activity) = change {
+                    let _ = told_tx.send(activity.todos);
+                }
+            }),
+        );
+        told
+    }
+
+    /// Only the main agent's list is the session's: a subagent's or a task's
+    /// own `todo_write` never replaces it.
+    #[test_case(Envelope { subagent: Some(task_subagent()), ..envelope(todo_written(CHILD_TODO)) } ; "subagent")]
+    #[test_case(Envelope { task: Some(Arc::new(TaskProvenance { session_id: CaudraSessionId::generate(), task_id: TASK_CALL.into(), invocation_id: TASK_CALL.into() })), ..envelope(todo_written(CHILD_TODO)) } ; "task")]
+    fn a_childs_todo_list_never_replaces_the_main_agents(child: Envelope) {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (outbound, _frames) = Outbound::channel();
+            let told = telling_todos(&outbound);
+            test_pump(events, outbound).spawn();
+
+            event_tx.send(child).unwrap();
+            event_tx.send(envelope(todo_written(ROOT_TODO))).unwrap();
+
+            assert_eq!(todos_until_told(&told).await, [ROOT_TODO]);
+        });
+    }
+
+    /// A list the session started from is told to a host that shows the
+    /// session only later.
+    #[test]
+    fn a_seeded_todo_list_reaches_a_later_sink() {
+        smol::block_on(async {
+            let (outbound, _frames) = Outbound::channel();
+            outbound.todos_restored(&HashMap::new(), Some(&todos(ROOT_TODO)));
+
+            let told = telling_todos(&outbound);
+
+            assert_eq!(todos_until_told(&told).await, [ROOT_TODO]);
+        });
+    }
+
+    /// The main agent's history, holding its `todo_write` call when `written`.
+    fn todo_history(written: bool) -> HistorySnapshot {
+        let mut messages = vec![Message::user(STORED_PROMPT.into())];
+        if written {
+            messages.extend([
+                Message {
+                    role: Role::Assistant,
+                    content: vec![MsgBlock::ToolUse {
+                        id: TODO_CALL.into(),
+                        name: TODOWRITE_TOOL_NAME.into(),
+                        input: json!({}),
+                        thought_signature: None,
+                    }],
+                    ..Default::default()
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![MsgBlock::ToolResult {
+                        tool_use_id: TODO_CALL.into(),
+                        content: String::new(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
+                },
+            ]);
+        }
+        HistorySnapshot::new(history_items(&messages))
+    }
+
+    /// Waits for `told` to carry the list of `expected`, `None` for no list.
+    async fn told_todos(told: &Receiver<Option<TodoSummary>>, expected: Option<&[&str]>) {
+        let expected = expected.map(|texts| {
+            texts
+                .iter()
+                .map(|text| (*text).to_owned())
+                .collect::<Vec<_>>()
+        });
+        settled(TODOS_TOLD, async {
+            while told
+                .recv_async()
+                .await
+                .unwrap()
+                .map(|summary| summary.items.into_iter().map(|item| item.text).collect())
+                != expected
+            {}
+        })
+        .await;
+    }
+
+    /// A revert to before the main agent's `todo_write` takes its list away,
+    /// and an unrevert that brings the call back tells the list again.
+    #[test]
+    fn a_replaced_history_tells_the_todo_list_it_committed() {
+        smol::block_on(async {
+            let (event_tx, hub, _) = SessionEvents::channel(Default::default());
+            let (outbound, _frames) = Outbound::channel();
+            let told = telling_todos(&outbound);
+            let pump = test_pump(hub.subscribe(), outbound);
+            let resources = pump.source.resources.clone();
+            pump.spawn();
+            let replace_history = |written| {
+                let history = Arc::new(ArcSwap::from_pointee(todo_history(written)));
+                hub.reset_with(None, PROMPTED_RUN, 0, None, || {
+                    resources.replace(Arc::new(SessionReadResources {
+                        history,
+                        ..(*resources.load()).clone()
+                    }))
+                });
+            };
+
+            event_tx.send(envelope(todo_written(ROOT_TODO))).unwrap();
+            told_todos(&told, Some(&[ROOT_TODO])).await;
+            replace_history(false);
+            told_todos(&told, None).await;
+            replace_history(true);
+            told_todos(&told, Some(&[ROOT_TODO])).await;
         });
     }
 

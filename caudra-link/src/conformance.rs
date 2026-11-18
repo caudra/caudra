@@ -45,6 +45,7 @@ use crate::{
     identity::{Encoded, Locator, random_id},
     invitation::Invitations,
     testing::{awaiting_close_advisory, on_awaiting_close_advisory},
+    todos::{TodoState, TodoSummary},
     transport::{Frames, RecordCodec, WebSocketTransport, memory_pair},
 };
 
@@ -896,9 +897,8 @@ fn status(activity: Option<StatusActivity>) -> Message {
     }
 }
 
-#[test]
-fn a_status_reads_back_with_what_its_session_runs() {
-    let message = status(Some(StatusActivity {
+fn activity(todos: Option<TodoSummary>) -> StatusActivity {
+    StatusActivity {
         subagents: vec![StatusSubagent {
             id: "task".into(),
             name: "Review".into(),
@@ -906,11 +906,61 @@ fn a_status_reads_back_with_what_its_session_runs() {
         }],
         more: 1,
         shells: 2,
-    }));
+        todos,
+    }
+}
+
+fn todo_summary() -> TodoSummary {
+    TodoSummary::of(&[TodoState::Completed, TodoState::InProgress], |state| {
+        ("Ship it", *state)
+    })
+}
+
+#[test_case(None ; "without_todos")]
+#[test_case(Some(todo_summary()) ; "with_todos")]
+fn a_status_reads_back_with_what_its_session_runs(todos: Option<TodoSummary>) {
+    let message = status(Some(activity(todos)));
 
     let encoded = message.encode().unwrap();
 
     assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+/// What a node that predates todo lists reads a status's activity as.
+#[derive(Debug, PartialEq, Deserialize)]
+struct OlderActivity {
+    subagents: Vec<StatusSubagent>,
+    more: usize,
+    shells: usize,
+}
+
+#[test]
+fn an_older_node_reads_a_status_with_todos_as_one_without() {
+    let told = activity(Some(todo_summary()));
+    let wire = serde_json::to_value(&told).unwrap();
+    assert!(wire.get("todos").is_some());
+
+    let read: OlderActivity = serde_json::from_value(wire).unwrap();
+
+    assert_eq!(
+        read,
+        OlderActivity {
+            subagents: told.subagents,
+            more: told.more,
+            shells: told.shells,
+        }
+    );
+}
+
+#[test]
+fn a_status_from_an_older_node_reads_without_todos() {
+    let mut wire = serde_json::to_value(status(Some(activity(None)))).unwrap();
+    wire["v"] = WIRE_VERSION.into();
+    assert!(wire["activity"].get("todos").is_none());
+
+    let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+
+    assert_eq!(decoded, status(Some(activity(None))));
 }
 
 #[test_case(None ; "from_an_older_node")]

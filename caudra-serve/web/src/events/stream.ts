@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import type { InstallProgress, Tab } from "@/browser/schema"
+import type { TodoStatus } from "@/chat/todos/model"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { instanceSchema } from "@/nodes/api"
 import type { Project } from "@/projects/api"
@@ -55,6 +56,26 @@ export interface HeldBy {
   pid: number
 }
 
+/** One item of a session's todo list, its text cut to 80 characters. */
+export interface LiveTodo {
+  text: string
+  status: TodoStatus
+}
+
+/** At most 12 consecutive items of a session's todo list around its focus,
+ * and counts of the whole list. */
+export interface TodoSummary {
+  items: LiveTodo[]
+  /** Where `items` start in the whole list. */
+  first: number
+  done: number
+  total: number
+  cancelled: number
+  /** The item in progress, else the first pending one, in the whole list;
+   * absent once nothing is left to do. */
+  focus?: number
+}
+
 /** One session as the server tells it. `holder` is null once the session
  * is open nowhere; `state` is null where its holder does not say. */
 export interface SessionStatus {
@@ -67,6 +88,9 @@ export interface SessionStatus {
   more: number
   /** The shell commands still running, absent where the holder does not say. */
   shells?: number
+  /** The main agent's todo list, absent where it never wrote one or the
+   * holder does not say, as a terminal or an older node. */
+  todos?: TodoSummary
   holder: Holder | null
   /** The server closed the session, which has not stopped yet. */
   stopping?: boolean

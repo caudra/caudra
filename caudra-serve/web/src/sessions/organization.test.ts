@@ -14,6 +14,8 @@ import {
   pinOrder,
   PLACE_HUES,
   placeHue,
+  planProgress,
+  planProgressOf,
   railRows,
   recentGroup,
   recentGroups,
@@ -26,7 +28,7 @@ import {
   type RecentGroup,
   type Section,
 } from "@/sessions/organization"
-import type { SessionStatus } from "@/events/stream"
+import type { SessionStatus, TodoSummary } from "@/events/stream"
 
 const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
 const status = (state: SessionStatus["state"]): SessionStatus => ({
@@ -59,6 +61,36 @@ test("approval wins over working, failure and unseen completion, and an unfinish
   expect(attention(status("idle"), session, true)).toBe("failed")
   expect(attention(status("idle"), { ...session, failure: null }, true)).toBe("unseen")
   expect(attention(status("idle"), { ...session, failure: null }, false)).toBeNull()
+})
+
+const TOLD_TODOS: TodoSummary = {
+  items: [
+    { text: "Read", status: "completed" },
+    { text: "Edit", status: "in_progress" },
+    { text: "Test", status: "pending" },
+    { text: "Ship", status: "pending" },
+  ],
+  first: 0,
+  done: 1,
+  total: 4,
+  cancelled: 0,
+  focus: 1,
+}
+const LOADED_PLAN = [
+  { content: "Review", priority: "high" as const, status: "completed" as const },
+  { content: "Merge", priority: "high" as const, status: "pending" as const },
+]
+
+test.each<[string, Partial<SessionStatus>, boolean, string | null]>([
+  ["the loaded transcript's list over the status's", { todos: TOLD_TODOS }, true, planProgress(1, 2)],
+  ["the status's list while the transcript is not loaded", { todos: TOLD_TODOS }, false, planProgress(1, 4)],
+  ["nothing from a holder that went offline", { todos: TOLD_TODOS, offline: true }, false, null],
+  ["nothing for a list the agent emptied", { todos: { ...TOLD_TODOS, items: [], done: 0, total: 0 } }, false, null],
+  ["nothing where neither has a list", {}, false, null],
+])("plan progress reads %s", (_, told, loaded, expected) => {
+  const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan: LOADED_PLAN } } : {}
+
+  expect(planProgressOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toBe(expected)
 })
 
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }

@@ -18,6 +18,9 @@ use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::control::Controller;
 use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
 use caudra_agent::tools::native::plan::PlanWriteResult;
+use caudra_agent::types::{TodoItem, ToolDoneEvent, ToolOutput};
+use caudra_agent::{HistorySnapshot, stored_todos};
+use caudra_link::todos::TodoSummary;
 use caudra_storage::id::ControllerId;
 use caudra_terminal_host::status::BlockKind;
 #[cfg(test)]
@@ -33,7 +36,7 @@ pub(crate) use self::child_states::KEPT_CHILDREN;
 pub(crate) use self::queue::{Frame, Frames, Written};
 use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
-use crate::activity::{Activity, ActivitySink, session_state};
+use crate::activity::{Activity, ActivitySink, session_state, todo_summary};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{not_served, replay_changed, still_replaying};
 use crate::locked;
@@ -413,6 +416,12 @@ struct Audience {
     activity: Option<Activity>,
     /// The shell executions the session runs, in a turn or in the background.
     shells: usize,
+    /// The todo list the main agent last committed, kept for a sink told
+    /// later. `None` while it never wrote one.
+    todos: Option<TodoSummary>,
+    /// What the main agent's todo updates returned by call ID, so a replaced
+    /// history reads back the list it last committed.
+    todo_calls: HashMap<String, Arc<ToolOutput>>,
     /// The run of the session itself in flight, whether a prompt or the
     /// agent started it.
     running: Option<u64>,
@@ -517,7 +526,20 @@ impl Audience {
         activity.tell(
             session_state(waiting, busy, self.ready_plan.is_some()),
             self.shells,
+            self.todos.as_ref(),
         );
+    }
+
+    fn set_todos(&mut self, todos: Option<&[TodoItem]>) {
+        let summary = todos.map(todo_summary);
+        if self.todos == summary {
+            return;
+        }
+        self.todos = summary;
+        if let Some(activity) = self.activity.as_mut() {
+            activity.todos_changed();
+            self.tell_activity();
+        }
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
@@ -1015,6 +1037,47 @@ impl Outbound {
             activity.subagent_ended(subagent);
             audience.tell_activity();
         }
+    }
+
+    /// The main agent's call `done` finished, which commits its todo list
+    /// when it updated one.
+    pub(crate) fn todo_call_done(&self, done: &ToolDoneEvent) {
+        let Some(todos) = done.output.todo_update(done.is_error) else {
+            return;
+        };
+        let mut audience = locked(&self.0);
+        audience
+            .todo_calls
+            .insert(done.id.clone(), Arc::new(done.output.clone()));
+        audience.set_todos(Some(todos));
+    }
+
+    /// The session opened on `todos`, the list its stored history last
+    /// committed, `outputs` holding what its stored calls returned.
+    pub(crate) fn todos_restored(
+        &self,
+        outputs: &HashMap<String, Arc<ToolOutput>>,
+        todos: Option<&[TodoItem]>,
+    ) {
+        let mut audience = locked(&self.0);
+        audience.todo_calls.extend(
+            outputs
+                .iter()
+                .filter(|(_, output)| output.todo_update(false).is_some())
+                .map(|(id, output)| (id.clone(), Arc::clone(output))),
+        );
+        audience.set_todos(todos);
+    }
+
+    /// The session's history was replaced by `history`, as a revert, an
+    /// unrevert or a rewind does, which commits the list it last committed.
+    pub(crate) fn todos_reread(&self, history: &HistorySnapshot) {
+        let mut audience = locked(&self.0);
+        let todos = stored_todos(
+            history.archived.iter().chain(history.messages.iter()),
+            |call_id| audience.todo_calls.get(call_id).map(Arc::as_ref),
+        );
+        audience.set_todos(todos.as_deref());
     }
 
     pub(crate) fn shells_running(&self, shells: usize) {

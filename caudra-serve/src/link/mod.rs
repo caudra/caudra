@@ -672,6 +672,7 @@ impl LinkHub {
                             activity.subagents.iter().map(pane_subagent).collect(),
                             activity.more,
                             activity.shells,
+                            activity.todos.clone(),
                         ),
                         None => status,
                     }

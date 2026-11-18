@@ -27,6 +27,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
 use caudra_link::control::ProcessKind;
+use caudra_link::todos::TodoSummary;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::{StateDir, StorageError};
@@ -107,6 +108,10 @@ pub struct Activity {
     pub more: usize,
     /// The shell executions still running, in a turn or in the background.
     pub shells: usize,
+    /// The list the main agent last committed. `None` where it never wrote
+    /// one, and where the holder does not say, as a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos: Option<TodoSummary>,
 }
 
 /// The first [`MAX_LISTED_SUBAGENTS`] of `subagents` under names cut to
@@ -130,6 +135,7 @@ impl Activity {
             subagents,
             more,
             shells,
+            todos: None,
         }
     }
 }
@@ -328,6 +334,10 @@ pub(crate) struct SessionStatus {
     /// say, as a node too old to tell them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shells: Option<usize>,
+    /// The main agent's todo list. `None` where it never wrote one, and where
+    /// the holder does not say, as a terminal or a node too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos: Option<TodoSummary>,
     /// `None` once the session is open nowhere.
     pub holder: Option<Holder>,
     /// The server closed the session, which has not stopped yet.
@@ -439,13 +449,14 @@ struct Listed {
 
 impl SessionStatus {
     fn new(session: SessionId, holder: Holder, activity: Option<Activity>) -> Self {
-        let (state, subagents, more, shells) =
-            activity.map_or((None, Vec::new(), 0, None), |activity| {
+        let (state, subagents, more, shells, todos) =
+            activity.map_or((None, Vec::new(), 0, None, None), |activity| {
                 (
                     Some(activity.state),
                     activity.subagents,
                     activity.more,
                     Some(activity.shells),
+                    activity.todos,
                 )
             });
         Self {
@@ -455,6 +466,7 @@ impl SessionStatus {
             subagents,
             more,
             shells,
+            todos,
             holder: Some(holder),
             stopping: false,
             held_by: None,
@@ -482,6 +494,7 @@ impl SessionStatus {
             subagents: Vec::new(),
             more: 0,
             shells: None,
+            todos: None,
             holder: Some(holder),
             stopping: false,
             held_by: Some(held_by),
@@ -491,13 +504,21 @@ impl SessionStatus {
     }
 
     /// What a linked node told its session runs: `subagents`, as many
-    /// `more` it does not list, and `shells`.
-    pub(crate) fn running(self, subagents: Vec<PaneSubagent>, more: usize, shells: usize) -> Self {
+    /// `more` it does not list, `shells`, and its `todos`, held to the
+    /// bounds a list told here keeps.
+    pub(crate) fn running(
+        self,
+        subagents: Vec<PaneSubagent>,
+        more: usize,
+        shells: usize,
+        todos: Option<TodoSummary>,
+    ) -> Self {
         let (subagents, unlisted) = listed(subagents);
         Self {
             subagents,
             more: more.saturating_add(unlisted),
             shells: Some(shells),
+            todos: todos.map(TodoSummary::bounded),
             ..self
         }
     }
@@ -511,6 +532,7 @@ impl SessionStatus {
             subagents: Vec::new(),
             more: 0,
             shells: None,
+            todos: None,
             holder: None,
             stopping: false,
             held_by: None,
@@ -1256,6 +1278,7 @@ mod tests {
     use axum::body::to_bytes;
     use caudra_agent::peers::MAX_LABEL_BYTES;
     use caudra_browser::wire::InstallProgress;
+    use caudra_link::todos::{MAX_LIVE_TODOS, TodoState};
     use caudra_storage::StateClass;
     use caudra_storage::sessions::{OpenSession, Session, SessionLease};
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
@@ -1281,6 +1304,7 @@ mod tests {
     const SHORT_LIFETIME: Duration = Duration::from_millis(300);
     const SUBAGENT_ID: &str = "task-1";
     const SUBAGENT_NAME: &str = "explore";
+    const FOCUS_VECTORS: &str = include_str!("../web/src/chat/todos/focus-vectors.json");
     const EVENT_FIELD: &str = "event: ";
     const DATA_FIELD: &str = "data: ";
     const NEVER_SENT: &str = "the stream sent no event in time";
@@ -1749,6 +1773,85 @@ mod tests {
 
         assert_eq!(status.subagents.len(), MAX_LISTED_SUBAGENTS);
         assert_eq!(status.more, 1);
+    }
+
+    fn todo_summary(states: &[TodoState]) -> TodoSummary {
+        TodoSummary::of(states, |state| (SUBAGENT_NAME, *state))
+    }
+
+    #[test]
+    fn a_stream_tells_the_todo_list_a_hosted_session_committed() {
+        let own = SessionId::generate();
+        let (server, feed, _terminals) = serve(vec![own], SERVE_LIMITS);
+        let started = todo_summary(&[TodoState::InProgress, TodoState::Pending]);
+        let moved_on = todo_summary(&[TodoState::Completed, TodoState::InProgress]);
+        feed.hosted(
+            own,
+            Activity {
+                todos: Some(started.clone()),
+                ..working()
+            },
+        );
+        let mut events = Events::open(&server);
+        let [opened] = events.snapshot(&server).try_into().unwrap();
+
+        feed.hosted(
+            own,
+            Activity {
+                todos: Some(moved_on.clone()),
+                ..working()
+            },
+        );
+
+        assert_eq!(opened.todos, Some(started));
+        assert_eq!(events.change(&server).todos, Some(moved_on));
+    }
+
+    #[test]
+    fn a_session_whose_holder_tells_no_list_carries_none() {
+        let session = SessionId::generate();
+
+        let status = SessionStatus::new(session, Holder::Terminal, Some(working()));
+
+        assert!(
+            serde_json::to_value(&status)
+                .unwrap()
+                .get("todos")
+                .is_none()
+        );
+    }
+
+    #[derive(Deserialize)]
+    struct FocusVectors {
+        window: usize,
+        cases: Vec<FocusCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct FocusCase {
+        name: String,
+        statuses: Vec<TodoState>,
+        focus: Option<usize>,
+        first: usize,
+    }
+
+    /// The page's todo panel and a session's status agree on which item is
+    /// in focus and where the items shown start.
+    #[test]
+    fn the_todo_focus_matches_the_pages() {
+        let vectors: FocusVectors = serde_json::from_str(FOCUS_VECTORS).unwrap();
+        assert_eq!(vectors.window, MAX_LIVE_TODOS);
+
+        for case in vectors.cases {
+            let summary = todo_summary(&case.statuses);
+
+            assert_eq!(
+                (summary.focus, summary.first),
+                (case.focus, case.first),
+                "{}",
+                case.name
+            );
+        }
     }
 
     #[test]
