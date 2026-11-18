@@ -588,6 +588,24 @@ test("an interruption end that names no session ends no notice", async () => {
   expect(store.getState().sessions[SESSION]!.interrupted).toEqual(INTERRUPTED)
 })
 
+test("revealing in a session's chat opens it over any child it showed and holds the target until the chat took it", async () => {
+  const { store } = start(new ScriptedAgent())
+  const listed = { id: SESSION, cwd: DIR, title: null }
+  store.getState().open(listed)
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  store.getState().openChild(SESSION, "tsk_child")
+
+  store.getState().revealInChat(listed, { kind: "shell" })
+
+  expect(store.getState().activeSessionId).toBe(SESSION)
+  expect(store.getState().openChildren).toEqual({})
+  expect(store.getState().chatReveal).toEqual({ [SESSION]: { kind: "shell" } })
+
+  store.getState().revealedInChat(SESSION)
+
+  expect(store.getState().chatReveal).toEqual({})
+})
+
 /** A store whose server says another process, `HOLDER_PID`, holds
  * `HELD_SESSION` and answers a take-over of it with `answer`, recording what
  * each asked for. */

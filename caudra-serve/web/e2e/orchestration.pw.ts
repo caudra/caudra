@@ -52,6 +52,7 @@ import {
   OPEN_CONVERSATION,
   STOP_CHILD,
 } from "../src/chat/children/words"
+import { JUMP_TO_LATEST } from "../src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
 import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
 import { startSession } from "./actions"
@@ -108,8 +109,21 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     ).toBeVisible()
     await modelReached(ORCHESTRATION_WAIT)
     await expect.poll(() => saves.some((save) => save.messages > ORCHESTRATION_PAGE_MESSAGES)).toBe(true)
-    if (info.project.name === "desktop")
+    if (info.project.name === "desktop") {
+      const row = page.locator('[data-testid="session-row"][data-active="true"]')
+      const timeline = page.getByTestId("timeline")
+      await expect(row.getByTestId("subagent-count")).toBeVisible()
+      await expect(row.locator("xpath=ancestor::li[1]").locator("ul")).toHaveCount(0)
+      await expect(timeline).toHaveAttribute("data-follow", "following")
+      await row.hover()
+      const card = page.getByTestId("rail-card")
+      await card.getByRole("button", { name: ORCHESTRATION_LABEL }).click()
+      await expect(card).toBeHidden()
+      await expect(timeline).toHaveAttribute("data-follow", "released")
+      await expect(delegationCard(page, { label: ORCHESTRATION_LABEL })).toBeInViewport()
+      await page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) }).click()
       await page.getByRole("button", { name: "Open right panel" }).click()
+    }
     await page
       .getByRole("navigation", {
         name: info.project.name === "desktop" ? "Right panel" : "Workspace",

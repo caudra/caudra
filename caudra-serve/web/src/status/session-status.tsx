@@ -1,10 +1,8 @@
-import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, SquareTerminalIcon, TerminalIcon } from "lucide-react"
+import { CloudOffIcon, MonitorIcon, TerminalIcon } from "lucide-react"
 
-import { SidebarMenuSub, SidebarMenuSubItem } from "@/components/ui/sidebar"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { SessionStatus as Status } from "@/events/stream"
 import { nodeLabel, OFFLINE, useApp, type AppState } from "@/store"
-import { TaskLink } from "@/orchestration/task-link"
 
 export const IN_TERMINAL = "in terminal"
 export const STOPPING = "Stopping"
@@ -105,44 +103,4 @@ export function useSubagents(id: string): number {
  * holder does not say. */
 export function useShells(id: string): number | null {
   return useApp((state) => statusOf(state.statuses, id)?.shells ?? null)
-}
-
-/** The subagents the session still runs, oldest first, how many more it
- * runs than it lists, and how many shell commands it runs. */
-export function SessionSubagents({ id }: { id: string }) {
-  const status = useSessionStatus(id)
-  const shells = status?.shells ?? 0
-  if (status === undefined || (status.subagents.length === 0 && status.more === 0 && shells === 0)) {
-    return null
-  }
-  return (
-    <SidebarMenuSub data-testid="subagents">
-      {status.subagents.map((subagent) => (
-        <SidebarMenuSubItem
-          key={subagent.id}
-          className="flex items-center gap-1.5 px-2 py-0.5 text-xs text-muted-foreground"
-          data-testid="subagent"
-        >
-          <LoaderCircleIcon aria-hidden className="size-3 shrink-0 animate-spin" />
-          <TaskLink sessionId={id} taskId={subagent.id}>
-            <span className="truncate">{subagent.name}</span>
-          </TaskLink>
-        </SidebarMenuSubItem>
-      ))}
-      {status.more > 0 && (
-        <SidebarMenuSubItem className="px-2 py-0.5 text-xs text-muted-foreground" data-testid="more-subagents">
-          {moreSubagents(status.more)}
-        </SidebarMenuSubItem>
-      )}
-      {shells > 0 && (
-        <SidebarMenuSubItem
-          className="flex items-center gap-1.5 px-2 py-0.5 text-xs text-muted-foreground"
-          data-testid="session-shells"
-        >
-          <SquareTerminalIcon aria-hidden className="size-3 shrink-0" />
-          {shellsLabel(shells)}
-        </SidebarMenuSubItem>
-      )}
-    </SidebarMenuSub>
-  )
 }

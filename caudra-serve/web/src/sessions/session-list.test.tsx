@@ -590,15 +590,17 @@ test("Recent heads each day group its rows span, in their order, and draws no he
   expect(container.querySelector(RECENT_DIVIDER)).toBeNull()
 })
 
-test("the open row lists the shells its session runs in place of the counts", async () => {
+test("the open row counts its subagents and shells on one line, as every other row does", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
   await store.getState().refreshSessions()
-  store.setState({ statuses: { busy: statusOf("busy", "working", 0, SHELLS) }, activeSessionId: "busy" })
+  store.setState({ statuses: { busy: statusOf("busy", "working", SUBAGENTS, SHELLS) }, activeSessionId: "busy" })
 
   const container = mount(store, <SessionList />)
+  const item = container.querySelector(SESSION_ROW)!.closest("li")!
 
-  expect(container.querySelector('[data-testid="session-shells"]')?.textContent).toBe(shellsLabel(SHELLS))
-  expect(container.querySelector(SHELL_COUNT)).toBeNull()
+  expect(item.querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
+  expect(item.querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
+  expect(item.querySelector("ul")).toBeNull()
 })
 
 test("a session whose id an object's prototype answers to is not held", async () => {

@@ -89,7 +89,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
           </SidebarMenuButton>
         </HoverCardTrigger>
         <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
-          <RailCard session={session} pill={pill} />
+          <RailCard session={session} pill={pill} onReveal={() => setCard(false)} />
         </HoverCardContent>
       </HoverCard>
     </SidebarMenuItem>

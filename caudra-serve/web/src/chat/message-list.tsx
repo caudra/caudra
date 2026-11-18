@@ -8,6 +8,7 @@ import { FollowOutput } from "@/chat/follow-output"
 import { inCapturedWindow } from "@/chat/following-window"
 import { NearRoot } from "@/chat/near"
 import { itemsOf } from "@/chat/reducer"
+import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
@@ -108,7 +109,9 @@ export const MessageList = memo(function MessageList({
   sessionId = "",
   rootSessionId = sessionId,
   running = false,
-  turnFooter
+  turnFooter,
+  reveal,
+  onRevealed
 }: {
   transcript: TranscriptSource
   sessionId?: string
@@ -117,6 +120,9 @@ export const MessageList = memo(function MessageList({
   running?: boolean
   /** What shows under the last row of the turn the prompt `messageId` started. */
   turnFooter?: (messageId: string) => ReactNode
+  /** Items to scroll to, the last one shown, and then to call `onRevealed`. */
+  reveal?: readonly string[]
+  onRevealed?: () => void
 }) {
   const rows = useRows(transcript)
   const density = useDensity(sessionId)
@@ -183,6 +189,13 @@ export const MessageList = memo(function MessageList({
     },
     [dispatch]
   )
+  useEffect(() => {
+    if (!reveal?.length) return
+    const index = lastRowOf(rows, reveal)
+    if (index < 0) return
+    goTo(index)
+    onRevealed?.()
+  }, [reveal, rows, goTo, onRevealed])
   const media = useCallback(() => sessionMedia(itemsOf(transcript.get())), [transcript])
   useLayoutEffect(() => {
     const added = rows.length - seen.current.rows

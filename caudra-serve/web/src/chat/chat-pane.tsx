@@ -14,6 +14,7 @@ import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
+import { revealKeys } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "@/chat/todos/panel"
 import { SessionControlsPanel } from "@/controls/button"
@@ -181,6 +182,13 @@ function Session({ session }: { session: ChatSession }) {
     ),
     [session.id]
   )
+  const revealing = useApp((state) => state.chatReveal[session.id])
+  const revealedInChat = useApp((state) => state.revealedInChat)
+  const reveal = useMemo(() => (revealing === undefined ? undefined : revealKeys(session, revealing)), [session, revealing])
+  const revealed = useCallback(() => revealedInChat(session.id), [revealedInChat, session.id])
+  useEffect(() => {
+    if (reveal?.length === 0 && session.readiness !== "loading") revealed()
+  }, [reveal, session.readiness, revealed])
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
   const actions = useMemo(
@@ -218,7 +226,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">

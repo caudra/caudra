@@ -1,6 +1,8 @@
 import { z } from "zod"
 
 export const TASK_METHODS = ["_caudra/task/backgrounded", "_caudra/task/completed"] as const
+/** The states of a task that has not ended. */
+export const ACTIVE_TASKS: ReadonlySet<string> = new Set(["queued", "running", "cancelling"])
 export const taskReportSchema = z.object({
   sessionId: z.string(),
   taskId: z.string(),

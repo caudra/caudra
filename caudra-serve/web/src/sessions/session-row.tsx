@@ -55,7 +55,6 @@ import {
 import { SelectionContext } from "@/sessions/selection"
 import {
   SessionHolder,
-  SessionSubagents,
   shellsLabel,
   STOPPING,
   subagentsLabel,
@@ -249,12 +248,6 @@ export function useSessionLabel(session: ListedSession): string {
   return sessionLabel(session, openTitle)
 }
 
-/** The subagents and shells of the open session; any other row only counts its own. */
-export function OpenSubagents({ id }: { id: string }) {
-  const active = useApp((state) => state.activeSessionId === id)
-  return active ? <SessionSubagents id={id} /> : null
-}
-
 export function SessionRow({ session }: { session: ListedSession }) {
   const now = useNow()
   const open = useApp((state) => state.open)
@@ -403,12 +396,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </span>
           )}
           <SessionHolder id={session.id} node={nodeOf(session)} />
-          {!active && (
-            <>
-              <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
-              <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
-            </>
-          )}
+          <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
+          <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
           {model && (
             <span className="ml-auto shrink-0 rounded-sm border px-1 leading-4" data-testid="session-model">
               {model}
@@ -436,7 +425,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
         {content}
       </HoverCardTrigger>
       <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
-        <RailCard session={session} pill={pill} />
+        <RailCard session={session} pill={pill} onReveal={dismissCard} />
       </HoverCardContent>
     </HoverCard>
   )
@@ -482,7 +471,6 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </DropdownMenu.Trigger>
           </div>
         )}
-        <OpenSubagents id={session.id} />
         {activated && (
           <Suspense fallback={null}>
             <SessionMenu session={session} renaming={renaming} setRenaming={setRenaming} />

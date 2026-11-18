@@ -19,6 +19,7 @@ import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
+import type { ChatTarget } from "@/chat/reveal"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
@@ -75,6 +76,12 @@ export interface ChatState {
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   /** The child conversation each session shows beside or over its own, by session id. */
   openChildren: Record<string, string>
+  /** What each session's chat scrolls to once it shows the session, by session id. */
+  chatReveal: Record<string, ChatTarget>
+  /** Shows `session`'s own conversation and scrolls it to `target`. */
+  revealInChat: (session: OpenTarget, target: ChatTarget) => void
+  /** Forgets what `sessionId`'s chat was to scroll to, once it did or cannot. */
+  revealedInChat: (sessionId: string) => void
   queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery, draft?: Draft) => boolean
   /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
   planChoices: Record<string, HeldPrompt[]>
@@ -294,6 +301,16 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
       },
       openChild: (sessionId, subagentId) => dispatch({ type: "OpenedChild", sessionId, subagentId }),
+      chatReveal: {},
+      revealInChat: (session, target) => {
+        get().open(session)
+        if (Object.hasOwn(get().openChildren, session.id)) get().openChild(session.id, null)
+        set({ chatReveal: { ...get().chatReveal, [session.id]: target } })
+      },
+      revealedInChat: (sessionId) => {
+        const { [sessionId]: _done, ...rest } = get().chatReveal
+        set({ chatReveal: rest })
+      },
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
       listTasks: async (sessionId) => {
         const through = connected(sessionId)
