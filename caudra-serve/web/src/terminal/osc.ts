@@ -1,4 +1,5 @@
 import type { IDisposable, IMarker, Terminal } from "@xterm/xterm"
+import { fromBase64 } from "@/lib/base64"
 import type { Progress, ProgressState, PromptState } from "@/terminal/signals"
 
 /** OSC numbers the page acts on beside xterm's own titles and links. */
@@ -116,8 +117,7 @@ export function parseClipboard(data: string): string | null {
   const payload = data.slice(split + 1)
   if (payload === "" || payload === CLIPBOARD_QUERY || payload.length > MAX_CLIPBOARD_BASE64) return null
   try {
-    const binary = atob(payload)
-    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)))
+    return new TextDecoder("utf-8", { fatal: true }).decode(fromBase64(payload))
   } catch {
     return null
   }

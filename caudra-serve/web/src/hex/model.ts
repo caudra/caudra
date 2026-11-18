@@ -1,3 +1,5 @@
+import { toBase64 } from "@/lib/base64"
+
 export const INVALID_OFFSET = "Enter a decimal offset or hex such as 0x1f or 1Fh."
 export const MISSING_VALUE = "—"
 export const INVALID_UTF8 = "invalid"
@@ -52,7 +54,7 @@ export function chunksFor(offset: number, length: number, size: number) {
 export function encodeSelection(bytes: Uint8Array, format: CopyFormat) {
   if (format === "hex") return Array.from(bytes, formatByte).join(" ")
   if (format === "text") return Array.from(bytes, byte => printable(byte, ".")).join("")
-  return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(""))
+  return toBase64(bytes)
 }
 
 function utf8(bytes: Uint8Array) {
