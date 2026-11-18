@@ -26,7 +26,7 @@ import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
-import { baseName } from "@/lib/paths"
+import { closedNotice, REOPEN } from "@/headless/composer"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
 import { StatusStrip } from "#web/status/strip"
@@ -90,12 +90,6 @@ function MissingSession({ sessionId }: { sessionId: string }) {
       <DirectoryForm action="Open session" testId="open-session" onOpen={(cwd) => openIn(sessionId, cwd)} />
     </div>
   )
-}
-
-export const REOPEN = "Reopen"
-
-export function closedNotice(worktree: string): string {
-  return `This chat closed so its worktree, ${baseName(worktree)}, could be removed.`
 }
 
 /** The server closed the session so its worktree could be removed; reopening

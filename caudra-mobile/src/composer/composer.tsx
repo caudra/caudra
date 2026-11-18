@@ -3,16 +3,17 @@ import { useContext, useState } from "react"
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native"
 
 import { PDF_FEATURE } from "@/acp/composer"
-import type { ChatSession, Readiness } from "@/chat/types"
+import type { ChatSession } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
-import { unsentText } from "@/headless/composer"
+import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
+import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { nativeNotifier } from "~/servers/notifier"
@@ -24,11 +25,6 @@ const MAX_INPUT_LINES_CLASS = "max-h-40"
 const NO_QUEUE_LANE = "held"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
-/** Why the composer takes no text, by what keeps the session: the phone can neither take it over nor reopen it. */
-export const LOCKED_TEXT: Partial<Record<Readiness, string>> = {
-  held: "Open in another process. Close it there to continue here.",
-  closed: "Closed. Reopen it in Caudra on the computer to go on.",
-}
 
 function ComposerButton({ label, hint, onPress, disabled, tone, testID }: { label: string; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
   const primary = tone === "primary"
@@ -77,7 +73,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const stop = useApp((state) => state.stop)
   const running = session.turn !== null
   const defers = useApp((state) => promptDefers(running, controlsOf(state, session.id).queue))
-  const locked = LOCKED_TEXT[session.readiness] ?? null
+  const locked = lockedText(session.readiness)
   const later = useApp((state) => sendsLater(state, session.id))
   const sendable = (ready || later) && !reading && hasPrompt(draft)
   const commands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
@@ -119,6 +115,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   return (
     <View testID="composer" className="gap-2 border-t border-border bg-background px-3 py-2">
+      {session.readiness === "held" && session.blockedBy !== null && <HeldNote session={session} holder={session.blockedBy} />}
+      {session.readiness === "closed" && session.closedFor !== null && <ClosedNote sessionId={session.id} worktree={session.closedFor} />}
       <HeldPrompts sessionId={session.id} />
       <Waiting sessionId={session.id} />
       {draft.attachments.length > 0 && (

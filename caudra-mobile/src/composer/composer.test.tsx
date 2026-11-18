@@ -10,9 +10,10 @@ import type { ChatSession, Readiness } from "@/chat/types"
 import { ATTACHMENTS_TOO_LARGE, MAX_ATTACHMENTS, type Attachment } from "@/composer/draft"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL } from "@/composer/send-keys"
 import { featureNotice } from "@/connection/compatibility"
+import { lockedText } from "@/headless/composer"
 import { MAY_HAVE_BEEN_SENT } from "@/headless/held-prompts"
 import { StoreContext, type AppState } from "@/store"
-import { Composer, LOCKED_TEXT } from "~/composer/composer"
+import { Composer } from "~/composer/composer"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 
@@ -44,7 +45,7 @@ test.each(LOCKED)("a %s session says why it takes no text and offers only a disa
 
   const prompt = screen.getByTestId("prompt")
   expect(prompt).toHaveProp("editable", false)
-  expect(prompt).toHaveProp("placeholder", LOCKED_TEXT[readiness])
+  expect(prompt).toHaveProp("placeholder", lockedText(readiness))
   expect(screen.queryByTestId("stop")).toBeNull()
   expect(screen.queryByTestId("guide")).toBeNull()
   expect(screen.getByTestId("send")).toBeDisabled()

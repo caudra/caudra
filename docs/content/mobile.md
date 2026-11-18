@@ -37,6 +37,17 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 - **Composer.** Type `/` for commands or `@` to mention a file or session. Attach a file, choose a photo, or take one with the camera.
 - **Changes, Terminal.** The chat's header opens the files each turn changed, as diffs, and a terminal in the session's directory. A file in a tool card or in **Changes** opens in an editor.
 
+### Move a session from the computer
+
+A session that a TUI on the computer holds open takes no prompts on the phone. Above the composer, a note names the holder and its process, such as `Open in a TUI (pid 1234)`. On Linux and macOS, the note offers two moves to the server:
+
+- **Move to server** asks the TUI to let go once its current turn ends. The app shows the wait.
+- **Move to server now** asks you first, then has the TUI stop the turn and the subagents it started.
+
+The TUI saves the session and closes its tab, and the chat opens on the phone with everything the TUI saved. When the TUI keeps the session, for example because its workbench has unsaved edits, the note shows the reason and the session stays in the TUI. When the server cannot ask the holder, as on Windows or with an older Caudra, the note says so and offers no move. Close the session there, then tap **Open here**. [Move a session to the server](/docs/serve/#take-over-a-session) describes the move in full.
+
+Sessions of a TUI [linked](/docs/serve/#link-a-tui) to the server need no move. The phone opens them through the TUI and steers them there. A session that the server closed to remove its worktree shows **Reopen**, which opens it from where the server moved it.
+
 ### Usage
 
 Open **Usage** in **Settings** to see each account's quota windows, reset times, and the age of its last reading. **Refresh** asks the server for new readings. In a chat on the paired server, the header gauge shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.

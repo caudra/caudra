@@ -9,14 +9,12 @@ import { SHOWN_LINES } from "@/chat/budget"
 import { MODEL_OPTION } from "@/acp/wire"
 import {
   ChatPane,
-  closedNotice,
   MACHINE_NOTICES,
   omittedNote,
   omittedSettingsNote,
-  REOPEN,
 } from "#web/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "#web/chat/markdown"
-import { CLOSED_PLACEHOLDER, HELD_PLACEHOLDER } from "@/headless/composer"
+import { CLOSED_PLACEHOLDER, closedNotice, HELD_PLACEHOLDER, REOPEN } from "@/headless/composer"
 import { MessageList } from "#web/chat/message-list"
 import { instanceRow, linkedNode, permission, INSTANCE, LINKED } from "@/chat/machine/fixtures"
 import { DeferredBody, LOAD_FULL, readablePreview } from "#web/chat/deferred-output"
@@ -34,7 +32,7 @@ import {
   TAKE_OVER_DETAIL,
   TAKE_OVER_NOW_QUESTION,
   TAKING_OVER,
-} from "#web/sessions/held-banner"
+} from "@/headless/held-session"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { shownList } from "#web/test/plain-list"
 import { LONE_SEAT, seated } from "#web/test/seat"
