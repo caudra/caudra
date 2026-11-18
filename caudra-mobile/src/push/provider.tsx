@@ -7,11 +7,11 @@ import { createStore } from "zustand/vanilla"
 
 import type { Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
+import { parsePushRoute } from "@/push/route"
 import { chatHref, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
 import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
-import { parsePushRoute } from "~/push/route"
 import type { Registry } from "~/servers/registry"
 import { applePush, push, type Distributor, type LiveSettings, type OpenedNotification, type PromotionStatus } from "../../modules/push"
 

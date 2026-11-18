@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test"
 
-import { parsePushRoute } from "./route"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { parsePushRoute } from "@/push/route"
 
-const LINKED = "L".repeat(43)
+const LINKED = nodeIdSchema.parse("L".repeat(43))
 
 describe("push routes", () => {
   test.each(["caudra://n/self/s/session", "caudra-debug://n/self/s/session", "caudra-dev:///n/self/s/session", "/n/self/s/session"])("parses %s independently of the installed scheme", (url) => {
-    expect(parsePushRoute(url)).toEqual({ node: "self", session: "session" })
+    expect(parsePushRoute(url)).toEqual({ node: SELF_NODE, session: "session" })
   })
   test.each(["/settings", "caudra://n/self/s/", "caudra://n/self/s/%2fother", "caudra://n/../s/session", "caudra://n/self/s/session?x=1", "caudra://n/self/s/%zz", "https://other/n/self/s/session"])("rejects %s", (url) => {
     expect(parsePushRoute(url)).toBeNull()
