@@ -1,5 +1,5 @@
 import { useRef } from "react"
-import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
+import { InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
 import { useShell, type Shell } from "@/components/shell"
@@ -37,6 +37,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
           { id: "devices", label: "Open Devices", run: shell.openDevices },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
+          { id: "inbox", label: "Open Inbox", run: shell.openInbox },
           ...(webhooks ? [{ id: "webhooks", label: "Open Webhooks", run: shell.openWebhooks }] : []),
         ]
       : []),
@@ -48,7 +49,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openNodes, openIntegrations, openWebhooks } = useShell()
+  const { openHelp, openDevices, openNodes, openIntegrations, openWebhooks, openInbox } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -136,6 +137,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
           <PlugIcon />
           Integrations…
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
+          <InboxIcon />
+          Inbox…
         </DropdownMenuItem>
         {webhooks && (
           <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">

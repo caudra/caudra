@@ -402,6 +402,18 @@ impl MailQueue {
         Ok(queue)
     }
 
+    pub fn queued_row(&self, id: i64) -> Result<Option<QueuedMail>, SessionError> {
+        self.database
+            .connection()
+            .query_row(
+                &format!("SELECT {QUEUE_COLUMNS} FROM mail_queue WHERE id = ?1"),
+                [id],
+                |row| Ok(queued_row(row)),
+            )
+            .optional()?
+            .transpose()
+    }
+
     pub fn attempted(&self, id: i64) -> Result<(), SessionError> {
         self.database.connection().execute(
             "UPDATE mail_queue SET attempts = attempts + 1 WHERE id = ?1",

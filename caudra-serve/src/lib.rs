@@ -16,6 +16,7 @@ mod docs;
 mod events;
 mod grouped;
 mod holder;
+mod inbox;
 mod instance;
 mod integrations;
 mod interfaces;

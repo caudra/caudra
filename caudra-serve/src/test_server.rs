@@ -243,6 +243,23 @@ impl TestServer {
         )
     }
 
+    /// [`Self::start_with_access`] hosting its sessions in `acp`.
+    pub(crate) fn start_hosting_with_access(acp: Arc<dyn AcpConnector>, access: Access) -> Self {
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            access,
+            acp,
+            projects_of,
+            no_status(),
+            offline(),
+        )
+    }
+
     /// A server bound to `ip` rather than loopback.
     pub(crate) fn start_bound(ip: IpAddr) -> Self {
         let (state, state_dir) = fresh_state();

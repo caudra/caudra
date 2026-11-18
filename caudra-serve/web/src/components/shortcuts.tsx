@@ -44,6 +44,7 @@ import {
 } from "@/lib/keybindings"
 import { NodesPanel } from "@/nodes/nodes-panel"
 import { WebhooksPanel } from "@/webhooks/webhooks-panel"
+import { InboxPanel } from "@/inbox/inbox-panel"
 import { usePanel } from "@/router"
 import type { ListedSession } from "@/sessions/api"
 import { useApp, webhooksOn } from "@/store"
@@ -99,7 +100,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [creating, setCreating] = useState(false)
   const [newTab, setNewTab] = useState(false)
   const [starting, setStarting] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "webhooks" | "issues" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "webhooks" | "inbox" | "issues" | null>(null)
   const worktree = useWorktree()
   const boardTree = useBoardWorktree(worktree)
   const openPullRequests = useOpenPullRequests()
@@ -121,6 +122,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openNodes: () => setSheet("nodes"),
       openIntegrations: () => setSheet("integrations"),
       openWebhooks: () => setSheet("webhooks"),
+      openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
     }),
     []
@@ -350,6 +352,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       <WebhooksPanel
         open={sheet === "webhooks"}
         onOpenChange={(open) => setSheet(open ? "webhooks" : null)}
+        onCloseAutoFocus={returnFromSheet}
+      />
+      <InboxPanel
+        open={sheet === "inbox"}
+        onOpenChange={(open) => setSheet(open ? "inbox" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}

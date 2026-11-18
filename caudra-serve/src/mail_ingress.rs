@@ -25,8 +25,10 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::auth::{is_token, require_ingress_origin};
+use crate::inbox::MAX_INBOX_STREAMS;
 use crate::routes::AppState;
 
 const TEXT_LIMIT: usize = 32 * 1024;
@@ -52,13 +54,15 @@ const IN_FLIGHT: &str = "request_in_flight";
 const RATE_LIMITED: &str = "rate_limited";
 const DAILY_MESSAGES: &str = "daily_messages";
 const DAILY_BYTES: &str = "daily_bytes";
-const UNAVAILABLE: &str = "mail_unavailable";
+pub(crate) const UNAVAILABLE: &str = "mail_unavailable";
 const NOT_FOUND: &str = "token_not_found";
 
 pub(crate) struct MailIngress {
     pub(crate) state: StateDir,
     pub(crate) router: MailRouter<SqliteMailStore>,
     pub(crate) node: SenderNode,
+    /// A slot for each inbox event stream open.
+    pub(crate) inbox_streams: Arc<Semaphore>,
 }
 
 pub(crate) fn service(state: &AppState) -> Result<Arc<MailIngress>, MailError> {
@@ -75,6 +79,7 @@ impl MailIngress {
             state,
             router,
             node,
+            inbox_streams: Arc::new(Semaphore::new(MAX_INBOX_STREAMS)),
         }
     }
 
@@ -309,6 +314,8 @@ fn json_response(body: String) -> Response {
 pub(crate) struct MailError {
     status: StatusCode,
     reason: &'static str,
+    /// What the refusal said beyond its reason, such as a policy's words.
+    detail: Option<String>,
     retry_after: Option<u64>,
 }
 
@@ -317,7 +324,14 @@ impl MailError {
         Self {
             status,
             reason,
+            detail: None,
             retry_after: None,
+        }
+    }
+    pub(crate) fn with_detail(self, detail: String) -> Self {
+        Self {
+            detail: Some(detail),
+            ..self
         }
     }
     pub(crate) fn bad(reason: &'static str) -> Self {
@@ -337,16 +351,19 @@ impl MailError {
     }
     fn limited(reason: &'static str, retry_after: u64) -> Self {
         Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            reason,
             retry_after: Some(retry_after),
+            ..Self::new(StatusCode::TOO_MANY_REQUESTS, reason)
         }
     }
 }
 
 impl IntoResponse for MailError {
     fn into_response(self) -> Response {
-        let mut response = (self.status, Json(json!({"reason": self.reason}))).into_response();
+        let body = match self.detail {
+            Some(detail) => json!({"reason": self.reason, "detail": detail}),
+            None => json!({"reason": self.reason}),
+        };
+        let mut response = (self.status, Json(body)).into_response();
         if let Some(retry) = self.retry_after {
             response.headers_mut().insert(RETRY_AFTER, retry.into());
         }

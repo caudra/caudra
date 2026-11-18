@@ -1,0 +1,101 @@
+import type { StateCreator } from "zustand/vanilla"
+
+import { inboxApi, MessagingOff, readInboxEvents, type Decided, type Decision, type HeldReview, type InboxItem } from "@/inbox/api"
+import type { AppState } from "@/store"
+import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
+
+/** The hub's inbox as far as the page read it, or `off` while the hub routes no mail. */
+export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null } | { kind: "off" }
+
+export interface InboxState {
+  /** Once listed. */
+  inboxListing: InboxListing | null
+  /** What the hub last refused, beside the list it keeps. */
+  inboxError: string | null
+  /** Reads the first page again, dropping the pages read after it. */
+  refreshInbox: () => Promise<void>
+  /** Reads the page after the last one read. */
+  moreInbox: () => Promise<void>
+  /** Asks the machine holding the message for its review. Throws what the hub said. */
+  reviewHeld: (row: number) => Promise<HeldReview>
+  /** Hands the owner's decision to the machine holding the message, under
+   * the review it answers. Throws what the hub said. */
+  decideHeld: (row: number, review: HeldReview, decision: Decision) => Promise<Decided>
+  /** Reads the inbox again each time the hub says it may have changed, until
+   * the returned function stops it. */
+  followInbox: () => () => void
+}
+
+export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], InboxState> {
+  return (set, get) => {
+    const api = inboxApi(fetch, storage)
+    let listing = 0
+    let reading: Promise<void> | null = null
+    let again = false
+
+    async function refreshInbox() {
+      const attempt = ++listing
+      try {
+        const page = await api.list()
+        if (attempt === listing) set({ inboxListing: { kind: "listed", items: page.items, next: page.next }, inboxError: null })
+      } catch (error) {
+        if (attempt !== listing) return
+        if (error instanceof MessagingOff) set({ inboxListing: { kind: "off" }, inboxError: null })
+        else set({ inboxError: failureText(error, get().refresh) })
+      }
+    }
+
+    /** One read at a time, and one more after it when the hub told of a change meanwhile. */
+    function changed() {
+      if (reading !== null) {
+        again = true
+        return
+      }
+      reading = refreshInbox().finally(() => {
+        reading = null
+        if (again) {
+          again = false
+          changed()
+        }
+      })
+    }
+
+    return {
+      inboxListing: null,
+      inboxError: null,
+      refreshInbox,
+      moreInbox: async () => {
+        const current = get().inboxListing
+        if (current?.kind !== "listed" || current.next === null) return
+        const attempt = listing
+        try {
+          const page = await api.list(current.next)
+          if (attempt === listing) set({ inboxListing: { kind: "listed", items: [...current.items, ...page.items], next: page.next }, inboxError: null })
+        } catch (error) {
+          if (attempt === listing) set({ inboxError: failureText(error, get().refresh) })
+        }
+      },
+      reviewHeld: (row) => api.review(row),
+      decideHeld: async (row, review, decision) => {
+        try {
+          return await api.decide(row, review, decision)
+        } finally {
+          changed()
+        }
+      },
+      followInbox: () => {
+        const stop = new AbortController()
+        void (async () => {
+          while (!stop.signal.aborted) {
+            try {
+              await readInboxEvents(fetch, storage, stop.signal, changed)
+            } catch {
+              return
+            }
+          }
+        })()
+        return () => stop.abort()
+      },
+    }
+  }
+}

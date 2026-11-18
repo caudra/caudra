@@ -27,7 +27,7 @@ use futures_lite::future;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-pub use super::hub_store::SqliteMailStore;
+pub use super::hub_store::{InboxChanged, SqliteMailStore};
 pub use caudra_storage::mail::{AgentPin, MailCounts, NewMail, QueuedMail};
 pub use command::{ExternalSender, HubHistory};
 
@@ -37,6 +37,7 @@ use super::mail::{
 };
 
 mod command;
+mod inbox;
 mod memory;
 mod wake;
 use super::{
@@ -46,6 +47,7 @@ use super::{
     UNKNOWN_HANDLE, generated_handles, lock, parse_handle, token, valid_handle, valid_token,
     wall_ms,
 };
+pub use inbox::{HubReview, InboxRefusal};
 pub use wake::{WakeAdmission, WakeHost, WakeRequest, WakeSender};
 
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -129,6 +131,7 @@ pub trait MailStore: Send + 'static {
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String>;
     /// `agent`'s mail, oldest row first.
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String>;
+    fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String>;
     fn attempted(&mut self, id: i64) -> Result<(), String>;
     fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String>;
     fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String>;
@@ -280,6 +283,10 @@ impl MailStore for MemoryMailStore {
             .filter(|queued| queued.mail.agent == *agent)
             .cloned()
             .collect())
+    }
+
+    fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String> {
+        Ok(self.queue.get(&id).cloned())
     }
 
     fn attempted(&mut self, id: i64) -> Result<(), String> {
@@ -473,6 +480,8 @@ struct Endpoint {
     source: Option<RosterSource>,
     outbound: flume::Sender<MailFrame>,
     forwards: HashMap<u64, PendingForward>,
+    /// The owner's reviews and decisions asked of the node, by frame id.
+    asks: HashMap<u64, flume::Sender<MailFrame>>,
     next_forward: u64,
     sends: VecDeque<u64>,
 }
@@ -644,6 +653,7 @@ impl<S: MailStore> MailRouter<S> {
                 source,
                 outbound,
                 forwards: HashMap::new(),
+                asks: HashMap::new(),
                 next_forward: 0,
                 sends: VecDeque::new(),
             },
@@ -809,13 +819,27 @@ impl<S: MailStore> MailConnection<S> {
                     let _ = outbound.send_async(MailFrame::Answer { id, answer }).await;
                 })))
             }
+            answer @ (MailFrame::Reviewed { id, .. } | MailFrame::Decided { id, .. }) => {
+                let mut state = lock(&router.state);
+                state.helloed(self.endpoint)?;
+                if let Some(asked) = state
+                    .endpoints
+                    .get_mut(&self.endpoint)
+                    .and_then(|endpoint| endpoint.asks.remove(&id))
+                {
+                    let _ = asked.try_send(answer);
+                }
+                Ok(None)
+            }
             MailFrame::Welcome { .. }
             | MailFrame::Conflict { .. }
             | MailFrame::Peers { .. }
             | MailFrame::Sent { .. }
             | MailFrame::Deliver { .. }
             | MailFrame::Claimed { .. }
-            | MailFrame::Answer { .. } => Err(MailError::Protocol(HUB_FRAME)),
+            | MailFrame::Answer { .. }
+            | MailFrame::Review { .. }
+            | MailFrame::Decide { .. } => Err(MailError::Protocol(HUB_FRAME)),
             MailFrame::Settled { .. } => Err(MailError::Protocol(HUB_FRAME)),
         }
     }
@@ -998,6 +1022,7 @@ impl<S: MailStore> Router<S> {
             let mut retry_wake = self.request_wake(&pin).await;
             let mut deferred = HashSet::new();
             let mut waits = 0;
+            let mut reread = false;
             loop {
                 let now = (self.options.clock)();
                 let next = lock(&self.state).next_forward(&pin, now, &deferred);
@@ -1051,13 +1076,17 @@ impl<S: MailStore> Router<S> {
                         deferred.clear();
                     }
                     Next::Ended if retry_wake && waits < MAX_DRAIN_RETRIES => {
-                        waits += 1;
-                        (self.options.drain_retry)().await;
+                        // A woken agent's conversation may run in this process,
+                        // whose roster the hub reads rather than hears, so the
+                        // first read comes at once.
+                        if reread {
+                            waits += 1;
+                            (self.options.drain_retry)().await;
+                        }
+                        reread = true;
                         if !lock(&self.state).draining.insert(pin.agent) {
                             return;
                         }
-                        // A woken agent's conversation may run in this process,
-                        // whose roster the hub reads rather than hears.
                         if let Some(others) = join(self.refresh()) {
                             smol::spawn(others).detach();
                         }
@@ -2074,6 +2103,9 @@ mod tests {
         }
         fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
             self.0.queued(agent)
+        }
+        fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String> {
+            self.0.queued_row(id)
         }
         fn attempted(&mut self, id: i64) -> Result<(), String> {
             self.0.attempted(id)

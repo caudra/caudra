@@ -1,13 +1,16 @@
 //! Persistent agents through the hub: the owner's `/api/agents`, and the
 //! wake that opens an agent's conversation on the node it is pinned to when
-//! mail waits for it, delivering through the conversation's inbox.
+//! mail waits for it, delivering through the conversation's inbox, and the
+//! owner's `/api/inbox` of the mail waiting on them.
 
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use caudra_agent::AgentMode;
+use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::hub::{MailStore, SqliteMailStore};
 use caudra_agent::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, handle_address};
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
@@ -22,17 +25,24 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::headless::{StopOnDrop, parts, run, state_dir};
-use super::mail::{Machine, REQUEST, TEXT, listing, routing_mail};
-use super::{HUB_LABEL, INSTANCES_FIELD, Rig, eventually};
+use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
+use super::{
+    HUB_LABEL, INSTANCES_FIELD, PAUSED_FIELD, POLICY_FIELD, Rig, StatusStream, eventually,
+};
 use crate::agents::{
     AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent, RECLAIM_MISMATCH,
     REVISION_CONFLICT, ReclaimAlias,
 };
-use crate::link::NodeParts;
+use crate::inbox::{
+    DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
+    InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW,
+};
 use crate::link::registry::node_id;
+use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
-use crate::link::{LinkStore, pair_hub};
-use crate::test_server::{Reply, private_dir};
+use crate::link::{LinkStore, LiveNodePolicy, NodeParts, pair_hub};
+use crate::mail_ingress::UNAVAILABLE;
+use crate::test_server::{Reply, TestServer, private_dir};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
 const ALIAS: &str = "deployer";
@@ -48,6 +58,12 @@ const NEVER_DELIVERED: &str = "the woken agent's inbox never got the mail";
 const NEVER_NOTED: &str = "the hub never noted why the agent did not wake";
 const NEVER_LINKED: &str = "the sender never reached the hub";
 const STILL_HELD: &str = "the hub still lists the stopped conversation";
+const NEVER_PAUSED: &str = "the hub never saw the node pause remote control";
+const NEVER_LISTED_HELD: &str = "the inbox never listed the held mail";
+const NEVER_DECIDED: &str = "the holder never took the decision";
+const ROW_PLACEHOLDER: &str = "{row}";
+const STALE_REVISION: &str = "0000000000000000";
+const VERSION_FIELD: &str = "version";
 const BUILD_MODE: &str = "build";
 const AUTO_INBOUND: &str = "auto";
 const ASK_CEILING: &str = "ask";
@@ -218,12 +234,18 @@ impl AgentMachine {
 
     /// Starts a `caudra node` process serving `host`, with this machine's messaging.
     fn start(&self, host: &Arc<AgentHost>) -> StopOnDrop {
+        self.started(host).0
+    }
+
+    /// [`Self::start`], with the process's live policy.
+    fn started(&self, host: &Arc<AgentHost>) -> (StopOnDrop, LiveNodePolicy) {
         let parts = parts(
             &state_dir(&self.state),
             &self.cwd(),
             LinkService::ALL.into(),
             false,
         );
+        let policy = parts.policy.clone();
         let (stop, _, _) = run(
             LinkStore::open(self.state.path()).unwrap(),
             NodeParts {
@@ -232,41 +254,55 @@ impl AgentMachine {
                 ..parts
             },
         );
-        stop
+        (stop, policy)
     }
 
     fn definition(&self) -> AgentDefinition {
-        AgentDefinition {
-            cwd: self.cwd().to_string_lossy().into_owned(),
-            model: None,
-            profile: None,
-            mode: BUILD_MODE.to_owned(),
-            inbound_policy: AUTO_INBOUND.to_owned(),
-            permission_ceiling: ASK_CEILING.to_owned(),
-            enabled: true,
-            wake: WakeLimits {
-                max_concurrent: NonZeroU32::MIN,
-                per_hour: NonZeroU32::MIN,
-            },
-            budget: None,
-        }
+        definition(&self.cwd())
     }
 
     /// A persistent agent pinned to this machine, answering to `alias`.
     fn agent(&self, rig: &Rig, alias: Option<&str>) -> AgentView {
-        let request = CreateAgent {
-            alias: alias.map(str::to_owned),
-            node: Some(self.id.clone()),
-            definition: self.definition(),
-        };
-        let reply = rig.send(
-            Method::POST,
-            AGENTS_PATH,
-            Some(serde_json::to_value(request).unwrap()),
-        );
-        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-        serde_json::from_str(&reply.body).unwrap()
+        create(rig, alias, Some(self.id.clone()), self.definition())
     }
+}
+
+fn definition(cwd: &Path) -> AgentDefinition {
+    AgentDefinition {
+        cwd: cwd.to_string_lossy().into_owned(),
+        model: None,
+        profile: None,
+        mode: BUILD_MODE.to_owned(),
+        inbound_policy: AUTO_INBOUND.to_owned(),
+        permission_ceiling: ASK_CEILING.to_owned(),
+        enabled: true,
+        wake: WakeLimits {
+            max_concurrent: NonZeroU32::MIN,
+            per_hour: NonZeroU32::MIN,
+        },
+        budget: None,
+    }
+}
+
+/// A persistent agent pinned to `node`, the hub's own when `None`.
+fn create(
+    rig: &Rig,
+    alias: Option<&str>,
+    node: Option<String>,
+    definition: AgentDefinition,
+) -> AgentView {
+    let request = CreateAgent {
+        alias: alias.map(str::to_owned),
+        node,
+        definition,
+    };
+    let reply = rig.send(
+        Method::POST,
+        AGENTS_PATH,
+        Some(serde_json::to_value(request).unwrap()),
+    );
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
 }
 
 /// Sends `TEXT` to `alias` from a session on another linked machine.
@@ -296,6 +332,51 @@ fn reason(reply: &Reply) -> String {
 
 fn at(template: &str, agent: &str) -> String {
     template.replace(ID_PLACEHOLDER, agent)
+}
+
+fn at_row(template: &str, row: i64) -> String {
+    template.replace(ROW_PLACEHOLDER, &row.to_string())
+}
+
+fn listed_inbox(rig: &Rig) -> InboxList {
+    let reply = rig.send(Method::GET, INBOX_PATH, None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+/// The held mail the inbox lists, once it does.
+fn held_item(rig: &Rig) -> InboxItem {
+    let mut held = None;
+    eventually(NEVER_LISTED_HELD, || {
+        held = listed_inbox(rig)
+            .items
+            .into_iter()
+            .find(|item| item.kind == ItemKind::Held);
+        held.is_some()
+    });
+    held.unwrap()
+}
+
+/// Approves row `row` under the review `token` and `revision` name.
+fn decide(rig: &Rig, row: i64, token: u64, revision: &str) -> Reply {
+    let request = DecisionRequest {
+        decision: WirePeerDecision::Approve,
+        token,
+        revision: revision.to_owned(),
+    };
+    rig.send(
+        Method::POST,
+        &at_row(DECISION_PATH, row),
+        Some(serde_json::to_value(request).unwrap()),
+    )
+}
+
+/// The first inbox version `stream` tells from here on that is at least `least`.
+fn inbox_version(stream: &mut StatusStream, rig: &Rig, least: u64) -> u64 {
+    let told = stream.until(rig, |name, told| {
+        name == INBOX_EVENT && told[VERSION_FIELD].as_u64().is_some_and(|version| version >= least)
+    });
+    told[VERSION_FIELD].as_u64().unwrap()
 }
 
 #[test]
@@ -397,6 +478,195 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
 
     noted(&rig, &agent.agent.id, expected);
     assert!(host.opens().is_empty());
+}
+
+#[test]
+fn mail_for_an_agent_whose_node_paused_remote_control_stays_queued() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let (_node, policy) = machine.started(&host);
+    rig.until_online(&machine.id, true);
+    let agent = machine.agent(&rig, Some(ALIAS));
+    policy.set_paused(true).unwrap();
+    eventually(NEVER_PAUSED, || {
+        rig.node(&machine.id).is_some_and(|node| {
+            node[INSTANCES_FIELD][0][POLICY_FIELD][PAUSED_FIELD].as_bool() == Some(true)
+        })
+    });
+    let sender = Machine::linked(&rig);
+
+    mail(&sender, ALIAS);
+
+    noted(&rig, &agent.agent.id, CONTROL_PAUSED);
+    assert!(host.opens().is_empty());
+    let problem = listed_inbox(&rig).items.pop().unwrap();
+    assert_eq!(
+        (problem.kind, problem.agent, problem.reason.as_deref()),
+        (ItemKind::QueueProblem, agent.agent.id, Some(CONTROL_PAUSED))
+    );
+}
+
+#[test]
+fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    let agent = machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    let mut versions = StatusStream::at(&rig, INBOX_EVENTS_PATH);
+    let opened = inbox_version(&mut versions, &rig, 0);
+    mail(&sender, ALIAS);
+    let woken = host.session();
+    eventually(NEVER_DELIVERED, || !woken.held().is_empty());
+    let held = held_item(&rig);
+    let row = held.row.unwrap();
+    let review = rig.send(Method::GET, &at_row(REVIEW_PATH, row), None);
+    assert_eq!(review.status, StatusCode::OK, "{}", review.body);
+    let review: ReviewReply = serde_json::from_str(&review.body).unwrap();
+
+    let stale = decide(&rig, row, review.review.token, STALE_REVISION);
+    let decided = decide(&rig, row, review.review.token, &review.revision);
+
+    inbox_version(&mut versions, &rig, opened + 1);
+    assert_eq!(
+        (held.agent, held.alias.as_deref()),
+        (agent.agent.id, Some(ALIAS))
+    );
+    assert_eq!(held.sender.unwrap().text, TEXT);
+    assert_eq!(review.review.text, TEXT);
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(reason(&stale), STALE_REVIEW);
+    assert_eq!(decided.status, StatusCode::OK, "{}", decided.body);
+    eventually(NEVER_DECIDED, || woken.held().is_empty());
+    eventually(NEVER_DECIDED, || {
+        listed_inbox(&rig)
+            .items
+            .iter()
+            .all(|item| item.kind != ItemKind::Held)
+    });
+}
+
+#[test]
+fn a_decision_on_mail_no_longer_held_is_not_found() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    mail(&sender, ALIAS);
+    let woken = host.session();
+    eventually(NEVER_DELIVERED, || !woken.held().is_empty());
+    let row = held_item(&rig).row.unwrap();
+    let review = rig.send(Method::GET, &at_row(REVIEW_PATH, row), None);
+    let review: ReviewReply = serde_json::from_str(&review.body).unwrap();
+    let first = decide(&rig, row, review.review.token, &review.revision);
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+
+    let again = decide(&rig, row, review.review.token, &review.revision);
+
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    assert_eq!(reason(&again), ITEM_NOT_FOUND);
+}
+
+#[test_case(INBOX_PATH; "list")]
+#[test_case(INBOX_EVENTS_PATH; "events")]
+fn the_inbox_is_unavailable_without_mail(path: &str) {
+    let rig = Rig::around(TestServer::start());
+
+    let reply = rig.send(Method::GET, path, None);
+
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+    assert_eq!(reason(&reply), UNAVAILABLE);
+}
+
+#[test]
+fn mail_wakes_an_agent_pinned_to_the_hubs_own_node_on_its_own_host() {
+    let peers_dir = private_dir();
+    let cwd = peers_dir.path().canonicalize().unwrap();
+    let own = PeerHost::unlinked_in(cwd.clone(), Arc::default()).unwrap();
+    let host = AgentHost::new(own.clone());
+    let rig = Rig::around(TestServer::start_hosting_with_access(
+        Arc::clone(&host) as Arc<dyn AcpConnector>,
+        messaging(Some(own)),
+    ));
+    let hub = node_id(
+        LinkStore::open(rig.hub.state_dir.persistent_path())
+            .unwrap()
+            .identity()
+            .public(),
+    );
+    let agent = create(&rig, Some(ALIAS), None, definition(&cwd));
+    let sender = Machine::linked(&rig);
+
+    mail(&sender, ALIAS);
+
+    let woken = host.session();
+    eventually(NEVER_DELIVERED, || !woken.held().is_empty());
+    assert_eq!(agent.agent.node, hub);
+    let (params, controller) = host.opens().pop().unwrap();
+    assert!(controller.starts_with(MAIL_CONTROLLER), "{controller}");
+    assert_eq!(params["agentId"], agent.agent.id.to_string());
+    let row = held_item(&rig).row.unwrap();
+    let review = rig.send(Method::GET, &at_row(REVIEW_PATH, row), None);
+    assert_eq!(review.status, StatusCode::OK, "{}", review.body);
+}
+
+#[test]
+fn a_restarted_node_process_wakes_the_same_conversation_without_a_duplicate() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let first_host = AgentHost::new(machine.peers.clone());
+    let first_node = machine.start(&first_host);
+    rig.until_online(&machine.id, true);
+    machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    mail(&sender, ALIAS);
+    let first = first_host.session();
+    eventually(NEVER_DELIVERED, || !first.held().is_empty());
+    let delivered: Vec<String> = first
+        .held()
+        .into_iter()
+        .map(|held| held.message_id)
+        .collect();
+    drop(first);
+    first_host.stop_conversations();
+    drop(first_node);
+    rig.until_online(&machine.id, false);
+    let second_host = AgentHost::new(machine.peers.clone());
+    let _second_node = machine.start(&second_host);
+    rig.until_online(&machine.id, true);
+
+    mail(&sender, ALIAS);
+
+    let second = second_host.session();
+    let mut held = Vec::new();
+    eventually(NEVER_DELIVERED, || {
+        held = second
+            .held()
+            .into_iter()
+            .map(|held| held.message_id)
+            .collect();
+        held.iter().any(|id| !delivered.contains(id))
+    });
+    let distinct: HashSet<&String> = held.iter().collect();
+    assert_eq!(distinct.len(), held.len(), "{held:?}");
+    let opens: Vec<Value> = first_host
+        .opens()
+        .into_iter()
+        .chain(second_host.opens())
+        .map(|(params, _)| params)
+        .collect();
+    assert_eq!(opens.len(), 2);
+    assert_eq!(opens[0]["conversationId"], opens[1]["conversationId"]);
+    assert_eq!(
+        [&opens[0]["generation"], &opens[1]["generation"]],
+        [&json!(1), &json!(2)]
+    );
 }
 
 #[test]

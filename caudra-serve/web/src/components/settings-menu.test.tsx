@@ -17,6 +17,7 @@ const DEVICES = "Devices"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
 const WEBHOOKS = "Webhooks"
+const INBOX = "Inbox"
 const NO_TOKENS: WebhookListing = { kind: "listed", tokens: [] }
 const DARK = "Dark"
 const CLOSE = "Close"
@@ -171,7 +172,7 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
 })
 
-test.each([DEVICES, NODES, INTEGRATIONS, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
+test.each([DEVICES, NODES, INTEGRATIONS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
   await mount("online", null, NO_TOKENS)
   await openMenu()
 
@@ -203,18 +204,18 @@ test("a server out of reach greys out Devices and Nodes, in the menu and the pal
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES, INTEGRATIONS].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true])
+  expect([DEVICES, NODES, INTEGRATIONS, INBOX].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
 test("the palette opens Devices and Nodes only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openIssues: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", "Open Webhooks", ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", "Open Inbox", ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)

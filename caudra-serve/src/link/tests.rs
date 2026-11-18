@@ -910,10 +910,12 @@ struct StatusStream {
 
 impl StatusStream {
     fn open(rig: &Rig) -> Self {
-        let request = rig
-            .hub
-            .request(Method::GET, EVENTS_PATH)
-            .bearer_auth(&rig.token);
+        Self::at(rig, EVENTS_PATH)
+    }
+
+    /// The stream `GET path` answers.
+    fn at(rig: &Rig, path: &str) -> Self {
+        let request = rig.hub.request(Method::GET, path).bearer_auth(&rig.token);
         let reply = rig.hub.block_on(async { request.send().await }).unwrap();
         assert_eq!(reply.status(), StatusCode::OK);
         Self {

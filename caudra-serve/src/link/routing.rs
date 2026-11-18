@@ -12,7 +12,7 @@ use crate::node::NOT_SERVED;
 use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
 
-const CONTROL_PAUSED: &str = "Remote control is paused";
+pub(super) const CONTROL_PAUSED: &str = "Remote control is paused";
 const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off";
 const SESSION_OUTSIDE_ROOTS: &str =
     "is outside every directory [link] roots lets a hub start sessions in";

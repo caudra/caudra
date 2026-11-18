@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::mail::SettlementToken;
 use caudra_storage::agents::{Agent, AgentRegistry, ConversationBinding, Resolution, Revision};
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
@@ -5,9 +7,13 @@ use caudra_storage::{StateDir, id::AgentId, mail};
 
 use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail};
 
+/// Called after a write that may change what the inbox lists.
+pub type InboxChanged = Arc<dyn Fn() + Send + Sync>;
+
 pub struct SqliteMailStore {
     queue: mail::MailQueue,
     agents: AgentRegistry,
+    changed: Option<InboxChanged>,
 }
 
 impl SqliteMailStore {
@@ -15,7 +21,28 @@ impl SqliteMailStore {
         Ok(Self {
             queue: mail::MailQueue::open(state).map_err(|error| error.to_string())?,
             agents: AgentRegistry::open(state).map_err(|error| error.to_string())?,
+            changed: None,
         })
+    }
+
+    /// Tells `changed` of every write that may change the inbox.
+    pub fn telling(self, changed: InboxChanged) -> Self {
+        Self {
+            changed: Some(changed),
+            ..self
+        }
+    }
+
+    fn tell(&self) {
+        if let Some(changed) = &self.changed {
+            changed();
+        }
+    }
+
+    fn told<T, E: ToString>(&self, written: Result<T, E>) -> Result<T, String> {
+        let written = written.map_err(|error| error.to_string())?;
+        self.tell();
+        Ok(written)
     }
 }
 
@@ -39,29 +66,24 @@ impl MailStore for SqliteMailStore {
             .map_err(|error| error.to_string())
     }
     fn mark_admitted(&mut self, id: i64, admission: &Admission) -> Result<bool, String> {
-        self.queue
-            .mark_admitted(id, admission)
-            .map_err(|error| error.to_string())
+        self.told(self.queue.mark_admitted(id, admission))
     }
     fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String> {
-        self.queue
-            .settle(token.row, &token.agent, &token.nonce, now_ms)
-            .map_err(|error| error.to_string())
+        let settled = self
+            .queue
+            .settle(token.row, &token.agent, &token.nonce, now_ms);
+        self.told(settled)
     }
     fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
-        self.queue
-            .reject(id, reason, now_ms)
-            .map_err(|error| error.to_string())
+        let rejected = self.queue.reject(id, reason, now_ms);
+        self.told(rejected)
     }
     fn dead_letter(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
-        self.queue
-            .dead_letter(id, reason, now_ms)
-            .map_err(|error| error.to_string())
+        let dead = self.queue.dead_letter(id, reason, now_ms);
+        self.told(dead)
     }
     fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
-        self.queue
-            .note_problem(id, reason)
-            .map_err(|error| error.to_string())
+        self.told(self.queue.note_problem(id, reason))
     }
     fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
         self.queue.outcome(id).map_err(|error| error.to_string())
@@ -98,11 +120,15 @@ impl MailStore for SqliteMailStore {
     }
 
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String> {
-        self.queue.enqueue(mail).map_err(|error| error.to_string())
+        self.told(self.queue.enqueue(mail))
     }
 
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
         self.queue.queued(agent).map_err(|error| error.to_string())
+    }
+
+    fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String> {
+        self.queue.queued_row(id).map_err(|error| error.to_string())
     }
 
     fn attempted(&mut self, id: i64) -> Result<(), String> {
@@ -111,11 +137,15 @@ impl MailStore for SqliteMailStore {
 
     #[cfg(debug_assertions)]
     fn delete(&mut self, id: i64) -> Result<(), String> {
-        self.queue.delete(id).map_err(|error| error.to_string())
+        self.told(self.queue.delete(id))
     }
 
     fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
-        self.queue.expire(now_ms).map_err(|error| error.to_string())
+        let expired = self.queue.expire(now_ms).map_err(|error| error.to_string())?;
+        if expired > 0 {
+            self.tell();
+        }
+        Ok(expired)
     }
 
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {

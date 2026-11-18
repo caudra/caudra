@@ -293,6 +293,8 @@ pub(crate) struct LinkHub {
     own: OnceLock<NativeHost>,
     /// What routes mail while cross-session messaging is on, or why it cannot.
     mail: OnceLock<Result<HubRouter, String>>,
+    /// Moves each time the hub's mail store writes what its inbox may list.
+    inbox: watch::Sender<u64>,
     /// The Moves asked of linked processes, by operation, until answered.
     moves: Mutex<HashMap<Locator, moves::Pending>>,
     /// Where the server's own sessions, and those of the processes sharing its state, are
@@ -335,6 +337,7 @@ impl LinkHub {
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
             mail: OnceLock::new(),
+            inbox: watch::channel(0).0,
             moves: Mutex::default(),
             store: StateDir::from_path(root),
             #[cfg(test)]
@@ -730,6 +733,25 @@ impl LinkHub {
                 })
             })
             .collect()
+    }
+
+    /// What the session `session` does on node `node`, the hub's own or a
+    /// linked one's, while a live process holds it. Blocks.
+    pub(crate) fn session_state(&self, node: &str, session: SessionId) -> Option<PaneState> {
+        if node == node_id(self.acceptor.identity()) {
+            return self
+                .own
+                .get()?
+                .sessions
+                .sessions()
+                .into_iter()
+                .find(|shown| shown.id == session)?
+                .activity
+                .map(|activity| activity.state);
+        }
+        let linked = self.linked();
+        let announced = linked.get(node)?.sessions.get(&session)?;
+        (!announced.offline).then_some(announced.state).flatten()
     }
 
     /// The sessions announced by processes that share the server's state,

@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_agent::peers::PeerHost;
-use caudra_agent::peers::hub::{self, HubHistory, MailRouter, RouterOptions, SqliteMailStore};
+use caudra_agent::peers::hub::{
+    self, HubHistory, InboxChanged, MailRouter, RouterOptions, SqliteMailStore,
+};
 use caudra_agent::peers::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, SenderNode, read_frame, write_frame,
 };
@@ -21,7 +23,7 @@ use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, split};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::dial::Hub;
@@ -56,7 +58,10 @@ impl LinkHub {
     /// does not open leaves every mail channel refused, and the rest of the
     /// server unaffected.
     pub(crate) fn route_mail(&self, config: &MessagingConfig) {
+        let inbox = self.inbox.clone();
+        let changed: InboxChanged = Arc::new(move || inbox.send_modify(|version| *version += 1));
         let routed = open_store(&self.store)
+            .map(|store| store.telling(changed))
             .and_then(|store| {
                 let history = HubHistory::open(&self.store, config)?;
                 Ok(MailRouter::with_history(
@@ -171,6 +176,11 @@ impl LinkHub {
             label: host_label()
                 .map_or_else(|| LOCAL_LABEL.to_owned(), |label| label.as_str().to_owned()),
         }
+    }
+
+    /// Whose version moves each time the hub's inbox may have changed.
+    pub(crate) fn inbox_changes(&self) -> watch::Receiver<u64> {
+        self.inbox.subscribe()
     }
 
     pub(crate) fn mail_router(&self) -> Option<HubRouter> {

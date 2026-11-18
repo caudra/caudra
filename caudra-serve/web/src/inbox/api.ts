@@ -1,0 +1,176 @@
+import { z } from "zod"
+
+import { Refused, signedIn } from "@/lib/api"
+import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+
+export const INBOX_PATH = "/api/inbox"
+export const INBOX_EVENTS_PATH = "/api/inbox/events"
+export const INBOX_EVENT = "inbox"
+/** What a hub with messaging off answers, and what a hub without an inbox does. */
+const MESSAGING_OFF_STATUSES = [404, 503]
+const MAIL_UNAVAILABLE = "mail_unavailable"
+export const ITEM_NOT_FOUND = "inbox_item_not_found"
+export const STALE_REVIEW = "stale_review"
+const HOLDER_UNREACHABLE = "holder_unreachable"
+const DECISION_REFUSED = "decision_refused"
+export const STALE_TEXT = "The message changed since you opened it. Review it again."
+export const GONE_TEXT = "The message is no longer held. Someone may have decided it already."
+export const UNREACHABLE_TEXT = "The machine holding the message is not linked to the hub. Try again once it is."
+const REASONS: Record<string, string> = {
+  [ITEM_NOT_FOUND]: GONE_TEXT,
+  [STALE_REVIEW]: STALE_TEXT,
+  [HOLDER_UNREACHABLE]: UNREACHABLE_TEXT,
+  [DECISION_REFUSED]: "The recipient's inbound policy refused the decision.",
+  [MAIL_UNAVAILABLE]: "Messaging is off on the hub, or the hub could not read its queue.",
+}
+const EVENT_FIELD = "event:"
+const DATA_FIELD = "data:"
+const EVENT_END = /\r?\n\r?\n/
+
+const millis = z.number().int().nonnegative()
+
+export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission"])
+
+const senderSchema = z.object({
+  sender_name: z.string(),
+  sender_handle: z.string().nullable(),
+  sender_machine: z.object({ id: z.string(), label: z.string() }).nullable(),
+  external: z.boolean(),
+  webhook: z.boolean(),
+  text: z.string(),
+})
+
+const itemSchema = z.object({
+  kind: itemKindSchema,
+  row: z.number().int().nullable(),
+  agent: z.string(),
+  alias: z.string().nullable(),
+  sender: senderSchema.nullable(),
+  reason: z.string().nullable(),
+  created_ms: millis,
+  expires_ms: millis.nullable(),
+  finished_ms: millis.nullable(),
+  attempts: z.number().int().nonnegative(),
+  session: z.string().nullable(),
+  node: z.string().nullable(),
+  block: z.enum(["permission", "question", "auth"]).nullable(),
+})
+
+const listSchema = z.object({
+  items: z.array(itemSchema),
+  next: z.number().int().nullable(),
+})
+
+const reviewSchema = z.object({
+  revision: z.string(),
+  token: z.number().int().nonnegative(),
+  text: z.string(),
+  summary: z.object({
+    sender_name: z.string(),
+    sender_machine: z.string().optional(),
+    external: z.boolean(),
+    ingress_token: z.string().optional(),
+    reason: z.string(),
+  }),
+})
+
+const decidedSchema = z.object({ result: z.enum(["queued", "rejected"]) })
+
+export type ItemKind = z.infer<typeof itemKindSchema>
+export type InboxSender = z.infer<typeof senderSchema>
+export type InboxItem = z.infer<typeof itemSchema>
+export type InboxPage = z.infer<typeof listSchema>
+export type HeldReview = z.infer<typeof reviewSchema>
+export type Decision = "approve" | "reject"
+export type Decided = z.infer<typeof decidedSchema>["result"]
+
+/** The hub routes no mail, so it has no inbox. */
+export class MessagingOff extends Error {}
+
+/** A refusal the hub explained, keeping its reason. */
+export class InboxRefused extends Error {
+  readonly reason: string
+
+  constructor(reason: string, message: string) {
+    super(message)
+    this.reason = reason
+  }
+}
+
+export interface InboxApi {
+  list: (before?: number) => Promise<InboxPage>
+  review: (row: number) => Promise<HeldReview>
+  decide: (row: number, review: Pick<HeldReview, "token" | "revision">, decision: Decision) => Promise<Decided>
+}
+
+export function itemPath(row: number, action: "review" | "decision"): string {
+  return `${INBOX_PATH}/${row}/${action}`
+}
+
+const reasonSchema = z.object({ reason: z.string() })
+
+function explained(refused: Refused): Error {
+  let reason: string | undefined
+  try {
+    reason = reasonSchema.safeParse(JSON.parse(refused.message)).data?.reason
+  } catch {
+    return refused
+  }
+  return reason !== undefined && Object.hasOwn(REASONS, reason) ? new InboxRefused(reason, REASONS[reason]) : refused
+}
+
+/** The hub's inbox, as the signed-in browser. Listing throws `MessagingOff`
+ * when the hub has none. */
+export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
+  const signed = signedIn(fetch, storage)
+  async function send(path: string, init?: RequestInit, listing = false): Promise<Response> {
+    try {
+      return await signed(path, init)
+    } catch (error) {
+      if (!(error instanceof Refused)) throw error
+      if (listing && MESSAGING_OFF_STATUSES.includes(error.status)) throw new MessagingOff(error.message)
+      throw explained(error)
+    }
+  }
+  return {
+    list: async (before) => {
+      const query = before === undefined ? "" : `?before=${before}`
+      return listSchema.parse(await (await send(`${INBOX_PATH}${query}`, undefined, true)).json())
+    },
+    review: async (row) => reviewSchema.parse(await (await send(itemPath(row, "review"))).json()),
+    decide: async (row, review, decision) => {
+      const body = JSON.stringify({ decision, token: review.token, revision: review.revision })
+      const response = await send(itemPath(row, "decision"), { method: "POST", headers: { "Content-Type": "application/json" }, body })
+      return decidedSchema.parse(await response.json()).result
+    },
+  }
+}
+
+/** How many `inbox` events `text` holds, and what is left of one still arriving. */
+export function inboxEvents(text: string): { count: number; rest: string } {
+  const blocks = text.split(EVENT_END)
+  const rest = blocks.pop() ?? ""
+  const count = blocks.filter((block) => {
+    const lines = block.split(/\r?\n/)
+    return lines.some((line) => line.startsWith(EVENT_FIELD) && line.slice(EVENT_FIELD.length).trim() === INBOX_EVENT) && lines.some((line) => line.startsWith(DATA_FIELD))
+  }).length
+  return { count, rest }
+}
+
+/** Reads `GET /api/inbox/events` until it ends or `signal` aborts, calling
+ * `onChange` each time the inbox may have changed, the first time as it opens. */
+export async function readInboxEvents(fetch: Fetch, storage: TokenStorage, signal: AbortSignal, onChange: () => void): Promise<void> {
+  const token = storage.getItem(DEVICE_TOKEN)
+  const response = await fetch(INBOX_EVENTS_PATH, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal })
+  if (!response.ok || response.body === null) throw new Refused((await response.text()) || response.statusText, response.status)
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  signal.addEventListener("abort", () => void reader.cancel(signal.reason).catch(() => undefined), { once: true })
+  let pending = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return
+    const { count, rest } = inboxEvents(pending + value)
+    pending = rest
+    if (count > 0) onChange()
+  }
+}

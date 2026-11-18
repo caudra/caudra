@@ -57,7 +57,7 @@ export async function mount(node: ReactNode, fetch: Fetch, openIntegrations = ()
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}><StoreContext.Provider value={store}>
-      <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openNodes: () => {}, openIntegrations, openWebhooks: () => {}, openIssues: () => {} }}>
+      <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openNodes: () => {}, openIntegrations, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {} }}>
         <TooltipProvider>{node}</TooltipProvider>
       </ShellContext.Provider>
     </StoreContext.Provider></RouterContextProvider>,

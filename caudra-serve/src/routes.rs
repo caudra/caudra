@@ -36,6 +36,7 @@ use crate::detect_language;
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
+use crate::inbox;
 use crate::integrations;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
@@ -150,6 +151,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(connect::routes())
         .merge(mail_tokens::routes())
         .merge(agents::routes())
+        .merge(inbox::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

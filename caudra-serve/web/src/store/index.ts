@@ -17,6 +17,7 @@ import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
+import { createInboxSlice, type InboxState } from "@/store/inbox"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
@@ -39,6 +40,7 @@ export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
 export * from "@/store/docs"
+export * from "@/store/inbox"
 export * from "@/store/nodes"
 export * from "@/store/projects"
 export * from "@/store/sessions"
@@ -50,7 +52,8 @@ export * from "@/store/webhooks"
 /** The page's one store: the server connection, the chat over it, the
  * sessions the sidebar lists, the projects and worktrees it groups them
  * under, what each session does, the terminals beside the chat, the
- * browsers signed in, the nodes linked, and the hub's webhook tokens. */
+ * browsers signed in, the nodes linked, the hub's webhook tokens, and the
+ * mail waiting on its owner. */
 export type AppState = ShellState &
   BoardState &
   BrowserState &
@@ -70,7 +73,8 @@ export type AppState = ShellState &
   IntelState &
   DocsState &
   NodesState &
-  WebhooksState
+  WebhooksState &
+  InboxState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
@@ -99,6 +103,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
+    ...createInboxSlice(deps.fetch, deps.storage)(...slice),
   }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
@@ -110,7 +115,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
       images.clear()
-      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
     }
   })
   return store

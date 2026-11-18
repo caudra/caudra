@@ -1,0 +1,51 @@
+import type { InboxItem, InboxSender, ItemKind } from "@/inbox/api"
+
+/** The kinds the inbox shows, in its order, each under its heading. */
+export const SECTIONS: { kind: ItemKind; title: string }[] = [
+  { kind: "approval", title: "Waiting for you" },
+  { kind: "held", title: "Held for review" },
+  { kind: "queue_problem", title: "Not delivered yet" },
+  { kind: "expired", title: "Expired" },
+  { kind: "dead_lettered", title: "Undeliverable" },
+]
+
+export const WEBHOOK_LABEL = "Webhook"
+export const SCRIPT_LABEL = "Script"
+const BLOCKS: Record<NonNullable<InboxItem["block"]>, string> = {
+  permission: "Waits for a permission",
+  question: "Waits for an answer",
+  auth: "Waits for a sign-in",
+}
+const BLOCKED = "Waits for you"
+
+/** Who sent the mail, as in "deploy-bot (@deployer)". */
+export function senderName(sender: InboxSender): string {
+  return sender.sender_handle ? `${sender.sender_name} (@${sender.sender_handle})` : sender.sender_name
+}
+
+/** What kind of sender a script or webhook was, which no session sent. */
+export function senderKind(sender: InboxSender): string | null {
+  if (sender.webhook) return WEBHOOK_LABEL
+  return sender.external ? SCRIPT_LABEL : null
+}
+
+/** The agent the mail waits for, by the name it answers to when it has one. */
+export function recipient(item: Pick<InboxItem, "alias" | "agent">): string {
+  return item.alias ? `@${item.alias}` : item.agent
+}
+
+/** Why the item waits: the hub's reason, or what an approval waits for. */
+export function why(item: Pick<InboxItem, "kind" | "reason" | "block">): string | null {
+  if (item.kind === "approval") return item.block ? BLOCKS[item.block] : BLOCKED
+  return item.reason
+}
+
+/** `items` by section, leaving out the empty ones. */
+export function sections(items: InboxItem[]): { kind: ItemKind; title: string; items: InboxItem[] }[] {
+  return SECTIONS.map((section) => ({ ...section, items: items.filter((item) => item.kind === section.kind) })).filter((section) => section.items.length > 0)
+}
+
+/** The identity of an item across lists. */
+export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session">): string {
+  return item.row === null ? `${item.kind}:${item.agent}:${item.session ?? ""}` : `${item.kind}:${item.row}`
+}

@@ -1227,6 +1227,36 @@ impl Sender {
     }
 }
 
+/// What the hub's inbox shows of a delivery it queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSummary {
+    pub sender_name: String,
+    pub sender_handle: Option<String>,
+    /// The machine the hub attested the sender on.
+    pub sender_machine: Option<SenderNode>,
+    /// Sent from outside every session: by a script, or a webhook when it
+    /// posted with an ingress token.
+    pub external: bool,
+    pub webhook: bool,
+    pub text: String,
+}
+
+impl QueuedSummary {
+    /// The summary of a delivery the hub queued as `delivery`, unless it no
+    /// longer reads.
+    pub fn of(delivery: &str) -> Option<Self> {
+        let delivery: Delivery = serde_json::from_str(delivery).ok()?;
+        Some(Self {
+            sender_name: delivery.sender.name,
+            sender_handle: delivery.sender.handle,
+            sender_machine: delivery.sender.node,
+            external: delivery.sender.external,
+            webhook: delivery.sender.ingress_token.is_some(),
+            text: delivery.text,
+        })
+    }
+}
+
 impl Delivery {
     fn history_entry(&self) -> NewMessage {
         NewMessage {
@@ -2126,6 +2156,40 @@ impl PeerHost {
         self.0
             .accept(delivery, queued_until_ms, settlement)
             .unwrap_or_else(|reason| SendReceipt::new(STATUS_REFUSED, &message_id, Some(&reason)))
+    }
+
+    /// The review of the hub-queued message `message_id` that `session`
+    /// holds, for the hub's owner to decide.
+    pub fn review_hub_held(
+        &self,
+        session: SessionId,
+        message_id: &str,
+    ) -> Result<HeldReview, String> {
+        let review = self.registered(session)?.review_held(message_id)?;
+        if !review.summary.hub_queued {
+            return Err(NOT_HELD.into());
+        }
+        Ok(review)
+    }
+
+    /// Decides the held message of `token`, a review of
+    /// [`PeerHost::review_hub_held`], under `session`'s inbound policy.
+    pub fn decide_hub_held(
+        &self,
+        session: SessionId,
+        token: &PeerReviewToken,
+        decision: PeerDecision,
+    ) -> Result<PeerDecisionResult, String> {
+        self.registered(session)?.decide_held(token, decision)
+    }
+
+    fn registered(&self, session: SessionId) -> Result<PeerSession, String> {
+        lock(&self.0.sessions)
+            .get(&session)
+            .and_then(Weak::upgrade)
+            .filter(|session| lock(&session.state).open)
+            .map(PeerSession)
+            .ok_or_else(|| NO_PEER.into())
     }
 
     pub fn downgrade(&self) -> WeakPeerHost {

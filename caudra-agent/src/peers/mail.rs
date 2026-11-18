@@ -3,7 +3,7 @@
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
@@ -26,8 +26,12 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::{
-    Delivery, PeerHost, PeerInfo, PublishReceipt, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE,
-    STATUS_UNKNOWN, SendReceipt, WeakPeerHost, lock, token,
+    Delivery, NO_PEER, PeerDecision, PeerHost, PeerInfo, PeerReviewToken, PublishReceipt,
+    STALE_REVIEW, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
+    WeakPeerHost, lock, token,
+};
+use crate::native::{
+    FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult,
 };
 
 pub const MAIL_VERSION: u64 = 3;
@@ -39,6 +43,8 @@ pub const MAIL_BACKLOG: usize = 64;
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Reviews whose token a node keeps for the hub; an older one is stale.
+const MAX_KEPT_REVIEWS: usize = 64;
 const LENGTH_BYTES: usize = 4;
 const VERSION_KEY: &str = "v";
 pub const HUB_LOST: &str = "The link to the messaging hub closed";
@@ -137,6 +143,29 @@ pub enum MailFrame {
     Answer {
         id: u64,
         answer: Box<CommandAnswer>,
+    },
+    /// The hub's owner asks for `session`'s review of the hub-queued message
+    /// it holds. The node keeps the review's token and answers its id.
+    Review {
+        id: u64,
+        session: SessionId,
+        message_id: String,
+    },
+    Reviewed {
+        id: u64,
+        review: Result<Box<WireHeldReview>, String>,
+    },
+    /// Decides the held message of the review the node keeps under `token`,
+    /// as the node's inbound policy allows.
+    Decide {
+        id: u64,
+        session: SessionId,
+        token: u64,
+        decision: WirePeerDecision,
+    },
+    Decided {
+        id: u64,
+        result: Result<WirePeerDecisionResult, String>,
     },
 }
 
@@ -465,9 +494,58 @@ struct Calls {
     claims: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     settlements: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     commands: Mutex<HashMap<u64, flume::Sender<CommandAnswer>>>,
+    /// The tokens of the reviews the hub asked for, newest last.
+    reviews: Mutex<VecDeque<(u64, SessionId, PeerReviewToken)>>,
 }
 
 impl Calls {
+    fn keep(&self, session: SessionId, token: PeerReviewToken) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut reviews = lock(&self.reviews);
+        if reviews.len() == MAX_KEPT_REVIEWS {
+            reviews.pop_front();
+        }
+        reviews.push_back((id, session, token));
+        id
+    }
+
+    fn kept(&self, session: SessionId, id: u64) -> Option<PeerReviewToken> {
+        lock(&self.reviews)
+            .iter()
+            .find(|(kept, held, _)| *kept == id && *held == session)
+            .map(|(_, _, token)| token.clone())
+    }
+
+    /// What `host` answers the hub's review of `message_id`, held by `session`.
+    fn review(
+        &self,
+        host: Option<PeerHost>,
+        session: SessionId,
+        message_id: &str,
+    ) -> Result<Box<WireHeldReview>, String> {
+        let review = host
+            .ok_or(NO_PEER)?
+            .review_hub_held(session, message_id)?;
+        Ok(Box::new(WireHeldReview {
+            summary: review.summary.project(),
+            text: review.text,
+            token: self.keep(session, review.token),
+        }))
+    }
+
+    fn decide(
+        &self,
+        host: Option<PeerHost>,
+        session: SessionId,
+        token: u64,
+        decision: WirePeerDecision,
+    ) -> Result<WirePeerDecisionResult, String> {
+        let host = host.ok_or(NO_PEER)?;
+        let token = self.kept(session, token).ok_or(STALE_REVIEW)?;
+        let decision = PeerDecision::from_wire(decision).map_err(|error| error.to_string())?;
+        host.decide_hub_held(session, &token, decision)
+            .map(|result| result.project())
+    }
     fn open<T>(&self, table: &Mutex<HashMap<u64, flume::Sender<T>>>) -> (u64, flume::Receiver<T>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = flume::bounded(1);
@@ -572,6 +650,35 @@ async fn read(
                     break;
                 }
             }
+            MailFrame::Review {
+                id,
+                session,
+                message_id,
+            } => {
+                let review = calls.review(host.upgrade(), session, &message_id);
+                if outbound
+                    .send_async(MailFrame::Reviewed { id, review })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            MailFrame::Decide {
+                id,
+                session,
+                token,
+                decision,
+            } => {
+                let result = calls.decide(host.upgrade(), session, token, decision);
+                if outbound
+                    .send_async(MailFrame::Decided { id, result })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             MailFrame::Conflict {
                 session,
                 handle,
@@ -585,7 +692,9 @@ async fn read(
             | MailFrame::Receipt { .. }
             | MailFrame::Settle { .. }
             | MailFrame::Claim { .. }
-            | MailFrame::Command { .. } => {
+            | MailFrame::Command { .. }
+            | MailFrame::Reviewed { .. }
+            | MailFrame::Decided { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
                 break;
             }
@@ -726,7 +835,7 @@ impl MailClient {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::AgentId;
+    use caudra_storage::id::{AgentId, SessionId};
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
@@ -734,7 +843,8 @@ mod tests {
         LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
         SettlementOutcome, SettlementToken, decode, encode, read_frame,
     };
-    use crate::peers::{STATUS_QUEUED, SendReceipt};
+    use crate::native::{WirePeerDecision, WirePeerDecisionResult};
+    use crate::peers::{STALE_REVIEW, STATUS_QUEUED, SendReceipt};
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
     const HOST: &str = "0123456789abcdef0123456789abcdef";
@@ -766,6 +876,10 @@ mod tests {
     #[test_case(MailFrame::Settled { id: 1, refusal: None }; "settled")]
     #[test_case(MailFrame::Claimed { id: 4, refusal: None }; "claimed")]
     #[test_case(MailFrame::Command { id: 5, command: Box::new(MailCommand::Log { channel: LogChannel::Topics { pattern: "ci.*".into() }, limit: 20 }) }; "command")]
+    #[test_case(MailFrame::Review { id: 6, session: SessionId::generate(), message_id: MESSAGE_ID.into() }; "review")]
+    #[test_case(MailFrame::Reviewed { id: 6, review: Err(STALE_REVIEW.into()) }; "reviewed")]
+    #[test_case(MailFrame::Decide { id: 7, session: SessionId::generate(), token: 2, decision: WirePeerDecision::Approve }; "decide")]
+    #[test_case(MailFrame::Decided { id: 7, result: Ok(WirePeerDecisionResult::Queued) }; "decided")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
         let bytes = encode(&frame).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();
