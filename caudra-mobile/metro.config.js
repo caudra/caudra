@@ -6,6 +6,7 @@ const { writeDomCss } = require("./dom-css")
 const { writeWebTheme } = require("./web-theme")
 
 const projectRoot = __dirname
+const appModules = path.resolve(projectRoot, "node_modules")
 const webSource = path.resolve(projectRoot, "../caudra-serve/web/src")
 /** The web's own packages, after this app's: DOM components reuse its editor and terminal at the versions it pins. */
 const webModules = path.resolve(projectRoot, "../caudra-serve/web/node_modules")
@@ -36,7 +37,7 @@ config.server.rewriteRequestUrl = (requestUrl) => {
   url.searchParams.set("bundleEntry", match[1] + url.pathname.slice(match[0].length))
   return URL.canParse(rewritten) ? url.href : url.pathname + url.search + url.hash
 }
-config.resolver.nodeModulesPaths = [path.resolve(projectRoot, "node_modules"), webModules]
+config.resolver.nodeModulesPaths = [appModules, webModules]
 config.resolver.disableHierarchicalLookup = true
 config.resolver.unstable_enablePackageExports = true
 config.resolver.resolveRequest = (context, moduleName, platform) => {
@@ -45,7 +46,12 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       return context.resolveRequest(context, path.join(root, moduleName.slice(prefix.length)), platform)
     }
   }
-  return context.resolveRequest(context, moduleName, platform)
+  /**
+   * The app's own packages find the copies nested under them first, as in Node: the root copy can be
+   * another major (expo's HMR client nests pretty-format 29, while jest hoists 30 to the root).
+   */
+  const fromAppPackage = context.originModulePath.startsWith(appModules + path.sep)
+  return context.resolveRequest(fromAppPackage ? { ...context, disableHierarchicalLookup: false } : context, moduleName, platform)
 }
 
 writeWebTheme()
