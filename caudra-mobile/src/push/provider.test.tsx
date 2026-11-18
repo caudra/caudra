@@ -13,7 +13,7 @@ const VAPID_KEY = "vapid-key"
 const OK = 200
 const CONFLICT = 409
 
-jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useRootNavigationState: () => undefined }))
+jest.mock("expo-router", () => ({ router: { navigate: jest.fn() }, useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
   push: {
     notificationsAllowed: () => false,

@@ -7,20 +7,21 @@ appId: ${APP_ID}
 - pasteText
 - hideKeyboard
 - waitForAnimationToEnd
-- tapOn:
-    id: send
-    retryTapIfNoChange: true
+- runFlow: send.yaml
+# The second run's session already shows the first todo's reply, so only an emptied composer proves this prompt went.
+- extendedWaitUntil:
+    notVisible:
+      id: prompt
+      text: ${LIVE_PROMPT_TEXT}
+    timeout: 10000
 - extendedWaitUntil:
     visible: ${LIVE_FIRST}
     timeout: 30000
 - assertVisible: "Unpin"
 - pressKey: Home
 - waitForAnimationToEnd
-- swipe:
-    start: 50%, 0%
-    end: 50%, 75%
-    duration: 400
-- extendedWaitUntil:
-    visible: "Now: Fix the bug"
-    timeout: 60000
+- runFlow:
+    file: notification-shade.yaml
+    env:
+      SHADE_TEXT: "Now: Fix the bug"
 - pressKey: Back

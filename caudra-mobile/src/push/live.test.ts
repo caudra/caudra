@@ -13,6 +13,8 @@ const TOO_MANY = JSON.stringify({ reason: "too_many_follows", message: "a device
 const NEWER = "A newer follow holds this session, so it was kept"
 const CONFLICT = 409
 const PRECONDITION_FAILED = 412
+const NOT_FOUND = 404
+const NOT_FOUND_TEXT = "Not Found"
 
 type Reply = (path: string, init?: RequestInit) => Response | Promise<Response>
 
@@ -100,6 +102,20 @@ describe("live card follows", () => {
     expect(calls).toEqual([`arm ${SESSION} ${GENERATION + 5}`, `disarm ${OTHER}`])
     expect(requests.at(-1)).toEqual({ path: followPath(NODE, third, GENERATION), method: "DELETE" })
     expect(live.followed.getState()).toEqual({ [followKey(NODE, SESSION)]: GENERATION + 5 })
+  })
+
+  test("a server too old to know follows holds none, so the phone disarms its cards without a failure", async () => {
+    const { live, calls } = setup(() => { throw new Refused(NOT_FOUND_TEXT, NOT_FOUND) }, [{ node: NODE, session: SESSION, gen: GENERATION }])
+    await live.reconcile()
+    expect(calls).toEqual([`disarm ${SESSION}`])
+    expect(live.followed.getState()).toEqual({})
+  })
+
+  test("a reconcile that fails otherwise keeps the phone's cards", async () => {
+    const { live, calls } = setup(() => { throw new Error("offline") }, [{ node: NODE, session: SESSION, gen: GENERATION }])
+    await expect(live.reconcile()).rejects.toThrow("offline")
+    expect(calls).toEqual([])
+    expect(live.followed.getState()).toEqual({ [followKey(NODE, SESSION)]: GENERATION })
   })
 
   test("a prompt waits a bounded time for its follow and never fails for it", async () => {

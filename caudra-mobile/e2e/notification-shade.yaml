@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+# Opens the notification shade until it shows ${SHADE_TEXT}. A swipe from the top edge sometimes leaves the
+# shade closed, so each try first closes whatever the last one opened.
+- retry:
+    maxRetries: 2
+    commands:
+      - pressKey: Back
+      - swipe:
+          start: 50%, 0%
+          end: 50%, 75%
+          duration: 400
+      - extendedWaitUntil:
+          visible: ${SHADE_TEXT}
+          timeout: 30000

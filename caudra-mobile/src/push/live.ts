@@ -10,6 +10,7 @@ const REQUEST_TIMEOUT_MS = 15_000
 /** How long a prompt waits for its follow before it goes anyway, so a slow server never holds the message. */
 export const FOLLOW_WAIT_MS = 3_000
 const CONFLICT = 412
+const NOT_FOUND = 404
 const TOO_MANY = "too_many_follows"
 export const TOO_MANY_TEXT = "This phone already shows live progress for 8 sessions. Unpin one, then try again."
 
@@ -125,11 +126,16 @@ export function createLive({ instance, request, native }: LiveDeps) {
         }
       })
     },
-    /** Matches this phone's follows with the server's, which drops them all when it restarts. */
+    /** Matches this phone's follows with the server's, which drops them all when it restarts. A server too old to know follows holds none. */
     reconcile() {
       return enqueue(async () => {
-        const response = await send(FOLLOWS_PATH)
-        const { follows } = followsReply.parse(await response.json())
+        const follows = await send(FOLLOWS_PATH).then(
+          async (response) => followsReply.parse(await response.json()).follows,
+          (error: unknown) => {
+            if (refusedStatus(error) === NOT_FOUND) return []
+            throw error
+          }
+        )
         const local = new Map(native.follows(instance).map((item) => [followKey(item.node, item.session), item]))
         const held: Record<string, number> = {}
         for (const { node, session, generation } of follows) {

@@ -266,7 +266,7 @@ export function PushProvider({ manager, registry, show, children }: { manager: P
     if (!route && opened.path !== SETTINGS_ROUTE) { setOpened(null); return }
     if (activeId !== opened.instance) { show(opened.instance); return }
     setOpened(null)
-    router.push(route ? chatHref(route.node, route.session) : SETTINGS_ROUTE)
+    router.navigate(route ? chatHref(route.node, route.session) : SETTINGS_ROUTE)
   }, [opened, navigation?.key, activeId, servers, show])
 
   async function answer(enabled: boolean) {

@@ -19,9 +19,7 @@ appId: ${APP_ID}
 - pasteText
 - hideKeyboard
 - waitForAnimationToEnd
-- tapOn:
-    id: send
-    retryTapIfNoChange: true
+- runFlow: send.yaml
 - assertVisible:
     id: held-prompts
 - assertVisible: Waiting for a connection

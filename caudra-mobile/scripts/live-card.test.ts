@@ -18,13 +18,20 @@ const PROGRESS = `        android.title=String (Fix the login page)
         android.progress=Integer (1)
         android.template=String (android.app.Notification$ProgressStyle)`
 
-test("reads the live card's progress and flags among the app's notifications", () => {
-  const dump = `NOTIFICATION MANAGER (dumpsys notification)\n  Notification List:\n${record(APP, "server-1:alert", "0x10", "")}${record(APP, TAG, "0x40002", PROGRESS)}`
+test.each([
+  ["0x10", "0x40002"],
+  ["AUTO_CANCEL", "ONGOING_EVENT|PROMOTED_ONGOING"],
+])("reads the live card's progress and flags among the app's notifications (%s)", (alertFlags, cardFlags) => {
+  const dump = `NOTIFICATION MANAGER (dumpsys notification)\n  Notification List:\n${record(APP, "server-1:alert", alertFlags, "")}${record(APP, TAG, cardFlags, PROGRESS)}`
   expect(liveCard(dump, APP)).toEqual({ tag: TAG, progress: 1, ongoing: true, promoted: true, style: "ProgressStyle" })
 })
 
-test("an ordinary ongoing card is not promoted", () => {
-  expect(liveCard(record(APP, TAG, "0x2", PROGRESS), APP)?.promoted).toBe(false)
+test.each(["0x2", "ONGOING_EVENT|SILENT"])("an ordinary ongoing card is not promoted (%s)", (flags) => {
+  expect(liveCard(record(APP, TAG, flags, PROGRESS), APP)).toMatchObject({ ongoing: true, promoted: false })
+})
+
+test.each(["0x0", "0"])("a card without flags is not ongoing (%s)", (flags) => {
+  expect(liveCard(record(APP, TAG, flags, PROGRESS), APP)?.ongoing).toBe(false)
 })
 
 test("finds no card from another app or among alerts", () => {

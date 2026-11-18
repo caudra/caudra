@@ -1,17 +1,19 @@
 appId: ${APP_ID}
 ---
 # Unpins the card from the notification shade while the app's process is dead.
-- swipe:
-    start: 50%, 0%
-    end: 50%, 75%
-    duration: 400
-- extendedWaitUntil:
-    visible: "Now: Run the tests"
-    timeout: 60000
-- swipe:
-    from:
-      text: "Now: Run the tests"
-    direction: DOWN
+- runFlow:
+    file: notification-shade.yaml
+    env:
+      SHADE_TEXT: "Now: Run the tests"
+# The shade shows the top card expanded already, and a drag down on an expanded card opens Quick Settings instead.
+- runFlow:
+    when:
+      notVisible: "(?i)unpin"
+    commands:
+      - swipe:
+          from:
+            text: "Now: Run the tests"
+          direction: DOWN
 - tapOn: "(?i)unpin"
 - extendedWaitUntil:
     notVisible: "Now: Run the tests"

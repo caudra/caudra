@@ -12,6 +12,7 @@ const TRANSFORMED = [
   "@expo",
   "react-navigation",
   "@react-navigation",
+  "standard-navigation",
   "@agentclientprotocol/sdk",
   "uniwind",
 ]

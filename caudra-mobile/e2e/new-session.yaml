@@ -24,9 +24,7 @@ appId: ${APP_ID}
 - pasteText
 - hideKeyboard
 - waitForAnimationToEnd
-- tapOn:
-    id: send
-    retryTapIfNoChange: true
+- runFlow: send.yaml
 - extendedWaitUntil:
     visible: ${NEW_SESSION_REPLY}
     timeout: 30000

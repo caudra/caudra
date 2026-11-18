@@ -12,9 +12,7 @@ appId: ${APP_ID}
 - pasteText
 - hideKeyboard
 - waitForAnimationToEnd
-- tapOn:
-    id: send
-    retryTapIfNoChange: true
+- runFlow: send.yaml
 - extendedWaitUntil:
     visible: ${CHAT_REPLY}
     timeout: 30000

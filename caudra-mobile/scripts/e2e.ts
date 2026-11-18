@@ -200,6 +200,15 @@ async function liveFlows(maestroArgs: string[]) {
   await flow("live-finished")
 }
 
+/**
+ * Opens `path` in the app. Starting an activity preserves existing pairings and does not force-stop push receivers,
+ * but it leaves open a notification shade that a failed flow left over it, so that closes first.
+ */
+async function openApp(path: string) {
+  await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
+  await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}://${path}`, APP])
+}
+
 let stopping: Promise<void> | undefined
 const stop = () => stopping ??= cleanup()
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
@@ -239,8 +248,7 @@ try {
     SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
-  // Starting an activity preserves existing pairings and does not force-stop push receivers.
-  await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///pair`, APP])
+  await openApp("/pair")
   const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
   try {
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
@@ -250,7 +258,7 @@ try {
     await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/share.yaml")], true)
   } finally {
-    await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///`, APP])
+    await openApp("/")
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/cleanup.yaml")], true).catch(() => {
       console.error(`Could not forget the test pairing. Remove ${new URL(origin).host} in the app's settings.`)
     })
