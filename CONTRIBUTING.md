@@ -98,6 +98,8 @@ Run tests with nextest rather than `cargo test`. nextest gives every test its ow
 
 Debug builds leave out debug info for dependencies and vendored C code, which keeps linking fast. Caudra's own crates keep it. To step into one dependency in a debugger, add `[profile.dev.package.<name>] debug = true` to `Cargo.toml`.
 
+On Linux and macOS, `caudra` ends with `_exit` and skips the C runtime's exit handlers. Native libraries clean up in those handlers while other threads are still running, and aws-lc aborts any thread that starts a TLS handshake after its cleanup has run. Coverage and heap profilers write their results in those handlers, so set `CAUDRA_RUN_EXIT_HANDLERS=1` when running under one.
+
 Before you ask for review, run `make ci`. CI also runs the macOS and Windows builds and the Nix build.
 
 ## MCP server tests
