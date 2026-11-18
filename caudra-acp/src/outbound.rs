@@ -19,7 +19,7 @@ use caudra_agent::session::control::Controller;
 use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
 use caudra_agent::tools::native::plan::PlanWriteResult;
 use caudra_storage::id::ControllerId;
-use caudra_terminal_host::status::BlockKind;
+use caudra_terminal_host::status::{BlockKind, PaneShell};
 #[cfg(test)]
 use flume::Receiver;
 use serde::Serialize;
@@ -411,8 +411,8 @@ struct Audience {
     info: Option<(SessionId, SessionInfoUpdate)>,
     /// `None` where nobody is told what the session does.
     activity: Option<Activity>,
-    /// The shell executions the session runs, in a turn or in the background.
-    shells: usize,
+    /// The shell commands the session runs, in a turn or in the background.
+    shells: Vec<PaneShell>,
     /// The run of the session itself in flight, whether a prompt or the
     /// agent started it.
     running: Option<u64>,
@@ -512,11 +512,13 @@ impl Audience {
             Ask::Open { rendering, .. } => Some(rendering.block()),
             Ask::Answered => None,
         });
-        let busy =
-            self.turn.is_some() || self.running.is_some() || activity.running() || self.shells > 0;
+        let busy = self.turn.is_some()
+            || self.running.is_some()
+            || activity.running()
+            || self.shells.iter().any(|shell| shell.task.is_none());
         activity.tell(
             session_state(waiting, busy, self.ready_plan.is_some()),
-            self.shells,
+            &self.shells,
         );
     }
 
@@ -1017,7 +1019,9 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn shells_running(&self, shells: usize) {
+    /// The session runs `shells`. Only those no background task runs keep it
+    /// working.
+    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>) {
         let mut audience = locked(&self.0);
         audience.shells = shells;
         audience.tell_activity();
@@ -2407,6 +2411,9 @@ mod tests {
     const FINISHED: &str = "finished";
     const SUBAGENT_FIELD: &str = "subagentId";
     const WORKING_SESSION: &str = "working-session";
+    const SHELL_CALL: &str = "shell-call";
+    const BACKGROUND_CALL: &str = "background-shell-call";
+    const BACKGROUND_TASK: &str = "background-shell-task";
     const FIRST_RUN: u64 = 7;
     const NEXT_RUN: u64 = FIRST_RUN + 1;
     const PLAN_FILE: &str = "/plans/plan.md";
@@ -3819,20 +3826,51 @@ mod tests {
         );
     }
 
+    fn foreground_shell() -> PaneShell {
+        PaneShell {
+            call_id: SHELL_CALL.into(),
+            subagent: None,
+            task: None,
+        }
+    }
+
+    fn background_shell() -> PaneShell {
+        PaneShell {
+            call_id: BACKGROUND_CALL.into(),
+            subagent: None,
+            task: Some(BACKGROUND_TASK.into()),
+        }
+    }
+
+    fn told_shells(told: &Mutex<Vec<SessionActivity>>) -> Vec<Vec<PaneShell>> {
+        locked(told)
+            .iter()
+            .map(|activity| activity.shells.clone())
+            .collect()
+    }
+
     #[test]
-    fn running_shells_are_told_as_their_count_changes() {
+    fn running_shells_are_told_as_they_change() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+        let both = vec![foreground_shell(), background_shell()];
+
+        session.shells_running(both.clone());
+        session.shells_running(both.clone());
+        session.shells_running(Vec::new());
+
+        assert_eq!(told_shells(&told), [Vec::new(), both, Vec::new()]);
+    }
+
+    #[test]
+    fn a_shell_a_background_task_runs_is_told_but_keeps_the_session_idle() {
         let (_, session, _frames) = opened();
         let told = watched(&session);
 
-        session.shells_running(2);
-        session.shells_running(2);
-        session.shells_running(0);
+        session.shells_running(vec![background_shell()]);
 
-        let shells: Vec<usize> = locked(&told)
-            .iter()
-            .map(|activity| activity.shells)
-            .collect();
-        assert_eq!(shells, [0, 2, 0]);
+        assert_eq!(states(&told), [PaneState::Idle, PaneState::Idle]);
+        assert_eq!(told_shells(&told), [Vec::new(), vec![background_shell()]]);
     }
 
     #[test]
@@ -3916,7 +3954,7 @@ mod tests {
         let told = watched(&session);
         let pending = PendingState::default();
 
-        session.shells_running(1);
+        session.shells_running(vec![foreground_shell()]);
         let id = session
             .ask(
                 &pending,
@@ -3927,7 +3965,7 @@ mod tests {
             )
             .unwrap();
         session.forget(&pending, id);
-        session.shells_running(0);
+        session.shells_running(Vec::new());
 
         assert_eq!(
             states(&told),
@@ -3944,15 +3982,11 @@ mod tests {
     #[test]
     fn a_sink_reported_to_later_hears_the_shells_already_running() {
         let (_, session, _frames) = opened();
-        session.shells_running(1);
+        session.shells_running(vec![foreground_shell()]);
 
         let told = watched(&session);
 
-        let shells: Vec<usize> = locked(&told)
-            .iter()
-            .map(|activity| activity.shells)
-            .collect();
-        assert_eq!(shells, [1]);
+        assert_eq!(told_shells(&told), [vec![foreground_shell()]]);
     }
 
     /// A connection cut off at its budget is asked nothing more: a request

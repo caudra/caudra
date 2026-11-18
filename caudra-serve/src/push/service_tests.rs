@@ -260,7 +260,7 @@ fn listed_service(server: &TestServer, token: &str) -> Value {
 }
 
 fn working(status: &StatusFeed, session: SessionId, state: PaneState) {
-    status.hosted(session, Activity::new(state, Vec::new(), 0));
+    status.hosted(session, Activity::new(state, Vec::new(), Vec::new()));
 }
 
 #[test]

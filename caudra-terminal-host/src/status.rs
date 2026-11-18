@@ -83,6 +83,19 @@ pub struct PaneSubagent {
     pub started_at_ms: u64,
 }
 
+/// A shell command a session runs, by the tool call that started it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneShell {
+    pub call_id: String,
+    /// The subagent whose conversation holds the call, when it is not the
+    /// session's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    /// The background task that runs it, when it runs as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
 impl PaneMetadata<'_> {
     pub fn into_owned(self) -> PaneMetadata<'static> {
         PaneMetadata {

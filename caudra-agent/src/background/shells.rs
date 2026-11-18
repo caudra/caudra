@@ -11,6 +11,7 @@ use arc_swap::ArcSwap;
 use caudra_storage::{
     StateDir,
     auth::now_millis,
+    background::JobKind,
     id::{ExecutionId, SessionId},
     sessions::{RuntimeRetry, SessionDatabase},
     shell_history::{
@@ -19,13 +20,15 @@ use caudra_storage::{
         ShellExecutionOwner, ShellExecutionRecord, ShellExecutionState, ShellWorkflowOwner,
     },
 };
+use caudra_terminal_host::status::PaneShell;
 use event_listener::{Event, EventListener};
 use serde_json::Value;
 use tracing::warn;
 
 use super::jobs::JobScope;
 use crate::{
-    CancelToken, CancelTrigger, SharedBuf, SnapshotLine, TextOutput, ToolDoneEvent, ToolOutput,
+    CancelToken, CancelTrigger, SharedBuf, SnapshotLine, TaskCard, TextOutput, ToolDoneEvent,
+    ToolOutput,
     tools::{Deadline, ToolContext},
 };
 
@@ -33,6 +36,7 @@ const COMMAND_FIELD: &str = "command";
 const WORKDIR_FIELD: &str = "workdir";
 const DEFAULT_WORKDIR: &str = ".";
 const STREAM_BUDGET: usize = MAX_SHELL_OUTPUT_BYTES / 8;
+const MILLIS_PER_SECOND: u64 = 1_000;
 pub(super) const SHELL_INTERRUPTED: &str = "the session ended before this command settled; its outcome is unknown and it was not run again";
 const CLOSING: &str = "the session is closing, so the shell command was not started";
 const UNRECORDED: &str = "shell history could not record the command, so it was not started";
@@ -91,6 +95,53 @@ impl ShellSnapshot {
             .iter()
             .filter(|view| view.record.state.is_active())
             .count()
+    }
+
+    /// The shell commands still running, oldest first, by the call that
+    /// started each: the executions, then the background shell jobs of
+    /// `cards` that no execution moved into. An execution that moved names
+    /// the job that runs it now.
+    pub fn running(&self, cards: &[TaskCard]) -> Vec<PaneShell> {
+        let jobs = || {
+            cards
+                .iter()
+                .filter(|card| card.kind == JobKind::Shell && card.active())
+        };
+        let mut running: Vec<_> = self
+            .executions
+            .iter()
+            .map(|view| &view.record)
+            .filter(|record| record.state.is_active())
+            .map(|record| {
+                let shell = PaneShell {
+                    call_id: record.call_id.clone(),
+                    subagent: record.owner.task_id.clone(),
+                    task: jobs()
+                        .find(|card| card.call_id == record.call_id)
+                        .map(|card| card.task_id.clone()),
+                };
+                (record.created_at_ms, shell)
+            })
+            .collect();
+        running.extend(
+            jobs()
+                .filter(|card| {
+                    !self
+                        .executions
+                        .iter()
+                        .any(|view| view.record.call_id == card.call_id)
+                })
+                .map(|card| {
+                    let shell = PaneShell {
+                        call_id: card.call_id.clone(),
+                        subagent: None,
+                        task: Some(card.task_id.clone()),
+                    };
+                    (card.created_at.saturating_mul(MILLIS_PER_SECOND), shell)
+                }),
+        );
+        running.sort_by_key(|(started, _)| *started);
+        running.into_iter().map(|(_, shell)| shell).collect()
     }
 }
 
@@ -677,6 +728,7 @@ fn history_output(output: &ToolOutput) -> Option<ToolOutput> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -695,11 +747,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CANCELLED, CLOSING, OWNER_LEFT, SETTLED, SHELL_INTERRUPTED, ShellExecution,
-        ShellExecutions, ShellOutputView, UNKNOWN, UNRECORDED, fitted, history_output,
+        CANCELLED, CLOSING, OWNER_LEFT, PaneShell, SETTLED, SHELL_INTERRUPTED, ShellExecution,
+        ShellExecutions, ShellOutputView, ShellSnapshot, ShellView, UNKNOWN, UNRECORDED, fitted,
+        history_output,
     };
     use crate::{
-        AgentMode, SharedBuf, SnapshotLine, StoredSession, ToolDoneEvent, ToolOutput,
+        AgentMode, SharedBuf, SnapshotLine, StoredSession, TaskCard, ToolDoneEvent, ToolOutput,
         background::{BackgroundTasks, tests::hold_writer},
         cancel::CancelToken,
         tools::{Deadline, ToolContext, test_support::stub_ctx},
@@ -719,6 +772,12 @@ mod tests {
     const EPOCH: u64 = 3;
     const CALL_KEY: u64 = 7;
     const TIMEOUT: Duration = Duration::from_secs(120);
+    const JOB: &str = "background-shell-job";
+    const JOB_CALL: &str = "background-shell-call";
+    const RUNNING: &str = "running";
+    const SUCCEEDED: &str = "succeeded";
+    const EXECUTION_STARTED_MS: u64 = 5_000;
+    const JOB_STARTED_SECS: u64 = 1;
 
     struct Fixture {
         _temp: TempDir,
@@ -839,6 +898,52 @@ mod tests {
             reason: None,
             eta: None,
         }
+    }
+
+    fn execution(owner: Option<&str>, state: ShellExecutionState) -> Arc<ShellView> {
+        let mut record = stored_record(RUNNING_ID, EXECUTION_STARTED_MS, state);
+        record.owner.task_id = owner.map(str::to_owned);
+        Arc::new(ShellView {
+            record,
+            output: ShellOutputView::Missing,
+            history_error: None,
+        })
+    }
+
+    fn job(call_id: &str, state: &str) -> TaskCard {
+        serde_json::from_value(json!({
+            "task_id": JOB, "invocation_id": INVOCATION, "call_id": call_id,
+            "root_call_id": call_id, "label": COMMAND, "state": state, "kind": "shell",
+            "background": true, "mode": "build", "generation": 1,
+            "created_at": JOB_STARTED_SECS, "updated_at": JOB_STARTED_SECS,
+        }))
+        .unwrap()
+    }
+
+    fn shell(call_id: &str, subagent: Option<&str>, task: Option<&str>) -> PaneShell {
+        PaneShell {
+            call_id: call_id.into(),
+            subagent: subagent.map(str::to_owned),
+            task: task.map(str::to_owned),
+        }
+    }
+
+    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![], vec![shell(CALL, None, None)]; "main")]
+    #[test_case(vec![execution(Some(TASK), ShellExecutionState::Running)], vec![], vec![shell(CALL, Some(TASK), None)]; "subagent")]
+    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![job(CALL, RUNNING)], vec![shell(CALL, None, Some(JOB))]; "moved_to_the_background")]
+    #[test_case(vec![], vec![job(JOB_CALL, RUNNING)], vec![shell(JOB_CALL, None, Some(JOB))]; "background_job")]
+    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![job(JOB_CALL, RUNNING)], vec![shell(JOB_CALL, None, Some(JOB)), shell(CALL, None, None)]; "oldest_first")]
+    #[test_case(vec![execution(None, ShellExecutionState::Succeeded)], vec![job(JOB_CALL, SUCCEEDED)], vec![]; "settled")]
+    fn running_shells_are_named_by_their_calls(
+        executions: Vec<Arc<ShellView>>,
+        cards: Vec<TaskCard>,
+        expected: Vec<PaneShell>,
+    ) {
+        let snapshot = ShellSnapshot {
+            executions,
+            jobs: BTreeMap::new(),
+        };
+        assert_eq!(snapshot.running(&cards), expected);
     }
 
     async fn loaded(shells: &ShellExecutions, execution_id: &str) -> ShellOutputView {

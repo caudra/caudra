@@ -29,7 +29,7 @@ use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
 };
-use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use futures_util::future::BoxFuture;
@@ -144,6 +144,8 @@ const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
 const SAVED_FIELD: &str = "saved";
 const SUBAGENTS_FIELD: &str = "subagents";
+const SHELL_CALL: &str = "call-shell";
+const SHELL_TASK: &str = "task-shell";
 const MODEL: &str = "test/model";
 const CWD: &str = "/work/project";
 const INITIAL_REVISION: u64 = 0;
@@ -1388,16 +1390,24 @@ fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
             started_at_ms: now_ms(),
         })
         .collect();
+    let shells = vec![PaneShell {
+        call_id: SHELL_CALL.to_owned(),
+        subagent: Some(subagents[0].id.clone()),
+        task: Some(SHELL_TASK.to_owned()),
+    }];
     let showing = Arc::new(Showing::default());
     showing.tell(
         session,
-        Activity::new(PaneState::Working, subagents.clone(), 1),
+        Activity::new(PaneState::Working, subagents.clone(), shells.clone()),
     );
     let linked = Linked::start_with(TestNode::showing(Arc::clone(&showing) as _));
     let of = |status: &Value| status["session"] == session.to_string();
     let running = told_status(&linked.rig, of);
 
-    showing.tell(session, Activity::new(PaneState::Working, Vec::new(), 0));
+    showing.tell(
+        session,
+        Activity::new(PaneState::Working, Vec::new(), Vec::new()),
+    );
     let settled = told_status(&linked.rig, |status| {
         of(status) && status[SUBAGENTS_FIELD] == json!([])
     });
@@ -1405,10 +1415,18 @@ fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
     let running: SessionStatus = serde_json::from_value(running).unwrap();
     let settled: SessionStatus = serde_json::from_value(settled).unwrap();
     assert_eq!(
-        (running.subagents, running.more, running.shells),
-        (subagents, 0, Some(1))
+        (
+            running.subagents,
+            running.more,
+            running.shells,
+            running.running_shells
+        ),
+        (subagents, 0, Some(1), shells)
     );
-    assert_eq!(settled.shells, Some(0));
+    assert_eq!(
+        (settled.shells, settled.running_shells),
+        (Some(0), Vec::new())
+    );
 }
 
 #[test]
