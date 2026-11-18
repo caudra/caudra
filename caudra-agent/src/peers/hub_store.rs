@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use super::mail::SettlementToken;
 use caudra_storage::agents::{Agent, AgentRegistry, ConversationBinding, Resolution, Revision};
-use caudra_storage::chains::{Chains, LinkRecipient, MailLink};
+use caudra_storage::chains::{Chain, Chains, Charge, LinkRecipient, MailLink, Spend, SpendReport};
+use caudra_storage::id::MailTokenId;
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
+use caudra_storage::mail_ingress::IngressTokens;
 use caudra_storage::{StateDir, id::AgentId, mail};
 
 use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail};
@@ -15,6 +17,7 @@ pub struct SqliteMailStore {
     queue: mail::MailQueue,
     agents: AgentRegistry,
     chains: Chains,
+    tokens: IngressTokens,
     changed: Option<InboxChanged>,
 }
 
@@ -24,6 +27,7 @@ impl SqliteMailStore {
             queue: mail::MailQueue::open(state).map_err(|error| error.to_string())?,
             agents: AgentRegistry::open(state).map_err(|error| error.to_string())?,
             chains: Chains::open(state).map_err(|error| error.to_string())?,
+            tokens: IngressTokens::open(state).map_err(|error| error.to_string())?,
             changed: None,
         })
     }
@@ -188,18 +192,72 @@ impl MailStore for SqliteMailStore {
             .map_err(|error| error.to_string())
     }
 
-    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .chains
+    fn chain(&mut self, chain_id: &str) -> Result<Option<Chain>, String> {
+        self.chains
             .chain(chain_id)
-            .map_err(|error| error.to_string())?
-            .and_then(|chain| chain.stopped))
+            .map_err(|error| error.to_string())
     }
 
     fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
         self.chains
             .stop(chain_id, reason)
             .map_err(|error| error.to_string())
+    }
+
+    fn root_token(&mut self, chain_id: &str, token: &str, now_ms: u64) -> Result<(), String> {
+        self.chains
+            .root_token(chain_id, token, now_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    fn report(&mut self, report: &SpendReport, now_ms: u64) -> Result<Charge, String> {
+        self.chains
+            .report(report, now_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    fn agent_spend(&mut self, agent: &AgentId, day: u64) -> Result<Spend, String> {
+        self.chains
+            .agent_spend(agent, day)
+            .map_err(|error| error.to_string())
+    }
+
+    fn token_spend(&mut self, token: &str, day: u64) -> Result<Spend, String> {
+        self.chains
+            .token_spend(token, day)
+            .map_err(|error| error.to_string())
+    }
+
+    fn token_limit(&mut self, token: &str) -> Result<Option<u64>, String> {
+        let Ok(token) = token.parse::<MailTokenId>() else {
+            return Ok(None);
+        };
+        self.tokens
+            .daily_micros(&token)
+            .map_err(|error| error.to_string())
+    }
+
+    fn dead_letter_chain(
+        &mut self,
+        chain_id: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Vec<i64>, String> {
+        let dead = self.queue.dead_letter_chain(chain_id, reason, now_ms);
+        self.told(dead)
+    }
+
+    fn waiting(&mut self) -> Result<Vec<AgentPin>, String> {
+        self.queue.waiting().map_err(|error| error.to_string())
+    }
+
+    fn paused(&mut self) -> Result<bool, String> {
+        self.chains.paused().map_err(|error| error.to_string())
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        let set = self.chains.set_paused(paused);
+        self.told(set)
     }
 }
 

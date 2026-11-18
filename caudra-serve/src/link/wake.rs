@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Weak};
 
-use caudra_agent::peers::hub::{WakeHost, WakeRequest, WakeSender};
+use caudra_agent::peers::hub::{Budgets, WakeHost, WakeRequest, WakeSender};
 use caudra_agent::peers::mail::MailFuture;
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
@@ -80,7 +80,7 @@ impl LinkHub {
             own,
             runtime,
         };
-        router.set_wake_host(Arc::new(waker), None);
+        router.set_wake_host(Arc::new(waker), Some(Arc::new(Budgets::default())));
     }
 
     /// The node that opens an agent pinned to `node` in `cwd`, `new` when

@@ -62,8 +62,9 @@ use tracing::{field, warn};
 macro_rules! commissions_downgrade {
     () => {
         "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
-         DROP TABLE spend_reports; DROP TABLE agent_spend; DROP TABLE chains; \
-         DROP TABLE mail_links; \
+         DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
+         DROP TABLE chains; DROP TABLE mail_links; \
+         ALTER TABLE mail_tokens DROP COLUMN daily_micros; \
          ALTER TABLE messages DROP COLUMN sender_hold; \
          ALTER TABLE messages DROP COLUMN sender_node_label; \
          DELETE FROM work_groups WHERE internal = 1; \
@@ -1572,10 +1573,11 @@ fn full_schema() -> String {
 }
 
 /// What schema 60 adds besides [`crate::mail::FAN_OUT`], in order.
-const COMMISSIONS_SCHEMA: [&str; 6] = [
+const COMMISSIONS_SCHEMA: [&str; 7] = [
     crate::agents::SUBSCRIPTIONS,
     crate::messages::PROVENANCE_COLUMNS,
     crate::chains::TABLES,
+    crate::mail_ingress::SPEND_LIMIT,
     crate::messages::COMMISSION_GROUP_SCHEMA,
     crate::messages::COMMISSIONS_TABLE,
     crate::mail_events::TABLES,

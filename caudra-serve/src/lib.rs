@@ -138,7 +138,8 @@ pub use link::{
     NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_THE_HUB, NodeError,
     NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE,
     change_mail_token, create_mail_token, grant_tui, hub_lines, hub_status, invite_node,
-    mail_command, mail_tokens, node_lines, pair_hub, remove_hub, revoke_mail_token, revoke_node,
+    mail_command, mail_tokens, node_lines, pair_hub, pause_mail, remove_hub, revoke_mail_token,
+    revoke_node,
 };
 pub use projects::Projects;
 pub use removals::{Holders, HostClaim, IdleClose};

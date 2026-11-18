@@ -34,7 +34,8 @@ CREATE TABLE chains (
     root_ms      INTEGER NOT NULL,
     spent_micros INTEGER NOT NULL CHECK (spent_micros >= 0),
     turns        INTEGER NOT NULL CHECK (turns >= 0),
-    stopped      TEXT
+    stopped      TEXT,
+    root_token   TEXT
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX chains_root ON chains(root_ms);
 CREATE TABLE agent_spend (
@@ -45,9 +46,17 @@ CREATE TABLE agent_spend (
     PRIMARY KEY (agent_id, day)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX agent_spend_day ON agent_spend(day);
+CREATE TABLE token_spend (
+    token_id TEXT NOT NULL,
+    day      INTEGER NOT NULL,
+    micros   INTEGER NOT NULL CHECK (micros >= 0),
+    turns    INTEGER NOT NULL CHECK (turns >= 0),
+    PRIMARY KEY (token_id, day)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX token_spend_day ON token_spend(day);
 CREATE TABLE spend_reports (
     turn_key    TEXT PRIMARY KEY,
-    agent_id    TEXT NOT NULL,
+    agent_id    TEXT,
     chain_id    TEXT,
     micros      INTEGER NOT NULL CHECK (micros >= 0),
     turns       INTEGER NOT NULL CHECK (turns >= 0),
@@ -71,6 +80,8 @@ pub const SPEND_DAYS_KEPT: u64 = 35;
 pub const REPORT_RETENTION_MS: u64 = 8 * DAY_MS;
 pub const MAX_SPEND_REPORTS: usize = 100_000;
 pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+pub const MICROS_PER_USD: f64 = 1_000_000.0;
+const PAUSED_KEY: &str = "mail.paused";
 
 const TIME_FIELD: &str = "chain time";
 const COUNT_FIELD: &str = "chain count";
@@ -155,6 +166,9 @@ pub struct Chain {
     pub turns: u64,
     /// Why the chain was stopped; a stopped chain wakes no one.
     pub stopped: Option<String>,
+    /// The ingress token whose message started the chain, which its spend
+    /// is charged to as well.
+    pub root_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,11 +177,13 @@ pub struct Spend {
     pub turns: u64,
 }
 
-/// What one turn cost, charged to the agent that took it and its chain.
+/// What one turn cost, charged to the agent that took it, its chain, and
+/// the ingress token that started the chain. A session that runs as no
+/// agent charges its chain alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpendReport {
     pub turn_key: String,
-    pub agent: AgentId,
+    pub agent: Option<AgentId>,
     pub chain_id: Option<String>,
     pub spend: Spend,
 }
@@ -232,7 +248,7 @@ impl Chains {
             .database
             .connection()
             .query_row(
-                "SELECT chain_id, root_ms, spent_micros, turns, stopped FROM chains
+                "SELECT chain_id, root_ms, spent_micros, turns, stopped, root_token FROM chains
                  WHERE chain_id = ?1",
                 [chain_id],
                 |row| Ok(chain_row(row)),
@@ -250,6 +266,21 @@ impl Chains {
             "UPDATE chains SET stopped = ?2 WHERE chain_id = ?1 AND stopped IS NULL",
             params![chain_id, reason],
         )? > 0)
+    }
+
+    /// Records that a message posted with the ingress token `token` started
+    /// `chain_id`, so the chain's spend is charged to the token too. The
+    /// first token holds.
+    pub fn root_token(&self, chain_id: &str, token: &str, now_ms: u64) -> Result<(), ChainError> {
+        validate_chain_id(chain_id)?;
+        self.database.connection().execute(
+            "INSERT INTO chains (chain_id, root_ms, spent_micros, turns, root_token)
+             VALUES (?1, ?2, 0, 0, ?3)
+             ON CONFLICT (chain_id) DO UPDATE SET
+                 root_token = COALESCE(chains.root_token, excluded.root_token)",
+            params![chain_id, to_i64(now_ms, TIME_FIELD)?, token],
+        )?;
+        Ok(())
     }
 
     /// Charges `report` to its agent's day and its chain, once per turn key.
@@ -270,7 +301,7 @@ impl Chains {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (turn_key) DO NOTHING",
             params![
                 report.turn_key,
-                report.agent.to_string(),
+                report.agent.map(|agent| agent.to_string()),
                 report.chain_id,
                 micros,
                 turns,
@@ -280,17 +311,15 @@ impl Chains {
         if inserted == 0 {
             return Ok(Charge::Duplicate);
         }
-        transaction.execute(
-            "INSERT INTO agent_spend (agent_id, day, micros, turns) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (agent_id, day)
-             DO UPDATE SET micros = micros + excluded.micros, turns = turns + excluded.turns",
-            params![
-                report.agent.to_string(),
-                to_i64(day_of(now_ms), TIME_FIELD)?,
-                micros,
-                turns
-            ],
-        )?;
+        let day = to_i64(day_of(now_ms), TIME_FIELD)?;
+        if let Some(agent) = report.agent {
+            transaction.execute(
+                "INSERT INTO agent_spend (agent_id, day, micros, turns) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (agent_id, day)
+                 DO UPDATE SET micros = micros + excluded.micros, turns = turns + excluded.turns",
+                params![agent.to_string(), day, micros, turns],
+            )?;
+        }
         if let Some(chain_id) = &report.chain_id {
             transaction.execute(
                 "INSERT INTO chains (chain_id, root_ms, spent_micros, turns)
@@ -299,6 +328,14 @@ impl Chains {
                      turns = turns + excluded.turns",
                 params![chain_id, now, micros, turns],
             )?;
+            transaction.execute(
+                "INSERT INTO token_spend (token_id, day, micros, turns)
+                 SELECT root_token, ?2, ?3, ?4 FROM chains
+                 WHERE chain_id = ?1 AND root_token IS NOT NULL
+                 ON CONFLICT (token_id, day)
+                 DO UPDATE SET micros = micros + excluded.micros, turns = turns + excluded.turns",
+                params![chain_id, day, micros, turns],
+            )?;
         }
         transaction.commit()?;
         Ok(Charge::Charged)
@@ -306,14 +343,30 @@ impl Chains {
 
     /// What `agent` spent on the UTC day `day` (see [`day_of`]).
     pub fn agent_spend(&self, agent: &AgentId, day: u64) -> Result<Spend, ChainError> {
+        self.day_spend(
+            "SELECT micros, turns FROM agent_spend WHERE agent_id = ?1 AND day = ?2",
+            &agent.to_string(),
+            day,
+        )
+    }
+
+    /// What the chains the ingress token `token` started spent on the UTC
+    /// day `day`.
+    pub fn token_spend(&self, token: &str, day: u64) -> Result<Spend, ChainError> {
+        self.day_spend(
+            "SELECT micros, turns FROM token_spend WHERE token_id = ?1 AND day = ?2",
+            token,
+            day,
+        )
+    }
+
+    fn day_spend(&self, query: &str, key: &str, day: u64) -> Result<Spend, ChainError> {
         let spend = self
             .database
             .connection()
-            .query_row(
-                "SELECT micros, turns FROM agent_spend WHERE agent_id = ?1 AND day = ?2",
-                params![agent.to_string(), to_i64(day, TIME_FIELD)?],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
+            .query_row(query, params![key, to_i64(day, TIME_FIELD)?], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
             .optional()?;
         let Some((micros, turns)) = spend else {
             return Ok(Spend::default());
@@ -322,6 +375,18 @@ impl Chains {
             micros: from_i64(micros, SPEND_FIELD)?,
             turns: from_i64(turns, SPEND_FIELD)?,
         })
+    }
+
+    /// Whether the hub's owner paused mail delivery.
+    pub fn paused(&self) -> Result<bool, ChainError> {
+        Ok(self
+            .database
+            .global_state_get(PAUSED_KEY)?
+            .unwrap_or_default())
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), ChainError> {
+        Ok(self.database.global_state_set(PAUSED_KEY, &paused)?)
     }
 
     /// Drops links, chains, spend days and reports past retention or their caps.
@@ -343,6 +408,13 @@ impl Chains {
         cap(&transaction, "chains", "root_ms", MAX_CHAINS)?;
         transaction.execute(
             "DELETE FROM agent_spend WHERE day <= ?1",
+            [to_i64(
+                day_of(now_ms).saturating_sub(SPEND_DAYS_KEPT),
+                TIME_FIELD,
+            )?],
+        )?;
+        transaction.execute(
+            "DELETE FROM token_spend WHERE day <= ?1",
             [to_i64(
                 day_of(now_ms).saturating_sub(SPEND_DAYS_KEPT),
                 TIME_FIELD,
@@ -506,6 +578,7 @@ fn chain_row(row: &Row<'_>) -> Result<Chain, SessionError> {
         spent_micros: from_i64(row.get(2)?, SPEND_FIELD)?,
         turns: from_i64(row.get(3)?, SPEND_FIELD)?,
         stopped: row.get(4)?,
+        root_token: row.get(5)?,
     })
 }
 
@@ -529,6 +602,9 @@ mod tests {
     const FIRST_CHAIN: &str = "chain-first";
     const SECOND_CHAIN: &str = "chain-second";
     const TURN_KEY: &str = "turn-1";
+    const OTHER_TURN_KEY: &str = "turn-2";
+    const TOKEN: &str = "mtk_brisk-calm-otter";
+    const OTHER_TOKEN: &str = "mtk_gentle-bright-falcon";
     const STOP_REASON: &str = "budget";
     const LATER_REASON: &str = "loop";
     const MICROS: u64 = 1_500;
@@ -555,7 +631,7 @@ mod tests {
     fn report(agent: AgentId, turn_key: &str) -> SpendReport {
         SpendReport {
             turn_key: turn_key.into(),
-            agent,
+            agent: Some(agent),
             chain_id: Some(FIRST_CHAIN.into()),
             spend: Spend {
                 micros: MICROS,
@@ -623,8 +699,67 @@ mod tests {
                 spent_micros: MICROS,
                 turns: 1,
                 stopped: None,
+                root_token: None,
             })
         );
+    }
+
+    #[test_case(true; "rooted_in_a_token")]
+    #[test_case(false; "rooted_in_a_session")]
+    fn a_chain_charges_the_token_that_started_it(rooted: bool) {
+        let (_temp, mut chains) = fixture();
+        if rooted {
+            chains.root_token(FIRST_CHAIN, TOKEN, NOW_MS).unwrap();
+            chains.root_token(FIRST_CHAIN, OTHER_TOKEN, NOW_MS).unwrap();
+        }
+
+        chains
+            .report(&report(AgentId::generate(), TURN_KEY), NOW_MS)
+            .unwrap();
+        let mut chainless = report(AgentId::generate(), OTHER_TURN_KEY);
+        chainless.chain_id = None;
+        chains.report(&chainless, NOW_MS).unwrap();
+
+        let charged = if rooted {
+            Spend {
+                micros: MICROS,
+                turns: 1,
+            }
+        } else {
+            Spend::default()
+        };
+        assert_eq!(chains.token_spend(TOKEN, day_of(NOW_MS)).unwrap(), charged);
+        assert_eq!(
+            chains.token_spend(OTHER_TOKEN, day_of(NOW_MS)).unwrap(),
+            Spend::default()
+        );
+    }
+
+    #[test]
+    fn a_session_without_an_agent_charges_its_chain_alone() {
+        let (_temp, mut chains) = fixture();
+        let mut report = report(AgentId::generate(), TURN_KEY);
+        report.agent = None;
+
+        assert_eq!(chains.report(&report, NOW_MS).unwrap(), Charge::Charged);
+
+        assert_eq!(
+            chains.chain(FIRST_CHAIN).unwrap().unwrap().spent_micros,
+            MICROS
+        );
+    }
+
+    #[test]
+    fn the_pause_switch_survives_a_reopen() {
+        let temp = tempdir().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let chains = Chains::open(&state).unwrap();
+        assert!(!chains.paused().unwrap());
+
+        chains.set_paused(true).unwrap();
+        drop(chains);
+
+        assert!(Chains::open(&state).unwrap().paused().unwrap());
     }
 
     #[test]

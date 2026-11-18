@@ -21,7 +21,7 @@ use caudra_providers::{
     PeerThread, UserOrigin,
 };
 use caudra_storage::StateDir;
-use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES};
+use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
 use caudra_storage::id::{AgentId, PeerMessage, PeerMessageId, SessionId, canonical_slug};
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
@@ -43,7 +43,7 @@ use crate::AgentMode;
 pub use history::history_retention;
 use history::{HistoryWriter, MessageHistory};
 pub use mail::SenderNode;
-use mail::{MailFrame, MailLink, MailSettlement, SettlementOutcome};
+use mail::{MailFrame, MailLink, MailSettlement, SettlementOutcome, TurnSpend};
 pub use observe::{
     MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
     SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
@@ -55,6 +55,7 @@ pub use release::{
     deadline_at,
 };
 use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Settlements, settle_through};
+use spend::{Spends, report_through};
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
 pub(crate) use work::unix_tests::{
@@ -80,6 +81,7 @@ mod observe;
 mod release;
 pub mod script;
 mod settlement;
+mod spend;
 pub mod topics;
 mod work;
 
@@ -592,6 +594,7 @@ struct HostInner {
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
     settlements: Arc<Settlements>,
+    spends: Arc<Spends>,
 }
 
 /// A [`PeerHost`] that does not keep its host alive.
@@ -603,6 +606,7 @@ struct Attached {
     /// What tells the hub this host's roster, unless the hub reads it.
     pushing: Option<(Arc<RosterPush>, smol::Task<()>)>,
     _settling: smol::Task<()>,
+    _reporting: smol::Task<()>,
 }
 
 /// The link a host sends through, with what pushes its roster unless the
@@ -654,6 +658,10 @@ struct SessionState {
     /// The hub-chained peer message the current turn took in last, which
     /// what the session sends next follows.
     cause: Option<MessageKey>,
+    /// The chain of `cause`, which the session's spend is charged to.
+    cause_chain: Option<String>,
+    /// What the current turn spent so far, in micro-USD at list price.
+    turn_micros: u64,
     epoch: u64,
     next_claim: u64,
     inbound_rate: usize,
@@ -1886,6 +1894,7 @@ impl PeerHost {
             history,
             _writer: writer,
             settlements: Settlements::new(state),
+            spends: Spends::new(),
         })))
     }
 
@@ -2049,6 +2058,8 @@ impl PeerHost {
                 open: true,
                 wakes_suppressed: false,
                 cause: None,
+                cause_chain: None,
+                turn_micros: 0,
                 epoch: 0,
                 next_claim: 0,
                 inbound_rate: messaging.inbound_per_minute,
@@ -2149,10 +2160,15 @@ impl PeerHost {
             Arc::clone(&self.0.settlements),
             Arc::clone(&link),
         ));
+        let reporting = smol::spawn(report_through(
+            Arc::clone(&self.0.spends),
+            Arc::clone(&link),
+        ));
         let replaced = lock(&self.0.mail).replace(Attached {
             link,
             pushing,
             _settling: settling,
+            _reporting: reporting,
         });
         drop(replaced);
     }
@@ -3382,12 +3398,47 @@ impl PeerSession {
     pub fn resume_wakes(&self) {
         let mut state = lock(&self.0.state);
         state.cause = None;
+        state.cause_chain = None;
         if state.open && state.wakes_suppressed {
             state.wakes_suppressed = false;
             state.epoch += 1;
             state.reevaluate();
             self.0.host.changed.notify(usize::MAX);
         }
+    }
+
+    /// Counts what the current turn spent, `cost` in US dollars at list
+    /// price, subscription turns included. An unpriced model counts nothing.
+    pub fn spend(&self, cost: Option<f64>) {
+        let Some(cost) = cost.filter(|cost| cost.is_finite() && *cost > 0.0) else {
+            return;
+        };
+        let mut state = lock(&self.0.state);
+        state.turn_micros = state
+            .turn_micros
+            .saturating_add((cost * MICROS_PER_USD).round() as u64);
+    }
+
+    /// Owes the hub the turn that ended, charged to the agent the session
+    /// runs as and the chain of its cause. A turn of neither charges nothing.
+    pub fn end_turn(&self) {
+        let (micros, chain) = {
+            let mut state = lock(&self.0.state);
+            (mem::take(&mut state.turn_micros), state.cause_chain.clone())
+        };
+        if self.0.agent.is_none() && chain.is_none() {
+            return;
+        }
+        let Ok(key) = token() else {
+            return warn!("turn spend not reported: no randomness for its key");
+        };
+        self.0.host.spends.owe(TurnSpend {
+            agent: self.0.agent,
+            turn_key: format!("{}/{key}", self.0.route.session),
+            chain,
+            micros,
+            turns: 1,
+        });
     }
 
     /// Claims queued messages for a turn that happens anyway, so caught-up
@@ -4321,15 +4372,16 @@ impl PeerClaim {
         let mut state = lock(&self.session.0.state);
         let mut bytes = 0;
         let retain = stage && state.open;
-        if let Some(cause) = state
+        if let Some((cause, chain)) = state
             .inbox
             .iter()
             .filter(|item| matches!(item.state, ItemState::Claimed(id) if id == self.claim_id))
-            .filter_map(|item| Some((item.delivery.chain.as_ref()?.hop, &item.delivery)))
-            .max_by_key(|(hop, _)| *hop)
-            .map(|(_, delivery)| MessageKey::of(delivery))
+            .filter_map(|item| Some((item.delivery.chain.as_ref()?, &item.delivery)))
+            .max_by_key(|(chain, _)| chain.hop)
+            .map(|(chain, delivery)| (MessageKey::of(delivery), chain.chain_id.clone()))
         {
             state.cause = Some(cause);
+            state.cause_chain = Some(chain);
         }
         for mut item in mem::take(&mut state.inbox) {
             if matches!(item.state, ItemState::Claimed(id) if id == self.claim_id) {

@@ -5,10 +5,12 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use caudra_agent::peers::hub::usd_micros;
 use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
 use caudra_agent::peers::parse_handle_address;
 use caudra_agent::peers::script::parse_label;
 use caudra_agent::peers::topics::validate_patterns;
+use caudra_storage::chains::MICROS_PER_USD;
 use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{IngressToken, NewIngressToken, SecretHash, TokenLimits};
 pub use caudra_storage::mail_ingress::{TokenPolicy, TokenScopes};
@@ -23,11 +25,15 @@ use crate::routes::AppState;
 pub(crate) const TOKENS_PATH: &str = "/api/mail/tokens";
 pub(crate) const TOKEN_PATH: &str = "/api/mail/tokens/{id}";
 pub(crate) const COMMAND_PATH: &str = "/api/mail/command";
+pub(crate) const PAUSE_PATH: &str = "/api/mail/pause";
+pub(crate) const RESUME_PATH: &str = "/api/mail/resume";
 const INVALID_TOKEN: &str = "invalid_token";
 const MAX_SCOPES: usize = 64;
 const DEFAULT_RATE: u32 = 60;
 const DEFAULT_MESSAGES: u32 = 1000;
 const DEFAULT_BYTES: u64 = 32 * 1024 * 1024;
+/// A token's daily spend stays far below where micro-USD stop fitting.
+const MAX_DAILY_USD: f64 = 1_000_000.0;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -60,6 +66,14 @@ pub struct CreateToken {
     pub daily_bytes: u64,
     #[serde(default)]
     pub signed: bool,
+    /// What the chains this token's messages start may spend a day, in US
+    /// dollars at list price. `None` spends without a limit of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_usd: Option<f64>,
+}
+
+fn usd(micros: u64) -> f64 {
+    micros as f64 / MICROS_PER_USD
 }
 
 fn hold() -> TokenPolicy {
@@ -84,6 +98,15 @@ pub struct ChangeToken {
     pub rate_per_minute: Option<u32>,
     pub daily_messages: Option<u32>,
     pub daily_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_usd: Option<f64>,
+}
+
+/// Whether the hub's owner paused mail: the hub then queues it, and wakes
+/// and delivers none of it until they resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailPause {
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +118,8 @@ pub struct TokenView {
     pub rate_per_minute: u32,
     pub daily_messages: u32,
     pub daily_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_usd: Option<f64>,
     pub signed: bool,
     pub created_ms: u64,
     pub revoked_ms: Option<u64>,
@@ -119,6 +144,7 @@ impl From<IngressToken> for TokenView {
             rate_per_minute: token.limits.rate_per_minute,
             daily_messages: token.limits.daily_messages,
             daily_bytes: token.limits.daily_bytes,
+            daily_usd: token.limits.daily_micros.map(usd),
             signed: token.signed,
             created_ms: token.created_ms,
             revoked_ms: token.revoked_ms,
@@ -139,6 +165,7 @@ impl CreateToken {
             daily_messages: default_messages(),
             daily_bytes: default_bytes(),
             signed: false,
+            daily_usd: None,
         }
     }
 
@@ -155,6 +182,9 @@ impl CreateToken {
             || self.daily_messages == 0
             || self.daily_bytes == 0
             || self.daily_bytes > i64::MAX as u64
+            || self
+                .daily_usd
+                .is_some_and(|usd| !(0.0..=MAX_DAILY_USD).contains(&usd))
         {
             return Err(MailError::bad(INVALID_TOKEN));
         }
@@ -167,6 +197,7 @@ impl CreateToken {
                 rate_per_minute: self.rate_per_minute,
                 daily_messages: self.daily_messages,
                 daily_bytes: self.daily_bytes,
+                daily_micros: self.daily_usd.map(usd_micros),
             },
         })
     }
@@ -177,6 +208,8 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(TOKENS_PATH, get(list).post(create))
         .route(TOKEN_PATH, patch(change).delete(revoke))
         .route(COMMAND_PATH, post(command))
+        .route(PAUSE_PATH, post(pause))
+        .route(RESUME_PATH, post(resume))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -256,6 +289,9 @@ async fn change(
         rate_per_minute: change.rate_per_minute.unwrap_or(old.limits.rate_per_minute),
         daily_messages: change.daily_messages.unwrap_or(old.limits.daily_messages),
         daily_bytes: change.daily_bytes.unwrap_or(old.limits.daily_bytes),
+        daily_usd: change
+            .daily_usd
+            .or_else(|| old.limits.daily_micros.map(usd)),
     }
     .validated()?;
     let updated = mail
@@ -282,4 +318,25 @@ async fn command(
 ) -> Result<Json<CommandAnswer>, MailError> {
     let mail = service(&state)?;
     Ok(Json(mail.router.command(mail.node.clone(), command).await))
+}
+
+async fn pause(State(state): State<Arc<AppState>>) -> Result<Json<MailPause>, MailError> {
+    set_paused(&state, true).await
+}
+
+async fn resume(State(state): State<Arc<AppState>>) -> Result<Json<MailPause>, MailError> {
+    set_paused(&state, false).await
+}
+
+/// Resuming drains the mail of every agent it waits for.
+async fn set_paused(state: &Arc<AppState>, paused: bool) -> Result<Json<MailPause>, MailError> {
+    let router = service(state)?.router.clone();
+    let drains = tokio::task::spawn_blocking(move || router.set_paused(paused))
+        .await
+        .map_err(MailError::internal)?
+        .map_err(MailError::internal)?;
+    if let Some(drains) = drains {
+        tokio::spawn(drains);
+    }
+    Ok(Json(MailPause { paused }))
 }

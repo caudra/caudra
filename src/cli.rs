@@ -941,6 +941,10 @@ pub enum MessageAction {
         #[command(subcommand)]
         action: WorkAction,
     },
+    /// Stop the hub of this machine's server from waking agents or delivering queued mail; it keeps queueing
+    Pause,
+    /// Let the hub of this machine's server wake agents and deliver the mail it queued again
+    Resume,
     /// Manage the ingress tokens webhooks post messages to this machine's hub with
     Tokens {
         #[command(subcommand)]
@@ -1124,7 +1128,7 @@ pub enum TokenAction {
         ArgGroup::new("token_changes")
             .required(true)
             .multiple(true)
-            .args(["label", "to", "topics", "policy", "rate", "daily_messages", "daily_bytes"])
+            .args(["label", "to", "topics", "policy", "rate", "daily_messages", "daily_bytes", "daily_usd"])
     ))]
     Change {
         #[command(flatten)]
@@ -1175,6 +1179,9 @@ pub struct TokenLimitArgs {
     /// Message bytes the token may send a day
     #[arg(long, value_name = "BYTES", value_parser = value_parser!(u64).range(1..=i64::MAX as u64))]
     pub daily_bytes: Option<u64>,
+    /// US dollars at list price the agent turns this token's messages start may spend a day
+    #[arg(long, value_name = "USD")]
+    pub daily_usd: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

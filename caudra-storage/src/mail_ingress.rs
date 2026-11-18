@@ -54,6 +54,10 @@ CREATE TABLE mail_idempotency (
 CREATE INDEX mail_idempotency_created ON mail_idempotency(token_id, created_ms);
 "#;
 
+/// Schema 60: what the chains a token starts may spend a day.
+pub(crate) const SPEND_LIMIT: &str =
+    "ALTER TABLE mail_tokens ADD COLUMN daily_micros INTEGER CHECK (daily_micros >= 0);";
+
 pub const SECRET_HASH_BYTES: usize = 32;
 /// How long a request id answers a replay with its first result.
 pub const IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
@@ -68,7 +72,7 @@ const TIME_FIELD: &str = "mail_tokens time";
 const USAGE_FIELD: &str = "mail_token_usage";
 const BYTES_FIELD: &str = "mail_idempotency.bytes";
 const TOKEN_COLUMNS: &str = "token_id, label, scopes, policy, rate_per_minute, daily_messages, \
-     daily_bytes, created_ms, revoked_ms, last_used_ms, signed";
+     daily_bytes, created_ms, revoked_ms, last_used_ms, signed, daily_micros";
 
 // `accept` delivers under the recipient's inbound policy alone; `hold` holds
 // every message for review, whatever that policy.
@@ -111,6 +115,9 @@ pub struct TokenLimits {
     pub rate_per_minute: u32,
     pub daily_messages: u32,
     pub daily_bytes: u64,
+    /// What the chains of agent turns the token's messages start may spend
+    /// a UTC day, in millionths of a US dollar at list price.
+    pub daily_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,8 +210,8 @@ impl IngressTokens {
         let id = MailTokenId::generate();
         self.database.connection().execute(
             "INSERT INTO mail_tokens (token_id, label, secret_hash, scopes, policy,
-                 rate_per_minute, daily_messages, daily_bytes, created_ms, signed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 rate_per_minute, daily_messages, daily_bytes, created_ms, signed, daily_micros)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id.to_string(),
                 token.label,
@@ -216,6 +223,11 @@ impl IngressTokens {
                 to_i64(token.limits.daily_bytes, LIMIT_FIELD)?,
                 to_i64(now_ms, TIME_FIELD)?,
                 token.signed,
+                token
+                    .limits
+                    .daily_micros
+                    .map(|micros| to_i64(micros, LIMIT_FIELD))
+                    .transpose()?,
             ],
         )?;
         Ok(IngressToken {
@@ -238,7 +250,8 @@ impl IngressTokens {
     ) -> Result<Option<IngressToken>, SessionError> {
         let mut statement = self.database.connection().prepare_cached(&format!(
             "UPDATE mail_tokens SET label = ?2, scopes = ?3, policy = ?4,
-                 rate_per_minute = ?5, daily_messages = ?6, daily_bytes = ?7, signed = ?8
+                 rate_per_minute = ?5, daily_messages = ?6, daily_bytes = ?7, signed = ?8,
+                 daily_micros = ?9
              WHERE token_id = ?1 AND revoked_ms IS NULL RETURNING {TOKEN_COLUMNS}"
         ))?;
         let mut rows = statement.query(params![
@@ -250,8 +263,29 @@ impl IngressTokens {
             change.limits.daily_messages,
             to_i64(change.limits.daily_bytes, LIMIT_FIELD)?,
             change.signed,
+            change
+                .limits
+                .daily_micros
+                .map(|micros| to_i64(micros, LIMIT_FIELD))
+                .transpose()?,
         ])?;
         rows.next()?.map(token).transpose()
+    }
+
+    /// What the chains `token` starts may spend a day, in micro-USD; `None`
+    /// for no limit or an unknown token.
+    pub fn daily_micros(&self, token: &MailTokenId) -> Result<Option<u64>, SessionError> {
+        self.database
+            .connection()
+            .query_row(
+                "SELECT daily_micros FROM mail_tokens WHERE token_id = ?1",
+                [token.to_string()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|micros| from_i64(micros, LIMIT_FIELD))
+            .transpose()
     }
 
     /// Every token, revoked ones included, oldest first.
@@ -493,6 +527,10 @@ fn token(row: &Row<'_>) -> Result<IngressToken, SessionError> {
             rate_per_minute: row.get(4)?,
             daily_messages: row.get(5)?,
             daily_bytes: from_i64(row.get(6)?, LIMIT_FIELD)?,
+            daily_micros: row
+                .get::<_, Option<i64>>(11)?
+                .map(|micros| from_i64(micros, LIMIT_FIELD))
+                .transpose()?,
         },
         created_ms: from_i64(row.get(7)?, TIME_FIELD)?,
         revoked_ms: optional_ms(8)?,
@@ -532,6 +570,7 @@ mod tests {
             rate_per_minute: 1_000,
             daily_messages: DAILY_MESSAGES,
             daily_bytes: BODY_BYTES * u64::from(DAILY_MESSAGES) * 2,
+            daily_micros: None,
         }
     }
 

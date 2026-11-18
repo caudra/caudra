@@ -136,6 +136,8 @@ pub struct InboxItem {
 pub struct InboxList {
     pub items: Vec<InboxItem>,
     pub next: Option<i64>,
+    /// The owner paused mail, so the hub wakes and delivers none of it.
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -216,7 +218,11 @@ fn listed(
             items.push(item);
         }
     }
-    Ok(InboxList { items, next })
+    Ok(InboxList {
+        items,
+        next,
+        paused: mail.router.paused(),
+    })
 }
 
 /// The live alias of each agent, read once per list.

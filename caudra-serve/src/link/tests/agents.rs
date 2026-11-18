@@ -42,6 +42,9 @@ use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, pair_hub};
 use crate::mail_ingress::UNAVAILABLE;
+use crate::mail_tokens::{
+    MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
+};
 use crate::test_server::{Reply, TestServer, private_dir};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
@@ -71,6 +74,7 @@ const ID_PLACEHOLDER: &str = "{id}";
 const RETIRE_SUFFIX: &str = "/retire";
 const RECLAIM_SUFFIX: &str = "/reclaim";
 const PROTOCOL_VERSION: u64 = 1;
+const WAKES_PER_HOUR: NonZeroU32 = NonZeroU32::new(60).unwrap();
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -278,7 +282,7 @@ fn definition(cwd: &Path) -> AgentDefinition {
         enabled: true,
         wake: WakeLimits {
             max_concurrent: NonZeroU32::MIN,
-            per_hour: NonZeroU32::MIN,
+            per_hour: WAKES_PER_HOUR,
         },
         budget: None,
         subscriptions: Default::default(),
@@ -438,6 +442,31 @@ fn a_conversation_woken_again_after_it_stopped_is_the_same_one() {
         [&opens[0]["generation"], &opens[1]["generation"]],
         [&json!(1), &json!(2)]
     );
+}
+
+#[test]
+fn a_paused_hub_wakes_no_agent_until_it_resumes() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    let pause = |path| {
+        let reply = rig.send(Method::POST, path, None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str::<MailPause>(&reply.body).unwrap()
+    };
+
+    assert!(pause(MAIL_PAUSE_PATH).paused);
+    mail(&sender, ALIAS);
+
+    assert!(listed_inbox(&rig).paused);
+    assert!(host.opens().is_empty());
+    assert!(!pause(MAIL_RESUME_PATH).paused);
+    eventually(NEVER_DELIVERED, || !host.session().held().is_empty());
+    assert!(!listed_inbox(&rig).paused);
 }
 
 #[derive(Debug, Clone, Copy)]

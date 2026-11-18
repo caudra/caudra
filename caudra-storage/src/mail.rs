@@ -331,19 +331,7 @@ impl MailQueue {
              WHERE b.alias = ?1 AND b.retired_ms IS NULL",
         )?;
         let mut rows = statement.query([alias])?;
-        rows.next()?
-            .map(|row| {
-                Ok(AgentPin {
-                    agent: agent_id(row, 0)?,
-                    alias: row.get(1)?,
-                    node: row.get(2)?,
-                    origin_hub: row.get(3)?,
-                    generated: row.get(4)?,
-                    created_ms: from_i64(row.get(5)?, TIME_FIELD)?,
-                    seen_ms: from_i64(row.get(6)?, TIME_FIELD)?,
-                })
-            })
-            .transpose()
+        rows.next()?.map(pin_row).transpose()
     }
 
     /// Registers `pin` as a non-persistent agent bound to its alias. A live
@@ -741,6 +729,52 @@ impl MailQueue {
         Ok(InboxPage { entries, next })
     }
 
+    /// Gives up on every row of `chain_id` no receiver admitted yet, keeping
+    /// their payloads in the dead letters, and answers their ids.
+    pub fn dead_letter_chain(
+        &mut self,
+        chain_id: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Vec<i64>, SessionError> {
+        let transaction = self.immediate()?;
+        let ids = {
+            let mut statement = transaction.prepare_cached(
+                "SELECT id FROM mail_queue WHERE chain_id = ?1 AND admission IS NULL ORDER BY id",
+            )?;
+            statement
+                .query_map([chain_id], |row| row.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?
+        };
+        for id in &ids {
+            finish(
+                &transaction,
+                *id,
+                OutcomeKind::DeadLettered,
+                Some(reason),
+                now_ms,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(ids)
+    }
+
+    /// The agents with mail no receiver admitted yet, under their live alias.
+    pub fn waiting(&self) -> Result<Vec<AgentPin>, SessionError> {
+        let mut statement = self.database.connection().prepare_cached(
+            "SELECT a.agent_id, b.alias, a.node, a.origin_hub, a.generated, a.created_ms, a.seen_ms
+             FROM agents a JOIN agent_aliases b ON b.agent_id = a.agent_id
+             WHERE b.retired_ms IS NULL AND EXISTS (
+                 SELECT 1 FROM mail_queue q WHERE q.agent_id = a.agent_id AND q.admission IS NULL)",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut pins = Vec::new();
+        while let Some(row) = rows.next()? {
+            pins.push(pin_row(row)?);
+        }
+        Ok(pins)
+    }
+
     fn finish_one(
         &mut self,
         id: i64,
@@ -760,6 +794,18 @@ impl MailQueue {
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+fn pin_row(row: &Row<'_>) -> Result<AgentPin, SessionError> {
+    Ok(AgentPin {
+        agent: agent_id(row, 0)?,
+        alias: row.get(1)?,
+        node: row.get(2)?,
+        origin_hub: row.get(3)?,
+        generated: row.get(4)?,
+        created_ms: from_i64(row.get(5)?, TIME_FIELD)?,
+        seen_ms: from_i64(row.get(6)?, TIME_FIELD)?,
+    })
 }
 
 /// Moves row `id` out of the queue into an outcome record, keeping the

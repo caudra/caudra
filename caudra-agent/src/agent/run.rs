@@ -1185,6 +1185,9 @@ impl<'h> Agent<'h> {
         // that failed was still busy.
         let busy_since = Instant::now();
         let mut result = self.run_retrying(peer_wake).await;
+        if let Some(peers) = &self.peers {
+            peers.end_turn();
+        }
         if let Some(suggestion) = skill_suggestion {
             suggestion.label(self.history).await;
         }
@@ -1962,10 +1965,15 @@ impl<'h> Agent<'h> {
     /// both count.
     fn record_spend(&self, usage: TokenUsage, cost: Option<f64>, billing: Billing) {
         self.goal.record_usage(usage, cost, billing);
-        self.record_autopilot_spend(cost, billing);
+        self.record_cost(cost, billing);
     }
 
-    fn record_autopilot_spend(&self, cost: Option<f64>, billing: Billing) {
+    /// Spend an engaged autopilot and the session's messaging budgets both
+    /// count.
+    fn record_cost(&self, cost: Option<f64>, billing: Billing) {
+        if let Some(peers) = &self.peers {
+            peers.spend(cost);
+        }
         if let Some(ended) = self
             .engaged_autopilot()
             .and_then(|autopilot| autopilot.record_spend(cost, billing, &autopilot.limits()))
@@ -3548,7 +3556,7 @@ impl<'h> Agent<'h> {
         self.total_usage += result.usage;
         self.goal
             .record_usage_for(goal.generation, result.usage, result.cost, result.billing);
-        self.record_autopilot_spend(result.cost, result.billing);
+        self.record_cost(result.cost, result.billing);
         let reason: Arc<str> = Arc::from(result.reason.as_str());
         let guidance = if result.verdict == GoalVerdict::Impossible {
             Box::pin(self.second_opinion(&goal, evaluation, &reason)).await
@@ -4124,7 +4132,7 @@ impl<'h> Agent<'h> {
             failure.cost,
             failure.billing,
         );
-        self.record_autopilot_spend(failure.cost, failure.billing);
+        self.record_cost(failure.cost, failure.billing);
         let message = failure.error.to_string();
         let logged = self.goal.log_evaluation(
             goal.goal,

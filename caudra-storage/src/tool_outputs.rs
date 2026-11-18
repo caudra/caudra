@@ -1401,8 +1401,9 @@ mod tests {
             .connection()
             .execute_batch(&format!(
                 "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
-                 DROP TABLE spend_reports; DROP TABLE agent_spend; DROP TABLE chains; \
-                 DROP TABLE mail_links; ALTER TABLE messages DROP COLUMN sender_hold; \
+                 DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
+                 DROP TABLE chains; DROP TABLE mail_links; \
+                 ALTER TABLE messages DROP COLUMN sender_hold; \
                  ALTER TABLE messages DROP COLUMN sender_node_label; \
                  DELETE FROM work_groups WHERE internal = 1; \
                  ALTER TABLE work_groups DROP COLUMN internal; \

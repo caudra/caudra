@@ -47,6 +47,8 @@ const LENGTH_BYTES: usize = 4;
 const VERSION_KEY: &str = "v";
 pub const HUB_LOST: &str = "The link to the messaging hub closed";
 pub const HUB_SILENT: &str = "The messaging hub did not answer in time";
+/// A charge the hub could not record, which the node reports again.
+pub const CHARGE_UNRECORDED: &str = "The messaging hub could not record the spend";
 
 /// A machine as the hub attests it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +167,31 @@ pub enum MailFrame {
         id: u64,
         result: Result<WirePeerDecisionResult, String>,
     },
+    /// What a session's turn cost. The node sends it again until the hub
+    /// answers, which charges each turn key once.
+    Spent {
+        id: u64,
+        spend: TurnSpend,
+    },
+    /// The hub charged the spend `id`, unless `refusal` says why not.
+    Charged {
+        id: u64,
+        refusal: Option<String>,
+    },
+}
+
+/// What one turn of a session cost at list price, subscription turns
+/// included, charged to the agent it runs as and the chain its turn took
+/// its cause from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSpend {
+    pub agent: Option<AgentId>,
+    /// Names the turn, so a report sent again is charged once.
+    pub turn_key: String,
+    pub chain: Option<String>,
+    pub micros: u64,
+    pub turns: u64,
 }
 
 /// What a client outside every session asks the hub. The hub records and
@@ -376,6 +403,13 @@ pub trait MailLink: Send + Sync {
         let _ = (token, outcome);
         Box::pin(async { Err(HUB_LOST.into()) })
     }
+    /// Reports what a turn cost: `Ok(None)` once the hub charged it, and
+    /// `Ok(Some(reason))` when it refused it for good. Retry an `Err`,
+    /// including after reconnecting to the hub.
+    fn report_spend(&self, spend: TurnSpend) -> MailFuture<'_, Result<Option<String>, String>> {
+        let _ = spend;
+        Box::pin(async { Err(HUB_LOST.into()) })
+    }
     /// Whether the hub reads this instance's roster itself whenever it needs
     /// it, so the host never pushes one.
     fn reads_roster(&self) -> bool {
@@ -491,6 +525,7 @@ struct Calls {
     sends: Mutex<HashMap<u64, flume::Sender<SendReceipt>>>,
     claims: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     settlements: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
+    charges: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     commands: Mutex<HashMap<u64, flume::Sender<CommandAnswer>>>,
     /// The tokens of the reviews the hub asked for, newest last.
     reviews: Mutex<VecDeque<(u64, SessionId, PeerReviewToken)>>,
@@ -625,6 +660,7 @@ async fn read(
             MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
             MailFrame::Claimed { id, refusal } => Calls::answer(&calls.claims, id, refusal),
             MailFrame::Settled { id, refusal } => Calls::answer(&calls.settlements, id, refusal),
+            MailFrame::Charged { id, refusal } => Calls::answer(&calls.charges, id, refusal),
             MailFrame::Answer { id, answer } => Calls::answer(&calls.commands, id, *answer),
             MailFrame::Deliver {
                 id,
@@ -690,7 +726,8 @@ async fn read(
             | MailFrame::Claim { .. }
             | MailFrame::Command { .. }
             | MailFrame::Reviewed { .. }
-            | MailFrame::Decided { .. } => {
+            | MailFrame::Decided { .. }
+            | MailFrame::Spent { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
                 break;
             }
@@ -700,6 +737,7 @@ async fn read(
     lock(&calls.sends).clear();
     lock(&calls.claims).clear();
     lock(&calls.settlements).clear();
+    lock(&calls.charges).clear();
     lock(&calls.commands).clear();
     if let (Some(host), Some(client)) = (host.upgrade(), client.upgrade()) {
         let link: Arc<dyn MailLink> = client;
@@ -732,6 +770,28 @@ impl MailLink for MailClient {
             }
         })
     }
+
+    fn report_spend(&self, spend: TurnSpend) -> MailFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let (id, answer) = self.calls.open(&self.calls.charges);
+            if self
+                .outbound
+                .try_send(MailFrame::Spent { id, spend })
+                .is_err()
+            {
+                lock(&self.calls.charges).remove(&id);
+                return Err(HUB_LOST.into());
+            }
+            let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            lock(&self.calls.charges).remove(&id);
+            match answer {
+                None => Err(HUB_SILENT.into()),
+                Some(Some(refusal)) if refusal == CHARGE_UNRECORDED => Err(refusal),
+                Some(refusal) => Ok(refusal),
+            }
+        })
+    }
+
     fn node(&self) -> &SenderNode {
         &self.node
     }
@@ -840,7 +900,7 @@ mod tests {
 
     use super::{
         LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
-        SettlementOutcome, SettlementToken, decode, encode, read_frame,
+        SettlementOutcome, SettlementToken, TurnSpend, decode, encode, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
     use crate::peers::{
@@ -856,6 +916,8 @@ mod tests {
     const CHAIN_ID: &str = "chn_0123456789abcdef";
     const HOP: u32 = 3;
     const ISSUED_MS: u64 = 1_800_000_000_000;
+    const TURN_KEY: &str = "ses_0123/turn-1";
+    const MICROS: u64 = 12_345;
 
     /// A delivery that answers another, as the hub placed it in its chain.
     fn chained() -> Delivery {
@@ -915,6 +977,19 @@ mod tests {
         }
     }
 
+    fn spent(agent: Option<AgentId>, chain: Option<&str>) -> MailFrame {
+        MailFrame::Spent {
+            id: 8,
+            spend: TurnSpend {
+                agent,
+                turn_key: TURN_KEY.into(),
+                chain: chain.map(Into::into),
+                micros: MICROS,
+                turns: 1,
+            },
+        }
+    }
+
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
     #[test_case(sent(); "sent")]
@@ -926,6 +1001,10 @@ mod tests {
     #[test_case(MailFrame::Reviewed { id: 6, review: Err(STALE_REVIEW.into()) }; "reviewed")]
     #[test_case(MailFrame::Decide { id: 7, session: SessionId::generate(), token: 2, decision: WirePeerDecision::Approve }; "decide")]
     #[test_case(MailFrame::Decided { id: 7, result: Ok(WirePeerDecisionResult::Queued) }; "decided")]
+    #[test_case(spent(Some(AgentId::generate()), Some(CHAIN_ID)); "spent")]
+    #[test_case(spent(None, None); "spent_outside_an_agent_and_chain")]
+    #[test_case(MailFrame::Charged { id: 8, refusal: None }; "charged")]
+    #[test_case(MailFrame::Charged { id: 8, refusal: Some(STALE_REVIEW.into()) }; "charged_refused")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
         let bytes = encode(&frame).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();

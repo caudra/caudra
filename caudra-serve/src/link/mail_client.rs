@@ -20,7 +20,7 @@ use caudra_link::{
 };
 use caudra_storage::id::MailTokenId;
 use caudra_storage::{StateDir, try_serve_lock};
-use http::StatusCode;
+use http::{Method, StatusCode};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
@@ -31,7 +31,9 @@ use super::mail::{NO_WELCOME, attach_mail, mail_hub, mail_only_policy};
 use crate::ServeError;
 use crate::client::Client;
 use crate::instance::{ServeRecord, read_record, record_path};
-use crate::mail_tokens::{ChangeToken, CreateToken, CreatedToken, TokenView};
+use crate::mail_tokens::{
+    ChangeToken, CreateToken, CreatedToken, MailPause, PAUSE_PATH, RESUME_PATH, TokenView,
+};
 
 /// Longer than the hub's own forward deadline, so a send it forwards answers first.
 const MAIL_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -128,6 +130,19 @@ pub fn change_mail_token(
 pub fn revoke_mail_token(state_dir: &StateDir, id: &MailTokenId) -> Result<(), MailHubError> {
     let record = token_hub(state_dir)?;
     Ok(Client::new()?.revoke_mail_token(&record, id, MAIL_COMMAND_TIMEOUT)?)
+}
+
+/// Pauses or resumes mail on the hub this machine's server runs.
+pub fn pause_mail(state_dir: &StateDir, paused: bool) -> Result<MailPause, MailHubError> {
+    let record = token_hub(state_dir)?;
+    let path = if paused { PAUSE_PATH } else { RESUME_PATH };
+    Ok(Client::new()?.json(
+        &record,
+        Method::POST,
+        path,
+        None::<&()>,
+        MAIL_COMMAND_TIMEOUT,
+    )?)
 }
 
 /// Sends `command` to the hub that holds this machine's mail, as `link`

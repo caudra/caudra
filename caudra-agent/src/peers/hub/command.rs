@@ -110,7 +110,7 @@ impl<S: MailStore> MailRouter<S> {
         let admission = {
             let now = (router.options.clock)();
             let stamp = root(&delivery);
-            lock(&router.state).route(&target, delivery, stamp, now)
+            lock(&router.state).route(&target, delivery, stamp, now, &router.options)
         };
         let sent = Arc::clone(router).settle(admission).await;
         history.history.receipt(
@@ -194,7 +194,15 @@ impl<S: MailStore> MailRouter<S> {
             let mut state = lock(&router.state);
             selected
                 .iter()
-                .map(|peer| state.route(&peer.target, template.clone(), stamp.clone(), now))
+                .map(|peer| {
+                    state.route(
+                        &peer.target,
+                        template.clone(),
+                        stamp.clone(),
+                        now,
+                        &router.options,
+                    )
+                })
                 .collect()
         };
         let sender_route = template.sender.route.target();

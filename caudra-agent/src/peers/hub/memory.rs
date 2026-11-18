@@ -1,13 +1,83 @@
 use caudra_storage::agents::Resolution;
+use caudra_storage::chains::{Chain, Charge, Spend, SpendReport, day_of};
 use caudra_storage::id::AgentId;
 use caudra_storage::mail::{
-    AdmissionStatus, InboxCursor, InboxEntry, InboxKind, InboxPage, InboxQuery, MAX_DEAD_LETTERS,
-    MAX_INBOX_PAGE, MAX_OUTCOME_RECORDS, MailOutcome, OUTCOME_RETENTION_MS, OutcomeKind,
+    AdmissionStatus, AgentPin, InboxCursor, InboxEntry, InboxKind, InboxPage, InboxQuery,
+    MAX_DEAD_LETTERS, MAX_INBOX_PAGE, MAX_OUTCOME_RECORDS, MailOutcome, OUTCOME_RETENTION_MS,
+    OutcomeKind,
 };
 
 use super::{HUB_STORE, MemoryMailStore};
 
 impl MemoryMailStore {
+    /// What the chains `token` starts may spend a day, as the token's owner set it.
+    #[cfg(test)]
+    pub(super) fn limit_token(&mut self, token: &str, micros: u64) {
+        self.token_limits.insert(token.to_owned(), micros);
+    }
+
+    pub(super) fn open_chain(&mut self, chain_id: &str, root_ms: u64) -> &mut Chain {
+        self.chains
+            .entry(chain_id.to_owned())
+            .or_insert_with(|| Chain {
+                chain_id: chain_id.to_owned(),
+                root_ms,
+                spent_micros: 0,
+                turns: 0,
+                stopped: None,
+                root_token: None,
+            })
+    }
+
+    pub(super) fn charge(&mut self, report: &SpendReport, now_ms: u64) -> Charge {
+        if !self.reports.insert(report.turn_key.clone()) {
+            return Charge::Duplicate;
+        }
+        let day = day_of(now_ms);
+        let add = |spend: &mut Spend| {
+            spend.micros += report.spend.micros;
+            spend.turns += report.spend.turns;
+        };
+        if let Some(agent) = report.agent {
+            add(self.agent_spend.entry((agent, day)).or_default());
+        }
+        if let Some(chain_id) = &report.chain_id {
+            let chain = self.open_chain(chain_id, now_ms);
+            chain.spent_micros += report.spend.micros;
+            chain.turns += report.spend.turns;
+            if let Some(token) = chain.root_token.clone() {
+                add(self.token_spend.entry((token, day)).or_default());
+            }
+        }
+        Charge::Charged
+    }
+
+    pub(super) fn waiting_pins(&self) -> Vec<AgentPin> {
+        self.aliases
+            .values()
+            .flatten()
+            .filter(|binding| {
+                binding.retired_ms.is_none()
+                    && self
+                        .queue
+                        .values()
+                        .any(|row| row.mail.agent == binding.agent && row.admission.is_none())
+            })
+            .filter_map(|binding| {
+                let agent = self.agents.get(&binding.agent)?;
+                Some(AgentPin {
+                    agent: agent.id,
+                    alias: binding.alias.clone(),
+                    node: agent.node.clone(),
+                    origin_hub: agent.origin_hub.clone(),
+                    generated: agent.generated,
+                    created_ms: agent.created_ms,
+                    seen_ms: agent.seen_ms,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn resolve_alias(
         &self,
         alias: &str,

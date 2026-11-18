@@ -71,6 +71,7 @@ pub(super) fn run(
                 rate_per_minute: limits.rate,
                 daily_messages: limits.daily_messages,
                 daily_bytes: limits.daily_bytes,
+                daily_usd: limits.daily_usd,
             };
             write_token(out, &change_mail_token(state, &token.id, &change)?, json)
         }
@@ -103,6 +104,7 @@ fn creation(
         rate_per_minute: limits.rate.unwrap_or(defaults.rate_per_minute),
         daily_messages: limits.daily_messages.unwrap_or(defaults.daily_messages),
         daily_bytes: limits.daily_bytes.unwrap_or(defaults.daily_bytes),
+        daily_usd: limits.daily_usd,
         signed,
         ..defaults
     }
@@ -163,6 +165,9 @@ fn render_token(token: &TokenView) -> String {
         "{}/min, {} messages and {} bytes a day",
         token.rate_per_minute, token.daily_messages, token.daily_bytes
     ));
+    if let Some(usd) = token.daily_usd {
+        parts.push(format!("${usd} a day for the agent turns it starts"));
+    }
     if token.signed {
         parts.push(SIGNED.to_owned());
     }

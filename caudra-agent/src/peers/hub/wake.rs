@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use caudra_storage::agents::{ConversationBinding, Lifecycle, Resolution, Revision};
 use caudra_storage::id::AgentId;
+use tracing::warn;
 
 use super::{
-    AgentPin, DRAIN_RETRY_DELAY, MailFuture, MailRouter, MailStore, MailTask, Router, SenderNode,
-    agent_pin, lock,
+    AgentPin, DRAIN_RETRY_DELAY, HUB_STORE, MailFuture, MailRouter, MailStore, MailTask, Router,
+    RouterState, SenderNode, agent_pin, lock,
 };
 use crate::peers::Delivery;
 
@@ -41,14 +42,56 @@ pub trait WakeHost: Send + Sync {
     ) -> MailFuture<'a, WakeRequest>;
 }
 
-/// Phase 4 supplies budget and chain checks before a wake spends resources.
+/// Where the hub asks [`WakeAdmission`] about mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// A sender hands the hub mail.
+    Send,
+    /// The hub would wake the recipient for queued mail.
+    Wake,
+    /// The hub would offer queued mail to the recipient's live session.
+    Drain,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdmissionRequest<'a> {
+    pub stage: Stage,
+    /// The agent the mail is for, when it is one.
+    pub recipient: Option<&'a AgentId>,
+    pub chain: Option<&'a str>,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionRefusal {
+    /// A limit holds the mail back; it stays queued, the reason shown.
+    Limit(String),
+    /// The chain spent its budget: the hub stops it and dead-letters its mail.
+    ChainSpent(String),
+    Store(String),
+}
+
+impl AdmissionRefusal {
+    pub(super) fn reason(&self) -> &str {
+        match self {
+            Self::Limit(reason) | Self::ChainSpent(reason) => reason,
+            Self::Store(_) => HUB_STORE,
+        }
+    }
+}
+
+/// Budget and chain checks before mail spends anything. The router asks
+/// under its lock, so a check reads the store and nothing slower.
 pub trait WakeAdmission: Send + Sync {
     fn admit(
         &self,
-        recipient: &AgentId,
-        sender: &WakeSender,
-        chain: Option<&str>,
-    ) -> Result<(), String>;
+        store: &mut dyn MailStore,
+        request: &AdmissionRequest<'_>,
+    ) -> Result<(), AdmissionRefusal>;
+    /// A wake [`Self::admit`] let start has finished.
+    fn finished(&self, agent: &AgentId) {
+        let _ = agent;
+    }
 }
 
 #[derive(Default)]
@@ -73,6 +116,82 @@ impl Wakes {
             .is_some_and(|reservation| !reservation.running)
         {
             self.reservations.remove(agent);
+        }
+    }
+
+    fn finished(&self, agent: &AgentId) {
+        if let Some(admission) = &self.admission {
+            admission.finished(agent);
+        }
+    }
+}
+
+impl<S: MailStore> RouterState<S> {
+    /// Asks the installed admission about `row` of `chain` for `recipient`
+    /// at `stage`. A refusal is shown on the row, and a spent chain stops and
+    /// dead-letters its mail.
+    pub(super) fn admit_budget(
+        &mut self,
+        stage: Stage,
+        recipient: &AgentId,
+        row: i64,
+        chain: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), AdmissionRefusal> {
+        let refusal = match self.admission(stage, Some(recipient), chain, now_ms) {
+            Ok(()) => return Ok(()),
+            Err(refusal) => refusal,
+        };
+        match (&refusal, chain) {
+            (AdmissionRefusal::ChainSpent(reason), Some(chain)) => {
+                self.exhaust_chain(chain, reason, now_ms);
+            }
+            (AdmissionRefusal::Store(error), _) => {
+                warn!(%error, row, "mail admission not read");
+                let _ = self.store.note_problem(row, HUB_STORE);
+            }
+            _ => {
+                let _ = self.store.note_problem(row, refusal.reason());
+            }
+        }
+        Err(refusal)
+    }
+
+    pub(super) fn admission(
+        &mut self,
+        stage: Stage,
+        recipient: Option<&AgentId>,
+        chain: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), AdmissionRefusal> {
+        let Some(admission) = self.wakes.admission.clone() else {
+            return Ok(());
+        };
+        admission.admit(
+            &mut self.store,
+            &AdmissionRequest {
+                stage,
+                recipient,
+                chain,
+                now_ms,
+            },
+        )
+    }
+
+    /// Stops `chain` for `reason` and dead-letters the mail of it that no
+    /// receiver took.
+    pub(super) fn exhaust_chain(&mut self, chain: &str, reason: &str, now_ms: u64) {
+        if let Err(error) = self.store.stop_chain(chain, reason) {
+            warn!(%error, chain, "spent chain not stopped");
+        }
+        match self.store.dead_letter_chain(chain, reason, now_ms) {
+            Ok(rows) => {
+                for row in rows {
+                    self.waiters.remove(&row);
+                    self.offered.remove(&row);
+                }
+            }
+            Err(error) => warn!(%error, chain, "spent chain's mail not dead-lettered"),
         }
     }
 }
@@ -117,6 +236,9 @@ impl<S: MailStore> Router<S> {
             let Some(host) = state.wakes.host.clone() else {
                 return false;
             };
+            if state.paused {
+                return false;
+            }
             if state.holder(pin).is_some() {
                 // Held, so the last wake worked: the next starts without backoff.
                 state.wakes.forget_backoff(&pin.agent);
@@ -156,18 +278,27 @@ impl<S: MailStore> Router<S> {
             let Ok(rows) = state.store.queued(&pin.agent) else {
                 return false;
             };
-            let Some(row) = rows.into_iter().find(|row| {
-                row.mail.expires_ms > now
-                    && row.mail.chain.as_ref().is_none_or(|chain| {
-                        state
-                            .store
-                            .stopped(&chain.chain_id)
-                            .is_ok_and(|stopped| stopped.is_none())
-                    })
-            }) else {
+            let mut admitted = None;
+            for row in rows {
+                let chain = row.mail.chain.as_ref().map(|chain| chain.chain_id.as_str());
+                if row.mail.expires_ms <= now
+                    || chain.is_some_and(|chain| !matches!(state.store.stopped(chain), Ok(None)))
+                {
+                    continue;
+                }
+                if state
+                    .admit_budget(Stage::Wake, &pin.agent, row.id, chain, now)
+                    .is_ok()
+                {
+                    admitted = Some(row);
+                    break;
+                }
+            }
+            let Some(row) = admitted else {
                 return false;
             };
             let Ok(delivery) = serde_json::from_str::<Delivery>(&row.mail.delivery) else {
+                state.wakes.finished(&pin.agent);
                 return false;
             };
             let sender = WakeSender {
@@ -176,16 +307,6 @@ impl<S: MailStore> Router<S> {
                 external: delivery.sender.external,
                 ingress_token: delivery.sender.ingress_token,
             };
-            if let Some(admission) = &state.wakes.admission
-                && let Err(reason) = admission.admit(
-                    &pin.agent,
-                    &sender,
-                    row.mail.chain.as_ref().map(|chain| chain.chain_id.as_str()),
-                )
-            {
-                let _ = state.store.note_problem(row.id, &reason);
-                return false;
-            }
             let attempts = state
                 .wakes
                 .reservations
@@ -214,6 +335,7 @@ impl<S: MailStore> Router<S> {
                 reason: WAKE_TIMEOUT.into(),
             });
         let mut state = lock(&self.state);
+        state.wakes.finished(&pin.agent);
         if let Some(reservation) = state.wakes.reservations.get_mut(&pin.agent) {
             reservation.running = false;
             let multiplier = 1_u32

@@ -18,7 +18,9 @@ use async_io::Timer;
 use caudra_storage::agents::{
     Agent, AliasBinding, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle, Resolution, Revision,
 };
-use caudra_storage::chains::{ChainStamp, LinkRecipient, MailLink};
+use caudra_storage::chains::{
+    Chain, ChainStamp, Charge, LinkRecipient, MailLink, Spend, SpendReport,
+};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
@@ -39,6 +41,7 @@ use super::mail::{
     SettlementOutcome, SettlementToken, fit_peers,
 };
 
+mod budget;
 mod command;
 mod inbox;
 mod memory;
@@ -50,8 +53,11 @@ use super::{
     UNKNOWN_HANDLE, generated_handles, lock, parse_handle, token, valid_handle, valid_token,
     wall_ms,
 };
+pub use budget::{Budgets, usd_micros};
 pub use inbox::{HubReview, InboxRefusal};
-pub use wake::{WakeAdmission, WakeHost, WakeRequest, WakeSender};
+pub use wake::{
+    AdmissionRefusal, AdmissionRequest, Stage, WakeAdmission, WakeHost, WakeRequest, WakeSender,
+};
 
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a drain waits before it offers queued mail again to a recipient
@@ -73,6 +79,13 @@ pub const PIN_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const MAX_AGENT_MAIL: usize = 1_000;
 pub const MAX_HUB_MAIL: usize = 10_000;
 pub const MAX_SENDS_PER_MINUTE: usize = 64;
+/// Sends a minute from every channel of one machine together.
+pub const MAX_NODE_SENDS_PER_MINUTE: usize = 256;
+/// Sends a minute to one agent, or one session that is none, from everyone.
+pub const MAX_RECIPIENT_SENDS_PER_MINUTE: usize = 128;
+/// Senders and recipients the hub keeps send times for before it drops
+/// those with none in the last minute.
+const MAX_RATE_KEYS: usize = 4_096;
 /// The sessions the directory lists.
 pub const MAX_DIRECTORY: usize = 128;
 const SEND_WINDOW: Duration = Duration::from_secs(60);
@@ -82,6 +95,12 @@ pub const HUB_FULL: &str =
     "The hub holds as much undelivered mail as it may; send again once the recipient reads some";
 pub const HUB_RATE_LIMITED: &str =
     "This instance sent 64 messages in the last minute; send again shortly";
+pub const NODE_RATE_LIMITED: &str =
+    "This machine sent 256 messages in the last minute; send again shortly";
+pub const RECIPIENT_RATE_LIMITED: &str =
+    "The recipient was sent 128 messages in the last minute; send again shortly";
+pub const MAIL_PAUSED: &str = "The hub's owner paused mail; the hub delivers it once they resume";
+const SPENT_ELSEWHERE: &str = "A node reports spend only for agents pinned to it";
 pub const NOT_ATTESTED: &str =
     "The hub accepts messages only from sessions the sending instance lists";
 pub const INVALID_MAIL: &str = "The hub refused a message with invalid metadata or text bounds";
@@ -172,10 +191,35 @@ pub trait MailStore: Send + 'static {
     ) -> Result<Option<MailLink>, String>;
     /// Whether the hub gave the message to any recipient it still links.
     fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String>;
+    fn chain(&mut self, chain_id: &str) -> Result<Option<Chain>, String>;
     /// Why the chain was stopped, unless it runs.
-    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String>;
+    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
+        Ok(self.chain(chain_id)?.and_then(|chain| chain.stopped))
+    }
     /// Stops a linked chain, keeping the first reason. Answers whether it ran.
     fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String>;
+    /// Records that the ingress token `token` started `chain_id`.
+    fn root_token(&mut self, chain_id: &str, token: &str, now_ms: u64) -> Result<(), String>;
+    /// Charges `report` to its agent, chain and root token, once per turn key.
+    fn report(&mut self, report: &SpendReport, now_ms: u64) -> Result<Charge, String>;
+    /// What `agent` spent on the UTC day `day`.
+    fn agent_spend(&mut self, agent: &AgentId, day: u64) -> Result<Spend, String>;
+    /// What the chains `token` started spent on the UTC day `day`.
+    fn token_spend(&mut self, token: &str, day: u64) -> Result<Spend, String>;
+    /// What the chains `token` starts may spend a day, in micro-USD.
+    fn token_limit(&mut self, token: &str) -> Result<Option<u64>, String>;
+    /// Dead-letters every row of `chain_id` no receiver admitted, answering
+    /// their ids.
+    fn dead_letter_chain(
+        &mut self,
+        chain_id: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Vec<i64>, String>;
+    /// The agents with mail no receiver admitted, under their live alias.
+    fn waiting(&mut self) -> Result<Vec<AgentPin>, String>;
+    fn paused(&mut self) -> Result<bool, String>;
+    fn set_paused(&mut self, paused: bool) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -188,8 +232,12 @@ pub struct MemoryMailStore {
     conversations: HashMap<AgentId, ConversationBinding>,
     outcomes: BTreeMap<i64, MailOutcome>,
     links: HashMap<(LinkRecipient, String, String), MailLink>,
-    /// Every linked chain, with why it was stopped.
-    chains: HashMap<String, Option<String>>,
+    chains: HashMap<String, Chain>,
+    reports: HashSet<String>,
+    agent_spend: HashMap<(AgentId, u64), Spend>,
+    token_spend: HashMap<(String, u64), Spend>,
+    token_limits: HashMap<String, u64>,
+    paused: bool,
 }
 
 impl MailStore for MemoryMailStore {
@@ -434,7 +482,7 @@ impl MailStore for MemoryMailStore {
     }
 
     fn link(&mut self, link: &MailLink) -> Result<(), String> {
-        self.chains.entry(link.stamp.chain_id.clone()).or_default();
+        self.open_chain(&link.stamp.chain_id, link.created_ms);
         self.links
             .entry((
                 link.recipient.clone(),
@@ -464,16 +512,89 @@ impl MailStore for MemoryMailStore {
             .any(|link| link.sender_route == sender_route && link.message_id == message_id))
     }
 
-    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
-        Ok(self.chains.get(chain_id).cloned().flatten())
+    fn chain(&mut self, chain_id: &str) -> Result<Option<Chain>, String> {
+        Ok(self.chains.get(chain_id).cloned())
     }
 
     fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
-        let Some(stopped @ None) = self.chains.get_mut(chain_id) else {
+        let Some(Chain {
+            stopped: stopped @ None,
+            ..
+        }) = self.chains.get_mut(chain_id)
+        else {
             return Ok(false);
         };
         *stopped = Some(reason.into());
         Ok(true)
+    }
+
+    fn root_token(&mut self, chain_id: &str, token: &str, now_ms: u64) -> Result<(), String> {
+        self.open_chain(chain_id, now_ms)
+            .root_token
+            .get_or_insert_with(|| token.to_owned());
+        Ok(())
+    }
+
+    fn report(&mut self, report: &SpendReport, now_ms: u64) -> Result<Charge, String> {
+        Ok(self.charge(report, now_ms))
+    }
+
+    fn agent_spend(&mut self, agent: &AgentId, day: u64) -> Result<Spend, String> {
+        Ok(self
+            .agent_spend
+            .get(&(*agent, day))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn token_spend(&mut self, token: &str, day: u64) -> Result<Spend, String> {
+        Ok(self
+            .token_spend
+            .get(&(token.to_owned(), day))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn token_limit(&mut self, token: &str) -> Result<Option<u64>, String> {
+        Ok(self.token_limits.get(token).copied())
+    }
+
+    fn dead_letter_chain(
+        &mut self,
+        chain_id: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Vec<i64>, String> {
+        let ids: Vec<i64> = self
+            .queue
+            .values()
+            .filter(|row| {
+                row.admission.is_none()
+                    && row
+                        .mail
+                        .chain
+                        .as_ref()
+                        .is_some_and(|chain| chain.chain_id == chain_id)
+            })
+            .map(|row| row.id)
+            .collect();
+        for id in &ids {
+            self.finish(*id, OutcomeKind::DeadLettered, Some(reason), now_ms);
+        }
+        Ok(ids)
+    }
+
+    fn waiting(&mut self) -> Result<Vec<AgentPin>, String> {
+        Ok(self.waiting_pins())
+    }
+
+    fn paused(&mut self) -> Result<bool, String> {
+        Ok(self.paused)
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        self.paused = paused;
+        Ok(())
     }
 }
 
@@ -483,6 +604,8 @@ pub struct RouterOptions {
     pub forward_timeout: MailTimer,
     pub drain_retry: MailTimer,
     pub max_sends_per_minute: usize,
+    pub max_node_sends_per_minute: usize,
+    pub max_recipient_sends_per_minute: usize,
 }
 
 impl Default for RouterOptions {
@@ -492,8 +615,39 @@ impl Default for RouterOptions {
             forward_timeout: timer(FORWARD_TIMEOUT),
             drain_retry: timer(DRAIN_RETRY_DELAY),
             max_sends_per_minute: MAX_SENDS_PER_MINUTE,
+            max_node_sends_per_minute: MAX_NODE_SENDS_PER_MINUTE,
+            max_recipient_sends_per_minute: MAX_RECIPIENT_SENDS_PER_MINUTE,
         }
     }
+}
+
+/// Counts a send at `now` against `limit` sends a minute, unless `sends`
+/// holds that many already.
+fn take_send(sends: &mut VecDeque<u64>, now: u64, limit: usize) -> bool {
+    let window = now.saturating_sub(SEND_WINDOW.as_millis() as u64);
+    while sends.front().is_some_and(|&sent| sent <= window) {
+        sends.pop_front();
+    }
+    if sends.len() >= limit {
+        return false;
+    }
+    sends.push_back(now);
+    true
+}
+
+/// [`take_send`] for `key` in `rates`, which drops keys with no send in the
+/// last minute once it holds too many.
+fn take_keyed_send(
+    rates: &mut HashMap<String, VecDeque<u64>>,
+    key: &str,
+    now: u64,
+    limit: usize,
+) -> bool {
+    if rates.len() >= MAX_RATE_KEYS {
+        let window = now.saturating_sub(SEND_WINDOW.as_millis() as u64);
+        rates.retain(|_, sends| sends.back().is_some_and(|&sent| sent > window));
+    }
+    take_send(rates.entry(key.to_owned()).or_default(), now, limit)
 }
 
 fn timer(after: Duration) -> MailTimer {
@@ -562,6 +716,12 @@ struct RouterState<S> {
     owners: HashMap<String, Owner>,
     offered: HashMap<i64, Owner>,
     wakes: wake::Wakes,
+    /// The owner paused mail: the hub queues it, and wakes and drains nothing.
+    paused: bool,
+    /// Send times by sending machine.
+    node_sends: HashMap<String, VecDeque<u64>>,
+    /// Send times by recipient agent, or route for a session that is none.
+    recipient_sends: HashMap<String, VecDeque<u64>>,
 }
 
 struct Endpoint {
@@ -617,6 +777,8 @@ enum QueueRefusal {
     Full,
     Store(String),
     Policy(&'static str),
+    RateLimited(&'static str),
+    Budget(String),
 }
 
 impl QueueRefusal {
@@ -625,6 +787,8 @@ impl QueueRefusal {
         Admission::Answer(match self {
             Self::Full => receipt(STATUS_REFUSED, message_id, HUB_FULL),
             Self::Policy(reason) => receipt(STATUS_REFUSED, message_id, reason),
+            Self::RateLimited(reason) => receipt(STATUS_RATE_LIMITED, message_id, reason),
+            Self::Budget(reason) => receipt(STATUS_REFUSED, message_id, &reason),
             Self::Store(error) => {
                 warn!(%error, target, "mail not routed");
                 receipt(STATUS_UNAVAILABLE, message_id, HUB_STORE)
@@ -716,11 +880,15 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     fn build(
-        store: S,
+        mut store: S,
         hub: SenderNode,
         options: RouterOptions,
         history: Option<HubHistory>,
     ) -> Self {
+        let paused = store.paused().unwrap_or_else(|error| {
+            warn!(%error, "mail pause switch not read");
+            false
+        });
         Self(Arc::new(Router {
             hub,
             options,
@@ -734,8 +902,34 @@ impl<S: MailStore> MailRouter<S> {
                 owners: HashMap::new(),
                 offered: HashMap::new(),
                 wakes: wake::Wakes::default(),
+                paused,
+                node_sends: HashMap::new(),
+                recipient_sends: HashMap::new(),
             }),
         }))
+    }
+
+    pub fn paused(&self) -> bool {
+        lock(&self.0.state).paused
+    }
+
+    /// Pauses or resumes mail. While paused the hub queues mail and wakes
+    /// and drains nothing; resuming answers the drain of every agent with
+    /// mail waiting.
+    pub fn set_paused(&self, paused: bool) -> Result<Option<MailTask>, String> {
+        let pins = {
+            let mut state = lock(&self.0.state);
+            state.store.set_paused(paused)?;
+            state.paused = paused;
+            if paused {
+                return Ok(None);
+            }
+            let pins = state.store.waiting()?;
+            pins.into_iter()
+                .filter(|pin| state.draining.insert(pin.agent))
+                .collect()
+        };
+        Ok(self.drains(pins))
     }
 
     pub fn hub(&self) -> &SenderNode {
@@ -903,6 +1097,18 @@ impl<S: MailStore> MailConnection<S> {
                     .map_err(|_| MailError::Protocol(NODE_BACKLOG))?;
                 Ok(None)
             }
+            MailFrame::Spent { id, spend } => {
+                let mut state = lock(&router.state);
+                state.helloed(self.endpoint)?;
+                let refusal = state
+                    .charge(self.endpoint, spend, (router.options.clock)())
+                    .err();
+                state.endpoints[&self.endpoint]
+                    .outbound
+                    .try_send(MailFrame::Charged { id, refusal })
+                    .map_err(|_| MailError::Protocol(NODE_BACKLOG))?;
+                Ok(None)
+            }
             MailFrame::Claim {
                 id,
                 session,
@@ -959,8 +1165,9 @@ impl<S: MailStore> MailConnection<S> {
             | MailFrame::Claimed { .. }
             | MailFrame::Answer { .. }
             | MailFrame::Review { .. }
-            | MailFrame::Decide { .. } => Err(MailError::Protocol(HUB_FRAME)),
-            MailFrame::Settled { .. } => Err(MailError::Protocol(HUB_FRAME)),
+            | MailFrame::Decide { .. }
+            | MailFrame::Settled { .. }
+            | MailFrame::Charged { .. } => Err(MailError::Protocol(HUB_FRAME)),
         }
     }
 }
@@ -1700,7 +1907,12 @@ impl<S: MailStore> RouterState<S> {
     /// `deferred` sent.
     fn next_forward(&mut self, pin: &AgentPin, now: u64, deferred: &HashSet<String>) -> Next {
         self.expire(now);
+        let mut held_back = HashSet::new();
         loop {
+            if self.paused {
+                self.stop_drain(&pin.agent);
+                return Next::Ended;
+            }
             let rows = self.store.queued(&pin.agent).unwrap_or_else(|error| {
                 warn!(%error, alias = pin.alias, "queued mail not read");
                 Vec::new()
@@ -1709,9 +1921,10 @@ impl<S: MailStore> RouterState<S> {
             let rows: Vec<_> = rows
                 .into_iter()
                 .filter(|row| {
-                    !self.offered.get(&row.id).is_some_and(|offered| {
-                        self.owners.get(&pin.alias) == Some(offered) && holder.is_some()
-                    })
+                    !held_back.contains(&row.id)
+                        && !self.offered.get(&row.id).is_some_and(|offered| {
+                            self.owners.get(&pin.alias) == Some(offered) && holder.is_some()
+                        })
                 })
                 .collect();
             let waiting = !rows.is_empty();
@@ -1725,6 +1938,24 @@ impl<S: MailStore> RouterState<S> {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
+            if queued.admission.is_none()
+                && self
+                    .admit_budget(
+                        Stage::Drain,
+                        &pin.agent,
+                        queued.id,
+                        queued
+                            .mail
+                            .chain
+                            .as_ref()
+                            .map(|chain| chain.chain_id.as_str()),
+                        now,
+                    )
+                    .is_err()
+            {
+                held_back.insert(queued.id);
+                continue;
+            }
             if queued.attempts >= MAX_MAIL_ATTEMPTS && queued.admission.is_none() {
                 if let Err(error) = self.store.dead_letter(queued.id, DEAD_LETTER, now) {
                     warn!(%error, row = queued.id, "dead letter not stored");
@@ -1814,14 +2045,17 @@ impl<S: MailStore> RouterState<S> {
         let Some(linked) = self.endpoints.get_mut(&endpoint) else {
             return answer(STATUS_UNAVAILABLE, HELLO_FIRST);
         };
-        let window = now.saturating_sub(SEND_WINDOW.as_millis() as u64);
-        while linked.sends.front().is_some_and(|&sent| sent <= window) {
-            linked.sends.pop_front();
-        }
-        if linked.sends.len() >= options.max_sends_per_minute {
+        if !take_send(&mut linked.sends, now, options.max_sends_per_minute) {
             return answer(STATUS_RATE_LIMITED, HUB_RATE_LIMITED);
         }
-        linked.sends.push_back(now);
+        if !take_keyed_send(
+            &mut self.node_sends,
+            &linked.node.id,
+            now,
+            options.max_node_sends_per_minute,
+        ) {
+            return answer(STATUS_RATE_LIMITED, NODE_RATE_LIMITED);
+        }
         let sender = delivery.sender.route.target();
         let listed = linked
             .roster
@@ -1838,7 +2072,7 @@ impl<S: MailStore> RouterState<S> {
         };
         delivery.sender.node = Some(linked.node.clone());
         match self.place(endpoint, &listed, &delivery) {
-            Ok(stamp) => self.route(target, delivery, stamp, now),
+            Ok(stamp) => self.route(target, delivery, stamp, now, options),
             Err(refusal) => refusal.answer(&message_id, target),
         }
     }
@@ -1937,6 +2171,7 @@ impl<S: MailStore> RouterState<S> {
         mut delivery: Delivery,
         stamp: ChainStamp,
         now: u64,
+        options: &RouterOptions,
     ) -> Admission {
         let message_id = delivery.message_id.clone();
         let answer =
@@ -1949,7 +2184,12 @@ impl<S: MailStore> RouterState<S> {
             Ok(Some(_)) => return answer(STATUS_REFUSED, CHAIN_STOPPED),
             Err(error) => return QueueRefusal::Store(error).answer(&message_id, target),
         }
-        let sender = delivery.sender.route.target();
+        if stamp.hop == 0
+            && let Some(token) = &delivery.sender.ingress_token
+            && let Err(error) = self.store.root_token(&stamp.chain_id, token, now)
+        {
+            return QueueRefusal::Store(error).answer(&message_id, target);
+        }
         delivery.target = target.to_owned();
         delivery.cause = None;
         delivery.chain = Some(stamp.clone());
@@ -1963,17 +2203,24 @@ impl<S: MailStore> RouterState<S> {
             }) else {
                 return answer(STATUS_REFUSED, STALE_TARGET);
             };
-            let linked = self.check_hops(agent.as_ref(), &stamp).and_then(|()| {
-                self.store
-                    .link(&MailLink {
-                        recipient: LinkRecipient::Session(route.session.to_string()),
-                        sender_route: sender,
-                        message_id: message_id.clone(),
-                        stamp,
-                        created_ms: now,
-                    })
-                    .map_err(QueueRefusal::Store)
-            });
+            if self.paused {
+                return answer(STATUS_UNAVAILABLE, MAIL_PAUSED);
+            }
+            let rate_key = agent.map_or_else(|| target.to_owned(), |agent| agent.to_string());
+            let linked = self
+                .check_hops(agent.as_ref(), &stamp)
+                .and_then(|()| self.check_send(agent.as_ref(), &rate_key, &stamp, now, options))
+                .and_then(|()| {
+                    self.store
+                        .link(&MailLink {
+                            recipient: LinkRecipient::Session(route.session.to_string()),
+                            sender_route: delivery.sender.route.target(),
+                            message_id: message_id.clone(),
+                            stamp,
+                            created_ms: now,
+                        })
+                        .map_err(QueueRefusal::Store)
+                });
             if let Err(refusal) = linked {
                 return refusal.answer(&message_id, target);
             }
@@ -1993,7 +2240,8 @@ impl<S: MailStore> RouterState<S> {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
         }
         self.expire(now);
-        match self.queue(alias, agent.as_ref(), sender, delivery, &stamp, now) {
+        match self.queue(alias, agent.as_ref(), delivery, &stamp, now, options) {
+            Ok(Some(_)) if self.paused => answer(STATUS_QUEUED, MAIL_PAUSED),
             Ok(Some((pin, row))) => {
                 let (waiting, waiter) = flume::bounded(1);
                 self.waiters.insert(row, (pin.agent, waiting));
@@ -2017,11 +2265,12 @@ impl<S: MailStore> RouterState<S> {
         &mut self,
         alias: &str,
         agent: Option<&AgentId>,
-        sender_route: String,
         delivery: Delivery,
         stamp: &ChainStamp,
         now: u64,
+        options: &RouterOptions,
     ) -> Result<Option<(AgentPin, i64)>, QueueRefusal> {
+        let sender_route = delivery.sender.route.target();
         let pin = match self
             .store
             .resolve(alias, agent)
@@ -2040,6 +2289,13 @@ impl<S: MailStore> RouterState<S> {
             return Ok(Some((pin, row)));
         }
         self.check_hops(Some(&pin.agent), stamp)?;
+        self.check_send(
+            Some(&pin.agent),
+            &pin.agent.to_string(),
+            stamp,
+            now,
+            options,
+        )?;
         let counts = self.store.counts(&pin.agent).map_err(QueueRefusal::Store)?;
         if counts.agent >= MAX_AGENT_MAIL || counts.total >= MAX_HUB_MAIL {
             return Err(QueueRefusal::Full);
@@ -2056,6 +2312,36 @@ impl<S: MailStore> RouterState<S> {
         };
         let row = self.store.enqueue(&mail).map_err(QueueRefusal::Store)?;
         Ok(Some((pin, row)))
+    }
+
+    /// Counts a send to `recipient`, keyed `rate_key`, against its inbound
+    /// rate, then asks the admission about `stamp`'s chain. A spent chain
+    /// stops and dead-letters its mail.
+    fn check_send(
+        &mut self,
+        recipient: Option<&AgentId>,
+        rate_key: &str,
+        stamp: &ChainStamp,
+        now: u64,
+        options: &RouterOptions,
+    ) -> Result<(), QueueRefusal> {
+        if !take_keyed_send(
+            &mut self.recipient_sends,
+            rate_key,
+            now,
+            options.max_recipient_sends_per_minute,
+        ) {
+            return Err(QueueRefusal::RateLimited(RECIPIENT_RATE_LIMITED));
+        }
+        match self.admission(Stage::Send, recipient, Some(&stamp.chain_id), now) {
+            Ok(()) => Ok(()),
+            Err(AdmissionRefusal::ChainSpent(reason)) => {
+                self.exhaust_chain(&stamp.chain_id, &reason, now);
+                Err(QueueRefusal::Budget(reason))
+            }
+            Err(AdmissionRefusal::Limit(reason)) => Err(QueueRefusal::Budget(reason)),
+            Err(AdmissionRefusal::Store(error)) => Err(QueueRefusal::Store(error)),
+        }
     }
 }
 
@@ -2139,7 +2425,9 @@ mod tests {
         Agent, AgentBudget, AgentDefinition, ConversationBinding, DEFAULT_MAX_HOPS, Resolution,
         Revision, WakeLimits,
     };
-    use caudra_storage::chains::{ChainStamp, LinkRecipient, MailLink};
+    use caudra_storage::chains::{
+        Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend, SpendReport, day_of,
+    };
     use caudra_storage::id::{AgentId, MailTokenId, SessionId};
     use caudra_storage::mail::{
         Admission as StoredAdmission, InboxPage, InboxQuery, MailOutcome, OutcomeKind, Settlement,
@@ -2154,6 +2442,9 @@ mod tests {
     use tempfile::tempdir;
     use test_case::test_case;
 
+    use super::budget::{
+        CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, TOKEN_SPENT, WAKES_CONCURRENT, WAKES_PER_HOUR,
+    };
     use super::command::NO_HUB_HISTORY;
     use super::{
         ALIAS_HELD, AgentPin, CHAIN_STOPPED, ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME,
@@ -2162,11 +2453,16 @@ mod tests {
         MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB, QueuedMail,
         RECIPIENT_BACKLOG, RouterOptions, SqliteMailStore, root,
     };
+    use super::{
+        AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
+        RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
+    };
     #[cfg(unix)]
     use crate::peers::PeerHost;
     use crate::peers::mail::{
-        CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand, MailError, MailFrame,
-        MailSettlement, SenderNode, SettlementOutcome, SettlementToken, decode,
+        CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand,
+        MailError, MailFrame, MailSettlement, SenderNode, SettlementOutcome, SettlementToken,
+        TurnSpend, decode, encode,
     };
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
@@ -2257,10 +2553,25 @@ mod tests {
             max_sends_per_minute: usize,
             history: Option<HubHistory>,
         ) -> Self {
+            Self::with_options(store, timeout, history, |options| {
+                options.max_sends_per_minute = max_sends_per_minute;
+                options.max_node_sends_per_minute =
+                    max_sends_per_minute.max(options.max_node_sends_per_minute);
+                options.max_recipient_sends_per_minute =
+                    max_sends_per_minute.max(options.max_recipient_sends_per_minute);
+            })
+        }
+
+        fn with_options(
+            store: S,
+            timeout: Timeout,
+            history: Option<HubHistory>,
+            tune: impl FnOnce(&mut RouterOptions),
+        ) -> Self {
             let clock = Arc::new(AtomicU64::new(wall_ms()));
             let now = Arc::clone(&clock);
             let (retry_gate, retried) = flume::unbounded::<()>();
-            let options = RouterOptions {
+            let mut options = RouterOptions {
                 clock: Arc::new(move || now.load(Ordering::Relaxed)),
                 forward_timeout: Arc::new(move || -> MailTask {
                     match timeout {
@@ -2274,8 +2585,9 @@ mod tests {
                         let _ = retried.recv_async().await;
                     })
                 }),
-                max_sends_per_minute,
+                ..RouterOptions::default()
             };
+            tune(&mut options);
             Self {
                 router: MailRouter::build(store, node(HUB), options, history),
                 clock,
@@ -2386,11 +2698,43 @@ mod tests {
         fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String> {
             self.0.delivered(sender_route, message_id)
         }
-        fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
-            self.0.stopped(chain_id)
+        fn chain(&mut self, chain_id: &str) -> Result<Option<Chain>, String> {
+            self.0.chain(chain_id)
         }
         fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
             self.0.stop_chain(chain_id, reason)
+        }
+        fn root_token(&mut self, chain_id: &str, token: &str, now_ms: u64) -> Result<(), String> {
+            self.0.root_token(chain_id, token, now_ms)
+        }
+        fn report(&mut self, _: &SpendReport, _: u64) -> Result<Charge, String> {
+            Err(DISK_FULL.into())
+        }
+        fn agent_spend(&mut self, agent: &AgentId, day: u64) -> Result<Spend, String> {
+            self.0.agent_spend(agent, day)
+        }
+        fn token_spend(&mut self, token: &str, day: u64) -> Result<Spend, String> {
+            self.0.token_spend(token, day)
+        }
+        fn token_limit(&mut self, token: &str) -> Result<Option<u64>, String> {
+            self.0.token_limit(token)
+        }
+        fn dead_letter_chain(
+            &mut self,
+            chain_id: &str,
+            reason: &str,
+            now_ms: u64,
+        ) -> Result<Vec<i64>, String> {
+            self.0.dead_letter_chain(chain_id, reason, now_ms)
+        }
+        fn waiting(&mut self) -> Result<Vec<AgentPin>, String> {
+            self.0.waiting()
+        }
+        fn paused(&mut self) -> Result<bool, String> {
+            self.0.paused()
+        }
+        fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+            self.0.set_paused(paused)
         }
     }
 
@@ -3804,6 +4148,443 @@ mod tests {
         assert_eq!(
             (reloaded.sender.node, reloaded.sender.external_hold),
             (Some(node(HUB)), hold)
+        );
+    }
+
+    const DAILY_USD: f64 = 1.0;
+    const CHAIN_USD: f64 = 0.5;
+    const TOKEN_USD: f64 = 2.0;
+    const SPENT_MICROS: u64 = 1_234;
+    const TURN_KEY: &str = "ses_spender/turn-1";
+    const EARLIER_CHAIN: &str = "chn_earlier";
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+    const RATE: usize = 2;
+
+    /// The persistent agent holding `ALIAS`, its conversation `session`,
+    /// with `budget` and the wake limits given.
+    fn budgeted(
+        hub: &Hub,
+        session: SessionId,
+        budget: Option<AgentBudget>,
+        per_hour: u32,
+        max_concurrent: u32,
+    ) -> AgentId {
+        let agent = persistent(hub, session);
+        let mut state = lock(&hub.router.0.state);
+        let definition = &mut state.store.revisions.get_mut(&agent).unwrap().definition;
+        definition.budget = budget;
+        definition.wake = WakeLimits {
+            per_hour: per_hour.try_into().unwrap(),
+            max_concurrent: max_concurrent.try_into().unwrap(),
+        };
+        agent
+    }
+
+    /// Installs a wake host that records each wake and waits for a release
+    /// before it answers, and the hub's budgets.
+    fn install_budgets(hub: &Hub) -> (flume::Receiver<AgentId>, flume::Sender<()>) {
+        let (entered, entered_rx) = flume::unbounded();
+        let (release, release_rx) = flume::unbounded();
+        hub.router.set_wake_host(
+            Arc::new(WakeProbe {
+                entered,
+                release: release_rx,
+            }),
+            Some(Arc::new(Budgets::default())),
+        );
+        (entered_rx, release)
+    }
+
+    /// Queues one message for `ALIAS` from another machine, answering it.
+    fn queue_for_alias(hub: &Hub) -> Delivery {
+        let mut sender = Node::link(hub, OTHER_NODE, None);
+        let sent = delivery(&sender.route);
+        sender.send(&handle_address(ALIAS), sent.clone());
+        assert_eq!(reason(&sender.sent()).0, STATUS_QUEUED);
+        sent
+    }
+
+    fn now(hub: &Hub) -> u64 {
+        (hub.router.0.options.clock)()
+    }
+
+    fn report(hub: &Hub, agent: Option<AgentId>, chain: Option<&str>, spend: Spend) {
+        let now = now(hub);
+        lock(&hub.router.0.state)
+            .store
+            .report(
+                &SpendReport {
+                    turn_key: token().unwrap(),
+                    agent,
+                    chain_id: chain.map(Into::into),
+                    spend,
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    fn spent(micros: u64) -> Spend {
+        Spend { micros, turns: 1 }
+    }
+
+    fn spend_frame(agent: Option<AgentId>) -> MailFrame {
+        MailFrame::Spent {
+            id: CALL,
+            spend: TurnSpend {
+                agent,
+                turn_key: TURN_KEY.into(),
+                chain: None,
+                micros: SPENT_MICROS,
+                turns: 1,
+            },
+        }
+    }
+
+    fn pin(hub: &Hub) -> AgentPin {
+        lock(&hub.router.0.state).store.pin(ALIAS).unwrap().unwrap()
+    }
+
+    #[test_case(1, 2, WAKES_PER_HOUR; "per_hour")]
+    #[test_case(2, 1, WAKES_CONCURRENT; "max_concurrent")]
+    fn a_wake_past_its_limits_is_refused_until_they_allow_it(
+        per_hour: u32,
+        max_concurrent: u32,
+        refusal: &str,
+    ) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let agent = budgeted(&hub, holder.route.session, None, per_hour, max_concurrent);
+        let budgets = Budgets::default();
+        let start = now(&hub);
+        let mut state = lock(&hub.router.0.state);
+        let mut admit = |now_ms| {
+            budgets.admit(
+                &mut state.store,
+                &AdmissionRequest {
+                    stage: Stage::Wake,
+                    recipient: Some(&agent),
+                    chain: None,
+                    now_ms,
+                },
+            )
+        };
+
+        assert_eq!(admit(start), Ok(()));
+        assert_eq!(admit(start), Err(AdmissionRefusal::Limit(refusal.into())));
+        budgets.finished(&agent);
+        assert_eq!(admit(start + HOUR_MS + 1), Ok(()));
+    }
+
+    #[test]
+    fn a_spent_daily_budget_holds_the_wake_with_its_reason_until_the_next_utc_day() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let budget = AgentBudget {
+            daily_usd: Some(DAILY_USD),
+            ..AgentBudget::default()
+        };
+        let agent = budgeted(&hub, holder.route.session, Some(budget), 1, 1);
+        drop(holder);
+        queue_for_alias(&hub);
+        report(&hub, Some(agent), None, spent(usd_micros(DAILY_USD)));
+        let (entered, release) = install_budgets(&hub);
+        let pin = pin(&hub);
+
+        assert!(!smol::block_on(hub.router.0.request_wake(&pin)));
+        let page = hub
+            .router
+            .inbox(&InboxQuery {
+                kinds: Vec::new(),
+                agent: None,
+                before: None,
+                limit: 1,
+            })
+            .unwrap();
+        assert!(entered.is_empty());
+        assert_eq!(page.entries[0].reason.as_deref(), Some(DAILY_SPENT));
+
+        hub.advance(DAY_MS - now(&hub) % DAY_MS);
+        release.send(()).unwrap();
+        assert!(smol::block_on(hub.router.0.request_wake(&pin)));
+        assert_eq!(entered.try_recv(), Ok(agent));
+    }
+
+    #[test_case(true; "reported_by_its_agent")]
+    #[test_case(false; "found_at_wake")]
+    fn a_spent_chain_stops_and_dead_letters_its_queue(reported: bool) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let budget = AgentBudget {
+            chain_usd: Some(CHAIN_USD),
+            ..AgentBudget::default()
+        };
+        let agent = budgeted(&hub, holder.route.session, Some(budget), 1, 1);
+        drop(holder);
+        let chain = root(&queue_for_alias(&hub)).chain_id;
+        let (entered, _release) = install_budgets(&hub);
+
+        if reported {
+            let reporter = Node::link(&hub, NODE, None);
+            reporter.receive(MailFrame::Spent {
+                id: CALL,
+                spend: TurnSpend {
+                    agent: Some(agent),
+                    turn_key: TURN_KEY.into(),
+                    chain: Some(chain.clone()),
+                    micros: usd_micros(CHAIN_USD),
+                    turns: 1,
+                },
+            });
+            assert!(matches!(
+                reporter.next(),
+                MailFrame::Charged { refusal: None, .. }
+            ));
+        } else {
+            report(&hub, None, Some(&chain), spent(usd_micros(CHAIN_USD)));
+            assert!(!smol::block_on(hub.router.0.request_wake(&pin(&hub))));
+        }
+
+        let mut state = lock(&hub.router.0.state);
+        let outcome = state.store.outcomes.values().next().cloned().unwrap();
+        assert!(entered.is_empty());
+        assert_eq!(
+            state.store.stopped(&chain).unwrap().as_deref(),
+            Some(CHAIN_SPENT)
+        );
+        assert!(state.store.queue.is_empty());
+        assert_eq!(
+            (outcome.kind, outcome.reason.as_deref()),
+            (OutcomeKind::DeadLettered, Some(CHAIN_SPENT))
+        );
+    }
+
+    #[test_case(false; "within_its_budget")]
+    #[test_case(true; "past_its_budget")]
+    fn a_live_holder_takes_queued_mail_only_within_its_chain_budget(spent_already: bool) {
+        let hub = Hub::default();
+        let mut holder = Node::link(&hub, NODE, Some(ALIAS));
+        let budget = AgentBudget {
+            chain_turns: Some(1),
+            ..AgentBudget::default()
+        };
+        let agent = budgeted(&hub, holder.route.session, Some(budget), 1, 1);
+        holder.roster(None);
+        let chain = root(&queue_for_alias(&hub)).chain_id;
+        install_budgets(&hub);
+        if spent_already {
+            report(&hub, None, Some(&chain), spent(0));
+        }
+        let mut listed = peer(&holder.route, Some(ALIAS));
+        listed.agent = Some(agent);
+
+        let drain = holder
+            .connection
+            .receive(MailFrame::Roster {
+                peers: vec![listed],
+            })
+            .unwrap()
+            .unwrap();
+
+        if spent_already {
+            smol::block_on(drain);
+            assert!(holder.frames.is_empty());
+        } else {
+            run(Some(drain));
+            let (id, received, _) = holder.durable_delivery();
+            holder.answer(id, &received);
+        }
+        let stopped = lock(&hub.router.0.state).store.stopped(&chain).unwrap();
+        assert_eq!(
+            stopped.as_deref(),
+            spent_already.then_some(CHAIN_TURNS_SPENT)
+        );
+    }
+
+    #[test_case(true, NODE_RATE_LIMITED; "per_node")]
+    #[test_case(false, RECIPIENT_RATE_LIMITED; "per_recipient")]
+    fn a_send_past_a_hub_rate_is_limited_and_never_delivered(per_node: bool, limited: &str) {
+        let hub = Hub::with_options(
+            MemoryMailStore::default(),
+            Timeout::Never,
+            None,
+            |options| {
+                if per_node {
+                    options.max_node_sends_per_minute = RATE;
+                } else {
+                    options.max_recipient_sends_per_minute = RATE;
+                }
+            },
+        );
+        let recipient = Node::link(&hub, THIRD_NODE, None);
+        let mut first = Node::link(&hub, NODE, None);
+        let mut second = Node::link(&hub, if per_node { NODE } else { OTHER_NODE }, None);
+        let target = recipient.route.target();
+        for sender in [&mut first, &mut second] {
+            sender.send(&target, delivery(&sender.route));
+            let (id, received) = recipient.delivered();
+            recipient.answer(id, &received);
+            assert_eq!(reason(&sender.sent()).0, STATUS_QUEUED);
+        }
+
+        first.send(&target, delivery(&first.route));
+
+        assert_eq!(reason(&first.sent()), (STATUS_RATE_LIMITED, Some(limited)));
+        assert!(recipient.frames.is_empty());
+    }
+
+    #[test_case(false; "on_one_link")]
+    #[test_case(true; "after_a_reconnect")]
+    fn a_spend_reported_again_is_charged_once(reconnect: bool) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let agent = persistent(&hub, holder.route.session);
+        let mut reporter = Node::link(&hub, NODE, None);
+        reporter.receive(spend_frame(Some(agent)));
+        let first = reporter.next();
+        if reconnect {
+            drop(reporter);
+            reporter = Node::link(&hub, NODE, None);
+        }
+
+        reporter.receive(spend_frame(Some(agent)));
+
+        let charged = MailFrame::Charged {
+            id: CALL,
+            refusal: None,
+        };
+        let today = day_of(now(&hub));
+        let spend = lock(&hub.router.0.state)
+            .store
+            .agent_spend(&agent, today)
+            .unwrap();
+        assert_eq!(
+            (encode(&first).unwrap(), encode(&reporter.next()).unwrap()),
+            (encode(&charged).unwrap(), encode(&charged).unwrap())
+        );
+        assert_eq!(spend, spent(SPENT_MICROS));
+    }
+
+    #[test]
+    fn a_node_charges_no_agent_pinned_elsewhere() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let agent = persistent(&hub, holder.route.session);
+        let reporter = Node::link(&hub, OTHER_NODE, None);
+
+        reporter.receive(spend_frame(Some(agent)));
+
+        let MailFrame::Charged { refusal, .. } = reporter.next() else {
+            panic!("expected a charge");
+        };
+        assert_eq!(refusal.as_deref(), Some(super::SPENT_ELSEWHERE));
+    }
+
+    /// A store that cannot write answers with the one reason the node
+    /// reports again, so the turn's spend is never dropped.
+    #[test]
+    fn a_spend_the_store_cannot_record_is_reported_again() {
+        let hub = Hub::with_store(
+            FullDisk::default(),
+            Timeout::Never,
+            super::MAX_SENDS_PER_MINUTE,
+            None,
+        );
+        let reporter = Node::link(&hub, NODE, None);
+
+        reporter.receive(spend_frame(None));
+
+        let MailFrame::Charged { refusal, .. } = reporter.next() else {
+            panic!("expected a charge");
+        };
+        assert_eq!(refusal.as_deref(), Some(CHARGE_UNRECORDED));
+    }
+
+    #[test]
+    fn a_paused_hub_queues_without_waking() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        persistent(&hub, holder.route.session);
+        drop(holder);
+        let (entered, _release) = install_budgets(&hub);
+        assert!(hub.router.set_paused(true).unwrap().is_none());
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(MAIL_PAUSED)));
+        assert!(!smol::block_on(hub.router.0.request_wake(&pin(&hub))));
+        assert!(entered.is_empty());
+        assert_eq!(hub.queued(), 1);
+    }
+
+    #[test]
+    fn resuming_a_paused_hub_delivers_what_it_queued() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        hub.router.set_paused(true).unwrap();
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let sent = delivery(&sender.route);
+        sender.send(&handle_address(ALIAS), sent.clone());
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(MAIL_PAUSED)));
+        assert!(holder.frames.is_empty());
+
+        run(hub.router.set_paused(false).unwrap());
+
+        let (_, received, _) = holder.durable_delivery();
+        assert!(!hub.router.paused());
+        assert_eq!(received.message_id, sent.message_id);
+    }
+
+    #[test_case(false, STATUS_QUEUED, QUEUED_AT_HUB; "within_its_budget")]
+    #[test_case(true, STATUS_REFUSED, TOKEN_SPENT; "past_its_budget")]
+    fn an_ingress_token_past_its_daily_budget_starts_no_chain(
+        spent_already: bool,
+        status: &str,
+        why: &str,
+    ) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        install_budgets(&hub);
+        let token = MailTokenId::generate();
+        let now = now(&hub);
+        {
+            let mut state = lock(&hub.router.0.state);
+            state
+                .store
+                .limit_token(&token.to_string(), usd_micros(TOKEN_USD));
+            state
+                .store
+                .root_token(EARLIER_CHAIN, &token.to_string(), now)
+                .unwrap();
+        }
+        if spent_already {
+            report(
+                &hub,
+                None,
+                Some(EARLIER_CHAIN),
+                spent(usd_micros(TOKEN_USD)),
+            );
+        }
+        let sender = ExternalSender {
+            label: LABEL.into(),
+            token: Some(token),
+            node: node(HUB),
+            hold: false,
+        };
+
+        let receipt = smol::block_on(hub.router.admit_external(
+            &sender,
+            &handle_address(ALIAS),
+            TEXT,
+        ))
+        .unwrap();
+
+        let recipient = &receipt.recipients[0];
+        assert_eq!(
+            (recipient.status.as_str(), recipient.reason.as_deref()),
+            (status, Some(why))
         );
     }
 }

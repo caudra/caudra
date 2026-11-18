@@ -513,6 +513,7 @@ mod tests {
                         rate_per_minute: 1,
                         daily_messages: 1,
                         daily_bytes: 1,
+                        daily_micros: None,
                     },
                 },
                 &SecretHash::of(SECRET),

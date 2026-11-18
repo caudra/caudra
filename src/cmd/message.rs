@@ -14,7 +14,7 @@ use caudra_agent::peers::{
 use caudra_config::LinkConfig;
 use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
-use caudra_serve::mail_command;
+use caudra_serve::{mail_command, pause_mail};
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, MessageSender, StoredMessage, WorkAttempt,
@@ -56,6 +56,9 @@ const PAUSED_GROUP: &str = "Paused group";
 const RESUMED_GROUP: &str = "Resumed group";
 const DELETED_GROUP: &str = "Deleted group";
 const PAUSED: &str = "paused";
+const MAIL_PAUSED: &str =
+    "Mail paused: the hub queues messages and wakes no agent until you resume";
+const MAIL_RESUMED: &str = "Mail resumed: the hub delivers what it queued";
 /// Work a member holds, whether leased or pausing.
 const ACTIVE: &str = "active";
 const PATTERN_SEPARATOR: &str = ", ";
@@ -90,9 +93,17 @@ pub(in crate::cmd) fn on_machine(
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> Result<ExitCode> {
-    if let MessageAction::Tokens { action } = action {
-        tokens::run(state, action, out, warnings)?;
-        return Ok(ExitCode::SUCCESS);
+    match action {
+        MessageAction::Tokens { action } => {
+            tokens::run(state, action, out, warnings)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        MessageAction::Pause | MessageAction::Resume => {
+            let paused = pause_mail(state, matches!(action, MessageAction::Pause))?.paused;
+            writeln!(out, "{}", if paused { MAIL_PAUSED } else { MAIL_RESUMED })?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
     }
     let mut hub = |command| mail_command(state, link, command).map_err(Report::new);
     execute(&mut hub, action, out, warnings)
@@ -131,7 +142,9 @@ fn execute(
             manage_work(ask, action, out, warnings)?;
             return Ok(ExitCode::SUCCESS);
         }
-        MessageAction::Tokens { .. } => unreachable!("tokens never reach a mail hub"),
+        MessageAction::Tokens { .. } | MessageAction::Pause | MessageAction::Resume => {
+            unreachable!("tokens and the pause switch never reach a mail hub")
+        }
         MessageAction::Publish { topic, message } => {
             let text = message_text(&message)?;
             let command = MailCommand::Publish {
