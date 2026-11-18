@@ -1,5 +1,6 @@
 import type { DiffTarget } from "@/center/model"
 import { errorMessage } from "@/lib/error-message"
+import { within } from "@/lib/paths"
 import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
@@ -30,7 +31,7 @@ export function selectedWorktree(projects: Project[] | null, sessionId: string |
   const worktrees = projects?.flatMap(project => project.worktrees ?? []).filter(tree => instance === undefined || tree.instance === instance) ?? []
   const listed = worktrees.find(tree => sessionId !== null && tree.sessions.some(session => session.id === sessionId))
   if (listed) return listed
-  return worktrees.filter(tree => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))
+  return worktrees.filter(tree => cwd !== null && within(tree.root, cwd))
     .sort((a, b) => b.root.length - a.root.length)[0] ?? null
 }
 

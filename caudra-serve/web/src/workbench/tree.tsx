@@ -11,6 +11,7 @@ import { FileTypeIcon } from "#web/components/file-icon"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "#web/components/ui/context-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
+import { within } from "@/lib/paths"
 import { undoToast } from "#web/lib/toast"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
@@ -48,7 +49,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
   const closeTabs = (from: string) => {
     const key = keyOf(worktree)
-    reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && (tab.path === from || tab.path.startsWith(`${from}/`)), [])
+    reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && within(from, tab.path), [])
   }
   const rows = useMemo(() => projectTree(children, expanded, order), [children, expanded, order])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
@@ -98,7 +99,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     })
     if (!row.expanded) void loadChildren(row.path)
   }
-  const hasDrafts = (path: string) => Object.values(workbench.documents).some(document => (document.path === path || document.path.startsWith(`${path}/`)) && (dirty(document) || document.saving))
+  const hasDrafts = (path: string) => Object.values(workbench.documents).some(document => within(path, document.path) && (dirty(document) || document.saving))
   const create = (parent: string, directory: boolean) => setAction({ title: directory ? "New folder" : "New file", description: `Enter a path relative to this ${section ? "folder" : "worktree"}.`, initial: parent, action: "Create", run: async path => {
     await client.create(path, directory)
     await workbench.settle(new Set([path]))

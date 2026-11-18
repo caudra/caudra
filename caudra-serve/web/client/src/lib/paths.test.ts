@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { childPath, folderCrumbs, isAbsolute, parentPath } from "@/lib/paths"
+import { childPath, folderCrumbs, isAbsolute, parentPath, within } from "@/lib/paths"
 
 test.each([
   { path: "/", crumbs: ["/"] },
@@ -28,4 +28,15 @@ test.each([
   { path: "", absolute: false },
 ])("only a path from the top is absolute: $path", ({ path, absolute }) => {
   expect(isAbsolute(path)).toBe(absolute)
+})
+
+test.each([
+  { root: "/srv/app", path: "/srv/app", inside: true },
+  { root: "/srv/app", path: "/srv/app/src/main.rs", inside: true },
+  { root: "/srv/app/", path: "/srv/app/src", inside: true },
+  { root: "/", path: "/srv", inside: true },
+  { root: "/srv/app", path: "/srv/application", inside: false },
+  { root: "/srv/app", path: "/srv", inside: false },
+])("a path is within a root only at a folder boundary: $root, $path", ({ root, path, inside }) => {
+  expect(within(root, path)).toBe(inside)
 })

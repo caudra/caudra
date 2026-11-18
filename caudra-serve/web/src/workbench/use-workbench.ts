@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
 import { errorMessage } from "@/lib/error-message"
+import { within } from "@/lib/paths"
 import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
 import type { GitStatus, Tree, WorkbenchEvent } from "@/workbench/schema"
 
@@ -130,7 +131,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     })().catch(error => {
       if (current !== generation.current) return
       if (path && error instanceof WorkbenchError && error.status === 404) {
-        setChildren(children => Object.fromEntries(Object.entries(children).filter(([loaded]) => loaded !== path && !loaded.startsWith(`${path}/`))))
+        setChildren(children => Object.fromEntries(Object.entries(children).filter(([loaded]) => !within(path, loaded))))
         return
       }
       setError(errorMessage(error))

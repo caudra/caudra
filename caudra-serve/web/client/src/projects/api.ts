@@ -4,7 +4,7 @@ import { isWorktreeTab, type CenterTab } from "@/center/model"
 import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
-import { baseName } from "@/lib/paths"
+import { baseName, within } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
 
 export const PLACE_SEPARATOR = " · "
@@ -127,7 +127,7 @@ export function placeOf(cwd: string, projects: Project[]): Place | null {
       ...(project.worktrees ?? []).map((tree) => ({ root: tree.root, label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })),
     ]
     for (const place of places) {
-      if (holds(place.root, cwd) && place.root.length >= (found?.root.length ?? 0)) found = place
+      if (within(place.root, cwd) && place.root.length >= (found?.root.length ?? 0)) found = place
     }
   }
   return found
@@ -146,14 +146,10 @@ export function checkoutAt(directory: string, projects: Project[]): { project: P
   for (const project of projects) {
     for (const worktree of [undefined, ...(project.worktrees ?? [])]) {
       const root = worktree?.root ?? project.root
-      if (holds(root, directory) && root.length >= (found?.root.length ?? 0)) found = { project, worktree, root }
+      if (within(root, directory) && root.length >= (found?.root.length ?? 0)) found = { project, worktree, root }
     }
   }
   return found
-}
-
-export function holds(root: string, path: string): boolean {
-  return path === root || path.startsWith(`${root}/`)
 }
 
 /** The roots of a repository's checkouts, or the project's own outside git. */
@@ -163,7 +159,7 @@ export function checkoutRoots(project: Project): string[] {
 
 /** Whether `cwd` is in the project, in its directory or one of its checkouts. */
 export function inProject(project: Project, cwd: string): boolean {
-  return [project.root, ...checkoutRoots(project)].some((root) => holds(root, cwd))
+  return [project.root, ...checkoutRoots(project)].some((root) => within(root, cwd))
 }
 
 function projectRow(group: SessionGroup, projects: Project[]): Project | undefined {
@@ -181,20 +177,20 @@ export function groupProject(group: SessionGroup, projects: Project[]): Project 
  * those in each of its checkouts too. */
 export function groupHolds(group: SessionGroup, cwd: string, projects: Project[]): boolean {
   const project = projectRow(group, projects)
-  return project === undefined ? holds(group.root, cwd) : inProject(project, cwd)
+  return project === undefined ? within(group.root, cwd) : inProject(project, cwd)
 }
 
 /** The rows of `projects` that hold `cwd`, the checkouts' first, the
  * innermost first. */
 export function groupsHolding(cwd: string, projects: Project[]): SessionGroup[] {
-  const trees = projects.flatMap((project) => (project.worktrees ?? []).map(worktreeGroup)).filter((row) => holds(row.root, cwd))
+  const trees = projects.flatMap((project) => (project.worktrees ?? []).map(worktreeGroup)).filter((row) => within(row.root, cwd))
   const rows = projects.filter((project) => inProject(project, cwd)).map(projectGroup)
   return [...trees.sort((a, b) => b.root.length - a.root.length), ...rows.sort((a, b) => b.root.length - a.root.length)]
 }
 
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */
 export function covers(projects: Project[], cwd: string): boolean {
-  return projects.flatMap(checkoutRoots).some((root) => holds(root, cwd))
+  return projects.flatMap(checkoutRoots).some((root) => within(root, cwd))
 }
 
 function listedKey(row: { id: string; instance?: string }): string {

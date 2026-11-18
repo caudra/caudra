@@ -31,6 +31,11 @@ export function parentPath(path: string): string | null {
   return folderCrumbs(path).at(-2)?.path ?? null
 }
 
+/** Whether `path` is `root` or lies under it, both spelled with `/`. */
+export function within(root: string, path: string): boolean {
+  return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`)
+}
+
 /** Whether `path` starts at the top of a POSIX or a Windows file system. */
 export function isAbsolute(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:\\/.test(path)

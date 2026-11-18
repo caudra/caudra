@@ -2,6 +2,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
 import { describeMarks, type Mark, type ShotElement } from "@/annotate/marks"
+import { within } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 
 export const LARGE_PASTE_BYTES = 32 * 1024
@@ -268,7 +269,7 @@ export function fileMention(cwd: string, path: string): Attachment | null {
  * in `cwd`, or null when the file lies outside `cwd`. */
 export function worktreeFileMention(cwd: string, root: string, path: string): Attachment | null {
   if (cwd === root) return fileMention(cwd, path)
-  if (!cwd.startsWith(`${root}/`)) return null
+  if (!within(root, cwd)) return null
   const prefix = `${cwd.slice(root.length + 1)}/`
   return path.startsWith(prefix) ? fileMention(cwd, path.slice(prefix.length)) : null
 }

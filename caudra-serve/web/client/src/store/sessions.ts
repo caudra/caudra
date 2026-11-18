@@ -6,6 +6,7 @@ import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
 import { offerUndo, type Notifier } from "@/lib/notifier"
+import { within } from "@/lib/paths"
 import { groupHolds, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
@@ -217,7 +218,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           rows.some((item) => item.id === row.id) ||
           (get().group === group &&
             group !== null &&
-            (row.cwd === group.root || row.cwd.startsWith(`${group.root}/`)))
+            within(group.root, row.cwd))
         if (belongs && inGroup) {
           const index = rows.findIndex((item) => item.id === row.id)
           next.splice(index < 0 ? 0 : index, 0, updated)

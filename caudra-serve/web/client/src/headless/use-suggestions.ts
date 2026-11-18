@@ -3,6 +3,7 @@ import { useEffect, useState } from "react"
 
 import type { ChatSession } from "@/chat/types"
 import { commandSuggestions, sessionSuggestions, triggerAt, type Suggestion } from "@/composer/suggestions"
+import { within } from "@/lib/paths"
 import type { ListedSession } from "@/sessions/api"
 import { projectsOf, useApp } from "@/store"
 
@@ -18,7 +19,7 @@ export function useSuggestions(session: ChatSession, text: string, cursor: numbe
   const query = trigger?.kind === "mention" ? trigger.query : null
   const cwd = session.cwd
   const tree = projects?.flatMap((project) => project.worktrees ?? [])
-    .filter((tree) => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))
+    .filter((tree) => cwd != null && within(tree.root, cwd))
     .toSorted((a, b) => b.root.length - a.root.length)[0]
   const { id, root, node } = tree ?? {}
 
