@@ -22,6 +22,7 @@ export interface Shell {
   newSession: () => void
   openHelp: () => void
   openDevices: () => void
+  openAccounts: () => void
   openNodes: () => void
   openIntegrations: () => void
   openIssues: () => void

@@ -1,0 +1,72 @@
+import { afterEach, expect, jest, test } from "@jest/globals"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { router } from "expo-router"
+
+import { PROVIDER } from "@/accounts/fixture"
+import { emptySession } from "@/chat/reducer"
+import { Refused } from "@/lib/api"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { StoreContext } from "@/store"
+import UsageScreen from "~/app/usage"
+import { quietStore } from "~/test/quiet-store"
+import { UsageGauge } from "~/usage/gauge"
+
+const SESSION = "chat"
+const NOW = new Date("2026-11-18T13:00:00Z")
+const MINUTE_MS = 60_000
+const LINKED = nodeIdSchema.parse("x".repeat(43))
+const mockActive = {}
+
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, useLocalSearchParams: () => ({ session: "chat" }), router: { push: jest.fn() } }))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
+afterEach(() => { jest.useRealTimers(); jest.clearAllMocks() })
+
+function setup(model = "anthropic/model", node = SELF_NODE) {
+  const store = quietStore()
+  const session = emptySession(SESSION, null, node)
+  session.configOptions = [{ type: "select", id: "model", name: "Model", options: [], currentValue: model }]
+  session.totals = { ...session.totals, reports: 1, priced: 1, costUsd: 0.32, inputTokens: 123, outputTokens: 42 }
+  const account = PROVIDER.accounts[0]!
+  const client = {
+    list: jest.fn(async () => ({ providers: [{ ...PROVIDER, accounts: [{ ...account, name: "home", left_percent: 72 }, account] }] })),
+    refresh: jest.fn(async () => {}),
+  }
+  store.setState({ accountsClient: client, sessions: { [SESSION]: session } })
+  return { store, client }
+}
+
+test("Usage shows the session it opened from and the provider windows; refresh requests readings but polling only lists", async () => {
+  jest.useFakeTimers({ now: NOW })
+  const { store, client } = setup()
+  const view = await render(<StoreContext value={store}><UsageScreen /></StoreContext>)
+  for (const text of ["Anthropic · Auto", "work", "home", "Session usage", "123", "42", "$0.32"]) expect(screen.getByText(text)).toBeTruthy()
+  for (const text of ["Low · max", "5h · 88% used", "Resets in 2 h", "Read 1 min ago"]) expect(screen.getAllByText(text)).toHaveLength(2)
+  await fireEvent.press(screen.getByRole("button", { name: "Refresh" }))
+  expect(client.list).toHaveBeenCalledTimes(2)
+  await act(async () => { jest.advanceTimersByTime(MINUTE_MS) })
+  expect(client.list).toHaveBeenCalledTimes(3)
+  expect(client.refresh).toHaveBeenCalledTimes(1)
+  await view.unmount()
+  jest.advanceTimersByTime(MINUTE_MS)
+  expect(client.list).toHaveBeenCalledTimes(3)
+})
+
+test("an older server explains why account usage is missing", async () => {
+  const { store, client } = setup()
+  client.list.mockRejectedValue(new Refused("Not found", 404))
+  await render(<StoreContext value={store}><UsageScreen /></StoreContext>)
+  expect(screen.getByRole("alert")).toHaveTextContent("This server is too old for account usage. Update Caudra on the computer.")
+})
+
+test("the gauge opens Usage for its session at the lowest known quota", async () => {
+  const { store } = setup()
+  await render(<StoreContext value={store}><UsageGauge sessionId={SESSION} /></StoreContext>)
+  await fireEvent.press(screen.getByRole("button", { name: "Usage: Anthropic, 12% left" }))
+  expect(router.push).toHaveBeenCalledWith({ pathname: "/usage", params: { session: SESSION } })
+})
+
+test.each([["unqualified", SELF_NODE], ["other/model", SELF_NODE], ["anthropic/model", LINKED]] as const)("the gauge hides for %s on %s", async (model, node) => {
+  const { store } = setup(model, node)
+  await render(<StoreContext value={store}><UsageGauge sessionId={SESSION} /></StoreContext>)
+  expect(screen.queryByRole("button")).toBeNull()
+})

@@ -1,5 +1,5 @@
 import { useRef } from "react"
-import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon } from "lucide-react"
+import { GaugeIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon } from "lucide-react"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
 import { useShell, type Shell } from "@/components/shell"
@@ -34,6 +34,7 @@ export function settingsActions(shell: Shell, online: boolean): PaletteAction[] 
     ...(online
       ? [
           { id: "devices", label: "Open Devices", run: shell.openDevices },
+          { id: "accounts", label: "Open Accounts", run: shell.openAccounts },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
         ]
@@ -46,7 +47,7 @@ export function settingsActions(shell: Shell, online: boolean): PaletteAction[] 
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openNodes, openIntegrations } = useShell()
+  const { openHelp, openDevices, openAccounts, openNodes, openIntegrations } = useShell()
   const online = useApp((state) => state.connection === "online")
   const version = useApp(serverVersion)
   const versionNumber = useApp((state) => state.info?.version ?? null)
@@ -125,6 +126,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
           <MonitorSmartphoneIcon />
           Devices…
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openAccounts)} data-testid="open-accounts">
+          <GaugeIcon />
+          Accounts…
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
           <NetworkIcon />

@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Linking, Platform, Pressable, ScrollView, Switch, Text, View } from "react-native"
 import Constants from "expo-constants"
-import { Stack } from "expo-router"
+import { router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
@@ -104,6 +104,9 @@ export default function SettingsScreen() {
   return (
     <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-6 p-4 pb-12">
       <Stack.Screen options={{ title: TITLE }} />
+      {activeId && <Pressable accessibilityRole="button" className="min-h-11 justify-center rounded-md border border-border px-4" onPress={() => router.push("/usage")}>
+        <Text className="text-foreground">Usage</Text>
+      </Pressable>}
       <View className="gap-3">
         <Text className="text-xl font-semibold text-foreground">{NOTIFICATIONS}</Text>
         {!SUPPORTED && <Text className="text-muted-foreground">{NOT_SUPPORTED}</Text>}

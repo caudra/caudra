@@ -1,0 +1,45 @@
+import type { Account } from "@/accounts/api"
+import { turnDetails } from "@/chat/turn/facts"
+import type { UsageTotals } from "@/chat/turns"
+
+const MINUTE = 60
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+const PERCENT = new Intl.NumberFormat("en", { maximumFractionDigits: 1 })
+
+export const accountStates: Record<Account["state"], string> = { healthy: "Healthy", low: "Low", spent: "Spent", signed_out: "Signed out" }
+export const NO_ACCOUNTS = "This server has no provider accounts."
+
+export function windowUsage(label: string, used: number) {
+  return `${label} · ${PERCENT.format(used)}% used`
+}
+
+function duration(seconds: number) {
+  if (seconds < MINUTE) return "less than a minute"
+  if (seconds < HOUR) return `${Math.floor(seconds / MINUTE)} min`
+  if (seconds < DAY) return `${Math.floor(seconds / HOUR)} h`
+  return `${Math.floor(seconds / DAY)} d`
+}
+
+export function resetText(at: string | null, now = Date.now()) {
+  if (at === null) return "Reset time unknown"
+  const seconds = (Date.parse(at) - now) / 1000
+  return seconds > 0 ? `Resets in ${duration(seconds)}` : "Reset"
+}
+
+export function readingAge(seconds: number | null) {
+  return seconds === null ? "No quota reading" : `Read ${duration(seconds)} ago`
+}
+
+export function lowestLeft(accounts: readonly Pick<Account, "left_percent">[]) {
+  let lowest: number | null = null
+  for (const { left_percent } of accounts) {
+    if (left_percent !== null && (lowest === null || left_percent < lowest)) lowest = left_percent
+  }
+  return lowest
+}
+
+export function sessionUsage(totals?: UsageTotals) {
+  if (!totals?.reports) return []
+  return turnDetails({ running: false, tokens: totals, costUsd: totals.priced ? totals.costUsd : undefined })
+}

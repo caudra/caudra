@@ -14,6 +14,7 @@ import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo } from "@/store"
 
 const DEVICES = "Devices"
+const ACCOUNTS = "Accounts"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
 const DARK = "Dark"
@@ -169,12 +170,13 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
 })
 
-test.each([DEVICES, NODES, INTEGRATIONS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
+test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
   await mount("online")
   await openMenu()
 
   await select(menuItem(title))
   if (title === INTEGRATIONS) await act(async () => { await import("@/integrations/settings-dialog") })
+  if (title === ACCOUNTS) await act(async () => { await import("@/accounts/panel") })
   await settle()
 
   const opened = sheet(title)
@@ -195,12 +197,12 @@ test("a server out of reach greys out Devices and Nodes, in the menu and the pal
 })
 
 test("the palette opens Devices and Nodes only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock(), openIssues: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openIssues: mock() }
   const labels = (online: boolean) => settingsActions(shell, online).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", ...page])
   expect(labels(false)).toEqual(page)
   settingsActions(shell, true).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)

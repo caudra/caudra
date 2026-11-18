@@ -4,6 +4,7 @@ import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { SILENT, type Notifier } from "@/lib/notifier"
+import { fetchAccounts, refreshAccounts, type Accounts } from "@/accounts/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
@@ -70,7 +71,9 @@ export type AppState = ShellState &
   IntegrationsState &
   IntelState &
   DocsState &
-  NodesState
+  NodesState & {
+    accountsClient: { list: () => Promise<Accounts>; refresh: () => Promise<void> }
+  }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
@@ -95,6 +98,10 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const notify = storeDeps.notify ?? SILENT
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
+    accountsClient: {
+      list: () => fetchAccounts(deps.fetch, deps.storage),
+      refresh: () => refreshAccounts(deps.fetch, deps.storage),
+    },
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),

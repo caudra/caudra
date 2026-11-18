@@ -68,6 +68,7 @@ import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "@/lib/word-delete"
 
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
+const AccountsPanel = lazy(() => import("@/accounts/panel"))
 const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
 const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
@@ -96,7 +97,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "issues" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "issues" | null>(null)
   const worktree = useWorktree()
   const boardTree = useBoardWorktree(worktree)
   const openPullRequests = useOpenPullRequests()
@@ -118,6 +119,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       },
       openHelp: () => setHelp(true),
       openDevices: () => setSheet("devices"),
+      openAccounts: () => setSheet("accounts"),
       openNodes: () => setSheet("nodes"),
       openIntegrations: () => setSheet("integrations"),
       openIssues: () => setSheet("issues"),
@@ -347,6 +349,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
+      {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="sm:max-w-lg"

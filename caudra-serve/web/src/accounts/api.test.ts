@@ -1,38 +1,13 @@
 import { expect, test } from "bun:test"
 
-import { ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH, fetchAccounts, refreshAccounts, type Accounts } from "@/accounts/api"
+import { ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH, fetchAccounts, refreshAccounts } from "@/accounts/api"
+import { PROVIDER } from "@/accounts/fixture"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED } from "@/store/shell"
 
 const TOKEN = "device-token"
 const ACCEPTED = 202
 const STORAGE = { getItem: (key: string) => (key === DEVICE_TOKEN ? TOKEN : null), setItem: () => undefined, removeItem: () => undefined }
-const LISTED: Accounts = {
-  providers: [
-    {
-      provider: "anthropic",
-      name: "Anthropic",
-      auto: true,
-      overridden: false,
-      switch_below: 5,
-      prefer_below: 20,
-      accounts: [
-        {
-          name: "work",
-          kind: "subscription",
-          state: "low",
-          pinned: false,
-          fallback: false,
-          plan: "max",
-          left_percent: 12,
-          windows: [{ label: "5h", used_percent: 88, resets_at: "2026-11-18T15:00:00Z" }],
-          observed_at: "2026-11-18T12:00:00Z",
-          reading_age_secs: 90,
-          rate_limited_until: null,
-        },
-      ],
-    },
-  ],
-}
+const LISTED = { providers: [PROVIDER] }
 
 interface Asked {
   path: string

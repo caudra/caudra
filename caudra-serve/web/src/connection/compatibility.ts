@@ -21,6 +21,10 @@ export function versionNotice(version: string | undefined): string | null {
     : null
 }
 
-export function featureNotice(advertised: readonly string[], feature: Feature, label: string): string | null {
-  return advertised.includes(feature) ? null : `This server is too old for ${label}. ${UPDATE}`
+export function featureNotice(label: string): string
+export function featureNotice(advertised: readonly string[], feature: Feature, label: string): string | null
+export function featureNotice(...args: [string] | [readonly string[], Feature, string]): string | null {
+  if (args.length === 3 && args[0].includes(args[1])) return null
+  const label = args.length === 1 ? args[0] : args[2]
+  return `This server is too old for ${label}. ${UPDATE}`
 }
