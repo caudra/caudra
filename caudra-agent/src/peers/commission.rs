@@ -5,14 +5,16 @@
 
 use std::sync::{Arc, Weak};
 
+use caudra_automation::event::CommissionOutcome;
 use caudra_providers::PeerCommission;
 use caudra_storage::id::{AgentId, CommissionId};
-use caudra_storage::messages::{Commission, CommissionState};
+use caudra_storage::messages::{Commission, CommissionState, DEADLINE_EXCEEDED};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::ledger::{LedgerFailure, UNEXPECTED_ANSWER, picked};
 use super::mail::{MailFrame, fit_list};
+use super::observe::FinishedCommission;
 use super::work::HEARTBEAT;
 use super::{
     Delivery, HANDLE_PREFIX, PeerAudience, PeerHost, PeerSession, Route, SendOrigin, SendReceipt,
@@ -43,6 +45,27 @@ pub struct CommissionTag {
     /// would otherwise hold for that approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approved: bool,
+    /// How it finished, on outcome mail only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Box<CommissionFinish>>,
+}
+
+/// What the hub attests about a finished commission to its requester. The
+/// result, evidence and reason are the assignee's or the owner's own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommissionFinish {
+    /// The alias the assignee holds, unless it holds none any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
 }
 
 impl CommissionTag {
@@ -52,6 +75,35 @@ impl CommissionTag {
             deadline_ms: self.deadline_ms,
             outcome: self.outcome.map(|state| state.as_str().to_owned()),
         })
+    }
+
+    /// How the commission finished, when this is the hub's outcome mail. The hub fails a
+    /// commission past its deadline with [`DEADLINE_EXCEEDED`] as its reason.
+    pub(super) fn finished(&self) -> Option<Box<FinishedCommission>> {
+        let finish = self.finish.as_deref()?.clone();
+        let state = match self.outcome? {
+            CommissionState::Completed => CommissionOutcome::Completed,
+            CommissionState::Failed if finish.reason.as_deref() == Some(DEADLINE_EXCEEDED) => {
+                CommissionOutcome::DeadlineExceeded
+            }
+            CommissionState::Failed => CommissionOutcome::Failed,
+            CommissionState::Declined => CommissionOutcome::Declined,
+            CommissionState::Cancelled => CommissionOutcome::Cancelled,
+            CommissionState::Requested
+            | CommissionState::Accepted
+            | CommissionState::InProgress => {
+                return None;
+            }
+        };
+        Some(Box::new(FinishedCommission {
+            id: self.id,
+            state,
+            assignee: finish.assignee.as_deref().map(handle_address),
+            result: finish.result,
+            evidence: finish.evidence,
+            reason: finish.reason,
+            chain: finish.chain,
+        }))
     }
 }
 

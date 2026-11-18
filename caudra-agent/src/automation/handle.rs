@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex as SyncMutex, MutexGuard};
 use arc_swap::ArcSwap;
 use async_lock::Mutex;
 use caudra_automation::engine::FiringOutcome;
+use caudra_automation::event::CommissionFinishedDetail;
 use caudra_automation::host::{ActionReply, ActionRequest, CallSite, DeliveryMode, HostResult};
 use caudra_automation::limits::LimitRefusal;
 use caudra_automation::request::{
@@ -86,6 +87,9 @@ pub(super) enum Command {
     WorkflowSettled(Box<Settled>),
     /// A message the session offered the observer, which matched it.
     Observed(Box<Observed>),
+    /// A commission the session's agent requested finished, as its outcome mail told the
+    /// observer.
+    CommissionFinished(Box<CommissionFinishedDetail>),
     /// The session's peers to message through from now on, or none. `booting` when it was sent
     /// before the runtime armed what its observer watches.
     Messaging {

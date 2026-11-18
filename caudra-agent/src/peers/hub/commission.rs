@@ -20,7 +20,9 @@ use futures_lite::future;
 use thiserror::Error;
 use tracing::warn;
 
-use super::super::commission::{CommissionAnswer, CommissionOp, CommissionTag, agent_address};
+use super::super::commission::{
+    CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, agent_address,
+};
 use super::super::ledger::LedgerFailure;
 use super::super::mail::{MailError, MailFrame, SenderNode};
 use super::super::script::script_session;
@@ -254,12 +256,18 @@ fn request_tag(commission: &Commission, approved: bool) -> CommissionTag {
         deadline_ms: commission.deadline_ms,
         outcome: None,
         approved,
+        finish: None,
     }
 }
 
 /// The hub's mail to the requester of a finished `commission`, sent from a
-/// fresh route nothing listens on, so nothing can reply to it.
-fn outcome_delivery(commission: &Commission, hub: &SenderNode) -> Result<Delivery, String> {
+/// fresh route nothing listens on, so nothing can reply to it. `assignee` is
+/// the alias the assignee holds.
+fn outcome_delivery(
+    commission: &Commission,
+    assignee: Option<String>,
+    hub: &SenderNode,
+) -> Result<Delivery, String> {
     Ok(Delivery {
         message_id: message_name()?,
         issued_ms: wall_ms(),
@@ -289,6 +297,16 @@ fn outcome_delivery(commission: &Commission, hub: &SenderNode) -> Result<Deliver
         chain: None,
         commission: Some(CommissionTag {
             outcome: Some(commission.state),
+            finish: Some(Box::new(CommissionFinish {
+                assignee,
+                result: commission.result.clone(),
+                evidence: commission.evidence.clone(),
+                reason: commission.reason.clone(),
+                chain: commission
+                    .chain
+                    .as_ref()
+                    .map(|chain| chain.chain_id.clone()),
+            })),
             ..request_tag(commission, false)
         }),
     })
@@ -688,7 +706,14 @@ impl<S: MailStore> Router<S> {
         let Ok(ledger) = self.ledger() else {
             return;
         };
-        let delivery = match outcome_delivery(commission, &self.hub) {
+        let assignee = lock(&self.state)
+            .store
+            .alias(&commission.assignee)
+            .unwrap_or_else(|error| {
+                warn!(%error, commission = %commission.id, "commission assignee alias unread");
+                None
+            });
+        let delivery = match outcome_delivery(commission, assignee, &self.hub) {
             Ok(delivery) => delivery,
             Err(error) => {
                 warn!(%error, commission = %commission.id, "commission outcome not mailed");
@@ -890,6 +915,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use caudra_automation::event::CommissionOutcome;
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::Message;
     use caudra_storage::StateDir;
@@ -905,16 +931,18 @@ mod tests {
     use event_listener::Event;
     use futures_lite::future;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::super::super::commission::{
         CommissionAnswer, CommissionOp, NOT_HELD, RequestedCommission,
     };
     use super::super::super::ledger::picked;
     use super::super::super::mail::{MailFuture, SenderNode};
-    use super::super::super::tests::{descriptor, directory};
+    use super::super::super::tests::{Recorder, descriptor, directory, observe};
     use super::super::super::{
-        Delivery, MessageKey, PeerAudience, PeerHost, PeerSession, Route, STATUS_HELD,
-        STATUS_QUEUED, SendOrigin, handle_address, lock, message_name, push_roster, token, wall_ms,
+        Delivery, FinishedCommission, MessageKey, PeerAudience, PeerHost, PeerSession, Route,
+        STATUS_HELD, STATUS_QUEUED, SendOrigin, handle_address, lock, message_name, push_roster,
+        token, wall_ms,
     };
     use super::super::{
         Budgets, HOP_LIMIT, HOST_LINKED, HubHistory, MailRouter, MailStore, MemoryMailStore,
@@ -951,6 +979,8 @@ mod tests {
     const STOPPED: &str = "losing a commission must ask once for the turn working on it to stop";
     const LATE_REPORT: &str = "the hub must refuse a report under a voided lease";
     const NOT_MAILED: &str = "a request awaiting approval must not reach its assignee";
+    const REQUESTER_OBSERVES: &str =
+        "only the requester must observe how its commission finished, once";
 
     /// Two instances on machines of their own, linked to one hub whose clock
     /// only the test turns: a requester on one, its assignee on the other.
@@ -1425,6 +1455,69 @@ mod tests {
             assert_eq!(
                 (failed.state, failed.reason.as_deref()),
                 (CommissionState::Failed, Some(DEADLINE_EXCEEDED))
+            );
+        });
+    }
+
+    #[test_case(None; "completed")]
+    #[test_case(Some(DEADLINE_AFTER_MS); "deadline_exceeded")]
+    fn only_the_requester_observes_how_its_commission_finished(deadline_after: Option<u64>) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let requested = observe(&fixture.requester, Recorder::default());
+            let assigned = observe(&fixture.assignee, Recorder::default());
+            let id = fixture
+                .running(deadline_after.map(|after| fixture.now() + after))
+                .await;
+            let (state, result, evidence, reason) = match deadline_after {
+                Some(after) => {
+                    fixture.advance(after);
+                    (
+                        CommissionOutcome::DeadlineExceeded,
+                        None,
+                        Vec::new(),
+                        Some(DEADLINE_EXCEEDED.to_owned()),
+                    )
+                }
+                None => {
+                    fixture
+                        .assignee
+                        .complete_commission(id, RESULT, vec![EVIDENCE.into()])
+                        .await
+                        .unwrap();
+                    (
+                        CommissionOutcome::Completed,
+                        Some(RESULT.to_owned()),
+                        vec![EVIDENCE.to_owned()],
+                        None,
+                    )
+                }
+            };
+            next_message(&fixture.requester).await;
+            let chain = fixture.requester.commission(id).await.unwrap().chain;
+
+            let finished: Vec<FinishedCommission> = requested
+                .seen()
+                .into_iter()
+                .filter_map(|message| message.commission.map(|finished| *finished))
+                .collect();
+            assert_eq!(
+                finished,
+                [FinishedCommission {
+                    id,
+                    state,
+                    assignee: Some(handle_address(ASSIGNEE)),
+                    result,
+                    evidence,
+                    reason,
+                    chain: chain.map(|stamp| stamp.chain_id),
+                }],
+                "{REQUESTER_OBSERVES}"
+            );
+            let request = assigned.seen();
+            assert!(
+                !request.is_empty() && request.iter().all(|message| message.commission.is_none()),
+                "{REQUESTER_OBSERVES}"
             );
         });
     }

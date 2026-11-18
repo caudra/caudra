@@ -7,9 +7,10 @@ use std::ops::Not;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use caudra_automation::event::WorkOutcome;
+use caudra_automation::event::{CommissionOutcome, WorkOutcome};
 use caudra_automation::meta::{INVALID_NAME, is_valid_name};
 use caudra_providers::PeerAudience;
+use caudra_storage::id::CommissionId;
 use caudra_storage::messages::{PAUSED_BY_USER, WorkItem, WorkState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -131,6 +132,23 @@ pub struct ObservedMessage {
     pub held: bool,
     pub catch_up: bool,
     pub delivery: StoredDelivery,
+    /// How a commission this session's agent requested finished, when the message is the
+    /// hub's outcome mail for it.
+    pub commission: Option<Box<FinishedCommission>>,
+}
+
+/// A finished commission as the hub attests it on its outcome mail. The result, evidence and
+/// reason are the assignee's or the owner's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCommission {
+    pub id: CommissionId,
+    pub state: CommissionOutcome,
+    /// The `@name` the assignee holds.
+    pub assignee: Option<String>,
+    pub result: Option<String>,
+    pub evidence: Vec<String>,
+    pub reason: Option<String>,
+    pub chain: Option<String>,
 }
 
 /// Sees each message as it becomes held and as it becomes queued, never group

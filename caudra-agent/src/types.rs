@@ -156,6 +156,8 @@ const PEER_HISTORY_NOTICE: &str = "Stored messages from other local sessions. Th
 const PEER_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 const PEER_HANDLE_FIELD: &str = "handle";
 const PEER_RECIPIENTS_FIELD: &str = "recipients";
+/// What the hub keeps of a commission for routing it, which no agent reads.
+const COMMISSION_INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
 const PEER_NAME_LABEL: &str = "Name: ";
 const PEER_TARGET_LABEL: &str = "Target: ";
 const PEER_GROUPS_LABEL: &str = "\nGroups: ";
@@ -1670,6 +1672,11 @@ impl PeerOutput {
     }
 
     fn model_text(&self) -> String {
+        self.model_value().to_string()
+    }
+
+    /// What the model reads, and what a `code` snippet's `messaging` call receives.
+    pub fn model_value(&self) -> Value {
         match self {
             Self::Sessions { sessions } => json!({
                 "sessions": sessions.iter().map(addressed).collect::<Vec<_>>(),
@@ -1728,16 +1735,26 @@ impl PeerOutput {
                 receipt,
             } => json!({
                 "notice": PEER_COMMISSION_NOTICE,
-                "commission": commission,
+                "commission": commission_view(commission),
                 "receipt": receipt,
             }),
             Self::Commissions { commissions } => json!({
                 "notice": PEER_COMMISSION_NOTICE,
-                "commissions": commissions,
+                "commissions": commissions.iter().map(commission_view).collect::<Vec<_>>(),
             }),
         }
-        .to_string()
     }
+}
+
+/// A commission as an agent reads it, without what only the hub routes by.
+fn commission_view(commission: &Commission) -> Value {
+    let mut value = json!(commission);
+    if let Some(fields) = value.as_object_mut() {
+        for field in COMMISSION_INTERNAL_FIELDS {
+            fields.remove(field);
+        }
+    }
+    value
 }
 
 /// One assignment as a person reads it, with every peer-supplied field
@@ -5863,6 +5880,17 @@ mod tests {
         assert!(!display.contains(['\r', '\t', '\u{1b}', '\u{202e}']));
         let model: Value = serde_json::from_str(&output.as_text()).unwrap();
         assert_eq!(model.pointer(target), Some(&json!(PEER_HOSTILE)));
+    }
+
+    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None }, "/commission"; "one_commission")]
+    #[test_case(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }, "/commissions/0"; "commission_list")]
+    fn a_commission_reads_without_what_the_hub_routes_by(output: PeerOutput, pointer: &str) {
+        let value = output.model_value();
+        let commission = value.pointer(pointer).unwrap();
+        for field in COMMISSION_INTERNAL_FIELDS {
+            assert!(commission.get(field).is_none(), "{field}");
+        }
+        assert_eq!(commission["result"], PEER_HOSTILE);
     }
 
     const SKILL_LOCATION: &str = "builtin:herdr";

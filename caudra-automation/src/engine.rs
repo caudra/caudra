@@ -653,6 +653,7 @@ const fn event_type(kind: TriggerKind) -> &'static str {
         TriggerKind::MessageReceived => "MessageReceivedEvent",
         TriggerKind::WorkFinished => "WorkFinishedEvent",
         TriggerKind::WorkflowFinished => "WorkflowFinishedEvent",
+        TriggerKind::CommissionFinished => "CommissionFinishedEvent",
         TriggerKind::Schedule => "ScheduleEvent",
     }
 }

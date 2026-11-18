@@ -58,6 +58,7 @@ type TriggerKind =
   | "message_received"
   | "work_finished"
   | "workflow_finished"
+  | "commission_finished"
   | "schedule";
 type SessionStatus = "working" | "needs_input" | "idle";
 type TurnOutcome = "completed" | "error" | "cancelled" | "max_turns";
@@ -69,6 +70,8 @@ type Admission = "queued" | "held";
 type SenderKind = "session" | "automation" | "script";
 type WorkState = "completed" | "failed" | "cancelled" | "paused";
 type WorkOutcome = "completed" | "retry" | "failed" | "paused";
+/** `deadline_exceeded` is a failure the hub declared when the deadline passed. */
+type CommissionOutcome = "completed" | "failed" | "deadline_exceeded" | "declined" | "cancelled";
 type PauseReason =
   | "completion_required"
   | "cancelled"
@@ -215,6 +218,19 @@ interface WorkflowFinishedEvent extends EventBase {
   readonly tokens: number;
 }
 
+/** A commission this session's agent requested finished, as the hub attests it. */
+interface CommissionFinishedEvent extends EventBase {
+  readonly trigger: "commission_finished";
+  readonly commission: string;
+  /** The assignee's `@name`. */
+  readonly assignee: string | null;
+  readonly state: CommissionOutcome;
+  readonly result: Untrusted | null;
+  readonly reason: Untrusted | null;
+  readonly evidence: Untrusted[];
+  readonly chain: string | null;
+}
+
 interface ScheduleEvent extends EventBase {
   readonly trigger: "schedule";
   /** Unix seconds. */
@@ -230,6 +246,7 @@ type AutomationEvent =
   | MessageReceivedEvent
   | WorkFinishedEvent
   | WorkflowFinishedEvent
+  | CommissionFinishedEvent
   | ScheduleEvent;
 
 /** Set by the engine: `args` typed from `meta.args`, `event` from `meta.triggers`. */

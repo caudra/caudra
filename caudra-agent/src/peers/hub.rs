@@ -154,6 +154,8 @@ pub type RosterSource = Arc<dyn Fn() -> Option<Vec<PeerInfo>> + Send + Sync>;
 pub trait MailStore: Send + 'static {
     fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String>;
     fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String>;
+    /// The alias `agent` holds now, unless it holds none.
+    fn alias(&mut self, agent: &AgentId) -> Result<Option<String>, String>;
     fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String>;
     fn revision(&mut self, agent: &AgentId) -> Result<Option<Revision>, String>;
     fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String>;
@@ -267,6 +269,14 @@ impl MailStore for MemoryMailStore {
     }
     fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
         Ok(self.agents.get(agent).cloned())
+    }
+    fn alias(&mut self, agent: &AgentId) -> Result<Option<String>, String> {
+        Ok(self
+            .aliases
+            .values()
+            .filter_map(|bindings| bindings.last())
+            .find(|binding| binding.agent == *agent && binding.retired_ms.is_none())
+            .map(|binding| binding.alias.clone()))
     }
     fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
         Ok(self.conversations.get(agent).cloned())
@@ -2766,6 +2776,9 @@ mod tests {
         }
         fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
             self.0.agent(agent)
+        }
+        fn alias(&mut self, agent: &AgentId) -> Result<Option<String>, String> {
+            self.0.alias(agent)
         }
         fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
             self.0.conversation(agent)

@@ -360,7 +360,8 @@ impl PublishCall {
     }
 }
 
-fn session(ctx: &ToolContext) -> Result<PeerSession, ToolError> {
+/// The session's peers, when this call may reach them.
+pub(crate) fn session(ctx: &ToolContext) -> Result<PeerSession, ToolError> {
     ctx.config
         .features
         .require(Feature::CrossSessionMessaging)

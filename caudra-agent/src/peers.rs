@@ -45,8 +45,8 @@ use ledger::{ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, Ledger, picke
 pub use mail::SenderNode;
 use mail::{MailFrame, MailLink, MailSettlement, SettlementOutcome, TurnSpend};
 pub use observe::{
-    MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
-    SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
+    FinishedCommission, MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure,
+    SendFailureKind, SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
 };
 pub use release::{
     NOT_LISTED, RELEASE_BUSY, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_REOPENED, RELEASE_SUPPORTED,
@@ -785,6 +785,11 @@ impl InboxItem {
                 delivery: self.delivery.clone(),
                 catch_up: self.passive,
             },
+            commission: self
+                .delivery
+                .commission
+                .as_ref()
+                .and_then(CommissionTag::finished),
         }
     }
 

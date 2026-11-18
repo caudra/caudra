@@ -48,10 +48,11 @@ pub const UNAVAILABLE_IN_SDK: &str = "is unavailable in SDK sessions";
 const MESSAGING_FIELD: &str = "messaging";
 /// The triggers an SDK session cannot serve: it shows no prompt for `needs_input` to wait on,
 /// and its automations take no peer messages or group work.
-const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 3] = [
+const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 4] = [
     (TriggerKind::NeedsInput, "needs_input"),
     (TriggerKind::MessageReceived, "message_received"),
     (TriggerKind::WorkFinished, "work_finished"),
+    (TriggerKind::CommissionFinished, "commission_finished"),
 ];
 
 /// A loadable script. `source` is the exact text hashed into `entry.digest`, so what the user
@@ -581,7 +582,9 @@ pub fn needed_features(meta: &AutomationMeta) -> Vec<Feature> {
         || meta.triggers.iter().any(|trigger| {
             matches!(
                 trigger,
-                Trigger::MessageReceived(_) | Trigger::WorkFinished { .. }
+                Trigger::MessageReceived(_)
+                    | Trigger::WorkFinished { .. }
+                    | Trigger::CommissionFinished { .. }
             )
         });
     let workflows = !meta.workflows.is_empty()
@@ -1091,6 +1094,7 @@ mod tests {
 
     #[test_case(r#"triggers: [{ kind: "message_received" }]"#, Feature::CrossSessionMessaging; "message_received")]
     #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, Feature::CrossSessionMessaging; "work_finished")]
+    #[test_case(r#"triggers: [{ kind: "commission_finished" }]"#, Feature::CrossSessionMessaging; "commission_finished")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, Feature::CrossSessionMessaging; "reply")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { send: ["*"] }"#, Feature::CrossSessionMessaging; "send")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { publish: ["broadcast"] }"#, Feature::CrossSessionMessaging; "publish")]
@@ -1134,6 +1138,7 @@ mod tests {
     #[test_case(r#"triggers: [{ kind: "armed" }, { kind: "needs_input" }]"#, "triggers[1]: needs_input"; "needs_input")]
     #[test_case(r#"triggers: [{ kind: "message_received" }]"#, "triggers[0]: message_received"; "message_received")]
     #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, "triggers[0]: work_finished"; "work_finished")]
+    #[test_case(r#"triggers: [{ kind: "commission_finished" }]"#, "triggers[0]: commission_finished"; "commission_finished")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, MESSAGING_FIELD; "messaging")]
     fn an_sdk_session_refuses_what_only_the_tui_serves(fields: &str, unavailable: &str) {
         let fixture = Fixture::new();

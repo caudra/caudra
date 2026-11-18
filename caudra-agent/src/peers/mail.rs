@@ -1149,7 +1149,9 @@ mod tests {
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
-    use crate::peers::commission::{CommissionAnswer, CommissionOp, CommissionTag};
+    use crate::peers::commission::{
+        CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag,
+    };
 
     use super::{
         HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
@@ -1372,8 +1374,15 @@ mod tests {
             commission: Some(CommissionTag {
                 id: CommissionId::generate(),
                 deadline_ms: Some(ISSUED_MS),
-                outcome: None,
+                outcome: Some(CommissionState::Completed),
                 approved: true,
+                finish: Some(Box::new(CommissionFinish {
+                    assignee: Some(HOST.into()),
+                    result: Some(HOST.into()),
+                    evidence: vec![HOST.into()],
+                    reason: None,
+                    chain: Some(HOST.into()),
+                })),
             }),
             ..chained()
         };

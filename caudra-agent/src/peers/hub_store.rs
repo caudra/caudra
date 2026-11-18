@@ -68,6 +68,12 @@ impl MailStore for SqliteMailStore {
     fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
         self.agents.agent(agent).map_err(|error| error.to_string())
     }
+    fn alias(&mut self, agent: &AgentId) -> Result<Option<String>, String> {
+        self.agents
+            .alias_of(agent)
+            .map(|binding| binding.map(|binding| binding.alias))
+            .map_err(|error| error.to_string())
+    }
     fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
         self.agents
             .conversation(agent)

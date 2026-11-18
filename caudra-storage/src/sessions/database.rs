@@ -60,6 +60,8 @@ use tracing::{field, warn};
 #[cfg(test)]
 macro_rules! messaging_downgrade {
     () => {
+        concat!(
+            crate::automation::rebuild_firings!(v57, "automation_firings_v58", "automation_actions_v58"),
         "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
          DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
          DROP TABLE chains; DROP TABLE mail_links; \
@@ -74,6 +76,7 @@ macro_rules! messaging_downgrade {
          ALTER TABLE messages DROP COLUMN sender_hold; \
          ALTER TABLE messages DROP COLUMN sender_node_label; \
          ALTER TABLE messages DROP COLUMN sender_token; ALTER TABLE messages DROP COLUMN sender_node;"
+        )
     };
 }
 
@@ -1213,7 +1216,8 @@ CREATE TABLE turn_totals (
 /// Which automation sent a message for its session, a stamp ordering every
 /// insert and state change of group work that is never reused, and the
 /// delivery a consuming firing keeps from its session.
-const AUTOMATION_MESSAGING_SCHEMA: &str = r#"
+const AUTOMATION_MESSAGING_SCHEMA: &str = concat!(
+    r#"
 ALTER TABLE messages ADD COLUMN sender_automation TEXT;
 CREATE INDEX messages_publisher ON messages(sender_session, seq) WHERE kind = 'topic';
 CREATE TABLE work_change_clock (
@@ -1235,8 +1239,9 @@ WHEN OLD.state IS NOT NEW.state BEGIN
     UPDATE group_work SET changed = (SELECT changed FROM work_change_clock WHERE id = 1)
     WHERE id = NEW.id;
 END;
-ALTER TABLE automation_firings ADD COLUMN delivery TEXT CHECK(delivery IS NULL OR json_valid(delivery));
-"#;
+"#,
+    crate::automation::firing_delivery_column!()
+);
 
 const JOB_OWNER_CHECKPOINTS_TABLE: &str = r#"
 CREATE TABLE job_owner_checkpoints (
@@ -6878,6 +6883,7 @@ fn migrate_to_current(
             prefixed_ids::rewrite_stored(&transaction)?;
         }
         if step.to == 58 {
+            transaction.execute_batch(crate::automation::COMMISSION_TRIGGER_MIGRATION)?;
             for sql in MESSAGING_SCHEMA {
                 transaction.execute_batch(sql)?;
             }
@@ -8638,6 +8644,7 @@ mod tests {
     const RELOCATION_RUN: &str = "run_relocation-run";
     const RELOCATION_STORE: &str = "source-workspace-key";
     const RELOCATION_FIRING: &str = "relocation-firing";
+    const COMMISSION_FIRING: &str = "commission-firing";
     const RELOCATION_PROJECT_AUTOMATION: &str = "project-automation";
     const RELOCATION_USER_AUTOMATION: &str = "user-automation";
     const RELOCATION_BUNDLED_AUTOMATION: &str = "bundled-automation";
@@ -16655,6 +16662,81 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 "{BACKUP_KEEPS_ORIGIN}"
             );
         }
+    }
+
+    #[test]
+    fn messaging_migration_keeps_firings_and_actions_and_takes_the_commission_trigger() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(MESSAGING_DOWNGRADE)
+            .unwrap();
+        let firing = |fire_id: &str, trigger| NewAutomationFiring {
+            fire_id: fire_id.into(),
+            session_id: session.id,
+            automation: SESSION_AUTOMATION.into(),
+            digest: RELOCATION_DIGEST.into(),
+            trigger,
+            trigger_index: 0,
+            event: EMPTY_JSON_OBJECT.into(),
+            event_key: None,
+            consumed: false,
+        };
+        database
+            .insert_automation_firing(&firing(RELOCATION_FIRING, AutomationTrigger::Idle))
+            .unwrap();
+        database.start_automation_firing(RELOCATION_FIRING).unwrap();
+        database
+            .start_automation_action(&NewAutomationAction {
+                fire_id: RELOCATION_FIRING.into(),
+                seq: MIGRATION_ACTION_SEQ,
+                kind: AutomationActionKind::Done,
+                line: Some(MIGRATION_ACTION_LINE),
+                column: Some(MIGRATION_ACTION_COLUMN),
+                request_hash: RELOCATION_DIGEST.into(),
+                request: EMPTY_JSON_OBJECT.into(),
+                status: AutomationActionStatus::Queued,
+                delivery: Some(AutomationDelivery::Next),
+                expires_ms: Some(MIGRATION_ACTION_EXPIRES),
+            })
+            .unwrap();
+        let commission = firing(COMMISSION_FIRING, AutomationTrigger::CommissionFinished);
+        assert!(database.insert_automation_firing(&commission).is_err());
+        let kept = database.load_automation_firing(RELOCATION_FIRING).unwrap();
+        assert!(kept.is_some());
+        let kept_action = database
+            .load_automation_action(RELOCATION_FIRING, MIGRATION_ACTION_SEQ)
+            .unwrap();
+        assert!(kept_action.is_some());
+        database
+            .connection
+            .pragma_update(None, "user_version", MESSAGING_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            migrated.load_automation_firing(RELOCATION_FIRING).unwrap(),
+            kept
+        );
+        assert_eq!(
+            migrated
+                .load_automation_action(RELOCATION_FIRING, MIGRATION_ACTION_SEQ)
+                .unwrap(),
+            kept_action
+        );
+        migrated.insert_automation_firing(&commission).unwrap();
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
     }
 
     #[test_case(true; "committed_save")]

@@ -53,6 +53,7 @@ mod tests {
     use crate::code::board::BoardModule;
     use crate::code::decide::DecisionsModule;
     use crate::code::history::HistoryModule;
+    use crate::code::messaging::MessagingModule;
     use crate::code::module::HostModule;
     use crate::code::pstack::PstackModule;
     use crate::code::tool_module::ToolModule;
@@ -80,6 +81,15 @@ await board.update(card.id, { revision: card.revision, description: "Reproduce f
 await board.move(card.id, { lane: "In progress" });
 await board.link(card.id);
 await board.unlink(card.id);
+const peers = await messaging.sessions();
+await messaging.send("@reviewer", "ready", { reply_to: "m-1" });
+await messaging.publish("build 812 failed", { topic: "ci.failures" });
+const stored = await messaging.read({ topic: "ci.*", limit: 5 });
+const asked = await messaging.commission("@reviewer", "review PR 42", { key: "pr-42", deadline: "2026-12-01T00:00:00Z" });
+const mine = await messaging.commissions();
+await messaging.show_commission(asked.commission.id);
+await messaging.cancel_commission(asked.commission.id, "not needed");
+console.log(peers.sessions, stored, mine.commissions);
 const found = await mcp.search("issues", { server: "github", limit: 3 });
 const servers = await mcp.servers();
 const resources = await mcp.resources("github");
@@ -204,6 +214,7 @@ return issues.total_count;
         vec![
             Arc::new(HistoryModule::new(None)),
             Arc::new(BoardModule::for_session(&ctx)),
+            Arc::new(MessagingModule::for_session(&ctx)),
             Arc::new(McpModule::presenting(
                 stub_session_replying(&[], None),
                 servers(),
@@ -238,6 +249,9 @@ return issues.total_count;
     #[test_case("await board.create({ title: 42 });", ASSIGNABILITY ; "board_title_must_be_text")]
     #[test_case("await board.update('id', { title: 'fix' });", ARGUMENT ; "board_update_requires_revision")]
     #[test_case("await board.link('id', 'another_session');", ARGUMENT_COUNT ; "board_links_only_caller")]
+    #[test_case("await messaging.send('@reviewer');", ARGUMENT_COUNT ; "messaging_send_needs_text")]
+    #[test_case("await messaging.cancel_commission('id');", ARGUMENT_COUNT ; "messaging_cancel_needs_a_reason")]
+    #[test_case("await messaging.read({ limit: '5' });", ASSIGNABILITY ; "messaging_read_limit_is_a_number")]
     fn a_wrong_call_is_a_type_error(snippet: &str, code: u32) {
         let codes: Vec<u32> = check(snippet)
             .iter()
