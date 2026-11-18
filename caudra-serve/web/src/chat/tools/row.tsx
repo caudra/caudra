@@ -7,6 +7,7 @@ import { useDelegated } from "@/chat/children/source"
 import { useVendorChild, VendorCard } from "@/chat/children/vendor/card"
 import { toolCiteLabel } from "@/chat/cite-source"
 import { foldsAway, standsOut, useDensity } from "@/chat/density"
+import { headerDecisions } from "@/chat/decisions"
 import { OpenFull } from "@/chat/file-link"
 import { useFoldOutOfSight } from "@/chat/near"
 import { useRowDetailsKey } from "@/chat/row-details"
@@ -77,6 +78,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
     >
       <ToolHeader
         parts={parts}
+        decisions={headerDecisions(item)}
         icon={entry.icon}
         open={open}
         onToggle={() => setOpen(!open)}

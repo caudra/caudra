@@ -25,6 +25,7 @@ import {
   goalSetSchema,
   clearedText,
   goalStateOf,
+  showDecisionsOf,
   goalText,
   laterGoalState,
   queueOutcomeText,
@@ -106,6 +107,7 @@ export interface SessionControls {
   runtime: RuntimeState
   /** The goal and autopilot as the owner last reported them, for a session with `goal/state`. */
   goalState: GoalState | null
+  showDecisions: boolean
   /** What the owner warned of when it forked this session off another. */
   forkWarning: string | null
 }
@@ -137,6 +139,7 @@ export const NO_CONTROLS: SessionControls = {
   endedTasks: {},
   runtime: NO_RUNTIME,
   goalState: null,
+  showDecisions: true,
   forkWarning: null,
 }
 
@@ -492,6 +495,7 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       receiveSessionMeta: (sessionId, meta) =>
         patch(sessionId, ({ goalState }) => ({
           features: sessionFeatureList(meta),
+          showDecisions: showDecisionsOf(meta),
           pendingRevert: pendingRevertOf(meta),
           goalState: laterGoalState(goalState, goalStateOf(meta)),
         })),

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
+import type { DecisionEvent } from "@/chat/decisions"
 import type { Ask, ChatEvent, ChatSession, ToolItem } from "@/chat/types"
 import mediaPrompt from "@/media/fixtures/prompt.json"
 
@@ -127,6 +128,41 @@ function toolDone(toolCallId: string): ChatEvent {
 
 const executions = (session: ChatSession) =>
   Object.values(session.entities).filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.execution])
+
+const decision = (event: DecisionEvent): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event } })
+const recall = { feature: "recall", anchor: { history: 0 } }
+const note = { type: "decision", ...recall, mode: "enforce", outcome: "acted", summary: "Found notes", details: [] } as const satisfies DecisionEvent
+
+test("a turn wait stays on the last hostable row across thoughts, phase changes and later replies", () => {
+  const started = reduce(emptySession(SESSION, DIR), [chunk("m", "reply"), { type: "update", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } } }, decision({ type: "decision_pending", ...recall })], 10)
+  const retry = reduce(started, [chunk("later", "next reply"), decision({ type: "decision_pending", ...recall, phase: "retrying", chip: "retrying" })], 20)
+  expect(retry.entities["agent:m"].decisions).toMatchObject([{ state: "pending", since: 10, chip: "retrying", phase: "retrying" }])
+  const quiet = reduce(retry, [decision({ type: "decision_settled", ...recall, chip: "nothing recalled", cause: "below threshold", details: ["near miss"] })], 55)
+  expect(quiet.entities["agent:m"].decisions).toMatchObject([{ state: "quiet", took: 45, cause: "below threshold", details: ["near miss"] }])
+  expect(quiet.entities["agent:later"].decisions).toBeUndefined()
+})
+
+test("a skip records a quiet decision at most once, and an old server's notes coexist after a wait", () => {
+  const skip = decision({ type: "decision_settled", ...recall, chip: "skipped" })
+  const wait = decision({ type: "decision_pending", ...recall })
+  const dropped = reduce(emptySession(SESSION, DIR), [chunk("m", "reply"), skip, skip, wait, decision({ type: "decision_settled", ...recall })], 5)
+  expect(dropped.entities["agent:m"].decisions?.map(d => d.state)).toEqual(["quiet"])
+  const ended = reduce(reduce(dropped, [wait], 10), [decision(note), decision(note), skip], 30)
+  expect(ended.entities["agent:m"].decisions).toMatchObject([
+    { state: "quiet", chip: "skipped" }, { state: "settled", chip: "recall", tone: "acted", took: 20 }, { state: "settled", label: "recall" },
+  ])
+  expect(ended.entities["agent:m"].decisions?.[2]).not.toHaveProperty("took")
+})
+
+test("orphan notes never create tool cards; a batch keeps sibling subjects and completion drops only call waits", () => {
+  const child = { tool: "root:0" }
+  const wait = decision({ type: "decision_pending", ...recall, anchor: child })
+  const absent = reduce(emptySession(SESSION, DIR), [wait, decision({ type: "decision_settled", ...recall, anchor: child, chip: "quiet" }), decision({ ...note, anchor: child }), decision(note)])
+  expect(itemsOf(absent).map(i => i.type)).toEqual(["decision", "decision"])
+  const batch = reduce(absent, [toolCall("root"), wait, decision({ ...note, anchor: { tool: "root:1" } }), decision({ type: "decision_pending", ...recall }), toolDone("root")], 0)
+  expect(itemsOf(batch).map(i => i.type)).toEqual(["decision", "decision", "tool"])
+  expect(batch.entities["tool:root"].decisions).toMatchObject([{ subject: "root:1", state: "settled" }, { subject: "turn", state: "pending", since: 0 }])
+})
 
 test("a turn's end leaves every call it left running with no known end, but a working subagent's", () => {
   const running = reduce(emptySession(SESSION, DIR), [

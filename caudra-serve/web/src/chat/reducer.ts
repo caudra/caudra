@@ -4,6 +4,7 @@ import { modeInForce, omittedCount } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
+import { recordDecision, type DecisionEvent } from "@/chat/decisions"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
 import { isDeferred } from "@/chat/question"
@@ -207,6 +208,49 @@ function reportUsage(draft: Draft, key: string, event: Extract<StructuredEvent, 
   draft.session.totals = addUsage(draft.session.totals, draft.turns.addUsage(key, usageOf(event)))
 }
 
+function hostsDecisions(item: ChatItem): boolean {
+  if (item.type === "message") return item.role !== "thought"
+  if (item.type === "notice") return !item.observation
+  return item.type === "tool" || item.type === "compaction" || item.type === "task"
+}
+
+function lastDecisionHost(draft: Draft) {
+  const turns = draft.turns.done()
+  for (let i = turns.order.length - 1; i >= 0; i--) {
+    const turn = turns.byId[turns.order[i]]
+    for (let j = turn.items.length - 1; j >= 0; j--) {
+      const item = draft.entities[turn.items[j]]
+      if (hostsDecisions(item)) return item
+    }
+    if (turn.prompt !== null) return draft.entities[turn.prompt]
+  }
+}
+
+function placeDecision(draft: Draft, event: DecisionEvent) {
+  const { anchor, feature } = event
+  const waits = draft.session.decisionWaits
+  let host: ChatItem | undefined
+  if ("tool" in anchor) {
+    const root = /^(.*):\d+$/.exec(anchor.tool)?.[1]
+    host = (root && tool(draft, root)) || tool(draft, anchor.tool)
+    if (!host && event.type !== "decision") return
+  } else {
+    host = draft.entities[waits?.[feature] ?? ""] ?? lastDecisionHost(draft)
+  }
+  const held = host?.decisions ?? []
+  const decisions = recordDecision(held, event, draft.now)
+  if (decisions === held) return
+  host ??= { type: "decision", key: mint(draft, "decision") }
+  put(draft, { ...host, decisions })
+  if ("history" in anchor) {
+    if (event.type === "decision_pending") draft.session.decisionWaits = { ...waits, [feature]: host.key }
+    else if (waits && Object.hasOwn(waits, feature)) {
+      const { [feature]: _finished, ...rest } = waits
+      draft.session.decisionWaits = rest
+    }
+  }
+}
+
 function structured(draft: Draft, notification: StructuredNotification) {
   const { event, runId } = notification
   const turnKey = String(runId ?? draft.session.turn?.promptId ?? "replay")
@@ -240,15 +284,9 @@ function structured(draft: Draft, notification: StructuredNotification) {
       return
     case "decision":
     case "decision_pending":
-    case "decision_settled": {
-      if (!("tool" in event.anchor)) return
-      const decisions = tool(draft, event.anchor.tool)?.call.decisions ?? []
-      const next = decisions.filter((decision) => decision.feature !== event.feature)
-      if (event.type !== "decision_settled") next.push(event)
-      else next.push(...decisions.filter((decision) => decision.feature === event.feature && decision.type === "decision"))
-      applyTool(draft, event.anchor.tool, { decisions: next }, false)
+    case "decision_settled":
+      placeDecision(draft, event)
       return
-    }
     case "batch_progress":
     case "code_progress": {
       const item = tool(draft, event.id)

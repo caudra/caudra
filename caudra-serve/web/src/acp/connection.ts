@@ -242,10 +242,17 @@ function identity(params: unknown): unknown {
 
 export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   let features: string[] = []
+  // ACP v1 reads one frame per await, then walks registered handlers with one
+  // await per handler. Keep these synchronous transcript handlers adjacent:
+  // with a handler between them, the next frame can overtake its host.
   const app = client({ name: CLIENT_NAME })
     .onNotification(SESSION_DELIVERY, identity, ({ params }) => {
       const parsed = deliveryNoticeSchema.safeParse(params)
       if (parsed.success) events.delivery?.(parsed.data)
+    })
+    .onNotification(MODELS_CHANGED, identity, ({ params }) => {
+      const catalog = readCatalog(params)
+      if (catalog) events.models(catalog)
     })
     .onNotification("_caudra/event", identity, ({ params }) => {
       const seen = runSeenSchema.safeParse(params)
@@ -253,10 +260,6 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const parsed = structuredEventNotificationSchema.safeParse(params)
       if (parsed.success) events.structured?.(parsed.data)
       if (seen.success && (!parsed.success || ("type" in parsed.data.event && RUNTIME_SHARED.has(parsed.data.event.type)))) events.runtime?.(seen.data.sessionId, seen.data.event)
-    })
-    .onNotification(MODELS_CHANGED, identity, ({ params }) => {
-      const catalog = readCatalog(params)
-      if (catalog) events.models(catalog)
     })
     .onNotification("session/update", ({ params }) => {
       const runId = runIdOf(params._meta)

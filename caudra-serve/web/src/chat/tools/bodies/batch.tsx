@@ -1,10 +1,11 @@
-import { useMemo } from "react"
+import { useContext, useMemo } from "react"
 
 import type { BatchEntry } from "@/acp/structured"
 import type { BodyProps, OutputOf } from "@/chat/tools/bodies/kit"
 import { NestedCalls, type NestedCall } from "@/chat/tools/bodies/nested"
 import type { LeftBehind } from "@/chat/tools/model"
-import type { Execution } from "@/chat/types"
+import { CallDecisionContext } from "@/chat/tools/decisions"
+import type { Decision, Execution } from "@/chat/types"
 
 const EXECUTIONS: Record<BatchEntry["status"], Execution> = {
   Drafting: "drafting",
@@ -31,11 +32,12 @@ function executionOf(entry: BatchEntry): Execution {
 }
 
 /** A batch entry as a nested call. */
-function batchCall(entry: BatchEntry): NestedCall {
+function batchCall(entry: BatchEntry, decisions?: readonly Decision[]): NestedCall {
   const script = entry.input && ("Code" in entry.input ? entry.input.Code : entry.input.Script)
   const left = entry.provenance === "abandoned" ? LEFT_BEHIND[entry.status] : undefined
   return {
     tool: entry.tool,
+    decisions,
     execution: executionOf(entry),
     target: entry.summary,
     annotation: entry.annotation,
@@ -51,6 +53,9 @@ function batchCall(entry: BatchEntry): NestedCall {
 
 /** Each call of a batch as a row of its own, nested under the batch. */
 export function BatchBody({ value, depth, scope }: BodyProps<OutputOf<"Batch">>) {
-  const calls = useMemo(() => value.entries.map(batchCall), [value.entries])
+  const item = useContext(CallDecisionContext)
+  const id = item?.id
+  const decisions = depth === 0 ? item?.decisions : undefined
+  const calls = useMemo(() => value.entries.map((entry, i) => batchCall(entry, decisions?.filter(d => d.subject === `${id}:${i}`))), [value.entries, decisions, id])
   return <NestedCalls calls={calls} depth={depth} scope={scope} />
 }

@@ -164,14 +164,16 @@ function Session({ session }: { session: ChatSession }) {
   const editDiff = useApp((state) => state.editDiff)
   const answer = useApp((state) => state.answer)
   const transcript = useSessionTranscript(session.id)
+  const showDecisions = useApp(state => state.sessionControls[session.id]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(
     () => ({
       sessionId: session.id,
+      showDecisions,
       outputPage: (id, handle, offset) => outputPage(session.id, id, handle, offset),
       stopChild: ready ? (id, kind) => stopChild(session.id, id, kind) : undefined,
       editDiff: (request: EditRequest) => editDiff(session.id, request),
     }),
-    [session.id, outputPage, stopChild, editDiff, ready]
+    [session.id, outputPage, stopChild, editDiff, ready, showDecisions]
   )
   const turnFooter = useCallback(
     (messageId: string) => (

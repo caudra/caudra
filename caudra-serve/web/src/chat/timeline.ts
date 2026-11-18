@@ -12,6 +12,7 @@ export type SingleKind =
   | "usage"
   | "compaction"
   | "notice"
+  | "decision"
   | "subagent"
   | "task"
   | "ask"
@@ -81,7 +82,8 @@ function groups(item: ChatItem): boolean {
 
 /** Usage reports are summed into their turn's footer, so they take no row,
  * and neither does a Vendor child's card while the call that started it draws the card. */
-function shown(item: ChatItem): boolean {
+function shown(item: ChatItem, showDecisions = true): boolean {
+  if (item.type === "decision") return showDecisions && !!item.decisions?.length
   if (item.type === "subagent") return item.anchored === undefined
   return item.type !== "usage"
 }
@@ -103,7 +105,7 @@ function sameRow(old: TimelineRow, next: TimelineRow): boolean {
   return old.ids.length === next.ids.length && old.ids.every((id, index) => id === next.ids[index])
 }
 
-function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entities: Transcript["entities"]): TurnRows {
+function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entities: Transcript["entities"], showDecisions: boolean): TurnRows {
   let grouping = cached?.groups ?? {}
   const made: TimelineRow[] = []
   let pending: string[] = []
@@ -117,7 +119,7 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
   }
   for (const key of turnKeys(turn)) {
     const item = entities[key]
-    if (item === undefined || !shown(item)) continue
+    if (item === undefined || !shown(item, showDecisions)) continue
     if (!(key in grouping)) {
       if (grouping === cached?.groups) grouping = { ...grouping }
       ;(grouping as Record<string, string | null>)[key] = groups(item) ? (pendingGroup ?? `work:${key}`) : null
@@ -155,7 +157,7 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
  * rows, a row whose shape did not change stays the same object, and the list
  * of rows stays the same array until a row is added, removed, or reshaped:
  * text streaming into a message changes nothing here. */
-export function deriveRows(previous: DerivedRows | null, transcript: Pick<Transcript, "entities" | "turns">): DerivedRows {
+export function deriveRows(previous: DerivedRows | null, transcript: Pick<Transcript, "entities" | "turns">, showDecisions = true): DerivedRows {
   const { turns, entities } = transcript
   const next = new Map<string, TurnRows>()
   let same = previous !== null && previous.turns.size === turns.order.length
@@ -163,7 +165,7 @@ export function deriveRows(previous: DerivedRows | null, transcript: Pick<Transc
     const cached = previous?.turns.get(id)
     const turn = turns.byId[id]
     const rev = turns.revs[id]
-    const derived = cached !== undefined && cached.turn === turn && cached.rev === rev ? cached : deriveTurn(cached, turn, rev, entities)
+    const derived = cached !== undefined && cached.turn === turn && cached.rev === rev ? cached : deriveTurn(cached, turn, rev, entities, showDecisions)
     same &&= derived.rows === cached?.rows
     next.set(id, derived)
   }
@@ -171,12 +173,12 @@ export function deriveRows(previous: DerivedRows | null, transcript: Pick<Transc
 }
 
 /** Derives rows from one transcript after another, keeping what did not change. */
-export function rowDeriver(): (transcript: Pick<Transcript, "entities" | "turns">) => readonly TimelineRow[] {
+export function rowDeriver(showDecisions = true): (transcript: Pick<Transcript, "entities" | "turns">) => readonly TimelineRow[] {
   let derived: DerivedRows | null = null
   let seen: { entities: Transcript["entities"]; turns: Transcript["turns"] } | null = null
   return (transcript) => {
     if (seen === null || seen.entities !== transcript.entities || seen.turns !== transcript.turns) {
-      derived = deriveRows(derived, transcript)
+      derived = deriveRows(derived, transcript, showDecisions)
       seen = { entities: transcript.entities, turns: transcript.turns }
     }
     return derived!.rows

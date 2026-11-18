@@ -214,10 +214,11 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const readEarlier = useApp((state) => state.readEarlier)
   const outputPage = useApp((state) => state.outputPage)
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
+  const showDecisions = useApp(state => state.sessionControls[sessionId]?.showDecisions ?? true)
   const transcript = useMemo(() => childTranscript(parent, subagentId), [parent, subagentId])
   const services = useMemo<ChatServices>(
-    () => ({ sessionId: childSessionId, rootSessionId: sessionId, childConversation: true, outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset) }),
-    [childSessionId, sessionId, outputPage]
+    () => ({ sessionId: childSessionId, rootSessionId: sessionId, childConversation: true, showDecisions, outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset) }),
+    [childSessionId, sessionId, outputPage, showDecisions]
   )
   const view = useRef<HTMLDivElement>(null)
   const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])

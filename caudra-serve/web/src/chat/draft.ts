@@ -4,6 +4,7 @@ import { caudraMeta } from "@/acp/meta"
 import { structuredTool, type StructuredTool } from "@/acp/structured"
 import { advance, clears, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
 import { projected } from "@/chat/children/vendor/ids"
+import { settleCallDecisions } from "@/chat/decisions"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
 import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolCallState, ToolItem } from "@/chat/types"
 
@@ -50,7 +51,8 @@ function ownEntities(draft: Draft) {
 /** Stores `item` apart from the turns. */
 function keep(draft: Draft, item: ChatItem) {
   ownEntities(draft)
-  draft.entities[item.key] = item
+  const held = draft.entities[item.key]?.decisions
+  draft.entities[item.key] = held && !item.decisions ? { ...item, decisions: held } : item
   draft.session.revision++
 }
 
@@ -174,6 +176,9 @@ export function tool(draft: Draft, id: string): ToolItem | undefined {
  * child's calls with it. A Vendor child's call belongs to its child's card,
  * not to the parent's turns. */
 function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
+  if (item.decisions && previous && isOpen(previous.call.execution) && !isOpen(item.call.execution)) {
+    item = { ...item, decisions: settleCallDecisions(item.decisions) }
+  }
   const child = projected(item) ? item.call.subagentId : null
   if (child === null) put(draft, item)
   else keep(draft, item)
