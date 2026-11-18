@@ -100,6 +100,18 @@ pub struct CheckoutMember {
     pub prunable: bool,
 }
 
+impl CheckoutMember {
+    /// The checkout's own git directory in `repository`: the common one for
+    /// the main checkout, else its admin directory.
+    pub fn git_dir(&self, repository: &RepositoryKey) -> PathBuf {
+        let common = repository.as_path();
+        match &self.admin {
+            Some(name) => common.join(WORKTREES_DIR).join(name),
+            None => common.to_path_buf(),
+        }
+    }
+}
+
 /// Where a project's trust grant was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustSource {

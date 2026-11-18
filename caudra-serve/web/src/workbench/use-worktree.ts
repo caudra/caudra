@@ -8,7 +8,7 @@ import { isLocalNode, projectsOf, sessionNode, useApp, type AppState } from "@/s
 import type { CaudraWorktree } from "@/store/center"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "@/workbench/client"
-import { boardWorktree, noWorktreeReason, selectedWorktree } from "@/workbench/model"
+import { boardWorktree, browsable, noWorktreeReason, selectedWorktree } from "@/workbench/model"
 import type { CaudraKind } from "@/workbench/schema"
 
 /** The session's directory, else the picked row's while `sessionId` is null,
@@ -66,7 +66,7 @@ export function keyOf(tree: Worktree): string {
 
 function listedWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
   return projectsOf(state, ref.node)?.filter(project => project.instance === ref.instance)
-    .flatMap(project => project.worktrees ?? [])
+    .flatMap(browsable)
     .find(tree => tree.id === ref.worktree) ?? null
 }
 

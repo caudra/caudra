@@ -12,6 +12,7 @@ import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "#web/chat/timeline-row"
+import { openRow } from "#web/chat/tools/pins"
 import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 import { Button } from "#web/components/ui/button"
@@ -111,6 +112,7 @@ export const MessageList = memo(function MessageList({
   running = false,
   turnFooter,
   reveal,
+  expand = false,
   onRevealed
 }: {
   transcript: TranscriptSource
@@ -122,6 +124,8 @@ export const MessageList = memo(function MessageList({
   turnFooter?: (messageId: string) => ReactNode
   /** Items to scroll to, the last one shown, and then to call `onRevealed`. */
   reveal?: readonly string[]
+  /** Whether the row scrolled to opens, and the item of `reveal` it shows with it. */
+  expand?: boolean
   onRevealed?: () => void
 }) {
   const rows = useRows(transcript)
@@ -193,9 +197,14 @@ export const MessageList = memo(function MessageList({
     if (!reveal?.length) return
     const index = lastRowOf(rows, reveal)
     if (index < 0) return
+    if (expand) {
+      const row = rows[index]!
+      const opened = row.kind === "work-group" ? [row.key, ...row.ids.filter((id) => reveal.includes(id))] : [row.key]
+      for (const key of opened) openRow(`${sessionId}:${key}`)
+    }
     goTo(index)
     onRevealed?.()
-  }, [reveal, rows, goTo, onRevealed])
+  }, [reveal, expand, rows, sessionId, goTo, onRevealed])
   const media = useCallback(() => sessionMedia(itemsOf(transcript.get())), [transcript])
   useLayoutEffect(() => {
     const added = rows.length - seen.current.rows

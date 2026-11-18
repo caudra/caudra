@@ -1,10 +1,16 @@
-import { expect, test } from "bun:test"
+import { expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { emptySession } from "@/chat/reducer"
+import type { OpenTarget } from "@/chat/machine/messages"
+import type { ChatTarget } from "@/chat/reveal"
 import type { ChatSession } from "@/chat/types"
-import type { SessionStatus } from "@/events/stream"
+import type { RunningShell, SessionStatus } from "@/events/stream"
 import { nodeIdSchema } from "@/lib/node"
+import { appRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, planProgress } from "@/sessions/organization"
 import { CARD_SUBAGENTS, FIRST_PROMPT, LAST_PROMPT, RailCard } from "#web/sessions/rail-card"
@@ -21,6 +27,8 @@ const SUBAGENTS = '[data-testid="card-subagents"]'
 const SHELL_LINE = 'data-testid="card-shells"'
 const PLAN_LINE = 'data-testid="card-plan"'
 const CONTEXT_LINE = 'data-testid="card-context"'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 function store(status: SessionStatus, loaded: boolean): AppStore {
   const app = createAppStore({
@@ -137,4 +145,39 @@ test.each([
   [2, 7, "2 of 7 steps"],
 ])("%d done of %d reads as %p", (done, total, label) => {
   expect(planProgress(done, total)).toBe(label)
+})
+
+const SHELL_CALL = "call-shell"
+const SHELL_TASK = "task-shell"
+const HOME = "/"
+
+test.each<[string, RunningShell, string, Record<string, string>]>([
+  ["a background command shows its task in the Tasks panel too", { call_id: SHELL_CALL, task: SHELL_TASK }, `/sessions/${SESSION.id}`, { panel: "tasks", task: SHELL_TASK }],
+  ["a command in the turn leaves the page where it was", { call_id: SHELL_CALL }, HOME, {}],
+])("%s", async (_case, newest, pathname, search) => {
+  const app = store({ ...IDLE, shells: 2, running_shells: [{ call_id: "older" }, newest] }, false)
+  const revealInChat = mock((_session: OpenTarget, _target: ChatTarget) => undefined)
+  app.setState({ revealInChat })
+  const router = appRouter(createMemoryHistory({ initialEntries: [HOME] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  act(() =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={app}>
+          <RailCard session={SESSION} pill={null} onReveal={() => undefined} />
+        </StoreContext.Provider>
+      </RouterContextProvider>
+    )
+  )
+
+  act(() => container.querySelector<HTMLElement>(`[${SHELL_LINE}] button`)!.click())
+  await act(() => router.load())
+  act(() => root.unmount())
+  container.remove()
+
+  expect(revealInChat.mock.calls).toEqual([[SESSION, { kind: "shell", shell: newest }]])
+  expect([router.state.location.pathname, router.state.location.search]).toEqual([pathname, search])
 })

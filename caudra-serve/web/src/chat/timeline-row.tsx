@@ -23,6 +23,7 @@ import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
 import { ChildControls } from "#web/chat/subagent-card"
 import { WorkGroup } from "#web/chat/tools/group"
+import { DecisionChips } from "#web/chat/tools/decisions"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "#web/chat/tools/row"
@@ -72,6 +73,7 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
   const media = useTranscript((shown) => messageOf(shown, id)?.media)
+  const decisions = useTranscript((shown) => messageOf(shown, id)?.decisions)
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
   const details = messageDetails({ model, thinking })
@@ -87,6 +89,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
+      <DecisionChips decisions={decisions} />
     </article>
   )
 })
@@ -106,6 +109,7 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
     <p className="chat-notice" data-testid="notice" data-ended={item.ended}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
+      <DecisionChips decisions={item.decisions} />
     </p>
   )
 }
@@ -212,18 +216,20 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
   const [expanded, setExpanded] = useState(false)
   if (item === undefined) return null
   switch (item.type) {
+    case "decision":
+      return <DecisionChips decisions={item.decisions} />
     case "notice":
       return <NoticeRow item={item} />
     case "compaction":
       return (
-        <p className="border-y py-2 text-center text-xs text-muted-foreground" role="status">
+        <div className="border-y py-2 text-center text-xs text-muted-foreground"><span role="status">
           {item.complete ? "Context compacted" : "Compacting context…"}
-        </p>
+        </span><DecisionChips decisions={item.decisions} /></div>
       )
     case "subagent":
       return <VendorCard subagent={item.subagent} />
     case "task":
-      return <BackgroundTaskRow task={item.task} />
+      return <><BackgroundTaskRow task={item.task} /><DecisionChips decisions={item.decisions} /></>
     case "ask":
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "deferred-event":

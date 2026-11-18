@@ -537,6 +537,10 @@ export function goalStateOf(meta: unknown): GoalState | null {
   return parsed.success ? parsed.data : null
 }
 
+export function showDecisionsOf(meta: unknown): boolean {
+  return caudraOf(meta)?.showDecisions !== false
+}
+
 const RESTORE_TEXT: Record<RestoreStatus, string> = {
   applied: "Reverted.",
   rewound: "Reverted the conversation.",

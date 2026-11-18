@@ -85,8 +85,8 @@ describe("structured cards", () => {
     expect(item.call.structured?.card).toEqual(card)
     expect(item.call.structured?.annotation).toBe("about 2s")
     expect(item.call.structured?.output).toEqual({ Plain: { text: "done" } })
-    expect(item.call.decisions?.[0]).toMatchObject({
-      type: "decision",
+    expect(item.decisions?.[0]).toMatchObject({
+      state: "settled",
       summary: "Read-only command"
     })
   })

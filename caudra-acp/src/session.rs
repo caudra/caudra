@@ -188,6 +188,8 @@ pub(crate) struct SessionState {
     pub(crate) fast: bool,
     /// Whether the client renders boolean options.
     pub(crate) boolean_options: bool,
+    /// `[ui] show_decisions` as the session's config said when it opened.
+    pub(crate) show_decisions: bool,
     pub(crate) updates: ClientUpdates,
     pub(crate) child_tier: ChildTier,
     pub(crate) children: Children,
@@ -1002,7 +1004,7 @@ impl EventPump {
                         sid.clone(),
                         ends.clone(),
                     )),
-                    smol::spawn(watch_shells(background.shells().clone(), outbound.clone())),
+                    smol::spawn(watch_shells(background.clone(), outbound.clone())),
                 )
             })
         };
@@ -4344,7 +4346,7 @@ mod tests {
             replay_stored(&ToolRegistry::default(), &storage, id, temp.path(), false).unwrap();
         let totals: Vec<_> = updates
             .iter_mut()
-            .filter_map(structured::take_turn_totals)
+            .flat_map(structured::take_carried)
             .collect();
 
         let live: Vec<_> = sent(true, events)
@@ -5099,7 +5101,7 @@ mod tests {
                 session: sid.0.to_string(),
                 state: PaneState::Idle,
                 subagents: Vec::new(),
-                shells: 0,
+                shells: Vec::new(),
                 todos: None,
             })
             .into_iter()

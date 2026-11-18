@@ -418,6 +418,9 @@ export function SessionRow({ session }: { session: ListedSession }) {
     >
       <HoverCardTrigger
         asChild
+        onPointerEnter={() => {
+          dismissed.current = false
+        }}
         onPointerLeave={() => {
           dismissed.current = false
         }}

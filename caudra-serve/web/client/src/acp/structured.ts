@@ -196,7 +196,9 @@ export const outputPageSchema = z.strictObject({
 
 const tokenUsage = z.strictObject({ input_tokens: count, output_tokens: count, cache_creation_input_tokens: count, cache_read_input_tokens: count })
 const decisionAnchor = z.union([z.strictObject({ history: count }), z.strictObject({ tool: z.string() })])
-const pendingDecision = z.strictObject({ feature: z.string(), anchor: decisionAnchor, cause: z.string().optional(), details: strings.optional(), phase: z.enum(["queued", "retrying"]).optional() })
+const decisionFields = { feature: z.string(), anchor: decisionAnchor, label: z.string().optional(), chip: z.string().optional() }
+const screening = z.enum(["flagged", "timed_out", "unreachable", "busy", "out_of_time", "failed", "partial", "too_large", "interrupted", "unreadable"])
+const waitingDecision = z.strictObject({ ...decisionFields, cause: z.string().optional(), details: strings.optional() })
 /** `message_id` names the user message a consumed item became, where it became one. */
 const queueItem = z.strictObject({ id: count, message_id: z.string().nullable().optional(), text: z.string() })
 export const structuredEventSchema = z.discriminatedUnion("type", [
@@ -205,8 +207,9 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() }),
   z.strictObject({ type: z.literal("thinkingDuration"), messageId: z.string(), durationMs: count }),
   z.strictObject({ type: z.literal("tool_annotation"), id: z.string(), annotation: z.string() }),
-  z.strictObject({ type: z.literal("decision"), feature: z.string(), mode: z.enum(["off", "shadow", "advise", "enforce"]), outcome: z.enum(["acted", "shadow", "fell_back"]), summary: z.string(), details: strings, anchor: decisionAnchor, screening: json.optional() }),
-  pendingDecision.extend({ type: z.literal("decision_pending") }), pendingDecision.extend({ type: z.literal("decision_settled") }),
+  z.strictObject({ type: z.literal("decision"), ...decisionFields, mode: z.enum(["off", "shadow", "advise", "enforce"]), outcome: z.enum(["acted", "shadow", "fell_back"]), summary: z.string(), details: strings, screening: screening.optional().catch(undefined), tone: z.enum(["shadow", "acted", "loud"]).optional().catch(undefined) }),
+  waitingDecision.extend({ type: z.literal("decision_pending"), tone: z.literal("pending").optional(), phase: z.enum(["queued", "retrying"]).optional() }),
+  waitingDecision.extend({ type: z.literal("decision_settled"), tone: z.literal("quiet").optional() }),
   z.strictObject({ type: z.literal("model_usage"), usage: tokenUsage, cost: z.number().nullable(), billing: z.enum(["api", "subscription"]), provider: z.string(), model: z.string(), purpose: z.string(), account: z.string().optional() }),
   z.strictObject({ type: z.literal("compacting") }), z.strictObject({ type: z.literal("compaction_done") }), z.strictObject({ type: z.literal("queue_drained") }),
   queueItem.extend({ type: z.literal("queue_item_consumed") }), z.strictObject({ type: z.literal("queue_batch_consumed"), items: z.array(queueItem) }),

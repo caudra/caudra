@@ -10,10 +10,12 @@ import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "#web/components/ui/context-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { errorMessage } from "@/lib/error-message"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
-import { within } from "@/lib/paths"
 import { undoToast } from "#web/lib/toast"
+import { within } from "@/lib/paths"
 import { usePanel } from "#web/router"
+import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
@@ -117,6 +119,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     closeTabs(path)
     await workbench.settle(new Set([path]))
   } })
+  const download = (path: string) => client.downloadTicket(path, includeIgnored)
+    .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
     const context = kind === "context"
@@ -136,6 +140,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       <Separator />
       {mention !== undefined && <Item disabled={!mention} onSelect={() => { if (mention) addToChat(mention) }}>Add to chat</Item>}
       <Item onSelect={() => copy(row.path, "Path")}>Copy path</Item>
+      {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? "Download as .zip" : "Download"}</Item>}
       <Separator />
       <Item disabled={drafts} onSelect={() => rename(row.path)}>Rename…</Item>
       <Item variant="destructive" disabled={drafts} onSelect={() => remove(row.path)}>Delete…</Item>

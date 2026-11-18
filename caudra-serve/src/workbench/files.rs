@@ -44,9 +44,9 @@ const TAG_SEPARATOR: char = ',';
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
     #[serde(default)]
-    path: String,
+    pub path: String,
     #[serde(default)]
-    include_ignored: bool,
+    pub include_ignored: bool,
 }
 
 #[derive(Serialize)]

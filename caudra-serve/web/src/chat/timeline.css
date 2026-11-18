@@ -5,11 +5,11 @@
   overflow-anchor: none;
 }
 /* A count in a line of text keeps the line's height. */
-.timeline-row button:not(.count-details) {
+.timeline-row button:not(.count-details, .decision-chips) {
   min-height: 32px;
 }
 @media (pointer: coarse) {
-  .timeline-row button:not(.count-details),
+  .timeline-row button:not(.count-details, .decision-chips),
   .timeline-row summary,
   .timeline-find button {
     min-height: 44px;

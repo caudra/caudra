@@ -2,6 +2,7 @@ mod board;
 mod caudra;
 mod conflict;
 mod diffs;
+mod download;
 mod files;
 mod git;
 pub(crate) mod intel;
@@ -46,11 +47,13 @@ pub(crate) use streams::PROTOCOL;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
+pub(crate) const DOWNLOAD_PATH: &str = "/worktrees/{id}/download";
 pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
+const DOWNLOAD_TICKET_PATH: &str = "/worktrees/{id}/download-ticket";
 const ID_SEGMENT: &str = "{id}";
 const PATH_FIELD: &str = "path";
 const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
@@ -188,14 +191,14 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
 }
 
 /// The root of one of Caudra's directories by its id, else of the listed
-/// worktree `id`, else of the directory a terminal opened a file in by that
-/// id, while the node serves terminals. Blocks.
+/// worktree or project outside git `id`, else of the directory a terminal
+/// opened a file in by that id, while the node serves terminals. Blocks.
 fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
     if let Some(root) = caudra::parse(id) {
         return caudra::resolve(state, &root);
     }
-    match state.projects.worktree(id) {
-        Ok((_, worktree)) => Ok(worktree.root),
+    match state.projects.browsable(id) {
+        Ok((root, _)) => Ok(root),
         Err(error @ ProjectError::UnknownWorktree(_)) => match state.terminals.opened_root(id) {
             Some(_) if !state.serves(LinkService::Terminal) => {
                 Err(ApiError::new(StatusCode::FORBIDDEN, TERMINALS_OFF))
@@ -207,19 +210,21 @@ fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
     }
 }
 
-/// How much of worktree `id` a watch covers: the tree, but for a directory
-/// outside every checkout that a terminal opened a file in, which [`worktree_root`]
-/// finds after Caudra's directories and the listed worktrees. Blocks.
+/// How much of worktree `id` a watch covers: the tree, but for a listed
+/// project that holds the home folder, and for a directory outside every
+/// checkout that a terminal opened a file in, which [`worktree_root`] finds
+/// after Caudra's directories and the listed ones. Blocks.
 fn watch_reach(state: &NodeState, id: &str) -> Reach {
-    let opened = caudra::parse(id).is_none()
-        && matches!(
-            state.projects.worktree(id),
-            Err(ProjectError::UnknownWorktree(_))
-        );
-    opened
-        .then(|| state.terminals.opened_reach(id))
-        .flatten()
-        .unwrap_or_default()
+    if caudra::parse(id).is_some() {
+        return Reach::default();
+    }
+    match state.projects.browsable(id) {
+        Ok((_, reach)) => reach,
+        Err(ProjectError::UnknownWorktree(_)) => {
+            state.terminals.opened_reach(id).unwrap_or_default()
+        }
+        Err(_) => Reach::default(),
+    }
 }
 
 async fn run<T: Send + 'static>(
@@ -359,6 +364,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/{stream}/ticket", post(streams::ticket))
         .route(PLAY_TICKET_PATH, post(files::play_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))
+        .route(DOWNLOAD_TICKET_PATH, post(download::ticket))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -371,6 +377,7 @@ pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
         )
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
+        .route(DOWNLOAD_PATH, get(download::download))
 }
 
 /// Where `route` of the node under `prefix` serves the file at `path`, which

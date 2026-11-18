@@ -51,7 +51,7 @@ function ListedHost({ hostKey, surfaces, inPanel, worktree }: HostProps & { work
   }))
   const visible = usePageVisible()
   const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
-  const workbench = useWorkbench(hostKey, client, online && visible && (inPanel || tabShown))
+  const workbench = useWorkbench(hostKey, client, online && visible && (inPanel || tabShown), !worktree.folder)
   useIntelHost(hostKey, client, workbench.documents, online)
   const paths = useApp(useShallow(state => Object.values(state.center.tabs).flatMap(tab => (tab.kind === "file" || tab.kind === "merge" || (tab.kind === "diff" && tab.target === "working")) && worktreeKey(tab) === hostKey ? [tab.path] : [])))
   const reconcile = useApp(state => state.reconcileCenterTabs)

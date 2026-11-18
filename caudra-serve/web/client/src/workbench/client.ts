@@ -7,6 +7,7 @@ import {
   type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import { downloadTicketSchema } from "@/media/schema"
 import { instancePath } from "@/nodes/routing"
 
 const PROTOCOL = "caudra.workbench"
@@ -157,6 +158,10 @@ export function workbenchClient(id: string, options: Options) {
       return hashSchema.parse(await (await post("create", { path, contents, parents: true })).json())
     },
     async rename(from: string, to: string) { await post("rename", { from, to }) },
+    /** A link that downloads the file `path` names, or the folder as a zip archive. */
+    async downloadTicket(path: string, include_ignored = false) {
+      return downloadTicketSchema.parse(await (await post("download-ticket", { path, include_ignored })).json())
+    },
     async delete(path: string, include_ignored = false) { await post("delete", { path, include_ignored }) },
     async stage(paths: string[]) { await post("git/stage", { paths }) },
     async unstage(paths: string[]) { await post("git/unstage", { paths }) },

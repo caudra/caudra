@@ -5,6 +5,7 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { HelpButton } from "#web/docs/help-button"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { CLEARED_SEARCH_LINK, type PanelSelection, type SearchLink } from "#web/lib/layout"
+import { baseName } from "@/lib/paths"
 import { nodeOf } from "@/lib/node"
 import { MachineName } from "#web/nodes/machine"
 import { usePanel } from "#web/router"
@@ -15,6 +16,7 @@ import { useCaudraFilesView } from "./files-view-setting"
 import { WithOpenEditors } from "./open-editors"
 import type { PickerKind } from "./picker"
 import { SourceControl } from "./source-control"
+import { notARepository } from "@/workbench/model"
 import { FileTree } from "./tree"
 import { keyOf, useNoWorktreeReason, useShownFile, useWorktree } from "./use-worktree"
 import { WorktreeChoice } from "./worktree-choice"
@@ -105,7 +107,11 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
           : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} lead={viewToggle} />}
       </WithOpenEditors>
     </div>
-    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} shown={panel === "changes"} /></div>
+    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+      {worktree.folder
+        ? <p className="wb-empty" data-testid="changes-outside-git">{notARepository(baseName(worktree.root))}</p>
+        : <SourceControl hosted={hosted} shown={panel === "changes"} />}
+    </div>
     {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}
   </>
 }

@@ -1246,7 +1246,8 @@ test("a row's menu lists what its session runs, and each shows it in the chat", 
   const { store, row } = await listedRows()
   const revealInChat = mock((_session: { id: string }, _target: ChatTarget) => undefined)
   const subagent = { id: "tsk_child", name: "explore the parser", started_at_ms: 0 }
-  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent] } } }))
+  const newest = { call_id: "call-newest", task: "task-newest" }
+  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent], running_shells: [{ call_id: "call-older" }, newest] } } }))
 
   await openMenu(row("s2"))
   expect(document.body.textContent).toContain(moreSubagents(SUBAGENTS))
@@ -1256,7 +1257,7 @@ test("a row's menu lists what its session runs, and each shows it in the chat", 
 
   expect(revealInChat.mock.calls.map(([session, target]) => [session.id, target])).toEqual([
     ["s2", { kind: "subagent", id: subagent.id }],
-    ["s2", { kind: "shell" }],
+    ["s2", { kind: "shell", shell: newest }],
   ])
 })
 

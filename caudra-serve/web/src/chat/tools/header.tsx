@@ -16,8 +16,9 @@ import type { ReactNode } from "react"
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { keepFoldInSight, measureHeader, STICKY_HEADER } from "#web/chat/sticky"
+import { DecisionChips } from "#web/chat/tools/decisions"
 import { BLANK_CLOCK, EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
-import type { Execution } from "@/chat/types"
+import type { Decision, Execution } from "@/chat/types"
 import { cn } from "#web/lib/utils"
 import "#web/chat/tools/tools.css"
 
@@ -76,6 +77,7 @@ export function ToolHeader({
   open,
   onToggle,
   details,
+  decisions,
   action,
 }: {
   parts: HeaderParts
@@ -84,6 +86,7 @@ export function ToolHeader({
   onToggle: () => void
   /** The row's ⋮, at the end of the line or in the gutter in front of it. */
   details?: ReactNode
+  decisions?: readonly Decision[]
   /** A control beside the line, such as the way to an open approval. */
   action?: ReactNode
 }) {
@@ -115,6 +118,7 @@ export function ToolHeader({
       </button>
       {details}
       {action}
+      <DecisionChips decisions={decisions} />
       <ClockColumn clock={parts.clock} />
     </div>
   )

@@ -19,7 +19,7 @@ import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
-import type { ChatTarget } from "@/chat/reveal"
+import { childOf, type ChatTarget } from "@/chat/reveal"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { readOutbox, type OutboxEntry } from "@/chat/outbox"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
@@ -82,7 +82,8 @@ export interface ChatState {
   chatReveal: Record<string, ChatTarget>
   /** Shows `session`'s own conversation and scrolls it to `target`. */
   revealInChat: (session: OpenTarget, target: ChatTarget) => void
-  /** Forgets what `sessionId`'s chat was to scroll to, once it did or cannot. */
+  /** Forgets what `sessionId`'s chat was to scroll to, once it did or cannot,
+   * and opens the subagent conversation the target names. */
   revealedInChat: (sessionId: string) => void
   queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery, draft?: Draft) => boolean
   /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
@@ -340,8 +341,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         set({ chatReveal: { ...get().chatReveal, [session.id]: target } })
       },
       revealedInChat: (sessionId) => {
-        const { [sessionId]: _done, ...rest } = get().chatReveal
+        const { [sessionId]: target, ...rest } = get().chatReveal
         set({ chatReveal: rest })
+        const child = target === undefined ? null : childOf(target)
+        if (child !== null) get().openChild(sessionId, child)
       },
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
       listTasks: async (sessionId) => {

@@ -2,12 +2,13 @@ import { cn } from "cn"
 import { CpuIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 
 import { modelsOf } from "@/chat/machine/selectors"
-import type { ChatTarget } from "@/chat/reveal"
+import { newestShell, type ChatTarget } from "@/chat/reveal"
 import { formatTokens } from "@/chat/turn/facts"
 import { useNow } from "#web/hooks/use-now"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
+import { useRevealInChat } from "#web/sessions/reveal"
 import { age, ATTENTION_LABELS, PLACE_HUES, placeHue, planProgressOf, type Attention } from "@/sessions/organization"
 import { modelShortName, placeRoot, TONES, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
@@ -37,7 +38,7 @@ function Prompt({ label, text, testId }: { label: string; text: string; testId: 
 export function RailCard({ session, pill, onReveal }: { session: ListedSession; pill: Attention | null; onReveal: () => void }) {
   const now = useNow()
   const status = useSessionStatus(session.id)
-  const revealInChat = useApp((state) => state.revealInChat)
+  const revealInChat = useRevealInChat()
   const reveal = (target: ChatTarget) => {
     onReveal()
     revealInChat(session, target)
@@ -87,7 +88,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
       {shells > 0 && (
         <p className={DETAIL} data-testid="card-shells">
           <SquareTerminalIcon aria-hidden />
-          <button type="button" className={JUMP} onClick={() => reveal({ kind: "shell" })}>
+          <button type="button" className={JUMP} onClick={() => reveal({ kind: "shell", shell: newestShell(status) })}>
             {shellsLabel(shells)}
           </button>
         </p>

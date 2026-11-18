@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::types::{TodoItem, TodoStatus};
 use caudra_link::todos::{TodoState, TodoSummary};
-use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 
 /// What one session is doing, as it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,8 +17,9 @@ pub struct SessionActivity {
     pub state: PaneState,
     /// Oldest first.
     pub subagents: Vec<PaneSubagent>,
-    /// The shell executions still running, in a turn or in the background.
-    pub shells: usize,
+    /// The shell commands still running, in a turn or in the background,
+    /// oldest first.
+    pub shells: Vec<PaneShell>,
     /// The list the main agent last committed, `None` while it never wrote
     /// one. An emptied list is an empty summary.
     pub todos: Option<TodoSummary>,
@@ -44,7 +45,7 @@ pub(crate) struct Activity {
     session: SessionId,
     sink: ActivitySink,
     subagents: Vec<PaneSubagent>,
-    told: Option<(PaneState, usize)>,
+    told: Option<(PaneState, Vec<PaneShell>)>,
     /// Whether a subagent started or ended, or the todo list changed, since
     /// the sink was last told.
     moved: bool,
@@ -88,19 +89,29 @@ impl Activity {
         self.moved |= self.subagents.len() != before;
     }
 
-    /// Tells the sink `state`, how many `shells` run and `todos`, unless it
+    /// Tells the sink `state`, the `shells` that run and `todos`, unless it
     /// was told the first two already and nothing it lists moved since.
-    pub(crate) fn tell(&mut self, state: PaneState, shells: usize, todos: Option<&TodoSummary>) {
-        if self.told == Some((state, shells)) && !self.moved {
+    pub(crate) fn tell(
+        &mut self,
+        state: PaneState,
+        shells: &[PaneShell],
+        todos: Option<&TodoSummary>,
+    ) {
+        if self
+            .told
+            .as_ref()
+            .is_some_and(|told| told.0 == state && told.1 == shells)
+            && !self.moved
+        {
             return;
         }
-        self.told = Some((state, shells));
+        self.told = Some((state, shells.to_vec()));
         self.moved = false;
         (self.sink)(ActivityChange::Doing(SessionActivity {
             session: self.session.0.to_string(),
             state,
             subagents: self.subagents.clone(),
-            shells,
+            shells: shells.to_vec(),
             todos: todos.cloned(),
         }));
     }

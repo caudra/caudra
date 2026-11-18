@@ -18,7 +18,7 @@ use caudra_config::PushConfig;
 use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{Session as StoredSession, SessionDatabase};
-use caudra_terminal_host::status::{BlockKind, PaneState};
+use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState};
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -313,7 +313,7 @@ fn listed_service(server: &TestServer, token: &str) -> Value {
 }
 
 fn working(status: &StatusFeed, session: SessionId, state: PaneState) {
-    status.hosted(session, Activity::new(state, Vec::new(), 0));
+    status.hosted(session, Activity::new(state, Vec::new(), Vec::new()));
 }
 
 #[test]
@@ -561,12 +561,23 @@ fn todos(done: usize) -> TodoSummary {
     TodoSummary::of(&states, |state| (TODO_TEXT, *state))
 }
 
+/// `count` shell commands a turn runs.
+fn running_shells(count: usize) -> Vec<PaneShell> {
+    (0..count)
+        .map(|call| PaneShell {
+            call_id: format!("call-{call}"),
+            subagent: None,
+            task: None,
+        })
+        .collect()
+}
+
 fn doing(status: &StatusFeed, session: SessionId, state: PaneState, shells: usize, done: usize) {
     status.hosted(
         session,
         Activity {
             todos: Some(todos(done)),
-            ..Activity::new(state, Vec::new(), shells)
+            ..Activity::new(state, Vec::new(), running_shells(shells))
         },
     );
 }
@@ -636,7 +647,7 @@ fn terminal_follow_wakes_without_an_event_stream(state: PaneState, expected: &st
         id: session,
         activity: Some(Activity {
             todos: Some(todos(0)),
-            ..Activity::new(state, Vec::new(), 1)
+            ..Activity::new(state, Vec::new(), running_shells(1))
         }),
     })));
     let server = TestServer::start_with_access_and_status(service.access(), feed);

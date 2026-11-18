@@ -165,14 +165,16 @@ function Session({ session }: { session: ChatSession }) {
   const editDiff = useApp((state) => state.editDiff)
   const answer = useApp((state) => state.answer)
   const transcript = useSessionTranscript(session.id)
+  const showDecisions = useApp(state => state.sessionControls[session.id]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(
     () => ({
       sessionId: session.id,
+      showDecisions,
       outputPage: (id, handle, offset) => outputPage(session.id, id, handle, offset),
       stopChild: ready ? (id, kind) => stopChild(session.id, id, kind) : undefined,
       editDiff: (request: EditRequest) => editDiff(session.id, request),
     }),
-    [session.id, outputPage, stopChild, editDiff, ready]
+    [session.id, outputPage, stopChild, editDiff, ready, showDecisions]
   )
   const turnFooter = useCallback(
     (messageId: string) => (
@@ -227,7 +229,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} onRevealed={revealed} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} expand={revealing?.kind === "shell" && revealing.shell?.subagent === undefined} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">

@@ -18,6 +18,7 @@ export interface TranscriptSource {
 /** What rows ask of the session around them. It changes only when the
  * session or what it may do changes, never as its transcript does. */
 export interface ChatServices {
+  showDecisions?: boolean
   sessionId?: string
   rootSessionId?: string
   childConversation?: boolean
@@ -73,7 +74,7 @@ export function useItem(key: string): ChatItem | undefined {
 /** Whether two states of a call differ in more than the tail it prints while it runs. */
 function sameBesideTail(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
   if (a === b) return true
-  if (a?.type !== "tool" || b?.type !== "tool" || a.early !== b.early) return false
+  if (a?.type !== "tool" || b?.type !== "tool" || a.early !== b.early || a.decisions !== b.decisions) return false
   const fields = new Set([...Object.keys(a.call), ...Object.keys(b.call)])
   fields.delete(LIVE_FIELD)
   return [...fields].every((field) => a.call[field as keyof ToolCallState] === b.call[field as keyof ToolCallState])
@@ -124,6 +125,7 @@ export function useTools(keys: readonly string[]): readonly ToolItem[] {
 
 /** The rows of `source`, the same array until a row is added, removed, or reshaped. */
 export function useRows(source: TranscriptSource): readonly TimelineRow[] {
-  const derive = useMemo(rowDeriver, [source])
+  const { showDecisions = true } = useContext(ServicesContext)
+  const derive = useMemo(() => rowDeriver(showDecisions), [source, showDecisions])
   return usePicked(source, derive)
 }

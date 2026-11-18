@@ -479,6 +479,12 @@ pub(crate) fn child_index(parent: &str, id: &str) -> Option<usize> {
         .ok()
 }
 
+/// The batch whose child `id` names, unless `id` names no batch child.
+pub fn child_parent(id: &str) -> Option<&str> {
+    let (parent, index) = id.rsplit_once(CHILD_ID_SEPARATOR)?;
+    index.parse::<usize>().is_ok().then_some(parent)
+}
+
 /// The `(tool, params)` of every child a batch called with `input` ran, read
 /// from a call already in history. Empty when the batch refused its input.
 pub(crate) fn child_calls(input: &Value) -> Vec<(String, Value)> {

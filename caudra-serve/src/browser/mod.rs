@@ -43,6 +43,7 @@ use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::project_id;
+use crate::routes::attachment;
 use crate::websocket;
 
 pub use reach::over_socket_reach;
@@ -71,7 +72,6 @@ const DEVTOOLS_ASSET_WAIT: Duration = Duration::from_secs(60);
 /// Chrome's own and hold no data, so any origin may read them.
 pub(crate) const ANY_ORIGIN: &str = "*";
 const OCTET_STREAM: &str = "application/octet-stream";
-const FALLBACK_NAME: &str = "download";
 const CONSENT_REQUIRED: &str = "Downloading a browser needs the user's consent";
 const ALREADY_INSTALLING: &str = "A browser download is already under way";
 const DEVICE_ONLY: &str =
@@ -322,17 +322,7 @@ async fn download(
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, error))?;
-    let name: String = download
-        .name
-        .chars()
-        .filter(|character| character.is_ascii_graphic() && !matches!(character, '"' | '\\'))
-        .collect();
-    let name = if name.is_empty() {
-        FALLBACK_NAME
-    } else {
-        &name
-    };
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+    let disposition = attachment(&download.name)
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     Ok((
         [

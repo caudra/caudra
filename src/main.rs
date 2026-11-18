@@ -5,6 +5,8 @@
 mod cli;
 mod cmd;
 mod docs;
+#[cfg(unix)]
+mod exit;
 mod print;
 mod progress;
 mod release_notes;
@@ -19,6 +21,7 @@ use std::time::Duration;
 
 use caudra_config::FeatureFlags;
 use clap::error::ErrorKind;
+use mimalloc::MiMalloc;
 
 use cli::Cli;
 use cmd::HeldToExit;
@@ -39,9 +42,19 @@ const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// at the flag that does send one.
 const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --prompt \"<text>\"`";
 
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
+fn main() -> ExitCode {
+    let code = run();
+    #[cfg(unix)]
+    let code = exit::skip_handlers(code);
+    code
+}
+
 /// Every exit runs through this return so command guards drop normally; a
 /// `process::exit` deeper in the tree would skip them.
-fn main() -> ExitCode {
+fn run() -> ExitCode {
     color_eyre::install().ok();
     // Read before parsing, so help lists only the experiments this process
     // turned on. A file that cannot be read shows none of them; dispatch then

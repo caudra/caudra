@@ -32,6 +32,7 @@ import { BEFORE_PROMPT_WAIT_MS } from "@/store/chat-runtime"
 import { outboxText, type OutboxEntry } from "@/chat/outbox"
 import type { OwnerQueue } from "@/acp/controls"
 import { itemsOf } from "@/chat/reducer"
+import type { ChatTarget } from "@/chat/reveal"
 import { NoticeRow } from "#web/chat/timeline-row"
 import { STOP_FAILED_KIND } from "@/acp/controls"
 import { MESSAGE_ID } from "@/test/ids"
@@ -82,6 +83,7 @@ const BARE_INVALID = "Invalid params"
 const NO_DIRECTORY = "No such file or directory (os error 2)"
 const OTHER_SESSION = "s8"
 const KEPT_MESSAGE = "m-kept"
+const REVEALED_CHILD = "tsk_revealed"
 const INTERRUPTED = { main: true, tasks: ["task-1", "task-2"], resumed: true }
 const WORKTREE = "/work/app.worktrees/login"
 const NOT_SAVED = "there is no saved session s1"
@@ -601,15 +603,32 @@ test("revealing in a session's chat opens it over any child it showed and holds 
   await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
   store.getState().openChild(SESSION, "tsk_child")
 
-  store.getState().revealInChat(listed, { kind: "shell" })
+  store.getState().revealInChat(listed, { kind: "shell", shell: null })
 
   expect(store.getState().activeSessionId).toBe(SESSION)
   expect(store.getState().openChildren).toEqual({})
-  expect(store.getState().chatReveal).toEqual({ [SESSION]: { kind: "shell" } })
+  expect(store.getState().chatReveal).toEqual({ [SESSION]: { kind: "shell", shell: null } })
 
   store.getState().revealedInChat(SESSION)
 
   expect(store.getState().chatReveal).toEqual({})
+  expect(store.getState().openChildren).toEqual({})
+})
+
+test.each([
+  ["a subagent", { kind: "subagent", id: REVEALED_CHILD }],
+  ["a shell a subagent runs", { kind: "shell", shell: { call_id: "call", subagent: REVEALED_CHILD } }],
+] satisfies [string, ChatTarget][])("revealing %s opens its conversation once the chat scrolled to it", async (_name, target) => {
+  const { store } = start(new ScriptedAgent())
+  const listed = { id: SESSION, cwd: DIR, title: null }
+  store.getState().open(listed)
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+
+  store.getState().revealInChat(listed, target)
+  expect(store.getState().openChildren).toEqual({})
+  store.getState().revealedInChat(SESSION)
+
+  expect(store.getState().openChildren).toEqual({ [SESSION]: REVEALED_CHILD })
 })
 
 /** A store whose server says another process, `HOLDER_PID`, holds

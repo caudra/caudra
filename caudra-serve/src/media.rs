@@ -674,6 +674,8 @@ mod tests {
     const FIXTURE_WORKTREE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const FIXTURE_VIDEO: &str = "recordings/run 1.mp4";
     const FIXTURE_SVG: &str = "docs/diagram.svg";
+    const FIXTURE_FOLDER: &str = "build/out & logs";
+    const WHOLE_WORKTREE: &str = "";
     const FIXTURE_INSTANCE: &str = "instance/one &two";
     const ENCODED_INSTANCE: &str = "instance%2Fone+%26two";
     const TICKET_FIELD: &str = "ticket";
@@ -681,6 +683,7 @@ mod tests {
     const FRAME_FIXTURE: &str = "web/client/src/media/frame-ticket.json";
     const PLAY_FIXTURE: &str = "web/client/src/media/play-ticket.json";
     const SVG_FRAME_FIXTURE: &str = "web/client/src/media/svg-frame-ticket.json";
+    const DOWNLOAD_FIXTURE: &str = "web/client/src/media/download-ticket.json";
     const SESSION_FIELD: &str = "in_session";
     const MALFORMED_SESSION: &str = "not-a-session";
 
@@ -1366,6 +1369,15 @@ mod tests {
                     true
                 )),
             ]),
+            DOWNLOAD_FIXTURE => json!([FIXTURE_VIDEO, FIXTURE_FOLDER, WHOLE_WORKTREE].map(
+                |path| play(file_scope(
+                    SELF_PREFIX,
+                    workbench::DOWNLOAD_PATH,
+                    FIXTURE_WORKTREE,
+                    path,
+                    path != FIXTURE_VIDEO
+                ))
+            )),
             _ => json!([
                 frame(Delivery::Svg.path(SELF_PREFIX, &hash)),
                 frame(file_scope(
@@ -1382,6 +1394,7 @@ mod tests {
     #[test_case(FRAME_FIXTURE; "frame_ticket")]
     #[test_case(PLAY_FIXTURE; "play_ticket")]
     #[test_case(SVG_FRAME_FIXTURE; "svg_frame_ticket")]
+    #[test_case(DOWNLOAD_FIXTURE; "download_ticket")]
     fn ticket_wire_fixtures(fixture: &str) {
         let rendered = format!(
             "{}\n",

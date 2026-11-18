@@ -915,7 +915,7 @@ fn the_hub_lists_only_the_terminals_under_its_own_state() {
                 presence.report(
                     SHOWN_TITLE,
                     hub_state.path(),
-                    PeerStatus::new(PaneState::Idle, Vec::new(), 0),
+                    PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()),
                 );
                 presence
             })

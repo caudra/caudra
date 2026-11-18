@@ -244,7 +244,7 @@ mod tests {
         presence.report(
             TITLE,
             directory.path(),
-            PeerStatus::new(PaneState::Idle, Vec::new(), 0),
+            PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()),
         );
         (directory, host, presence)
     }

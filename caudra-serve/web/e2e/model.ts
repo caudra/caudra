@@ -18,6 +18,8 @@ export interface Scenario {
 
 export const SMOKE_PROMPT = "Read the local fixture for the web smoke test."
 export const SMOKE_REPLY = "The local fixture says hello. The scripted reply is complete."
+export const DECISION_PROMPT = "Check the documentation for Caudra configuration and print the fixture result."
+export const DECISION_REPLY = "The configuration check finished."
 export const CHANGE_REQUEST_COMPOSED = { title: "Add a farewell function", body: "## Summary\n- Add a reusable farewell function.\n\n## Testing\n- Review the new function." }
 export const IMAGE_PROMPT = "Inspect the pasted composer image."
 export const IMAGE_REPLY = "The pasted image reached the scripted model."
@@ -52,6 +54,10 @@ export const ORCHESTRATION_FIRST = "The child saved its first checkpoint."
 export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
 export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
 export const ORCHESTRATION_PAGE_MESSAGES = 50
+export const SHELL_REVEAL_PROMPT = "Start a background command, then one in the turn, for the shell link check."
+export const SHELL_REVEAL_BACKGROUND = "sleep 600"
+export const SHELL_REVEAL_RELEASE = "shell-reveal.release"
+export const SHELL_REVEAL_REPLY = "The command in the turn ended."
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
@@ -266,6 +272,15 @@ export const SCENARIOS: Scenario[] = [{
     { text: SMOKE_REPLY },
   ],
 },
+  { prompt: DECISION_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: 'return "configuration fixture"' } } },
+    { text: DECISION_REPLY },
+  ] },
+  { prompt: SHELL_REVEAL_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: SHELL_REVEAL_BACKGROUND, background: true } } },
+    { tool: { name: "shell", arguments: { command: `until [ -e ${SHELL_REVEAL_RELEASE} ]; do sleep 0.1; done` } } },
+    { text: SHELL_REVEAL_REPLY },
+  ] },
   { prompt: ORCHESTRATION_PROMPT, turns: [
     { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },
     { text: "The orchestration child is running." },
@@ -453,6 +468,14 @@ export function scriptedModel(record: (entry: unknown) => void) {
         return Response.json({ slots: slots.size })
       }
       if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "scripted", object: "model" }] })
+      if (url.pathname === "/v1/decisions" && request.method === "POST") {
+        const { model, questions } = await request.json() as { model: string; questions: { name: string; type: string; choices?: { value: string }[] }[] }
+        const answers = questions.map(({ name, type, choices }) => choices ? {
+          name, type, choice: "caudra-docs", confidence: 1,
+          probabilities: choices.map(({ value }) => ({ value, probability: Number(value === "caudra-docs") })),
+        } : { name, type, probability: 1 })
+        return Response.json({ model, answers, usage: { input_tokens: 10, output_tokens: 1 } })
+      }
       if (!url.pathname.endsWith("/chat/completions") || request.method !== "POST") return new Response("Not found", { status: 404 })
       const body = await request.json() as CompletionRequest
       const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => text(message).includes(scenario.prompt)))

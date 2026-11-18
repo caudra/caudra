@@ -28,7 +28,16 @@ import type { ProcessKind } from "@/events/stream"
 export type RequestId = string | number | null
 export type Role = "user" | "agent" | "thought"
 
-export interface MessageItem {
+type DecisionNote = Extract<StructuredEvent, { type: "decision" }>
+export type Decision = { subject: string; feature: string; label: string; chip: string } & (
+  | { state: "pending"; phase?: "queued" | "retrying"; since: number | null }
+  | ({ state: "settled"; tone: NonNullable<DecisionNote["tone"]>; took?: number } & Pick<DecisionNote, "mode" | "outcome" | "summary" | "details" | "screening">)
+  | { state: "quiet"; cause?: string; details: string[]; took?: number }
+)
+
+interface DecisionHost { decisions?: readonly Decision[] }
+
+export interface MessageItem extends DecisionHost {
   type: "message"
   key: string
   role: Role
@@ -72,7 +81,6 @@ export interface CallWire {
 export interface ToolCallState {
   structured?: StructuredTool
   tail?: string
-  decisions?: Extract<StructuredEvent, { type: "decision" | "decision_pending" }>[]
   title: string
   toolName: string | null
   kind: ToolKind | null
@@ -96,7 +104,7 @@ export interface ToolCallState {
   subagentId: string | null
 }
 
-export interface ToolItem {
+export interface ToolItem extends DecisionHost {
   type: "tool"
   key: string
   id: string
@@ -108,7 +116,7 @@ export interface ToolItem {
 /** What a call shows apart from where it is in its run. */
 export type CallDetail = Omit<ToolCallState, "wire" | "execution" | "provenance" | "revised" | "abandoned" | "outcome" | "durationMs" | "startedAt" | "attempt">
 
-export interface NoticeItem {
+export interface NoticeItem extends DecisionHost {
   type: "notice"
   key: string
   text: string
@@ -118,7 +126,8 @@ export interface NoticeItem {
   observation?: true
 }
 
-export type TimelineEventItem =
+export type TimelineEventItem = DecisionHost & (
+  | { type: "decision"; key: string }
   | { type: "usage"; key: string; event: Extract<StructuredEvent, { type: "turnUsage" }> }
   | { type: "compaction"; key: string; complete: boolean }
   /** `answer` says what this page answered, where it answered. */
@@ -127,6 +136,7 @@ export type TimelineEventItem =
   | { type: "subagent"; key: string; subagent: Subagent; anchored?: true }
   | { type: "task"; key: string; task: TaskReport }
   | { type: "deferred-event"; key: string; notification: StructuredNotification }
+)
 
 export type ChatItem = MessageItem | ToolItem | NoticeItem | TimelineEventItem
 
@@ -253,6 +263,8 @@ export interface Holder {
 export type TakeOverWhen = "idle" | "now"
 
 export interface ChatSession extends Transcript {
+  /** Where each turn-level feature started waiting, until its answer arrives. */
+  decisionWaits?: Readonly<Record<string, string>>
   id: string
   /** The node that holds the session, which every request about it goes to. */
   node: NodeId

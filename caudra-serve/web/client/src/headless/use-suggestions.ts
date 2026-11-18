@@ -6,6 +6,7 @@ import { commandSuggestions, sessionSuggestions, triggerAt, type Suggestion } fr
 import { within } from "@/lib/paths"
 import type { ListedSession } from "@/sessions/api"
 import { projectsOf, useApp } from "@/store"
+import { browsable } from "@/workbench/model"
 
 const SEARCH_DELAY_MS = 120
 
@@ -18,7 +19,7 @@ export function useSuggestions(session: ChatSession, text: string, cursor: numbe
   const trigger = cursor === null ? null : triggerAt(text, cursor)
   const query = trigger?.kind === "mention" ? trigger.query : null
   const cwd = session.cwd
-  const tree = projects?.flatMap((project) => project.worktrees ?? [])
+  const tree = projects?.flatMap(browsable)
     .filter((tree) => cwd != null && within(tree.root, cwd))
     .toSorted((a, b) => b.root.length - a.root.length)[0]
   const { id, root, node } = tree ?? {}

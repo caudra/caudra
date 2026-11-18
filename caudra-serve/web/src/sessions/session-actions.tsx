@@ -4,9 +4,10 @@ import { DropdownMenu } from "radix-ui"
 import { lazy, Suspense, useContext, useState } from "react"
 
 import { useSessionWorktree } from "#web/board/use-board"
-import type { ChatTarget } from "@/chat/reveal"
+import { newestShell, type ChatTarget } from "@/chat/reveal"
 import { useSidebar } from "#web/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
+import { useRevealInChat } from "#web/sessions/reveal"
 import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
 import { SelectionContext } from "#web/sessions/selection"
 import {
@@ -60,7 +61,7 @@ export default function SessionMenu({
   const subagents = status?.subagents ?? []
   const more = status?.more ?? 0
   const shells = status?.shells ?? 0
-  const revealInChat = useApp((state) => state.revealInChat)
+  const revealInChat = useRevealInChat()
   const reveal = (target: ChatTarget) => {
     revealInChat(session, target)
     if (isMobile) setOpenMobile(false)
@@ -106,7 +107,7 @@ export default function SessionMenu({
               ))}
               {more > 0 && <DropdownMenu.Label className="px-3 py-1 pl-9 text-xs text-muted-foreground">{moreSubagents(more)}</DropdownMenu.Label>}
               {shells > 0 && (
-                <DropdownMenu.Item className={cn(MENU_ITEM, "gap-2")} onSelect={() => reveal({ kind: "shell" })} data-testid="menu-shells">
+                <DropdownMenu.Item className={cn(MENU_ITEM, "gap-2")} onSelect={() => reveal({ kind: "shell", shell: newestShell(status) })} data-testid="menu-shells">
                   <SquareTerminalIcon aria-hidden className="size-4 shrink-0" />
                   {shellsLabel(shells)}
                 </DropdownMenu.Item>
