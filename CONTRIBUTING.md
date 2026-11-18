@@ -114,12 +114,27 @@ A recording uses the login a debug build saved, and copies it only while it has 
 
 To work on one test, start the servers once with `eval "$(python3 scripts/mcp-servers.py up)"`, run `cargo nextest run` with `--run-ignored only`, and remove them with `python3 scripts/mcp-servers.py down`.
 
+## Mobile app
+
+`caudra-mobile/` is the Expo app for Android and iOS, with its own `bun.lock`. No Rust or web target builds it, and `make test` does not run its tests. Read [`caudra-mobile/AGENTS.md`](caudra-mobile/AGENTS.md) before you change it.
+
+| Command | What it does |
+|---------|--------------|
+| `make mobile-check` | Installs the app's and the web UI's packages, typechecks the app, runs its `bun test` tests and its jest-expo component tests (`*.test.tsx`), and checks that `zod`, `zustand`, and the ACP SDK match the web UI's versions |
+| `make mobile-android` | Builds the debug APK, which loads its JavaScript from Metro (`bunx expo start` in `caudra-mobile/`), and checks that it holds no Firebase or Google Play services classes |
+| `make mobile-android-dev` | Builds a release APK signed with the upload key that `caudra-mobile/keystore.properties` or the environment names, as `keystore.properties.example` shows, and also checks its native libraries for 16 KB pages |
+| `make mobile-e2e` | Runs the Maestro flows in `caudra-mobile/e2e/` on an emulator against a private `caudra serve` with a scripted model. `CAUDRA_BIN` names the binary, by default `target/debug/caudra` from `make build`, and `ANDROID_SERIAL` the emulator |
+
+Builds need the Android SDK in `ANDROID_HOME`, by default `~/Android/sdk`, and JDK 17. `MOBILE_ABIS`, by default `x86_64`, sets the ABIs to build. Never commit `android/`, `ios/`, or a keystore.
+
 ## Where things live
 
 | Path | What it holds |
 |------|---------------|
 | `src/` | The `caudra` binary: the command line, its subcommands, and startup |
 | `caudra-*/` | The workspace crates, such as `caudra-agent` for the agent loop, `caudra-ui` for the terminal UI, and `caudra-providers` for model providers |
+| `caudra-serve/web/` | The web UI that `caudra serve` embeds |
+| `caudra-mobile/` | The Android and iOS app, which shares code with the web UI |
 | `docs/content/` | Canonical user docs, which also ship inside the binary |
 | `docs/navigation.json` | Shared docs navigation groups and ordering |
 | `docs/examples/` | Generated config examples, published at `/docs/*.example.toml` |

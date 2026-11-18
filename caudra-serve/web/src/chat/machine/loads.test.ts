@@ -270,6 +270,16 @@ test("a session the status says a linked TUI holds moves there, and the load it 
   )
 })
 
+test("the address naming a session on a linked node opens it there before the statuses say", () => {
+  chatStory(
+    given({}, { nodeListing: listing(linkedNode()) }),
+    message({ type: "Resumed", sessionId: SESSION, node: LINKED }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
+    effects.expect("OpenSocket", { key: LINKED_KEY }),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE }))
+  )
+})
+
 test("a session opened while the socket is open loads at once, without asking where it works", () => {
   chatStory(
     given(),

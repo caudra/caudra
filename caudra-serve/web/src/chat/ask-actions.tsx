@@ -18,34 +18,18 @@ import {
   TIP_STOP,
 } from "@/chat/ask-words"
 import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "@/chat/attention"
-import { askingChild } from "@/chat/children/session"
 import { clarification, clarifiedTask } from "@/chat/clarify"
 import type { AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { CardFooter } from "@/components/ui/card"
 import { Textarea } from "@/components/ui/textarea"
+import { useStopFromAsk, type AskSeat, type FooterAction } from "@/headless/asks"
 import { sessionFeatures, useApp } from "@/store"
 
 const HINT_SEPARATOR = " · "
 
-/** What the seat offers the ask it shows. */
-export interface AskSeat {
-  sessionId: string
-  /** Shows the next question put off, or null where no other waits. */
-  next: (() => void) | null
-  /** Hides every question put off until the person opens them again. */
-  putAside: () => void
-}
-
-/** One keyed action of the footer: its button's words, its tooltip, and the
- * word the hint row gives its key. */
-export interface FooterAction {
-  label: string
-  tip: string
-  hint: string
-  run: () => void
-}
+export type { AskSeat, FooterAction }
 
 /** A note that rides with the answer or the dismissal, written in the box `id` names. */
 export interface FooterNote {
@@ -79,19 +63,6 @@ export function NoteBox({ note }: { note: FooterNote | null }) {
       {...NOTE_BOX}
     />
   )
-}
-
-/** Stops what asked `ask`, while it works: the child that asked, or else the
- * session's run. Its note goes to the composer. */
-function useStopFromAsk(sessionId: string, ask: Ask): (() => void) | null {
-  const asker = askingChild(ask)
-  const working = useApp((state) => {
-    const session = state.sessions[sessionId]
-    if (asker === null) return session?.turn != null
-    return session?.readiness === "ready" && session.subagents.some((row) => row.id === asker && row.state === "working" && !row.stopping)
-  })
-  const stopFromAsk = useApp((state) => state.stopFromAsk)
-  return working ? () => stopFromAsk(sessionId, ask.requestId, asker) : null
 }
 
 /** Opens the side question panel about `ask`'s form, where the session takes one. */

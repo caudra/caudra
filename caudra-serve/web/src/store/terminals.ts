@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import type { ServerAddress } from "@/acp/socket"
 import { chatTabId, groupOf, tabId, type CenterTab, type GroupId } from "@/center/model"
 import type { ChatSession } from "@/chat/types"
 import { actionLogEnabled } from "@/lib/action-log"
@@ -22,9 +23,9 @@ import {
 } from "@/terminal/link"
 import { DEFAULT_MODE, MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { exposeTerminalMetrics, TerminalMetrics } from "@/terminal/metrics"
-import type { Progress } from "@/terminal/osc"
+import type { Progress } from "@/terminal/signals"
 import { DEFAULT_PREDICT, PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
-import { keptFontSize } from "@/terminal/touch"
+import { keptFontSize } from "@/terminal/font-size"
 
 export const PREDICT_KEY = "caudra-terminal-predict"
 export const MODE_KEY = "caudra-terminal-mode"
@@ -38,6 +39,10 @@ export interface TerminalDeps {
   storage: TokenStorage
   setTimeout: (run: () => void, ms: number) => () => void
   openTerminalSocket?: OpenNodeTerminalSocket
+  /** The server the default terminal sockets reach. */
+  server: ServerAddress
+  /** A development build, which always keeps the terminal metrics. */
+  dev?: boolean
 }
 
 /** What a terminal's programs said of it through OSC and BEL. */
@@ -187,8 +192,9 @@ function keep(storage: TokenStorage, key: string, setting: string) {
   }
 }
 
-const defaultSocket: OpenNodeTerminalSocket = (id, ticket, events, node) =>
-  openTerminalSocket(terminalSocketUrl(location, id, node), ticket, events)
+function serverSockets(server: ServerAddress): OpenNodeTerminalSocket {
+  return (id, ticket, events, node) => openTerminalSocket(terminalSocketUrl(server, id, node), ticket, events)
+}
 
 export function terminalTab(id: number, node: NodeId): CenterTab {
   return { kind: "terminal", id, node }
@@ -201,8 +207,8 @@ function isTerminal(terminal: TerminalInfo, id: number, node: NodeId): boolean {
 export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState, [], [], TerminalsState> {
   return (set, get) => {
     const api = (node: NodeId) => terminalsApi(deps.fetch, deps.storage, node)
-    const openSocket = deps.openTerminalSocket ?? defaultSocket
-    const metrics = actionLogEnabled(deps.storage, import.meta.env?.DEV ?? false) ? new Map<string, TerminalMetrics>() : null
+    const openSocket = deps.openTerminalSocket ?? serverSockets(deps.server)
+    const metrics = actionLogEnabled(deps.storage, deps.dev ?? false) ? new Map<string, TerminalMetrics>() : null
     if (metrics !== null) exposeTerminalMetrics(globalThis, metrics, () => performance.now())
     function measured(id: number, node: NodeId): TerminalMetrics | undefined {
       if (metrics === null) return undefined

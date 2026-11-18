@@ -27,19 +27,3 @@ export function pickInterface(choices: PairInterface[], remembered: PairInterfac
   if (byAddress >= 0) return byAddress
   return Math.max(0, choices.findIndex((choice) => choice.interface === remembered.interface))
 }
-
-export function rememberedInterface(): PairInterface | null {
-  try {
-    const stored = localStorage.getItem(PAIR_INTERFACE_KEY)
-    return stored === null ? null : pairInterfaceSchema.parse(JSON.parse(stored))
-  } catch {
-    return null
-  }
-}
-
-/** Keeps `choice` for the next pairing, unless browser storage refuses. */
-export function rememberInterface(choice: PairInterface) {
-  try {
-    localStorage.setItem(PAIR_INTERFACE_KEY, JSON.stringify({ interface: choice.interface, address: choice.address }))
-  } catch {}
-}

@@ -3,7 +3,7 @@ import type { ChatPlacement } from "@/center/model"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession } from "@/chat/reducer"
 import type { ChatEvent, Holder } from "@/chat/types"
-import { nodeOf, SELF_NODE } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
 import type { Failure, ListedEntry, Msg, OpenTarget } from "@/chat/machine/messages"
 import type { Restoration } from "@/chat/machine/model"
@@ -458,11 +458,11 @@ export function shownPlacement(ctx: Ctx, sessionId: string): ChatPlacement | nul
   return ctx.m.activeSessionId === sessionId ? "route" : null
 }
 
-/** The address names `sessionId` now: its chat shows, in the focused chat
- * unless a tab shows it already. */
-function resumed(ctx: Ctx, sessionId: string | null) {
+/** The address names `sessionId` now, on `node` where it says: its chat
+ * shows, in the focused chat unless a tab shows it already. */
+function resumed(ctx: Ctx, sessionId: string | null, node: NodeId | undefined) {
   if (sessionId !== null && ctx.m.sessions[sessionId] === undefined) {
-    openSession(ctx, { id: sessionId, cwd: null, title: null, node: nodeOf(ctx.world.statuses[sessionId]) }, "follow")
+    openSession(ctx, { id: sessionId, cwd: null, title: null, node: ctx.world.statuses[sessionId]?.node ?? node }, "follow")
     return
   }
   if (ctx.m.activeSessionId === sessionId) return
@@ -480,7 +480,7 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       if (ctx.m.sessions[msg.listed.id] === undefined) openSession(ctx, msg.listed, null)
       return true
     case "Resumed":
-      resumed(ctx, msg.sessionId)
+      resumed(ctx, msg.sessionId, msg.node)
       return true
     case "ClickedReopen": {
       const session = ctx.m.sessions[msg.sessionId]

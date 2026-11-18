@@ -1,10 +1,8 @@
 import type { IBuffer, IModes } from "@xterm/xterm"
+import { fontSizeWithin } from "@/terminal/font-size"
 
 /** How far a finger moves before a touch counts as a drag rather than a tap. */
 export const SLOP_PX = 8
-export const DEFAULT_FONT_SIZE = 13
-export const MIN_FONT_SIZE = 8
-export const MAX_FONT_SIZE = 32
 /** The slowest lift, in pixels per millisecond, that flings the screen on. */
 export const FLING_MIN_PX_PER_MS = 0.3
 /** A fling ends once it slows under this. */
@@ -61,16 +59,6 @@ const NOTHING: Effect = { lines: 0, at: null, resize: null, resized: null, claim
  * the alternate screen or the one that takes wheel reports. */
 export function scrollsBack(buffer: IBuffer["type"], mouse: IModes["mouseTrackingMode"]): boolean {
   return buffer === "normal" && !WHEEL_REPORTS.has(mouse)
-}
-
-function fontSizeWithin(size: number): number {
-  return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(size)))
-}
-
-/** The font size kept as `kept`, or the default for none or one out of range. */
-export function keptFontSize(kept: string | null): number {
-  const size = Number(kept)
-  return kept !== null && Number.isInteger(size) && fontSizeWithin(size) === size ? size : DEFAULT_FONT_SIZE
 }
 
 function spread([first, second]: Point[]): number {

@@ -123,6 +123,27 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  mobile:
+    name: Mobile app
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      BUN_VERSION: "1.4.3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install bun
+        run: |
+          .github/scripts/retry.sh curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o bun.zip \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"
+          unzip -o -j bun.zip bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
+          rm bun.zip
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - run: make mobile-check
+
   fmt:
     name: Format (Rust)
     needs: changes
@@ -438,7 +459,7 @@ jobs:
   ci-pass:
     name: CI
     if: always()
-    needs: [changes, web-assets, fmt, fmt-lua, lint, test, machete, workcell-native, build, web-e2e, macos, windows]
+    needs: [changes, web-assets, mobile, fmt, fmt-lua, lint, test, machete, workcell-native, build, web-e2e, macos, windows]
     runs-on: ubuntu-24.04
     steps:
       - if: >-

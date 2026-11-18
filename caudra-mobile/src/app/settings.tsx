@@ -1,0 +1,135 @@
+import { useState } from "react"
+import { Linking, Platform, Pressable, ScrollView, Switch, Text, View } from "react-native"
+import Constants from "expo-constants"
+import { Stack } from "expo-router"
+import { useStore } from "zustand"
+
+import { errorMessage } from "@/lib/error-message"
+import { usePush } from "~/push/provider"
+import type { PushStatus } from "~/push/registration"
+import { useServers } from "~/servers/provider"
+import type { ServerRecord } from "~/servers/registry"
+import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
+import { applePush, push } from "../../modules/push"
+
+const TITLE = "Settings"
+const APP_NAME = "Caudra"
+const NOTIFICATIONS = "Notifications"
+const PAIRED_SERVERS = "Paired servers"
+const NO_SERVERS = "No paired servers"
+const TRY_AGAIN = "Try again"
+const CHANGE_SERVICE = "Change push service"
+const NO_SERVICE = "No push service selected"
+const BUILT_IN_SERVICE = " (built-in FCM)"
+const OPEN_SETTINGS = Platform.select({ ios: "Open iOS Settings", default: "Open Android notification settings" })
+const SEND_TEST = "Send test notification"
+const LOCAL_TEST_DETAIL = "This posts a notification on this phone. It does not test delivery from your server."
+const NOT_SUPPORTED = "Push is not available on this platform yet."
+const STATUS: Record<PushStatus, string> = {
+  off: "Notifications off",
+  starting: "Registering with the push service…",
+  on: "Notifications on",
+  "server-off": "This server has push off. Set push = true under [experimental] in its global caudra.toml, then restart caudra serve.",
+  unavailable: "Push could not start on this server. Check its output, then restart caudra serve.",
+  permission: Platform.select({
+    ios: "Notifications are blocked. Allow them in iOS Settings, then try again.",
+    default: "Notifications are blocked or no push service was selected. Check Android settings, then try again.",
+  }),
+  error: "Push registration failed",
+}
+/** Whether this platform has a push module: UnifiedPush on Android, APNs on iOS. */
+const SUPPORTED = !!(push ?? applePush)
+
+function serviceText(name: string, embedded: boolean): string {
+  return `Push service: ${name}${embedded ? BUILT_IN_SERVICE : ""}`
+}
+
+function ServerSettings({ server }: { server: ServerRecord }) {
+  const { signOut } = useServers()
+  const manager = usePush()
+  const allowed = useStore(manager.device, (device) => device.allowed)
+  const state = useStore(manager.registration(server.id).state)
+  const [busy, setBusy] = useState(false)
+
+  async function enable(value: boolean) {
+    setBusy(true)
+    try {
+      await manager.enable(server.id, value)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <View className="gap-3 rounded-lg border border-border p-4">
+      <Text className="text-lg font-semibold text-foreground">{server.name}</Text>
+      <View className="flex-row items-center justify-between gap-4">
+        <Text className="text-foreground">{NOTIFICATIONS}</Text>
+        <Switch testID={`push-enabled-${server.id}`} accessibilityLabel={`${NOTIFICATIONS} for ${server.name}`} value={state.enabled === true} disabled={!SUPPORTED || busy} onValueChange={(value) => void enable(value)} />
+      </View>
+      <Text className="text-muted-foreground">{!SUPPORTED ? NOT_SUPPORTED : !allowed && state.enabled ? STATUS.permission : state.detail ?? STATUS[state.status]}</Text>
+      {SUPPORTED && state.enabled && state.status !== "on" && (
+        <Pressable testID={`push-retry-${server.id}`} disabled={busy} onPress={() => void enable(true)}>
+          <Text className="text-primary">{TRY_AGAIN}</Text>
+        </Pressable>
+      )}
+      <Pressable testID={`settings-sign-out-${server.id}`} onPress={() => confirmSignOut(server.name, () => signOut(server.id))}>
+        <Text className="text-destructive">{SIGN_OUT}</Text>
+      </Pressable>
+    </View>
+  )
+}
+
+export default function SettingsScreen() {
+  const { registry } = useServers()
+  const manager = usePush()
+  const { allowed, service } = useStore(manager.device)
+  const servers = useStore(registry.state, (state) => state.servers)
+  const activeId = useStore(registry.state, (state) => state.activeId)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function changeService() {
+    setBusy(true)
+    setError(null)
+    try {
+      await manager.changeService()
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-6 p-4 pb-12">
+      <Stack.Screen options={{ title: TITLE }} />
+      <View className="gap-3">
+        <Text className="text-xl font-semibold text-foreground">{NOTIFICATIONS}</Text>
+        {!SUPPORTED && <Text className="text-muted-foreground">{NOT_SUPPORTED}</Text>}
+        {push && <>
+          <Text className="text-muted-foreground">{service ? serviceText(service.name, service.embedded) : NO_SERVICE}</Text>
+          <Pressable testID="push-change-service" disabled={busy} onPress={() => void changeService()} className="rounded-md border border-border p-3">
+            <Text className="text-center text-foreground">{CHANGE_SERVICE}</Text>
+          </Pressable>
+        </>}
+        {SUPPORTED && <>
+          {!allowed && <Pressable testID="push-open-settings" onPress={() => void Linking.openSettings()}>
+            <Text className="text-primary">{OPEN_SETTINGS}</Text>
+          </Pressable>}
+          <Pressable testID="push-local-test" disabled={!allowed || !activeId} onPress={() => { if (activeId) (push ?? applePush)?.testNotification(activeId) }} className="rounded-md bg-primary p-3 disabled:opacity-50">
+            <Text className="text-center text-primary-foreground">{SEND_TEST}</Text>
+          </Pressable>
+          <Text className="text-muted-foreground">{LOCAL_TEST_DETAIL}</Text>
+          {error && <Text className="text-destructive">{error}</Text>}
+        </>}
+      </View>
+      <View className="gap-3">
+        <Text className="text-xl font-semibold text-foreground">{PAIRED_SERVERS}</Text>
+        {servers.map((server) => <ServerSettings key={server.id} server={server} />)}
+        {servers.length === 0 && <Text className="text-muted-foreground">{NO_SERVERS}</Text>}
+      </View>
+      <Text className="text-muted-foreground">{APP_NAME} {Constants.expoConfig?.version ?? ""}</Text>
+    </ScrollView>
+  )
+}

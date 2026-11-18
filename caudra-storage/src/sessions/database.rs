@@ -4289,6 +4289,18 @@ impl SessionDatabase {
             .optional()?)
     }
 
+    /// The title a session is listed under. `None` for no session.
+    pub fn session_title(&self, id: SessionId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT title FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Where a local session works. `None` for a session bound to a remote
     /// workspace, whose cwd is not a path on this machine, or for no session.
     pub fn local_session_cwd(&self, id: SessionId) -> Result<Option<String>, SessionError> {
@@ -16617,6 +16629,22 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             database.rename(&lease, &"t".repeat(MAX_TITLE_BYTES + 1)),
             Err(SessionError::LimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn session_title_reads_the_listed_title() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let lease = SessionLease::acquire(&state, session.id).unwrap();
+        database.rename(&lease, RENAMED).unwrap();
+
+        assert_eq!(
+            database.session_title(session.id).unwrap().as_deref(),
+            Some(RENAMED)
+        );
+        assert_eq!(database.session_title(SessionId::generate()).unwrap(), None);
     }
 
     #[test_case(false; "missing_root")]

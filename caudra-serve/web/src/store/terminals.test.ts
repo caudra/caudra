@@ -24,7 +24,7 @@ import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { DEFAULT_MODE } from "@/terminal/adapt"
 import { refusedText, type OpenNotice } from "@/terminal/open"
 import { DEFAULT_PREDICT } from "@/terminal/predict"
-import { DEFAULT_FONT_SIZE, MAX_FONT_SIZE } from "@/terminal/touch"
+import { DEFAULT_FONT_SIZE, MAX_FONT_SIZE } from "@/terminal/font-size"
 
 const TERMINALS_PATH = terminalsPath()
 

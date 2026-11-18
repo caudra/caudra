@@ -1,0 +1,175 @@
+package ai.caudra.push
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.Build
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.os.bundleOf
+import org.json.JSONObject
+import org.unifiedpush.android.connector.FailedReason
+import org.unifiedpush.android.connector.PushService
+import org.unifiedpush.android.connector.data.PushEndpoint
+import org.unifiedpush.android.connector.data.PushMessage
+
+private const val TAG = "CaudraPush"
+private const val PREFERENCES = "ai.caudra.push"
+private const val ENDPOINT = "endpoint"
+private const val P256DH = "p256dh"
+private const val AUTH = "auth"
+private const val OPENED = "opened"
+private const val OPENED_INSTANCE = "opened.instance"
+private const val UNREGISTERED = "unregistered"
+private const val ALLOWED = "allowed."
+private const val CHANNEL = "caudra.sessions"
+private const val CHANNEL_NAME = "Sessions"
+private const val NOTIFICATION_ID = 0
+private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
+private const val TEST_ID = "local-test"
+private const val TEST_TITLE = "Caudra notifications"
+private const val TEST_BODY = "This is a local test from this phone, not a push from your server."
+
+/** Hands push events to the module while JavaScript runs; drops them otherwise. */
+internal object PushEvents {
+  @Volatile
+  var sink: ((String, Bundle) -> Unit)? = null
+
+  fun emit(type: String, body: Bundle) {
+    sink?.invoke(type, body)
+  }
+}
+
+/** The subscription the distributor gave this app, kept so a killed app can report it later. */
+internal class PushStore(context: Context) {
+  private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+
+  fun saveOpened(path: String, instance: String) {
+    preferences.edit().putString(OPENED, path).putString(OPENED_INSTANCE, instance).commit()
+  }
+
+  fun takeOpenedNotification(): Bundle? {
+    val path = preferences.getString(OPENED, null) ?: return null
+    val instance = preferences.getString(OPENED_INSTANCE, null)
+    preferences.edit().remove(OPENED).remove(OPENED_INSTANCE).apply()
+    return instance?.let { bundleOf("path" to path, "instance" to it) }
+  }
+
+  fun allow(instance: String, allowed: Boolean) {
+    preferences.edit().putBoolean(ALLOWED + instance, allowed).apply()
+  }
+
+  fun allowed(instance: String): Boolean = preferences.getBoolean(ALLOWED + instance, false)
+
+  private fun key(field: String, instance: String): String = "$instance.$field"
+
+  fun subscription(instance: String): Bundle? {
+    val endpoint = preferences.getString(key(ENDPOINT, instance), null) ?: return null
+    return bundleOf(
+      ENDPOINT to endpoint,
+      P256DH to preferences.getString(key(P256DH, instance), null),
+      AUTH to preferences.getString(key(AUTH, instance), null),
+      "instance" to instance,
+    )
+  }
+
+  fun save(endpoint: PushEndpoint, instance: String) {
+    preferences.edit()
+      .putString(key(ENDPOINT, instance), endpoint.url)
+      .putString(key(P256DH, instance), endpoint.pubKeySet?.pubKey)
+      .putString(key(AUTH, instance), endpoint.pubKeySet?.auth)
+      .apply()
+  }
+
+  fun clear(instance: String) {
+    preferences.edit().remove(key(ENDPOINT, instance)).remove(key(P256DH, instance)).remove(key(AUTH, instance)).apply()
+  }
+
+  fun unregistered(instance: String) {
+    clear(instance)
+    val pending = preferences.getStringSet(UNREGISTERED, emptySet()).orEmpty() + instance
+    preferences.edit().putStringSet(UNREGISTERED, pending).apply()
+  }
+
+  fun takeUnregistered(): List<String> {
+    val pending = preferences.getStringSet(UNREGISTERED, emptySet()).orEmpty().toList()
+    preferences.edit().remove(UNREGISTERED).apply()
+    return pending
+  }
+}
+
+class PushReceiver : PushService() {
+  override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
+    val store = PushStore(this)
+    if (!store.allowed(instance)) return
+    store.save(endpoint, instance)
+    PushEvents.emit("registered", store.subscription(instance) ?: Bundle())
+  }
+
+  override fun onRegistrationFailed(reason: FailedReason, instance: String) {
+    PushEvents.emit("failed", bundleOf("reason" to reason.name, "instance" to instance))
+  }
+
+  override fun onUnregistered(instance: String) {
+    PushStore(this).unregistered(instance)
+    PushEvents.emit("unregistered", bundleOf("instance" to instance))
+  }
+
+  override fun onMessage(message: PushMessage, instance: String) {
+    if (!PushStore(this).allowed(instance)) return
+    if (!message.decrypted) {
+      Log.w(TAG, "dropped a push the connector could not decrypt")
+      return
+    }
+    runCatching { PushNotifications.notify(this, JSONObject(String(message.content)), instance) }.onFailure { Log.e(TAG, "could not show a push", it) }
+  }
+}
+
+internal object PushNotifications {
+  fun test(context: Context, instance: String) {
+    notify(context, JSONObject().put("id", TEST_ID).put("title", TEST_TITLE).put("body", TEST_BODY).put("url", "/settings"), instance)
+  }
+
+  fun cancel(context: Context, instance: String) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.forEach { manager.cancel(it.tag, it.id) }
+  }
+
+  fun notify(context: Context, payload: JSONObject, instance: String) {
+    if (Build.VERSION.SDK_INT >= NOTIFICATION_PERMISSION_API && ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+      Log.w(TAG, "notifications are not allowed")
+      return
+    }
+    val manager = NotificationManagerCompat.from(context)
+    manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH))
+    val title = payload.optString("title")
+    val body = payload.optString("body")
+    val tag = "$instance:${payload.optString("id")}"
+    val path = payload.optString("url")
+    val notification = NotificationCompat.Builder(context, CHANNEL)
+      .setSmallIcon(android.R.drawable.sym_action_chat)
+      .setContentTitle(title)
+      .setContentText(body)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+      .setContentIntent(openIntent(context, path, instance))
+      .setAutoCancel(true)
+      .build()
+    manager.notify(tag, NOTIFICATION_ID, notification)
+  }
+
+  private fun openIntent(context: Context, path: String, instance: String): PendingIntent {
+    val intent = Intent(context, PushOpenActivity::class.java)
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      .setData(Uri.Builder().scheme("caudra-push").authority(instance).appendPath(path).build())
+      .putExtra(EXTRA_PATH, path)
+      .putExtra(EXTRA_INSTANCE, instance)
+    return PendingIntent.getActivity(context, NOTIFICATION_ID, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+  }
+}

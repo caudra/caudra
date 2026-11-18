@@ -20,6 +20,7 @@ import {
   UNSAVED_SIGN_OUTS,
   formatTime,
   lastUsed,
+  pushText,
 } from "@/devices/devices-panel"
 import { LINK_EXPIRED, LINK_SECRET, PairDeviceDialog } from "@/devices/pair-device-dialog"
 import { EVENTS_PATH } from "@/events/stream"
@@ -35,8 +36,9 @@ const THIS: Device = {
   expires_at: "2026-11-24T10:00:00Z",
   current: true,
   unsaved_sign_out: null,
+  push: null,
 }
-const PHONE: Device = { ...THIS, id: "phone", label: "Safari on iPhone", current: false }
+const PHONE: Device = { ...THIS, id: "phone", label: "Caudra app on Android", current: false, push: "ntfy.sh" }
 const REFUSED = "Only the command line may do this"
 const UNTIL_RESTART = "Signed out until the server restarts: Caudra couldn't save this."
 const LIST_REMOVED = "Signed out, but the server could not save that."
@@ -45,6 +47,7 @@ const THIS_DEVICE = '[data-testid="this-device"]'
 const DEVICES_ERROR = '[data-testid="devices-error"]'
 const DEVICES_WARNING = '[data-testid="devices-warning"]'
 const DEVICE_EXPIRES = '[data-testid="device-expires"]'
+const DEVICE_PUSH = '[data-testid="device-push"]'
 const UNSAVED_SIGN_OUT = '[data-testid="unsaved-sign-out"]'
 const RETRY = '[data-testid="retry-sign-out"]'
 const SIGN_OUT = '[data-testid="sign-out-device"]'
@@ -212,6 +215,7 @@ test("the list marks this browser and only this one", async () => {
   expect(rows.map((row) => row.querySelector(THIS_DEVICE) !== null)).toEqual([true, false])
   expect(container.textContent).toContain(PHONE.label)
   expect(rows[0].querySelector(DEVICE_EXPIRES)?.textContent).toBe(`Expires ${formatTime(THIS.expires_at)}`)
+  expect(rows.map((row) => row.querySelector(DEVICE_PUSH)?.textContent ?? null)).toEqual([null, pushText(PHONE.push!)])
 })
 
 test("an empty list says no browser is signed in", async () => {

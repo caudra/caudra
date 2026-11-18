@@ -1,31 +1,13 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useState } from "react"
 import { InfoIcon } from "lucide-react"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
 import { useNear } from "@/chat/near"
-import { promptMessageId } from "@/chat/timeline"
-import { ABOUT_CHANGES, changeTotals, unreportedEditsExplanation } from "@/changes/tree"
+import { ABOUT_CHANGES, changedFilesLabel, changeTotals, unreportedEditsExplanation } from "@/changes/tree"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { sessionFeatures, useApp } from "@/store"
 
 const TurnFiles = lazy(() => import("@/changes/turn-files"))
-
-export function changedFilesLabel(count: number, additions: number, deletions: number): string {
-  return `${count} ${count === 1 ? "file" : "files"} changed (+${additions} −${deletions})`
-}
-
-/** Reads again what the turn the prompt `promptKey` started changed, once it ends. */
-export function useTurnEndRefresh(sessionId: string, promptKey: string | null, running: boolean) {
-  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(CHANGES_FEATURE))
-  const refreshTurnChanges = useApp((state) => state.refreshTurnChanges)
-  const ran = useRef(running)
-  const messageId = promptKey === null ? null : promptMessageId(promptKey)
-  useEffect(() => {
-    if (supported && messageId && ran.current && !running)
-      void refreshTurnChanges(sessionId, messageId)
-    ran.current = running
-  }, [supported, running, sessionId, messageId, refreshTurnChanges])
-}
 
 /** What the turn its prompt `messageId` started changed, under its last row. */
 export function TurnChanges({ sessionId, messageId }: { sessionId: string; messageId: string }) {

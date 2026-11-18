@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import type { DiffQuery, FileDiff } from "@/workbench/schema"
 import { fallbackStructure, type DiffStructure } from "./model"
 

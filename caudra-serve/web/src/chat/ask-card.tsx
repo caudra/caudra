@@ -1,9 +1,8 @@
-import type { EnumOption, PermissionOptionKind } from "@agentclientprotocol/sdk"
+import type { EnumOption } from "@agentclientprotocol/sdk"
 import { useMemo, useState, type FormEvent, type ReactNode } from "react"
 
-import type { AskAnswer } from "@/acp/connection"
 import { AskFooter, type AskSeat } from "@/chat/ask-actions"
-import { DISMISS, DISMISS_HINT, SKIP, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
+import { DISMISS, DISMISS_HINT, SKIP, SUBMIT, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
 import { choiceKey } from "@/chat/attention"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
@@ -11,19 +10,15 @@ import { QuestionCard } from "@/chat/question-card"
 import { BoundedText } from "@/chat/show-more"
 import { Diff, ToolContent } from "@/chat/tool-content"
 import { commandOf } from "@/chat/tools/model"
-import type { Ask, RequestId } from "@/chat/types"
+import type { Ask } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { rejects, shownOptions, UNTITLED_ASK, type Answer, type PermissionAsk } from "@/headless/asks"
 
-type PermissionAsk = Extract<Ask, { kind: "permission" }>
 type FormAsk = Extract<Ask, { kind: "form" }>
-export type Answer = (requestId: RequestId, answer: AskAnswer) => void
 
-const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
-const SUBMIT = "Answer"
 const INPUT_LABEL = "Input"
-const UNTITLED_ASK = "Allow this tool call?"
 
 /** The file a file tool would write and what it would put there, from its
  * input: an edit's replaced and replacing text, or a whole new file. */
@@ -62,7 +57,7 @@ function RawInput({ input, open }: { input: unknown; open: boolean }) {
  * can only be rejected or dismissed. */
 export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: Answer }) {
   const { toolCall } = ask
-  const options = ask.replaced ? ask.options.filter((option) => REJECTS.has(option.kind)) : ask.options
+  const options = shownOptions(ask)
   const command = commandOf(toolCall.rawInput)
   const diff = inputDiff(toolCall.rawInput)
   return (
@@ -86,7 +81,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
           <Button
             key={option.optionId}
             size="sm"
-            variant={REJECTS.has(option.kind) ? "outline" : "default"}
+            variant={rejects(option.kind) ? "outline" : "default"}
             data-kind={option.kind}
             {...choiceKey(index)}
             onClick={() => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })}

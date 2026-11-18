@@ -1,6 +1,22 @@
 import { useLayoutEffect, useRef } from "react"
 
-import { pageClock } from "@/chat/clock"
+import { createClock, type Clock as ClockApi } from "@/chat/clock"
+
+let shared: ClockApi | null = null
+
+/** The page's one clock. */
+function pageClock(): ClockApi {
+  shared ??= createClock({
+    now: () => Date.now(),
+    every: (tick, ms) => {
+      const timer = setInterval(tick, ms)
+      return () => clearInterval(timer)
+    },
+    hidden: () => document.hidden,
+    onVisibility: (changed) => document.addEventListener("visibilitychange", changed),
+  })
+  return shared
+}
 
 /** How long it is since `since`, kept current by the page's clock without rendering again. */
 export function Clock({ since, className }: { since: number; className?: string }) {

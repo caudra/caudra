@@ -6,7 +6,7 @@ import type { DiffViewProps } from "@/diff/view"
 import { undoToast } from "@/lib/toast"
 import type { workbenchClient } from "./client"
 import type { ActionDialog } from "./dialogs"
-import { errorMessage } from "./model"
+import { errorMessage } from "@/lib/error-message"
 import type { HunkAction, HunkRequest } from "./schema"
 
 export const UNSAVED_HUNK = "Save or undo your edits to this file before you stage, unstage, or revert a hunk of it."

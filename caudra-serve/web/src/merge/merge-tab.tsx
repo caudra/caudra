@@ -8,7 +8,7 @@ import { useApp } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
 import type { HostedWorkbench } from "@/workbench/editors"
 import { HostedTab } from "@/workbench/hosted-tab"
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import type { FileConflict, ResolveRequest } from "@/workbench/schema"
 import { MergeEditor } from "./editor"
 

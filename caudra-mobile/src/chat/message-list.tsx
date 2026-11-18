@@ -1,0 +1,51 @@
+import { LegendList } from "@legendapp/list/react-native"
+import { View } from "react-native"
+
+import { ConversationRunning } from "@/chat/streaming"
+import type { TimelineRow } from "@/chat/timeline"
+import { TranscriptContext, useRows, useSessionTranscript } from "@/chat/transcript"
+import { TimelineItem } from "~/chat/rows"
+
+const ESTIMATED_ROW_PX = 64
+const LIST_STYLE = { flex: 1 }
+const CONTENT_STYLE = { paddingVertical: 12 }
+
+const rowKey = (row: TimelineRow) => row.key
+const rowSize = (row: TimelineRow) => row.size
+
+function renderRow({ item }: { item: TimelineRow }) {
+  return (
+    <View className="px-4 py-1.5">
+      <TimelineItem row={item} />
+    </View>
+  )
+}
+
+/** The conversation of `sessionId`, which stays at its end while it grows
+ * unless the reader scrolled away from it. */
+export function MessageList({ sessionId, running }: { sessionId: string; running: boolean }) {
+  const transcript = useSessionTranscript(sessionId)
+  const rows = useRows(transcript)
+  return (
+    <TranscriptContext value={transcript}>
+      <ConversationRunning value={running}>
+        <LegendList
+          testID="message-list"
+          data={rows}
+          keyExtractor={rowKey}
+          getItemType={rowSize}
+          renderItem={renderRow}
+          recycleItems={false}
+          estimatedItemSize={ESTIMATED_ROW_PX}
+          initialScrollAtEnd
+          alignItemsAtEnd
+          maintainScrollAtEnd
+          maintainVisibleContentPosition
+          keyboardShouldPersistTaps="handled"
+          style={LIST_STYLE}
+          contentContainerStyle={CONTENT_STYLE}
+        />
+      </ConversationRunning>
+    </TranscriptContext>
+  )
+}

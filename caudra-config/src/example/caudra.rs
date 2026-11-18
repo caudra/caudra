@@ -8,6 +8,7 @@ use crate::files::{self, CONFIG_FILES};
 use crate::images::{IMAGES_TABLE, ImagesConfig};
 use crate::link::LINK_TABLE;
 use crate::models::ModelsConfig;
+use crate::push::{PUSH_TABLE, PushConfig};
 use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
 use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
@@ -80,6 +81,9 @@ const LINK_ABOUT: &str = "What a hub this process links to may do here: `caudra 
 const CONNECT_ABOUT: &str = "Whether `caudra serve` keeps a tunnel to a relay open, so browsers \
      and linked nodes reach it from anywhere. It needs `connect = true` under [experimental]. Only \
      the global caudra.toml may hold this table, and `caudra connect` writes `enabled` there.";
+const PUSH_ABOUT: &str = "Where `caudra serve` may send push notifications to the mobile apps. \
+     It needs `push = true` under [experimental]. Only the global caudra.toml may hold this \
+     table, and a change applies when the server starts.";
 const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
      always local. The web editor uses them unless `web` is off. Agents get them only when \
      `edit_feedback` or `tool` asks.";
@@ -197,6 +201,7 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed("serve".into()), ServeConfig::FIELDS).about(SERVE_ABOUT),
         Table::of(Header::Fixed(LINK_TABLE.into()), LinkConfig::FIELDS).about(LINK_ABOUT),
         Table::of(Header::Fixed(CONNECT_TABLE.into()), ConnectConfig::FIELDS).about(CONNECT_ABOUT),
+        Table::of(Header::Fixed(PUSH_TABLE.into()), PushConfig::FIELDS).about(PUSH_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),

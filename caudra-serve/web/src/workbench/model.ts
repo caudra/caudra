@@ -1,4 +1,5 @@
 import type { DiffTarget } from "@/center/model"
+import { errorMessage } from "@/lib/error-message"
 import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
@@ -141,8 +142,4 @@ export function savedDocument(document: Document, contents: string, hash: string
 export function saveFailure(document: Document, error: unknown): Document {
   const conflict = error instanceof Error && "status" in error && error.status === 412
   return { ...document, saving: false, issue: conflict ? "conflict" : document.issue, error: conflict ? null : errorMessage(error) }
-}
-
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
