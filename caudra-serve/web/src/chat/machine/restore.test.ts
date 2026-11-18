@@ -215,7 +215,7 @@ test.each([
   expect(transcript(final)).toEqual([...SHOWN, ["user", LIVE]])
 })
 
-test("a session takes no prompt, stop, or option change until its load shows, then takes one prompt", () => {
+test("a session takes no stop or option change until its load shows, and a prompt sent meanwhile goes out once it does", () => {
   const load = { restoration: 0 }
   const final = chatStory(
     given(),
@@ -231,14 +231,13 @@ test("a session takes no prompt, stop, or option change until its load shows, th
     ...replays(),
     answered(load),
     effects.ignore(...LOAD_SIDE_EFFECTS),
-    sent(FIRST),
     effects.expectExact([expect.objectContaining({ type: "Send", sessionId: SESSION, content: content(FIRST) })])
   )
 
   expect(transcript(final)).toEqual([...SHOWN, ["user", FIRST]])
 })
 
-test("a session a reconnect loads again takes no prompt, though what came before it has not painted yet", () => {
+test("a session a reconnect loads again sends no prompt yet, though what came before it has not painted yet", () => {
   chatStory(
     given(),
     ...selfReady(),

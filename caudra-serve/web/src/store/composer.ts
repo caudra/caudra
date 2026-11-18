@@ -2,6 +2,7 @@ import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 import { z } from "zod"
 
+import { outboxRefusal } from "@/chat/outbox"
 import type { ModelCatalog } from "@/composer/catalog"
 import { COMPACT_FEATURE, COMPACT_PROMPT, QUEUE_LANES_FEATURE } from "@/acp/controls"
 import {
@@ -29,6 +30,7 @@ import type { Notifier } from "@/lib/notifier"
 import type { AppState } from "@/store"
 import { sessionFeatures } from "@/store/chat"
 import { controlsOf } from "@/store/controls"
+import { sendsLater } from "@/store/nodes"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const COMPOSER_STORAGE = "caudra-composer-drafts-v1"
@@ -99,6 +101,11 @@ export interface ComposerState {
   /** Sends `draft`, or while a prompt sent now waits, queues it next, guides
    * the run with it, or replaces the run with it, as `delivery` says. */
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
+}
+
+/** Why `draft` cannot go to `sessionId`, or null when it can: too large, or too much already waits for the connection. */
+export function sendRefusal(state: AppState, sessionId: string, draft: Draft): string | null {
+  return draftRefusal(draft) ?? (sendsLater(state, sessionId) ? outboxRefusal(state.outbox, promptBlocks(draft)) : null)
 }
 
 export function returnedOf(state: Pick<ComposerState, "returnedGuidance">, sessionId: string, taskId: string): ReturnedGuidance[] | undefined {
@@ -257,15 +264,15 @@ export function createComposerSlice(
       submitDraft: (sessionId, draft, delivery) => {
         const state = get()
         const session = state.sessions[sessionId]
+        const later = sendsLater(state, sessionId)
         if (
           !session ||
-          session.readiness !== "ready" ||
-          state.chatConnection !== "open" ||
+          (!later && (session.readiness !== "ready" || state.chatConnection !== "open")) ||
           !hasPrompt(draft) ||
-          draftRefusal(draft)
+          sendRefusal(state, sessionId, draft)
         )
           return false
-        if (promptDefers(session.turn !== null, controlsOf(state, sessionId).queue) && delivery !== "steer") {
+        if (!later && promptDefers(session.turn !== null, controlsOf(state, sessionId).queue) && delivery !== "steer") {
           const compact = draft.text.trim().split(/\s/)[0] === COMPACT_PROMPT
           const features = sessionFeatures(state, sessionId)
           if (compact && !(features.includes(COMPACT_FEATURE) && features.includes(QUEUE_LANES_FEATURE))) return false

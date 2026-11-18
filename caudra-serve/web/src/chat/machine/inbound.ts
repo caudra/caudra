@@ -5,6 +5,7 @@ import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
 import { changeNodeChat, deliverFrom, deliverSession, emit, live, sessionKey, type Ctx } from "@/chat/machine/ctx"
+import { turnTaken } from "@/chat/machine/outbox"
 import { promptEchoed } from "@/chat/machine/prompts"
 
 /** The shown session a child session belongs to, and the child, or null for a session of its own. */
@@ -69,6 +70,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       deliverFrom(ctx, msg.key, msg.report.sessionId, { type: "subagent", report: msg.report })
       return true
     case "TurnStarted":
+      if (msg.promptId !== null) turnTaken(ctx, msg.promptId)
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "turn-started", promptId: msg.promptId })
       return true
     case "TurnEnded":

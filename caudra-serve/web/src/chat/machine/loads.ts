@@ -2,7 +2,7 @@ import { interrupted, interruptionOpen, modeInForce, omittedCount, workingDirect
 import type { ChatPlacement } from "@/center/model"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession } from "@/chat/reducer"
-import type { ChatEvent, Holder } from "@/chat/types"
+import type { ChatEvent, ChatSession, Holder } from "@/chat/types"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
 import type { Failure, ListedEntry, Msg, OpenTarget } from "@/chat/machine/messages"
@@ -25,6 +25,7 @@ import {
   type Ctx,
 } from "@/chat/machine/ctx"
 import { kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
+import { dropOutbox } from "@/chat/machine/outbox"
 import { routable } from "@/chat/machine/sockets"
 import { LIST_FEATURE } from "@/orchestration/model"
 
@@ -429,6 +430,7 @@ function removeSession(ctx: Ctx, sessionId: string) {
   ctx.m.sessions = without(ctx.m.sessions, sessionId)
   ctx.m.openChildren = without(ctx.m.openChildren, sessionId)
   ctx.m.askDrafts = without(ctx.m.askDrafts, sessionId)
+  dropOutbox(ctx, sessionId)
   if (ctx.m.activeSessionId === sessionId) ctx.m.activeSessionId = null
 }
 
@@ -470,6 +472,13 @@ function resumed(ctx: Ctx, sessionId: string | null, node: NodeId | undefined) {
   if (sessionId !== null) emit(ctx, { type: "ShowSession", sessionId, placement: "follow" })
 }
 
+/** Shows a session as the app saved it, then loads it, which replaces what it shows. */
+function openSaved(ctx: Ctx, saved: ChatSession) {
+  if (ctx.m.sessions[saved.id] !== undefined) return
+  ctx.m.sessions = { ...ctx.m.sessions, [saved.id]: { ...saved, readiness: "loading" } }
+  restore(ctx, sessionTarget(ctx.m, saved.id), saved.id, true)
+}
+
 export function handleLoad(ctx: Ctx, msg: Msg): boolean {
   const restoration = "restoration" in msg ? ctx.m.restorations[msg.restoration] : undefined
   switch (msg.type) {
@@ -481,6 +490,9 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       return true
     case "Resumed":
       resumed(ctx, msg.sessionId, msg.node)
+      return true
+    case "OpenedSaved":
+      openSaved(ctx, msg.session)
       return true
     case "ClickedReopen": {
       const session = ctx.m.sessions[msg.sessionId]

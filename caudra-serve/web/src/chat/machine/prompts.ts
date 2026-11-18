@@ -6,7 +6,9 @@ import { defined } from "@/chat/draft"
 import { emptySession, withoutPrompt } from "@/chat/reducer"
 import { PROMPT_KEY } from "@/chat/turns"
 import type { Draft } from "@/composer/draft"
+import { promptDefers } from "@/composer/lanes"
 import { selectTarget } from "@/nodes/routing"
+import type { OutboxEntry } from "@/chat/outbox"
 import type { Msg } from "@/chat/machine/messages"
 import type { HeldPrompt, Outgoing } from "@/chat/machine/model"
 import {
@@ -24,6 +26,7 @@ import {
   type Ctx,
 } from "@/chat/machine/ctx"
 import { kick } from "@/chat/machine/links"
+import { settleOutbox, turnTaken } from "@/chat/machine/outbox"
 import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
 
 /** The socket to a session that takes prompts, or null while it takes none. */
@@ -126,19 +129,56 @@ function newSessionRetry(ctx: Ctx, request: string) {
 
 /** Prompts a session, or steers its running turn. A steer waits in the
  * queue's steer lane until a turn takes it in, and the server's echo shows
- * it then. */
+ * it then. A prompt goes through the outbox, which sends it now where the
+ * session takes it, and keeps it until the server takes it. */
 function sentPrompt(ctx: Ctx, msg: Extract<Msg, { type: "SentPrompt" }>) {
   const session = ctx.m.sessions[msg.sessionId]
+  if (session === undefined) return
+  const draft = msg.draft ?? { text: msg.text, attachments: [] }
   const over = readyOver(ctx, msg.sessionId)
-  if (session === undefined || over === null) return
-  const steer = session.turn !== null
-  ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
-  hold(ctx, msg.sessionId, msg.promptId, { messageId: msg.messageId, prompt: { content: msg.content, steer, draft: msg.draft ?? { text: msg.text, attachments: [] } } })
-  if (!steer) {
-    enqueue(ctx, msg.sessionId, { type: "prompt-sent", promptId: msg.promptId, messageId: msg.messageId, text: msg.text, content: msg.content })
-    flush(ctx)
+  if (over !== null && session.turn !== null) {
+    ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
+    hold(ctx, msg.sessionId, msg.promptId, { messageId: msg.messageId, prompt: { content: msg.content, steer: true, draft } })
+    emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content: msg.content, steer: true })
+    return
   }
-  emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content: msg.content, steer })
+  const entry: OutboxEntry = { sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, text: msg.text, content: msg.content, draft, createdAt: ctx.now ?? 0, sentOn: null }
+  const first = !ctx.m.outbox.some((held) => held.sessionId === msg.sessionId)
+  ctx.m.outbox = [...ctx.m.outbox, entry]
+  if (over !== null && first) sendHeld(ctx, entry, over)
+}
+
+/** Sends a prompt the outbox holds, as the session's next prompt. */
+function sendHeld(ctx: Ctx, entry: OutboxEntry, over: { key: string; channel: number }) {
+  const { sessionId, promptId, messageId, text, content, draft } = entry
+  ctx.m.outbox = ctx.m.outbox.map((held) => (held === entry ? { ...held, sentOn: over.channel } : held))
+  ctx.m.sent = { ...ctx.m.sent, [messageId]: true }
+  hold(ctx, sessionId, promptId, { messageId, prompt: { content, steer: false, draft } })
+  enqueue(ctx, sessionId, { type: "prompt-sent", promptId, messageId, text, content })
+  flush(ctx)
+  emit(ctx, { type: "Send", ...over, sessionId, promptId, messageId, content, steer: false })
+}
+
+/** Sends each session's oldest held prompt, once the session takes prompts,
+ * runs nothing, and none of its prompts is out unanswered. */
+export function drainOutbox(ctx: Ctx) {
+  const seen = new Set<string>()
+  for (const entry of ctx.m.outbox) {
+    if (seen.has(entry.sessionId)) continue
+    seen.add(entry.sessionId)
+    const session = ctx.m.sessions[entry.sessionId]
+    const over = entry.sentOn === null && session !== undefined ? readyOver(ctx, entry.sessionId) : null
+    if (over === null || promptDefers(session!.turn !== null, ctx.world.sessionControls[entry.sessionId]?.queue ?? null)) continue
+    sendHeld(ctx, entry, over)
+  }
+}
+
+/** A held prompt the person takes back before it goes out: Edit puts its draft back in the composer. */
+function takeBack(ctx: Ctx, messageId: string, edit: boolean) {
+  const entry = ctx.m.outbox.find((held) => held.messageId === messageId && held.sentOn === null)
+  if (entry === undefined) return
+  settleOutbox(ctx, (held) => held === entry)
+  if (edit) emit(ctx, { type: "ReturnDraft", sessionId: entry.sessionId, draft: entry.draft })
 }
 
 /** Keeps what `promptId` sent, where its session may refuse it for a Plan choice. */
@@ -203,6 +243,7 @@ function chosePlan(ctx: Ctx, msg: Extract<Msg, { type: "ChosePlan" }>) {
 
 /** Lets go of a prompt held for a refusal once its echo shows the server took it. */
 export function promptEchoed(ctx: Ctx, sessionId: string, messageId: string) {
+  settleOutbox(ctx, (entry) => entry.sessionId === sessionId && entry.messageId === messageId)
   const promptId = Object.keys(ctx.m.outgoing).find((id) => ctx.m.outgoing[id]!.sessionId === sessionId && ctx.m.outgoing[id]!.messageId === messageId)
   if (promptId !== undefined) ctx.m.outgoing = without(ctx.m.outgoing, promptId)
 }
@@ -235,14 +276,22 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
     case "ChosePlan":
       chosePlan(ctx, msg)
       return true
+    case "EditedHeld":
+      takeBack(ctx, msg.messageId, true)
+      return true
+    case "CancelledHeld":
+      takeBack(ctx, msg.messageId, false)
+      return true
     case "KeptEditing":
       answered(ctx, msg.sessionId)
       return true
     case "PromptAnswered":
       ctx.m.outgoing = without(ctx.m.outgoing, msg.promptId)
+      turnTaken(ctx, msg.promptId)
       if (!msg.steer && !msg.queued) enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: msg.stopReason, error: null })
       return true
     case "PromptFailed": {
+      if (live(ctx.m, msg.key, msg.channel)) settleOutbox(ctx, (entry) => entry.promptId === msg.promptId && entry.sentOn === msg.channel)
       const held = ctx.m.outgoing[msg.promptId]
       ctx.m.outgoing = without(ctx.m.outgoing, msg.promptId)
       if (held !== undefined && msg.error.kind === STOP_FAILED_KIND) {

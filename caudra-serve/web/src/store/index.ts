@@ -3,6 +3,7 @@ import { useStore } from "zustand"
 import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
+import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
 import { fetchAccounts, refreshAccounts, type Accounts } from "@/accounts/api"
 import { BUNDLE_VERSION } from "@/lib/version"
@@ -21,6 +22,7 @@ import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
+import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
@@ -42,6 +44,7 @@ export * from "@/store/controls"
 export * from "@/store/devices"
 export * from "@/store/docs"
 export * from "@/store/nodes"
+export * from "@/store/offline"
 export * from "@/store/projects"
 export * from "@/store/sessions"
 export * from "@/store/shell"
@@ -71,7 +74,8 @@ export type AppState = ShellState &
   IntegrationsState &
   IntelState &
   DocsState &
-  NodesState & {
+  NodesState &
+  OfflineState & {
     accountsClient: { list: () => Promise<Accounts>; refresh: () => Promise<void> }
   }
 export type AppStore = StoreApi<AppState>
@@ -84,6 +88,8 @@ export type StoreDeps = ChatDeps &
     /** How the store tells the user something; nothing when absent. */
     notify?: Notifier
     beforeSignOut?: () => Promise<void>
+    /** Where the app keeps a copy of the server to show offline; none when absent. */
+    snapshotCache?: StoredText
   }
 
 /** The browser's location, which a store off the web is given instead. The
@@ -123,6 +129,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
+    ...createOfflineSlice(deps.snapshotCache)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
     for (const id of Object.keys(state.reviewNotes)) {

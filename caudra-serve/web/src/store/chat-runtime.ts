@@ -16,6 +16,7 @@ import { keyOf, sessionKey } from "@/chat/machine/ctx"
 import type { Effect } from "@/chat/machine/effects"
 import type { Failure, Msg } from "@/chat/machine/messages"
 import { changedView, initialModel, viewOf, type ChatModel, type World } from "@/chat/machine/model"
+import { outboxText, type OutboxEntry, type StoredText } from "@/chat/outbox"
 import { update } from "@/chat/machine/update"
 import { scopedRequestId } from "@/chat/machine/asks"
 import type { InstanceTarget } from "@/nodes/routing"
@@ -51,6 +52,8 @@ export interface ChatDeps {
   held?: (sessionId: string, count: number) => void
   /** A development build, which always keeps the action log. */
   dev?: boolean
+  /** Where held prompts outlive the app; they live in memory alone without it. */
+  outbox?: StoredText
 }
 
 /** The reason a server error carries beside its bare JSON-RPC message, as
@@ -157,10 +160,21 @@ export function createChatRuntime(
     const now = Date.now()
     const next = update(before, msg, worldOf(get()), now)
     model = next.model
+    if (next.model.outbox !== before.outbox) saveOutbox(before.outbox, next.model.outbox)
     log?.record(msg, next.effects, now)
     const changed = changedView(before, next.model)
     if (changed !== null) (set as (partial: Partial<AppState>, replace: false, action: string) => void)(changed, false, msg.type)
     for (const effect of next.effects) run(effect)
+  }
+
+  /** Writes the outbox before the page shows the change, when what it keeps changed. */
+  function saveOutbox(before: readonly OutboxEntry[], after: readonly OutboxEntry[]) {
+    if (deps.outbox === undefined || (before.length === after.length && before.every((entry, index) => entry.messageId === after[index]!.messageId))) return
+    try {
+      deps.outbox.write(outboxText(after))
+    } catch (error) {
+      console.warn("Caudra could not save the prompts waiting to be sent", error)
+    }
   }
 
   function dispatch(msg: Msg) {

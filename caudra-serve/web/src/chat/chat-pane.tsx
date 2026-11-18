@@ -5,6 +5,7 @@ import { TurnChanges } from "@/changes/turn-changes"
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
 import { Composer } from "@/composer/composer"
+import { HeldPrompts } from "@/composer/held-prompts"
 import { turnAnnouncement } from "@/chat/announce"
 import { AttentionSeat } from "@/chat/attention-seat"
 import { PlanReady } from "@/chat/plan-ready"
@@ -242,6 +243,7 @@ function Session({ session }: { session: ChatSession }) {
                 </p>
               )}
               {!seatInChild && seat}
+              <HeldPrompts sessionId={session.id} />
             </div>
             <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
             <Composer session={session} ready={ready} />

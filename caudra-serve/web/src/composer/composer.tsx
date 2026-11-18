@@ -75,7 +75,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
-import { controlsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
+import { controlsOf, recall, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
 
 import "@/composer/composer.css"
@@ -139,6 +139,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const saveQueueEdit = useApp((state) => state.saveQueueEdit)
   const cancelQueueEdit = useApp((state) => state.cancelQueueEdit)
   const stop = useApp((state) => state.stop)
+  const later = useApp((state) => sendsLater(state, session.id))
+  const sendable = ready || later
   const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
   const mcpRead = useApp((state) => state.mcpRead)
   const updateAttachment = useApp((state) => state.updateAttachment)
@@ -314,18 +316,18 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   function submit(action: SendAction = "next") {
-    if (!ready || reading > 0) return
+    if (!sendable || reading > 0) return
     if (queueEdit && !editGone) {
-      void save()
+      if (ready) void save()
       return
     }
-    if (draft.text.trim() === QUEUE_COMMAND) {
+    if (ready && draft.text.trim() === QUEUE_COMMAND) {
       if (tray.current?.focus()) setDraft(session.id, { ...draft, text: "" })
       else toast(NOTHING_QUEUED)
       return
     }
     if (action === "replace" && !lanes && defers) return
-    const aside = btw ? BTW_PROMPT.exec(draft.text.trim()) : null
+    const aside = ready && btw ? BTW_PROMPT.exec(draft.text.trim()) : null
     if (aside) {
       setDraft(session.id, { ...draft, text: "" })
       setCursor(0)
@@ -333,7 +335,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       if (aside[1]?.trim()) void askBtw(session.id, aside[1].trim())
       return
     }
-    const refusal = draftRefusal(draft)
+    const refusal = sendRefusal(store.getState(), session.id, draft)
     if (refusal) {
       toast.error(refusal)
       return
@@ -614,7 +616,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             <SendButton
               defers={defers && locked === null}
               replace={lanes}
-              disabled={!ready || !hasPrompt(draft) || reading > 0}
+              disabled={!sendable || !hasPrompt(draft) || reading > 0}
               send={submit}
             />
           )}

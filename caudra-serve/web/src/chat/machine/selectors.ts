@@ -26,6 +26,13 @@ export function chatOpenFor(state: Chats & Sessions, sessionId: string): boolean
   return chatConnectionOf(state, node, instance) === "open"
 }
 
+/** Whether `sessionId` takes prompts once its chat connects: it shows, or
+ * loads, while its chat socket is not open. */
+export function waitsForChat(state: Chats & Sessions, sessionId: string): boolean {
+  const readiness = state.sessions[sessionId]?.readiness
+  return (readiness === "loading" || readiness === "ready") && !chatOpenFor(state, sessionId)
+}
+
 /** What the node's ACP host says it supports. */
 export function featuresOf(state: Features, node: NodeId, instance?: string): string[] {
   return node === SELF_NODE ? state.serverFeatures : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).features

@@ -39,6 +39,8 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { shownList } from "@/test/plain-list"
 import { LONE_SEAT, seated } from "@/test/seat"
 import { sourceOf } from "@/test/transcript"
+import { WAITS_FOR_CONNECTION } from "@/chat/outbox"
+import { EDIT_HELD } from "@/headless/held-prompts"
 
 const SHOW_MORE = '[data-testid="show-more"]'
 const REPLIES = [1, 2]
@@ -397,6 +399,29 @@ describe("a session's composer", () => {
 
     expect(send.mock.calls).toEqual([[SESSION, DRAFT, { text: DRAFT, attachments: [] }]])
     expect(prompt(container)).toBe("")
+  })
+
+  test("holds a prompt sent while the chat reconnects, and Edit puts it back in the composer", () => {
+    const store = sessionStore("ready", () => true)
+    const { send } = store.getInitialState()
+    act(() => store.setState({ chatConnection: "reconnecting", send }))
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane sessionId={SESSION} />
+      </StoreContext.Provider>
+    )
+
+    type(container, DRAFT)
+    expect(sendDisabled(container)).toBe(false)
+    enter(container)
+
+    const held = container.querySelector('[data-testid="held-prompts"]')!
+    expect(held.textContent).toContain(DRAFT)
+    expect(held.textContent).toContain(WAITS_FOR_CONNECTION)
+    expect(prompt(container)).toBe("")
+    click([...held.querySelectorAll("button")].find((button) => button.textContent === EDIT_HELD))
+    expect(container.querySelector('[data-testid="held-prompts"]')).toBeNull()
+    expect(prompt(container)).toBe(DRAFT)
   })
 
   test.each([

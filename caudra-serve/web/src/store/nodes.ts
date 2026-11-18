@@ -6,7 +6,7 @@ import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "
 import { instanceKey, instancePolicy, NO_INSTANCE, sessionTarget } from "@/nodes/routing"
 import type { NodePresence } from "@/events/stream"
 import type { AppState } from "@/store"
-import { chatOpenFor, sessionNode } from "@/store/chat"
+import { chatOpenFor, sessionNode, waitsForChat } from "@/store/chat"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 /** The nodes the hub listed, or why it links none now. */
@@ -104,6 +104,17 @@ export function machineReachable(state: AppState, node: NodeId, sessionId: strin
  * machine reachable. */
 export function sessionWritable(state: AppState, sessionId: string): boolean {
   return chatOpenFor(state, sessionId) && machineReachable(state, sessionNode(state, sessionId), sessionId)
+}
+
+/** Whether a prompt to `sessionId` waits in the outbox for its chat to
+ * connect, rather than going out now: never while its machine is known to be
+ * away, revoked, or paused, where the draft stays in the composer instead. */
+export function sendsLater(state: AppState, sessionId: string): boolean {
+  if (!waitsForChat(state, sessionId)) return false
+  const node = sessionNode(state, sessionId)
+  if (node === SELF_NODE) return true
+  const reach = reachOf(state, node, sessionId)
+  return reach === "online" || reach === "reconnecting"
 }
 
 function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach {

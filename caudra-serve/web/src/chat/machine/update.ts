@@ -7,7 +7,7 @@ import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
 import { handleLink } from "@/chat/machine/links"
 import { handleLoad, openSession, shownPlacement } from "@/chat/machine/loads"
-import { handlePrompt } from "@/chat/machine/prompts"
+import { drainOutbox, handlePrompt } from "@/chat/machine/prompts"
 import { reconcileSockets } from "@/chat/machine/sockets"
 
 export interface Updated {
@@ -46,6 +46,7 @@ export function update(model: ChatModel, msg: Msg, world: World, now: number | n
   else if (msg.type === "WorldChanged") routeOwners(ctx)
   else handleLink(ctx, msg) || handleAsk(ctx, msg) || handleLoad(ctx, msg) || handlePrompt(ctx, msg) || handleInbound(ctx, msg)
   if (ctx.urgent) flush(ctx)
+  if (ctx.m.outbox.length > 0) drainOutbox(ctx)
   if (mayChangeSockets(model, ctx.m, msg)) reconcileSockets(ctx)
   if (model.queued === null && ctx.m.queued !== null) emit(ctx, { type: "ScheduleFlush" })
   return { model: ctx.m, effects: ctx.fx.length === 0 ? NO_EFFECTS : ctx.fx }

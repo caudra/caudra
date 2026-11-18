@@ -8,7 +8,7 @@ import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { AskDraft } from "@/chat/question"
-import type { Ask, ChildBackground, RequestId } from "@/chat/types"
+import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
@@ -49,6 +49,11 @@ export type Intent =
   | { type: "Resumed"; sessionId: string | null; node?: NodeId }
   | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string; placement: ChatPlacement }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
+  /** Edit on a prompt waiting to go out: it waits no more, and its draft goes back to the composer. */
+  | { type: "EditedHeld"; messageId: string }
+  | { type: "CancelledHeld"; messageId: string }
+  /** Shows a session as the app saved it, until its load replaces what it shows. */
+  | { type: "OpenedSaved"; session: ChatSession }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }
   | { type: "ChosePlan"; sessionId: string; choice: PlanChoice; promptId: string; messageId: string }
   | { type: "KeptEditing"; sessionId: string }

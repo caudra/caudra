@@ -20,6 +20,7 @@ import {
 } from "@/chat/machine/ctx"
 import { settle } from "@/chat/machine/asks"
 import { closeRestoration, loadAll } from "@/chat/machine/loads"
+import { requeueOutbox } from "@/chat/machine/outbox"
 import { failStart, sendStart } from "@/chat/machine/prompts"
 import { routable, wantedSockets } from "@/chat/machine/sockets"
 
@@ -80,6 +81,7 @@ function retry(ctx: Ctx, key: string) {
  * revisions from the start again. */
 function lost(ctx: Ctx, key: string, channel: number, code: number | null) {
   emit(ctx, { type: "AbortDirectories", key })
+  requeueOutbox(ctx, channel)
   const onLink = (sessionId: string) => sessionKey(ctx.m, sessionId) === key
   if (code === TOO_BIG_CLOSE) {
     for (const sessionId in ctx.m.held) {

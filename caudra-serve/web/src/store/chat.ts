@@ -21,10 +21,11 @@ import { draftFromBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
 import type { ChatTarget } from "@/chat/reveal"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
+import { readOutbox, type OutboxEntry } from "@/chat/outbox"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
 import { NOT_CONNECTED } from "@/chat/machine/links"
-import { chatOpenFor, sessionFeatures } from "@/chat/machine/selectors"
+import { chatOpenFor, sessionFeatures, waitsForChat } from "@/chat/machine/selectors"
 import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -54,6 +55,7 @@ export {
   modelsOf,
   sessionFeatures,
   sessionNode,
+  waitsForChat,
 } from "@/chat/machine/selectors"
 export { CLOSE_UNANSWERED, explained, type ChatDeps, type SessionRoute } from "@/store/chat-runtime"
 
@@ -127,8 +129,17 @@ export interface ChatState {
    * given, on `model` when given, and shows it as `placement` says, in a new
    * tab unless given. */
   newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<void>
-  /** Prompts the session, or steers its running turn. False when the
-   * session takes no prompt yet, so the text is not sent. */
+  /** Prompts kept until their server takes them, oldest first. */
+  outbox: readonly OutboxEntry[]
+  /** Takes a prompt waiting to go out back to its composer. */
+  editHeld: (messageId: string) => void
+  /** Drops a prompt waiting to go out. */
+  cancelHeld: (messageId: string) => void
+  /** Shows `session` as the app saved it while nothing shows it, then loads it. */
+  openSaved: (session: ChatSession) => void
+  /** Prompts the session, or steers its running turn; while its chat
+   * connects, the outbox holds the prompt. False when the session takes no
+   * prompt, so the text is not sent. */
   send: (sessionId: string, text: string, draft?: Draft) => boolean
   sendContent: (sessionId: string, text: string, content: ContentBlock[], draft?: Draft) => boolean
   /** Lists the models of `node`, the server's own unless given, which a
@@ -205,8 +216,23 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return sessionFeatures(get(), sessionId).includes(feature)
     }
 
+    function takes(sessionId: string): boolean {
+      return ready(sessionId) !== null || waitsForChat(get(), sessionId)
+    }
+
+    let held: OutboxEntry[] = []
+    try {
+      held = readOutbox(deps.outbox?.read() ?? null)
+    } catch (error) {
+      console.warn("Caudra could not read the prompts waiting to be sent", error)
+    }
+
     return {
       ...initialView(),
+      outbox: held,
+      editHeld: (messageId) => dispatch({ type: "EditedHeld", messageId }),
+      cancelHeld: (messageId) => dispatch({ type: "CancelledHeld", messageId }),
+      openSaved: (session) => dispatch({ type: "OpenedSaved", session }),
       queuePrompt: (sessionId, content, delivery = "queue", draft) => {
         if (ready(sessionId) === null) return false
         dispatch({ type: "QueuedPrompt", sessionId, messageId: messageId(), content, delivery, ...(draft === undefined ? {} : { draft }) })
@@ -348,12 +374,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
         runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
       send: (sessionId, text, draft) => {
-        if (ready(sessionId) === null) return false
+        if (!takes(sessionId)) return false
         dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }], ...(draft === undefined ? {} : { draft }) })
         return true
       },
       sendContent: (sessionId, text, content, draft) => {
-        if (ready(sessionId) === null || !chatOpenFor(get(), sessionId)) return false
+        if (!takes(sessionId) || (ready(sessionId) !== null && !chatOpenFor(get(), sessionId))) return false
         dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content, draft: draft ?? draftFromBlocks(content) })
         return true
       },
