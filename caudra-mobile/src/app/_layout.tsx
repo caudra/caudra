@@ -6,6 +6,7 @@ import { Stack } from "expo-router"
 import { KeyboardProvider } from "react-native-keyboard-controller"
 import { useCSSVariable } from "uniwind"
 
+import { IntentsInbox } from "~/intents/inbox"
 import { loadRegistry } from "~/servers/registry"
 import { ServersProvider } from "~/servers/provider"
 
@@ -31,6 +32,7 @@ function Servers() {
   return (
     <ServersProvider registry={use(registryLoad)}>
       <Stack screenOptions={useHeaderOptions()} />
+      <IntentsInbox />
     </ServersProvider>
   )
 }

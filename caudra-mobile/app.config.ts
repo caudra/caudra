@@ -44,6 +44,7 @@ export default (): ExpoConfig => {
       ["expo-image-picker", { microphonePermission: false, cameraPermission: "Allow Caudra to take a photo to attach to your message." }],
       ["expo-secure-store", { configureAndroidBackup: false }],
       "./plugins/with-push-backup",
+      "./plugins/with-share-intents",
       "./plugins/with-android-signing",
       ["./plugins/with-ios-push", { apsEnvironment: apnsEnvironment }],
       ["expo-build-properties", { android: { usesCleartextTraffic: true } }],

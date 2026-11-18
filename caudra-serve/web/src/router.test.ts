@@ -1,7 +1,9 @@
-import { expect, test } from "bun:test"
+import { expect, mock, test } from "bun:test"
 import { createMemoryHistory } from "@tanstack/react-router"
 
-import { appRouter, routedSession, routerSessionRoute } from "@/router"
+import { SELF_NODE } from "@/lib/node"
+import { appRouter, routedSession, routerSessionRoute, takePromptLink } from "@/router"
+import type { AppState, AppStore } from "@/store"
 
 const LEGACY_SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
 const SESSION = "ses_0vkjvr2phecyyz4a0pmkzqbyq8"
@@ -42,4 +44,33 @@ test.each([
 
   expect(routedSession(router)).toBe(SESSION)
   expect(history.length).toBe(entries)
+})
+
+function promptLinkRouter(path: string) {
+  const history = createMemoryHistory({ initialEntries: [path] })
+  const openCenterTab = mock<AppState["openCenterTab"]>(() => undefined)
+  const store = { getState: () => ({ openCenterTab }) } as unknown as AppStore
+  return { history, router: appRouter(history), openCenterTab, store }
+}
+
+test("a new session address opens a tab offering its prompt, then leaves for Home", async () => {
+  const { history, router, openCenterTab, store } = promptLinkRouter("/new?prompt=Fix%20it&node=self")
+  await router.load()
+
+  takePromptLink(router, store, `https://caudra.test${history.location.href}`)
+  await router.load()
+
+  expect(openCenterTab.mock.calls).toEqual([[{ kind: "chat-new", nonce: expect.any(String), node: SELF_NODE, prompt: "Fix it" }, { focus: true }]])
+  expect(router.state.location.pathname).toBe("/")
+  expect(history.length).toBe(1)
+})
+
+test("any other address opens nothing", async () => {
+  const { history, router, openCenterTab, store } = promptLinkRouter("/sessions/session-1?prompt=Fix")
+  await router.load()
+
+  takePromptLink(router, store, `https://caudra.test${history.location.href}`)
+
+  expect(openCenterTab).not.toHaveBeenCalled()
+  expect(routedSession(router)).toBe("session-1")
 })

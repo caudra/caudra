@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client"
 import "./index.css"
 import { RouterProvider } from "@tanstack/react-router"
 import { openAcpSocket, socketUrl } from "@/acp/socket"
-import { appRouter, routerSessionRoute, syncSessionRoute } from "@/router"
+import { appRouter, routerSessionRoute, syncSessionRoute, takePromptLink } from "@/router"
 import { frameScheduler } from "@/lib/frame"
 import { takeLoginCode } from "@/lib/login-link"
 import { treatPenHoverAsMouse } from "@/lib/pen-hover"
@@ -67,6 +67,7 @@ store.subscribe((state, previous) => {
 })
 const redeem = () => void store.getState().connect(takeLoginCode())
 syncSessionRoute(router, store)
+takePromptLink(router, store, location.href)
 addEventListener("hashchange", redeem)
 void store.getState().connect(loginCode)
 store.getState().watch()

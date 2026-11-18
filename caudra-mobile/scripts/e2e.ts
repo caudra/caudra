@@ -16,6 +16,8 @@ const ADB = join(SDK, "platform-tools/adb")
 const MAESTRO = process.env.MAESTRO_BIN ?? join(homedir(), ".maestro/bin/maestro")
 const BINARY = join(ROOT, "caudra")
 const PROJECT = join(ROOT, "project")
+const SHARE_TEXT = "https://example.test/shared-from-another-app"
+const LINK_PROMPT = "Summarize the fixture file"
 const env = {
   ...process.env,
   CAUDRA_NAMESPACE: NAMESPACE,
@@ -165,6 +167,7 @@ try {
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
   // Starting an activity preserves existing pairings and does not force-stop push receivers.
@@ -172,6 +175,9 @@ try {
   const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
   try {
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
+    // Maestro cannot send a share, so another app's share comes from adb before the flow that answers it.
+    await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/share.yaml")], true)
   } finally {
     await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///`, APP])
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/cleanup.yaml")], true).catch(() => {

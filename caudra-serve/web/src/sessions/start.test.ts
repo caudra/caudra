@@ -1,7 +1,7 @@
 import { expect, mock, test } from "bun:test"
 
 import type { ChatPlacement } from "@/center/model"
-import type { Draft } from "@/composer/draft"
+import { textAttachment, type Draft } from "@/composer/draft"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
@@ -55,6 +55,15 @@ test("a first prompt that is not sent waits in the chat's composer", async () =>
 
   expect(submitDraft).not.toHaveBeenCalled()
   expect(setDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }]])
+})
+
+test("files alone wait in the chat's composer with no text", async () => {
+  const { store, setDraft } = storeAnswering({ activeSessionId: STARTED })
+  const file = textAttachment(PROMPT)
+
+  await startSession(store, { node: SELF_NODE, cwd: CWD }, { attachments: [file], sends: false })
+
+  expect(setDraft.mock.calls).toEqual([[STARTED, { text: "", attachments: [file] }]])
 })
 
 test("a machine that starts no session now refuses before anything is asked", async () => {

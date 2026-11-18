@@ -22,6 +22,11 @@ export function chatHref(node: NodeId, session: string) {
   return { pathname: CHAT_ROUTE, params: { node, session } }
 }
 
+/** The new session screen, carrying the draft `handOff` kept under `share`. */
+export function newSessionHref(share: string) {
+  return { pathname: NEW_SESSION_ROUTE, params: { share } }
+}
+
 export function fileHref({ node, instance, worktree, path, line }: FilePlace) {
   return {
     pathname: FILE_ROUTE,

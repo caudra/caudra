@@ -9,6 +9,7 @@ import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { linkedPrompt } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
 import { sessionWritable, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
@@ -18,6 +19,7 @@ import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
+import { useLinkedPrompt } from "~/intents/use-linked-prompt"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
 import { ServerScreen } from "~/servers/server-screen"
@@ -52,7 +54,8 @@ function loadFailure(state: AppState, sessionId: string): string | null {
   return state.sessions[sessionId]?.failure ?? (state.activeSessionId === sessionId ? state.chatError : null)
 }
 
-function SessionChat({ connection, node, sessionId }: { connection: ServerConnection; node: NodeId; sessionId: string }) {
+function SessionChat({ connection, node, sessionId, prompt }: { connection: ServerConnection; node: NodeId; sessionId: string; prompt: string }) {
+  useLinkedPrompt(sessionId, prompt)
   const listed = useApp((state) => state.known[sessionId])
   const session = useApp((state) => state.sessions[sessionId])
   const failure = useApp((state) => loadFailure(state, sessionId))
@@ -86,6 +89,10 @@ function SessionChat({ connection, node, sessionId }: { connection: ServerConnec
 }
 
 export default function Chat() {
-  const params = useLocalSearchParams<{ node: string; session: string }>()
-  return <ServerScreen>{(connection) => <SessionChat connection={connection} node={nodeIdSchema.parse(params.node)} sessionId={params.session} />}</ServerScreen>
+  const params = useLocalSearchParams<{ node: string; session: string; prompt?: string }>()
+  return (
+    <ServerScreen>
+      {(connection) => <SessionChat connection={connection} node={nodeIdSchema.parse(params.node)} sessionId={params.session} prompt={linkedPrompt(params)} />}
+    </ServerScreen>
+  )
 }

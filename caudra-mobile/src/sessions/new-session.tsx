@@ -3,7 +3,9 @@ import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-nati
 import { useShallow } from "zustand/react/shallow"
 
 import { modelGroups } from "@/composer/catalog"
+import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { linkedPlace } from "@/navigation/prompt-link"
 import type { NodeInstance } from "@/nodes/api"
 import { soleInstance } from "@/nodes/routing"
 import { NO_PROJECTS, type Project } from "@/projects/api"
@@ -21,6 +23,7 @@ const INSTANCE = "Instance"
 const PROJECT = "Project"
 const WORKTREE = "Worktree"
 const MODEL = "Model"
+const MESSAGE = "Message"
 const DETACHED = "Detached HEAD"
 const MAIN_CHECKOUT = "Main checkout"
 const ROOT = "root:"
@@ -65,15 +68,47 @@ function Choice({ id, label, detail, selected, disabled = false, onPress }: { id
   )
 }
 
-/** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat. */
-export function NewSession() {
+/** What a new session starts with: a draft that waits in its composer, and the machine and project to offer first. */
+export interface NewSessionStart {
+  draft: Draft
+  node?: NodeId
+  project?: string
+}
+
+const BLANK_START: NewSessionStart = { draft: EMPTY_DRAFT }
+
+/** What waits for the new chat's composer, so the user knows it goes along. */
+function Carried({ draft }: { draft: Draft }) {
+  if (!hasPrompt(draft)) return null
+  return (
+    <Section title={MESSAGE}>
+      <View testID="new-session-draft" className="gap-1 rounded-md border border-border px-3 py-2">
+        {draft.text !== "" && (
+          <Text numberOfLines={4} className="text-foreground">
+            {draft.text}
+          </Text>
+        )}
+        {draft.attachments.map((item) => (
+          <Text key={item.id} numberOfLines={1} className="text-sm text-muted-foreground">
+            {item.name}
+          </Text>
+        ))}
+      </View>
+    </Section>
+  )
+}
+
+/** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat,
+ * where `start`'s draft waits unsent. */
+export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
   const store = useContext(StoreContext)!
   const online = useApp((state) => state.connection === "online")
   const refreshNodes = useApp((state) => state.refreshNodes)
   const refreshProjects = useApp((state) => state.refreshProjects)
   const refreshModels = useApp((state) => state.refreshModels)
   const remotes = useApp(useShallow(remoteMachines))
-  const [node, setNode] = useState<NodeId>(SELF_NODE)
+  const [chosenNode, setNode] = useState<NodeId>(opening.node ?? SELF_NODE)
+  const node = chosenNode === SELF_NODE || remotes.some((remote) => remote.id === chosenNode) ? chosenNode : SELF_NODE
   const machine = remotes.find((remote) => remote.id === node)
   const [chosenInstance, setInstance] = useState<string>()
   const instance = chosenInstance ?? soleInstance(machine)?.instance
@@ -84,7 +119,8 @@ export function NewSession() {
     ...roots.map((root) => ({ key: `${ROOT}${root}`, label: root, cwd: root })),
   ]
   const [chosenPlace, setPlace] = useState<string>()
-  const place = places.find((candidate) => candidate.key === chosenPlace) ?? places[0]
+  const linked = linkedPlace(projects ?? [], opening.project)
+  const place = places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0]
   const worktrees = place?.project?.worktrees ?? []
   const [chosenWorktree, setWorktree] = useState<string>()
   const worktree = worktrees.find((tree) => tree.id === chosenWorktree) ?? worktrees.find((tree) => tree.main)
@@ -120,7 +156,8 @@ export function NewSession() {
     setBusy(true)
     setError(null)
     try {
-      await startSession(store, { node, instance, cwd }, { model, placement: "route" })
+      const { text, attachments } = opening.draft
+      await startSession(store, { node, instance, cwd }, { model, placement: "route", text, attachments, sends: false })
       leave()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : START_FAILED)
@@ -133,6 +170,7 @@ export function NewSession() {
   const defaultName = catalog?.models.find((candidate) => candidate.id === catalog.defaultModel)?.name
   return (
     <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-5 p-4" keyboardShouldPersistTaps="handled">
+      <Carried draft={opening.draft} />
       {remotes.length > 0 && (
         <Section title={MACHINE}>
           <Choice id="machine-self" label={THIS_MACHINE} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />

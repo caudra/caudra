@@ -3,13 +3,16 @@ import { createRootRoute, createRoute, createRouter, useRouter, useRouterState, 
 import { App } from "@/App"
 import { AppError } from "@/components/app-error"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "@/lib/layout"
+import { randomId } from "@/lib/random-id"
 import { currentSessionId } from "@/lib/typeid"
+import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
 import type { AppStore, SessionRoute, TokenStorage } from "@/store"
 
 const rootRoute = createRootRoute({ component: App, errorComponent: AppError, validateSearch: panelSearch })
 const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" })
 const sessionRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sessions/$sessionId" })
-const routeTree = rootRoute.addChildren([homeRoute, sessionRoute])
+const newSessionRoute = createRoute({ getParentRoute: () => rootRoute, path: `/${NEW_SESSION_PATH}` })
+const routeTree = rootRoute.addChildren([homeRoute, sessionRoute, newSessionRoute])
 
 export function appRouter(history?: RouterHistory) {
   return createRouter({ routeTree, history, defaultPreload: false })
@@ -41,6 +44,17 @@ export function routerSessionRoute(router: AppRouter, storage: TokenStorage): Se
       })
     },
   }
+}
+
+/** Opens a new session tab offering the prompt that a `/new?prompt=…` address
+ * carries, on the node it names, then leaves the address for Home. The prompt
+ * waits for the user to start the session. */
+export function takePromptLink(router: AppRouter, store: AppStore, address: string) {
+  const link = parsePromptLink(address)
+  if (link?.kind !== "new") return
+  const node = link.node === undefined ? {} : { node: link.node }
+  store.getState().openCenterTab({ kind: "chat-new", nonce: randomId(), ...node, prompt: link.prompt }, { focus: true })
+  void router.navigate({ to: "/", replace: true })
 }
 
 export function syncSessionRoute(router: AppRouter, store: AppStore) {

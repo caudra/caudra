@@ -142,7 +142,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} prompt={offered} complete={(session) => launched(id, session)} />
+          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} prompt={offered ?? tab.prompt} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":

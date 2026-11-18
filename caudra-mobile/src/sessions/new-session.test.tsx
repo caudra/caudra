@@ -1,11 +1,12 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
 
+import { EMPTY_DRAFT } from "@/composer/draft"
 import { SELF_NODE, nodeIdSchema } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
-import { NewSession } from "~/sessions/new-session"
+import { NewSession, type NewSessionStart } from "~/sessions/new-session"
 import { quietStore } from "~/test/quiet-store"
 
 const STARTED = "s-started"
@@ -14,6 +15,8 @@ const REFUSED = "The directory is outside the shared roots"
 const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [] }
 const FEATURE: Worktree = { id: "feature", root: "/work/app-feature", branch: "feature", main: false, sessions: [] }
 const APP: Project = { id: "app", root: MAIN.root, name: "app", worktrees: [MAIN, FEATURE], sessions: [] }
+const DOCS: Project = { id: "docs-id", root: "/work/docs", name: "docs", worktrees: [], sessions: [] }
+const PROMPT = "Summarize the open issues"
 const CATALOG = {
   defaultModel: "scripted/slow",
   models: [
@@ -37,7 +40,7 @@ beforeEach(() => {
   mockLeave.mockReset()
 })
 
-async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppState> = { activeSessionId: STARTED }) {
+async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppState> = { activeSessionId: STARTED }, start?: NewSessionStart) {
   const store = quietStore()
   const newSession = jest.fn<AppState["newSession"]>(async () => store.setState(outcome))
   const idle = async () => undefined
@@ -55,14 +58,14 @@ async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppSt
   })
   await render(
     <StoreContext value={store}>
-      <NewSession />
+      <NewSession start={start} />
     </StoreContext>
   )
-  return newSession
+  return { newSession, store }
 }
 
 test("starting runs the session in the chosen worktree on the chosen model, then leaves for its chat", async () => {
-  const newSession = await renderNewSession({})
+  const { newSession } = await renderNewSession({})
 
   expect(screen.getByTestId("worktree-main")).toBeSelected()
   expect(screen.getByTestId("model-default")).toBeSelected()
@@ -72,6 +75,25 @@ test("starting runs the session in the chosen worktree on the chosen model, then
 
   expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, undefined, "route")
   expect(mockLeave).toHaveBeenCalled()
+})
+
+test("a carried prompt shows, then waits unsent in the new chat's composer", async () => {
+  const { store } = await renderNewSession({}, undefined, { draft: { text: PROMPT, attachments: [] } })
+  const submitDraft = jest.spyOn(store.getState(), "submitDraft")
+
+  expect(screen.getByTestId("new-session-draft")).toHaveTextContent(PROMPT)
+  await fireEvent.press(screen.getByTestId("start-session"))
+
+  expect(store.getState().drafts[STARTED]).toEqual({ text: PROMPT, attachments: [] })
+  expect(submitDraft).not.toHaveBeenCalled()
+  expect(mockLeave).toHaveBeenCalled()
+})
+
+test("a link's project is offered first", async () => {
+  await renderNewSession({ projectTree: [APP, DOCS] }, undefined, { draft: EMPTY_DRAFT, project: DOCS.name })
+
+  expect(screen.getByTestId(`place-${DOCS.id}`)).toBeSelected()
+  expect(screen.queryByTestId("new-session-draft")).toBeNull()
 })
 
 test("a start the server refuses says why and stays on the screen", async () => {
