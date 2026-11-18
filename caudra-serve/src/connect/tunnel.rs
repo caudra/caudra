@@ -12,6 +12,7 @@ use caudra_connect::wire::{
 };
 use caudra_connect::{ConnectError, DeviceKey, Tunnel, TunnelStream};
 use caudra_proxy::ProxyRoute;
+use http::Uri;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use hyper_util::rt::TokioIo;
 use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
@@ -260,7 +261,7 @@ async fn dial_with_route(
 }
 
 fn tunnel_proxy(relay: &Url, route: &ProxyRoute) -> Result<Option<Intercept>, ConnectError> {
-    let Some((proxy, bypass)) = route.proxy() else {
+    let Some((proxy, _)) = route.proxy() else {
         return Ok(None);
     };
     let destination = relay
@@ -271,11 +272,7 @@ fn tunnel_proxy(relay: &Url, route: &ProxyRoute) -> Result<Option<Intercept>, Co
     if matcher.intercept(&destination).is_none() {
         return Err(ConnectError::RelayUrl(INVALID_PROXY));
     }
-    let proxy = Matcher::builder()
-        .all(proxy.to_string())
-        .no(bypass.join(BYPASS_SEPARATOR))
-        .build()
-        .intercept(&destination);
+    let proxy = route_intercept(&destination, route);
     if proxy
         .as_ref()
         .is_some_and(|proxy| proxy.uri().scheme_str() != Some(HTTP))
@@ -283,6 +280,17 @@ fn tunnel_proxy(relay: &Url, route: &ProxyRoute) -> Result<Option<Intercept>, Co
         return Err(ConnectError::RelayUrl(UNSUPPORTED_PROXY));
     }
     Ok(proxy)
+}
+
+/// The proxy `route` takes a request to `destination` through, or `None`
+/// when its bypass list sends it direct, matched as reqwest matches it.
+pub(crate) fn route_intercept(destination: &Uri, route: &ProxyRoute) -> Option<Intercept> {
+    let (proxy, bypass) = route.proxy()?;
+    Matcher::builder()
+        .all(proxy.to_string())
+        .no(bypass.join(BYPASS_SEPARATOR))
+        .build()
+        .intercept(destination)
 }
 
 async fn proxy_connect(
@@ -367,15 +375,25 @@ pub(super) fn http_builder(
     network: &RelayNetwork,
 ) -> Result<ClientBuilder, ConnectFailure> {
     let tls = Arc::unwrap_or_clone(client_tls(network)?);
+    let mut builder = routed_builder(tls, &caudra_config::proxy_route(relay))?;
+    if let (Some(address), Some(host)) = (network.relay_address, relay.host_str()) {
+        builder = builder.resolve(host, address);
+    }
+    Ok(builder)
+}
+
+/// A client for Caudra's own requests over `tls`, through the proxy `route`
+/// names and never one the process environment names.
+pub(crate) fn routed_builder(
+    tls: ClientConfig,
+    route: &ProxyRoute,
+) -> Result<ClientBuilder, ConnectFailure> {
     let mut builder = Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(caudra_proxy::user_agent())
         .timeout(REQUEST_TIMEOUT)
         .no_proxy();
-    if let (Some(address), Some(host)) = (network.relay_address, relay.host_str()) {
-        builder = builder.resolve(host, address);
-    }
-    if let Some((proxy, bypass)) = caudra_config::proxy_route(relay).proxy() {
+    if let Some((proxy, bypass)) = route.proxy() {
         let bypass = NoProxy::from_string(&bypass.join(BYPASS_SEPARATOR));
         builder = builder.proxy(Proxy::all(proxy.to_string())?.no_proxy(bypass));
     }
@@ -383,8 +401,8 @@ pub(super) fn http_builder(
 }
 
 /// Trusts the system's certificate authorities, or only those `network`
-/// names.
-fn client_tls(network: &RelayNetwork) -> Result<Arc<ClientConfig>, ConnectFailure> {
+/// names. Loads the system's, so call it off the async runtime.
+pub(crate) fn client_tls(network: &RelayNetwork) -> Result<Arc<ClientConfig>, ConnectFailure> {
     let mut roots = RootCertStore::empty();
     if let Some(pem) = &network.roots_pem {
         for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {

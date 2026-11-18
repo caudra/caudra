@@ -1,0 +1,33 @@
+appId: ${APP_ID}
+---
+- tapOn:
+    id: prompt
+- setClipboard: ${HOLD_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- tapOn:
+    id: send
+    retryTapIfNoChange: true
+- extendedWaitUntil:
+    visible: ${HOLD_STATUS}
+    timeout: 30000
+- back
+- assertVisible:
+    id: sessions
+- pressKey: Home
+- waitForAnimationToEnd
+- runScript: release.js
+- swipe:
+    start: 50%, 0%
+    end: 50%, 75%
+    duration: 400
+- extendedWaitUntil:
+    visible: "Finished its turn"
+    timeout: 60000
+- tapOn: "Finished its turn"
+- extendedWaitUntil:
+    visible: ${HOLD_DONE}
+    timeout: 30000
+- assertVisible:
+    id: chat

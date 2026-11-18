@@ -480,6 +480,7 @@ impl SessionCopy {
         self.host = host;
         if tab.reports >= self.tab.reports {
             self.shares.stop_latch.latch(tab.stop_latch.failed);
+            self.shares.revert_pending.set(tab.revert_pending);
             self.tab = tab;
         }
         Ok(())

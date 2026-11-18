@@ -97,6 +97,19 @@ test("a session started from a card on another instance asks where on that insta
   expect(app.getState().center.tabs[tab]).toMatchObject({ kind: "chat-new", node: SELF_NODE, instance: INSTANCE, cwd: CWD })
 })
 
+test("a deleted session's waiting link is forgotten and never sent", async () => {
+  const storage = memoryStorage()
+  const { app, links } = store(storage, () => Response.json(BOARD))
+  launch(app)
+  app.getState().forgetCardLink(SESSION)
+  listed(app)
+  await settled()
+
+  expect(links).toEqual([])
+  expect(app.getState().cardLinks).toEqual({})
+  expect(JSON.parse(storage.items.get(CARD_LINKS_KEY)!)).toEqual({})
+})
+
 test("a link waiting longer than a day is forgotten at load", () => {
   const storage = memoryStorage()
   storage.setItem(CARD_LINKS_KEY, JSON.stringify({ [SESSION]: { ...ORIGIN, at: Date.now() - CARD_LINK_TTL_MS - 1 } }))

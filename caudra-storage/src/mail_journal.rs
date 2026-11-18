@@ -18,7 +18,7 @@ use crate::id::{AgentId, IdParseError, SessionId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
 use crate::workflow::{UnknownVariant, text_enum};
 
-/// Schema 59.
+/// Schema 58.
 pub(crate) const TABLE: &str = r#"
 CREATE TABLE mail_journal (
     id           INTEGER PRIMARY KEY,

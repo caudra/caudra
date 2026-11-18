@@ -12,6 +12,7 @@ use agent_client_protocol_schema::v1::{
     ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
 };
 use caudra_agent::mentions;
+use caudra_agent::session::anchor::ThoughtRuns;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::{
     TodoItem, TodoPriority, TodoStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -133,10 +134,7 @@ pub type OpenCalls = HashMap<String, Arc<str>>;
 /// replay of the stored message number them alike.
 pub struct MessageCursor {
     id: String,
-    thoughts: usize,
-    thinking: bool,
-    /// Whether the open run of thinking holds any text yet.
-    thought_said: bool,
+    thoughts: ThoughtRuns,
     /// The model and thinking level the message's request carried, until its
     /// first chunk has said them.
     stamp: Option<Meta>,
@@ -149,9 +147,7 @@ impl MessageCursor {
     pub fn new(id: String) -> Self {
         Self {
             id,
-            thoughts: 0,
-            thinking: false,
-            thought_said: false,
+            thoughts: ThoughtRuns::default(),
             stamp: None,
         }
     }
@@ -172,33 +168,27 @@ impl MessageCursor {
     }
 
     pub fn text(&mut self, text: &str) -> SessionUpdate {
-        self.thinking = false;
+        self.thoughts.interrupt();
         let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &self.id);
         SessionUpdate::AgentMessageChunk(self.stamp(chunk))
     }
 
     pub fn thought(&mut self, text: &str) -> SessionUpdate {
-        if !self.thinking {
-            self.thinking = true;
-            self.thought_said = false;
-            self.thoughts += 1;
-        }
-        self.thought_said |= !text.is_empty();
-        let id = format!("{}{THOUGHT_ID_INFIX}{}", self.id, self.thoughts - 1);
-        let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &id);
-        SessionUpdate::AgentThoughtChunk(self.stamp(chunk))
+        let run = self.thoughts.chunk(text);
+        self.thought_chunk(text, run)
     }
 
-    /// A stored reasoning block. Live, a block that says anything after
-    /// another reasoning block that said anything streamed behind a boundary,
-    /// so it opens a thought of its own. An empty block streamed nothing and
-    /// splits nothing, but after text or a tool it still opens a run, as
-    /// [`Self::thought`] does.
+    /// A stored reasoning block, numbered as [`ThoughtRuns::block`] numbers it, which a
+    /// revert's `thought` anchor resolves by too.
     pub(crate) fn thought_block(&mut self, text: &str) -> SessionUpdate {
-        if self.thought_said && !text.is_empty() {
-            self.interrupt();
-        }
-        self.thought(text)
+        let run = self.thoughts.block(text);
+        self.thought_chunk(text, run)
+    }
+
+    fn thought_chunk(&mut self, text: &str, run: usize) -> SessionUpdate {
+        let id = format!("{}{THOUGHT_ID_INFIX}{run}", self.id);
+        let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &id);
+        SessionUpdate::AgentThoughtChunk(self.stamp(chunk))
     }
 
     fn stamp(&mut self, chunk: ContentChunk) -> ContentChunk {
@@ -211,7 +201,7 @@ impl MessageCursor {
     /// Something other than thinking came between, so the next thought is a
     /// new block.
     pub fn interrupt(&mut self) {
-        self.thinking = false;
+        self.thoughts.interrupt();
     }
 }
 
@@ -1073,13 +1063,16 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{ShellOutput, TodoItem, ToolAccounting};
     use caudra_config::FeatureFlags;
     use caudra_providers::{
-        HistoryItem, ImageSource, ReasoningSource, ReasoningTransport, expand_message_in,
+        HistoryItem, HistoryItemKind, ImageSource, ReasoningSource, ReasoningTransport,
+        expand_message_in,
     };
     use caudra_storage::StateDir;
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -1981,6 +1974,85 @@ pub(crate) mod tests {
             .map(|run| json!(format!("{reply}{THOUGHT_ID_INFIX}{run}")))
             .collect();
         assert_eq!(ids, expected);
+    }
+
+    fn reasoning(text: &str) -> MsgBlock {
+        MsgBlock::thinking(text.into(), None)
+    }
+
+    fn reply_text() -> MsgBlock {
+        MsgBlock::Text {
+            text: "answer".into(),
+        }
+    }
+
+    fn tool_use() -> MsgBlock {
+        MsgBlock::ToolUse {
+            id: "call_1".into(),
+            name: SHELL_TOOL.into(),
+            input: json!({}),
+            thought_signature: None,
+        }
+    }
+
+    fn redacted() -> MsgBlock {
+        MsgBlock::RedactedThinking {
+            data: "sealed".into(),
+        }
+    }
+
+    /// A `thought` anchor names the run a replay numbers `<message>:thought:<n>`: it resolves
+    /// to the last reasoning item whose chunk carried that `n`.
+    #[test_case(vec![reasoning(FIRST_PART), reasoning(SECOND_PART)] ; "two_blocks")]
+    #[test_case(vec![reasoning(""), reasoning(FIRST_PART)] ; "empty_block_before")]
+    #[test_case(vec![reasoning(FIRST_PART), reasoning(""), reasoning(SECOND_PART)] ; "empty_block_between")]
+    #[test_case(vec![reasoning(FIRST_PART), reasoning("")] ; "empty_block_after")]
+    #[test_case(vec![reasoning(FIRST_PART), reply_text(), reasoning(SECOND_PART)] ; "text_between")]
+    #[test_case(vec![reasoning(FIRST_PART), reply_text(), reasoning("")] ; "empty_block_after_text")]
+    #[test_case(vec![reasoning(FIRST_PART), tool_use(), reasoning(SECOND_PART)] ; "tool_between")]
+    #[test_case(vec![reasoning(FIRST_PART), redacted(), reasoning(SECOND_PART)] ; "redacted_between")]
+    fn a_thought_anchor_resolves_to_the_run_a_replay_numbers(content: Vec<MsgBlock>) {
+        let reply = MessageId::generate();
+        let items = expand_message_in(&assistant(content), None, reply);
+        let history = History::restored(items.clone()).unwrap();
+        let thought_ids = replay_history(
+            &ToolRegistry::default(),
+            &history,
+            Path::new(CWD),
+            None,
+            None,
+        )
+        .into_iter()
+        .filter_map(|update| match update {
+            SessionUpdate::AgentThoughtChunk(chunk) => chunk.message_id,
+            _ => None,
+        });
+        let reasoning_items = items.iter().filter(|item| {
+            matches!(
+                item.kind,
+                HistoryItemKind::Reasoning {
+                    redacted: false,
+                    ..
+                }
+            )
+        });
+        let mut run_ends = BTreeMap::new();
+        for (item, id) in reasoning_items.zip(thought_ids) {
+            let part =
+                id.0.rsplit_once(THOUGHT_ID_INFIX)
+                    .and_then(|(_, part)| part.parse::<usize>().ok())
+                    .unwrap();
+            run_ends.insert(part, item.id);
+        }
+        let head = items.last().map(|item| item.id);
+
+        for (part, end) in run_ends {
+            let anchor = HistoryAnchor::Thought {
+                message: reply,
+                part,
+            };
+            assert_eq!(anchor.item(&items, head), Ok(end), "run {part}");
+        }
     }
 
     #[test_case(DoneReason::EndTurn, StopReason::EndTurn ; "end_turn")]

@@ -13,7 +13,7 @@ use caudra_automation::request::{
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::{Billing, HistoryItem, Message, Model, ThinkingConfig, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
-use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId, SessionRef};
+use caudra_storage::id::{ControllerId, MessageId, SessionId, SessionRef};
 use caudra_storage::sessions::{
     SessionLease, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission,
     StoredQueuedDraft, StoredQueuedPrompt, StoredSubagentTaskSpec,
@@ -36,6 +36,7 @@ use crate::peers::{PeerAnswer, PeerCommand};
 use crate::permissions::PermissionAnswer;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
+use crate::session::anchor::HistoryAnchor;
 use crate::session::changes::RestoreReport;
 use crate::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use crate::session::transition::TransitionHold;
@@ -931,15 +932,17 @@ pub enum SessionCommand {
         reply: ControlReply<Restored>,
     },
     Revert {
-        item_id: ItemId,
+        at: HistoryAnchor,
         mode: RestoreMode,
         reply: ControlReply<Restored>,
     },
     Unrevert {
         reply: ControlReply<Restored>,
     },
+    /// Forks the whole conversation, or as far as `at` reaches, which a running turn's
+    /// prompt stands for when `at` is `None` and a run goes.
     Fork {
-        item_id: Option<MessageId>,
+        at: Option<HistoryAnchor>,
         into: Option<Box<ForkInto>>,
         reply: ControlReply<ForkedSession>,
     },
@@ -1453,7 +1456,7 @@ pub trait SessionControl: RunControl + TaskControl + WorkflowControl + Automatio
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
     /// Forks the session on the host that runs it in another process, which runs the fork
     /// too. `None` for a session that runs in this process, where the tab forks it itself.
-    fn fork_on_host(&self, _item_id: Option<MessageId>) -> Option<HostForking> {
+    fn fork_on_host(&self, _at: Option<HistoryAnchor>) -> Option<HostForking> {
         None
     }
     /// Starts `plan`'s implementation in a fresh session of the host that runs this session in

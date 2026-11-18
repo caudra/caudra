@@ -2,7 +2,7 @@ import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentcli
 
 import type { AskAnswer, DeliveryNotice, RequestRefusalKind } from "@/acp/connection"
 import type { ChatPlacement } from "@/center/model"
-import type { CancelOutcome, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
+import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
@@ -46,7 +46,7 @@ interface Over {
 export type Intent =
   | { type: "OpenedSession"; listed: OpenTarget; placement: ChatPlacement }
   | { type: "OpenedInBackground"; listed: OpenTarget }
-  | { type: "Resumed"; sessionId: string | null }
+  | { type: "Resumed"; sessionId: string | null; node?: NodeId }
   | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string; placement: ChatPlacement }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }
@@ -62,6 +62,7 @@ export type Intent =
   | { type: "PickedDirectory"; sessionId: string; cwd: string }
   | { type: "ClickedReconnectNode"; target: InstanceTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }
+  | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
   | { type: "OpenedChild"; sessionId: string; subagentId: string | null }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
@@ -96,6 +97,8 @@ export type Inbound = Over &
     | { type: "TurnStarted"; sessionId: string; promptId: string | null }
     | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null }
     | { type: "RunSeen"; sessionId: string; runId: number }
+    | { type: "RevertPending"; sessionId: string; pending: boolean }
+    | { type: "GoalStateChanged"; sessionId: string; state: GoalState }
     | { type: "BoundaryCrossed"; sessionId: string; runId: number | null; cwd?: string }
     | { type: "Rewound"; sessionId: string; messageId: string }
     | { type: "SessionClosed"; sessionId: string; worktree: string }

@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { APP_MENU } from "../src/lib/menu-labels"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const WIDTH_SLACK_PX = 1
@@ -51,8 +52,8 @@ test("no screen has a top bar: a phone's tab bar ends in a menu of the page's bu
   await expect(page.getByRole("dialog", { name: "Go to anything" })).toBeVisible()
   await page.keyboard.press("Escape")
   await buttons.getByRole("button", { name: "New session", exact: true }).click()
-  await expect(page.getByRole("dialog", { name: "New session", exact: true })).toBeVisible()
-  await page.keyboard.press("Escape")
+  await expect(page.getByRole("heading", { name: "New session", exact: true })).toBeVisible()
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
   await page.getByRole("button", { name: "Settings", exact: true }).click()
   await expect(page.getByRole("menuitem", { name: /^Devices/ })).toBeVisible()
   await page.keyboard.press("Escape")
@@ -95,10 +96,7 @@ test("an unreachable server says so above the workspace, on one line where the s
 test("a session's conversation starts right under its tab, and the tab rows beside it are level", async ({ page }) => {
   test.skip(page.viewportSize()!.width < PHONE_LAYOUT_PX, "a phone has no right panel")
   const project = await signIn(page)
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, project)
   const height = async (locator: Locator) => (await locator.boundingBox())!.height
   const tabBar = (await page.locator(".tab-bar").boundingBox())!
   const conversation = (await page.getByTestId("message-list").boundingBox())!

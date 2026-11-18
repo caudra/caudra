@@ -88,6 +88,7 @@ fn node_parts(
         code_intel,
         link,
         connect: _,
+        push: _,
         forks: _,
         peer_host,
         messaging: _,

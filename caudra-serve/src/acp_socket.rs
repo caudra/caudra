@@ -2,8 +2,9 @@
 //! text message per newline-delimited JSON frame, served by that node's ACP
 //! host, for the server's own node on the smol side.
 
+use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, Request, State};
@@ -29,6 +30,7 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, Ticket};
+use crate::devices::DeviceId;
 use crate::link::Selection;
 use crate::node::{AcpClient, Node};
 use crate::routes::{AppState, reach};
@@ -183,6 +185,29 @@ pub(crate) struct SocketLimits {
 pub(crate) struct Sockets {
     limits: Arc<SocketLimits>,
     slots: Arc<Semaphore>,
+    /// How many ACP sockets each device holds open.
+    by_device: Arc<Mutex<HashMap<DeviceId, usize>>>,
+}
+
+/// One ACP socket a device holds open, counted until it drops.
+pub(crate) struct DeviceSocket {
+    by_device: Arc<Mutex<HashMap<DeviceId, usize>>>,
+    device: DeviceId,
+}
+
+impl Drop for DeviceSocket {
+    fn drop(&mut self) {
+        let mut by_device = self
+            .by_device
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(open) = by_device.get_mut(&self.device) {
+            *open -= 1;
+            if *open == 0 {
+                by_device.remove(&self.device);
+            }
+        }
+    }
 }
 
 impl Sockets {
@@ -190,7 +215,32 @@ impl Sockets {
         Self {
             slots: Arc::new(Semaphore::new(limits.max_sockets as usize)),
             limits: Arc::new(limits),
+            by_device: Arc::default(),
         }
+    }
+
+    /// Counts an ACP socket `holder` opens while the guard lives, when the
+    /// holder is a device.
+    pub(crate) fn held_by(&self, holder: Option<&Principal>) -> Option<DeviceSocket> {
+        let Some(Principal::Device(device)) = holder else {
+            return None;
+        };
+        *self.devices().entry(device.clone()).or_default() += 1;
+        Some(DeviceSocket {
+            by_device: Arc::clone(&self.by_device),
+            device: device.clone(),
+        })
+    }
+
+    /// Whether `device` holds an ACP socket open now.
+    pub(crate) fn device_open(&self, device: &DeviceId) -> bool {
+        self.devices().contains_key(device)
+    }
+
+    fn devices(&self) -> MutexGuard<'_, HashMap<DeviceId, usize>> {
+        self.by_device
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A socket's share of the limit, while one is free.
@@ -273,7 +323,6 @@ pub(crate) async fn upgrade(
         Ok(node) => node,
         Err(refusal) => return *refusal,
     };
-    let controller = holder.map(|holder| state.auth.attribution(&holder));
     let accepted = match accept(&mut request, &ACP_HANDSHAKE, |ticket| {
         state.auth.redeem_ticket(ticket, Instant::now())
     }) {
@@ -284,6 +333,8 @@ pub(crate) async fn upgrade(
     let Some(slot) = sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
+    let device_socket = sockets.held_by(holder.as_ref());
+    let controller = holder.map(|holder| state.auth.attribution(&holder));
     let limits = sockets.limits();
     let closed = accepted.closed;
     tokio::spawn(async move {
@@ -294,6 +345,7 @@ pub(crate) async fn upgrade(
             }
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
+        drop(device_socket);
         drop(slot);
     });
     accepted.response
@@ -697,6 +749,8 @@ mod tests {
     const UNLINKED_NODE: &str = "elsewhere";
     const TICKET_FIELD: &str = "ticket";
     const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    /// Sixteen bytes, base64url.
+    const DEVICE_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const DETACH_TIMEOUT: Duration = Duration::from_secs(10);
     const SHORT_LIFETIME: Duration = Duration::from_millis(200);
     const HELD_FOR: Duration = Duration::from_secs(3600);
@@ -1752,5 +1806,28 @@ mod tests {
         });
 
         assert_eq!(closed.ok().flatten(), Some(expected));
+    }
+
+    #[test]
+    fn device_holds_a_socket_open_until_its_last_closes() {
+        let sockets = Sockets::new(SOCKET_LIMITS);
+        let device = DeviceId::try_from(DEVICE_ID.to_owned()).unwrap();
+        let holder = Principal::Device(device.clone());
+
+        let first = sockets.held_by(Some(&holder));
+        let second = sockets.held_by(Some(&holder));
+        drop(first);
+        assert!(sockets.device_open(&device));
+        drop(second);
+
+        assert!(!sockets.device_open(&device));
+    }
+
+    #[test_case(Some(Principal::Cli) ; "command_line")]
+    #[test_case(None ; "nobody")]
+    fn socket_of_no_device_is_not_counted(holder: Option<Principal>) {
+        let sockets = Sockets::new(SOCKET_LIMITS);
+
+        assert!(sockets.held_by(holder.as_ref()).is_none());
     }
 }

@@ -18,6 +18,7 @@ import {
   WEB_ASK_SIDE_QUESTION,
 } from "./model"
 import { answeredCountText, DEFERRED_QUESTION, nextUnansweredText } from "../src/chat/ask-words"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const NOTE = "Deploy to the canary hosts first."
@@ -44,10 +45,7 @@ async function ask(page: Page, prompt: string, header = ASK_REGION.question) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(prompt)
   await page.getByTestId("send").click()
   const seat = page.getByTestId("attention-seat")

@@ -1,11 +1,12 @@
 import { createRootRoute, createRoute, createRouter, useRouter, useRouterState, type RouterHistory } from "@tanstack/react-router"
 
 import { App } from "@/App"
+import { AppError } from "@/components/app-error"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "@/lib/layout"
 import { currentSessionId } from "@/lib/typeid"
 import type { AppStore, SessionRoute, TokenStorage } from "@/store"
 
-const rootRoute = createRootRoute({ component: App, validateSearch: panelSearch })
+const rootRoute = createRootRoute({ component: App, errorComponent: AppError, validateSearch: panelSearch })
 const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" })
 const sessionRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sessions/$sessionId" })
 const routeTree = rootRoute.addChildren([homeRoute, sessionRoute])
@@ -29,12 +30,14 @@ export function routedSession(router: AppRouter): string | null {
 export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {
   return {
     read: () => routedSession(router),
-    write: (sessionId) => {
-      if (routedSession(router) === sessionId) return
+    write: (sessionId, takesOver = false) => {
+      const routed = routedSession(router)
+      if (routed === sessionId) return
       void router.navigate({
         to: "/sessions/$sessionId",
         params: { sessionId },
         search: { panel: readLayout(storage, sessionId).panel },
+        replace: takesOver && routed === null,
       })
     },
   }

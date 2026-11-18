@@ -541,7 +541,7 @@ impl EventHandle {
     pub fn collect_prompt_slots(&self, config: &AgentConfig) -> ResolvedSlots {
         let (tx, rx) = flume::bounded(1);
         let _ = self.tx.send(Request::CollectPromptSlots {
-            config: config.clone(),
+            config: Box::new(config.clone()),
             reply: tx,
         });
         self.await_reply(&rx)
@@ -550,7 +550,7 @@ impl EventHandle {
     pub async fn collect_prompt_slots_async(&self, config: &AgentConfig) -> ResolvedSlots {
         let (tx, rx) = flume::bounded(1);
         let _ = self.tx.send(Request::CollectPromptSlots {
-            config: config.clone(),
+            config: Box::new(config.clone()),
             reply: tx,
         });
         self.await_reply_async(&rx).await

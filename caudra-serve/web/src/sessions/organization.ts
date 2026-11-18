@@ -3,10 +3,11 @@ import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 import type { AppState } from "@/store"
 
-export type Attention = "approval" | "input" | "failed" | "working" | "unseen"
+export type Attention = "approval" | "input" | "plan" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
   approval: "Approval",
   input: "Input",
+  plan: "Plan",
   failed: "Failed",
   working: "Working",
   unseen: "Done",
@@ -29,6 +30,7 @@ export function attention(
     session?.asks.some((ask) => ask.kind !== "permission")
   )
     return "input"
+  if (blocked === "plan" && !session?.turn) return "plan"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
   return unseen ? "unseen" : null
@@ -45,11 +47,11 @@ export function sessionAttention(state: Pick<AppState, "statuses" | "sessions" |
 
 /** Whether a session waits on the user rather than works or rests. */
 export function needsUser(pill: Attention | null): boolean {
-  return pill === "approval" || pill === "input" || pill === "failed"
+  return pill === "approval" || pill === "input" || pill === "plan" || pill === "failed"
 }
 
 /** Every attention, what waits on the user before what only informs. */
-export const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
+export const ROLL_UP: Attention[] = ["approval", "input", "plan", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */
@@ -99,6 +101,24 @@ export function organize(rows: ListedSession[], pill: (id: string) => Attention 
   for (const row of rows) organized[section(row, pill(row.id))].push(row)
   organized.pinned.sort(pinOrder)
   return organized
+}
+
+/** The sessions in `working` by when each started working, the newest
+ * first: those `previous` lacks, in their order, then those it kept.
+ * `previous` itself while nothing changed. */
+export function workingOrder(previous: readonly string[], working: readonly string[]): readonly string[] {
+  const kept = new Set(previous)
+  const started = working.filter((id) => !kept.has(id))
+  const still = new Set(working)
+  const stayed = previous.filter((id) => still.has(id))
+  return started.length === 0 && stayed.length === previous.length ? previous : [...started, ...stayed]
+}
+
+/** `rows` in `order`, those it lacks last in their own order. */
+export function byWorkingOrder(rows: ListedSession[], order: readonly string[]): ListedSession[] {
+  const rank = new Map(order.map((id, index) => [id, index]))
+  const at = (row: ListedSession) => rank.get(row.id) ?? order.length
+  return rows.toSorted((a, b) => at(a) - at(b))
 }
 
 /** The listed rows from the top of the sidebar down. */

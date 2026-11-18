@@ -15,7 +15,7 @@ use crate::id::AgentId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
-/// Schema 60.
+/// Schema 58.
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE mail_links (
     recipient_kind TEXT NOT NULL CHECK (recipient_kind IN ('agent', 'session')),

@@ -184,6 +184,9 @@ const SHELL_DURATION_SHOWN_FROM_SECS: u64 = 1;
 const PROGRESS_MAX_BYTES: usize = 64 * 1024;
 const PROGRESS_TRUNCATED: &str = "[earlier output truncated]\n";
 const BYTES_PER_MIB: usize = 1024 * 1024;
+/// Blocking work runs on the runtime's blocking pool, so the workers only
+/// drive futures. A worker per core per host left dozens idle in every process.
+const HOST_WORKER_THREADS: usize = 2;
 const NORMALIZED_COMMAND_ATTRIBUTE: &str = "normalized_command";
 const REMOTE_PROGRESS_GAP: &str = "Remote progress is partial; earlier output was not retained. The final result is authoritative.";
 const REMOTE_INDETERMINATE: &str =
@@ -454,6 +457,7 @@ pub struct WorkcellHost {
 impl WorkcellHost {
     pub fn new(project_cwd: impl AsRef<Path>) -> Result<Self, HostError> {
         let runtime = Builder::new_multi_thread()
+            .worker_threads(HOST_WORKER_THREADS)
             .enable_all()
             .thread_name("caudra-workcell")
             .build()

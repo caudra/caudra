@@ -1,5 +1,6 @@
 mod activity;
 mod agent_open;
+mod anchor;
 mod asks;
 mod auth;
 mod btw;
@@ -18,6 +19,8 @@ mod e2e;
 pub mod elicitation;
 mod errors;
 mod fork;
+mod goal_state;
+mod implement;
 mod lifecycle;
 mod listing;
 mod mcp_resources;

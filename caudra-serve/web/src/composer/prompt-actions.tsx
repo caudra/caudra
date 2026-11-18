@@ -1,14 +1,15 @@
 import { useState } from "react"
 import { toast } from "sonner"
 
-import { RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
-import { REVERT_FEATURE } from "@/acp/controls"
+import { RETRY_FEATURE } from "@/acp/composer"
+import { UNREVERT_FEATURE, restoreText, type RevertAnchor } from "@/acp/controls"
+import { actionFailed } from "@/sessions/session-row"
 import { lastPrompt } from "@/chat/turns"
 import { RESTORE_MODES } from "@/controls/model"
 import { SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { chatOpenFor, sessionFeatures, useApp, withheld, type AppState } from "@/store"
+import { chatOpenFor, sessionFeatures, useApp, type AppState } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 
@@ -30,7 +31,7 @@ export function PromptAttribution({ sessionId, messageKey }: { sessionId: string
 }
 
 /** Whether the session is open here, current, and waiting for nothing. */
-function idle(state: AppState, sessionId: string): boolean {
+export function idle(state: AppState, sessionId: string): boolean {
   const session = state.sessions[sessionId]
   return chatOpenFor(state, sessionId) && session?.readiness === "ready" && session.turn === null && session.asks.length === 0
 }
@@ -40,13 +41,6 @@ interface DialogProps {
   messageKey: string
   open: boolean
   onOpenChange: (open: boolean) => void
-}
-
-/** Whether a prompt can be edited: never where the server withholds rewind. */
-export function usePromptEdit(sessionId: string, messageKey: string): { shown: boolean; ready: boolean } {
-  const ready = useApp((state) => idle(state, sessionId))
-  const hidden = useApp((state) => withheld(state, sessionId, REWIND_FEATURE))
-  return { shown: !hidden && messageKey.startsWith(USER_KEY), ready }
 }
 
 export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: DialogProps) {
@@ -97,28 +91,22 @@ export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: 
   )
 }
 
-/** Whether the session can be reverted to before a prompt. */
-export function usePromptRevert(sessionId: string, messageKey: string): { shown: boolean; ready: boolean } {
-  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(REVERT_FEATURE))
-  const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
-  return { shown: supported && messageKey.startsWith(USER_KEY), ready }
-}
-
-/** Reverts the session to before this prompt, in the restore mode picked:
- * the conversation, the files, or both, as the TUI's revert does. */
-export function RevertPromptDialog({ sessionId, messageKey, open, onOpenChange }: DialogProps) {
-  const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
+export function RevertRowDialog({ sessionId, at, open, onOpenChange }: Omit<DialogProps, "messageKey"> & { at: RevertAnchor }) {
+  const ready = useApp((state) => idle(state, sessionId))
   const revert = useApp((state) => state.revert)
+  const unrevert = useApp((state) => state.unrevert)
+  const canUndo = useApp((state) => sessionFeatures(state, sessionId).includes(UNREVERT_FEATURE))
   const [mode, setMode] = useState<RestoreMode>("both")
+  const before = "role" in at && at.role === "user"
   const { said, pending, run } = useControl()
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Revert to before this prompt?</DialogTitle>
+          <DialogTitle>{before ? "Revert to before this prompt?" : "Revert to here?"}</DialogTitle>
           <DialogDescription>
-            This restores the conversation, the files, or both to how they were before this prompt, in every tab. Controls
-            can undo it.
+            {before ? "This restores the conversation, the files, or both to before this prompt, in every tab." : "This keeps the conversation through this row, restores the files to that point, or does both, in every tab."}
+            {canUndo && " You can undo it until another prompt starts."}
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-4">
@@ -138,7 +126,17 @@ export function RevertPromptDialog({ sessionId, messageKey, open, onOpenChange }
           <Button
             className="min-h-11"
             disabled={pending || !ready}
-            onClick={() => void run(() => revert(sessionId, messageKey.slice(USER_KEY.length), mode))}
+            onClick={() => void run(async () => {
+              const status = await revert(sessionId, at, mode)
+              const text = restoreText(status)
+              if (status === "applied" || status === "rewound") {
+                toast.success(text, { action: canUndo ? { label: "Undo", onClick: () => {
+                  void unrevert(sessionId).then((result) => toast.success(result)).catch(actionFailed)
+                } } : undefined })
+                onOpenChange(false)
+              }
+              return text
+            })}
           >
             Revert
           </Button>

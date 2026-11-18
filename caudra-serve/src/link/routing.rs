@@ -121,6 +121,7 @@ impl Selection {
         self.service = match parts.next() {
             Some("terminals") => Some(LinkService::Terminal),
             Some("browser") => Some(LinkService::Browser),
+            Some("overview") => Some(LinkService::Workbench),
             Some("worktrees") if parts.nth(1).is_some_and(|part| part != "sessions") => {
                 Some(LinkService::Workbench)
             }
@@ -352,6 +353,15 @@ mod tests {
             ..policy
         };
         assert!(selection.reason(&denied).is_some());
+    }
+
+    #[test_case("/overview"; "overview")]
+    #[test_case("/worktrees/tree/git/graph"; "worktree_route")]
+    fn workbench_routes_need_the_workbench_service(path: &str) {
+        assert_eq!(
+            Selection::default().for_http(path, false).service,
+            Some(LinkService::Workbench)
+        );
     }
 
     #[test_case(false; "one_candidate")]

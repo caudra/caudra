@@ -229,9 +229,9 @@ use caudra_agent::types::{
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict, ImageSource,
-    McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId, SharedHistory,
-    SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalStatus, GoalVerdict,
+    ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
+    SharedHistory, SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
     project_for_inspection, record_tool_call,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
@@ -342,8 +342,6 @@ pub(super) const TASK_NOT_RUNNING: &str = "Only a running task can have its turn
 const REVIEW_READY_MSG: &str = "Review notes added to the prompt";
 const REVIEW_UNAVAILABLE_MSG: &str = "Nothing to review here yet";
 const SHELL_PASTE_EXPANDED_MSG: &str = "Expanded pasted text; press Enter again to run it";
-const IMPLEMENT_VERB: &str = "Implement";
-const IMPLEMENT_MSG_PREFIX: &str = "Implement the plan";
 const IMPLEMENT_CAPTURE_FAILED: &str = "Cannot implement plan";
 const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign each subagent a separate module and restrict its tests to that module to avoid interference.";
 const PERMISSION_BLOCKER: &str = "Permission requested";
@@ -7097,12 +7095,13 @@ impl App {
         then: impl FnOnce(&mut App, Result<Option<String>, ControlError>) + Send + 'static,
     ) {
         if self.session_runtime.is_none() {
+            let dismissed = self.state.goal.dismiss();
+            let finished = matches!(dismissed, Some(GoalStatus::Finished(_)));
+            let cleared = dismissed.map(|goal| goal.condition().to_owned());
             self.state.autopilot.drop_goal_ownership();
-            let cleared = self
-                .state
-                .goal
-                .clear()
-                .map(|goal| goal.condition.to_string());
+            if finished {
+                self.checkpoint_now();
+            }
             self.goal_cleared(cleared.as_deref(), false);
             return then(self, Ok(cleared));
         }
@@ -7686,7 +7685,12 @@ impl App {
                     BlockKind::Permission
                 }
                 Notification::AuthenticationRequired => BlockKind::Auth,
-                Notification::QuestionRequested | Notification::PlanReady => BlockKind::Question,
+                Notification::QuestionRequested => BlockKind::Question,
+                Notification::PlanReady
+                | Notification::AutopilotNeedsYou {
+                    wait: DecisionKind::Plan,
+                    ..
+                } => BlockKind::Plan,
                 Notification::AutopilotNeedsYou {
                     wait: DecisionKind::Permission,
                     ..
@@ -8660,10 +8664,7 @@ impl App {
     }
 
     fn implement_header(&self, target: &PlanTarget) -> String {
-        let header = match target {
-            PlanTarget::Local(path) => format!("{IMPLEMENT_MSG_PREFIX} from `{}`.", path.display()),
-            PlanTarget::Remote(_) => format!("{IMPLEMENT_VERB} {}.", plan::SESSION_PLAN_LABEL),
-        };
+        let header = plan::implement_header(target);
         if self.plan_form.parallel() {
             format!("{header} {IMPLEMENT_PARALLEL_HINT}")
         } else {

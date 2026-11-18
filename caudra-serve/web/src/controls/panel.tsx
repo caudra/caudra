@@ -1,28 +1,55 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { BotIcon } from "lucide-react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import {
   AUTOMATION_FEATURE,
   AUTOPILOT_FEATURE,
   GOAL_FEATURE,
+  GOAL_STATE_FEATURE,
   LIVE_SWITCH_FEATURE,
+  NO_GOAL_STATE,
   RETRY_NOW_FEATURE,
   UNREVERT_FEATURE,
+  REVERT_AT_FEATURE,
   WORKFLOW_FEATURE,
   automationList,
   workflowCatalog,
   workflowRuns,
+  type ActiveGoal,
   type AutomationEntry,
   type ControlResult,
+  type GoalPhase,
+  type GoalState,
   type WorkflowEntry,
   type WorkflowRun,
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "@/chat/density"
 import { SidePanel, SidePanelBody } from "@/components/side-panel"
-import { mergedRuns, runActions } from "@/controls/model"
+import {
+  AUTOPILOT_LABEL,
+  CLEAR_GOAL_LABEL,
+  DISMISS_GOAL_LABEL,
+  ENGAGE_AUTOPILOT,
+  GOAL_CONDITION_LABEL,
+  IDLE_HINT,
+  NEW_GOAL_LABEL,
+  REPLACE_GOAL_LABEL,
+  SET_BY_AUTOPILOT,
+  SET_GOAL_LABEL,
+  STOP_AUTOPILOT,
+  checksText,
+  goalStatus,
+  lastCheckText,
+  mergedRuns,
+  runActions,
+  setAtText,
+  UNDO_REVERT_LABEL,
+} from "@/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { useClickOutside } from "@/hooks/use-click-outside"
 import { hideKeyboard } from "@/lib/soft-keyboard"
@@ -32,70 +59,218 @@ export const AUTOPILOT_STOPPED_TEXT = "Autopilot stopped."
 export const WORKFLOW_STARTED_TEXT = "Workflow started."
 export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
 export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
-const AUTOPILOT_ON = "Autopilot is on."
 
-function GoalControls({ sessionId, ready, goal, autopilot }: { sessionId: string; ready: boolean; goal: boolean; autopilot: boolean }) {
-  const runtime = useApp((state) => controlsOf(state, sessionId).runtime)
-  const setGoal = useApp((state) => state.setGoal)
-  const clearGoal = useApp((state) => state.clearGoal)
+type Act = (request: () => Promise<string | null>) => void
+
+/** A condition field that sets the goal on Enter or with `submit`, and offers `extra` beside it. */
+function GoalForm({
+  condition,
+  setCondition,
+  submit,
+  disabled,
+  autoFocus = false,
+  extra,
+  onSubmit,
+}: {
+  condition: string
+  setCondition: (condition: string) => void
+  submit: string
+  disabled: boolean
+  autoFocus?: boolean
+  extra?: ReactNode
+  onSubmit: (condition: string) => void
+}) {
+  const text = condition.trim()
+  return (
+    <form
+      className="flex flex-col gap-2"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (text && !disabled) onSubmit(text)
+      }}
+    >
+      <Input
+        value={condition}
+        onChange={(event) => setCondition(event.target.value)}
+        aria-label={GOAL_CONDITION_LABEL}
+        placeholder="What counts as done"
+        autoFocus={autoFocus}
+        className="text-base md:text-sm"
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" className="min-h-11" disabled={disabled || !text}>
+          {submit}
+        </Button>
+        {extra}
+      </div>
+    </form>
+  )
+}
+
+const BADGES: Partial<Record<GoalPhase, "destructive" | "outline">> = { stalled: "destructive", finished: "outline" }
+const REPLACE_SUBMIT = "Replace goal"
+
+/** The owner's goal: its condition, how it stands, and Replace and Clear goal,
+ * or once it finished, its result with New goal and Dismiss. */
+function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string; state: GoalState; goal: ActiveGoal; disabled: boolean; act: Act }) {
+  const setGoal = useApp((app) => app.setGoal)
+  const clearGoal = useApp((app) => app.clearGoal)
+  const [draft, setDraft] = useState<{ number: number; condition: string } | null>(null)
+  const editing = draft?.number === goal.number ? draft : null
+  const finished = goal.phase === "finished"
+  const lastCheck = lastCheckText(goal)
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3" data-testid="active-goal" data-phase={goal.phase ?? "unknown"}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <span aria-live="polite">
+          <Badge variant={(goal.phase && BADGES[goal.phase]) || "secondary"} data-testid="goal-status">
+            {goalStatus(goal)}
+          </Badge>
+        </span>
+        {state.autopilot.ownsGoal && <span>{SET_BY_AUTOPILOT}</span>}
+      </div>
+      <p className="text-sm font-medium [overflow-wrap:anywhere]" data-testid="goal-condition">
+        {goal.condition}
+      </p>
+      <p className="text-xs text-muted-foreground">
+        {checksText(goal.evaluations)} · <time dateTime={new Date(goal.setAtMs).toISOString()}>{setAtText(goal.setAtMs, Date.now())}</time>
+      </p>
+      {goal.phase === "idle" && <p className="text-xs text-muted-foreground">{IDLE_HINT}</p>}
+      {lastCheck !== null && <p className="text-xs [overflow-wrap:anywhere]" data-testid="goal-last-check">{lastCheck}</p>}
+      {editing ? (
+        <GoalForm
+          condition={editing.condition}
+          setCondition={(condition) => setDraft({ number: goal.number, condition })}
+          submit={finished ? SET_GOAL_LABEL : REPLACE_SUBMIT}
+          disabled={disabled}
+          autoFocus
+          extra={
+            <Button type="button" variant="ghost" className="min-h-11" onClick={() => setDraft(null)}>
+              Cancel
+            </Button>
+          }
+          onSubmit={(condition) => act(() => setGoal(sessionId, condition))}
+        />
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => setDraft({ number: goal.number, condition: finished ? "" : goal.condition })}>
+            {finished ? NEW_GOAL_LABEL : REPLACE_GOAL_LABEL}
+          </Button>
+          <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act(() => clearGoal(sessionId))}>
+            {finished ? DISMISS_GOAL_LABEL : CLEAR_GOAL_LABEL}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Engage and Stop for a session that never reports whether autopilot is engaged, so either may apply. */
+function AutopilotButtons({ sessionId, pursue, disabled, act }: { sessionId: string; pursue: string | null; disabled: boolean; act: Act }) {
   const engageAutopilot = useApp((state) => state.engageAutopilot)
   const stopAutopilot = useApp((state) => state.stopAutopilot)
-  const [condition, setCondition] = useState("")
-  const { said, pending, run } = useControl()
-  const text = condition.trim()
-  const disabled = !ready || pending
   return (
-    <ControlSection title={goal ? "Goal" : "Autopilot"}>
-      {runtime.goal !== null && <p className="text-xs text-muted-foreground">{runtime.goal}</p>}
-      {runtime.autopilot && <p className="text-xs text-muted-foreground">{AUTOPILOT_ON}</p>}
-      {goal && (
-        <Input
-          value={condition}
-          onChange={(event) => setCondition(event.target.value)}
-          aria-label="Goal condition"
-          placeholder="What counts as done"
-          className="text-base md:text-sm"
-        />
-      )}
-      <div className="flex flex-wrap gap-2">
-        {goal && (
-          <>
-            <Button type="button" className="min-h-11" disabled={disabled || !text} onClick={() => void run(() => setGoal(sessionId, text))}>
-              Set goal
-            </Button>
-            <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => void run(() => clearGoal(sessionId))}>
-              Clear goal
-            </Button>
-          </>
-        )}
-        {autopilot && (
-          <>
-            <Button
-              type="button"
-              variant="outline"
-              className="min-h-11"
-              disabled={disabled}
-              onClick={() => void run(() => engageAutopilot(sessionId, text || undefined))}
-            >
-              Engage autopilot
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              className="min-h-11"
-              disabled={disabled}
-              onClick={() =>
-                void run(async () => {
+    <div className="flex flex-wrap gap-2">
+      <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act(() => engageAutopilot(sessionId, pursue ?? undefined))}>
+        {ENGAGE_AUTOPILOT}
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        className="min-h-11"
+        disabled={disabled}
+        onClick={() =>
+          act(async () => {
+            await stopAutopilot(sessionId)
+            return AUTOPILOT_STOPPED_TEXT
+          })
+        }
+      >
+        {STOP_AUTOPILOT}
+      </Button>
+    </div>
+  )
+}
+
+/** Turns autopilot on or off. Turned on with no goal set, it pursues `pursue` when there is one. */
+function AutopilotSwitch({ sessionId, engaged, pursue, disabled, act }: { sessionId: string; engaged: boolean; pursue: string | null; disabled: boolean; act: Act }) {
+  const engageAutopilot = useApp((state) => state.engageAutopilot)
+  const stopAutopilot = useApp((state) => state.stopAutopilot)
+  return (
+    <div className="flex flex-col gap-1">
+      <Toggle
+        variant="outline"
+        aria-label={AUTOPILOT_LABEL}
+        pressed={engaged}
+        disabled={disabled}
+        onPressedChange={(on) =>
+          act(
+            on
+              ? () => engageAutopilot(sessionId, pursue ?? undefined)
+              : async () => {
                   await stopAutopilot(sessionId)
                   return AUTOPILOT_STOPPED_TEXT
-                })
-              }
-            >
-              Stop autopilot
-            </Button>
-          </>
-        )}
-      </div>
+                }
+          )
+        }
+        className="min-h-11 gap-2 self-start px-3 data-[state=on]:bg-foreground/15"
+      >
+        <BotIcon aria-hidden />
+        {AUTOPILOT_LABEL}
+        <span className="text-muted-foreground" data-testid="autopilot-state">
+          {engaged ? "On" : "Off"}
+        </span>
+      </Toggle>
+      {!engaged && (
+        <p className="text-xs text-muted-foreground">
+          Answers prompts, questions, and plans for you, so the session keeps working on its own.
+          {pursue !== null && " Turning it on also sets the goal you typed."}
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** Goal and autopilot as the owner reports them under `goal/state`. Without
+ * it, only what runtime events said while this page listened. */
+function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId: string; ready: boolean; goal: boolean; autopilot: boolean; synced: boolean }) {
+  const runtime = useApp((state) => controlsOf(state, sessionId).runtime)
+  const reported = useApp((state) => controlsOf(state, sessionId).goalState)
+  const setGoal = useApp((state) => state.setGoal)
+  const clearGoal = useApp((state) => state.clearGoal)
+  const [condition, setCondition] = useState("")
+  const { said, pending, run } = useControl()
+  const disabled = !ready || pending
+  const act: Act = (request) => void run(request)
+  const state = synced ? (reported ?? NO_GOAL_STATE) : null
+  const shown = state?.goal ?? null
+  const pursue = goal && shown === null && condition.trim() ? condition.trim() : null
+  return (
+    <ControlSection title={goal ? "Goal" : AUTOPILOT_LABEL}>
+      {state === null && runtime.goal !== null && <p className="text-xs text-muted-foreground">{runtime.goal}</p>}
+      {goal && state !== null && shown !== null && <GoalCard sessionId={sessionId} state={state} goal={shown} disabled={disabled} act={act} />}
+      {goal && shown === null && (
+        <GoalForm
+          condition={condition}
+          setCondition={setCondition}
+          submit={SET_GOAL_LABEL}
+          disabled={disabled}
+          extra={
+            state === null && (
+              <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act(() => clearGoal(sessionId))}>
+                {CLEAR_GOAL_LABEL}
+              </Button>
+            )
+          }
+          onSubmit={(text) => act(() => setGoal(sessionId, text))}
+        />
+      )}
+      {autopilot &&
+        (state === null ? (
+          <AutopilotButtons sessionId={sessionId} pursue={pursue} disabled={disabled} act={act} />
+        ) : (
+          <AutopilotSwitch sessionId={sessionId} engaged={state.autopilot.engaged} pursue={pursue} disabled={disabled} act={act} />
+        ))}
       <SaidLine said={said} />
     </ControlSection>
   )
@@ -300,7 +475,7 @@ function Unrevert({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   return (
     <ControlSection title="Revert">
       <Button type="button" variant="outline" className="min-h-11 self-start" disabled={!ready || pending} onClick={() => void run(() => unrevert(sessionId))}>
-        Undo the last revert
+        {UNDO_REVERT_LABEL}
       </Button>
       <SaidLine said={said} />
     </ControlSection>
@@ -313,6 +488,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
+  const pendingRevert = useApp((state) => controlsOf(state, sessionId).pendingRevert)
   const panel = useRef<HTMLElement>(null)
   useClickOutside(panel, close)
   useEffect(hideKeyboard, [])
@@ -329,7 +505,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
       <SidePanelBody data-testid="controls-body">
         <DensityControl sessionId={sessionId} />
         {(has(GOAL_FEATURE) || has(AUTOPILOT_FEATURE)) && (
-          <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} />
+          <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} synced={has(GOAL_STATE_FEATURE)} />
         )}
         {has(WORKFLOW_FEATURE) && <WorkflowControls sessionId={sessionId} ready={ready} />}
         {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
@@ -343,7 +519,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
             <RetryNow sessionId={sessionId} ready={ready} />
           </ControlSection>
         )}
-        {has(UNREVERT_FEATURE) && <Unrevert sessionId={sessionId} ready={ready} />}
+        {has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert) && <Unrevert sessionId={sessionId} ready={ready} />}
       </SidePanelBody>
     </SidePanel>
   )

@@ -403,6 +403,8 @@ pub struct StoredActiveGoal {
     /// run, which starts once the session is quiet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kickoff_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
 }
 
 /// A goal's wait on a change outside the session: its `attempt`th in a row,
@@ -2226,7 +2228,7 @@ mod tests {
     use super::StoredThinking;
     use super::{
         ARCHIVE_DIR, ARCHIVE_KEEP, ARCHIVE_MAX_BYTES, DEFAULT_TITLE, LOG_FORMAT_VERSION,
-        MAX_TITLE_LEN, SESSION_VERSION, SESSIONS_DIR, StoredAutomationControls,
+        MAX_TITLE_LEN, SESSION_VERSION, SESSIONS_DIR, StoredActiveGoal, StoredAutomationControls,
         StoredDeliveryBackoff, StoredImage, StoredInboundPolicy, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPauseLatch, StoredPauseSource, StoredPeerControls,
         StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
@@ -2251,6 +2253,25 @@ mod tests {
     type TestSession = Session<Value, Value, Value>;
 
     const RUN_STARTED_AT: i64 = 1_000;
+
+    #[test_case(false; "legacy_active_goal")]
+    #[test_case(true; "stalled_goal")]
+    fn goal_stall_is_optional_metadata(stalled: bool) {
+        const CONDITION: &str = "all tests pass";
+        let mut goal: StoredActiveGoal =
+            serde_json::from_value(serde_json::json!({"condition": CONDITION})).unwrap();
+        assert!(!goal.stalled);
+        goal.stalled = stalled;
+        let encoded = serde_json::to_value(&goal).unwrap();
+        assert_eq!(
+            encoded.get("stalled"),
+            stalled.then_some(&Value::Bool(true))
+        );
+        assert_eq!(
+            serde_json::from_value::<StoredActiveGoal>(encoded).unwrap(),
+            goal
+        );
+    }
 
     #[test_case(false; "legacy_unknown")]
     #[test_case(true; "new_exact_zero")]

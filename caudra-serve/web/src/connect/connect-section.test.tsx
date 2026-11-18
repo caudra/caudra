@@ -83,7 +83,7 @@ function server(initial = OFF, readStatus?: () => Promise<Response>) {
     schedule: (flush) => queueMicrotask(flush),
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
-    page: { host: PAGE_HOST, assign: (url) => { opened.push(url) } },
+    page: { protocol: "https:", host: PAGE_HOST, assign: (url) => { opened.push(url) } },
   })
   return { fake, store, asked, bodies, opened }
 }

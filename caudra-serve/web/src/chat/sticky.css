@@ -1,0 +1,47 @@
+/* On the timeline, a row's header stays at the top while the rest of the row
+ * is in sight, then leaves with the row's end. A header in a row inside
+ * another one pins below its parent's header: a scope takes the line its own
+ * header pins at, and adds that header's measured height for what it holds.
+ * A header is opaque in the colour of the ground it sits on, and draws over
+ * the headers of the rows it holds, one layer per level, so a row scrolling
+ * out under it never covers it. The list's scroller isolates these layers. */
+.timeline-row {
+  --sticky-ground: var(--background);
+  --sticky-layer: 20;
+}
+.timeline-row .sticky-scope {
+  --sticky-height: 0px;
+  --sticky-outer: var(--sticky-top, 0px);
+  --sticky-outer-layer: var(--sticky-layer);
+  --sticky-under: var(--sticky-ground);
+  scroll-margin-top: var(--sticky-outer);
+}
+.timeline-row .sticky-scope > :not(.sticky-header) {
+  --sticky-top: calc(var(--sticky-outer) + var(--sticky-height));
+  --sticky-layer: max(1, var(--sticky-outer-layer) - 1);
+}
+.timeline-row .sticky-scope > .sticky-header {
+  position: sticky;
+  top: var(--sticky-top, 0px);
+  z-index: var(--sticky-layer);
+  container-type: scroll-state;
+}
+/* Any background of the header's own, such as a hover's, wins over the ground. */
+:where(.timeline-row .sticky-scope > .sticky-header) {
+  background-color: var(--sticky-ground);
+}
+/* A summary spans its row, so nothing shows beside it once it pins. */
+.timeline-row .sticky-scope > summary.sticky-header {
+  width: auto;
+}
+/* A pinned header casts a faint shadow on what scrolls under it. */
+@container scroll-state(stuck: top) {
+  .timeline-row .sticky-scope > .sticky-header::after {
+    position: absolute;
+    inset: 100% 0 auto;
+    height: 0.375rem;
+    background: linear-gradient(color-mix(in oklab, var(--foreground) 10%, transparent), transparent);
+    content: "";
+    pointer-events: none;
+  }
+}

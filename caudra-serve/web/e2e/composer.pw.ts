@@ -22,12 +22,12 @@ import {
 } from "./model"
 import { dragRow, insideBox, overlapDown, rowNeighbours, shownOnTop, slotNeighbours, trayRows, type Neighbours } from "./queue"
 import { lastTurnMenu, revealEarlier } from "./timeline"
-import { turnActionsLabel } from "../src/chat/turn/facts"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
 import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionLabel, sectionHeading, type QueueAction, type Section } from "../src/composer/lanes"
 import { MENU_LABELS, NEXT_LABEL, hintText } from "../src/composer/send-keys"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 import { QUEUE_CHANGED, QUEUE_REFUSAL_TEXTS } from "../src/acp/controls"
+import { startSession } from "./actions"
 
 const UNSENT = "Keep this per-session draft."
 const LARGE_TEXT = "Large pasted context.\n".repeat(1800)
@@ -94,10 +94,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   })
   const login = stdout.match(/#code=[A-Za-z0-9_-]+/)![0]
   await page.goto(`/${login}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, project)
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()
   await input.fill(UNSENT)
@@ -499,10 +496,10 @@ test("composer shares its server queue, favourites, file context and rewind acro
   if (features.includes(RETRY_FEATURE))
     await expect(page.getByRole("menuitem", { name: "Retry", exact: true })).toBeEnabled()
   else
-    await expect(page.getByRole("menuitem", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+    await expect(page.getByRole("menuitem", { name: "Retry", exact: true })).toHaveCount(0)
   await page.keyboard.press("Escape")
   await expect(page.getByRole("menu")).toHaveCount(0)
-  const imageTurnMenu = page.getByRole("button", { name: turnActionsLabel(imagePrompt) })
+  const imageTurnMenu = page.getByTestId("user-message").filter({ hasText: imagePrompt }).getByTestId("row-details")
   await revealEarlier(page, imageTurnMenu)
   await imageTurnMenu.focus()
   await page.keyboard.press("Enter")

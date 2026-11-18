@@ -3,10 +3,10 @@ import { CpuIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 
 import { doneCount, todosOf } from "@/chat/todos/model"
 import { modelsOf } from "@/chat/machine/selectors"
+import type { ChatTarget } from "@/chat/reveal"
 import { formatTokens } from "@/chat/turn/facts"
 import { useNow } from "@/hooks/use-now"
 import { nodeOf } from "@/lib/node"
-import { TaskLink } from "@/orchestration/task-link"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, PLACE_HUES, placeHue, type Attention } from "@/sessions/organization"
@@ -21,6 +21,7 @@ const CONTEXT = "Context"
 export const FIRST_PROMPT = "First prompt"
 export const LAST_PROMPT = "Last prompt"
 const DETAIL = "flex min-w-0 items-center gap-1.5 text-muted-foreground [&_svg]:size-3 [&_svg]:shrink-0"
+const JUMP = "min-w-0 truncate text-left underline decoration-muted-foreground/50 underline-offset-4 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
 
 function Prompt({ label, text, testId }: { label: string; text: string; testId: string }) {
   return (
@@ -38,9 +39,14 @@ export function planProgress(done: number, total: number): string {
 /** A session in more words than its row or rail icon: its status, its
  * first and last prompts, its model, what it runs, how far its plan and
  * context are when the page has it loaded, and where it is. */
-export function RailCard({ session, pill }: { session: ListedSession; pill: Attention | null }) {
+export function RailCard({ session, pill, onReveal }: { session: ListedSession; pill: Attention | null; onReveal: () => void }) {
   const now = useNow()
   const status = useSessionStatus(session.id)
+  const revealInChat = useApp((state) => state.revealInChat)
+  const reveal = (target: ChatTarget) => {
+    onReveal()
+    revealInChat(session, target)
+  }
   const plan = useApp((state) => todosOf(state.sessions[session.id], null))
   const usage = useApp((state) => state.sessions[session.id]?.usage ?? null)
   const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
@@ -76,9 +82,9 @@ export function RailCard({ session, pill }: { session: ListedSession; pill: Atte
           {listed.map((subagent) => (
             <li key={subagent.id} className={DETAIL}>
               <LoaderCircleIcon aria-hidden className="animate-spin" />
-              <TaskLink sessionId={session.id} taskId={subagent.id} className="min-h-0">
-                <span className="truncate">{subagent.name}</span>
-              </TaskLink>
+              <button type="button" className={JUMP} onClick={() => reveal({ kind: "subagent", id: subagent.id })}>
+                {subagent.name}
+              </button>
             </li>
           ))}
           {more > 0 && <li className="pl-4.5 text-muted-foreground">{moreSubagents(more)}</li>}
@@ -87,7 +93,9 @@ export function RailCard({ session, pill }: { session: ListedSession; pill: Atte
       {shells > 0 && (
         <p className={DETAIL} data-testid="card-shells">
           <SquareTerminalIcon aria-hidden />
-          {shellsLabel(shells)}
+          <button type="button" className={JUMP} onClick={() => reveal({ kind: "shell" })}>
+            {shellsLabel(shells)}
+          </button>
         </p>
       )}
       {plan.length > 0 && (

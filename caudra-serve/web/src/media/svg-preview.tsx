@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import { MinusIcon, PlusIcon, RotateCwIcon } from "lucide-react"
 
-import { mediaError, mediaRequest, sourceUrl, svgDataUrl, svgFrameTicket } from "./client"
+import { mediaError, mediaRequest, svgDataUrl, svgFrameTicket } from "./client"
+import { sourceUrl } from "./source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "./model"

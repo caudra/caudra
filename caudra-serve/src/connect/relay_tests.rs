@@ -50,6 +50,7 @@ use super::{
 };
 use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+use crate::addresses::{ADDRESSES_PATH, Address, AddressKind, Addresses};
 use crate::auth::{FOREIGN_ORIGIN, LOGIN_FRAGMENT, TOO_MANY_SIGN_INS, UNKNOWN_HOST};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH, NO_REFERRER};
 use crate::terminal::TERMINAL_PROTOCOL;
@@ -670,6 +671,57 @@ fn signing_in_through_the_relay_needs_the_https_origin_of_its_host(
         )
         .unwrap();
     assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+}
+
+/// The mobile app sends its device token and the HTTPS origin of the
+/// connect host it targets. Nothing stands in for an Origin it leaves out.
+#[test_case(Some(OWN_ORIGIN), StatusCode::OK ; "its_targets_https_origin")]
+#[test_case(None, StatusCode::FORBIDDEN ; "no_origin")]
+fn device_token_changes_things_through_the_relay_only_with_its_targets_origin(
+    origin: Option<&str>,
+    expected: StatusCode,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let token = hub.device_token();
+    let request = relay
+        .browser(&host)
+        .post(https_url(&host, TICKET_PATH))
+        .bearer_auth(&token);
+    let request = match origin {
+        Some(origin) => request.header(ORIGIN, origin.replace(HOST_PLACEHOLDER, &host)),
+        None => request,
+    };
+
+    let reply = relay.browse(request).unwrap();
+
+    assert_eq!(reply.status, expected, "{}", reply.body);
+    if origin.is_none() {
+        assert_eq!(reply.body, FOREIGN_ORIGIN);
+    }
+}
+
+#[test]
+fn addresses_list_the_connect_host_while_it_is_on() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let token = hub.device_token();
+
+    let reply = hub.send(Method::GET, ADDRESSES_PATH, |request| {
+        request.bearer_auth(&token)
+    });
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let listed: Addresses = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        listed.addresses,
+        vec![Address {
+            kind: AddressKind::Connect,
+            url: https_url(&host, ""),
+        }]
+    );
 }
 
 #[test_case(LAN_HOST ; "a_lan_address")]

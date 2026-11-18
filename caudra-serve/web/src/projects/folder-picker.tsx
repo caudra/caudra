@@ -11,7 +11,7 @@ import { baseName, childPath, folderCrumbs, parentPath } from "@/lib/paths"
 import { toggleSetting } from "@/lib/toggle-setting"
 import type { Folders } from "@/projects/api"
 import { projectsOf, useApp } from "@/store"
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 
 export const FOLDER_PATH = "Folder path"
 export const SHOW_HIDDEN = "Show hidden"

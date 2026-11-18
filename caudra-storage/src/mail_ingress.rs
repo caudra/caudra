@@ -16,11 +16,9 @@ use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64,
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 use crate::{StateDir, StorageError};
 
-/// Schema 58: the sender provenance the hub attests on recorded messages,
-/// and the ingress token tables.
+/// Schema 58: the ingress tokens, with what the chains each starts may spend
+/// a day, their daily usage and their idempotency records.
 pub(crate) const TABLES: &str = r#"
-ALTER TABLE messages ADD COLUMN sender_node TEXT;
-ALTER TABLE messages ADD COLUMN sender_token TEXT;
 CREATE TABLE mail_tokens (
     token_id        TEXT PRIMARY KEY,
     label           TEXT NOT NULL,
@@ -33,7 +31,8 @@ CREATE TABLE mail_tokens (
     created_ms      INTEGER NOT NULL,
     revoked_ms      INTEGER,
     last_used_ms    INTEGER,
-    signed         INTEGER NOT NULL DEFAULT 0 CHECK (signed IN (0, 1))
+    signed          INTEGER NOT NULL DEFAULT 0 CHECK (signed IN (0, 1)),
+    daily_micros    INTEGER CHECK (daily_micros >= 0)
 );
 CREATE TABLE mail_token_usage (
     token_id TEXT NOT NULL REFERENCES mail_tokens(token_id) ON DELETE CASCADE,
@@ -53,10 +52,6 @@ CREATE TABLE mail_idempotency (
 );
 CREATE INDEX mail_idempotency_created ON mail_idempotency(token_id, created_ms);
 "#;
-
-/// Schema 60: what the chains a token starts may spend a day.
-pub(crate) const SPEND_LIMIT: &str =
-    "ALTER TABLE mail_tokens ADD COLUMN daily_micros INTEGER CHECK (daily_micros >= 0);";
 
 pub const SECRET_HASH_BYTES: usize = 32;
 /// How long a request id answers a replay with its first result.

@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test"
 
 import { emptySession } from "@/chat/reducer"
+import type { Ask } from "@/chat/types"
 import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
 import { listedSession, type ListedSession } from "@/sessions/api"
 import {
   activity,
   age,
   attention,
+  byWorkingOrder,
   JUST_NOW,
   organize,
   pinOrder,
@@ -19,6 +21,7 @@ import {
   section,
   shownOrder,
   stepped,
+  workingOrder,
   type Attention,
   type RecentGroup,
   type Section,
@@ -37,6 +40,7 @@ const status = (state: SessionStatus["state"]): SessionStatus => ({
 test.each([
   [{ blocked: "permission" }, "approval"],
   [{ blocked: "question" }, "input"],
+  [{ blocked: "plan" }, "plan"],
   ["working", "working"],
   ["error", "failed"],
   ["idle", "unseen"],
@@ -57,6 +61,15 @@ test("approval wins over working, failure and unseen completion, and an unfinish
   expect(attention(status("idle"), { ...session, failure: null }, false)).toBeNull()
 })
 
+const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
+
+test("a finished plan waits behind an open ask and a turn this page started, and before failure", () => {
+  const asking = { ...emptySession(ROW.id, ROW.cwd), failure: "failed" }
+  expect(attention(status({ blocked: "plan" }), asking, true)).toBe("plan")
+  expect(attention(status({ blocked: "plan" }), { ...asking, asks: [PERMISSION] }, true)).toBe("approval")
+  expect(attention(status({ blocked: "plan" }), { ...asking, turn: { promptId: null } }, true)).toBe("working")
+})
+
 test("a holder that went offline says nothing of what its session does", () => {
   expect(attention({ ...status({ blocked: "permission" }), offline: true })).toBeNull()
 })
@@ -64,6 +77,7 @@ test("a holder that went offline says nothing of what its session does", () => {
 test.each<[Partial<ListedSession>, Attention | null, Section]>([
   [{ pinned: true }, "approval", "needs"],
   [{ pinned: true }, "input", "needs"],
+  [{ pinned: true }, "plan", "needs"],
   [{ pinned: true }, "failed", "needs"],
   [{ pinned: true }, "working", "pinned"],
   [{ pinned: true }, "unseen", "pinned"],
@@ -145,7 +159,8 @@ test("ACP arrangements accept the discovery contract and tolerate old servers", 
 
 test.each<[(Attention | null)[], Attention | null]>([
   [["working", "unseen", "failed", "input", "approval"], "approval"],
-  [["working", "unseen", "failed", "input"], "input"],
+  [["working", "unseen", "failed", "input", "plan"], "input"],
+  [["working", "unseen", "failed", "plan"], "plan"],
   [["working", "unseen", "failed"], "failed"],
   [["working", null, "unseen"], "unseen"],
   [[null, "working"], "working"],
@@ -220,6 +235,32 @@ test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
   const groups = railRows(organize(rows, pill), pill)
 
   expect(groups.map((group) => [group.section, group.rows.map((marked) => marked.id)])).toEqual(expected)
+})
+
+test.each<[string, string[], string[], string[]]>([
+  ["a session that starts working goes first", ["a", "b"], ["b", "c", "a"], ["c", "a", "b"]],
+  ["a session that stops working leaves, and the rest keep their order", ["a", "b", "c"], ["c", "a"], ["a", "c"]],
+  ["sessions that start together keep their given order", [], ["b", "a"], ["b", "a"]],
+  ["sessions that start as others stop go first", ["a", "b"], ["d", "b", "c"], ["d", "c", "b"]],
+])("%s", (_, previous, working, expected) => {
+  expect(workingOrder(previous, working)).toEqual(expected)
+})
+
+test.each([
+  ["the same sessions in another order", ["b", "a"]],
+  ["no session at all", []],
+])("the working order stays the same array for %s", (_, working) => {
+  const previous = working.toSorted()
+
+  expect(workingOrder(previous, working)).toBe(previous)
+})
+
+test("rows follow the working order, and rows it lacks go last in their own order", () => {
+  const rows = ["late", "first", "unknown", "second", "other"].map((id): ListedSession => ({ ...ROW, id }))
+
+  const ordered = byWorkingOrder(rows, ["first", "second", "late"])
+
+  expect(ordered.map((row) => row.id)).toEqual(["first", "second", "late", "unknown", "other"])
 })
 
 test.each<[string | null, -1 | 1, string]>([

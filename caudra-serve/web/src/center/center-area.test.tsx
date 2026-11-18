@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { attachmentsWaiting } from "@/browser/target"
 import { CenterArea } from "@/center/center-area"
-import { activeTab, chatTab, chatTabId, FIRST_CHAT_TAB, tabId } from "@/center/model"
+import { activeTab, chatTab, chatTabId, HOME_TAB, tabId } from "@/center/model"
 import { sessionTitle } from "@/chat/chat-pane"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -88,7 +88,7 @@ test("one pane shows its tabs, and only the chosen one's content", async () => {
 
   const panes = document.querySelectorAll(PANE)
   expect(panes).toHaveLength(1)
-  expect(tabNames(panes[0]!)).toEqual(["New chat", "Terminal", "Terminal"])
+  expect(tabNames(panes[0]!)).toEqual(["Home", "Terminal", "Terminal"])
   expect(document.querySelector(SIGN_IN)!.closest("[hidden]")).toBeNull()
 })
 
@@ -121,12 +121,12 @@ test("a split shows two panes and moves the content without remounting it", asyn
   await mount(store)
   const chat = document.querySelector(SIGN_IN)
 
-  await act(async () => store.getState().splitCenterTab(FIRST_CHAT_TAB, "main", "right"))
+  await act(async () => store.getState().splitCenterTab(HOME_TAB, "main", "right"))
 
   const panes = document.querySelectorAll(PANE)
   expect(panes).toHaveLength(2)
   expect(tabNames(panes[0]!)).toEqual(["Terminal", "Terminal"])
-  expect(tabNames(panes[1]!)).toEqual(["New chat"])
+  expect(tabNames(panes[1]!)).toEqual(["Home"])
   expect(panes[1]!.getAttribute("aria-label")).toBe("Pane 2")
   expect(document.querySelector(SIGN_IN)).toBe(chat)
   expect(panes[1]!.contains(chat)).toBe(true)
@@ -162,7 +162,7 @@ test.each<["right" | "bottom" | "left" | "top", number]>([
   await mount(store)
   expect(document.querySelectorAll(PANEL_TOGGLE)).toHaveLength(1)
 
-  await act(async () => store.getState().splitCenterTab(FIRST_CHAT_TAB, "main", edge))
+  await act(async () => store.getState().splitCenterTab(HOME_TAB, "main", edge))
 
   const panes = [...document.querySelectorAll(PANE)]
   expect(panes.map((pane) => pane.querySelector(PANEL_TOGGLE) !== null)).toEqual([corner === 0, corner === 1])
@@ -245,7 +245,7 @@ test("pinned tabs lead the bar, and their pin button unpins them", async () => {
   await act(async () => document.querySelector<HTMLElement>(UNPIN)!.click())
 
   expect(document.querySelector(PINNED)).toBeNull()
-  expect(store.getState().center.groups.main).toMatchObject({ tabs: [tabId(SECOND), FIRST_CHAT_TAB, tabId(FIRST)] })
+  expect(store.getState().center.groups.main).toMatchObject({ tabs: [tabId(SECOND), HOME_TAB, tabId(FIRST)] })
   expect(store.getState().center.groups.main!.pinned).toBeUndefined()
 })
 
@@ -285,7 +285,7 @@ test("a narrow screen's bar shows the shown tab, and its count opens every pane'
   await act(async () => switcher().click())
 
   const rows = [...allTabs()!.querySelectorAll<HTMLElement>(TAB)]
-  expect(rows.map((row) => row.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([tabId(SECOND), FIRST_CHAT_TAB, tabId(FIRST)])
+  expect(rows.map((row) => row.closest("[data-tab-id]")!.getAttribute("data-tab-id"))).toEqual([tabId(SECOND), HOME_TAB, tabId(FIRST)])
   expect(rows.map((row) => row.getAttribute("aria-selected"))).toEqual(["false", "false", "true"])
   expect(document.querySelector(`[role="dialog"] button[aria-haspopup="menu"]`)!.textContent).toBe(NEW_TAB)
 

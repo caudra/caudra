@@ -1,0 +1,40 @@
+appId: ${APP_ID}
+---
+- extendedWaitUntil:
+    visible:
+      id: (pairing-link|add-server)
+    timeout: 120000
+- runFlow:
+    when:
+      visible:
+        id: add-server
+    commands:
+      - tapOn:
+          id: add-server
+- extendedWaitUntil:
+    visible:
+      id: pairing-link
+    timeout: 30000
+- tapOn:
+    id: pairing-link
+- eraseText
+- setClipboard: ${PAIRING_LINK}
+- pasteText
+- hideKeyboard
+- tapOn:
+    id: pair
+- extendedWaitUntil:
+    visible:
+      id: push-explainer-enable
+    timeout: 30000
+- tapOn:
+    id: push-explainer-enable
+- tapOn:
+    text: Allow
+    optional: true
+- extendedWaitUntil:
+    visible:
+      id: session-${SESSION_ID}
+    timeout: 30000
+- assertVisible:
+    id: sessions

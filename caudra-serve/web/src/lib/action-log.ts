@@ -100,7 +100,7 @@ export class ActionLog implements ActionLogView {
 
 /** Whether the page keeps the log: in a dev build, or once the flag is set
  * in storage that answers. */
-export function actionLogEnabled(storage: Pick<Storage, "getItem">, dev: boolean): boolean {
+export function actionLogEnabled(storage: { getItem: (key: string) => string | null }, dev: boolean): boolean {
   if (dev) return true
   try {
     return storage.getItem(ACTION_LOG_FLAG) === "1"

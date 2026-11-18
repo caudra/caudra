@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/sidebar"
 import { useNow } from "@/hooks/use-now"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
+import { DELETE, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "@/sessions/delete-sessions"
 import { recentGroups, shownOrder, type Section } from "@/sessions/organization"
 import { picked, selectedLabel, SelectionContext, type Selection } from "@/sessions/selection"
 import {
@@ -317,8 +318,11 @@ function OrganizedSessions() {
     anchor.current = null
     setSelected(NOTHING)
   }
+  const [deleting, setDeleting] = useState<ListedSession[] | null>(null)
+  const held = useAnyHeldInTerminal(chosen)
   const selection: Selection = {
     selected,
+    chosen,
     pick: (id, range) => {
       const order = visibleRows(list.current!).map((row) => row.dataset.sessionId!)
       setSelected(picked(selected, order, id, range ? anchor.current : null))
@@ -364,11 +368,24 @@ function OrganizedSessions() {
               >
                 {ARCHIVE}
               </Button>
+              <span title={held ? HELD_IN_TERMINAL : undefined}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 text-xs text-destructive"
+                  disabled={held}
+                  onClick={() => setDeleting(chosen)}
+                  data-testid="delete-selected"
+                >
+                  {DELETE}
+                </Button>
+              </span>
               <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
                 {CLEAR}
               </Button>
             </div>
           )}
+          {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
           {organized.needs.length > 0 && (
             <section aria-label={NEEDS_YOU} data-section="needs">
               <h3 className={HEADING}>

@@ -6,14 +6,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use agent_client_protocol_schema::v1::ErrorCode;
 use caudra_agent::StoredSession;
 use caudra_agent::agent::change_recording::RecordClient;
 use caudra_agent::session::changes::{
     ChangeServiceFactory, ChangeStores, fetch_index, files_pending, holder_of,
 };
-use caudra_providers::{ContentBlock, Message, Role, resolve_history_head};
+use caudra_providers::{
+    ContentBlock, HistoryItem, HistoryItemKind, Message, Role, active_history_items,
+    resolve_history_head,
+};
 use caudra_storage::StateDir;
-use caudra_storage::id::{ItemId, SessionId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::projects::workspace_key;
 use caudra_storage::sessions::{RecordCoverage, SessionLease};
 use caudra_workcell::WorkcellHost;
@@ -26,9 +30,13 @@ use test_case::test_case;
 use super::native::open_tab;
 use super::{Client, Host, Models, Reply, Script, isolated, params};
 use crate::controls::{SESSION_REVERT, SESSION_UNREVERT};
+use crate::methods::{META_PENDING_REVERT, REVERT_AT_FEATURE};
+use crate::rewind::SESSION_FORK_BEFORE;
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
+use crate::session::REVERT_PENDING_METHOD;
 use crate::test_support::{SELECTED_SPEC, history_items};
-use crate::{AcpParams, AcpRuntime, locked};
+use crate::translate::META_NAMESPACE;
+use crate::{AcpParams, AcpRuntime, locked, structured};
 
 const PROJECT: &str = "reverting";
 const PROMPT: &str = "change the file";
@@ -38,11 +46,18 @@ const CHANGED: &str = "a.txt";
 const BEFORE: &str = "before";
 const AFTER: &str = "after";
 const CALL_ID: &str = "call-1";
+const SECOND_CALL_ID: &str = "call-2";
+const UNKNOWN_CALL: &str = "call-missing";
+const TOOL: &str = "file_read";
+const THOUGHT: &str = "reading";
+const DONE: &str = "done";
 const BOTH: &str = "both";
 const FILES: &str = "files";
+const CONVERSATION: &str = "conversation";
 const PREVIEW: &str = "preview";
 const APPLIED: &str = "applied";
 const REFUSED: &str = "refused";
+const TARGET: &str = "target";
 const BUSY: &str = "busy";
 const ELSEWHERE: &str = "elsewhere";
 const ALLOW_ONCE: &str = "allow_once";
@@ -368,6 +383,398 @@ fn a_revert_beside_a_working_session_in_its_directory_is_refused_as_busy(sibling
         } else {
             assert_eq!(beside, json!({"status": PREVIEW}));
         }
+    });
+}
+
+/// A stored session, in a project of its own, whose prompt got a reply that thought, wrote and
+/// called a tool, and a closing reply once the call came back.
+struct Anchored {
+    cwd: PathBuf,
+    sid: Value,
+    items: Vec<HistoryItem>,
+    script: Script,
+}
+
+impl Anchored {
+    fn new(host: &Host) -> Self {
+        Self::holding(
+            host,
+            &[
+                tool_calls(&[CALL_ID]),
+                tool_results(&[CALL_ID]),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text { text: DONE.into() }],
+                    ..Default::default()
+                },
+            ],
+        )
+    }
+
+    /// A session whose reply called two tools at once and got only the first one's result.
+    fn unresolved(host: &Host) -> Self {
+        Self::holding(
+            host,
+            &[
+                tool_calls(&[CALL_ID, SECOND_CALL_ID]),
+                tool_results(&[CALL_ID]),
+            ],
+        )
+    }
+
+    /// A stored session whose prompt got the reply `after` goes on with.
+    fn holding(host: &Host, after: &[Message]) -> Self {
+        let (cwd, script) = host.connect().project(PROJECT);
+        let mut stored = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
+        stored.replace_messages(history_items(
+            &[vec![Message::user(PROMPT.into())], after.to_vec()].concat(),
+        ));
+        stored.save(&StateDir::resolve().unwrap()).unwrap();
+        Self {
+            sid: json!(SessionRef::from(stored.id).to_string()),
+            items: stored.messages().to_vec(),
+            cwd,
+            script,
+        }
+    }
+
+    /// The `at` a web client names `row` by, and how many of the conversation's items a
+    /// revert there keeps.
+    fn at(&self, row: &Row) -> (Value, usize) {
+        let (prompt, reply) = (self.items[0].group_id, self.items[1].group_id);
+        let kept = |kind: fn(&HistoryItemKind) -> bool| {
+            self.items.iter().position(|item| kind(&item.kind)).unwrap() + 1
+        };
+        match row {
+            Row::Prompt => (json!({"messageId": prompt, "role": "user"}), 0),
+            Row::Agent => (
+                json!({"messageId": reply, "role": "agent"}),
+                kept(
+                    |kind| matches!(kind, HistoryItemKind::AssistantText { text, .. } if text == REPLY),
+                ),
+            ),
+            Row::Thought => (
+                json!({"messageId": reply, "role": "thought", "part": 0}),
+                kept(|kind| matches!(kind, HistoryItemKind::Reasoning { .. })),
+            ),
+            Row::ToolCall => (
+                json!({"toolCallId": CALL_ID}),
+                kept(|kind| matches!(kind, HistoryItemKind::ToolResult { .. })),
+            ),
+        }
+    }
+
+    /// The `at` of a row this conversation lacks, as `lacking` names it.
+    fn lacking(&self, lacking: &Lacking) -> Value {
+        match lacking {
+            Lacking::Call => json!({"toolCallId": UNKNOWN_CALL}),
+            Lacking::Message => json!({"messageId": MessageId::generate(), "role": "agent"}),
+            Lacking::ThoughtRun => {
+                json!({"messageId": self.items[1].group_id, "role": "thought", "part": 1})
+            }
+            Lacking::Result => json!({"toolCallId": SECOND_CALL_ID}),
+        }
+    }
+
+    fn fork_at(&self, client: &mut Client, at: Value) -> Value {
+        let id = client.request(
+            SESSION_FORK_BEFORE,
+            json!({"sessionId": self.sid, "cwd": self.cwd, "mcpServers": [], "at": at}),
+        );
+        client.response(id)
+    }
+
+    fn revert_at(&self, client: &mut Client, at: Value) -> Value {
+        let id = client.request(
+            SESSION_REVERT,
+            json!({"sessionId": self.sid, "at": at, "mode": CONVERSATION}),
+        );
+        client.response(id)["result"].take()
+    }
+
+    fn stored(&self) -> StoredSession {
+        stored(&self.sid)
+    }
+}
+
+enum Row {
+    Prompt,
+    Agent,
+    Thought,
+    ToolCall,
+}
+
+/// A row an anchor names that its conversation has nothing to go back to at.
+enum Lacking {
+    Call,
+    Message,
+    ThoughtRun,
+    /// The call made beside one that got its result, which got none.
+    Result,
+}
+
+impl Lacking {
+    fn conversation(&self, host: &Host) -> Anchored {
+        match self {
+            Self::Result => Anchored::unresolved(host),
+            _ => Anchored::new(host),
+        }
+    }
+}
+
+/// The reply that calls the tools `ids` names at once, after it thought and wrote.
+fn tool_calls(ids: &[&str]) -> Message {
+    let calls = ids.iter().map(|id| ContentBlock::ToolUse {
+        id: (*id).into(),
+        name: TOOL.into(),
+        input: json!({}),
+        thought_signature: None,
+    });
+    Message {
+        role: Role::Assistant,
+        content: [
+            ContentBlock::thinking(THOUGHT.into(), None),
+            ContentBlock::Text { text: REPLY.into() },
+        ]
+        .into_iter()
+        .chain(calls)
+        .collect(),
+        ..Default::default()
+    }
+}
+
+fn tool_results(ids: &[&str]) -> Message {
+    Message {
+        role: Role::User,
+        content: ids
+            .iter()
+            .map(|id| ContentBlock::ToolResult {
+                tool_use_id: (*id).into(),
+                content: AFTER.into(),
+                is_error: false,
+                output_ref: None,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn stored(sid: &Value) -> StoredSession {
+    let session: SessionRef = sid.as_str().unwrap().parse().unwrap();
+    StoredSession::load(session.id(), &StateDir::resolve().unwrap()).unwrap()
+}
+
+/// How many items of its conversation `session` holds up to its head.
+fn kept(session: &StoredSession) -> usize {
+    active_history_items(session.messages(), head(session))
+        .unwrap()
+        .len()
+}
+
+/// A client that reads `_caudra/*` updates, which is offered [`REVERT_AT_FEATURE`].
+fn structured(host: &Host) -> Client {
+    host.connect_as(&json!({"_meta": {structured::CAPABILITY: 1}}))
+}
+
+/// The `pending` of each `_caudra/session/revertPending` among `frames`.
+fn pending_moves(frames: &[Value]) -> Vec<Value> {
+    frames
+        .iter()
+        .filter(|frame| frame["method"] == REVERT_PENDING_METHOD)
+        .map(|frame| frame["params"]["pending"].clone())
+        .collect()
+}
+
+fn next_pending_move(client: &Client) -> Value {
+    let frames = client.until(|frame| frame["method"] == REVERT_PENDING_METHOD);
+    pending_moves(&frames).pop().unwrap()
+}
+
+/// A revert at the anchor a client names a row by keeps what the TUI's revert of that row
+/// keeps, and a prompt comes back as the draft.
+#[test_case(Row::Prompt ; "prompt")]
+#[test_case(Row::Agent ; "agent")]
+#[test_case(Row::Thought ; "thought_part")]
+#[test_case(Row::ToolCall ; "tool_call")]
+fn a_revert_at_an_anchor_keeps_what_its_row_shows(row: Row) {
+    isolated(|| {
+        let host = Host::start();
+        let anchored = Anchored::new(&host);
+        let mut client = structured(&host);
+        client.load(&anchored.sid, &anchored.cwd);
+        let (at, expected) = anchored.at(&row);
+
+        let reverted = anchored.revert_at(&mut client, at);
+        let session = anchored.stored();
+        host.shutdown();
+
+        assert_eq!(reverted, json!({"status": APPLIED}));
+        assert_eq!(kept(&session), expected);
+        assert!(session.meta.pending_revert.is_some());
+    });
+}
+
+/// An anchor the conversation has nothing to go back to at is refused as the revert's target,
+/// the conversation kept.
+#[test_case(Lacking::Call ; "unknown_call")]
+#[test_case(Lacking::Message ; "unknown_message")]
+#[test_case(Lacking::ThoughtRun ; "thought_run_the_message_lacks")]
+#[test_case(Lacking::Result ; "call_without_its_result")]
+fn a_revert_at_an_anchor_the_conversation_lacks_is_refused(lacking: Lacking) {
+    isolated(|| {
+        let host = Host::start();
+        let anchored = lacking.conversation(&host);
+        let mut client = structured(&host);
+        client.load(&anchored.sid, &anchored.cwd);
+
+        let refused = anchored.revert_at(&mut client, anchored.lacking(&lacking));
+        let session = anchored.stored();
+        host.shutdown();
+
+        assert_eq!(refused["status"], REFUSED, "{refused}");
+        assert_eq!(refused["reason"], TARGET);
+        assert_eq!(kept(&session), anchored.items.len());
+    });
+}
+
+/// A fork at an anchor the conversation has nothing to go back to at fails as the client's
+/// mistake, from a session this server runs or one it only stored, and forks nothing.
+#[test_case(Lacking::Call, true ; "unknown_call_running")]
+#[test_case(Lacking::Message, true ; "unknown_message_running")]
+#[test_case(Lacking::ThoughtRun, true ; "thought_run_running")]
+#[test_case(Lacking::Result, true ; "call_without_its_result_running")]
+#[test_case(Lacking::Call, false ; "unknown_call_stored")]
+#[test_case(Lacking::Message, false ; "unknown_message_stored")]
+#[test_case(Lacking::ThoughtRun, false ; "thought_run_stored")]
+#[test_case(Lacking::Result, false ; "call_without_its_result_stored")]
+fn a_fork_at_an_anchor_the_conversation_lacks_is_refused(lacking: Lacking, running: bool) {
+    isolated(|| {
+        let host = Host::start();
+        let anchored = lacking.conversation(&host);
+        let mut client = structured(&host);
+        if running {
+            client.load(&anchored.sid, &anchored.cwd);
+        }
+
+        let answer = anchored.fork_at(&mut client, anchored.lacking(&lacking));
+        host.shutdown();
+
+        assert_eq!(
+            answer["error"]["code"],
+            i32::from(ErrorCode::InvalidParams),
+            "{answer}"
+        );
+    });
+}
+
+/// A fork at an anchor holds what a revert there keeps, from a session this server runs or
+/// one it only stored.
+#[test_case(Row::Prompt, true ; "prompt_running")]
+#[test_case(Row::Agent, true ; "agent_running")]
+#[test_case(Row::Thought, true ; "thought_part_running")]
+#[test_case(Row::ToolCall, true ; "tool_call_running")]
+#[test_case(Row::Prompt, false ; "prompt_stored")]
+#[test_case(Row::Agent, false ; "agent_stored")]
+#[test_case(Row::ToolCall, false ; "tool_call_stored")]
+fn a_fork_at_an_anchor_holds_what_a_revert_there_keeps(row: Row, running: bool) {
+    isolated(|| {
+        let host = Host::start();
+        let anchored = Anchored::new(&host);
+        let mut client = structured(&host);
+        if running {
+            client.load(&anchored.sid, &anchored.cwd);
+        }
+        let (at, expected) = anchored.at(&row);
+
+        let forked = anchored.fork_at(&mut client, at)["result"]["sessionId"].clone();
+        let fork = stored(&forked);
+        let source = anchored.stored();
+        host.shutdown();
+
+        assert_ne!(forked, anchored.sid);
+        assert_eq!(kept(&fork), expected);
+        assert_eq!(kept(&source), anchored.items.len());
+        let draft = matches!(row, Row::Prompt).then_some(PROMPT);
+        assert_eq!(fork.meta.input_draft.as_deref(), draft);
+    });
+}
+
+/// Every structured client of a session hears it stand in a revert and leave it, by
+/// Unrevert or by a new prompt, even one that has not reloaded since the revert's boundary,
+/// and a client reads where the session stands as it loads it.
+#[test]
+fn every_structured_client_hears_the_pending_revert_move() {
+    isolated(|| {
+        let host = Host::start();
+        let anchored = Anchored::new(&host);
+        let mut reverter = structured(&host);
+        let opened = reverter.load(&anchored.sid, &anchored.cwd);
+        let mut watcher = structured(&host);
+        watcher.load(&anchored.sid, &anchored.cwd);
+        let (at, _) = anchored.at(&Row::Agent);
+
+        anchored.revert_at(&mut reverter, at.clone());
+        let reverted = next_pending_move(&watcher);
+        let reloaded = reverter.load(&anchored.sid, &anchored.cwd);
+        let unreverting = status(
+            &mut reverter,
+            SESSION_UNREVERT,
+            json!({"sessionId": anchored.sid}),
+        );
+        let unreverted = next_pending_move(&watcher);
+        reverter.load(&anchored.sid, &anchored.cwd);
+        anchored.revert_at(&mut reverter, at);
+        let reverted_again = next_pending_move(&watcher);
+        reverter.load(&anchored.sid, &anchored.cwd);
+        anchored.script.reply(Reply::Text(REPLY));
+        let prompt = reverter.prompt(&anchored.sid, NEW_WORK);
+        reverter.turn(prompt, ALLOW_ONCE);
+        let prompted = next_pending_move(&watcher);
+        host.shutdown();
+
+        let pending_of = |frames: &[Value]| {
+            frames.last().unwrap()["result"]["_meta"][META_NAMESPACE][META_PENDING_REVERT].clone()
+        };
+        assert_eq!(pending_of(&opened), json!(false));
+        assert_eq!(pending_of(&reloaded), json!(true));
+        assert_eq!(unreverting, APPLIED);
+        assert_eq!(
+            [reverted, unreverted, reverted_again, prompted],
+            [json!(true), json!(false), json!(true), json!(false)]
+        );
+    });
+}
+
+/// A plain client neither reads where the session stands nor hears it move: by the time a
+/// structured client heard the move, the plain one would have been sent it too.
+#[test]
+fn a_plain_client_never_hears_of_the_pending_revert() {
+    isolated(|| {
+        let host = Host::start();
+        let anchored = Anchored::new(&host);
+        let mut reverter = structured(&host);
+        reverter.load(&anchored.sid, &anchored.cwd);
+        let mut watcher = structured(&host);
+        watcher.load(&anchored.sid, &anchored.cwd);
+        let mut plain = host.connect();
+        let opened = plain.load(&anchored.sid, &anchored.cwd);
+        let (at, _) = anchored.at(&Row::Agent);
+
+        anchored.revert_at(&mut reverter, at);
+        next_pending_move(&watcher);
+        let flushed = plain.request(SESSION_UNREVERT, json!({"sessionId": anchored.sid}));
+        let heard = plain.until_response(flushed);
+        host.shutdown();
+
+        let meta = &opened.last().unwrap()["result"]["_meta"][META_NAMESPACE];
+        assert!(meta.get(META_PENDING_REVERT).is_none());
+        assert!(
+            !meta["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(REVERT_AT_FEATURE))
+        );
+        assert!(pending_moves(&heard).is_empty());
     });
 }
 

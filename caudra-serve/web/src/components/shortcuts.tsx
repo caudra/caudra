@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react"
+import { lazy, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { activeTab, shownSessions } from "@/center/model"
 import { NEW_FILE } from "@/center/new-tab-items"
 import { NEW_PICKER_TITLE, NewTabPicker } from "@/center/new-tab-picker"
-import { useChatActions, useTabBindings } from "@/center/tab-menu"
+import { newChatTab, useChatActions, useTabBindings } from "@/center/tab-menu"
 import { ASK_KEYS } from "@/chat/attention"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
@@ -13,7 +13,7 @@ import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
 import { showTodoSheet, todoSource, useTodoPanel } from "@/chat/todos/panel-setting"
 import { useDocumentTitle } from "@/components/document-title"
 import { settingsActions } from "@/components/settings-menu"
-import { ShellContext, type Shell } from "@/components/shell"
+import { NEW_SESSION, ShellContext, type Shell } from "@/components/shell"
 import {
   Dialog,
   DialogBody,
@@ -47,7 +47,7 @@ import { WebhooksPanel } from "@/webhooks/webhooks-panel"
 import { InboxPanel } from "@/inbox/inbox-panel"
 import { usePanel } from "@/router"
 import type { ListedSession } from "@/sessions/api"
-import { useApp, webhooksOn } from "@/store"
+import { StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "@/lib/toast"
 import { recordVisit } from "@/palette/ranking"
@@ -72,7 +72,6 @@ const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
 const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
 const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
-const NewSession = lazy(() => import("@/sessions/new-session"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
@@ -94,12 +93,11 @@ const FIELD_KEYS = [
 /** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
 export function Shortcuts({ children }: { children: ReactNode }) {
   const router = useRouter()
+  const store = useContext(StoreContext)!
   const [help, setHelp] = useState(false)
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
-  const [creating, setCreating] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [starting, setStarting] = useState(false)
   const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "webhooks" | "inbox" | "issues" | null>(null)
   const worktree = useWorktree()
   const boardTree = useBoardWorktree(worktree)
@@ -111,12 +109,15 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     return descriptor?.capabilities.change_requests ? [{ descriptor }] : []
   }))
   const returnFromHelp = useFocusReturn(help)
-  const returnFromCreating = useFocusReturn(creating)
   const returnFromSheet = useFocusReturn(sheet !== null)
   const shell = useMemo<Shell>(
     () => ({
       openPalette: () => setPalette(true),
-      newSession: () => setCreating(true),
+      newSession: () => {
+        const state = store.getState()
+        state.openCenterTab(newChatTab(state), { group: state.center.activeGroup, focus: true })
+        void router.navigate({ to: "/", search: { panel: "chat" } })
+      },
       openHelp: () => setHelp(true),
       openDevices: () => setSheet("devices"),
       openNodes: () => setSheet("nodes"),
@@ -327,7 +328,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               ...bindings
                 .filter((binding) => binding.run && !PALETTE_SKIPS.has(binding.id))
                 .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
-              ...(online ? [{ id: "new-session", label: "New session", run: shell.newSession }] : []),
+              ...(online ? [{ id: "new-session", label: NEW_SESSION, run: shell.newSession }] : []),
               { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
               ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
               ...chatActions,
@@ -401,39 +402,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               ))}
             </dl>
           </DialogBody>
-        </DialogContent>
-      </Dialog>
-      <Dialog
-        open={creating}
-        onOpenChange={(value) => {
-          if (!starting) setCreating(value)
-        }}
-      >
-        <DialogContent
-          showCloseButton={!starting}
-          onCloseAutoFocus={returnFromCreating}
-          className="sm:max-w-lg"
-        >
-          <DialogHeader>
-            <DialogTitle>New session</DialogTitle>
-            <DialogDescription>Choose a project, worktree and model.</DialogDescription>
-          </DialogHeader>
-          {creating && (
-            <Suspense fallback={<p role="status">Loading session options…</p>}>
-              <NewSession
-                dialog
-                onBusyChange={setStarting}
-                complete={(id) => {
-                  setCreating(false)
-                  void router.navigate({
-                    to: "/sessions/$sessionId",
-                    params: { sessionId: id },
-                    search: { panel: "chat" },
-                  })
-                }}
-              />
-            </Suspense>
-          )}
         </DialogContent>
       </Dialog>
     </ShellContext.Provider>

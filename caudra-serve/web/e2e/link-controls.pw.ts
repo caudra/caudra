@@ -18,7 +18,7 @@ const ALT_SCREEN = "\x1b[?1049h"
 const PRIVATE_CHIP = "ADE · private"
 const MIN_TOUCH_TARGET = 44
 const REVIEW_APPROVAL = "Review"
-const TURN_ACTIONS = /^Turn actions/
+const TURN_ACTIONS = /^Actions for prompt · /
 const QUEUED_IN_TUI = "Queued in the TUI while a run goes."
 
 interface Instance { instance: string; pid: number }

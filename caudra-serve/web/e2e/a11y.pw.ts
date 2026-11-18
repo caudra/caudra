@@ -7,13 +7,14 @@ import { promisify } from "node:util"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { ALL_TABS } from "../src/lib/menu-labels"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
 const MIN_TOUCH_TARGET = 44
 const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Controls", "Session menu", "Message", "Attach images"]
-const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 1`, "Menu", "Session menu", "Message", "Attach images", "Tabs", "Files", "Changes", "Tasks"]
+const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 2`, "Menu", "Session menu", "Message", "Attach images", "Tabs", "Files", "Changes", "Tasks"]
 
 type CspWindow = Window & { violations: string[] }
 
@@ -21,11 +22,7 @@ async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
 }
 
 const focused = (page: Page) => page.evaluate(() => {
@@ -75,7 +72,7 @@ test("keyboard reaches every region with a visible focus, focus returns, motion 
   }
   await call.locator(".tool-toggle").first().focus()
   await page.keyboard.press("Shift+F10")
-  const callDetails = page.getByRole("dialog", { name: "Details" })
+  const callDetails = page.getByRole("menu", { name: "Row actions" })
   await expect(callDetails).toBeVisible()
   await expect(callDetails).toHaveAttribute("data-testid", "row-details-panel")
   await page.keyboard.press("Escape")
@@ -90,8 +87,8 @@ test("keyboard reaches every region with a visible focus, focus returns, motion 
   await expect(page.getByRole("dialog", { name: "Go to anything" })).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(prompt).toBeFocused()
-  const trigger = page.getByRole("button", { name: phone ? "Toggle Sidebar" : "New session", exact: true })
-  const sheet = page.getByRole("dialog", { name: phone ? "Sidebar" : "New session" })
+  const trigger = page.getByRole("button", { name: phone ? "Toggle Sidebar" : "Search everything", exact: true })
+  const sheet = page.getByRole("dialog", { name: phone ? "Sidebar" : "Go to anything" })
   await page.emulateMedia({ reducedMotion: "reduce" })
   await trigger.focus()
   await page.keyboard.press("Enter")

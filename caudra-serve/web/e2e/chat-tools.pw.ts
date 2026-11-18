@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS, THINK_LINES, THINK_PROMPT, THINK_REPLY } from "./model"
 import { shoot } from "./timeline"
+import { startSession } from "./actions"
 import { AT_END_PX } from "../src/chat/follow"
 import { THINKING_LABEL, THOUGHT_LABEL } from "../src/chat/reasoning-summary"
 
@@ -32,6 +33,12 @@ const MIN_TOUCH_PX = 44
 /** The tallest a row under another row may be under a mouse. */
 const MAX_NESTED_ROW_PX = 28
 const NO_BORDER = ["0px", "0px", "0px", "0px"]
+const STICKY_ID = "chat-tools-sticky"
+const STICKY_SHOTS = "sticky-headers"
+/** Enough reads that a batch of them runs taller than the view. */
+const STICKY_READS = 40
+/** How far apart two edges may land and still meet. */
+const EDGE_PX = 1
 
 /** The command block of the call the scripted model streams. */
 const DRAFTED_CODE = '[data-row-key*="tool:fixture-"] [data-testid="code-block"] code'
@@ -69,10 +76,7 @@ async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   return runtime
 }
 
@@ -415,6 +419,83 @@ test("calls inside calls are rows on a rail, never boxes", async ({ page }, info
   await page.keyboard.press("Space")
   await expect(first).toHaveAttribute("aria-expanded", "false")
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await page.getByTestId("stop").click()
+})
+
+/** A failed batch, so a card open from the start, whose first call is an open batch of its own,
+ * each of them too tall for the view. */
+function longBatch() {
+  const reads = Array.from({ length: STICKY_READS }, (_, index) => ({ tool: "file_read", effect: "read_only", summary: `notes-${index}.md`, status: "Success" }))
+  const inner = { tool: "batch", effect: "mutating", summary: "inner batch", status: "Success", output: { Batch: { entries: reads, text: "" } } }
+  return { ...fixture("batch"), output: { Batch: { entries: [inner, ...reads], text: "" } } }
+}
+
+/** Scrolls the timeline so the point `fraction` of the way down `element` sits at its top edge. */
+async function scrollTo(element: Locator, fraction: number) {
+  await element.evaluate((node, fraction) => {
+    const list = node.closest<HTMLElement>('[data-testid="message-list"]')!
+    const box = node.getBoundingClientRect()
+    list.scrollTop += box.top + box.height * fraction - list.getBoundingClientRect().top
+  }, fraction)
+  await paint(element.page())
+}
+
+const edges = async (element: Locator) => {
+  const box = (await element.boundingBox())!
+  return { top: box.y, bottom: box.y + box.height }
+}
+
+/** Whether `header` draws over whatever scrolls under it, at the middle of its line. */
+const onTop = (header: Locator) =>
+  header.evaluate((node) => {
+    const box = node.getBoundingClientRect()
+    return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))
+  })
+
+test("a card's header stays at the top while its body scrolls under it, a header inside pins below it, and both leave with their rows", async ({ page }, info) => {
+  await start(page)
+  await reply(page, "sticky-above", paragraphs("Earlier"))
+  await call(page, STICKY_ID, "failed", longBatch())
+  await reply(page, "sticky-below", paragraphs("Later"))
+  const card = toolRow(page, STICKY_ID).getByTestId("tool-card")
+  await expect(card).toHaveAttribute("data-frame", "card")
+  await expect(card).toHaveAttribute("data-open", "true")
+  const header = card.locator(":scope > .tool-header")
+  const inner = card.getByTestId("nested-call").first()
+  const innerHeader = inner.locator(":scope > .tool-header")
+  await expect(innerHeader.locator(".tool-toggle")).toHaveAttribute("aria-expanded", "true")
+  const list = page.getByTestId("message-list")
+  await list.dispatchEvent("wheel", { deltaY: -1 })
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  const view = await edges(list)
+
+  await scrollTo(inner, 0.5)
+  const pinned = await edges(header)
+  expect(Math.abs(pinned.top - view.top)).toBeLessThan(EDGE_PX)
+  await expect(header).toBeInViewport()
+  expect(Math.abs((await edges(innerHeader)).top - pinned.bottom)).toBeLessThan(EDGE_PX)
+  expect(await onTop(header)).toBe(true)
+  expect(await onTop(innerHeader)).toBe(true)
+  await shoot(page, info, STICKY_SHOTS, "nested-pinned")
+
+  await scrollTo(inner, 0.995)
+  expect(await onTop(header)).toBe(true)
+
+  await scrollTo(card, 0.9)
+  expect(Math.abs((await edges(header)).top - view.top)).toBeLessThan(EDGE_PX)
+  expect(await onTop(header)).toBe(true)
+  expect((await edges(innerHeader)).bottom).toBeLessThanOrEqual(pinned.bottom + EDGE_PX)
+
+  await scrollTo(card, 1)
+  expect((await edges(header)).bottom).toBeLessThanOrEqual(view.top + EDGE_PX)
+
+  await scrollTo(card, 0.5)
+  expect(Math.abs((await edges(header)).top - view.top)).toBeLessThan(EDGE_PX)
+  await header.locator(".tool-toggle").click()
+  await expect(card).toHaveAttribute("data-open", "false")
+  await paint(page)
+  await expect(header).toBeInViewport()
+  expect((await edges(card)).top).toBeGreaterThanOrEqual(view.top - EDGE_PX)
   await page.getByTestId("stop").click()
 })
 

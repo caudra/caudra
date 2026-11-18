@@ -922,6 +922,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::Access;
     use crate::acp_socket::TICKET_PATH;
+    use crate::addresses::ADDRESSES_PATH;
     use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
@@ -942,6 +943,7 @@ pub(crate) mod tests {
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
+    use crate::push::{SELF_PUSH_PATH, VAPID_PATH};
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
@@ -950,7 +952,7 @@ pub(crate) mod tests {
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
     };
     use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
-    use crate::workbench::{PUBLISH_PATH, TEMPLATES_PATH};
+    use crate::workbench::{OVERVIEW_PATH, PUBLISH_PATH, TEMPLATES_PATH};
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const SEARCHED_WORD: &str = "deploy";
@@ -986,7 +988,11 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 59] = [
+    const HUB_ROUTES: [(Method, &str); 63] = [
+        (Method::GET, ADDRESSES_PATH),
+        (Method::GET, VAPID_PATH),
+        (Method::PUT, SELF_PUSH_PATH),
+        (Method::DELETE, SELF_PUSH_PATH),
         (Method::GET, CONNECT_PATH),
         (Method::POST, CONNECT_PATH),
         (Method::DELETE, CONNECT_PATH),
@@ -1048,7 +1054,7 @@ pub(crate) mod tests {
         (Method::POST, TICKETS_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 24] = [
+    const NODE_ROUTES: [(Method, &str); 25] = [
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),
@@ -1063,6 +1069,7 @@ pub(crate) mod tests {
         (Method::GET, projects::FOLDERS_PATH),
         (Method::POST, PUBLISH_PATH),
         (Method::GET, TEMPLATES_PATH),
+        (Method::GET, OVERVIEW_PATH),
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),
@@ -1785,6 +1792,34 @@ pub(crate) mod tests {
             assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         } else {
             assert_eq!(reply.status, StatusCode::FORBIDDEN);
+            assert_eq!(reply.body, FOREIGN_ORIGIN);
+        }
+    }
+
+    /// The mobile app sends its device token and the origin of the server
+    /// it targets, as a page that server served would. Nothing stands in
+    /// for an Origin it leaves out.
+    #[test_case(true, StatusCode::OK ; "its_targets_origin")]
+    #[test_case(false, StatusCode::FORBIDDEN ; "no_origin")]
+    fn device_token_changes_things_directly_only_with_its_targets_origin(
+        origin: bool,
+        expected: StatusCode,
+    ) {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let reply = if origin {
+            server.send(Method::POST, TICKET_PATH, |request| {
+                request.bearer_auth(&token)
+            })
+        } else {
+            server.send_without_origin(Method::POST, TICKET_PATH, |request| {
+                request.bearer_auth(&token)
+            })
+        };
+
+        assert_eq!(reply.status, expected, "{}", reply.body);
+        if !origin {
             assert_eq!(reply.body, FOREIGN_ORIGIN);
         }
     }

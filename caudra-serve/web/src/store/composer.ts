@@ -1,6 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
-import { toast } from "sonner"
 import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
@@ -8,6 +7,7 @@ import { COMPACT_FEATURE, COMPACT_PROMPT, QUEUE_LANES_FEATURE } from "@/acp/cont
 import {
   EMPTY_DRAFT,
   MAX_TEXT_BYTES,
+  MAX_ATTACHMENTS,
   byteLength,
   contextAttachment,
   draftRefusal,
@@ -15,6 +15,7 @@ import {
   promptBlocks,
   promptLabel,
   unquoted,
+  textAttachment,
   type Attachment,
   type Context,
   type Draft,
@@ -24,6 +25,7 @@ import { promptDefers } from "@/composer/lanes"
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
 import { RETURNED_SEPARATOR, withReturned, type ReturnedGuidance } from "@/composer/task-lanes"
 import { signedIn } from "@/lib/api"
+import type { Notifier } from "@/lib/notifier"
 import type { AppState } from "@/store"
 import { sessionFeatures } from "@/store/chat"
 import { controlsOf } from "@/store/controls"
@@ -48,14 +50,22 @@ const contextSchema = z.object({
     .optional()
 })
 const returnedSchema = z.object({ id: z.string(), text: z.string().max(MAX_TEXT_BYTES), edited: z.boolean() })
+const savedAttachmentSchema = z.discriminatedUnion("kind", [
+  contextSchema.extend({ kind: z.literal("context") }),
+  z.object({ kind: z.literal("text"), name: z.string().max(MAX_TEXT_BYTES), text: z.string().max(MAX_TEXT_BYTES), inline: z.literal(true) }),
+])
 const savedSchema = z
   .record(
     z.string(),
     z.object({
       text: z.string().max(MAX_TEXT_BYTES),
       contexts: z.array(contextSchema).optional(),
+      attachments: z.array(savedAttachmentSchema).optional(),
       history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT),
       returned: z.record(z.string(), z.array(returnedSchema)).optional()
+    }).refine((entry) => {
+      const pastes = entry.attachments?.filter((item) => item.kind === "text") ?? []
+      return pastes.length <= MAX_ATTACHMENTS && byteLength(entry.text) + pastes.reduce((sum, paste) => sum + byteLength(paste.text), 0) <= MAX_TEXT_BYTES
     })
   )
   .refine((value) => Object.keys(value).length <= DRAFT_SESSION_LIMIT)
@@ -106,7 +116,8 @@ export function recall(history: string[], index: number, direction: -1 | 1): { t
 
 export function createComposerSlice(
   fetch: Fetch,
-  storage: TokenStorage
+  storage: TokenStorage,
+  notify: Notifier
 ): StateCreator<AppState, [], [], ComposerState> {
   let saved: SavedDrafts = {}
   try {
@@ -128,13 +139,14 @@ export function createComposerSlice(
       let size = 2
       for (const id of ids) {
         const draft = controlsOf(get(), id).queueEdit?.stash ?? drafts[id]
-        const contexts = (draft?.attachments ?? []).flatMap((item) =>
-          item.kind === "context" ? [{ label: item.name, text: item.text, source: item.source }] : []
+        const attachments = (draft?.attachments ?? []).flatMap((item): z.infer<typeof savedAttachmentSchema>[] =>
+          item.kind === "context" ? [{ kind: "context", label: item.name, text: item.text, source: item.source }]
+            : item.kind === "text" && item.inline ? [{ kind: "text", name: item.name, text: item.text, inline: true }] : []
         )
         const returned = returnedGuidance[id]
         const entry: SavedDrafts[string] = {
           text: draft?.text ?? "",
-          ...(contexts.length && { contexts }),
+          ...(attachments.length && { attachments }),
           history: [],
           ...(returned && { returned })
         }
@@ -166,7 +178,7 @@ export function createComposerSlice(
     function accept(sessionId: string, next: Draft) {
       const refusal = draftRefusal(next)
       if (refusal) {
-        toast.error(refusal)
+        notify.error(refusal)
         return false
       }
       get().setDraft(sessionId, next)
@@ -180,7 +192,7 @@ export function createComposerSlice(
       drafts: Object.fromEntries(
         Object.entries(saved).map(([id, entry]) => [
           id,
-          { text: entry.text, attachments: (entry.contexts ?? []).map(contextAttachment) }
+          { text: entry.text, attachments: entry.attachments?.map((item) => item.kind === "context" ? contextAttachment(item) : { ...textAttachment(item.text), name: item.name, inline: true as const }) ?? (entry.contexts ?? []).map(contextAttachment) }
         ])
       ),
       promptHistory: Object.fromEntries(Object.entries(saved).map(([id, entry]) => [id, entry.history])),
@@ -214,7 +226,7 @@ export function createComposerSlice(
         const quoting = unquoted(outsideDraft(sessionId), [context])
         if (quoting.length === 0) return true
         if (!context.text.trim()) {
-          toast.error(EMPTY_CONTEXT)
+          notify.error(EMPTY_CONTEXT)
           return false
         }
         return get().addAttachments(sessionId, quoting)
@@ -226,12 +238,12 @@ export function createComposerSlice(
         if (edit === null) return accept(sessionId, next)
         const refusal = draftRefusal(next)
         if (refusal) {
-          toast.error(refusal)
+          notify.error(refusal)
           return false
         }
         get().patchControls(sessionId, { queueEdit: { ...edit, stash: next } })
         persist(sessionId)
-        toast(ADDED_TO_STASH)
+        notify.message(ADDED_TO_STASH)
         return true
       },
       updateAttachment: (sessionId, attachment) => {

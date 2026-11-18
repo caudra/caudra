@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { startSession } from "./actions"
 
 const IMAGE = "picture.png"
 const DATA = "data.bin"
@@ -85,10 +86,7 @@ test("binary diffs compare images and bytes, and binary files open in hex or as 
   await writeFile(join(root, IMAGE), after)
   await writeFile(join(root, SOUND), wav(880))
 
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, root)
   const session = new URL(page.url()).pathname
 
   await page.goto(`${session}?panel=changes`)

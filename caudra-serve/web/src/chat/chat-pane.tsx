@@ -1,11 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
 
 import type { EditRequest } from "@/acp/changes"
-import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
+import { TurnChanges } from "@/changes/turn-changes"
+import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
 import { AttentionSeat } from "@/chat/attention-seat"
+import { PlanReady } from "@/chat/plan-ready"
 import { ChatActions, offersSideQuestion } from "@/chat/chat-actions"
 import { ChildView, useChildMode } from "@/chat/children/child-view"
 import { ParentContext, useParentSource } from "@/chat/children/source"
@@ -13,6 +15,7 @@ import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
+import { revealKeys } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "@/chat/todos/panel"
 import { SessionControlsPanel } from "@/controls/button"
@@ -36,7 +39,6 @@ import {
   type Reach,
 } from "@/store"
 
-export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
 export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
 const BtwPanel = lazy(() => import("@/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
@@ -175,11 +177,18 @@ function Session({ session }: { session: ChatSession }) {
     (messageId: string) => (
       <div className="turn-end">
         <TurnChanges sessionId={session.id} messageId={messageId} />
-        <TurnFooter sessionId={session.id} messageId={messageId} />
+        <TurnFooter messageId={messageId} />
       </div>
     ),
     [session.id]
   )
+  const revealing = useApp((state) => state.chatReveal[session.id])
+  const revealedInChat = useApp((state) => state.revealedInChat)
+  const reveal = useMemo(() => (revealing === undefined ? undefined : revealKeys(session, revealing)), [session, revealing])
+  const revealed = useCallback(() => revealedInChat(session.id), [revealedInChat, session.id])
+  useEffect(() => {
+    if (reveal?.length === 0 && session.readiness !== "loading") revealed()
+  }, [reveal, session.readiness, revealed])
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
   const actions = useMemo(
@@ -202,6 +211,7 @@ function Session({ session }: { session: ChatSession }) {
   const seat = (
     <fieldset disabled={!writable} className="contents">
       <AttentionSeat sessionId={session.id} asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
+      <PlanReady sessionId={session.id} />
     </fieldset>
   )
   const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />
@@ -216,7 +226,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">

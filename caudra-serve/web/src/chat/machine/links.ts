@@ -1,3 +1,4 @@
+import { STALE_GOAL_REVISION } from "@/acp/controls"
 import { TOO_BIG_CLOSE } from "@/acp/socket"
 import { LINK_DISABLED_CLOSE, linkEnd } from "@/lib/link-end"
 import { SELF_NODE } from "@/lib/node"
@@ -74,7 +75,9 @@ function retry(ctx: Ctx, key: string) {
 /** A dropped socket costs the page its live view of the node's sessions,
  * not the sessions, which run on there: what was waiting on the socket
  * gives up, and the next socket loads each session again, but for those it
- * was loading when it closed as too big to send. */
+ * was loading when it closed as too big to send. A goal state stays shown,
+ * and the owner's next word replaces it, since a restarted owner counts its
+ * revisions from the start again. */
 function lost(ctx: Ctx, key: string, channel: number, code: number | null) {
   emit(ctx, { type: "AbortDirectories", key })
   const onLink = (sessionId: string) => sessionKey(ctx.m, sessionId) === key
@@ -101,6 +104,10 @@ function lost(ctx: Ctx, key: string, channel: number, code: number | null) {
   }
   for (const sessionId in ctx.m.settledAsks) {
     if (onLink(sessionId)) ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
+  }
+  for (const sessionId in ctx.world.sessionControls) {
+    const held = ctx.world.sessionControls[sessionId]!.goalState
+    if (onLink(sessionId) && held && held.revision !== STALE_GOAL_REVISION) emit(ctx, { type: "StaleGoalState", sessionId })
   }
 }
 

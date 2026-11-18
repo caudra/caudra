@@ -18,9 +18,15 @@ export interface AcpSocket {
 
 export type OpenSocket = (ticket: string, node: NodeId, instance?: string) => Promise<AcpSocket>
 
-export function socketUrl(location: Pick<Location, "protocol" | "host">, node: NodeId, instance?: string): string {
-  const scheme = location.protocol === "https:" ? "wss:" : "ws:"
-  return instancePath(`${scheme}//${location.host}${ACP_PATH}?node=${node}`, instance)
+/** The server a page or app reaches: the page's own location on the web. */
+export interface ServerAddress {
+  readonly protocol: string
+  readonly host: string
+}
+
+export function socketUrl(server: ServerAddress, node: NodeId, instance?: string): string {
+  const scheme = server.protocol === "https:" ? "wss:" : "ws:"
+  return instancePath(`${scheme}//${server.host}${ACP_PATH}?node=${node}`, instance)
 }
 
 /** Opens the socket with a one-time ticket, which never enters the URL. */

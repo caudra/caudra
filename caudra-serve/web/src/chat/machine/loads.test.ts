@@ -270,6 +270,16 @@ test("a session the status says a linked TUI holds moves there, and the load it 
   )
 })
 
+test("the address naming a session on a linked node opens it there before the statuses say", () => {
+  chatStory(
+    given({}, { nodeListing: listing(linkedNode()) }),
+    message({ type: "Resumed", sessionId: SESSION, node: LINKED }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
+    effects.expect("OpenSocket", { key: LINKED_KEY }),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE }))
+  )
+})
+
 test("a session opened while the socket is open loads at once, without asking where it works", () => {
   chatStory(
     given(),
@@ -530,5 +540,19 @@ test("reopening names its session, so a chat beside the shown one reopens its ow
     effects.none(),
     message({ type: "ClickedReopen", sessionId: SESSION }),
     effects.expectExact([{ type: "AskWhereReopened", target: { node: SELF }, sessionId: SESSION }])
+  )
+})
+
+test("a deleted session closes its chat, also one the page never loaded, and leaves other sessions open", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "DeletedSession", sessionId: SECOND_SESSION }),
+    effects.expectExact([{ type: "CloseChat", sessionId: SECOND_SESSION }]),
+    model((current) => expect(current.sessions[SESSION]?.readiness).toBe("ready")),
+    message({ type: "DeletedSession", sessionId: SESSION }),
+    effects.expect("CloseChat", { sessionId: SESSION }),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    model((current) => expect(current.sessions[SESSION]).toBeUndefined())
   )
 })

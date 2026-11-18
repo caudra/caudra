@@ -51,10 +51,10 @@ function fakeClient() {
   return { client, requests, watch }
 }
 
-async function mount(client: ReturnType<typeof workbenchClient>, active: boolean) {
+async function mount(client: ReturnType<typeof workbenchClient>, active: boolean, repository = true) {
   const shown: { current: Workbench | null } = { current: null }
   function Probe({ active }: { active: boolean }) {
-    shown.current = useWorkbench(KEY, client, active)
+    shown.current = useWorkbench(KEY, client, active, repository)
     return null
   }
   const root = createRoot(document.createElement("div"))
@@ -63,8 +63,8 @@ async function mount(client: ReturnType<typeof workbenchClient>, active: boolean
   return { shown, show: () => act(async () => root.render(<Probe active />)) }
 }
 
-async function render(client: ReturnType<typeof workbenchClient>, active: boolean) {
-  return (await mount(client, active)).shown
+async function render(client: ReturnType<typeof workbenchClient>, active: boolean, repository = true) {
+  return (await mount(client, active, repository)).shown
 }
 
 async function open(workbench: { current: Workbench | null }, path: string) {
@@ -108,6 +108,14 @@ test("before the watch is ready, settling reads the tree and status itself", asy
   await act(async () => { await workbench.current?.settle() })
   expect(requests).toEqual(["watch", "tree ", STATUS_READ])
   expect(workbench.current?.status).toEqual(STATUS)
+})
+
+test("outside a repository, settling reads the tree but no status", async () => {
+  const { client, requests } = fakeClient()
+  const workbench = await render(client, true, false)
+  await act(async () => { await workbench.current?.settle() })
+  expect(requests).toEqual(["watch", "tree "])
+  expect(workbench.current?.error).toBeNull()
 })
 
 test("a ready watch tells the views that read git to read it again", async () => {

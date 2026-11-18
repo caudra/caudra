@@ -139,7 +139,7 @@ CREATE TRIGGER group_work_delete_revision AFTER DELETE ON group_work BEGIN
     UPDATE message_history_revision SET revision = revision + 1 WHERE id = 1;
 END;
 ";
-/// Schema 60: each item's chain position, and the internal group holding
+/// Schema 58: each item's chain position, and the internal group holding
 /// commission items. It matches no topic and stays out of group listings,
 /// creation and limits.
 pub(crate) const COMMISSION_GROUP_SCHEMA: &str = "

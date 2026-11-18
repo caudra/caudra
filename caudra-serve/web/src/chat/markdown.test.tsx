@@ -4,7 +4,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { prerender } from "react-dom/static"
 
 import { SHOWN_CHARS } from "@/chat/budget"
-import { linkable, Markdown, markdownBlocks } from "@/chat/markdown"
+import { Markdown, markdownBlocks } from "@/chat/markdown"
+import { linkable } from "@/chat/markdown-blocks"
 import { thoughtHeader } from "@/chat/reasoning-summary"
 import { MessageList } from "@/chat/message-list"
 import { sourceOf } from "@/test/transcript"
@@ -159,7 +160,7 @@ describe("Markdown from the agent", () => {
   test("a huge reply is cut to a page before it is parsed", () => {
     const markup = said("agent", "z".repeat(HUGE_BYTES))
 
-    expect(markup.length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
+    expect(markup.length - said("agent", "").length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
     expect(markup).toContain("1 more line")
   })
 

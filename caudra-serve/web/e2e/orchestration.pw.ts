@@ -52,8 +52,10 @@ import {
   OPEN_CONVERSATION,
   STOP_CHILD,
 } from "../src/chat/children/words"
+import { JUMP_TO_LATEST } from "../src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
 import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
+import { startSession } from "./actions"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
   page,
@@ -99,11 +101,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       cwd: runtime.project
     })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible()))
-      await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(ORCHESTRATION_PROMPT)
     await page.getByTestId("send").click()
     await expect(
@@ -111,8 +109,28 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     ).toBeVisible()
     await modelReached(ORCHESTRATION_WAIT)
     await expect.poll(() => saves.some((save) => save.messages > ORCHESTRATION_PAGE_MESSAGES)).toBe(true)
-    if (info.project.name === "desktop")
-      await page.getByRole("button", { name: "Open right panel" }).click()
+    const desktop = info.project.name === "desktop"
+    const timeline = page.getByTestId("timeline")
+    await expect(timeline).toHaveAttribute("data-follow", "following")
+    if (!desktop) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    const row = page.locator('[data-testid="session-row"][data-active="true"]')
+    const item = row.locator("xpath=ancestor::li[1]")
+    await expect(row.getByTestId("subagent-count")).toBeVisible()
+    await expect(item.locator("ul")).toHaveCount(0)
+    if (desktop) {
+      await row.hover()
+      const card = page.getByTestId("rail-card")
+      await card.getByRole("button", { name: ORCHESTRATION_LABEL }).click()
+      await expect(card).toBeHidden()
+    } else {
+      await item.getByRole("button", { name: /^Actions for / }).click()
+      await page.getByRole("menuitem", { name: ORCHESTRATION_LABEL }).click()
+      await expect(row).toBeHidden()
+    }
+    await expect(timeline).toHaveAttribute("data-follow", "released")
+    await expect(delegationCard(page, { label: ORCHESTRATION_LABEL })).toBeInViewport()
+    await page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) }).click()
+    if (desktop) await page.getByRole("button", { name: "Open right panel" }).click()
     await page
       .getByRole("navigation", {
         name: info.project.name === "desktop" ? "Right panel" : "Workspace",
@@ -247,10 +265,7 @@ test("two children stream into their cards and conversations, take guidance and 
     expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
   await page.getByTestId("send").click()
   const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
@@ -379,10 +394,7 @@ test("a running child moves to the background from its card, and its card and th
   try {
     const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(BACKGROUND_PROMPT)
     await page.getByTestId("send").click()
     const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
@@ -462,10 +474,7 @@ test("in a session whose children have no sessions of their own, each child's ca
   try {
     const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(runtime.project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, runtime.project)
     await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
     await page.getByTestId("send").click()
     await modelReached(CHILD_A_WAIT)

@@ -13,7 +13,7 @@
 //! again by the link hub as the node says they changed. A stream also tells
 //! each time a node links, unlinks, or is revoked.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future;
 use std::mem;
@@ -71,6 +71,9 @@ const STREAM_BUFFER: usize = 64;
 const MAX_STREAM_AGE: Duration = Duration::from_secs(10 * 60);
 /// Every browser tab holds one, so many tabs across a few devices.
 const MAX_STREAMS: usize = 32;
+/// The state changes kept for the push notifier between its wake-ups, so a
+/// server with push off keeps no more than these.
+const MAX_PENDING_TRANSITIONS: usize = 256;
 const INFO_EVENT: &str = "info";
 const SNAPSHOT_EVENT: &str = "snapshot";
 const STATUS_EVENT: &str = "status";
@@ -140,7 +143,31 @@ pub struct StatusFeed(Arc<Feed>);
 #[derive(Default)]
 struct Feed {
     hosted: Mutex<HashMap<SessionId, Hosted>>,
-    changed: Notify,
+    transitions: Mutex<VecDeque<Transition>>,
+    changed: Changes,
+}
+
+/// Wakes the event streams and the push notifier each on its own, so
+/// neither takes the other's wake-up.
+#[derive(Default)]
+pub(crate) struct Changes {
+    streams: Notify,
+    alerts: Notify,
+}
+
+impl Changes {
+    pub(crate) fn notify_one(&self) {
+        self.streams.notify_one();
+        self.alerts.notify_one();
+    }
+
+    pub(crate) async fn streams(&self) {
+        self.streams.notified().await;
+    }
+
+    pub(crate) async fn alerts(&self) {
+        self.alerts.notified().await;
+    }
 }
 
 struct Hosted {
@@ -148,17 +175,40 @@ struct Hosted {
     told_at: Instant,
 }
 
+/// A hosted session moved from one state to another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub session: SessionId,
+    pub before: PaneState,
+    pub now: PaneState,
+}
+
 impl StatusFeed {
     /// What `session`, which the server hosts, does now. It only hands the
     /// change on, so a host may call it under its own locks.
     pub fn hosted(&self, session: SessionId, activity: Activity) {
-        self.hosted_sessions().insert(
-            session,
-            Hosted {
-                activity,
-                told_at: Instant::now(),
-            },
-        );
+        let now = activity.state;
+        let before = self
+            .hosted_sessions()
+            .insert(
+                session,
+                Hosted {
+                    activity,
+                    told_at: Instant::now(),
+                },
+            )
+            .map(|hosted| hosted.activity.state);
+        if let Some(before) = before.filter(|&before| before != now) {
+            let mut transitions = self.pending_transitions();
+            if transitions.len() == MAX_PENDING_TRANSITIONS {
+                transitions.pop_front();
+            }
+            transitions.push_back(Transition {
+                session,
+                before,
+                now,
+            });
+        }
         self.0.changed.notify_one();
     }
 
@@ -175,6 +225,25 @@ impl StatusFeed {
         self.hosted_sessions()
             .get(&session)
             .map(|hosted| hosted.activity.clone())
+    }
+
+    /// Wakes as a session the server hosts changes, for the push notifier.
+    pub(crate) async fn alerted(&self) {
+        self.0.changed.alerts().await;
+    }
+
+    /// Every state change of a hosted session since the last call, oldest
+    /// first, so the push notifier misses none that a turn passed through
+    /// between two of its wake-ups.
+    pub(crate) fn take_transitions(&self) -> Vec<Transition> {
+        self.pending_transitions().drain(..).collect()
+    }
+
+    fn pending_transitions(&self) -> MutexGuard<'_, VecDeque<Transition>> {
+        self.0
+            .transitions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn hosted_sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Hosted>> {
@@ -598,7 +667,7 @@ impl Sources {
                     tracing::debug!("ended the event streams that reached their age");
                 }
                 () = time::sleep_until(next_poll), if open && polls.is_empty() => {}
-                () = self.feed.0.changed.notified(), if open => {}
+                () = self.feed.0.changed.streams(), if open => {}
                 () = linked_changes(self.links.as_deref()), if open => {}
                 Ok(()) = changes.changed(), if asking => {}
                 Some(asked) = polls.join_next() => {

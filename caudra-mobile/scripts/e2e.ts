@@ -1,0 +1,183 @@
+import { spawn, type ChildProcess } from "node:child_process"
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY, scriptedModel } from "../../caudra-serve/web/e2e/model"
+
+const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
+const MOBILE = resolve(import.meta.dirname, "..")
+const NAMESPACE = `mobile-e2e-${process.pid}`
+const SERIAL = process.env.ANDROID_SERIAL ?? "emulator-5554"
+const APP = process.env.MOBILE_APP_ID ?? "ai.caudra.app.debug"
+const SCHEME = process.env.MOBILE_SCHEME ?? "caudra-debug"
+const SDK = process.env.ANDROID_HOME ?? join(homedir(), "Android/sdk")
+const ADB = join(SDK, "platform-tools/adb")
+const MAESTRO = process.env.MAESTRO_BIN ?? join(homedir(), ".maestro/bin/maestro")
+const BINARY = join(ROOT, "caudra")
+const PROJECT = join(ROOT, "project")
+const env = {
+  ...process.env,
+  CAUDRA_NAMESPACE: NAMESPACE,
+  XDG_CONFIG_HOME: join(ROOT, "config"),
+  XDG_STATE_HOME: join(ROOT, "state"),
+  XDG_DATA_HOME: join(ROOT, "data"),
+  XDG_CACHE_HOME: join(ROOT, "cache"),
+  CAUDRA_MODELS_REFRESH: "0",
+  CAUDRA_ENABLE_TELEMETRY: "0",
+  MAESTRO_CLI_NO_ANALYTICS: "1",
+  MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: "true",
+}
+const children = new Set<ChildProcess>()
+const reversed: string[] = []
+const model = scriptedModel((entry) => { void appendFile(join(ROOT, "model.jsonl"), JSON.stringify(entry) + "\n") })
+
+function child(command: string, args: string[], options: { inherit?: boolean; cwd?: string } = {}) {
+  const running = spawn(command, args, { env, cwd: options.cwd ?? PROJECT, stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"] })
+  children.add(running)
+  running.once("error", () => children.delete(running))
+  running.once("close", () => children.delete(running))
+  return running
+}
+
+async function run(command: string, args: string[], inherit = false): Promise<string> {
+  const running = child(command, args, { inherit })
+  let output = ""
+  running.stdout?.on("data", (data) => { output += data })
+  running.stderr?.on("data", (data) => { void appendFile(join(ROOT, "commands.log"), data) })
+  return new Promise((resolve, reject) => {
+    running.once("error", reject)
+    running.once("exit", (code) => code === 0 ? resolve(output) : reject(new Error(`${command} exited ${code}; artifacts: ${ROOT}`)))
+  })
+}
+
+function ready(server: ChildProcess): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let output = ""
+    const timeout = setTimeout(() => reject(new Error(`Server startup timed out; see ${ROOT}/server.log`)), 60_000)
+    server.once("error", (error) => { clearTimeout(timeout); reject(error) })
+    server.once("exit", (code) => { clearTimeout(timeout); reject(new Error(`Server exited ${code}`)) })
+    server.stdout!.on("data", (chunk) => {
+      output += chunk
+      const link = output.match(/http:\/\/127\.0\.0\.1:\d+\/#code=[A-Za-z0-9_-]+/)
+      if (link) { clearTimeout(timeout); resolve(new URL(link[0]).origin) }
+    })
+  })
+}
+
+async function pairingLink(): Promise<string> {
+  const output = await run(BINARY, ["serve", "pair", "--interface", "127.0.0.1"])
+  const link = output.match(/http:\/\/127\.0\.0\.1:\d+\/#code=[A-Za-z0-9_-]+/)
+  if (!link) throw new Error("serve pair did not print a loopback sign-in link")
+  return link[0]
+}
+
+async function seed(origin: string): Promise<string> {
+  const link = new URL(await pairingLink())
+  const login = await fetch(`${origin}/auth/login`, {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ code: new URLSearchParams(link.hash.slice(1)).get("code") }),
+  })
+  if (!login.ok) throw new Error(`Runner sign-in failed (${login.status})`)
+  const { token } = await login.json() as { token: string }
+  const ticket = await fetch(`${origin}/api/acp/ticket`, { method: "POST", headers: { Origin: origin, Authorization: `Bearer ${token}` } })
+  if (!ticket.ok) throw new Error(`Runner ticket failed (${ticket.status})`)
+  const { ticket: value } = await ticket.json() as { ticket: string }
+  const socket = new WebSocket(`${origin.replace("http:", "ws:")}/api/acp?node=self`, {
+    headers: { Origin: origin, "Sec-WebSocket-Protocol": `caudra.acp, caudra.ticket.${value}` },
+  })
+  await new Promise<void>((resolve, reject) => {
+    socket.onopen = () => resolve()
+    socket.onerror = () => reject(new Error("Runner ACP connection failed"))
+  })
+  let next = 0
+  const request = <T>(method: string, params: unknown): Promise<T> => new Promise((resolve, reject) => {
+    const id = ++next
+    const timeout = setTimeout(() => { socket.removeEventListener("message", receive); reject(new Error(`${method} timed out`)) }, 30_000)
+    function receive(event: MessageEvent) {
+      const message = JSON.parse(String(event.data))
+      if (message.id !== id || message.method) return
+      clearTimeout(timeout)
+      socket.removeEventListener("message", receive)
+      if (message.error) reject(new Error(JSON.stringify(message.error)))
+      else resolve(message.result)
+    }
+    socket.addEventListener("message", receive)
+    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+  })
+  try {
+    await request("initialize", { protocolVersion: 1, clientCapabilities: {} })
+    const { sessionId } = await request<{ sessionId: string }>("session/new", { cwd: PROJECT, mcpServers: [] })
+    await request("session/set_config_option", { sessionId, configId: "permissions", value: "ask" })
+    await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Prepare the mobile test session." }] })
+    return sessionId
+  } finally {
+    socket.close()
+  }
+}
+
+async function cleanup() {
+  await Promise.all([...children].map(async (running) => {
+    if (running.exitCode !== null || running.signalCode !== null) return
+    const exited = new Promise<void>((resolve) => running.once("exit", () => resolve()))
+    running.kill("SIGTERM")
+    const timeout = setTimeout(() => running.kill("SIGKILL"), 5000)
+    await exited
+    clearTimeout(timeout)
+  }))
+  model.stop(true)
+  for (const port of reversed) await run(ADB, ["-s", SERIAL, "reverse", "--remove", port]).catch(console.error)
+  await Promise.all(["config", "state", "data", "cache", "project", "caudra"].map((path) => rm(join(ROOT, path), { recursive: true, force: true })))
+}
+let stopping: Promise<void> | undefined
+const stop = () => stopping ??= cleanup()
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
+
+try {
+  await chmod(ROOT, 0o700)
+  await mkdir(PROJECT)
+  for (const directory of [env.XDG_CONFIG_HOME, env.XDG_STATE_HOME, env.XDG_DATA_HOME, env.XDG_CACHE_HOME]) {
+    await mkdir(directory, { mode: 0o700 })
+  }
+  const config = join(env.XDG_CONFIG_HOME, NAMESPACE)
+  await mkdir(config, { mode: 0o700 })
+  await copyFile(process.env.CAUDRA_BIN ?? resolve(MOBILE, "../target/debug/caudra"), BINARY)
+  await writeFile(join(PROJECT, "fixture.txt"), "Hello from the local fixture.\n")
+  await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\npush = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n`)
+  await writeFile(join(config, "permissions.toml"), `version = 2\n[file_write]\nask = true\n`)
+  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\n`)
+  const server = child(BINARY, ["serve", "--port", "0", "--no-plugins"])
+  server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
+  const origin = await ready(server)
+  const session = await seed(origin)
+  const port = `tcp:${new URL(origin).port}`
+  await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", port, port])
+  reversed.push(port)
+  if (APP.endsWith(".debug")) {
+    const mappings = await run(ADB, ["-s", SERIAL, "reverse", "--list"])
+    if (!mappings.includes("tcp:8081 tcp:8081")) {
+      await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", "tcp:8081", "tcp:8081"])
+      reversed.push("tcp:8081")
+    }
+  }
+  const values = {
+    APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
+    CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
+    PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
+    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+  }
+  console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
+  // Starting an activity preserves existing pairings and does not force-stop push receivers.
+  await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///pair`, APP])
+  const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
+  try {
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
+  } finally {
+    await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///`, APP])
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/cleanup.yaml")], true).catch(() => {
+      console.error(`Could not forget the test pairing. Remove ${new URL(origin).host} in the app's settings.`)
+    })
+  }
+} finally {
+  await stop()
+}

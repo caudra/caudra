@@ -52,9 +52,11 @@ const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
 const NAMED_FILTER: &str = "m.kind = 'direct' AND (m.sender_handle = ?3 OR EXISTS (
     SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3))";
 const ALL_FILTER: &str = "1";
-/// Schema 60: what a message read back from history needs to keep the
-/// provenance the hub attested when it arrived.
+/// Schema 58: the provenance the hub attests on a recorded message, kept so
+/// a message read back from history still carries it.
 pub(crate) const PROVENANCE_COLUMNS: &str = "
+ALTER TABLE messages ADD COLUMN sender_node TEXT;
+ALTER TABLE messages ADD COLUMN sender_token TEXT;
 ALTER TABLE messages ADD COLUMN sender_node_label TEXT;
 ALTER TABLE messages ADD COLUMN sender_hold INTEGER NOT NULL DEFAULT 0;
 ";

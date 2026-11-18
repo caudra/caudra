@@ -4,7 +4,7 @@ import { parseDelimited, TABLE_BYTES, TABLE_COLUMNS, TABLE_ROWS } from "./delimi
 import { frameHeight, frameThemeSchema, THEME_COLORS } from "./frame-messages"
 import { fileMedia, mediaKey, outputMedia, previewKind, type RevisionSource } from "./model"
 import { boundedBlob } from "./resource"
-import { sourceUrl } from "./client"
+import { sourceUrl } from "./source"
 
 const HEIGHT = { type: "caudra:height", version: 1, height: 420 }
 const THEME = {

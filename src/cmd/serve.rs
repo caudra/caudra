@@ -405,6 +405,7 @@ pub fn run(
         code_intel,
         link: _,
         connect,
+        push,
         forks,
         peer_host,
         messaging,
@@ -437,6 +438,7 @@ pub fn run(
                 host: peer_host.as_deref().cloned(),
                 config: messaging,
             }),
+        push,
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),

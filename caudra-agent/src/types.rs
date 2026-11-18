@@ -3173,11 +3173,20 @@ impl ToolDoneEvent {
         })
     }
 
+    /// The plan this call wrote, or the last a call it batched wrote.
+    pub fn written_plan(&self) -> Option<PlanWriteResult> {
+        self.plan_write_result().or_else(|| match &self.output {
+            ToolOutput::Batch { entries, .. } => entries
+                .iter()
+                .rev()
+                .find_map(BatchToolEntry::plan_write_result),
+            _ => None,
+        })
+    }
+
     /// Whether this call, or a call it batched, wrote the plan.
     pub fn wrote_plan(&self) -> bool {
-        self.plan_write_result().is_some()
-            || matches!(&self.output, ToolOutput::Batch { entries, .. }
-                if entries.iter().any(|entry| entry.plan_write_result().is_some()))
+        self.written_plan().is_some()
     }
 }
 

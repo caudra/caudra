@@ -23,9 +23,9 @@ use crate::topics::{MAX_PATTERNS, parse_pattern};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 use crate::{StateDir, StorageError};
 
-/// Schema 59: identities split from their aliases, definition revisions and
-/// conversation bindings. Every `mail_agents` pin becomes a non-persistent
-/// registration bound to its alias at generation 1.
+/// Schema 58: identities split from their aliases, definition revisions with
+/// the topics, consumer groups and broadcasts a persistent agent subscribes
+/// to, so its mail for them is durable, and conversation bindings.
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE agents (
     agent_id   TEXT PRIMARY KEY,
@@ -64,6 +64,9 @@ CREATE TABLE agent_revisions (
     wakes_per_hour     INTEGER NOT NULL CHECK (wakes_per_hour >= 1),
     budget             TEXT,
     created_ms         INTEGER NOT NULL,
+    topics             TEXT NOT NULL DEFAULT '[]',
+    groups             TEXT NOT NULL DEFAULT '[]',
+    broadcasts         INTEGER NOT NULL DEFAULT 0 CHECK (broadcasts IN (0, 1)),
     PRIMARY KEY (agent_id, revision)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE agent_conversations (
@@ -72,22 +75,6 @@ CREATE TABLE agent_conversations (
     generation INTEGER NOT NULL CHECK (generation >= 1),
     bound_ms   INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
-INSERT INTO agents
-    (agent_id, node, origin_hub, persistent, generated, lifecycle, created_ms, seen_ms)
-    SELECT agent_id, node, origin_hub, 0, generated, 'active', created_ms, seen_ms
-    FROM mail_agents;
-INSERT INTO agent_aliases
-    (alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms)
-    SELECT alias, 1, agent_id, 0, created_ms, NULL FROM mail_agents;
-"#;
-
-/// Schema 60: the topics, consumer groups and broadcasts a persistent agent
-/// subscribes to by definition, so its mail for them is durable.
-pub(crate) const SUBSCRIPTIONS: &str = r#"
-ALTER TABLE agent_revisions ADD COLUMN topics TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE agent_revisions ADD COLUMN groups TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE agent_revisions ADD COLUMN broadcasts INTEGER NOT NULL DEFAULT 0
-    CHECK (broadcasts IN (0, 1));
 "#;
 
 pub const MAX_ALIAS_BYTES: usize = 64;

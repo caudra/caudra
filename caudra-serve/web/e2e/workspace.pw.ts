@@ -10,6 +10,7 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
 import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
 import { closeTabList, openNewTab, openNewTabMenu } from "./tabs"
+import { sessionAfter, startSession } from "./actions"
 
 const AA_TEXT = 4.5
 const AA_NON_TEXT = 3
@@ -58,10 +59,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.goto(`/${link![1]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
   await expect(page).not.toHaveURL(/code=/)
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
   await expect(page).toHaveURL(/\/sessions\/[^/?]+/)
   await page.getByTestId("prompt").fill(SMOKE_PROMPT)
   await page.getByTestId("send").click()
@@ -179,14 +177,18 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await expect(page.getByRole("dialog", { name: "New", exact: true }).getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
   await page.keyboard.press("Escape")
   await appAction(page, "New session")
-  await page.getByRole("dialog", { name: "New session", exact: true }).getByTestId("new-session").click()
-  await expect.poll(() => new URL(page.url()).pathname).not.toBe(firstSession)
-  await page.goBack()
-  await expect.poll(() => new URL(page.url()).pathname).toBe(firstSession)
+  await page.getByTestId("new-session-flow").filter({ visible: true }).getByTestId("new-session").click()
+  const secondSession = await sessionAfter(page, firstSession)
+  const path = () => new URL(page.url()).pathname
+  const step = async (move: () => Promise<unknown>, to: string) => {
+    await move()
+    await expect.poll(path).toBe(to)
+  }
+  await step(() => page.goBack(), firstSession)
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
-  await page.goForward()
+  await step(() => page.goForward(), secondSession)
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).not.toBeVisible()
-  await page.goBack()
+  await step(() => page.goBack(), firstSession)
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   await writeFile(join(process.env.E2E_ARTIFACTS!, `${info.project.name}-network.json`), JSON.stringify({ network, external, errors }, null, 2))

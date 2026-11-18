@@ -30,6 +30,8 @@ export interface Device {
   /** Signed out, but the server could not save that yet, or null. Signing
    * it out again retries the save. */
   unsaved_sign_out: NotSaved | null
+  /** The host of the push service that wakes this device, or null. */
+  push: string | null
 }
 
 export const devicePairingSchema = z.object({

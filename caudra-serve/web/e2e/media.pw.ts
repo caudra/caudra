@@ -9,6 +9,7 @@ import { finger } from "./finger"
 import { IMAGE_PROMPT, IMAGE_REPLY, MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
 import { backToLatest, revealEarlier } from "./timeline"
 import { NEAR_MARGIN } from "../src/chat/near"
+import { startSession } from "./actions"
 
 /** Rows enough to push the image far out of what the timeline draws. */
 const FILLER_ROWS = 120
@@ -81,10 +82,7 @@ async function openSession(page: Page, runtime: { binary: string; env: NodeJS.Pr
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()
   return input

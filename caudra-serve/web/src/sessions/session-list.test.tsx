@@ -30,12 +30,14 @@ import {
   SessionList,
   SHOW_MORE,
 } from "@/sessions/session-list"
+import { deleteItemLabel, HELD_IN_TERMINAL } from "@/sessions/delete-sessions"
 import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { RENAME_KEY } from "@/sessions/rename-form"
 import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import type { InstanceTarget } from "@/nodes/routing"
@@ -76,6 +78,7 @@ const MIDDLE = 1
 const MAIN_GROUP = "main"
 const MENU_ITEM = '[role="menuitem"]'
 const MENU = '[role="menu"]'
+const CONFIRM_DELETE = '[data-testid="confirm-delete-session"]'
 const AT: At = [60, 40]
 const UNLOADED_ACTIONS = "unloaded-actions"
 const ACTIONS_BUTTON = '[aria-label^="Actions for "]'
@@ -265,14 +268,15 @@ const sectionsOf = (container: HTMLElement) =>
   ])
 
 test("what needs the user lists first, pins keep their place while they work, and working sessions list above the rest", async () => {
-  const rows = ["idle", "busy", "asks", "failed", "pin"].map((id) => listedIn(id, APP))
-  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 4), { ...rows[4]!, pinned: true }]))
+  const rows = ["idle", "busy", "asks", "failed", "planned", "pin"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 5), { ...rows[5]!, pinned: true }]))
   await store.getState().refreshSessions()
   store.setState({
     statuses: {
       busy: statusOf("busy", "working"),
       asks: statusOf("asks", { blocked: "permission" }),
       failed: statusOf("failed", "error"),
+      planned: statusOf("planned", { blocked: "plan" }),
       pin: statusOf("pin", "working"),
     },
   })
@@ -280,13 +284,30 @@ test("what needs the user lists first, pins keep their place while they work, an
   const container = mount(store, <SessionList />)
 
   expect(sectionsOf(container)).toEqual([
-    ["needs", ["asks", "failed"]],
+    ["needs", ["asks", "failed", "planned"]],
     ["pinned", ["pin"]],
     ["working", ["busy"]],
     ["recent", ["idle"]],
   ])
   expect(container.querySelector('[data-section="needs"] summary')).toBeNull()
   expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
+  expect(container.querySelector(`${SESSION_ROW}[data-session-id="planned"] [data-testid="attention-pill"]`)?.textContent).toBe(ATTENTION_LABELS.plan)
+})
+
+test("working sessions keep their rows while a newer list reorders them, and one that starts working lists first", async () => {
+  const rows = ["first", "second", "third"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { first: statusOf("first", "working"), second: statusOf("second", "working") } })
+  const container = mount(store, <SessionList />)
+  const working = () => sectionsOf(container).find(([name]) => name === "working")?.[1]
+  expect(working()).toEqual(["first", "second"])
+
+  act(() => store.setState({ listed: [rows[1]!, rows[0]!, rows[2]!] }))
+  expect(working()).toEqual(["first", "second"])
+
+  act(() => store.setState({ statuses: { ...store.getState().statuses, third: statusOf("third", "working") } }))
+  expect(working()).toEqual(["third", "first", "second"])
 })
 
 const shelfOf = (container: HTMLElement, name: string) =>
@@ -570,15 +591,17 @@ test("Recent heads each day group its rows span, in their order, and draws no he
   expect(container.querySelector(RECENT_DIVIDER)).toBeNull()
 })
 
-test("the open row lists the shells its session runs in place of the counts", async () => {
+test("the open row counts its subagents and shells on one line, as every other row does", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
   await store.getState().refreshSessions()
-  store.setState({ statuses: { busy: statusOf("busy", "working", 0, SHELLS) }, activeSessionId: "busy" })
+  store.setState({ statuses: { busy: statusOf("busy", "working", SUBAGENTS, SHELLS) }, activeSessionId: "busy" })
 
   const container = mount(store, <SessionList />)
+  const item = container.querySelector(SESSION_ROW)!.closest("li")!
 
-  expect(container.querySelector('[data-testid="session-shells"]')?.textContent).toBe(shellsLabel(SHELLS))
-  expect(container.querySelector(SHELL_COUNT)).toBeNull()
+  expect(item.querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
+  expect(item.querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
+  expect(item.querySelector("ul")).toBeNull()
 })
 
 test("a session whose id an object's prototype answers to is not held", async () => {
@@ -1172,6 +1195,81 @@ test.each<[string, ChatPlacement]>([
   click([...document.querySelectorAll(MENU_ITEM)].find((element) => element.textContent === label) ?? null)
 
   expect(open.mock.calls.map(([session, placed]) => [session.id, placed])).toEqual([["s2", placement]])
+})
+
+async function openMenu(row: HTMLElement) {
+  act(() => {
+    row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }))
+  })
+  await loaded(document.body, MENU_ITEM)
+  await act(async () => undefined)
+}
+
+function menuItem(label: string): HTMLElement | null {
+  return [...document.querySelectorAll<HTMLElement>(MENU_ITEM)].find((element) => element.textContent?.startsWith(label)) ?? null
+}
+
+test("picked rows delete together from a picked row's menu or the selection bar, each after one confirmation", async () => {
+  const { store, container, row } = await listedRows()
+  const deleteSessions = mock(async (_rows: ListedSession[]) => undefined)
+  act(() => store.setState({ deleteSessions }))
+  clickWith(row("s3"), { ctrlKey: true })
+  clickWith(row("s1"), { metaKey: true })
+
+  await openMenu(row("s1"))
+  click(menuItem(deleteItemLabel(2)))
+  click(document.querySelector(CONFIRM_DELETE))
+  click(container.querySelector('[data-testid="delete-selected"]'))
+  click(document.querySelector(CONFIRM_DELETE))
+
+  expect(deleteSessions.mock.calls.map(([rows]) => rows.map((picked) => picked.id))).toEqual([
+    ["s3", "s1"],
+    ["s3", "s1"],
+  ])
+})
+
+test("a row outside the picked ones deletes alone", async () => {
+  const { store, row } = await listedRows()
+  const deleteSessions = mock(async (_rows: ListedSession[]) => undefined)
+  act(() => store.setState({ deleteSessions }))
+  clickWith(row("s3"), { ctrlKey: true })
+  clickWith(row("s1"), { metaKey: true })
+
+  await openMenu(row("s2"))
+  click(menuItem(deleteItemLabel(1)))
+  click(document.querySelector(CONFIRM_DELETE))
+
+  expect(deleteSessions.mock.calls.map(([rows]) => rows.map((picked) => picked.id))).toEqual([["s2"]])
+})
+
+test("a row's menu lists what its session runs, and each shows it in the chat", async () => {
+  const { store, row } = await listedRows()
+  const revealInChat = mock((_session: { id: string }, _target: ChatTarget) => undefined)
+  const subagent = { id: "tsk_child", name: "explore the parser", started_at_ms: 0 }
+  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent] } } }))
+
+  await openMenu(row("s2"))
+  expect(document.body.textContent).toContain(moreSubagents(SUBAGENTS))
+  click(menuItem(subagent.name))
+  await openMenu(row("s2"))
+  click(menuItem(shellsLabel(SHELLS)))
+
+  expect(revealInChat.mock.calls.map(([session, target]) => [session.id, target])).toEqual([
+    ["s2", { kind: "subagent", id: subagent.id }],
+    ["s2", { kind: "shell" }],
+  ])
+})
+
+test("a row a terminal holds offers no Delete, and says why", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
+  await store.getState().refreshSessions()
+  const container = mount(store, <SessionList />)
+
+  await openMenu(container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="s2"]`)!)
+  const item = menuItem(deleteItemLabel(1))
+
+  expect(item?.hasAttribute("data-disabled")).toBe(true)
+  expect(item?.textContent).toContain(HELD_IN_TERMINAL)
 })
 
 test.each<[string, At[], boolean]>([

@@ -1,0 +1,10 @@
+{
+  "platforms": ["android", "apple"],
+  "android": {
+    "modules": ["ai.caudra.push.PushModule"]
+  },
+  "apple": {
+    "modules": ["ApplePushModule"],
+    "appDelegateSubscribers": ["PushAppDelegateSubscriber"]
+  }
+}

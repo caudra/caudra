@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{CopiedQueue, Project, QueueAsk, TaskAsk, WirePeerCommand};
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
@@ -24,7 +25,6 @@ use caudra_agent::session::{ModelSlot, SessionEvents};
 use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
-use caudra_storage::id::MessageId;
 use caudra_workflow::WorkflowRequest;
 
 use super::answers::{query_answer, thinking_config, unexpected};
@@ -132,13 +132,9 @@ impl RemoteControl {
             SessionCommand::Rewind { message, reply } => {
                 self.ask(Ok(Op::Rewind { message }), reply, restored)
             }
-            SessionCommand::Revert {
-                item_id,
-                mode,
-                reply,
-            } => self.ask(
+            SessionCommand::Revert { at, mode, reply } => self.ask(
                 Ok(Op::Revert {
-                    item_id,
+                    at,
                     mode: mode.into(),
                 }),
                 reply,
@@ -146,10 +142,10 @@ impl RemoteControl {
             ),
             SessionCommand::Unrevert { reply } => self.ask(Ok(Op::Unrevert), reply, restored),
             SessionCommand::Fork {
-                item_id,
+                at,
                 into: None,
                 reply,
-            } => self.ask(Ok(Op::Fork { item_id }), reply, |outcome| match outcome {
+            } => self.ask(Ok(Op::Fork { at }), reply, |outcome| match outcome {
                 WireOutcome::Forked { session, .. } => {
                     Err(ControlError::Failed(format!("{FORKED_ON_HOST} {session}")))
                 }
@@ -740,8 +736,8 @@ impl SessionControl for RemoteControl {
         remote_capabilities(self.vacate_hook.is_some())
     }
 
-    fn fork_on_host(&self, item_id: Option<MessageId>) -> Option<HostForking> {
-        let asking = self.submit(WireOperation::Fork { item_id });
+    fn fork_on_host(&self, at: Option<HistoryAnchor>) -> Option<HostForking> {
+        let asking = self.submit(WireOperation::Fork { at });
         Some(Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Forked {

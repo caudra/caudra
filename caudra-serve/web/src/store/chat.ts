@@ -5,11 +5,21 @@ import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
-import { QUEUE_LANES_FEATURE, TASK_QUEUE_FEATURE, type PlanChoice, type QueuedDelivery } from "@/acp/controls"
+import {
+  IMPLEMENT_PLAN_FEATURE,
+  implementedSchema,
+  QUEUE_LANES_FEATURE,
+  SESSION_IMPLEMENT_PLAN,
+  TASK_QUEUE_FEATURE,
+  type PlanChoice,
+  type QueuedDelivery,
+  type RevertAnchor,
+} from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
+import type { ChatTarget } from "@/chat/reveal"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
@@ -66,6 +76,12 @@ export interface ChatState {
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   /** The child conversation each session shows beside or over its own, by session id. */
   openChildren: Record<string, string>
+  /** What each session's chat scrolls to once it shows the session, by session id. */
+  chatReveal: Record<string, ChatTarget>
+  /** Shows `session`'s own conversation and scrolls it to `target`. */
+  revealInChat: (session: OpenTarget, target: ChatTarget) => void
+  /** Forgets what `sessionId`'s chat was to scroll to, once it did or cannot. */
+  revealedInChat: (sessionId: string) => void
   queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery, draft?: Draft) => boolean
   /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
   planChoices: Record<string, HeldPrompt[]>
@@ -77,12 +93,15 @@ export interface ChatState {
   refreshQueue: (sessionId: string) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
+  /** Implements the plan `sessionId` finished in Plan: in it, or with `clearContext` in a fresh
+   * session that opens in a tab. Answers why the plan did not come over whole, when it did not. */
+  implementPlan: (sessionId: string, clearContext: boolean) => Promise<string | null>
   retryPrompt: (sessionId: string) => Promise<void>
   /** Forks `id`, before `messageId` if given, and opens the child as
    * `placement` says, beside `id`'s chat unless given, and it loads before
    * it takes prompts. The draft the owner handed it goes in its composer,
    * and its warning shows there. */
-  forkSession: (id: string, messageId?: string, placement?: ChatPlacement) => Promise<void>
+  forkSession: (id: string, at?: string | RevertAnchor, placement?: ChatPlacement) => Promise<void>
   renameOpenSession: (params: RenameParams) => Promise<{ title: string }>
   canRenameSession: (sessionId: string) => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
@@ -145,6 +164,9 @@ export interface ChatState {
   /** Closes a session the page shows and stops showing it, so another
    * program may open it. */
   release: (sessionId: string) => Promise<void>
+  /** Deletes `session` from its server's store and stops showing it. A session the
+   * server runs stops first, which takes this page attached to it. */
+  deleteSession: (session: ListedSession) => Promise<void>
   /** Asks the terminal holding a session it is not serving here to let
    * go of it as `when` says, then loads it here. Throws what the server
    * said when the terminal keeps it. */
@@ -219,17 +241,29 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const content = await connected(sessionId).rewind(sessionId, messageId)
         get().setDraft(sessionId, draftFromBlocks(content))
       },
+      implementPlan: async (sessionId, clearContext) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, IMPLEMENT_PLAN_FEATURE)) throw new Error(NEWER_SERVER)
+        const answer = implementedSchema.parse(await explained(through.control(sessionId, SESSION_IMPLEMENT_PLAN, { clearContext })))
+        if (answer.sessionId !== undefined) {
+          const target = sessionTarget(get(), sessionId)
+          const cwd = get().sessions[sessionId]?.cwd ?? (await runtime.api(target).directory(sessionId)).cwd
+          get().open({ id: answer.sessionId, cwd, title: null, ...target }, "tab")
+          void get().refreshSessions()
+        }
+        return answer.warning ?? null
+      },
       retryPrompt: async (sessionId) => {
         if (!supports(sessionId, RETRY_FEATURE)) throw new Error(NEWER_SERVER)
         await connected(sessionId).retry(sessionId)
       },
       canRenameSession: (sessionId) => runtime.channel(keyOf(sessionTarget(get(), sessionId)))?.supportsSessionRename() ?? false,
       renameOpenSession: (params) => runtime.withChannel(sessionTarget(get(), params.sessionId), (through) => through.renameSession(params)),
-      forkSession: (id, messageId, placement) => {
+      forkSession: (id, at, placement) => {
         const target = sessionTarget(get(), id)
         return runtime.withChannel(target, async (through) => {
           const cwd = get().sessions[id]?.cwd ?? (await runtime.api(target).directory(id)).cwd
-          const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(messageId ? { messageId } : {}) })
+          const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(typeof at === "string" ? { messageId: at } : at ? { at } : {}) })
           get().receiveFork(forked.sessionId, forked._meta)
           const { center } = get()
           const beside = groupOf(center, chatTabId(id))
@@ -267,6 +301,16 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
       },
       openChild: (sessionId, subagentId) => dispatch({ type: "OpenedChild", sessionId, subagentId }),
+      chatReveal: {},
+      revealInChat: (session, target) => {
+        get().open(session)
+        if (Object.hasOwn(get().openChildren, session.id)) get().openChild(session.id, null)
+        set({ chatReveal: { ...get().chatReveal, [session.id]: target } })
+      },
+      revealedInChat: (sessionId) => {
+        const { [sessionId]: _done, ...rest } = get().chatReveal
+        set({ chatReveal: rest })
+      },
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
       listTasks: async (sessionId) => {
         const through = connected(sessionId)
@@ -341,13 +385,23 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         dispatch({ type: "StoppedFromAsk", sessionId, requestId, asker })
         if (asker !== null) get().stopChild(sessionId, asker, "subagent").catch((error: unknown) => set({ chatError: runtime.shown(error) }))
       },
-      resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read() }),
+      resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read(), node: deps.route.readNode?.() }),
       reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
       openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),
       open: (listed, placement = "retarget") => dispatch({ type: "OpenedSession", listed, placement }),
       openInBackground: (listed) => dispatch({ type: "OpenedInBackground", listed }),
       reconnectNode: (node, instance) => dispatch({ type: "ClickedReconnectNode", target: { node, instance } }),
       release: (sessionId) => runtime.request((request) => ({ type: "ReleasedSession", request, sessionId })),
+      deleteSession: (session) => {
+        const target = get().sessions[session.id] === undefined
+          ? selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd })
+          : sessionTarget(get(), session.id)
+        return runtime.withChannel(target, async (through) => {
+          if (ready(session.id) === null && get().statuses[session.id]?.holder === "server") await explained(through.loadSession(session.id, session.cwd))
+          await explained(through.deleteSession(session.id))
+          dispatch({ type: "DeletedSession", sessionId: session.id })
+        })
+      },
       takeOver: async (sessionId, when) => {
         const sessions = runtime.api(sessionTarget(get(), sessionId))
         await sessions.takeOver(sessionId, when)

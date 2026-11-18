@@ -4,8 +4,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CenterContext } from "@/center/context"
-import { FIRST_CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { HOME_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { TabActionItems, useTabBindings } from "@/center/tab-menu"
+import { emptySession } from "@/chat/reducer"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
 import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
@@ -49,7 +50,7 @@ function setup(): AppStore {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ connection: "online", sessions: { [SESSION]: { cwd: ROOT } } } as unknown as Partial<AppState>)
+  store.setState({ connection: "online", sessions: { [SESSION]: emptySession(SESSION, ROOT) } } as unknown as Partial<AppState>)
   for (const tab of [file(CHANGED), file(OTHER)]) store.getState().openCenterTab(tab, { focus: true })
   const status = { staged: [], unstaged: [{ path: CHANGED, status: "M" }], untracked: [], conflicts: [] }
   publishWorkbench(KEY, { worktree: { root: ROOT }, client: {}, workbench: { documents: {}, status } } as unknown as HostedWorkbench)
@@ -149,7 +150,7 @@ test("Open changes opens the file's working tree diff", async () => {
 test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {
   const store = setup()
   store.getState().pinCenterTab(tabId(file(OTHER)))
-  await openMenu(store, FIRST_CHAT_TAB)
+  await openMenu(store, HOME_TAB)
 
   expect(entries().slice(0, 8)).toEqual([
     "Close tab (alt+w)",

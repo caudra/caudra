@@ -1056,6 +1056,7 @@ impl<'h> Agent<'h> {
         peer_wake: bool,
     ) -> Result<DoneReason, AgentError> {
         self.turn_id += 1;
+        let _goal_run = self.goal.running();
         let span = info_span!(
             "turn",
             session_id = self.session_id.as_ref().map(SessionRef::as_str),
@@ -1092,7 +1093,6 @@ impl<'h> Agent<'h> {
             )
             .map_err(|message| AgentError::Config { message })?;
         self.goal_prescreen_skips = 0;
-        self.goal.end_wait();
         self.mark_goal_turn();
         self.todos_reminded = false;
         self.plan_saved = false;
@@ -3195,6 +3195,7 @@ impl<'h> Agent<'h> {
     }
 
     fn defer_goal(&self, done_reason: DoneReason) -> Result<TurnOutcome, AgentError> {
+        self.goal.defer();
         let active_background_tasks = self.subagent_cancels.active_count().max(
             self.background
                 .as_ref()
@@ -3401,6 +3402,7 @@ impl<'h> Agent<'h> {
             }
         }
         self.goal_prescreen_skips = 0;
+        let _checking = self.goal.checking(goal.generation);
         let started_at_ms = self.goal.now_ms();
         self.event_tx
             .send(AgentEvent::GoalEvaluating { evaluation })?;
@@ -5818,6 +5820,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::GoalPhase;
     use crate::agent::RefreshedContext;
     use crate::agent::SettingsChange;
     use crate::agent::goal_progress::MAX_STALLED_TURNS;
@@ -9537,11 +9540,13 @@ mod tests {
 
             let cancel_when_started = async {
                 started_rx.recv_async().await.unwrap();
+                assert_eq!(goal.view().unwrap().phase, GoalPhase::Checking);
                 trigger.cancel();
             };
             let (result, ()) =
                 futures_lite::future::zip(agent.run(default_input()), cancel_when_started).await;
             assert_eq!(result.unwrap(), DoneReason::Cancelled);
+            assert_eq!(goal.view().unwrap().phase, GoalPhase::Idle);
             drop(agent);
 
             assert!(goal.snapshot().is_some());
@@ -10009,6 +10014,7 @@ mod tests {
             drop(agent);
 
             assert_eq!(goal.snapshot().unwrap().evaluations, continuation_limit + 1);
+            assert_eq!(goal.view().unwrap().phase, GoalPhase::Idle);
             assert!(event_rx.try_iter().any(|envelope| matches!(
                 envelope.event,
                 AgentEvent::GoalLoopCap {
@@ -10041,12 +10047,43 @@ mod tests {
                 agent.run(default_input()).await.unwrap(),
                 DoneReason::MaxTurns
             );
+            assert_eq!(goal.view().unwrap().phase, GoalPhase::Idle);
             drop(agent);
 
             assert!(goal.snapshot().is_some());
             assert!(event_rx.try_iter().any(|envelope| matches!(
                 envelope.event,
                 AgentEvent::GoalTurnLimit { evaluations: 1 }
+            )));
+        });
+    }
+
+    #[test_case(false; "invalid_json")]
+    #[test_case(true; "invalid_tool_call")]
+    fn evaluator_failure_leaves_the_goal_idle(tool_call: bool) {
+        const ATTEMPTS: usize = 3;
+        smol::block_on(async {
+            let mut responses = vec![text_response(StopReason::EndTurn)];
+            responses.extend((0..ATTEMPTS).map(|_| {
+                if tool_call {
+                    tool_call_goal_response()
+                } else {
+                    invalid_goal_response()
+                }
+            }));
+            let goal = GoalHandle::default();
+            goal.set(DECISION_GOAL).unwrap();
+            let mut history = History::default();
+            let (agent, events) = make_agent(MockProvider::new(responses), &mut history);
+            let mut agent = agent.with_goal(goal.clone());
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            assert_eq!(goal.view().unwrap().phase, GoalPhase::Idle);
+            assert!(events.try_iter().any(|envelope| matches!(
+                envelope.event,
+                AgentEvent::GoalEvaluationFailed { applied: true, .. }
             )));
         });
     }

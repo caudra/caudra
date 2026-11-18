@@ -8,6 +8,7 @@ import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { closeConversation, delegationCard, openConversation, shoot, textsInOrder } from "./timeline"
 import { askedBy } from "../src/chat/attention"
 import { CHILD_STATES, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOP_CHILD, STOPPING, STOPPING_CHILD } from "../src/chat/children/words"
+import { startSession } from "./actions"
 
 /** The recorded wire of two children of one parent, as `caudra-acp` sent it to a Sessions client. */
 const RECORDED = readFileSync(new URL("./fixtures/children/transcript.jsonl", import.meta.url), "utf8").split("\n").filter((line) => line.trim() !== "")
@@ -101,10 +102,7 @@ async function start(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   await page.getByTestId("prompt").fill(HOLD_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })

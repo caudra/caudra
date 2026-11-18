@@ -3,7 +3,7 @@ import { toast } from "sonner"
 
 import type { workbenchClient } from "../client"
 import type { HostedWorkbench } from "../editors"
-import { errorMessage } from "../model"
+import { errorMessage } from "@/lib/error-message"
 import type { GitRefs, Stash } from "../schema"
 import type { Batch } from "../use-workbench"
 import { keyOf } from "../use-worktree"

@@ -674,7 +674,7 @@ fn warning_due(warnings: &mut HashMap<PathBuf, Instant>, subject: &Path, now: In
 /// A state directory only its owner may write to, as the server keeps its
 /// own, so the private files in it open.
 #[cfg(test)]
-pub(super) fn private_state() -> TempDir {
+pub(crate) fn private_state() -> TempDir {
     let mut builder = Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(PRIVATE_MODE));

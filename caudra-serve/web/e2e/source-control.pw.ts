@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { finger } from "./finger"
 import { chooseTab, expectTabCount } from "./tabs"
+import { startSession } from "./actions"
 
 const GIT_TIMEOUT = 20_000
 const MERGE = "Merge branch 'feature/login'"
@@ -66,11 +67,7 @@ async function fixture(name: string) {
 async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, cwd)
   return new URL(page.url()).pathname
 }
 
@@ -178,7 +175,11 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
 
   await git("tag", RELEASE)
   await git("tag", PATCH)
-  await sidebarGraph.getByRole("treeitem", { name: TRACKED, exact: true }).getByRole("button", { name: "2 more refs", exact: true }).click()
+  const tracked = sidebarGraph.getByRole("treeitem", { name: TRACKED, exact: true })
+  const moreRefs = tracked.getByRole("button", { name: "2 more refs", exact: true })
+  const [trackedBox, moreRefsBox] = await Promise.all([tracked.boundingBox(), moreRefs.boundingBox()])
+  expect(moreRefsBox!.height).toBeLessThanOrEqual(trackedBox!.height)
+  await moreRefs.click()
   await page.getByRole("menuitem", { name: PATCH, exact: true }).click()
   await page.getByRole("menuitem", { name: "Delete Tag…", exact: true }).click()
   await page.getByRole("dialog", { name: `Delete tag ${PATCH}?`, exact: true }).getByRole("button", { name: "Delete Tag", exact: true }).click()

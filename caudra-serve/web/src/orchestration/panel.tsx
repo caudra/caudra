@@ -15,7 +15,7 @@ import { shownOrder } from "@/sessions/organization"
 import { SESSION_ROW, SessionRow } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { chatConnectionOf, sessionFeatures, sessionNode, useApp } from "@/store"
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import { Guide } from "./guide"
 import {
   ACTIVE_STATES,

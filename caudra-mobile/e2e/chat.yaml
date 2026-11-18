@@ -1,0 +1,22 @@
+appId: ${APP_ID}
+---
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000
+- tapOn:
+    id: prompt
+- setClipboard: ${CHAT_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- tapOn:
+    id: send
+    retryTapIfNoChange: true
+- extendedWaitUntil:
+    visible: ${CHAT_REPLY}
+    timeout: 30000
+- assertVisible:
+    id: agent-message

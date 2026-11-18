@@ -8,6 +8,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
 import { appAction } from "./menus"
+import { startSession } from "./actions"
 
 /** The Gitea or Forgejo server the live run writes to, `name[:port]`. Unset, the spec skips. */
 const HOST = process.env.CAUDRA_E2E_FORGE_LIVE_HOST
@@ -153,11 +154,7 @@ function repliesSupported(version: string) {
 async function signIn(page: Page, runtime: Runtime, cwd: string) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project, timeout: PROCESS_TIMEOUT_MS, killSignal: "SIGKILL" })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
-  if (!await page.getByTestId("cwd").filter({ visible: true }).isVisible()) await page.getByText("Advanced directory", { exact: true }).filter({ visible: true }).click()
-  await page.getByTestId("cwd").filter({ visible: true }).fill(cwd)
-  await page.getByTestId("new-session").filter({ visible: true }).click()
-  await expect(page.getByTestId("prompt").filter({ visible: true })).toBeVisible()
+  await startSession(page, cwd)
   return new URL(page.url()).pathname
 }
 

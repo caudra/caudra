@@ -7,6 +7,7 @@ import { hideSidebarSheet, openSettings } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { appAction } from "./menus"
 import { CHANGE_REQUEST_COMPOSED } from "./model"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const TITLE = "Move the greeting into its own module"
@@ -51,11 +52,7 @@ async function fixture(name: string) {
 async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
-  if (!await page.getByTestId("cwd").filter({ visible: true }).isVisible()) await page.getByText("Advanced directory", { exact: true }).filter({ visible: true }).click()
-  await page.getByTestId("cwd").filter({ visible: true }).fill(cwd)
-  await page.getByTestId("new-session").filter({ visible: true }).click()
-  await expect(page.getByTestId("prompt").filter({ visible: true })).toBeVisible()
+  await startSession(page, cwd)
   return new URL(page.url()).pathname
 }
 

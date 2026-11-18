@@ -23,13 +23,20 @@ import {
   forkOffer,
   goalClearedSchema,
   goalSetSchema,
+  clearedText,
+  goalStateOf,
   goalText,
+  laterGoalState,
   queueOutcomeText,
   restoreOutcomeSchema,
   restoreText,
   sessionFeatureList,
+  pendingRevertOf,
+  type RevertAnchor,
+  type RestoreStatus,
   taskQueueOutcomeText,
   type ControlResult,
+  type GoalState,
   type OwnerQueue,
   type OwnerQueueChange,
   type OwnerQueueItem,
@@ -74,6 +81,7 @@ export function noticeOf(text: string | null): QueueNotice | null {
 
 /** What one shared session's native controls know of it. */
 export interface SessionControls {
+  pendingRevert: boolean
   /** The controls its last load listed, or null before one did. */
   features: string[] | null
   /** The run the page last saw, which a cancel names. */
@@ -96,6 +104,8 @@ export interface SessionControls {
    * are answers that crossed that word on the way. */
   endedTasks: Record<string, true>
   runtime: RuntimeState
+  /** The goal and autopilot as the owner last reported them, for a session with `goal/state`. */
+  goalState: GoalState | null
   /** What the owner warned of when it forked this session off another. */
   forkWarning: string | null
 }
@@ -113,6 +123,7 @@ export interface TaskNotice extends QueueNotice {
 }
 
 export const NO_CONTROLS: SessionControls = {
+  pendingRevert: false,
   features: null,
   runId: null,
   queue: null,
@@ -125,6 +136,7 @@ export const NO_CONTROLS: SessionControls = {
   taskNotice: null,
   endedTasks: {},
   runtime: NO_RUNTIME,
+  goalState: null,
   forkWarning: null,
 }
 
@@ -156,6 +168,8 @@ export interface ControlsState {
   receiveSessionMeta: (sessionId: string, meta: unknown) => void
   receiveOwnerQueue: (sessionId: string, queue: OwnerQueue) => void
   receiveRuntime: (sessionId: string, event: unknown) => void
+  /** Keeps the later of the held goal state and `state`. Null forgets it. */
+  receiveGoalState: (sessionId: string, state: GoalState | null) => void
   attribute: (sessionId: string, messageId: string, label: string) => void
   /** Puts a fork's draft in the child's composer and keeps its warning. */
   receiveFork: (sessionId: string, meta: unknown) => void
@@ -200,7 +214,7 @@ export interface ControlsState {
   clearGoal: (sessionId: string) => Promise<string>
   engageAutopilot: (sessionId: string, goal?: string) => Promise<string>
   stopAutopilot: (sessionId: string) => Promise<void>
-  revert: (sessionId: string, itemId: string, mode: RestoreMode) => Promise<string>
+  revert: (sessionId: string, at: RevertAnchor, mode: RestoreMode) => Promise<RestoreStatus>
   unrevert: (sessionId: string) => Promise<string>
   liveSwitch: (sessionId: string, settings: { taskId?: string; model?: string; thinking?: string }) => Promise<void>
   retryNow: (sessionId: string, taskId?: string) => Promise<void>
@@ -476,7 +490,12 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       attributions: {},
       patchControls: patch,
       receiveSessionMeta: (sessionId, meta) =>
-        patch(sessionId, { features: sessionFeatureList(meta) }),
+        patch(sessionId, ({ goalState }) => ({
+          features: sessionFeatureList(meta),
+          pendingRevert: pendingRevertOf(meta),
+          goalState: laterGoalState(goalState, goalStateOf(meta)),
+        })),
+      receiveGoalState: (sessionId, state) => patch(sessionId, ({ goalState }) => ({ goalState: laterGoalState(goalState, state) })),
       receiveOwnerQueue: (sessionId, queue) => patch(sessionId, (controls) => newer(controls, queue)),
       receiveRuntime: (sessionId, event) =>
         patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event) })),
@@ -486,6 +505,7 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         set({ attributions: { ...attributions, [sessionId]: { ...attributions[sessionId], [messageId]: label } } })
       },
       receiveFork: (sessionId, meta) => {
+        get().receiveSessionMeta(sessionId, meta)
         const offer = forkOffer(meta)
         if (offer === null) return
         if (offer.draft !== null) get().setDraft(sessionId, draftFromBlocks(offer.draft))
@@ -611,8 +631,8 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       setGoal: async (sessionId, condition) =>
         goalText(goalSetSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "set", condition } }))),
       clearGoal: async (sessionId) => {
-        const { cleared } = goalClearedSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "clear" } }))
-        return cleared === null ? "There was no goal to clear." : "Goal cleared."
+        const finished = controlsOf(get(), sessionId).goalState?.goal?.phase === "finished"
+        return clearedText(goalClearedSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "clear" } })), finished)
       },
       engageAutopilot: async (sessionId, goal) => {
         const receipt = autopilotReceiptSchema.parse(
@@ -624,8 +644,8 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       stopAutopilot: async (sessionId) => {
         await control(sessionId, AUTOPILOT_CONTROL, { request: { action: "stop" } })
       },
-      revert: async (sessionId, itemId, mode) =>
-        restoreText(restoreOutcomeSchema.parse(await control(sessionId, SESSION_REVERT, { itemId, mode })).status),
+      revert: async (sessionId, at, mode) =>
+        restoreOutcomeSchema.parse(await control(sessionId, SESSION_REVERT, { at, mode })).status,
       unrevert: async (sessionId) =>
         restoreText(restoreOutcomeSchema.parse(await control(sessionId, SESSION_UNREVERT, {})).status),
       liveSwitch: async (sessionId, settings) => {

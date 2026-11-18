@@ -17,7 +17,7 @@ use crate::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use crate::mail_ingress::{ScopeKind, TokenScopes};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
 
-/// Schema 60.
+/// Schema 58.
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE mail_events (
     seq           INTEGER PRIMARY KEY AUTOINCREMENT,

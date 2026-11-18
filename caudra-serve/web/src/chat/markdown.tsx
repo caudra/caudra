@@ -26,7 +26,7 @@ import { clipText } from "@/chat/budget"
 import { DocsLinks, followDocsLink } from "@/docs/links"
 import { FollowOutput } from "@/chat/follow-output"
 import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
-import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
+import { linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { Streaming } from "@/chat/streaming"
 import { More } from "@/chat/show-more"
 import { rehypeTaskStates } from "@/chat/task-states"
@@ -39,7 +39,6 @@ import "@/chat/streaming.css"
 
 export { markdownBlocks } from "@/chat/markdown-blocks"
 
-const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
 /** How often a streaming reply parsed as one document parses again: often
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
@@ -60,19 +59,6 @@ function Pre({ children }: { children?: ReactNode }) {
   if (language === "mermaid" && !streaming) return <Suspense fallback={<CodeBlock text={text} language={language} />}><Diagram text={text} /></Suspense>
   if (language === "math") return <Suspense fallback={streaming ? null : <pre>{text}</pre>}><MathText text={text} display /></Suspense>
   return <CodeBlock text={text} language={language} />
-}
-
-/** `href` as a link target when it is an absolute http(s) or mailto URL. */
-export function linkable(href: unknown): string | null {
-  if (typeof href !== "string") {
-    return null
-  }
-  try {
-    const url = new URL(href)
-    return LINKED_PROTOCOLS.has(url.protocol) ? url.href : null
-  } catch {
-    return null
-  }
 }
 
 /** Whether `node` is a footnote reference or backreference the renderer
@@ -293,7 +279,7 @@ export function Markdown({
     return () => observer.disconnect()
   }, [follow])
   return (
-    <div className="flex flex-col">
+    <div className="markdown-frame flex flex-col">
       <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined}>
         {html ? (
           <Suspense fallback={<Block text={shown} ids={ids} skipHtml />}>

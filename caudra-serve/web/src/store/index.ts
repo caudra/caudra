@@ -3,9 +3,9 @@ import { useStore } from "zustand"
 import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
+import { SILENT, type Notifier } from "@/lib/notifier"
 import { BUNDLE_VERSION } from "@/lib/version"
-import { updateToast } from "@/lib/toast"
-import { images } from "@/media/image-store"
+import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
@@ -22,6 +22,7 @@ import { createIntegrationsSlice, type IntegrationsState } from "@/store/integra
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
+import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
@@ -29,6 +30,7 @@ import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/
 import { createWebhooksSlice, type WebhooksState } from "@/store/webhooks"
 
 const DEVTOOLS_NAME = "caudra"
+const NO_PAGE = "The store needs the page's location, as no browser gives one"
 
 export * from "@/store/chat"
 export * from "@/store/board"
@@ -66,6 +68,7 @@ export type AppState = ShellState &
   ChatState &
   SessionsState &
   ProjectsState &
+  ReviewState &
   StatusState &
   TerminalsState &
   DevicesState &
@@ -79,23 +82,40 @@ export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
   Partial<Pick<TerminalDeps, "openTerminalSocket">> &
-  Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">> & { page?: PageLocation }
+  Partial<Pick<StatusDeps, "bundleVersion" | "bundleBuild" | "announceUpdate">> & {
+    /** Where the page is; the browser's own location when absent. */
+    page?: PageLocation
+    /** How the store tells the user something; nothing when absent. */
+    notify?: Notifier
+  }
 
-export function createAppStore(deps: StoreDeps): AppStore {
+/** The browser's location, which a store off the web is given instead. The
+ * shared core is checked without the DOM, so its type is not known here. */
+function browserPage(): PageLocation {
+  const { location } = globalThis as unknown as { location?: PageLocation }
+  if (location === undefined) throw new Error(NO_PAGE)
+  return location
+}
+
+export function createAppStore(storeDeps: StoreDeps): AppStore {
+  const page = storeDeps.page ?? browserPage()
+  const notify = storeDeps.notify ?? SILENT
+  const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
-    ...createBoardSlice(deps.fetch, deps.storage)(...slice),
+    ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
     ...createCenterSlice(deps.storage, deps.tabStorage)(...slice),
     ...createChangesSlice()(...slice),
     ...createChatSlice(deps)(...slice),
-    ...createComposerSlice(deps.fetch, deps.storage)(...slice),
+    ...createComposerSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createControlsSlice()(...slice),
-    ...createConnectSlice(deps.fetch, deps.storage, deps.page)(...slice),
+    ...createConnectSlice(deps.fetch, deps.storage, page)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
-    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: updateToast, ...deps })(...slice),
+    ...createReviewSlice(...slice),
+    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),
@@ -104,17 +124,24 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
     ...createInboxSlice(deps.fetch, deps.storage)(...slice),
-  }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
+  }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
+    for (const id of Object.keys(state.reviewNotes)) {
+      if (state.sessions[id]?.readiness === "closed" || (previous.sessions[id] && !state.sessions[id]) || state.connection === "signed-out") state.discardReview(id)
+    }
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
       state.followEvents()
       void state.refreshWebhooks()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
+    if (state.statuses !== previous.statuses || state.sessions !== previous.sessions) {
+      const ids = new Set([...Object.keys(state.statuses), ...Object.keys(state.sessions)])
+      const order = workingOrder(state.workingOrder, [...ids].filter((id) => sessionAttention(state, id) === "working"))
+      if (order !== state.workingOrder) store.setState({ workingOrder: order })
+    }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
-      images.clear()
       store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
     }
   })

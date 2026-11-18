@@ -25,7 +25,7 @@ use crate::mail_events::{self, NewMailEvent};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
-/// Schema 60.
+/// Schema 58.
 pub(crate) const TABLE: &str = r#"
 CREATE TABLE commissions (
     commission_id   TEXT PRIMARY KEY,

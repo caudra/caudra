@@ -984,6 +984,7 @@ impl StatusStream {
 #[test_case(PaneState::Blocked(Some(BlockKind::Permission)) ; "blocked_on_permission")]
 #[test_case(PaneState::Blocked(Some(BlockKind::Question)) ; "blocked_on_question")]
 #[test_case(PaneState::Blocked(Some(BlockKind::Auth)) ; "blocked_on_auth")]
+#[test_case(PaneState::Blocked(Some(BlockKind::Plan)) ; "blocked_on_plan")]
 #[test_case(PaneState::Done ; "done")]
 #[test_case(PaneState::Error ; "error")]
 fn state_reads_back_as_the_status_message_names_it(state: PaneState) {

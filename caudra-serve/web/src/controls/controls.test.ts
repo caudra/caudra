@@ -6,6 +6,7 @@ import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
 import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
 import { DENSITY_GROUP } from "@/chat/density"
 import { fromText, PromptAttribution } from "@/composer/prompt-actions"
+import { ENGAGE_AUTOPILOT, GOAL_CONDITION_LABEL } from "@/controls/model"
 import ControlsPanel from "@/controls/panel"
 import { ForkWarning } from "@/sessions/fork-button"
 import { StoreContext, type AppStore } from "@/store"
@@ -46,7 +47,7 @@ const FORK_DRAFT = "try the release again"
 const FORK_WARNING = "The child shares the working tree with its parent."
 const FORK_ADOPTED_OFFER = { draft: [{ type: "text", text: FORK_DRAFT }], warning: FORK_WARNING, loadRequired: true }
 const TUI_ONLY_SECTIONS = ["Goal", "Model and effort", "Undo the last revert"]
-const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, "Engage autopilot", "Workflows", "Automations"]
+const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, GOAL_CONDITION_LABEL, ENGAGE_AUTOPILOT, "Workflows", "Automations"]
 
 function adopted() {
   return opened(listing(ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF))
@@ -95,12 +96,13 @@ test("a goal the owner refuses says why", async () => {
   expect(agent.requests(GOAL_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "set", condition: "ship it" } }])
 })
 
-test("a revert names the prompt and the restore mode, and a TUI preview says nothing changed", async () => {
+test("a revert sends its anchor and returns the outcome status", async () => {
   const [store, agent] = await adopted()
   agent.answers[SESSION_REVERT] = { status: "preview" }
 
-  expect(await store.getState().revert(SESSION, PROMPT_ID, "files")).toBe("The TUI shows a preview of the revert. Nothing changed yet.")
-  expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, itemId: PROMPT_ID, mode: "files" }])
+  const at = { messageId: PROMPT_ID, role: "user" } as const
+  expect(await store.getState().revert(SESSION, at, "files")).toBe("preview")
+  expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, at, mode: "files" }])
 })
 
 test("a live switch keeps the task it targets", async () => {

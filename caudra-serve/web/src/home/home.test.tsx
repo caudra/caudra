@@ -1,0 +1,118 @@
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { HOME_TAB, tabId, type CenterTab, type WorktreeRef } from "@/center/model"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import type { OpenTarget } from "@/chat/machine/messages"
+import Home, { MACHINES } from "@/home/home"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import type { Project, Worktree } from "@/projects/api"
+import { appRouter } from "@/router"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const SEEN = Date.UTC(2026, 9, 30, 12)
+const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [{ id: "s1", title: "Fix the login", cwd: "/work/app", updated_at: 100 }] }
+const APP: Project = { id: "app", root: "/work/app", name: "app", worktrees: [MAIN], sessions: [] }
+const COMMIT = { project: "app", worktree: "main", branch: "main", id: "c1", summary: "Fix the build", author: "Ada", time: 100, origin: null }
+const CARD = { project: "app", worktree: "main", repository: "/work/app/.git", card: "card_1", title: "Ship it", lane: "lane_1", lane_name: "Doing", updated: 1_000, sessions: [] }
+const REMOTE: LinkedNode = {
+  id: NODE,
+  label: "build box",
+  kind: "remote",
+  online: true,
+  instances: [],
+  sessions: { total: 2, offline: 0 },
+  scopes: [],
+  created_at: SEEN,
+  last_seen: SEEN,
+  revoked_at: null,
+}
+const MAIN_REF: WorktreeRef = { node: SELF_NODE, worktree: "main" }
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+  mock.restore()
+})
+
+async function mountHome(nodes: LinkedNode[] = []): Promise<AppStore> {
+  spyOn(globalThis, "fetch").mockImplementation((async (path: RequestInfo | URL) =>
+    String(path).includes("/overview") ? Response.json({ commits: [COMMIT], cards: [CARD] }) : Response.json([])) as unknown as typeof globalThis.fetch)
+  const store = createAppStore({
+    fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ nodeListing: { kind: "listed", nodes }, projectTree: [APP], refreshProjects: async () => undefined })
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={store}>
+          <TooltipProvider>
+            <Home id={HOME_TAB} shown />
+          </TooltipProvider>
+        </StoreContext.Provider>
+      </RouterContextProvider>
+    )
+  )
+  return store
+}
+
+function click(selector: string) {
+  act(() => document.querySelector<HTMLElement>(`${selector} button`)!.click())
+}
+
+test("a recent session opens in a tab of its own", async () => {
+  const store = await mountHome()
+  const open = mock((_session: OpenTarget, _placement?: unknown) => undefined)
+  act(() => store.setState({ open }))
+
+  click('[data-testid="home-session"][data-session-id="s1"]')
+
+  expect(open.mock.calls).toEqual([[expect.objectContaining({ id: "s1", cwd: MAIN.root }), "tab"]])
+})
+
+test("a board card opens on its board, and a commit in a tab beside Home", async () => {
+  const store = await mountHome()
+  const openBoardCard = mock((_worktree: WorktreeRef, _card: string) => undefined)
+  act(() => store.setState({ openBoardCard }))
+
+  click('[data-testid="home-card"]')
+  click('[data-testid="home-commit"]')
+
+  expect(openBoardCard.mock.calls).toEqual([[MAIN_REF, CARD.card]])
+  const commit: CenterTab = { kind: "commit", id: COMMIT.id, ...MAIN_REF }
+  const { tabs, groups, activeGroup } = store.getState().center
+  expect(Object.keys(tabs)).toContain(tabId(commit))
+  expect(groups[activeGroup]!.tabs).toEqual([HOME_TAB, tabId(commit)])
+})
+
+test("machines show only once another machine is paired", async () => {
+  await mountHome()
+  expect(document.querySelector('[data-testid="home-machines"]')).toBeNull()
+  act(() => mounted.splice(0).forEach((root) => root.unmount()))
+  mock.restore()
+
+  await mountHome([REMOTE])
+
+  const section = document.querySelector('[data-testid="home-machines"]')!
+  expect(section.getAttribute("aria-label")).toBe(MACHINES)
+  expect(section.querySelector('[data-testid="home-machine"]')!.textContent).toContain(REMOTE.label)
+})

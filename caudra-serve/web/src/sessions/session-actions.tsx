@@ -1,15 +1,21 @@
+import { cn } from "cn"
+import { LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
-import { lazy, Suspense, useState } from "react"
+import { lazy, Suspense, useContext, useState } from "react"
 
 import { useSessionWorktree } from "@/board/use-board"
+import type { ChatTarget } from "@/chat/reveal"
 import { useSidebar } from "@/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
+import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "@/sessions/delete-sessions"
+import { SelectionContext } from "@/sessions/selection"
 import {
   actionFailed,
   ARCHIVE,
   SESSION_ARCHIVED,
   usePinMove,
 } from "@/sessions/session-row"
+import { moreSubagents, shellsLabel, useSessionStatus } from "@/status/session-status"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
@@ -45,7 +51,20 @@ export default function SessionMenu({
   const { move, first, last } = usePinMove(session)
   const tree = useSessionWorktree(session)
   const [linking, setLinking] = useState(false)
+  const [deleting, setDeleting] = useState<ListedSession[] | null>(null)
+  const chosen = useContext(SelectionContext)?.chosen ?? []
+  const together = chosen.length > 1 && chosen.some((row) => row.id === session.id) ? chosen : [session]
+  const held = useAnyHeldInTerminal(together)
   const href = `/sessions/${encodeURIComponent(session.id)}`
+  const status = useSessionStatus(session.id)
+  const subagents = status?.subagents ?? []
+  const more = status?.more ?? 0
+  const shells = status?.shells ?? 0
+  const revealInChat = useApp((state) => state.revealInChat)
+  const reveal = (target: ChatTarget) => {
+    revealInChat(session, target)
+    if (isMobile) setOpenMobile(false)
+  }
   return (
     <>
       <DropdownMenu.Portal>
@@ -72,6 +91,29 @@ export default function SessionMenu({
             </DropdownMenu.Item>
           )}
           <DropdownMenu.Separator className="my-1 h-px bg-border" />
+          {(subagents.length > 0 || more > 0 || shells > 0) && (
+            <>
+              {subagents.map((subagent) => (
+                <DropdownMenu.Item
+                  key={subagent.id}
+                  className={cn(MENU_ITEM, "gap-2")}
+                  onSelect={() => reveal({ kind: "subagent", id: subagent.id })}
+                  data-testid="menu-subagent"
+                >
+                  <LoaderCircleIcon aria-hidden className="size-4 shrink-0 animate-spin" />
+                  <span className="truncate">{subagent.name}</span>
+                </DropdownMenu.Item>
+              ))}
+              {more > 0 && <DropdownMenu.Label className="px-3 py-1 pl-9 text-xs text-muted-foreground">{moreSubagents(more)}</DropdownMenu.Label>}
+              {shells > 0 && (
+                <DropdownMenu.Item className={cn(MENU_ITEM, "gap-2")} onSelect={() => reveal({ kind: "shell" })} data-testid="menu-shells">
+                  <SquareTerminalIcon aria-hidden className="size-4 shrink-0" />
+                  {shellsLabel(shells)}
+                </DropdownMenu.Item>
+              )}
+              <DropdownMenu.Separator className="my-1 h-px bg-border" />
+            </>
+          )}
           <DropdownMenu.Item
             className={MENU_ITEM}
             disabled={blocked}
@@ -111,6 +153,15 @@ export default function SessionMenu({
           >
             {session.archivedAt == null ? ARCHIVE : "Unarchive"}
           </DropdownMenu.Item>
+          <DropdownMenu.Item
+            className={cn(MENU_ITEM, "gap-3 text-destructive")}
+            disabled={blocked || held}
+            onSelect={() => setDeleting(together)}
+            data-testid="delete-session"
+          >
+            {deleteItemLabel(together.length)}
+            {held && <span className="ml-auto text-xs text-muted-foreground">{HELD_IN_TERMINAL}</span>}
+          </DropdownMenu.Item>
           {tree && (
             <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
               Link to card…
@@ -147,6 +198,7 @@ export default function SessionMenu({
           </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
+      {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
       {linking && tree && <Suspense fallback={null}><SessionCardPicker tree={tree} session={session.id} close={() => setLinking(false)} /></Suspense>}
     </>
   )

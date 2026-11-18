@@ -286,6 +286,7 @@ automations = true
 | `automations` | `false` | [Automations](/docs/automations/): scripts that act on session events when their conditions hold, within the limits in [`[automations]`](#automations), and the `caudra-automation-dev` skill. Messaging triggers and actions also need `cross_session_messaging`, and workflow triggers and actions also need `workflows`. |
 | `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
 | `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
+| `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
 
 Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error. `caudra remote` and `/remote` work when either `sandboxes` or `remote_workcell` is on, and each session checks the switch for its own source.
 
@@ -980,6 +981,19 @@ services = ["workbench", "terminal"]
 [connect]
 enabled = true
 relay = "https://relay.example.net"
+```
+
+### `[push]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `allow_private_endpoints` | bool | `false` | Lets the server push to endpoints on LAN and tailnet addresses, such as a self-hosted ntfy. Loopback and link-local addresses stay refused |
+
+`caudra serve` sends push notifications to the mobile apps through the push service each phone registered, such as ntfy or Firebase Cloud Messaging. It is experimental and needs `push = true` under [`[experimental]`](#experimental-features). By default the server pushes only to public addresses. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point pushes at your network. The server reads it when it starts.
+
+```toml
+[push]
+allow_private_endpoints = true
 ```
 
 ## Plugins

@@ -121,6 +121,7 @@ mod network;
 pub mod own_writes;
 pub mod profile_tools;
 pub mod providers;
+pub mod push;
 pub mod sandbox;
 pub mod serve;
 pub mod settings_file;
@@ -142,6 +143,7 @@ pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
 };
+pub use push::{PushConfig, PushFileConfig};
 pub use serve::{ServeConfig, ServeFileConfig};
 pub use steering::SteeringConfig;
 pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork, WebUserAgent};
@@ -724,6 +726,8 @@ pub enum ConfigError {
     ProjectLink,
     #[error("invalid project config: [connect] is global-only; move it to the global caudra.toml")]
     ProjectConnect,
+    #[error("invalid project config: [push] is global-only; move it to the global caudra.toml")]
+    ProjectPush,
     #[error(
         "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
     )]
@@ -912,6 +916,9 @@ pub struct RawConfig {
     pub project_connect_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_push_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -959,6 +966,9 @@ pub struct RawConfig {
     /// `Some` for any `[connect]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub connect: Option<ConnectFileConfig>,
+    /// `Some` for any `[push]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub push: Option<PushFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -983,6 +993,7 @@ impl RawConfig {
         self.project_link_override |= overlay.project_link_override || overlay.link.is_some();
         self.project_connect_override |=
             overlay.project_connect_override || overlay.connect.is_some();
+        self.project_push_override |= overlay.project_push_override || overlay.push.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
@@ -1053,6 +1064,7 @@ impl RawConfig {
         self.project_serve_override |= overlay.project_serve_override;
         self.project_link_override |= overlay.project_link_override;
         self.project_connect_override |= overlay.project_connect_override;
+        self.project_push_override |= overlay.project_push_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
@@ -1079,6 +1091,9 @@ impl RawConfig {
         }
         if let Some(connect) = overlay.connect.take() {
             self.connect.get_or_insert_default().merge(connect);
+        }
+        if let Some(push) = overlay.push.take() {
+            self.push.get_or_insert_default().merge(push);
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
@@ -1133,6 +1148,9 @@ impl RawConfig {
         }
         if self.project_connect_override {
             return Err(ConfigError::ProjectConnect);
+        }
+        if self.project_push_override {
+            return Err(ConfigError::ProjectPush);
         }
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
@@ -1192,6 +1210,7 @@ impl RawConfig {
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
             link: LinkConfig::from_file(self.link.unwrap_or_default())?,
             connect: ConnectConfig::from_file(self.connect.unwrap_or_default())?,
+            push: PushConfig::from_file(self.push.unwrap_or_default()),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins(self.plugins),
             websearch,
@@ -2497,6 +2516,7 @@ pub struct Config {
     pub serve: ServeConfig,
     pub link: LinkConfig,
     pub connect: ConnectConfig,
+    pub push: PushConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
     pub websearch: WebsearchConfig,
@@ -5479,6 +5499,18 @@ mod tests {
         assert!(matches!(error, ConfigError::ProjectConnect), "{error}");
     }
 
+    #[test_case(""; "empty_table")]
+    #[test_case("allow_private_endpoints = true"; "private_endpoints")]
+    fn project_layers_cannot_hold_push(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[push]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [push] refused");
+        assert!(matches!(error, ConfigError::ProjectPush), "{error}");
+    }
+
     #[test]
     fn global_layers_merge_connect_key_by_key() {
         let mut raw: RawConfig = toml::from_str("[connect]\nenabled = true").unwrap();
@@ -6881,6 +6913,7 @@ mod tests {
             serve: ServeConfig::default(),
             link: LinkConfig::default(),
             connect: ConnectConfig::from_file(ConnectFileConfig::default()).unwrap(),
+            push: PushConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
             websearch: WebsearchConfig::default(),

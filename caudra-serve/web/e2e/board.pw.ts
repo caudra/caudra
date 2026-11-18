@@ -5,7 +5,8 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { UNSCRIPTED_REPLY } from "./model"
-import { closeTabList, tabsOf } from "./tabs"
+import { chooseTab, closeTabList, tabsOf } from "./tabs"
+import { startSession } from "./actions"
 
 const DEFAULT_LANES = ["Backlog", "Todo", "In progress", "Review", "Done"]
 const FIRST = "Fix the login form"
@@ -61,11 +62,7 @@ async function fixture(name: string) {
 async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, cwd)
   return new URL(page.url()).pathname
 }
 
@@ -287,11 +284,10 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   const id = await cardId(card)
   await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
   await page.getByRole("menuitem", { name: "Start session", exact: true }).click()
-  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
-  await page.getByTestId("new-session").filter({ visible: true }).click()
-  const prompt = page.getByTestId("prompt").filter({ visible: true })
-  await expect(prompt).toHaveValue(`${FIRST}\n\n${DESCRIPTION}\n\n${keepCurrent(id)}`)
-  await page.getByTestId("send").filter({ visible: true }).click()
+  const starter = page.getByTestId("new-session-flow").filter({ visible: true })
+  await expect(starter.getByTestId("starter-prompt")).toHaveValue(`${FIRST}\n\n${DESCRIPTION}\n\n${keepCurrent(id)}`)
+  await starter.getByTestId("new-session").click()
+  await expect(page.getByTestId("chat").filter({ visible: true }).getByTestId("user-message").filter({ hasText: FIRST })).toBeVisible()
   await expect(page.getByTestId("chat").filter({ visible: true }).getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
   await expect(page.getByTestId("session-cards").filter({ visible: true })).toContainText(FIRST, { timeout: LINK_TIMEOUT })
 
@@ -322,6 +318,24 @@ test("link a session and a commit to a card, follow the links both ways, and sta
     await page.getByRole("tree", { name: "Commit graph", exact: true }).getByRole("treeitem", { name: PINNED, exact: true }).hover()
     await expect(page.getByTestId("commit-cards").filter({ visible: true })).toContainText(FIRST)
   }
+
+  const phone = info.project.name === "phone"
+  const linkCount = (count: number) => card.getByRole("button", { name: `${FIRST} ${count} linked sessions`, exact: true })
+  await chooseTab(page, (scope) => scope.getByTestId("board-tab"))
+  await expect(linkCount(2)).toBeVisible()
+  if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+  const linkedRow = page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)
+  await linkedRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
+  await page.getByRole("menuitem", { name: "Delete…", exact: true }).click()
+  await page.getByTestId("confirm-delete-session").click()
+  await expect(linkedRow).toHaveCount(0)
+  if (phone) await page.keyboard.press("Escape")
+  await chooseTab(page, (scope) => scope.getByTestId("board-tab"))
+  await linkCount(1).click()
+  await expect(sessions.getByRole("button", { name: /^Open session / })).toHaveCount(1)
+  await expect(sessions).toContainText("Started from this card")
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(dialog).toBeHidden()
 
   for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await closeTab(page, tab)
   expect(errors).toEqual([])
@@ -383,10 +397,10 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
   await card.getByRole("button", { name: `Card actions for ${FIRST}`, exact: true }).click()
   await page.getByRole("menuitem", { name: "Start session", exact: true }).click()
   const form = page.getByTestId("new-session-flow").filter({ visible: true })
-  await expect(form).toContainText(`Branch ${BRANCH} · ${linkedRoot}`)
+  await expect(form.getByTestId("place-chip")).toHaveAttribute("title", linkedRoot)
+  await expect(form.getByTestId("starter-prompt")).toHaveValue(`${FIRST}\n\n${keepCurrent(id)}`)
   await form.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt").filter({ visible: true })).toHaveValue(`${FIRST}\n\n${keepCurrent(id)}`)
-  await page.getByTestId("send").filter({ visible: true }).click()
+  await expect(page.getByTestId("chat").filter({ visible: true }).getByTestId("user-message").filter({ hasText: FIRST })).toBeVisible()
   await expect(page.getByTestId("chat").filter({ visible: true }).getByText(UNSCRIPTED_REPLY, { exact: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT })
 
   await expect.poll(async () => {

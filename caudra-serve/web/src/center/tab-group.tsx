@@ -7,6 +7,7 @@ import {
   GitGraphIcon,
   GitPullRequestIcon,
   GlobeIcon,
+  HouseIcon,
   KanbanIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
@@ -23,7 +24,7 @@ import { attachmentsWaiting } from "@/browser/target"
 import { useCloseTabs } from "@/center/close-tabs"
 import { useCenter } from "@/center/context"
 import { PanelToggle } from "@/center/panel-toggle"
-import { NEW_CHAT, TabActionItems, usePreview } from "@/center/tab-menu"
+import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "@/center/tab-menu"
 import { useMachineNotes, useNewTabItems, type NewTabItem } from "@/center/new-tab-items"
 import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "@/center/dnd"
 import {
@@ -78,7 +79,7 @@ import { sessionTitle, UNTITLED_SESSION } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
-import type { Progress } from "@/terminal/osc"
+import type { Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "@/workbench/editors"
 import { FileTabTools } from "@/workbench/file-tab-tools"
 import { dirty, SHORT_HASH } from "@/workbench/model"
@@ -192,6 +193,7 @@ export function useTabFace(tab: CenterTab): TabFace {
     tab.kind === "browser" || tab.kind === "browser-new" ? (projectsOf(state, tab.node)?.find((project) => project.id === tab.project)?.root ?? null) : null
   )
   const pill = useApp((state) => (tab.kind === "chat" ? sessionAttention(state, tab.session) : null))
+  const scopeName = useApp((state) => (tab.kind === "home" && state.group !== null ? baseName(state.group.root) : null))
   const status = useApp((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
   const page = useApp((state) =>
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
@@ -203,6 +205,8 @@ export function useTabFace(tab: CenterTab): TabFace {
   const drafts = useApp((state) => state.untitled)
   const written = useSyncExternalStore(drafts.subscribe, () => tab.kind === "untitled" && drafts.text(tab.nonce) !== "")
   switch (tab.kind) {
+    case "home":
+      return { icon: <HouseIcon aria-hidden />, label: HOME_LABEL, data: { "data-testid": "home-tab" }, place: [scopeName] }
     case "chat":
       return {
         icon: pill === "working" ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <MessageSquareIcon aria-hidden />,
@@ -413,7 +417,7 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
   const tab = useApp((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
   const waiting = useWaiting(tab.kind === "chat" && !shown ? tab.session : null)
-  const last = useApp((state) => tab.kind === "chat-new" && Object.keys(state.center.tabs).length === 1)
+  const last = useApp((state) => tab.kind === "home" && Object.keys(state.center.tabs).length === 1)
   const focus = useApp((state) => state.focusCenterTab)
   const preview = usePreview(id)
   const keep = useApp((state) => state.keepCenterTab)

@@ -32,7 +32,7 @@ afterEach(() => {
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
 /** The Files tree over a worktree whose folders list only once read, as the workbench reads them. */
-function Files() {
+function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> }) {
   const [children, setChildren] = useState<Record<string, Tree>>({ "": LISTINGS[""]! })
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const current = useApp(state => {
@@ -41,7 +41,7 @@ function Files() {
   })
   const loadChildren = async (path: string) => { await Promise.resolve(); setChildren(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
   const workbench = { children, expanded, setExpanded, loadChildren, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
-  return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client: {}, workbench } as unknown as HostedWorkbench} current={current} shown />
+  return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench} current={current} shown />
 }
 
 const item = (name: string) => [...document.querySelectorAll<HTMLElement>('[role="treeitem"]')].find(element => element.textContent === name)
@@ -78,7 +78,8 @@ test("switching to another file's tab opens the folders above it and selects it,
 
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)
-const ROW_ITEMS = ["New file…", "New folder…", "Copy path", "Rename…", "Delete…"]
+const ROW_ITEMS = ["New file…", "New folder…", "Copy path", "Download", "Rename…", "Delete…"]
+const DOWNLOAD_URL = "/api/n/self/worktrees/w1/download?path=src&ticket=t"
 
 test.each<[string, At[], boolean]>([
   ["a finger resting on a row opens its menu", [AT], true],
@@ -111,4 +112,21 @@ test.each<[string, (row: HTMLElement) => Promise<void>]>([
   expect(menu()).toBeNull()
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Rename")
   expect(document.querySelector<HTMLInputElement>('[role="dialog"] input')!.value).toBe("README.md")
+})
+
+test.each<[string, string]>([
+  ["README.md", "Download"],
+  ["src", "Download as .zip"],
+])("the menu of %s offers %s, which saves what its ticket opens", async (name, label) => {
+  const downloadTicket = jest.fn(async () => ({ url: DOWNLOAD_URL, expiresAt: new Date().toISOString() }))
+  const saved: string[] = []
+  const click = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(this.getAttribute("href")!) })
+  await mountInApp(<Files client={{ downloadTicket }} />)
+  await act(async () => { item(name)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+
+  await act(async () => menuItem(label)!.click())
+
+  click.mockRestore()
+  expect(downloadTicket).toHaveBeenCalledWith(name, false)
+  expect(saved).toEqual([DOWNLOAD_URL])
 })

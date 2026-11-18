@@ -1,6 +1,6 @@
 import { useEffect } from "react"
 
-import { activeTab, FIRST_CHAT } from "@/center/model"
+import { activeTab, HOME } from "@/center/model"
 import { useTabFace } from "@/center/tab-group"
 import { brief } from "@/chat/budget"
 import { PANELS } from "@/components/workspace"
@@ -19,7 +19,7 @@ function useShownParts(): TitlePart[] {
   const phone = usePhoneLayout()
   const { panel } = usePanel()
   const signedOut = useApp((state) => state.connection === "signed-out")
-  const tab = useApp((state) => state.center.tabs[activeTab(state.center)] ?? FIRST_CHAT)
+  const tab = useApp((state) => state.center.tabs[activeTab(state.center)] ?? HOME)
   const face = useTabFace(tab)
   const worktree = useWorktree()
   if (signedOut) return [SIGN_IN_TITLE]

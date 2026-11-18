@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { SAVE_BUTTON, addScreenshot, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../src/chat/cite-source"
+import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 /** What the terminal's program reads after its copy, with focus reporting on. */
@@ -30,10 +31,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`${runtime.insecureOrigin}/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
     expect(await page.evaluate(() => [isSecureContext, typeof crypto.randomUUID, typeof navigator.clipboard])).toEqual([false, "undefined", "undefined"])
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(project)
-    await page.getByTestId("new-session").click()
+    await startSession(page, project)
     const input = page.getByTestId("prompt")
     await input.fill(CITE_PROMPT)
     await input.press("Enter")

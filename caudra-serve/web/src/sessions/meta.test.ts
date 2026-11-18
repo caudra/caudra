@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import type { ZodType } from "zod"
 
 import { structuredEventNotificationSchema } from "../acp/structured"
+import { GOAL_STATE_FEATURE, REVERT_AT_FEATURE } from "../acp/controls"
 import {
   FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
   promptMetaSchema, queueAdmissionSchema, queueChangedSchema, queueDeliverySchema, queueEditSchema, queueGetResultSchema,
@@ -90,9 +91,11 @@ describe("Rust session payload contract", () => {
     const value = JSON.parse(readFileSync(new URL("acp/task-transcript-saved.json", fixtures), "utf8"))
     expect(structuredEventNotificationSchema.parse(value)).toEqual(value)
   })
-  test("names the features the server advertises", () => {
+  test("names the initialize features in the recording, with revertAt and goal/state negotiated per session", () => {
     const extensions = agentExtensionsSchema.parse(
       JSON.parse(readFileSync(new URL("acp/initialize-extensions.json", fixtures), "utf8")))
-    expect(extensions.features).toEqual([...FEATURES])
+    const perSession: string[] = [REVERT_AT_FEATURE, GOAL_STATE_FEATURE]
+    expect(extensions.features).toEqual(FEATURES.filter((feature) => !perSession.includes(feature)))
+    expect(agentExtensionsSchema.parse({ ...extensions, features: [REVERT_AT_FEATURE] }).features).toEqual([REVERT_AT_FEATURE])
   })
 })

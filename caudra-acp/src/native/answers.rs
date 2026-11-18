@@ -8,6 +8,7 @@ use caudra_agent::context::ContextSnapshot;
 use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{FromWire, WireContextSnapshot};
 use caudra_agent::session::ModelSlot;
+use caudra_agent::session::anchor::AnchorError;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ContinuationOutcome, ControlError, GoalAdmission,
@@ -85,6 +86,9 @@ impl From<WireInvalid> for ControlError {
             WireInvalid::RewindBusy => Self::Rewind(RewindError::Busy),
             WireInvalid::RewindEnded => Self::Rewind(RewindError::Ended),
             WireInvalid::RewindUnstored => Self::Rewind(RewindError::Unstored),
+            WireInvalid::RewindUnknownAnchor { message } => {
+                Self::Rewind(RewindError::UnknownAnchor(AnchorError::Target(message)))
+            }
         }
     }
 }
@@ -757,6 +761,9 @@ mod tests {
             WireInvalid::RewindBusy,
             WireInvalid::RewindEnded,
             WireInvalid::RewindUnstored,
+            WireInvalid::RewindUnknownAnchor {
+                message: DETAIL.into(),
+            },
         ];
         assert!(variants(&invalid, "type"), "{VARIANT_MISSED}");
         let given: Vec<_> = given

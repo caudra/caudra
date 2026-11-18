@@ -2,6 +2,7 @@ import {
   BotIcon,
   CircleAlertIcon,
   CircleIcon,
+  ClipboardListIcon,
   LoaderCircleIcon,
   MessageCircleQuestionIcon,
   MoreHorizontalIcon,
@@ -54,7 +55,6 @@ import {
 import { SelectionContext } from "@/sessions/selection"
 import {
   SessionHolder,
-  SessionSubagents,
   shellsLabel,
   STOPPING,
   subagentsLabel,
@@ -105,6 +105,7 @@ export function actionFailed(error: unknown) {
 export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
   input: "text-sky-600 dark:text-sky-400",
+  plan: "text-fuchsia-600 dark:text-fuchsia-400",
   failed: "text-destructive",
   working: "text-violet-600 dark:text-violet-400",
   unseen: "text-emerald-700 dark:text-emerald-400",
@@ -138,6 +139,8 @@ export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolea
       return <ShieldAlertIcon aria-hidden className={tone} />
     case "input":
       return <MessageCircleQuestionIcon aria-hidden className={tone} />
+    case "plan":
+      return <ClipboardListIcon aria-hidden className={tone} />
     case "failed":
       return <CircleAlertIcon aria-hidden className={tone} />
     case "working":
@@ -243,12 +246,6 @@ export function usePinMove(session: ListedSession) {
 export function useSessionLabel(session: ListedSession): string {
   const openTitle = useApp((state) => state.sessions[session.id]?.title)
   return sessionLabel(session, openTitle)
-}
-
-/** The subagents and shells of the open session; any other row only counts its own. */
-export function OpenSubagents({ id }: { id: string }) {
-  const active = useApp((state) => state.activeSessionId === id)
-  return active ? <SessionSubagents id={id} /> : null
 }
 
 export function SessionRow({ session }: { session: ListedSession }) {
@@ -399,12 +396,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </span>
           )}
           <SessionHolder id={session.id} node={nodeOf(session)} />
-          {!active && (
-            <>
-              <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
-              <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
-            </>
-          )}
+          <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
+          <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
           {model && (
             <span className="ml-auto shrink-0 rounded-sm border px-1 leading-4" data-testid="session-model">
               {model}
@@ -432,7 +425,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
         {content}
       </HoverCardTrigger>
       <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
-        <RailCard session={session} pill={pill} />
+        <RailCard session={session} pill={pill} onReveal={dismissCard} />
       </HoverCardContent>
     </HoverCard>
   )
@@ -478,7 +471,6 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </DropdownMenu.Trigger>
           </div>
         )}
-        <OpenSubagents id={session.id} />
         {activated && (
           <Suspense fallback={null}>
             <SessionMenu session={session} renaming={renaming} setRenaming={setRenaming} />

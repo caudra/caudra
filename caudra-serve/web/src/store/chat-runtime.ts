@@ -2,13 +2,14 @@ import { RequestError } from "@agentclientprotocol/sdk"
 import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
+import { STALE_GOAL_REVISION } from "@/acp/controls"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { EMPTY_DRAFT, joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
-import { nodeOf } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
 import type { RequestId } from "@/chat/types"
 import { keyOf, sessionKey } from "@/chat/machine/ctx"
@@ -29,7 +30,11 @@ const NOT_FOUND = 404
 /** Which session is open, kept across reloads and shared with other tabs. */
 export interface SessionRoute {
   read: () => string | null
-  write: (sessionId: string) => void
+  /** The node the route names its session on, where the route says. */
+  readNode?: () => NodeId | undefined
+  /** Names `sessionId` in the address. `takesOver` replaces an address that
+   * names no session, which the tab the session takes over showed. */
+  write: (sessionId: string, takesOver?: boolean) => void
 }
 
 export interface ChatDeps {
@@ -44,6 +49,8 @@ export interface ChatDeps {
   setTimeout: (run: () => void, ms: number) => () => void
   /** Hears how many events a load of the session holds, as each arrives. */
   held?: (sessionId: string, count: number) => void
+  /** A development build, which always keeps the action log. */
+  dev?: boolean
 }
 
 /** The reason a server error carries beside its bare JSON-RPC message, as
@@ -138,7 +145,7 @@ export function createChatRuntime(
   const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
   const apis = new Map<string, SessionsApi>()
   let requests = 0
-  const log = actionLogEnabled(deps.storage, import.meta.env?.DEV ?? false) ? new ActionLog() : null
+  const log = actionLogEnabled(deps.storage, deps.dev ?? false) ? new ActionLog() : null
   if (log !== null) exposeActionLog(globalThis, log)
 
   function current(): ChatModel {
@@ -216,6 +223,8 @@ export function createChatRuntime(
       unshown: (sessionId) => dispatch({ type: "Unshown", ...over, sessionId }),
       interruptionEnded: (sessionId) => dispatch({ type: "InterruptionEnded", ...over, sessionId }),
       runSeen: (sessionId, runId) => dispatch({ type: "RunSeen", ...over, sessionId, runId }),
+      revertPending: (sessionId, pending) => dispatch({ type: "RevertPending", ...over, sessionId, pending }),
+      goalState: ({ sessionId, ...state }) => dispatch({ type: "GoalStateChanged", ...over, sessionId, state }),
       runtime: (sessionId, event) => get().receiveRuntime(sessionId, event),
       ownerQueue: (sessionId, queue) => get().receiveOwnerQueue(sessionId, queue),
       taskQueue: (changed) => get().receiveTaskQueue(changed),
@@ -452,6 +461,18 @@ export function createChatRuntime(
       case "SeeRun":
         get().patchControls(effect.sessionId, { runId: effect.runId })
         return
+      case "SetRevertPending":
+        get().patchControls(effect.sessionId, { pendingRevert: effect.pending })
+        return
+      case "SetGoalState":
+        get().receiveGoalState(effect.sessionId, effect.state)
+        return
+      case "StaleGoalState":
+        get().patchControls(effect.sessionId, ({ goalState }) => ({ goalState: goalState && { ...goalState, revision: STALE_GOAL_REVISION } }))
+        return
+      case "DiscardReview":
+        get().discardReview(effect.sessionId)
+        return
       case "EndRun":
         get().patchControls(effect.sessionId, ({ runtime }) => ({ runId: null, runtime: { ...runtime, retry: null } }))
         return
@@ -469,7 +490,7 @@ export function createChatRuntime(
         return
       case "ShowSession": {
         if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
-        deps.route.write(effect.sessionId)
+        deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement)
         const shown = get().sessions[effect.sessionId]
         get().placeChat(chatTab(effect.sessionId, nodeOf(shown), shown?.instance), effect.placement)
         return

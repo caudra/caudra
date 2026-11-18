@@ -2,12 +2,11 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { ModelCatalog } from "@/composer/catalog"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { instanceKey } from "@/nodes/routing"
 import type { Project, Worktree } from "@/projects/api"
-import NewSession from "@/sessions/new-session"
+import PlacePicker from "@/sessions/place-picker"
+import type { SessionPlace } from "@/sessions/place"
 import { createAppStore, NO_NEW_SESSIONS, StoreContext } from "@/store"
 
 const NODE = nodeIdSchema.parse("r".repeat(43))
@@ -15,10 +14,7 @@ const CLOSED = nodeIdSchema.parse("c".repeat(43))
 const LABEL = "build box"
 const CLOSED_LABEL = "kiosk"
 const ROOT = "/srv/build"
-const STARTED = "s-on-node"
 const SEEN = Date.UTC(2026, 9, 30, 12)
-const OWN_MODEL = "own-model"
-const NODE_MODEL = "node-model"
 const MAIN: Worktree = { id: "app", root: "/work/app", branch: "main", main: true, sessions: [] }
 const LINKED: Worktree = { id: "login", root: "/elsewhere/app-login", branch: "login", main: false, sessions: [] }
 const APP: Project = { id: "app", root: MAIN.root, name: "app", worktrees: [MAIN, LINKED], sessions: [] }
@@ -50,10 +46,6 @@ const NO_SESSIONS_NODE: LinkedNode = {
   instances: REMOTE.instances.map((row) => ({ ...row, policy: { ...row.policy!, allow_new_sessions: false } })),
 }
 
-function catalog(id: string): ModelCatalog {
-  return { defaultModel: id, models: [{ id, name: id, provider: "p", contextWindow: 1, efforts: [], fast: false }] }
-}
-
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
@@ -76,20 +68,12 @@ function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE], { place, 
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => {
-    store.setState({ activeSessionId: STARTED })
-  })
-  const refreshModels = mock(async (_node?: NodeId, _instance?: string) => undefined)
+  const pick = mock((_place: SessionPlace) => undefined)
   store.setState({
     nodeListing: { kind: "listed", nodes },
     projectTree,
     nodeProjects: { [NODE]: [] },
-    modelCatalog: catalog(OWN_MODEL),
-    nodeChats: { [instanceKey(NODE, REMOTE.instances[0]!.instance)]: { connection: "open", ended: null, features: [], models: catalog(NODE_MODEL) } },
-    newSession,
-    refreshModels,
     refreshProjects: async () => undefined,
-    refreshSessions: async () => undefined,
   })
   const container = document.createElement("div")
   document.body.append(container)
@@ -98,11 +82,11 @@ function mountPicker(nodes: LinkedNode[] = [REMOTE, NO_SESSIONS_NODE], { place, 
   act(() =>
     root.render(
       <StoreContext.Provider value={store}>
-        <NewSession place={place} />
+        <PlacePicker place={place} pick={pick} />
       </StoreContext.Provider>
     )
   )
-  return { container, store, newSession, refreshModels }
+  return { container, store, pick }
 }
 
 function choose(container: HTMLElement, label: string, value: string) {
@@ -132,28 +116,26 @@ test("the machine comes first, and one that allows no new sessions is offered di
   ])
 })
 
-test("a session on a linked machine starts in a root it shares, on a model from its own catalog", async () => {
-  const { container, newSession, refreshModels } = mountPicker()
+test("a linked machine offers a root it shares, on its only instance", async () => {
+  const { container, pick } = mountPicker()
 
   choose(container, "Machine", NODE)
   await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
 
-  expect(refreshModels.mock.calls).toContainEqual([NODE, REMOTE.instances[0]!.instance])
-  expect(options(container, "Model for new session").map((option) => option.value)).toEqual([NODE_MODEL])
-  expect(newSession.mock.calls).toEqual([[ROOT, NODE_MODEL, NODE, REMOTE.instances[0]!.instance]])
+  expect(pick.mock.calls).toEqual([[{ node: NODE, instance: REMOTE.instances[0]!.instance, cwd: ROOT }]])
 })
 
 test.each([
   ["listed already", [OTHER, APP]],
   ["listed late", null],
-])("a new chat at a linked worktree outside its main checkout starts in that worktree, its projects %s", async (_, listed) => {
-  const { container, store, newSession } = mountPicker([], { place: { cwd: LINKED.root }, projectTree: listed })
+])("a place in a linked worktree outside its main checkout picks that worktree, its projects %s", async (_, listed) => {
+  const { container, store, pick } = mountPicker([], { place: { cwd: LINKED.root }, projectTree: listed })
   if (listed === null) act(() => store.setState({ projectTree: [OTHER, APP] }))
 
   expect((container.querySelector('select[aria-label="Project"]') as HTMLSelectElement).value).toBe(APP.id)
   expect((container.querySelector('select[aria-label="Worktree"]') as HTMLSelectElement).value).toBe(LINKED.id)
   await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
-  expect(newSession.mock.calls).toEqual([[LINKED.root, OWN_MODEL, SELF_NODE, undefined]])
+  expect(pick.mock.calls).toEqual([[{ node: SELF_NODE, cwd: LINKED.root }]])
 })
 
 test("without a linked machine the picker asks for no machine", () => {
@@ -161,14 +143,14 @@ test("without a linked machine the picker asks for no machine", () => {
   expect(container.querySelector('select[aria-label="Machine"]')).toBeNull()
 })
 
-test("the selected instance supplies its own roots and receives the new session", async () => {
+test("the selected instance supplies its own roots and is part of the place", async () => {
   const first = REMOTE.instances[0]!
   const second = { ...first, instance: "i-second", pid: 2, policy: { ...first.policy!, roots: [`${ROOT}/second`] } }
-  const { container, newSession } = mountPicker([{ ...REMOTE, instances: [first, second] }])
+  const { container, pick } = mountPicker([{ ...REMOTE, instances: [first, second] }])
   choose(container, "Machine", NODE)
-  expect((container.querySelector('[data-testid="new-session"]') as HTMLButtonElement).disabled).toBe(true)
+  expect((container.querySelector('[data-testid="use-place"]') as HTMLButtonElement).disabled).toBe(true)
   choose(container, "Instance", second.instance)
   expect(options(container, "Project").map((option) => option.value)).toEqual(["", `root:${second.policy.roots[0]}`])
   await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
-  expect(newSession.mock.calls).toEqual([[second.policy.roots[0], undefined, NODE, second.instance]])
+  expect(pick.mock.calls).toEqual([[{ node: NODE, instance: second.instance, cwd: second.policy.roots[0] }]])
 })

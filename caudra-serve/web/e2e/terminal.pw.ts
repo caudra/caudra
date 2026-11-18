@@ -5,9 +5,10 @@ import { promisify } from "node:util"
 
 import { FONT_SIZE_KEY } from "../src/store/terminals"
 import { COPY, PASTE, SELECT_ALL, pasteKeys } from "../src/terminal/clipboard"
-import { DEFAULT_FONT_SIZE } from "../src/terminal/touch"
+import { DEFAULT_FONT_SIZE } from "../src/terminal/font-size"
 import { finger, pinch } from "./finger"
 import { expectTabCount, openNewTab } from "./tabs"
+import { startSession } from "./actions"
 
 const TITLE = "osc title"
 const KEY_PASTED = "pasted with keys"
@@ -41,11 +42,7 @@ async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, runtime.project)
 }
 
 async function openTerminal(page: Page) {

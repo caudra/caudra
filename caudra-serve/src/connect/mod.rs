@@ -67,6 +67,9 @@ pub use command::{
     ConnectPreview, connect_disable, connect_enable, connect_forget, connect_location_change,
     connect_rotate, connect_rotation_preview, connect_status,
 };
+#[cfg(all(test, unix))]
+pub(crate) use store::private_state;
+pub(crate) use tunnel::{client_tls, route_intercept, routed_builder};
 
 /// How `caudra serve pair` and the sign-in dialogs name the connect link.
 pub const CONNECT_INTERFACE: &str = "caudra connect";

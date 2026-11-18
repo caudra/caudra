@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
 import type { SessionGroup } from "@/projects/api"
 
 /** Where a browser kept its one layout before each scope had its own. */
@@ -23,6 +23,7 @@ const HALF = 50
 const MAIN_GROUP = "main"
 const NEW_BROWSER_PREFIX = "browser-new:"
 const UNTITLED_PREFIX = "untitled:"
+const HOME_ID = "home"
 export const UNTITLED = "Untitled"
 
 export type TabId = string
@@ -41,6 +42,8 @@ export interface WorktreeRef {
 export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision"
 
 export type CenterTab =
+  /** The overview of what goes on in the scope, and where new sessions start. */
+  | { kind: "home" }
   /** A session's chat, on the machine and instance it was shown on. */
   | { kind: "chat"; session: string; node: NodeId; instance?: string }
   /** A chat yet to start, which asks where, beside `cwd` on `node` and `instance` when given. */
@@ -121,17 +124,19 @@ export interface CenterLayout {
 /** Where a tab opens: in a pane, or in a new pane split off `beside`. */
 export type TabPlacement = { group: GroupId } | { split: Edge; beside: GroupId }
 
-/** The new chat tab a layout with no other tab shows. */
-export const FIRST_CHAT: CenterTab = { kind: "chat-new", nonce: FIRST_CHAT_NONCE }
-export const FIRST_CHAT_TAB = tabId(FIRST_CHAT)
+/** The tab a layout with no other tab shows. */
+export const HOME: CenterTab = { kind: "home" }
+export const HOME_TAB = tabId(HOME)
+const FIRST_CHAT: CenterTab = { kind: "chat-new", nonce: FIRST_CHAT_NONCE }
+const FIRST_CHAT_TAB = tabId(FIRST_CHAT)
 
 export const DEFAULT_LAYOUT: CenterLayout = {
   version: LAYOUT_VERSION,
   root: { kind: "group", id: MAIN_GROUP },
-  groups: { [MAIN_GROUP]: { tabs: [FIRST_CHAT_TAB], active: FIRST_CHAT_TAB, recent: [FIRST_CHAT_TAB] } },
-  tabs: { [FIRST_CHAT_TAB]: FIRST_CHAT },
+  groups: { [MAIN_GROUP]: { tabs: [HOME_TAB], active: HOME_TAB, recent: [HOME_TAB] } },
+  tabs: { [HOME_TAB]: HOME },
   activeGroup: MAIN_GROUP,
-  chat: FIRST_CHAT_TAB,
+  chat: null,
 }
 
 /** A layout put aside for the sidebar row `scope`, or for every project
@@ -148,11 +153,6 @@ export type SavedLayouts = Record<string, SavedLayout>
 /** Tells a project row from its main checkout's row, which share a root. */
 export function scopeKey(scope: SessionGroup | null): string {
   return scope === null ? ALL_SCOPE : `${scope.instance ?? ""}:${scope.sessions}`
-}
-
-/** What a scope never shown before shows: a new chat at its root. */
-export function scopeLayout(scope: SessionGroup | null, nonce: string): CenterLayout {
-  return scope === null ? DEFAULT_LAYOUT : replaceTab(DEFAULT_LAYOUT, FIRST_CHAT_TAB, { kind: "chat-new", nonce, node: nodeOf(scope), cwd: scope.root })
 }
 
 /** `layouts` with `layout` kept for `scope`, less the ones shown longest
@@ -215,6 +215,8 @@ export function worktreeRef({ node, instance, worktree }: WorktreeRef): Worktree
 
 export function tabId(tab: CenterTab): TabId {
   switch (tab.kind) {
+    case "home":
+      return HOME_ID
     case "chat":
       return chatTabId(tab.session)
     case "chat-new":
@@ -476,11 +478,11 @@ function detach(layout: CenterLayout, id: TabId): CenterLayout {
   return withGroup(layout, group, current.preview === undefined || current.preview === id ? kept : { ...kept, preview: current.preview })
 }
 
-/** Closes `id`. The last tab of all becomes a new chat instead, so the
- * layout always shows one. */
+/** Closes `id`. The last tab of all becomes Home instead, so the layout
+ * always shows one. */
 export function closeTab(layout: CenterLayout, id: TabId): CenterLayout {
   if (layout.tabs[id] === undefined) return layout
-  if (Object.keys(layout.tabs).length === 1) return replaceTab(layout, id, FIRST_CHAT)
+  if (Object.keys(layout.tabs).length === 1) return replaceTab(layout, id, HOME)
   const detached = detach(layout, id)
   const tabs = { ...detached.tabs }
   delete tabs[id]
@@ -690,6 +692,7 @@ const commitId = z.string().regex(/^[0-9a-f]+$/)
 const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("home") }),
   z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional(), cwd: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),

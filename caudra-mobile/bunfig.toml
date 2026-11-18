@@ -1,0 +1,3 @@
+[test]
+# Component tests run under jest-expo (`bun run test:components`).
+pathIgnorePatterns = ["**/*.test.tsx"]

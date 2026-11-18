@@ -19,7 +19,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { useOpenSession } from "@/router"
 import { useApp } from "@/store"
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import type { ConnectionState } from "./connection"
 import { consoleContext, type ConsoleLine } from "./console"
 import { ConsoleButton, ConsolePanel, ConsoleSheet } from "./console-drawer"

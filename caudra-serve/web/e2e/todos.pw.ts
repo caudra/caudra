@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_NEXT_PROMPT, TODOS_NEXT_REPLY, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
 import { delegationCard, openConversation, shoot } from "./timeline"
 import { HIDE_TODOS, TODOS } from "../src/chat/todos/model"
+import { startSession } from "./actions"
 
 const SHOTS = "g3-todos"
 const TOGGLE = "Alt+t"
@@ -21,10 +22,7 @@ async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
+  await startSession(page, runtime.project)
   return runtime
 }
 

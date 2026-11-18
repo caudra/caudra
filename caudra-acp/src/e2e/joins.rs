@@ -1106,7 +1106,7 @@ fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
                 row: CLICKED_ROW,
             },
         );
-        let forked = ask(&mut hub, 3, WireOperation::Fork { item_id: None });
+        let forked = ask(&mut hub, 3, WireOperation::Fork { at: None });
         drop((hub, running, publication));
         shut(host, opener);
 
@@ -1370,7 +1370,7 @@ fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
         texts_until_reply(&opener.events, &mut opener.events.snapshot.sequence.clone());
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
 
-        let forked = ask(&mut hub, 1, WireOperation::Fork { item_id: None });
+        let forked = ask(&mut hub, 1, WireOperation::Fork { at: None });
         let fork = match &forked {
             Ok(WireOutcome::Forked { session, .. }) => Some(*session),
             _ => None,
@@ -1514,6 +1514,67 @@ fn a_plan_a_link_may_not_start_starts_no_session(
 
         let Err(WireControlError::Refused { message }) = implemented else {
             panic!("{STARTED_REFUSED}: {implemented:?}");
+        };
+        assert!(message.contains(refusal), "{message}");
+        assert_eq!(open, HashSet::from([source]), "{STARTED_REFUSED}");
+    });
+}
+
+/// A fork across a link of a session on a host whose new sessions start in yolo runs no higher
+/// than the link's cap.
+#[test]
+fn a_fork_across_a_link_runs_no_higher_than_the_link_s_cap() {
+    super::isolated(|| {
+        let (host, opener, cwd, script) = implementing_host();
+        queue(&opener, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        texts_until_reply(&opener.events, &mut opener.events.snapshot.sequence.clone());
+        let policy = opening_policy(true, true, PermissionMode::Auto, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+
+        let forked = ask(&mut hub, 1, WireOperation::Fork { at: None });
+        let mode = match &forked {
+            Ok(WireOutcome::Forked { session, .. }) => {
+                Some(join(&host, *session).unwrap().reads.permissions.mode())
+            }
+            _ => None,
+        };
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(
+            mode.as_ref().is_some_and(|mode| *mode != PermissionMode::Yolo),
+            "{ABOVE_LINK_CAP}: {forked:?} {mode:?}"
+        );
+    });
+}
+
+/// A fork is a session the link makes, so a link that may not start a session, as `[link]
+/// allow_new_sessions` is off or the session works outside its roots, opens no fork on a host
+/// that runs its forks.
+#[test_case(false, true, NEW_SESSIONS_OFF ; "new_sessions_off")]
+#[test_case(true, false, OUTSIDE_ROOTS ; "outside_roots")]
+fn a_fork_a_link_may_not_start_opens_no_session(
+    allow_new_sessions: bool,
+    inside_root: bool,
+    refusal: &str,
+) {
+    super::isolated(|| {
+        let (host, opener, cwd, script) = implementing_host();
+        let source = session_of(&opener);
+        queue(&opener, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        texts_until_reply(&opener.events, &mut opener.events.snapshot.sequence.clone());
+        let policy = opening_policy(allow_new_sessions, inside_root, PermissionMode::Auto, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, Some(policy));
+
+        let forked = ask(&mut hub, 1, WireOperation::Fork { at: None });
+        let open = open_sessions(&host);
+        drop((hub, running));
+        shut(host, opener);
+
+        let Err(WireControlError::Refused { message }) = forked else {
+            panic!("{STARTED_REFUSED}: {forked:?}");
         };
         assert!(message.contains(refusal), "{message}");
         assert_eq!(open, HashSet::from([source]), "{STARTED_REFUSED}");

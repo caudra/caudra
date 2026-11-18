@@ -201,7 +201,7 @@ export function CommitRow({ item: { row, commit, origin }, graph, label, expande
   const working = commit ? commitSessions(commit.refs, states.sessions) : []
   const summary = commit?.summary ?? label
   const view = actions && ((intent?: OpenIntent) => { setCard?.(false); actions.view(intent) })
-  const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
+  const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id} data-dense
     className={cn(TREE_ROW, current ? CURRENT_ROW : expanded && "bg-accent/60")}
     onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
@@ -324,7 +324,7 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
 export function CommitFileRow({ row, lanes, tree, commands }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; tree: boolean; commands: FileCommands }) {
   const open = (intent: OpenIntent) => commands.openChanges(row, intent)
   return <CommitFileMenu file={row} commands={commands}>
-    <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={changeTitle(row)} className={cn(TREE_ROW, "group/row")}
+    <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={changeTitle(row)} className={cn(TREE_ROW, "group/row")} data-dense
       onClick={event => open(openIntent(event, false))} onDoubleClick={event => open(openIntent(event, true))} onAuxClick={onMiddleClick(open)}
       onKeyDown={event => { if (event.key === "Enter") open(openIntent(event, true)) }}>
       <Lanes {...lanes} />

@@ -11,6 +11,7 @@ use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
+use http::header::InvalidHeaderValue;
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
+use crate::addresses;
 use crate::agents;
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
@@ -47,6 +49,7 @@ use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
+use crate::push::{self, PushOff, WebPush};
 use crate::remote_media;
 use crate::websocket;
 use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
@@ -62,6 +65,10 @@ pub(crate) const ONLY_OWN_RESOURCES: &str =
     "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 pub(crate) const NO_SNIFF: &str = "nosniff";
 pub(crate) const NO_REFERRER: &str = "no-referrer";
+const FALLBACK_NAME: &str = "download";
+/// The marks a parameter value holds unencoded beside letters and digits
+/// (RFC 8187).
+const ATTRIBUTE_MARKS: &[u8] = b"!#$&+-.^_`|~";
 const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
 pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this server\n";
@@ -79,6 +86,10 @@ pub(crate) struct ServerInfo {
     /// Sessions live in a root that goes with the server, which a `caudra`
     /// started from a terminal does not find.
     pub ephemeral: bool,
+    /// The stamp of the web UI this server embeds, which changes with every
+    /// rebuild of its sources, where the version may not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_ui: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +136,7 @@ pub(crate) struct AppState {
     pub pair_interfaces: Vec<PairInterface>,
     pub listens_beyond_loopback: bool,
     pub connect: Arc<Connect>,
+    pub push: Result<Arc<WebPush>, PushOff>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -152,6 +164,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(mail_tokens::routes())
         .merge(agents::routes())
         .merge(inbox::routes())
+        .merge(push::routes())
+        .merge(addresses::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -394,6 +408,34 @@ async fn login_code(
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+/// A `Content-Disposition` that saves a reply as `name` (RFC 6266): its
+/// printable ASCII for old clients, and the whole name in UTF-8.
+pub(crate) fn attachment(name: &str) -> Result<HeaderValue, InvalidHeaderValue> {
+    let ascii: String = name
+        .chars()
+        .filter(|character| character.is_ascii_graphic() && !matches!(character, '"' | '\\'))
+        .collect();
+    let ascii = if ascii.is_empty() {
+        FALLBACK_NAME
+    } else {
+        &ascii
+    };
+    let encoded: String = name
+        .bytes()
+        .map(
+            |byte| match byte.is_ascii_alphanumeric() || ATTRIBUTE_MARKS.contains(&byte) {
+                true => char::from(byte).to_string(),
+                false => format!("%{byte:02X}"),
+            },
+        )
+        .collect();
+    let utf8 = match encoded.is_empty() {
+        true => String::new(),
+        false => format!("; filename*=UTF-8''{encoded}"),
+    };
+    HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"{utf8}"))
 }
 
 async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
@@ -694,5 +736,12 @@ mod tests {
         assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], ONLY_OWN_RESOURCES);
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
         assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+    }
+
+    #[test_case("plain.txt", "attachment; filename=\"plain.txt\"; filename*=UTF-8''plain.txt" ; "ascii")]
+    #[test_case("naïve \"draft\".zip", "attachment; filename=\"navedraft.zip\"; filename*=UTF-8''na%C3%AFve%20%22draft%22.zip" ; "utf8_spaces_and_quotes")]
+    #[test_case("", "attachment; filename=\"download\"" ; "unnamed")]
+    fn attachments_name_the_file_for_every_client(name: &str, expected: &str) {
+        assert_eq!(attachment(name).unwrap(), expected);
     }
 }

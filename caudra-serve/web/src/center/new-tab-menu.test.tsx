@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "@/center/center-area"
-import { activeTab, FIRST_CHAT_TAB } from "@/center/model"
+import { activeTab, HOME_TAB } from "@/center/model"
 import { NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "@/center/new-tab-items"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
@@ -110,9 +110,13 @@ async function nowhere() {
       </RouterContextProvider>
     )
   )
+  await openMenu()
+  return { store, openTerminal }
+}
+
+async function openMenu() {
   const trigger = document.querySelector<HTMLElement>('[aria-label="New tab"]')!
   await act(async () => trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
-  return { store, openTerminal }
 }
 
 async function openSubmenu(testId: string): Promise<HTMLElement[]> {
@@ -127,7 +131,7 @@ test("with nowhere to open in, the menu offers to pick the place", async () => {
   expect(document.querySelector('[data-testid="new-browser-tab"]')?.textContent).toContain(NEW_BROWSER_TAB_IN)
 })
 
-test("New chat leads the menu and opens a new chat tab in the pane, shown and focused", async () => {
+test("New session leads the menu and opens a new session tab in the pane, shown and focused", async () => {
   const { store } = await nowhere()
   const items = [...document.querySelectorAll('[role="menuitem"]')]
   expect(items[0]?.getAttribute("data-testid")).toBe("new-chat")
@@ -137,14 +141,26 @@ test("New chat leads the menu and opens a new chat tab in the pane, shown and fo
   const center = store.getState().center
   const opened = activeTab(center)!
   expect(center.tabs[opened]).toMatchObject({ kind: "chat-new", node: SELF_NODE })
-  expect(opened).not.toBe(FIRST_CHAT_TAB)
+  expect(opened).not.toBe(HOME_TAB)
   expect(center.chat).toBe(opened)
 })
 
-test("New file follows New chat and opens Untitled-1 in the pane, shown", async () => {
+test("Home follows New session and brings Home to the front", async () => {
+  const { store } = await nowhere()
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="new-chat"]')!.click())
+  await openMenu()
+  const items = [...document.querySelectorAll('[role="menuitem"]')]
+  expect(items[1]?.getAttribute("data-testid")).toBe("home")
+
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="home"]')!.click())
+
+  expect(activeTab(store.getState().center)).toBe(HOME_TAB)
+})
+
+test("New file follows Home and opens Untitled-1 in the pane, shown", async () => {
   const { store } = await nowhere()
   const items = [...document.querySelectorAll('[role="menuitem"]')]
-  expect(items[1]?.getAttribute("data-testid")).toBe("new-file")
+  expect(items[2]?.getAttribute("data-testid")).toBe("new-file")
 
   await act(async () => document.querySelector<HTMLElement>('[data-testid="new-file"]')!.click())
 

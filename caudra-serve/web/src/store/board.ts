@@ -1,10 +1,10 @@
-import { toast } from "sonner"
 import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
 import { boardApi } from "@/board/api"
 import { tabId, worktreeRef, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { nodeIdSchema } from "@/lib/node"
+import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
 import type { AppState } from "@/store"
 import { DEVICE_TOKEN, failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -48,11 +48,11 @@ export interface BoardState {
   openBoardCard: (worktree: WorktreeRef, card: string) => void
   /** Forgets the card board tab `tab` was asked to open, once it opened it. */
   tookBoardCard: (tab: TabId) => void
-  /** New chats started from a card, by their tab, with the draft their session starts with. */
+  /** New session tabs opened from a card, by their tab, with the prompt they offer. */
   cardLaunches: Record<TabId, CardOrigin & { text: string }>
-  /** Opens a new chat in `cwd` whose session starts from `origin`'s card with `text` as its draft. */
+  /** Opens a new session tab in `cwd` whose session starts from `origin`'s card, offering `text` as its prompt. */
   launchFromCard: (origin: CardOrigin, cwd: string, text: string) => void
-  /** Gives the session chat `tab` started its card's draft, and links it once its node saves it. */
+  /** Links the session new session tab `tab` started to its card once its node saves it. */
   launchedSession: (tab: TabId, session: string) => void
   /** Sessions started from a card that the server has not linked yet, by
    * session id, kept across reloads until it does. */
@@ -61,9 +61,11 @@ export interface BoardState {
    * status or a session list naming it, to its card. One that fails for
    * want of the server stays for the next try. */
   linkSavedLaunches: () => void
+  /** Stops owing `session` a link to its card, as when it is deleted. */
+  forgetCardLink: (session: string) => void
 }
 
-export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], BoardState> {
+export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: Notifier): StateCreator<AppState, [], [], BoardState> {
   return (set, get) => {
     const linking = new Set<string>()
     const keep = (cardLinks: Record<string, PendingLink>) => {
@@ -75,6 +77,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       }
     }
     const forget = (session: string) => {
+      if (!Object.hasOwn(get().cardLinks, session)) return
       const { [session]: _linked, ...rest } = get().cardLinks
       keep(rest)
     }
@@ -87,7 +90,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         const refused = error instanceof WorkbenchError && error.status < SERVER_ERROR_STATUS
         if (refused) forget(session)
         const text = failureText(error, get().refresh)
-        if (refused && text !== null) toast.error(text)
+        if (refused && text !== null) notify.error(text)
         else console.debug("Caudra will link the session to its card again", error)
       }
     }
@@ -112,10 +115,9 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       launchedSession: (tab, session) => {
         const { [tab]: launch, ...rest } = get().cardLaunches
         if (launch === undefined) return
-        const { text, ...origin } = launch
+        const { text: _text, ...origin } = launch
         set({ cardLaunches: rest })
         keep({ ...get().cardLinks, [session]: { ...origin, at: Date.now() } })
-        get().setDraft(session, { text, attachments: [] })
       },
       cardLinks: storedLinks(storage, Date.now()),
       linkSavedLaunches: () => {
@@ -126,6 +128,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
           void link(pending, session).finally(() => linking.delete(session))
         }
       },
+      forgetCardLink: forget,
     }
   }
 }

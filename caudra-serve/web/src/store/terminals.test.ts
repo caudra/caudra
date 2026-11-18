@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { activeTab, ALL_SCOPE, FIRST_CHAT_TAB, CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, DEFAULT_LAYOUT, openTab, parseLayouts, tabId } from "@/center/model"
+import { activeTab, ALL_SCOPE, HOME_TAB, CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, DEFAULT_LAYOUT, openTab, parseLayouts, tabId } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -24,7 +24,7 @@ import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { DEFAULT_MODE } from "@/terminal/adapt"
 import { refusedText, type OpenNotice } from "@/terminal/open"
 import { DEFAULT_PREDICT } from "@/terminal/predict"
-import { DEFAULT_FONT_SIZE, MAX_FONT_SIZE } from "@/terminal/touch"
+import { DEFAULT_FONT_SIZE, MAX_FONT_SIZE } from "@/terminal/font-size"
 
 const TERMINALS_PATH = terminalsPath()
 
@@ -112,7 +112,7 @@ test("a reload keeps the terminal tab it showed, while the server still runs it"
   hear()
 
   expect(activeTab(store.getState().center)).toBe(tabOf(SHOWN))
-  expect(store.getState().center.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, tabOf(SHOWN), tabOf(1)])
+  expect(store.getState().center.groups.main!.tabs).toEqual([HOME_TAB, tabOf(SHOWN), tabOf(1)])
 })
 
 test("a reload shows the chat when the terminal it showed is gone", async () => {
@@ -122,7 +122,7 @@ test("a reload shows the chat when the terminal it showed is gone", async () => 
 
   hear()
 
-  expect(activeTab(store.getState().center)).toBe(FIRST_CHAT_TAB)
+  expect(activeTab(store.getState().center)).toBe(HOME_TAB)
   expect(store.getState().center.tabs[tabOf(GONE)]).toBeUndefined()
 })
 
@@ -135,7 +135,7 @@ test("closing the shown terminal deletes it and shows the chat", async () => {
 
   expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(SHOWN), body: null })
   expect(store.getState().terminals).toEqual([])
-  expect(activeTab(store.getState().center)).toBe(FIRST_CHAT_TAB)
+  expect(activeTab(store.getState().center)).toBe(HOME_TAB)
   expect(parseLayouts(storage.getItem(CENTER_LAYOUTS_KEY))[ALL_SCOPE]!.layout).toEqual(store.getState().center)
 })
 
@@ -277,7 +277,7 @@ test("a linked machine's terminals list beside the server's own, and one closes 
 
   expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(1, NODE) })
   expect(store.getState().terminals).toEqual([terminal(1)])
-  expect(Object.keys(store.getState().center.tabs)).toEqual([FIRST_CHAT_TAB, tabOf(1)])
+  expect(Object.keys(store.getState().center.tabs)).toEqual([HOME_TAB, tabOf(1)])
 })
 
 test("a linked machine's terminals the stream tells keep their machine, beside the server's own", () => {
@@ -288,7 +288,7 @@ test("a linked machine's terminals the stream tells keep their machine, beside t
   store.getState().hearTerminals(NODE, [terminal(1)])
 
   expect(store.getState().terminals).toEqual([terminal(1), { ...terminal(1), node: NODE }])
-  expect(store.getState().center.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, tabOf(1, NODE), tabOf(1)])
+  expect(store.getState().center.groups.main!.tabs).toEqual([HOME_TAB, tabOf(1, NODE), tabOf(1)])
 })
 
 test("a machine that runs no terminals for this server is not asked for any", async () => {

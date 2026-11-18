@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { Project, Worktree } from "@/projects/api"
 import { WorkbenchError } from "./client"
-import { boardWorktree, dirty, fileLocation, notInGit, noWorktreeReason, OUTSIDE_GIT, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
+import { boardWorktree, dirty, fileLocation, folderOf, notListed, noWorktreeReason, OUTSIDE_PROJECTS, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
 import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
@@ -119,6 +119,13 @@ test.each([null, "s"])("worktree selection for session %s stays within its insta
   expect(selectedWorktree(projects, sessionId, "/main/src", "missing-instance")).toBeNull()
 })
 
+test("a project outside git is browsed as a folder, and a worktree inside it wins", () => {
+  const nested: Project = { id: "app", name: "app", root: "/notes/app", sessions: [], worktrees: [{ id: "main", main: true, root: "/notes/app", branch: "main", sessions: [] }] }
+  expect(selectedWorktree([OUTSIDE, nested], null, "/notes/docs")).toBe(folderOf(OUTSIDE))
+  expect(selectedWorktree([OUTSIDE, nested], null, "/notes/app/src")?.id).toBe("main")
+  expect(folderOf(OUTSIDE)).toMatchObject({ id: OUTSIDE.id, root: OUTSIDE.root, branch: null, folder: true })
+})
+
 const BOARD_MAIN: Worktree = { id: "main", main: true, root: "/app", branch: "main", sessions: [] }
 const BOARD_LINKED: Worktree = { id: "linked", main: false, root: "/app-linked", branch: "feature", sessions: [] }
 const BOARD_PROJECTS: Project[] = [OUTSIDE, { id: "app", name: "app", root: "/app/sub", sessions: [], worktrees: [BOARD_MAIN, BOARD_LINKED] }]
@@ -135,8 +142,8 @@ test.each<[string, Worktree | null, (string | null)[], string | undefined]>([
 
 test.each<[string, Project[] | null, string | null, string | null, string | null]>([
   ["nothing open or picked asks for a pick", null, null, null, PICK_WORKTREE],
-  ["a picked project outside git names it", [OUTSIDE], null, "/notes", notInGit("notes")],
-  ["a session outside git says it keeps running", [OUTSIDE], "s", "/notes", OUTSIDE_GIT],
+  ["a picked folder outside every project names it", [OUTSIDE], null, "/elsewhere", notListed("elsewhere")],
+  ["a session outside every project says it keeps running", [OUTSIDE], "s", "/elsewhere", OUTSIDE_PROJECTS],
   ["projects still being listed say nothing yet", null, "s", "/notes", null],
 ])("%s", (_name, projects, sessionId, cwd, reason) => {
   expect(noWorktreeReason(projects, sessionId, cwd)).toBe(reason)

@@ -17,10 +17,18 @@ export interface ServerInfo {
   started_at: string
   /** Sessions go with the server, so no `caudra` it starts finds them. */
   ephemeral: boolean
+  /** The stamp of the web UI build the server embeds. */
+  web_ui?: string
 }
 
 export type Fetch = (path: string, init?: RequestInit) => Promise<Response>
-export type TokenStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
+/** Synchronous storage like the browser's; the app keeps it in memory and
+ * writes it through. */
+export interface TokenStorage {
+  getItem: (key: string) => string | null
+  setItem: (key: string, value: string) => void
+  removeItem: (key: string) => void
+}
 
 export interface ShellState {
   connection: Connection

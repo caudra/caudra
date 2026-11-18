@@ -1,0 +1,116 @@
+import { test, expect, type Page, type TestInfo } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_STEPS } from "./model"
+import { PLAN_MODE, switchMode } from "./settings"
+import { startSession } from "./actions"
+import { PLAN_READY_TEXTS } from "../src/acp/controls"
+
+/** What the session tells the model on a run in Plan. */
+const PLAN_REMINDER = "Plan mode ACTIVE"
+const exec = promisify(execFile)
+
+interface Runtime {
+  binary: string
+  project: string
+  env: Record<string, string>
+}
+
+interface ModelRequest {
+  turn: { text?: string }
+  userMessages: { content?: unknown }[]
+}
+
+const routed = (page: Page) => new URL(page.url()).pathname.split("/").at(-1)!
+const chatOf = (page: Page, session: string) => page.locator(`[data-testid="chat"][data-session-id="${session}"]`)
+const rowOf = (page: Page, session: string) => page.locator(`[data-testid="session-row"][data-session-id="${session}"]`)
+
+async function modelRequests(start: number): Promise<ModelRequest[]> {
+  const log = await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8").catch(() => "")
+  return log.slice(start).split("\n").filter(Boolean).map((line) => JSON.parse(line))
+}
+
+async function modelLogLength(): Promise<number> {
+  return (await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8").catch(() => "")).length
+}
+
+const textOf = (message: { content?: unknown }) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""))
+
+/** The user messages of `request` from the last one that says `text` on, empty when none does. */
+function from(request: ModelRequest, text: string): string[] {
+  const texts = request.userMessages.map(textOf)
+  const index = texts.findLastIndex((message) => message.includes(text))
+  return index < 0 ? [] : texts.slice(index)
+}
+
+/** Logs in, opens a session on a git project of its own, and has it write a plan in Plan.
+ * Answers the session's ID once its turn ended and the plan waits. */
+async function finishPlan(page: Page, info: TestInfo, name: string): Promise<string> {
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const project = join(runtime.project, `${name}-${info.project.name}`)
+  await mkdir(project, { recursive: true })
+  await writeFile(join(project, "fixture.txt"), "Plan ready fixture.\n")
+  await exec("git", ["init", "-b", `${name}-test`], { cwd: project, env: runtime.env })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await startSession(page, project)
+  const session = routed(page)
+  await switchMode(page, PLAN_MODE)
+  const input = chatOf(page, session).getByTestId("prompt")
+  await input.fill(PLAN_READY_PROMPT)
+  await input.press("Enter")
+  await expect(chatOf(page, session).getByText(PLAN_READY_REPLY, { exact: true })).toBeVisible()
+  await expect(chatOf(page, session)).toHaveAttribute("data-busy", "false")
+  return session
+}
+
+/** On a desktop, where the sidebar shows, checks the session's row carries `attention`. */
+async function expectAttention(page: Page, info: TestInfo, session: string, attention: string | null) {
+  if (info.project.name === "phone") return
+  const pill = rowOf(page, session).locator(`[data-attention="${attention ?? "plan"}"]`)
+  if (attention === null) await expect(pill).toHaveCount(0)
+  else await expect(pill).toHaveText(PLAN_MODE)
+}
+
+test("a finished plan waits under Needs you, and Implement plan runs it in Build in the same session", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const session = await finishPlan(page, info, "plan-ready-here")
+  const card = chatOf(page, session).getByTestId("plan-ready")
+  await expect(card).toContainText(PLAN_READY_TEXTS.title)
+  await expectAttention(page, info, session, "plan")
+
+  const start = await modelLogLength()
+  await card.getByTestId("plan-implement").click()
+  await expect(chatOf(page, session).getByText(PLAN_READY_DONE, { exact: true })).toBeVisible()
+  await expect(card).toHaveCount(0)
+  await expectAttention(page, info, session, null)
+  const implemented = (await modelRequests(start)).filter((request) => request.turn.text === PLAN_READY_DONE)
+  const opened = implemented.map((request) => from(request, PLAN_READY_STEPS))
+  expect(opened.map((messages) => [messages.length > 0, messages.some((message) => message.includes(PLAN_REMINDER))])).toEqual([[true, false]])
+  expect(errors).toEqual([])
+})
+
+test("Refine plan hides the card until the page loads again, and Clear context and implement opens the fresh session", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const session = await finishPlan(page, info, "plan-ready-fresh")
+  const card = chatOf(page, session).getByTestId("plan-ready")
+  await card.getByTestId("plan-refine").click()
+  await expect(card).toHaveCount(0)
+  if (info.project.name !== "phone") await expect(chatOf(page, session).getByTestId("prompt")).toBeFocused()
+  await expectAttention(page, info, session, "plan")
+
+  await page.reload()
+  await card.getByTestId("plan-clear-implement").click()
+  await expect.poll(() => routed(page)).not.toBe(session)
+  const fresh = routed(page)
+  await expect(chatOf(page, fresh).getByText(PLAN_READY_DONE, { exact: true })).toBeVisible()
+  await expectAttention(page, info, session, null)
+  expect(errors).toEqual([])
+})

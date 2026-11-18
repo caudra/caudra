@@ -47,12 +47,13 @@ pub use compaction::{
     prepare_compaction, resolve_extractor,
 };
 pub use goal::{
-    DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, GoalHandle, GoalResult, GoalSnapshot, GoalStatus,
-    GoalVerdict, MAX_GOAL_CHARS, MAX_GOAL_CONTINUATION_LIMIT, goal_checkin_message,
-    goal_kickoff_message, goal_wait_message,
+    DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, GoalHandle, GoalPhase, GoalResult, GoalSnapshot,
+    GoalStatus, GoalVerdict, GoalView, MAX_GOAL_CHARS, MAX_GOAL_CONTINUATION_LIMIT,
+    goal_checkin_message, goal_kickoff_message, goal_wait_message,
 };
 pub(crate) use goal::{
-    JudgeRole, ResolvedEvaluator, StoredGoal, evaluator_request, resolve_evaluator,
+    JudgeRole, ResolvedEvaluator, StoredGoal, evaluator_request, next_goal_revision,
+    resolve_evaluator,
 };
 pub use history::{
     History, HistorySnapshot, SharedHistory, UNAVAILABLE_RESULT, holds_message,

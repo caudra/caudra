@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { startSession } from "./actions"
 
 const DRAG_STEPS = 8
 const EDGE_INSET = 12
@@ -26,11 +27,7 @@ async function signIn(page: Page, cwd: string) {
   const { binary, env, project } = await runtime()
   const { stdout } = await exec(binary, ["serve"], { env, cwd: project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(cwd)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, cwd)
 }
 
 async function repository(name: string, files: string[]): Promise<string> {

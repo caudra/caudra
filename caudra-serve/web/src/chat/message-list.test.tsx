@@ -3,11 +3,13 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { createPortal } from "react-dom"
 
 import { ChatPane } from "@/chat/chat-pane"
 import { setDensity, type Density } from "@/chat/density"
 import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "@/chat/message-list"
+import { ASSISTANT_LABEL, compileReview } from "@/chat/review"
 import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
 import { TODO_TOOL } from "@/chat/todos/model"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
@@ -110,6 +112,13 @@ function quietStore(): AppStore {
 
 beforeEach(() => {
   shownList.scrolls.length = 0
+})
+
+test("a local prompt without a saved message id renders its review by role", () => {
+  const text = compileReview([{ label: ASSISTANT_LABEL, quote: "Earlier reply", comment: "Clarify this." }])
+  const session = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: "local-review", text }])
+  const container = mount(<MessageList transcript={liveTranscript(session).source} sessionId="local-review" />)
+  expect(container.querySelector('[data-row-key="prompt:local-review"] [data-testid="review-card"]')?.textContent).toContain("Clarify this.")
 })
 
 afterEach(() => {
@@ -436,6 +445,28 @@ describe("following the transcript's end", () => {
   }
 
   beforeEach(() => void session++)
+
+  test("portaled controls cannot release or resume timeline following", () => {
+    const portal = document.createElement("div")
+    document.body.append(portal)
+    const source = liveTranscript(working()).source
+    const container = mount(<MessageList transcript={source} sessionId={`portal-${session}`} turnFooter={() => createPortal(<div tabIndex={0} data-testid="portaled-control">Panel</div>, portal)} />)
+    const control = portal.querySelector<HTMLElement>('[data-testid="portaled-control"]')!
+    expect(control !== null).toBe(true)
+    const scroller = container.querySelector<HTMLElement>('[data-testid="message-list"]')!
+    Object.defineProperties(scroller, { scrollHeight: { configurable: true, value: SCROLL_HEIGHT_PX }, clientHeight: { configurable: true, value: SCROLL_VIEW_PX } })
+    const fire = (event: Event) => act(() => void control.dispatchEvent(event))
+    for (const name of ["Home", "ArrowUp", "PageUp", "ArrowDown", " ", "PageDown"]) fire(new KeyboardEvent("keydown", { key: name, bubbles: true }))
+    fire(new WheelEvent("wheel", { deltaY: -40, bubbles: true }))
+    fire(new TouchEvent("touchstart", { touches: [{ clientY: 20 } as Touch], bubbles: true }))
+    fire(new TouchEvent("touchmove", { touches: [{ clientY: 80 } as Touch], bubbles: true }))
+    expect(follows(container)).toBe("following")
+    wheelUp(container)
+    expect(follows(container)).toBe("released")
+    fire(new KeyboardEvent("keydown", { key: "End", bubbles: true }))
+    fire(new WheelEvent("wheel", { deltaY: 40, bubbles: true }))
+    expect(follows(container)).toBe("released")
+  })
 
   test("a wheel toward earlier rows lets go, and nothing but the reader takes the end up again", () => {
     const live = liveTranscript(working())

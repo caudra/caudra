@@ -21,11 +21,12 @@ use caudra_agent::headless::{
 };
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{ForkInto, ForkPlace};
 use caudra_agent::session::restore_guard::{RestoreGuard, SiblingHold};
 use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::session_fork::{
-    ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
+    ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_at,
 };
 use caudra_agent::tools::LocalTools;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -34,7 +35,7 @@ use caudra_config::{Feature, ResumeInterrupted};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
-use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
@@ -160,7 +161,7 @@ impl FailedRuntime {
 type Resolved = Option<Box<dyn AcpRuntimeGuard>>;
 /// Builds the answer to a request that opened a stored session, for a client that keeps task
 /// guidance queues or not.
-type OpenedResponse = fn(&mut SessionState, &[String], bool) -> AgentResponse;
+type OpenedResponse = fn(&mut SessionState, &[String], &ClientProfile) -> AgentResponse;
 
 /// A guard whose shutdown panics would not stop either.
 fn shut_down(session: SessionId, mut guard: Box<dyn AcpRuntimeGuard>) -> Option<FailedRuntime> {
@@ -403,8 +404,8 @@ pub(crate) enum StartRequest {
     Fork {
         source: SessionRef,
         request: ForkSessionRequest,
-        /// The prompt the fork stops short of; `None` forks the whole conversation.
-        before: Option<MessageId>,
+        /// How far the fork reaches; `None` forks the whole conversation.
+        at: Option<HistoryAnchor>,
     },
     LiveFork(Box<LiveFork>),
     /// The conversation an agent host opens for a persistent agent: resumed when stored,
@@ -429,7 +430,7 @@ pub(crate) struct LiveFork {
     /// The directory the source runs in.
     pub(crate) cwd: PathBuf,
     pub(crate) request: ForkSessionRequest,
-    pub(crate) before: Option<MessageId>,
+    pub(crate) at: Option<HistoryAnchor>,
 }
 
 /// What a fork is written from: a session this server runs, which writes it
@@ -648,8 +649,8 @@ async fn start(
         StartRequest::Fork {
             source,
             request,
-            before,
-        } => starter.fork(&session, &source, request, before).await,
+            at,
+        } => starter.fork(&session, &source, request, at).await,
         StartRequest::LiveFork(fork) => Box::pin(starter.live_fork(&session, *fork)).await,
         StartRequest::Agent(open) => Box::pin(starter.open_agent(&session, *open)).await,
         StartRequest::Attach {
@@ -793,13 +794,13 @@ fn stored_cwd(runtime: &AcpRuntime, cwd: &Path) -> String {
 async fn write_fork(
     ctx: &StartContext,
     source: SessionId,
-    before: Option<MessageId>,
+    at: Option<HistoryAnchor>,
     into: ForkInto,
 ) -> Result<(), AcpError> {
     let (reply, written) = flume::bounded(1);
     let write = WriteFork {
         source,
-        before,
+        at,
         into,
         reply,
     };
@@ -813,12 +814,12 @@ async fn write_fork(
 }
 
 /// Writes the fork of `stored` that `target` will resume, all of it or only
-/// what came before the prompt `before`.
+/// as far as `at` reaches.
 fn create_fork(
     storage: &StateDir,
     stored: &StoredSession,
     target: ForkTarget<'_>,
-    before: Option<MessageId>,
+    at: Option<&HistoryAnchor>,
 ) -> Result<(), AcpError> {
     let target = ForkTarget {
         permission_mode: target
@@ -826,12 +827,12 @@ fn create_fork(
             .or_else(|| stored.meta.permission_mode.clone()),
         ..target
     };
-    let forked = match before {
-        Some(message) => fork_stored_session_before(storage, stored, target, message),
+    let forked = match at {
+        Some(at) => fork_stored_session_at(storage, stored, target, at),
         None => fork_stored_session(storage, stored, target),
     };
     forked.map(drop).map_err(|error| match error {
-        SessionForkError::UnknownPrompt(_) => invalid_params(&error),
+        SessionForkError::UnknownPrompt(_) | SessionForkError::Anchor(_) => invalid_params(&error),
         error => internal(&error),
     })
 }
@@ -1013,7 +1014,7 @@ impl Starter<'_> {
             .await?;
         emit::session_started(emit::START_FRESH, Some(session.as_str()));
         let response = methods::new_session_response(session.as_str())
-            .meta(methods::session_meta(&state, None, ctx.client.task_queue))
+            .meta(methods::session_meta(&state, None, &ctx.client))
             .config_options(state.hand_over_options(&ctx.model_specs));
         Ok(Started {
             state,
@@ -1132,7 +1133,7 @@ impl Starter<'_> {
         session: &SessionRef,
         source: &SessionRef,
         request: ForkSessionRequest,
-        before: Option<MessageId>,
+        at: Option<HistoryAnchor>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         #[cfg(test)]
@@ -1142,7 +1143,7 @@ impl Starter<'_> {
         require_credentials(ctx, &model).await?;
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
         let source = ForkSource::Stored(Box::new(stored));
-        Box::pin(self.place_fork(session, lease, source, request, before)).await
+        Box::pin(self.place_fork(session, lease, source, request, at)).await
     }
 
     /// Has the running source write its fork into `session`, then resumes
@@ -1160,12 +1161,12 @@ impl Starter<'_> {
             model,
             cwd,
             request,
-            before,
+            at,
         } = fork;
         require_credentials(ctx, &model).await?;
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
         let source = ForkSource::Running { id: source, cwd };
-        Box::pin(self.place_fork(session, lease, source, request, before)).await
+        Box::pin(self.place_fork(session, lease, source, request, at)).await
     }
 
     /// Writes the fork of `source` into `session` and resumes it. A fork for
@@ -1179,7 +1180,7 @@ impl Starter<'_> {
         lease: Arc<SessionLease>,
         source: ForkSource,
         request: ForkSessionRequest,
-        before: Option<MessageId>,
+        at: Option<HistoryAnchor>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let workspace = ctx.tab_workspace();
@@ -1201,11 +1202,11 @@ impl Starter<'_> {
                     lease: Arc::clone(&lease),
                     place,
                 };
-                write_fork(ctx, id, before, into).await?;
+                write_fork(ctx, id, at, into).await?;
             }
             ForkSource::Stored(stored) => {
                 let target = ForkTarget::placed(session, &stored, place.as_ref(), None);
-                create_fork(&ctx.storage, &stored, target, before)?;
+                create_fork(&ctx.storage, &stored, target, at.as_ref())?;
             }
         }
         match runtime {
@@ -1354,7 +1355,7 @@ impl Starter<'_> {
                 .store(Arc::new(restored_mode(executed, state.plan.as_ref())));
         }
         Ok(Started {
-            response: response(&mut state, &ctx.model_specs, ctx.client.task_queue),
+            response: response(&mut state, &ctx.model_specs, &ctx.client),
             initial_cost,
             info: restored.info(),
             updates: vec![usage],
@@ -1416,6 +1417,7 @@ impl Starter<'_> {
         let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote, shared).await?;
         let mcp = handle.mcp.clone();
         let mut state = SessionState {
+            goal_changes: Default::default(),
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
             owner: Owner::sharing(handle),
             mcp,
@@ -1469,13 +1471,10 @@ impl Starter<'_> {
 pub(crate) fn load_response(
     state: &mut SessionState,
     model_specs: &[String],
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> AgentResponse {
-    let mut meta = methods::session_meta(
-        state,
-        interrupted_meta(state.owner.handle(), true),
-        task_queue,
-    );
+    let mut meta =
+        methods::session_meta(state, interrupted_meta(state.owner.handle(), true), client);
     if !state.remote {
         meta.entry(META_NAMESPACE.to_owned())
             .or_insert_with(|| json!({}))[META_CWD] = json!(state.cwd);
@@ -1491,9 +1490,9 @@ pub(crate) fn load_response(
 pub(crate) fn resume_response(
     state: &mut SessionState,
     model_specs: &[String],
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> AgentResponse {
-    resume(state, model_specs, true, task_queue)
+    resume(state, model_specs, true, client)
 }
 
 /// The answer to a `session/resume`, which leaves what was cut off for the
@@ -1509,16 +1508,16 @@ pub(crate) fn resume_for(leaves_notice: bool) -> OpenedResponse {
 fn resume_leaving_notice(
     state: &mut SessionState,
     model_specs: &[String],
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> AgentResponse {
-    resume(state, model_specs, false, task_queue)
+    resume(state, model_specs, false, client)
 }
 
 fn resume(
     state: &mut SessionState,
     model_specs: &[String],
     tells: bool,
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> AgentResponse {
     AgentResponse::ResumeSessionResponse(
         ResumeSessionResponse::new()
@@ -1527,7 +1526,7 @@ fn resume(
             .meta(methods::session_meta(
                 state,
                 interrupted_meta(state.owner.handle(), tells),
-                task_queue,
+                client,
             )),
     )
 }
@@ -1559,11 +1558,11 @@ fn interrupted_meta(handle: &InteractiveHandle, tells: bool) -> Option<Meta> {
 fn fork_response(
     state: &mut SessionState,
     model_specs: &[String],
-    task_queue: bool,
+    client: &ClientProfile,
 ) -> AgentResponse {
     AgentResponse::ForkSessionResponse(
         ForkSessionResponse::new(state.id())
-            .meta(methods::session_meta(state, None, task_queue))
+            .meta(methods::session_meta(state, None, client))
             .modes(state.hand_over_mode())
             .config_options(state.hand_over_options(model_specs)),
     )

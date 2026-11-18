@@ -43,7 +43,7 @@ export default function IssuesDialog({ close, onCloseAutoFocus }: { close: () =>
   const worktree = useWorktree()
   const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
   const load = useCallback(() => client.status(), [client])
-  const { data, error } = useIntegrationRead(load, worktree !== null)
+  const { data, error } = useIntegrationRead(load, worktree !== null && !worktree.folder)
   const [busy, setBusy] = useState(false)
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent showCloseButton={!busy} className="sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}>

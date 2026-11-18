@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
@@ -17,7 +17,9 @@ use caudra_agent::code::render::RenderHost;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
+use caudra_agent::native::{GoalChanges, GoalReads};
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::changes::RevertPending;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
     AutomationControl, CancelOutcome, CancelTarget, PlanChoice, SessionModel, UnsupportedControl,
@@ -36,8 +38,8 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
-    Abandonment, AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, CompactOutcome, HOST_EVENT_RUN_ID,
-    LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, ToolDoneEvent, ToolStartEvent,
+    Abandonment, AgentEvent, Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, CompactOutcome,
+    HOST_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, ToolDoneEvent, ToolStartEvent,
     WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
@@ -80,6 +82,7 @@ use crate::errors::{
     AUTH_REQUIRED_DETAILS, STOP_FAILED_KIND, agent_failure, auth_required, invalid_params,
     invalid_target, session_ended,
 };
+use crate::goal_state::GoalWatch;
 use crate::methods::SessionSettings;
 use crate::outbound::{
     Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState, QueueReach,
@@ -101,6 +104,7 @@ const EVENT_TYPE: &str = "type";
 pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
 pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
 const DELIVERY_METHOD: &str = "_caudra/session/delivery";
+pub(crate) const REVERT_PENDING_METHOD: &str = "_caudra/session/revertPending";
 const DELIVERY_RETRYING: &str = "retrying";
 const DELIVERY_RECOVERED: &str = "recovered";
 const ABSORBED: &str = "absorbed";
@@ -149,6 +153,7 @@ impl LiveMode {
 /// One live session: its agent, the MCP servers it started, and the runtime
 /// it was resolved against.
 pub(crate) struct SessionState {
+    pub(crate) goal_changes: OnceLock<GoalChanges>,
     pub(crate) owner: Owner,
     pub(crate) mcp: Live<McpHandle>,
     /// The servers in `mcp` are a native tab's, which its front end shuts down.
@@ -205,6 +210,18 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn goal_changes(&self) -> GoalChanges {
+        self.goal_changes
+            .get_or_init(|| {
+                let handle = self.owner.handle();
+                GoalReads {
+                    goal: &handle.goal,
+                    autopilot: handle.autopilot.as_ref(),
+                }
+                .changes()
+            })
+            .clone()
+    }
     #[cfg(test)]
     pub(crate) fn headless(&self) -> &InteractiveHandle {
         self.owner.handle()
@@ -700,6 +717,19 @@ impl SessionState {
                 self.outbound.attend_task_guidance(registry);
                 changes
             }),
+            revert_pending: Arc::clone(self.owner.handle().revert_pending()),
+            goal_watch: self
+                .owner
+                .control()
+                .capabilities()
+                .supports(&UnsupportedControl::GoalState)
+                .then(|| {
+                    GoalWatch::subscribed(
+                        self.owner.handle().goal.clone(),
+                        self.owner.handle().autopilot.clone(),
+                        self.goal_changes(),
+                    )
+                }),
         }
     }
 
@@ -789,6 +819,23 @@ fn automation_notice(event: &AutomationEvent) -> Option<Value> {
     }
 }
 
+/// Tells the session `sid`'s structured clients each time `pending` moves, until the pump that
+/// spawned it drops it.
+async fn watch_revert_pending(pending: Arc<RevertPending>, outbound: Outbound, sid: SessionId) {
+    let moves = pending.watch();
+    let mut told = pending.get();
+    while moves.recv_async().await.is_ok() {
+        let now = pending.get();
+        if now != told {
+            told = now;
+            outbound.notify_structured(
+                REVERT_PENDING_METHOD,
+                json!({"sessionId": sid, "pending": now}),
+            );
+        }
+    }
+}
+
 fn delivery_notice(outbound: &Outbound, sid: &SessionId, report: &DeliveryReport) {
     let (kind, message) = match report {
         DeliveryReport::Retrying { retry, .. } if retry.notice => {
@@ -849,6 +896,9 @@ pub(crate) struct EventPump {
     /// The changes to the guidance waiting for the session's tasks, which a session whose agent
     /// runs elsewhere never tells.
     pub(crate) task_queue_changes: Option<Receiver<TaskGuidanceChange>>,
+    /// Whether the session stands in a revert, which its structured clients hear move.
+    pub(crate) revert_pending: Arc<RevertPending>,
+    pub(crate) goal_watch: Option<GoalWatch>,
 }
 
 /// The session's side of what its pump reads besides its events.
@@ -931,6 +981,8 @@ impl EventPump {
             mut child,
             mut background,
             task_queue_changes,
+            revert_pending,
+            goal_watch,
         } = self;
         let render_outbound = outbound.clone();
         let _render_host = sid
@@ -955,6 +1007,13 @@ impl EventPump {
         let mut task_watch = watch(&background, &ends);
         let _task_queue_watch = task_queue_changes
             .map(|changes| smol::spawn(task_queue::watch(changes, outbound.clone(), sid.clone())));
+        let _revert_pending_watch = smol::spawn(watch_revert_pending(
+            revert_pending,
+            outbound.clone(),
+            sid.clone(),
+        ));
+        let _goal_watch =
+            goal_watch.map(|watch| smol::spawn(watch.run(outbound.clone(), sid.clone())));
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
@@ -990,6 +1049,8 @@ impl EventPump {
         // prompt, and their end, should it ever come, answers nothing.
         let mut answerless: HashSet<u64> = HashSet::new();
         let mut shown_questions: HashSet<String> = HashSet::new();
+        // Runs in a planning mode, whose plan the user is to implement or refine once they end.
+        let mut planning_runs: HashSet<u64> = HashSet::new();
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
@@ -1053,6 +1114,13 @@ impl EventPump {
             for run in started.into_iter().chain(source.waiting()) {
                 locked(&pending).announced_run = Some(run.run_id);
                 outbound.run_started(run.run_id);
+                if run.mode.is_planning() {
+                    planning_runs.insert(run.run_id);
+                }
+                if !run.automatic || !run.mode.is_planning() {
+                    outbound.plan_settled();
+                    planning_runs.retain(|&planning| planning >= run.run_id);
+                }
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
                 }
@@ -1096,6 +1164,8 @@ impl EventPump {
                     }
                     outbound.boundary(&sid, &snapshot);
                     outbound.runs_ended_before(snapshot.first_run_id);
+                    outbound.plan_settled();
+                    planning_runs.clear();
                     first_run_id = snapshot.first_run_id;
                     locked(&pending)
                         .turns
@@ -1186,6 +1256,13 @@ impl EventPump {
             }
             if let AgentEvent::SessionState(change) = &event {
                 if let SessionStateChange::Selection(SessionSelection {
+                    mode: Some(mode), ..
+                }) = &**change
+                    && selected_mode_id(mode) != methods::MODE_PLAN
+                {
+                    outbound.plan_settled();
+                }
+                if let SessionStateChange::Selection(SessionSelection {
                     mode: Some(mode),
                     in_force: reported,
                     ..
@@ -1213,6 +1290,11 @@ impl EventPump {
             }
             if let AgentEvent::AsideStep(_) = &event {
                 continue;
+            }
+            if let AgentEvent::Autopilot(AutopilotEvent::ImplementPlan { .. }) = &event
+                && subagent.is_none()
+            {
+                outbound.plan_settled();
             }
             if (source.tab || source.native_questions) && !(subagent.is_some() && child.sessions())
             {
@@ -1464,6 +1546,11 @@ impl EventPump {
                 }
                 AgentEvent::ToolDone(event) => {
                     calls.finished(&event);
+                    if planning_runs.contains(&run_id)
+                        && let Some(written) = event.written_plan()
+                    {
+                        outbound.plan_ready(written);
+                    }
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
@@ -1532,6 +1619,7 @@ impl EventPump {
                 } if updates.notices => translate::retry_notice(attempt, message, delay_ms),
                 AgentEvent::Done { reason, .. } => {
                     reply = None;
+                    planning_runs.remove(&run_id);
                     outbound.runs_ended_before(run_id.saturating_add(1));
                     if let Some(id) = compaction.take() {
                         let status = translate::compaction_outcome(&reason);
@@ -1561,6 +1649,7 @@ impl EventPump {
                 }
                 AgentEvent::Error { message } => {
                     reply = None;
+                    planning_runs.remove(&run_id);
                     outbound.runs_ended_before(run_id.saturating_add(1));
                     if let Some(id) = compaction.take() {
                         let failed = translate::compaction_update(
@@ -2502,6 +2591,8 @@ mod tests {
             ),
             background: None,
             task_queue_changes: None,
+            revert_pending: Arc::default(),
+            goal_watch: None,
             session_id,
         }
     }

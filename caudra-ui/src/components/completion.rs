@@ -19,6 +19,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Widget};
 use std::sync::Arc;
 
+use crate::components::PATH_MATCH_THREADS;
 use crate::pointer;
 use crate::repaint::Dirty;
 use crate::theme;
@@ -64,7 +65,7 @@ pub(crate) struct Completion {
 impl Completion {
     pub fn new(config: Config, query: String) -> Self {
         Self {
-            nucleo: Nucleo::new(config, Arc::new(|| {}), None, 1),
+            nucleo: Nucleo::new(config, Arc::new(|| {}), PATH_MATCH_THREADS, 1),
             matches: Vec::new(),
             selected: 0,
             scroll_offset: 0,

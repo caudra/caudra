@@ -198,12 +198,21 @@
 }
 
 .tool:is([data-frame="card"], [data-frame="window"]) {
+  --sticky-ground: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--card);
 }
+/* The header draws the line above the body, so the line stays with it when
+ * it pins, and follows the card's corners inside its border. */
 .tool:is([data-frame="card"], [data-frame="window"]) > .tool-header {
   padding: 0.125rem;
+  border-radius: calc(var(--radius-lg) - 1px);
+}
+.tool:is([data-frame="card"], [data-frame="window"])[data-open="true"] > .tool-header {
+  border-bottom: 1px solid var(--border);
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
 }
 /* A gutter ⋮ clears the card's border. */
 .tool:is([data-frame="card"], [data-frame="window"]) > .tool-header > .row-details[data-placement="gutter"] {
@@ -218,7 +227,6 @@
 }
 .tool:is([data-frame="card"], [data-frame="window"]) > .tool-body {
   padding: 0.5rem 0.75rem 0.75rem;
-  border-top: 1px solid var(--border);
 }
 .tool-tail {
   max-height: 16rem;
@@ -363,9 +371,11 @@
   padding: 0.5rem;
   border-radius: var(--radius-md);
   background: color-mix(in oklab, var(--muted) 30%, transparent);
+  --sticky-ground: color-mix(in srgb, var(--muted) 30%, var(--sticky-under));
 }
 :is(.tool[data-nested] > .tool-body, .tool-details-body) :is(.tool[data-nested] > .tool-body, .tool-details-body) {
   background: none;
+  --sticky-ground: var(--sticky-under);
 }
 @media (pointer: fine) {
   .tool[data-nested] > .tool-header .tool-toggle {
@@ -431,7 +441,9 @@
   flex-direction: column;
   gap: 0.5rem;
 }
+/* A live window scrolls on its own, so headers inside it pin to its top. */
 .tool-window[data-live] > .tool-window-scroll {
+  --sticky-top: 0px;
   max-height: calc(10 * 1.125rem + 1rem);
   overflow: hidden;
   border-radius: var(--radius-md);

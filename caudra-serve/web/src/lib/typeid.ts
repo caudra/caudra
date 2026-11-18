@@ -20,6 +20,7 @@ const RFC4122_VARIANT = 2n
 export const PREFIX_SEPARATOR = "_"
 const SESSION_PREFIX = "ses"
 export const MESSAGE_PREFIX = "msg"
+export const MESSAGE_ID_PATTERN = /^msg_[0-7][0-9a-hjkmnp-tv-z]{25}$/
 const CHILD_SEPARATOR = "/"
 const TASK_PREFIX = "tsk"
 /** Lowercase letters and digits in words joined by single hyphens. */
@@ -77,6 +78,21 @@ export function uuidV7(now = Date.now(), random = crypto.getRandomValues(new Uin
 /** A new `<prefix>_<TypeID>` id, as the server mints them. */
 export function newPrefixedId(prefix: string): string {
   return `${prefix}${PREFIX_SEPARATOR}${typeIdBody(uuidV7())}`
+}
+
+/** The creation time of a message's UUIDv7, or null for another id format. */
+export function messageCreatedAt(id: string): number | null {
+  if (!id.startsWith(`${MESSAGE_PREFIX}${PREFIX_SEPARATOR}`)) return null
+  const body = id.slice(MESSAGE_PREFIX.length + PREFIX_SEPARATOR.length)
+  if (body.length !== TYPEID_LENGTH || body[0] > "7") return null
+  let value = 0n
+  for (const char of body) {
+    const digit = TYPEID_ALPHABET.indexOf(char)
+    if (digit < 0) return null
+    value = (value << BITS_PER_CHAR) | BigInt(digit)
+  }
+  if (((value >> VERSION_SHIFT) & 0xfn) !== UUID_V7 || ((value >> RAND_B_BITS) & 3n) !== RFC4122_VARIANT) return null
+  return Number(value >> TIMESTAMP_SHIFT)
 }
 
 /** The sixteen bytes a bare base58 id from before ids had prefixes stands

@@ -21,91 +21,9 @@ use crate::id::AgentId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
-/// Schema 57: alias pins and the queue. Schema 59 replaces both.
+/// Schema 58: the queue, one row per receiving agent with its admission and
+/// chain position, and the outcome records.
 pub(crate) const TABLES: &str = r#"
-CREATE TABLE mail_agents (
-    agent_id    TEXT PRIMARY KEY,
-    alias       TEXT NOT NULL UNIQUE,
-    node        TEXT NOT NULL,
-    origin_hub  TEXT NOT NULL,
-    generated   INTEGER NOT NULL,
-    created_ms  INTEGER NOT NULL,
-    seen_ms     INTEGER NOT NULL
-);
-CREATE TABLE mail_queue (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent_id     TEXT NOT NULL REFERENCES mail_agents(agent_id),
-    sender_route TEXT NOT NULL,
-    message_id   TEXT NOT NULL,
-    delivery     TEXT NOT NULL,
-    created_ms   INTEGER NOT NULL,
-    expires_ms   INTEGER NOT NULL,
-    attempts     INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(sender_route, message_id)
-);
-CREATE INDEX mail_queue_agent_id ON mail_queue(agent_id, id);
-"#;
-
-/// Schema 59: the queue rebuilt onto `agents` with admission columns, and
-/// the outcome records. The AUTOINCREMENT high-water mark moves with the
-/// rows, so no id is ever handed out twice.
-pub(crate) const SETTLEMENT: &str = r#"
-DROP INDEX mail_queue_agent_id;
-ALTER TABLE mail_queue RENAME TO mail_queue_v58;
-CREATE TABLE mail_queue (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent_id         TEXT NOT NULL REFERENCES agents(agent_id),
-    sender_route     TEXT NOT NULL,
-    message_id       TEXT NOT NULL,
-    delivery         TEXT NOT NULL,
-    created_ms       INTEGER NOT NULL,
-    expires_ms       INTEGER NOT NULL,
-    attempts         INTEGER NOT NULL DEFAULT 0,
-    problem          TEXT,
-    admission        TEXT CHECK (admission IN ('delivered', 'held', 'queued')),
-    settlement_token TEXT,
-    admitted_ms      INTEGER,
-    CHECK ((admission IS NULL) = (settlement_token IS NULL)),
-    CHECK ((admission IS NULL) = (admitted_ms IS NULL)),
-    UNIQUE (sender_route, message_id)
-) STRICT;
-CREATE INDEX mail_queue_agent_id ON mail_queue(agent_id, id);
-CREATE INDEX mail_queue_expires ON mail_queue(expires_ms);
-INSERT INTO mail_queue
-    (id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts)
-    SELECT id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts
-    FROM mail_queue_v58;
-DELETE FROM sqlite_sequence WHERE name = 'mail_queue';
-UPDATE sqlite_sequence SET name = 'mail_queue' WHERE name = 'mail_queue_v58';
-DROP TABLE mail_queue_v58;
-DROP TABLE mail_agents;
-CREATE TABLE mail_outcomes (
-    id           INTEGER PRIMARY KEY,
-    agent_id     TEXT NOT NULL,
-    sender_route TEXT NOT NULL,
-    message_id   TEXT NOT NULL,
-    outcome      TEXT NOT NULL
-        CHECK (outcome IN ('settled', 'rejected', 'expired', 'dead_lettered')),
-    reason       TEXT,
-    delivery     TEXT,
-    created_ms   INTEGER NOT NULL,
-    finished_ms  INTEGER NOT NULL,
-    attempts     INTEGER NOT NULL,
-    CHECK ((delivery IS NOT NULL) = (outcome IN ('expired', 'dead_lettered')))
-) STRICT;
-CREATE INDEX mail_outcomes_kind ON mail_outcomes(outcome, id);
-CREATE INDEX mail_outcomes_agent ON mail_outcomes(agent_id, id);
-CREATE INDEX mail_outcomes_message ON mail_outcomes(sender_route, message_id);
-CREATE INDEX mail_outcomes_finished ON mail_outcomes(finished_ms);
-"#;
-
-/// Schema 60: the queue rebuilt so one message fans out to many agents,
-/// unique per receiving agent, with each row's chain position. The
-/// AUTOINCREMENT high-water mark moves with the rows.
-pub(crate) const FAN_OUT: &str = r#"
-DROP INDEX mail_queue_agent_id;
-DROP INDEX mail_queue_expires;
-ALTER TABLE mail_queue RENAME TO mail_queue_v59;
 CREATE TABLE mail_queue (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id         TEXT NOT NULL REFERENCES agents(agent_id),
@@ -129,17 +47,26 @@ CREATE TABLE mail_queue (
 CREATE INDEX mail_queue_agent_id ON mail_queue(agent_id, id);
 CREATE INDEX mail_queue_expires ON mail_queue(expires_ms);
 CREATE INDEX mail_queue_chain ON mail_queue(chain_id) WHERE chain_id IS NOT NULL;
-INSERT INTO mail_queue
-    (id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts,
-     problem, admission, settlement_token, admitted_ms)
-    SELECT id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts,
-        problem, admission, settlement_token, admitted_ms
-    FROM mail_queue_v59;
-DELETE FROM sqlite_sequence WHERE name = 'mail_queue';
-UPDATE sqlite_sequence SET name = 'mail_queue' WHERE name = 'mail_queue_v59';
-DROP TABLE mail_queue_v59;
-ALTER TABLE mail_outcomes ADD COLUMN chain_id TEXT;
-ALTER TABLE mail_outcomes ADD COLUMN hop INTEGER CHECK (hop >= 0);
+CREATE TABLE mail_outcomes (
+    id           INTEGER PRIMARY KEY,
+    agent_id     TEXT NOT NULL,
+    sender_route TEXT NOT NULL,
+    message_id   TEXT NOT NULL,
+    outcome      TEXT NOT NULL
+        CHECK (outcome IN ('settled', 'rejected', 'expired', 'dead_lettered')),
+    reason       TEXT,
+    delivery     TEXT,
+    created_ms   INTEGER NOT NULL,
+    finished_ms  INTEGER NOT NULL,
+    attempts     INTEGER NOT NULL,
+    chain_id     TEXT,
+    hop          INTEGER CHECK (hop >= 0),
+    CHECK ((delivery IS NOT NULL) = (outcome IN ('expired', 'dead_lettered')))
+) STRICT;
+CREATE INDEX mail_outcomes_kind ON mail_outcomes(outcome, id);
+CREATE INDEX mail_outcomes_agent ON mail_outcomes(agent_id, id);
+CREATE INDEX mail_outcomes_message ON mail_outcomes(sender_route, message_id);
+CREATE INDEX mail_outcomes_finished ON mail_outcomes(finished_ms);
 "#;
 
 /// Settled and rejected records kept, each.

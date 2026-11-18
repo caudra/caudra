@@ -25,8 +25,8 @@ use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
     DecisionsConfig, Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
-    NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig,
-    SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, PushConfig, RetentionConfig,
+    ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
     ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
@@ -205,6 +205,11 @@ fn experiment_scope(feature: Feature) -> &'static str {
         Feature::Connect => {
             "`caudra connect`: reach the web server from anywhere through a relay, set up in \
              [`[connect]`](#connect). Needs `serve` too."
+        }
+        Feature::Push => {
+            "Push notifications from the web server to the mobile apps, set up in \
+             [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, \
+             or fails reaches each phone whose app is not connected. Needs `serve` too."
         }
     }
 }
@@ -662,6 +667,23 @@ fn write_connect_section(out: &mut String) {
          [connect]\n\
          enabled = true\n\
          relay = \"https://relay.example.net\"\n\
+         ```\n\n",
+    );
+}
+
+fn write_push_section(out: &mut String) {
+    write_section(out, "[push]", PushConfig::FIELDS);
+    out.push_str(
+        "`caudra serve` sends push notifications to the mobile apps through the push service \
+         each phone registered, such as ntfy or Firebase Cloud Messaging. It is experimental and \
+         needs `push = true` under [`[experimental]`](#experimental-features). By default the \
+         server pushes only to public addresses. Only the global `caudra.toml` may hold this \
+         table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
+         one, so a repository cannot point pushes at your network. The server reads it when it \
+         starts.\n\n\
+         ```toml\n\
+         [push]\n\
+         allow_private_endpoints = true\n\
          ```\n\n",
     );
 }
@@ -1509,6 +1531,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_serve_section(&mut out);
     write_link_section(&mut out);
     write_connect_section(&mut out);
+    write_push_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

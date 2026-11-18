@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { turnActionsLabel } from "../src/chat/turn/facts"
+import type { RevertAnchor } from "../src/acp/controls"
 import { appAction } from "./menus"
 import {
   HOLD_PROMPT,
@@ -14,10 +14,12 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY,
 } from "./model"
+import { sessionAfter, startSession } from "./actions"
 
 const exec = promisify(execFile)
 const SEARCH_WORD = "woven-saffron"
 const MAIN_BRANCH = "session-main"
+const ONE_DELETE = /^Delete “.+”\?$/
 type TestWindow = Window & { sessionSocket?: WebSocket }
 
 async function rpc(page: Page, method: string, params: Record<string, unknown>) {
@@ -48,7 +50,7 @@ async function rpc(page: Page, method: string, params: Record<string, unknown>) 
 test("manage conversations, search messages, fork and finish a background turn", async ({
   page,
 }, info) => {
-  test.setTimeout(180_000)
+  test.setTimeout(240_000)
   page.setDefaultTimeout(15_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, `sessions-${info.project.name}`)
@@ -62,7 +64,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await git("add", ".")
   await git("commit", "-m", "test: session fixture")
   const errors: string[] = []
-  const forks: { sessionId: string; messageId: string }[] = []
+  const forks: { sessionId: string; messageId?: string; at?: RevertAnchor }[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
@@ -88,11 +90,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     cwd: runtime.project,
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!(await page.getByTestId("cwd").isVisible()))
-    await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(root)
-  await page.getByTestId("new-session").click()
+  await startSession(page, root)
   const routed = () => new URL(page.url()).pathname.split("/").at(-1)!
   const chatOf = (id: string) => page.locator(`[data-testid="chat"][data-session-id="${id}"]`)
   await expect(page.getByTestId("prompt")).toBeVisible()
@@ -107,14 +105,21 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(chatOf(first).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(first)).toHaveAttribute("data-busy", "false")
 
-  await appAction(page, "New session")
-  const flow = page.getByRole("dialog", { name: "New session", exact: true })
-  await flow
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: `sessions-${info.project.name}` })
+  const flow = page.getByTestId("new-session-flow").filter({ visible: true })
+  const choosePlace = async () => {
+    await appAction(page, "New session")
+    const chip = flow.getByTestId("place-chip")
+    await expect(chip).toBeVisible()
+    if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+    await flow
+      .getByLabel("Project", { exact: true })
+      .selectOption({ label: `sessions-${info.project.name}` })
+  }
+  const firstPath = new URL(page.url()).pathname
+  await choosePlace()
+  await flow.getByTestId("use-place").click()
   await flow.getByTestId("new-session").click()
-  await expect(flow).not.toBeVisible()
-  await expect.poll(routed).not.toBe(first)
+  await sessionAfter(page, firstPath)
   const second = routed()
   input = chatOf(second).getByTestId("prompt")
   await input.fill(IMAGE_PROMPT)
@@ -271,15 +276,16 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(page).toHaveURL(new RegExp(`/sessions/${first}`))
   await page.reload()
   await expect(chatOf(first).getByTestId("prompt")).toBeEnabled()
-  await chatOf(first).getByRole("button", { name: turnActionsLabel(IMAGE_PROMPT), exact: true }).click()
-  await page.getByRole("menuitem", { name: "Fork from here", exact: true }).click()
+  await chatOf(first).getByTestId("user-message").filter({ hasText: IMAGE_PROMPT }).getByTestId("row-details").click()
+  await page.getByRole("menuitem", { name: "Fork before this prompt", exact: true }).click()
   await expect.poll(routed).not.toBe(first)
   const fork = routed()
   await expect(chatOf(fork).getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(fork).getByText(IMAGE_REPLY, { exact: true })).not.toBeVisible()
   expect(forks).toHaveLength(1)
   expect(forks[0]?.sessionId).toBe(first)
-  expect(forks[0]?.messageId).toBeTruthy()
+  expect(forks[0]?.at).toMatchObject({ role: "user", messageId: expect.any(String) })
+  expect(forks[0]).not.toHaveProperty("messageId")
   await sidebar()
   await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(
     `sessions-${info.project.name}`
@@ -309,24 +315,21 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(row(first).locator('[data-attention="unseen"]')).toHaveCount(0)
   await hideSidebar()
 
-  const beforeWorktree = routed()
-  await appAction(page, "New session")
-  await flow
-    .getByLabel("Project", { exact: true })
-    .selectOption({ label: `sessions-${info.project.name}` })
+  const beforeWorktree = new URL(page.url()).pathname
+  await choosePlace()
   await flow
     .getByLabel("Worktree", { exact: true })
     .selectOption({ label: "Create a new worktree" })
   await flow.getByLabel("New branch", { exact: true }).fill(`session-flow-${info.project.name}`)
   await flow.getByLabel("Base branch", { exact: true }).selectOption(MAIN_BRANCH)
-  await flow.getByLabel("Model for new session", { exact: true }).selectOption("scripted/scripted")
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-new.png`),
     animations: "disabled",
   })
+  await flow.getByTestId("use-place").click()
+  await expect(flow.getByTestId("place-chip")).toHaveAttribute("aria-expanded", "false")
   await flow.getByTestId("new-session").click()
-  await expect(flow).not.toBeVisible()
-  await expect.poll(routed).not.toBe(beforeWorktree)
+  await sessionAfter(page, beforeWorktree)
   const tab = page.locator(`[data-testid="chat-tab"][data-session-id="${routed()}"]`).first()
   const cwdOf = async () => (await tab.getAttribute("title"))?.split("\n").at(-1) ?? ""
   await expect.poll(cwdOf).toMatch(/^\//)
@@ -351,5 +354,61 @@ test("manage conversations, search messages, fork and finish a background turn",
   await pickRow(worktreeRow)
   await expect(row(inWorktree)).toBeVisible()
   await expect(row(first)).toHaveCount(0)
+
+  const chatTab = (id: string) => page.locator(`[data-testid="chat-tab"][data-session-id="${id}"]`)
+  const toast = (text: string) => page.locator("[data-sonner-toast]").filter({ hasText: text })
+  const confirmDelete = async (title: string | RegExp) => {
+    const dialog = page.getByTestId("delete-sessions-dialog")
+    await expect(dialog.getByRole("heading")).toHaveText(title)
+    await dialog.getByTestId("confirm-delete-session").click()
+    await expect(dialog).toHaveCount(0)
+  }
+  await pickRow(projectRow)
+  await expect(row(fork)).toBeVisible()
+  const watcher = phone ? null : await page.context().newPage()
+  const watched = watcher?.locator(`[data-testid="session-row"][data-session-id="${fork}"]`)
+  if (watched) {
+    await watcher!.goto("/")
+    await expect(watched).toBeVisible()
+  }
+  await sidebar()
+  await action(fork, "Delete…")
+  await confirmDelete(ONE_DELETE)
+  await expect(toast("1 session deleted")).toBeVisible()
+  await expect(row(fork)).toHaveCount(0)
+  await expect(chatTab(fork)).toHaveCount(0)
+  if (watched) {
+    await expect(watched).toHaveCount(0)
+    await watcher!.close()
+  }
+
+  await row(inWorktree).click()
+  input = chatOf(inWorktree).getByTestId("prompt")
+  await input.fill(HOLD_PROMPT)
+  await input.press("Enter")
+  await expect(chatOf(inWorktree).getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+  await sidebar()
+  await action(inWorktree, "Delete…")
+  await confirmDelete(ONE_DELETE)
+  await expect(row(inWorktree)).toHaveCount(0)
+  await expect(chatTab(inWorktree)).toHaveCount(0)
+  await page.request.post(`${runtime.modelOrigin}/release`)
+
+  if (!phone) {
+    await row(first).click({ modifiers: ["ControlOrMeta"] })
+    await row(second).click({ modifiers: ["ControlOrMeta"] })
+    await action(second, "Delete 2 sessions…")
+    await page.getByRole("button", { name: "Cancel", exact: true }).click()
+    await page.getByTestId("delete-selected").click()
+    await confirmDelete("Delete 2 sessions?")
+    await expect(toast("2 sessions deleted")).toBeVisible()
+    await expect(row(first)).toHaveCount(0)
+    await expect(row(second)).toHaveCount(0)
+  }
+  await page.reload()
+  await sidebar()
+  await expect(page.getByTestId("sessions").getByTestId("session-row").first()).toBeVisible()
+  const deleted = phone ? [fork, inWorktree] : [fork, inWorktree, first, second]
+  for (const id of deleted) await expect(row(id)).toHaveCount(0)
   expect(errors).toEqual([])
 })

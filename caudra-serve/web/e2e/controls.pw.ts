@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { loggedEffects } from "./actions"
+import { loggedEffects, startSession } from "./actions"
 import {
   AFTER_COMPACT_PROMPT,
   AFTER_COMPACT_REPLY,
@@ -29,6 +29,7 @@ import {
   COMPACT_FEATURE,
   COMPACT_PROMPT,
   GOAL_FEATURE,
+  GOAL_STATE_FEATURE,
   LIVE_SWITCH_FEATURE,
   PLAN_CHOICE_CODE,
   PLAN_CHOICE_FEATURE,
@@ -38,12 +39,15 @@ import {
   QUEUE_REFUSAL_TEXTS,
   RETRY_NOW_FEATURE,
   REVERT_FEATURE,
+  REVERT_AT_FEATURE,
   SESSION_CANCEL,
+  SESSION_REVERT,
   UNREVERT_FEATURE,
   WORKFLOW_FEATURE,
 } from "../src/acp/controls"
 import { MENU_LABELS, NEXT_LABEL } from "../src/composer/send-keys"
 import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
+import { AUTOPILOT_LABEL, CLEAR_GOAL_LABEL, GOAL_CONDITION_LABEL, GOAL_STATUS } from "../src/controls/model"
 
 const NOT_OFFERED = [
   WORKFLOW_FEATURE,
@@ -57,6 +61,11 @@ const QUEUE_ORDER = ["_caudra/queue/place", "_caudra/queue/move"]
 const SESSION_PROMPT = "session/prompt"
 const PLAN_SHOTS = "stage2-plan-choice"
 const BUILD_MODE = "Build"
+const GOAL_SHOTS = "goal-controls"
+const GOAL_CONDITION = "The fixture says goodbye."
+const GOAL_SUMMARY = `Goal: ${GOAL_CONDITION}. ${GOAL_STATUS.waitingForTurn}`
+/** How narrow the turn's activity may get beside the goal chip: about a dozen characters. */
+const MIN_ACTIVITY_PX = 96
 const exec = promisify(execFile)
 
 interface Runtime {
@@ -68,7 +77,7 @@ interface Runtime {
 
 interface Answered {
   method: string
-  params: { _meta?: { caudra?: { runId?: number; messageId?: string; planChoice?: string } } }
+  params: { at?: { messageId: string; role: string }; itemId?: string; mode?: string; _meta?: { caudra?: { runId?: number; messageId?: string; planChoice?: string } } }
   result?: { _meta?: { caudra?: { features?: string[]; cancel?: { status: string; runId?: number } } } }
   error?: { code: number; data?: { kind?: string } }
 }
@@ -123,11 +132,7 @@ async function openSession(page: Page, info: TestInfo, runtime: Runtime, name: s
   await exec("git", ["init", "-b", `${name}-test`], { cwd: project, env: runtime.env })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(project)
-  await page.getByTestId("new-session").click()
-  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startSession(page, project)
 }
 
 test("a server session offers only its own controls, fences Stop to the seen run and compacts", async ({ page }, info) => {
@@ -147,8 +152,8 @@ test("a server session offers only its own controls, fences Stop to the seen run
     )
     expect(features.filter((feature) => NOT_OFFERED.includes(feature))).toEqual([])
     await chatAction(page, "open-controls", phone)
-    await expect(page.getByRole("button", { name: "Engage autopilot", exact: true })).toBeVisible()
-    await expect(page.getByLabel("Goal condition")).toBeVisible()
+    await expect(page.getByRole("button", { name: AUTOPILOT_LABEL, exact: true })).toHaveAttribute("aria-pressed", "false")
+    await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()
     const density = page.getByRole("radiogroup", { name: DENSITY_GROUP })
     const timeline = page.getByTestId("timeline")
     await expect(density.getByRole("radio", { name: DENSITY_LABELS.auto })).toBeChecked()
@@ -173,8 +178,17 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await holdRun(page, CANCEL_PROMPT, 1)
     const first = await stopRun(page, answered)
     await (await lastTurnMenu(page)).click()
-    await expect(page.getByRole("menuitem", { name: "Revert", exact: true })).toHaveCount(1)
-    await page.keyboard.press("Escape")
+    expect(features).toContain(REVERT_AT_FEATURE)
+    await page.getByRole("menuitem", { name: "Revert…", exact: true }).click()
+    const revert = page.getByRole("dialog", { name: "Revert to before this prompt?", exact: true })
+    await revert.getByLabel("Restore", { exact: true }).selectOption("files")
+    await revert.getByRole("button", { name: "Revert", exact: true }).click()
+    await expect.poll(() => answered.filter((entry) => entry.method === SESSION_REVERT).length).toBe(1)
+    const restored = answered.find((entry) => entry.method === SESSION_REVERT)!
+    expect(restored.params).toMatchObject({ at: { messageId: expect.stringMatching(/^msg_/), role: "user" }, mode: "files" })
+    expect(restored.params).not.toHaveProperty("itemId")
+    await revert.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "Close", exact: true }).click()
+    await expect(revert).toHaveCount(0)
 
     await holdRun(page, `${CANCEL_PROMPT} Once more.`, 2)
     await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
@@ -231,6 +245,48 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await expect(page.getByText(AFTER_COMPACT_REPLY, { exact: true })).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-controls-compacted.png`), animations: "disabled" })
+    expect(errors).toEqual([])
+  } finally {
+    await page.request.post(`${runtime.modelOrigin}/release`)
+  }
+})
+
+test("a goal set from Controls shows in Controls and on the strip, and both survive a reload", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const answered = recordAnswers(page)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const phone = info.project.name === "phone"
+  const chip = page.getByTestId("goal-chip")
+  const card = page.getByTestId("active-goal")
+  try {
+    await openSession(page, info, runtime, "goal")
+    expect(answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features).toContain(GOAL_STATE_FEATURE)
+    await holdRun(page, CANCEL_PROMPT, 1)
+    await expect(chip).toHaveCount(0)
+
+    await chatAction(page, "open-controls", phone)
+    await page.getByLabel(GOAL_CONDITION_LABEL).fill(GOAL_CONDITION)
+    await page.getByLabel(GOAL_CONDITION_LABEL).press("Enter")
+    await expect(card.getByTestId("goal-condition")).toHaveText(GOAL_CONDITION)
+    await expect(card.getByTestId("goal-status")).toHaveText(GOAL_STATUS.waitingForTurn)
+    await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toHaveCount(0)
+    await shoot(page, info, GOAL_SHOTS, "01-active-goal", page.getByTestId("controls-panel"))
+    await clickOutside(page, page.getByTestId("controls-panel"))
+    await expect(chip).toHaveAccessibleName(GOAL_SUMMARY)
+    await expect(chip.getByText(GOAL_CONDITION, { exact: true })).toBeVisible({ visible: !phone })
+    expect((await page.getByTestId("status-activity").boundingBox())!.width).toBeGreaterThanOrEqual(MIN_ACTIVITY_PX)
+    await shoot(page, info, GOAL_SHOTS, "02-goal-chip", page.getByTestId("status-strip"))
+
+    await page.reload()
+    await expect(chip).toHaveAccessibleName(GOAL_SUMMARY)
+    await chip.click()
+    await expect(card.getByTestId("goal-condition")).toHaveText(GOAL_CONDITION)
+    await card.getByRole("button", { name: CLEAR_GOAL_LABEL, exact: true }).click()
+    await expect(card).toHaveCount(0)
+    await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()
+    await expect(chip).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
