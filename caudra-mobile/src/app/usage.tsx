@@ -7,6 +7,7 @@ import { useAccounts } from "@/headless/use-accounts"
 import { useApp } from "@/store"
 import { ServerScreen } from "~/servers/server-screen"
 import { QuotaBar } from "~/usage/quota-bar"
+import { useVisible } from "~/usage/visible"
 
 function AccountRow({ account }: { account: Account }) {
   return <View className="gap-3 rounded-lg border border-border p-4">
@@ -24,7 +25,7 @@ function AccountRow({ account }: { account: Account }) {
 }
 
 function Usage({ session }: { session?: string }) {
-  const { data, error, busy, refresh } = useAccounts()
+  const { data, error, busy, refresh } = useAccounts(useVisible())
   const totals = useApp(state => state.sessions[session ?? state.activeSessionId ?? ""]?.totals)
   const facts = sessionUsage(totals)
   return <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-4 p-4 pb-12">

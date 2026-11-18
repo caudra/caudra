@@ -1,5 +1,7 @@
 package ai.caudra.push
 
+import android.app.ActivityManager
+import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -130,10 +132,27 @@ class PushReceiver : PushService() {
     }
     runCatching {
       val payload = JSONObject(String(message.content))
-      if (payload.optString("kind") == LIVE_KIND) LiveCards.receive(this, payload, instance) else PushNotifications.notify(this, payload, instance)
+      when (delivery(payload, inForeground())) {
+        Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
+        Delivery.ALERT -> PushNotifications.notify(this, payload, instance)
+        Delivery.SHOWN_IN_APP -> Log.i(TAG, "left out an alert while the app is in the foreground")
+      }
     }.onFailure { Log.e(TAG, "could not show a push", it) }
   }
 }
+
+internal enum class Delivery { LIVE_CARD, ALERT, SHOWN_IN_APP }
+
+/** Where a push goes: a live card always updates, and an alert stays out of the shade while the app shows it already. */
+internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when {
+  payload.optString("kind") == LIVE_KIND -> Delivery.LIVE_CARD
+  foreground -> Delivery.SHOWN_IN_APP
+  else -> Delivery.ALERT
+}
+
+/** Whether one of the app's activities is in front of the user, unlocked. */
+private fun inForeground(): Boolean =
+  RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
 
 internal object PushNotifications {
   fun test(context: Context, instance: String) {

@@ -183,4 +183,54 @@ class LiveCardTest {
   fun timeout_runs_to_the_snapshot_expiry() {
     assertEquals(900_000L, timeoutMillis(snapshot(), NOW * 1000))
   }
+
+  @Test
+  fun a_delete_at_the_expiry_is_a_timeout_and_one_before_it_a_swipe() {
+    val expires = snapshot().expires
+    assertTrue(timedOut(expires, expires * 1000))
+    assertTrue(timedOut(expires, expires * 1000 + 5_000))
+    assertFalse(timedOut(expires, NOW * 1000))
+  }
+
+  @Test
+  fun a_disarmed_follow_refuses_its_retried_pushes_while_a_new_follow_is_armed_without_a_generation() {
+    val rearmed = armed(disarmed(FollowRecord(GENERATION, REV)), 0)
+    assertFalse(rearmed.following)
+    assertEquals(Admission.Refuse(Refusal.DISMISSED), admit(rearmed, snapshot(payload(rev = REV + 1)), NOW))
+    assertEquals(Admission.Show(FollowRecord(GENERATION + 1, REV + 1, GENERATION)), admit(rearmed, snapshot(payload(generation = GENERATION + 1, rev = REV + 1)), NOW))
+    assertTrue(armed(rearmed, GENERATION + 1).following)
+  }
+
+  @Test
+  fun disarming_a_follow_that_never_got_a_generation_leaves_nothing() {
+    assertNull(disarmed(null))
+    assertNull(disarmed(FollowRecord(0)))
+  }
+
+  @Test
+  fun a_dismissal_applies_to_its_own_follow_but_not_to_a_newer_one() {
+    assertTrue(dismissalApplies(FollowRecord(GENERATION, REV), GENERATION))
+    assertTrue(dismissalApplies(null, GENERATION))
+    assertFalse(dismissalApplies(FollowRecord(GENERATION + 1), GENERATION))
+  }
+
+  @Test
+  fun queued_unfollows_stay_until_each_is_acknowledged() {
+    val first = Unfollow(INSTANCE, NODE, SESSION, GENERATION)
+    val newer = first.copy(generation = GENERATION + 1)
+    val pending = queued(queued(queued(emptyList(), first), newer), first)
+    assertEquals(listOf(first, newer), pending)
+    val stored = parseUnfollows(encodeUnfollows(pending))
+    assertEquals(pending, stored)
+    assertEquals(listOf(newer), parseUnfollows(encodeUnfollows(stored - first)))
+    assertEquals(emptyList<Unfollow>(), parseUnfollows("not json"))
+  }
+
+  @Test
+  fun alerts_stay_out_of_the_shade_in_the_foreground_but_live_cards_do_not() {
+    val alert = JSONObject("""{"id":"finished","title":"Finished its turn"}""")
+    assertEquals(Delivery.ALERT, delivery(alert, foreground = false))
+    assertEquals(Delivery.SHOWN_IN_APP, delivery(alert, foreground = true))
+    assertEquals(Delivery.LIVE_CARD, delivery(payload(), foreground = true))
+  }
 }

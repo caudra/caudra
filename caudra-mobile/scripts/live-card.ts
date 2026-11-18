@@ -11,6 +11,8 @@ export interface LiveCard {
   ongoing: boolean
   promoted: boolean
   style: string | null
+  /** The status bar chip's text, which only Android 16 and later carry. */
+  chip: string | null
 }
 
 /** The live card `app` posts, or null when it shows none. */
@@ -27,5 +29,6 @@ export function liveCard(dump: string, app: string): LiveCard | null {
     ongoing: has(ONGOING_EVENT),
     promoted: has(PROMOTED_ONGOING),
     style: /android\.template=\D*?(\w+Style)/.exec(record)?.[1] ?? null,
+    chip: /android\.shortCriticalText=\w+ \(([^)]*)\)/.exec(record)?.[1] ?? null,
   }
 }

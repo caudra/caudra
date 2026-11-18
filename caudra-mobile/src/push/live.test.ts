@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 
-import { createLive, followKey, followPath, FOLLOWS_PATH, tooManyFollows, within, type LiveNative } from "./live"
+import { createLive, FOLLOW_WAIT_MS, followKey, followPath, FOLLOWS_PATH, tooManyFollows, within, type LiveNative } from "./live"
 
 const SERVER = "server-1"
 const NODE = "self"
@@ -33,6 +33,7 @@ function setup(reply: Reply, local: { node: string; session: string; gen: number
       records.delete(followKey(node, session))
     },
     follows: () => [...records.values()],
+    acknowledgeUnfollow: (_instance, _node, session, gen) => { calls.push(`ack ${session} ${gen}`) },
   }
   const live = createLive({
     instance: SERVER,
@@ -78,7 +79,7 @@ describe("live card follows", () => {
   })
 
   test("sends the unfollows of cards dismissed while the app was stopped, keeping newer follows", async () => {
-    const { live, requests } = setup(() => new Response(null, { status: 204 }), [
+    const { live, requests, calls } = setup(() => new Response(null, { status: 204 }), [
       { node: NODE, session: SESSION, gen: GENERATION },
       { node: NODE, session: OTHER, gen: GENERATION + 1 },
     ])
@@ -87,7 +88,44 @@ describe("live card follows", () => {
       { instance: SERVER, node: NODE, session: OTHER, gen: GENERATION },
     ])
     expect(requests.map(({ path }) => path)).toEqual([followPath(NODE, SESSION, GENERATION), followPath(NODE, OTHER, GENERATION)])
+    expect(calls).toEqual([`ack ${SESSION} ${GENERATION}`, `ack ${OTHER} ${GENERATION}`])
     expect(live.followed.getState()).toEqual({ [followKey(NODE, OTHER)]: GENERATION + 1 })
+  })
+
+  test.each([NOT_FOUND, CONFLICT, PRECONDITION_FAILED])("an unfollow the server answers %d is done and leaves the queue", async (status) => {
+    const { live, calls } = setup(() => { throw new Refused(NOT_FOUND_TEXT, status) })
+    await live.flush([{ instance: SERVER, node: NODE, session: SESSION, gen: GENERATION }])
+    expect(calls).toEqual([`ack ${SESSION} ${GENERATION}`])
+  })
+
+  test("an unfollow that fails offline stays queued with those after it, and the next flush sends it", async () => {
+    let online = false
+    const { live, calls, requests } = setup(() => {
+      if (!online) throw new Error("offline")
+      return new Response(null, { status: 204 })
+    })
+    const pending = [{ instance: SERVER, node: NODE, session: SESSION, gen: GENERATION }, { instance: SERVER, node: NODE, session: OTHER, gen: GENERATION }]
+    await live.flush(pending)
+    expect(requests).toHaveLength(1)
+    expect(calls).toEqual([])
+    online = true
+    await live.flush(pending)
+    expect(calls).toEqual([`ack ${SESSION} ${GENERATION}`, `ack ${OTHER} ${GENERATION}`])
+  })
+
+  test("a flush while another is on its way sends each unfollow once", async () => {
+    const { live, requests } = setup(() => new Response(null, { status: 204 }))
+    const pending = [{ instance: SERVER, node: NODE, session: SESSION, gen: GENERATION }]
+    await Promise.all([live.flush(pending), live.flush(pending)])
+    expect(requests).toHaveLength(1)
+  })
+
+  test("a card ended for an older follow leaves the newer follow on", () => {
+    const { live } = setup(() => new Response(null, { status: 204 }), [{ node: NODE, session: SESSION, gen: GENERATION + 1 }])
+    live.ended(NODE, SESSION, GENERATION)
+    expect(live.followed.getState()).toEqual({ [followKey(NODE, SESSION)]: GENERATION + 1 })
+    live.ended(NODE, SESSION, GENERATION + 1)
+    expect(live.followed.getState()).toEqual({})
   })
 
   test("matches the server's follows: forgets what it dropped and unfollows what the phone no longer shows", async () => {
@@ -115,6 +153,26 @@ describe("live card follows", () => {
     const { live, calls } = setup(() => { throw new Error("offline") }, [{ node: NODE, session: SESSION, gen: GENERATION }])
     await expect(live.reconcile()).rejects.toThrow("offline")
     expect(calls).toEqual([])
+    expect(live.followed.getState()).toEqual({ [followKey(NODE, SESSION)]: GENERATION })
+  })
+
+  test("a follow goes out at once while a reconcile is stalled, and again once it ends so the reconcile cannot undo it", async () => {
+    let answerFollows: (response: Response) => void = () => undefined
+    const { live, requests, calls } = setup((path, init) => path === FOLLOWS_PATH
+      ? new Promise<Response>((resolve) => { answerFollows = resolve })
+      : init?.method === "PUT" ? Response.json({ generation: GENERATION }) : new Response(null, { status: 204 }))
+    const reconciled = live.reconcile()
+
+    await within(live.follow(NODE, SESSION), FOLLOW_WAIT_MS)
+
+    expect(requests).toHaveLength(2)
+    expect(requests).toContainEqual({ path: followPath(NODE, SESSION), method: "PUT" })
+    expect(live.followed.getState()).toEqual({ [followKey(NODE, SESSION)]: GENERATION })
+    answerFollows(Response.json({ follows: [] }))
+    await reconciled
+    await live.flush([])
+    expect(requests.filter(({ method }) => method === "PUT")).toHaveLength(2)
+    expect(calls.at(-1)).toBe(`arm ${SESSION} ${GENERATION}`)
     expect(live.followed.getState()).toEqual({ [followKey(NODE, SESSION)]: GENERATION })
   })
 

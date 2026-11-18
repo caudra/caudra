@@ -11,6 +11,7 @@ import expo.modules.kotlin.records.Field
 import expo.modules.kotlin.records.Record
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.UUID
 
 internal const val REFUSED_COUNT = "count"
 internal const val REFUSED_SIZE = "size"
@@ -22,6 +23,7 @@ private const val MAX_NAME_LENGTH = 120
 private const val BUFFER_BYTES = 64 * 1024
 private const val OVER_BUDGET = -1L
 private val UNSAFE_NAME = Regex("[/\\\\\\u0000-\\u001f]")
+private val SHARE_ID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 /** How many files, and how many bytes in all, a share may bring into the app. */
 class ShareLimits : Record {
@@ -29,16 +31,22 @@ class ShareLimits : Record {
   @Field val maxBytes: Double = 0.0
 }
 
+/** Where shares are copied, one directory each. */
+internal fun sharesRoot(context: Context): File = File(context.cacheDir, SHARED_DIRECTORY)
+
+/** A new, empty directory for one share under [root], named by the share's id. */
+internal fun newShareDirectory(root: File): File = File(root, UUID.randomUUID().toString()).apply { mkdirs() }
+
+/** Deletes the directory of share [id] under [root]; refuses any other name, so JavaScript cannot reach other files. */
+internal fun releaseShare(root: File, id: String): Boolean = SHARE_ID.matches(id) && File(root, id).deleteRecursively()
+
 /**
- * Copies `share`'s streams into the app's cache, replacing those of the share
- * before, until `limits` stop it. `refusal` names the first limit or failure
- * that left a file out.
+ * Copies `share`'s streams into a directory of their own in the app's cache,
+ * until `limits` stop it. `refusal` names the first limit or failure that left
+ * a file out, and `id` names the directory for `releaseShare`.
  */
 internal fun copyShared(context: Context, share: PendingShare, limits: ShareLimits): Map<String, Any?> {
-  val directory = File(context.cacheDir, SHARED_DIRECTORY).apply {
-    deleteRecursively()
-    mkdirs()
-  }
+  val directory = newShareDirectory(sharesRoot(context))
   val files = mutableListOf<Map<String, Any>>()
   var budget = limits.maxBytes.toLong()
   var refusal: String? = null
@@ -63,7 +71,7 @@ internal fun copyShared(context: Context, share: PendingShare, limits: ShareLimi
     val type = context.contentResolver.getType(uri) ?: FALLBACK_TYPE
     files += mapOf("uri" to Uri.fromFile(target).toString(), "name" to name, "mime" to type, "size" to size.toDouble())
   }
-  return mapOf("text" to share.text, "subject" to share.subject, "files" to files, "refusal" to refusal)
+  return mapOf("id" to directory.name, "text" to share.text, "subject" to share.subject, "files" to files, "refusal" to refusal)
 }
 
 /** Only another app's content: a `file:` link or one of this app's own providers could name its private files. */

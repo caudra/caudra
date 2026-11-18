@@ -49,9 +49,9 @@ A link such as `caudra://new?prompt=Review%20the%20tests` opens **New session** 
 
 ### Offline sending and saved chats
 
-If you send while disconnected, the message waits above the composer. **Edit** puts it back in the composer and **Cancel** removes it. When the chat reconnects, waiting messages go out in order. A retry does not start a second turn.
+If you send while disconnected, the message waits above the composer. **Edit** puts it back in the composer and **Cancel** removes it. When the chat reconnects, waiting messages go out in order. A retry does not start a second turn. On an older server, a message that may have gone out before the connection dropped waits for you to **Resend** or **Cancel** it.
 
-Until the server answers, the app shows a dated copy of the session list and up to five recent chats. The outbox and saved chats stay in private files for each server. Android backup excludes them. Forgetting a server erases its files, including messages still waiting to go out.
+Until the server answers, the app shows a dated copy of the session list and up to five recent chats. The outbox and saved chats stay in private files for each server. Android backup excludes them. Forgetting a server erases its files, including messages still waiting to go out. The app also erases them when the server signs the phone out.
 
 ## Push notifications (experimental)
 

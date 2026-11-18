@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+# Swipes the card away in the notification shade while the app's process is dead.
+- runFlow:
+    file: notification-shade.yaml
+    env:
+      SHADE_TEXT: "Now: Fix the bug"
+- swipe:
+    from:
+      text: "Now: Fix the bug"
+    direction: RIGHT
+- extendedWaitUntil:
+    notVisible: "Now: Fix the bug"
+    timeout: 10000
+- pressKey: Back

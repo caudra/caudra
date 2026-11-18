@@ -85,7 +85,14 @@ class PushModule : Module() {
     }
     Function("disarmFollow") { instance: String, node: String, session: String -> LiveCards.disarm(context, instance, node, session) }
     Function("follows") { instance: String -> LiveStore(context).follows(instance) }
-    Function("takePendingUnfollows") { LiveStore(context).takeUnfollows() }
+    Function("pendingUnfollows") {
+      LiveStore(context).pendingUnfollows().map {
+        bundleOf("instance" to it.instance, "node" to it.node, "session" to it.session, "gen" to it.generation.toDouble())
+      }
+    }
+    Function("acknowledgeUnfollow") { instance: String, node: String, session: String, generation: Double ->
+      LiveStore(context).acknowledgeUnfollow(Unfollow(instance, node, session, generation.toLong()))
+    }
     Function("liveSettings") {
       val store = LiveStore(context)
       bundleOf("followTurns" to store.followTurns, "countsOnly" to store.countsOnly)

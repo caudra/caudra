@@ -146,7 +146,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
 
   return (
     <ServersContext.Provider value={{ registry, active, show, pair, signOut }}>
-      <PushProvider manager={notifications} registry={registry} show={show}>
+      <PushProvider manager={notifications} registry={registry} show={show} shown={active?.store}>
         <StoreContext.Provider value={active?.store ?? null}>{children}</StoreContext.Provider>
       </PushProvider>
     </ServersContext.Provider>

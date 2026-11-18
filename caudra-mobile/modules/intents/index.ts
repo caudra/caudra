@@ -13,6 +13,8 @@ export type ShareRefusal = "count" | "size" | "unreadable"
 
 /** What another app shared with Caudra. */
 export interface SharedContent {
+  /** Names this share's copied files until `releaseShared` deletes them. */
+  id: string
   text: string | null
   subject: string | null
   files: SharedFile[]
@@ -32,8 +34,10 @@ export interface AppShortcut {
 }
 
 interface IntentsModule {
-  /** Answers the share that waits, copying no more than `limits` allow, and forgets it. */
+  /** Answers the share that waits, copying no more than `limits` allow into a directory of its own, and forgets it. */
   takeShared(limits: ShareLimits): Promise<SharedContent | null>
+  /** Deletes the files of share `id`, once nothing reads them any more. */
+  releaseShared(id: string): void
   setShortcuts(shortcuts: AppShortcut[]): void
   /** Fires when a share arrives while the app runs; `takeShared` answers it. */
   addListener(event: "shared", listener: () => void): EventSubscription

@@ -19,20 +19,21 @@ const LINK = "https://example.test/article"
 const EARLIER = "Look at this"
 const SESSION: ListedSession = { id: "s1", cwd: "/work/app", title: "Fix the build", name: "Fix the build", updatedAt: "2026-03-01T00:00:00Z" }
 const NOTHING_SHARED: SharedContent | null = null
+const SHARE_ID = "5f0c6a1e-8a51-4c3e-9d0b-2f6b1c7e4a90"
 
 let mockActive: { id: string; store: AppStore } | null = null
 
 jest.mock("expo-router", () => ({ router: { navigate: jest.fn() } }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
 jest.mock("../../modules/intents", () => ({
-  intents: { takeShared: jest.fn(), setShortcuts: jest.fn(), addListener: jest.fn(() => ({ remove: jest.fn() })) },
+  intents: { takeShared: jest.fn(), releaseShared: jest.fn(), setShortcuts: jest.fn(), addListener: jest.fn(() => ({ remove: jest.fn() })) },
 }))
 afterEach(() => { jest.clearAllMocks() })
 
 const native = jest.mocked(intents!)
 
 function shared(content: Partial<SharedContent>): SharedContent {
-  return { text: null, subject: null, files: [], refusal: null, ...content }
+  return { id: SHARE_ID, text: null, subject: null, files: [], refusal: null, ...content }
 }
 
 async function renderInbox(arrives: SharedContent | null) {
@@ -58,6 +59,7 @@ test("shared text goes to the session picked, after its draft, and waits there u
   expect(store.getState().drafts[SESSION.id]).toEqual({ text: `${EARLIER}\n${LINK}`, attachments: [] })
   expect(router.navigate).toHaveBeenCalledWith(chatHref(SELF_NODE, SESSION.id))
   expect(screen.queryByTestId("send-to")).toBeNull()
+  expect(native.releaseShared).toHaveBeenCalledWith(SHARE_ID)
 })
 
 test("shared text for a new session goes to the new session screen", async () => {
@@ -84,6 +86,7 @@ test("canceling forgets the share and fills no composer", async () => {
   expect(screen.queryByTestId("send-to")).toBeNull()
   expect(store.getState().drafts[SESSION.id]).toBeUndefined()
   expect(router.navigate).not.toHaveBeenCalled()
+  expect(native.releaseShared).toHaveBeenCalledWith(SHARE_ID)
 })
 
 test("a share that arrives while the app runs is taken then", async () => {

@@ -8,6 +8,7 @@ import { createStore } from "zustand/vanilla"
 import type { Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { parsePushRoute } from "@/push/route"
+import type { AppStore } from "@/store"
 import { chatHref, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
 import { createLive, within, type Live } from "~/push/live"
@@ -27,6 +28,7 @@ const EXPLAIN_BODY = Platform.select({
   ios: "Caudra can notify you when a session needs an answer or finishes while you are away. iOS will ask for permission. Notification content is encrypted before it leaves your server.",
   default: "Caudra can notify you when a session needs an answer or finishes while you are away. Android will ask for permission, then may ask you to choose a push service. Notification content is encrypted before it leaves your server.",
 })
+const ONLINE = "online"
 const CONTINUE = "Continue"
 const NOT_NOW = "Not now"
 
@@ -140,12 +142,17 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
       const follows = live(id)
       if (follows && liveSettings.getState().followTurns && sendsLive(id)) await within(follows.follow(node, session))
     },
-    /** Sends the unfollows of cards dismissed while JavaScript did not run. */
+    /** Sends the unfollows of dismissed cards still queued, and drops those of servers no longer paired. */
     flushUnfollows() {
-      const pending = push?.takePendingUnfollows() ?? []
-      for (const { id } of registry.state.getState().servers) {
+      if (!push) return
+      const paired = new Set(registry.state.getState().servers.map(({ id }) => id))
+      const pending = push.pendingUnfollows()
+      for (const { instance, node, session, gen } of pending) {
+        if (!paired.has(instance)) push.acknowledgeUnfollow(instance, node, session, gen)
+      }
+      for (const id of paired) {
         const mine = pending.filter((item) => item.instance === id)
-        if (mine.length > 0 && sendsLive(id)) void live(id)?.flush(mine)
+        if (mine.length > 0) void live(id)?.flush(mine)
       }
     },
     /** Drops the follows server `id` no longer holds, as after it restarted. */
@@ -204,7 +211,8 @@ export function usePush(): PushManager {
   return manager
 }
 
-export function PushProvider({ manager, registry, show, children }: { manager: PushManager; registry: Registry; show: (id: string) => void; children: ReactNode }) {
+/** `shown` is the store of the server shown, whose reconnect sends the unfollows a lost connection left queued. */
+export function PushProvider({ manager, registry, show, shown, children }: { manager: PushManager; registry: Registry; show: (id: string) => void; shown?: AppStore | null; children: ReactNode }) {
   const servers = useStore(registry.state, (state) => state.servers)
   const activeId = useStore(registry.state, (state) => state.activeId)
   const navigation = useRootNavigationState()
@@ -223,7 +231,7 @@ export function PushProvider({ manager, registry, show, children }: { manager: P
         return
       }
       if (event.type === "unfollowed" || event.type === "followEnded") {
-        manager.live(event.instance)?.ended(event.node, event.session)
+        manager.live(event.instance)?.ended(event.node, event.session, event.gen)
         if (event.type === "unfollowed") manager.flushUnfollows()
         return
       }
@@ -247,6 +255,10 @@ export function PushProvider({ manager, registry, show, children }: { manager: P
     })
     return () => { subscription.remove(); lifecycle.remove() }
   }, [manager, registry])
+
+  useEffect(() => shown?.subscribe((state, previous) => {
+    if (state.connection === ONLINE && previous.connection !== ONLINE) manager.flushUnfollows()
+  }), [manager, shown])
 
   useEffect(() => {
     if (!notifications) return

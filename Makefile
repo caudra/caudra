@@ -77,7 +77,7 @@ help:
 		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make mobile-check   Typecheck and test the mobile app, and check the packages it shares with the web' \
 		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code' \
-		'  make mobile-android-test  Run the Android push module'"'"'s JVM unit tests' \
+		'  make mobile-android-test  Run the Android push and intents modules'"'"' JVM unit tests' \
 		'  make mobile-android-install  Install the debug APK on the device ANDROID_SERIAL names' \
 		'  make mobile-android-dev  Build the release-like dev APK, signed with the key keystore.properties names' \
 		'  make mobile-page-size-check  Check the native libraries of MOBILE_APK load on 16 KB pages' \
@@ -258,7 +258,7 @@ mobile-android:
 
 mobile-android-test:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
-	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest
+	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest :intents:testDebugUnitTest
 
 mobile-android-dev:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install

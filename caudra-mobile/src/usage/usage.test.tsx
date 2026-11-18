@@ -1,4 +1,5 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
+import { AppState } from "react-native"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 
@@ -17,9 +18,11 @@ const MINUTE_MS = 60_000
 const LINKED = nodeIdSchema.parse("x".repeat(43))
 const mockActive = {}
 
-jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, useLocalSearchParams: () => ({ session: "chat" }), router: { push: jest.fn() } }))
+let mockFocused = true
+
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, useLocalSearchParams: () => ({ session: "chat" }), useIsFocused: () => mockFocused, router: { push: jest.fn() } }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
-afterEach(() => { jest.useRealTimers(); jest.clearAllMocks() })
+afterEach(() => { mockFocused = true; jest.useRealTimers(); jest.clearAllMocks() })
 
 function setup(model = "anthropic/model", node = SELF_NODE) {
   const store = quietStore()
@@ -49,6 +52,29 @@ test("Usage shows the session it opened from and the provider windows; refresh r
   await view.unmount()
   jest.advanceTimersByTime(MINUTE_MS)
   expect(client.list).toHaveBeenCalledTimes(3)
+})
+
+test("Usage polls only while focused with the app in front, and once refocused polls when the interval has passed", async () => {
+  jest.useFakeTimers({ now: NOW })
+  const appState = jest.spyOn(AppState, "addEventListener")
+  const { store, client } = setup()
+  const usageScreen = () => <StoreContext value={store}><UsageScreen /></StoreContext>
+  const view = await render(usageScreen())
+  expect(client.list).toHaveBeenCalledTimes(1)
+
+  mockFocused = false
+  await view.rerender(usageScreen())
+  await act(async () => { jest.advanceTimersByTime(2 * MINUTE_MS) })
+  expect(client.list).toHaveBeenCalledTimes(1)
+
+  mockFocused = true
+  await view.rerender(usageScreen())
+  expect(client.list).toHaveBeenCalledTimes(2)
+
+  const [, changed] = appState.mock.calls.at(-1)!
+  await act(async () => { changed("background") })
+  await act(async () => { jest.advanceTimersByTime(2 * MINUTE_MS) })
+  expect(client.list).toHaveBeenCalledTimes(2)
 })
 
 test("an older server explains why account usage is missing", async () => {

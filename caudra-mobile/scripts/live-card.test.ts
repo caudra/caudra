@@ -16,6 +16,7 @@ ${extras}
 
 const PROGRESS = `        android.title=String (Fix the login page)
         android.progress=Integer (1)
+        android.shortCriticalText=String (1/3)
         android.template=String (android.app.Notification$ProgressStyle)`
 
 test.each([
@@ -23,7 +24,11 @@ test.each([
   ["AUTO_CANCEL", "ONGOING_EVENT|PROMOTED_ONGOING"],
 ])("reads the live card's progress and flags among the app's notifications (%s)", (alertFlags, cardFlags) => {
   const dump = `NOTIFICATION MANAGER (dumpsys notification)\n  Notification List:\n${record(APP, "server-1:alert", alertFlags, "")}${record(APP, TAG, cardFlags, PROGRESS)}`
-  expect(liveCard(dump, APP)).toEqual({ tag: TAG, progress: 1, ongoing: true, promoted: true, style: "ProgressStyle" })
+  expect(liveCard(dump, APP)).toEqual({ tag: TAG, progress: 1, ongoing: true, promoted: true, style: "ProgressStyle", chip: "1/3" })
+})
+
+test("a card from before Android 16 has no chip", () => {
+  expect(liveCard(record(APP, TAG, "0x2", "        android.progress=Integer (1)"), APP)?.chip).toBeNull()
 })
 
 test.each(["0x2", "ONGOING_EVENT|SILENT"])("an ordinary ongoing card is not promoted (%s)", (flags) => {

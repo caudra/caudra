@@ -27,7 +27,7 @@ export interface LiveFollow {
   gen: number
 }
 
-/** A card the user unpinned or swiped away while JavaScript was stopped, still to be unfollowed on its server. */
+/** A card the user unpinned or swiped away, still to be unfollowed on its server. */
 export interface PendingUnfollow extends LiveFollow {
   instance: string
 }
@@ -47,8 +47,8 @@ export type PushEvent = { instance: string } & (
   | { type: "failed"; reason: string }
   | { type: "unregistered" }
   | ({ type: "opened" } & OpenedNotification)
-  | { type: "unfollowed"; node: string; session: string }
-  | { type: "followEnded"; node: string; session: string }
+  | { type: "unfollowed"; node: string; session: string; gen: number }
+  | { type: "followEnded"; node: string; session: string; gen: number }
 )
 
 /** This install's Web Push keys for one server, base64url: its P-256 public key, uncompressed, and that server's auth secret. */
@@ -79,7 +79,9 @@ interface PushModule extends NotificationEvents {
   /** Forgets the follow and cancels its card. */
   disarmFollow(instance: string, node: string, session: string): void
   follows(instance: string): LiveFollow[]
-  takePendingUnfollows(): PendingUnfollow[]
+  /** The unfollows still to send; each stays until `acknowledgeUnfollow` says its server took it. */
+  pendingUnfollows(): PendingUnfollow[]
+  acknowledgeUnfollow(instance: string, node: string, session: string, gen: number): void
   liveSettings(): LiveSettings
   setLiveSettings(followTurns: boolean, countsOnly: boolean): void
   promotionStatus(): PromotionStatus

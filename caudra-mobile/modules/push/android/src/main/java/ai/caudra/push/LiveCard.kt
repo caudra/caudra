@@ -12,6 +12,8 @@ internal const val RECORD_PREFIX = "live.record:"
 private const val MAX_ITEM_SEGMENTS = 12
 private const val PROGRESS_STYLE_API = 36
 private const val MILLIS_PER_SECOND = 1000L
+/** Leeway for the wall clock against the elapsed-time alarm that times the card out. */
+private const val TIMEOUT_SLACK_MS = 1000L
 private const val KEY_SEPARATOR = ":"
 private const val ENCODING = "UTF-8"
 private const val COUNT_SEPARATOR = " · "
@@ -57,7 +59,10 @@ internal data class LiveSnapshot(
   val expires: Long,
 )
 
-/** What the phone remembers of one followed session: the follow's generation, the newest revision shown, and the newest generation dismissed. */
+/**
+ * What the phone remembers of one followed session: the follow's generation, the newest revision shown, and the
+ * newest generation dismissed, unfollowed or ended, so that no push of it or an older follow shows a card again.
+ */
 internal data class FollowRecord(val generation: Long, val rev: Long = 0, val dismissed: Long = 0) {
   val following: Boolean get() = generation > dismissed
 
@@ -99,6 +104,39 @@ internal fun armed(record: FollowRecord?, generation: Long): FollowRecord =
 /** The record once the card of [generation] was unpinned or swiped away. */
 internal fun dismissed(record: FollowRecord?, generation: Long): FollowRecord =
   (record ?: FollowRecord(generation)).let { it.copy(generation = maxOf(it.generation, generation), dismissed = maxOf(it.dismissed, generation)) }
+
+/**
+ * The record once the follow ended or JavaScript dropped it: kept as a floor, so a retried push of that follow
+ * cannot show a card while a new follow waits for its generation. A follow that never got one leaves nothing.
+ */
+internal fun disarmed(record: FollowRecord?): FollowRecord? = record?.takeIf { it.generation > 0 }?.let { dismissed(it, it.generation) }
+
+/** Whether dismissing the card of [generation] applies, rather than reaching a newer follow that replaced it. */
+internal fun dismissalApplies(record: FollowRecord?, generation: Long): Boolean = record == null || record.generation <= generation
+
+/**
+ * Whether Android removed the card because its timeout ran out rather than because the user swiped it: both send the
+ * delete intent, and the timeout ends at the snapshot's expiry.
+ */
+internal fun timedOut(expiresSeconds: Long, nowMillis: Long): Boolean = nowMillis >= expiresSeconds * MILLIS_PER_SECOND - TIMEOUT_SLACK_MS
+
+/** A card dismissed while JavaScript may not run, still to be unfollowed on its server. */
+internal data class Unfollow(val instance: String, val node: String, val session: String, val generation: Long) {
+  fun toJson(): JSONObject = JSONObject().put("instance", instance).put("node", node).put("session", session).put("gen", generation)
+}
+
+internal fun parseUnfollows(text: String?): List<Unfollow> = runCatching {
+  val items = JSONArray(text ?: "[]")
+  (0 until items.length()).map { index ->
+    val item = items.getJSONObject(index)
+    Unfollow(item.getString("instance"), item.getString("node"), item.getString("session"), item.getLong("gen"))
+  }
+}.getOrDefault(emptyList())
+
+internal fun encodeUnfollows(items: List<Unfollow>): String = JSONArray(items.map(Unfollow::toJson)).toString()
+
+/** The queue with [item] added once. */
+internal fun queued(pending: List<Unfollow>, item: Unfollow): List<Unfollow> = if (item in pending) pending else pending + item
 
 /** Parses a live payload, or null when its version is unknown or a field is missing. */
 internal fun parseLive(payload: JSONObject): LiveSnapshot? = runCatching {

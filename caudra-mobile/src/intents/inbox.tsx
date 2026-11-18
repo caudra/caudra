@@ -13,6 +13,7 @@ import { sessionFeatures, StoreContext, useApp, type AppStore } from "@/store"
 import { fileAttachment } from "~/composer/pick-attachment"
 import { handOff } from "~/intents/handoff"
 import { SendToSheet, type ShareTarget } from "~/intents/send-to"
+import { createShareQueue, type ShareQueue } from "~/intents/share-queue"
 import { SHARE_LIMITS, sharedDraft } from "~/intents/shared-draft"
 import { appShortcuts, recentSessions } from "~/intents/shortcuts"
 import { chatHref, newSessionHref } from "~/navigation/routes"
@@ -72,13 +73,14 @@ async function deliver(store: AppStore, shared: SharedContent, target: ShareTarg
   return refusal === null ? problems : [...problems, refusal]
 }
 
-function ShareSheet({ store, shared, done }: { store: AppStore; shared: SharedContent | null; done: () => void }) {
+function ShareSheet({ store, shared, queue }: { store: AppStore; shared: SharedContent | null; queue: ShareQueue }) {
   const listed = useApp((state) => state.listed) ?? NO_SESSIONS
   const [busy, setBusy] = useState(false)
 
   async function pick(target: ShareTarget) {
     if (shared === null) return
     setBusy(true)
+    queue.reading(shared)
     try {
       const problems = await deliver(store, shared, target)
       if (problems.length > 0) nativeNotifier.error(problems.join("\n"))
@@ -86,32 +88,27 @@ function ShareSheet({ store, shared, done }: { store: AppStore; shared: SharedCo
       nativeNotifier.error(errorMessage(error))
     } finally {
       setBusy(false)
-      done()
+      queue.finish(shared)
     }
   }
 
-  return <SendToSheet shared={shared} sessions={recentSessions(listed, SHARE_SESSIONS)} busy={busy} pick={(target) => void pick(target)} dismiss={done} />
+  return <SendToSheet shared={shared} sessions={recentSessions(listed, SHARE_SESSIONS)} busy={busy} pick={(target) => void pick(target)} dismiss={() => { if (shared !== null) queue.finish(shared) }} />
 }
 
 /** Takes what other apps share and asks where it goes, and keeps the launcher's shortcuts current. */
 export function IntentsInbox() {
   const store = useContext(StoreContext)
   const [shared, setShared] = useState<SharedContent | null>(null)
+  const [queue] = useState(() => intents && createShareQueue(intents, SHARE_LIMITS, setShared))
   useAppShortcuts(useServers().active)
 
   useEffect(() => {
-    if (!intents) return
-    const take = () => {
-      intents?.takeShared(SHARE_LIMITS).then(
-        (next) => { if (next !== null) setShared(next) },
-        (error: unknown) => console.warn("Caudra could not take what was shared", error)
-      )
-    }
-    take()
-    const subscription = intents.addListener("shared", take)
+    if (!intents || !queue) return
+    queue.take()
+    const subscription = intents.addListener("shared", queue.take)
     return () => subscription.remove()
-  }, [])
+  }, [queue])
 
-  if (store === null) return null
-  return <ShareSheet store={store} shared={shared} done={() => setShared(null)} />
+  if (store === null || queue === null) return null
+  return <ShareSheet store={store} shared={shared} queue={queue} />
 }

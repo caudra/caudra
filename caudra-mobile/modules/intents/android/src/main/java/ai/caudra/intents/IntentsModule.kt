@@ -15,6 +15,9 @@ import expo.modules.kotlin.records.Record
 
 private const val SHARED_EVENT = "shared"
 
+/** Copies one share at a time, apart from the lock that a share arriving on the main thread takes. */
+private val TAKE_LOCK = Any()
+
 /** A launcher shortcut that opens `url`, one of the app's own links. */
 class Shortcut : Record {
   @Field val id: String = ""
@@ -31,6 +34,8 @@ class IntentsModule : Module() {
     Events(SHARED_EVENT)
 
     OnCreate {
+      // Nothing reads a share copied before this JavaScript runtime started.
+      sharesRoot(context).deleteRecursively()
       SharedInbox.listener = { sendEvent(SHARED_EVENT, Bundle()) }
     }
 
@@ -39,8 +44,10 @@ class IntentsModule : Module() {
     }
 
     AsyncFunction("takeShared") { limits: ShareLimits ->
-      SharedInbox.take()?.let { copyShared(context, it, limits) }
+      synchronized(TAKE_LOCK) { SharedInbox.take()?.let { copyShared(context, it, limits) } }
     }
+
+    Function("releaseShared") { id: String -> releaseShare(sharesRoot(context), id) }
 
     Function("setShortcuts") { shortcuts: List<Shortcut> ->
       val most = ShortcutManagerCompat.getMaxShortcutCountPerActivity(context)

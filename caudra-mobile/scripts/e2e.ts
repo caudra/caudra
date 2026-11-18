@@ -24,6 +24,16 @@ const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
 const LIVE_WAIT_MS = 60_000
 const POLL_MS = 500
 const DISMISSED = "refused a live push: DISMISSED"
+const ONGOING_CHECK = "the card is ongoing"
+const PROMOTION_CHECK = PROMOTED === "1" ? "the card is promoted" : PROMOTED === "0" ? "the card is not promoted" : "promotion (MOBILE_LIVE_PROMOTED is unset)"
+const CHIP_CHECK = "the chip shows the todo count"
+const UNPIN_CHECK = "Unpin holds across process death"
+const SWIPE_CHECK = "a swipe holds across process death"
+const REVIEW_CHECK = "Review opens the chat"
+const END_CHECK = "the card ends with its turn"
+const LIVE_CHECKS = [ONGOING_CHECK, PROMOTION_CHECK, CHIP_CHECK, UNPIN_CHECK, SWIPE_CHECK, REVIEW_CHECK, END_CHECK]
+/** The live card checks that passed, in order, for the summary: which ones run depends on the device's image. */
+const ran: string[] = []
 const env = {
   ...process.env,
   CAUDRA_NAMESPACE: NAMESPACE,
@@ -155,9 +165,27 @@ async function card(): Promise<LiveCard | null> {
 async function cardAt(progress: number): Promise<LiveCard> {
   const shown = await until(`the live card at ${progress}`, async () => { const found = await card(); return found?.progress === progress && found })
   if (!shown.ongoing) throw new Error(`The live card is not ongoing: ${JSON.stringify(shown)}`)
-  if (PROMOTED !== undefined && shown.promoted !== (PROMOTED === "1")) throw new Error(`The live card's promotion is not ${PROMOTED}: ${JSON.stringify(shown)}`)
+  passed(ONGOING_CHECK)
+  if (PROMOTED !== undefined) {
+    if (shown.promoted !== (PROMOTED === "1")) throw new Error(`The live card's promotion is not ${PROMOTED}: ${JSON.stringify(shown)}`)
+    passed(PROMOTION_CHECK)
+  }
+  // Only Android 16 and later carry the chip, and a promoted card always does.
+  if (shown.chip !== null || PROMOTED === "1") {
+    if (!shown.chip?.startsWith(`${progress}/`)) throw new Error(`The live card's chip does not read ${progress}/n: ${JSON.stringify(shown)}`)
+    passed(CHIP_CHECK)
+  }
   console.log(`Live card: ${JSON.stringify(shown)}`)
   return shown
+}
+
+function passed(check: string) {
+  if (!ran.includes(check)) ran.push(check)
+}
+
+function liveSummary(): string {
+  const skipped = LIVE_CHECKS.filter((check) => !ran.includes(check))
+  return `Live card checks passed: ${ran.join("; ") || "none"}. Not run: ${skipped.join("; ") || "none"}.`
 }
 
 /** Lets the scripted model's held turn go on, once it holds one. */
@@ -174,30 +202,55 @@ async function killApp() {
   await until("the app's process to end", () => run(ADB, ["-s", SERIAL, "shell", "pidof", APP]).then(() => false, () => true))
 }
 
-/** The live card through process death, Unpin, and the end of a turn. */
-async function liveFlows(maestroArgs: string[]) {
-  const flow = (name: string, prompt = LIVE_PROMPT) => run(MAESTRO, [...maestroArgs, "-e", `LIVE_PROMPT_TEXT=${prompt}`, join(MOBILE, `e2e/${name}.yaml`)], true)
-  await flow("live-start")
-  await cardAt(1)
-  await killApp()
-  await release()
-  await cardAt(2)
-  await flow("live-unpin")
-  if (await card()) throw new Error("Unpin left the live card")
+/** Kills the app, lets the turn go on, and checks that the dismissed card stays gone after process death. */
+async function staysDismissed(how: string) {
+  if (await card()) throw new Error(`${how} left the live card`)
   await killApp()
   await run(ADB, ["-s", SERIAL, "logcat", "-c"])
   await release()
-  await until("the unpinned card to refuse its next push", async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-s", "CaudraLive:I"])).includes(DISMISSED))
-  if (await card()) throw new Error("An unpinned card came back after process death")
-  await release()
-  await flow("live-finished")
-  await flow("live-start", LIVE_AGAIN_PROMPT)
-  for (const progress of [1, 2, 3]) {
-    await cardAt(progress)
+  await until(`the card dismissed by ${how} to refuse its next push`, async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-s", "CaudraLive:I"])).includes(DISMISSED))
+  if (await card()) throw new Error(`A card dismissed by ${how} came back after process death`)
+}
+
+/** The live card through process death, Unpin, a swipe, its Review action, and the end of a turn. */
+async function liveFlows(maestroArgs: string[]) {
+  const flow = (name: string, prompt = LIVE_PROMPT) => run(MAESTRO, [...maestroArgs, "-e", `LIVE_PROMPT_TEXT=${prompt}`, join(MOBILE, `e2e/${name}.yaml`)], true)
+  try {
+    await flow("live-start")
+    await cardAt(1)
+    await killApp()
     await release()
+    await cardAt(2)
+    await flow("live-unpin")
+    await staysDismissed("Unpin")
+    passed(UNPIN_CHECK)
+    await release()
+    await flow("live-finished")
+
+    await flow("live-start", LIVE_AGAIN_PROMPT)
+    await cardAt(1)
+    await killApp()
+    await flow("live-swipe")
+    await staysDismissed("a swipe")
+    passed(SWIPE_CHECK)
+    await release()
+    await release()
+    await flow("live-finished")
+
+    await flow("live-start", LIVE_AGAIN_PROMPT)
+    await cardAt(1)
+    await flow("live-review")
+    passed(REVIEW_CHECK)
+    for (const progress of [1, 2, 3]) {
+      await cardAt(progress)
+      await release()
+    }
+    await until("the live card to end with its turn", async () => !(await card()))
+    await flow("live-finished")
+    passed(END_CHECK)
+  } finally {
+    console.log(liveSummary())
   }
-  await until("the live card to end with its turn", async () => !(await card()))
-  await flow("live-finished")
 }
 
 /**

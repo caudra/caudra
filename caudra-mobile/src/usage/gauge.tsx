@@ -7,9 +7,10 @@ import { useAccounts } from "@/headless/use-accounts"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
 import { QuotaBar } from "~/usage/quota-bar"
+import { useVisible } from "~/usage/visible"
 
 function ProviderGauge({ provider, session, tint }: { provider: string; session: string; tint?: ColorValue }) {
-  const { data, error } = useAccounts()
+  const { data, error } = useAccounts(useVisible())
   const group = data?.providers.find(group => group.provider === provider)
   if (!group || error) return null
   const left = lowestLeft(group.accounts)
