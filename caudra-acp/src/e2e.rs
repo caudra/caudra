@@ -1398,7 +1398,7 @@ mod tests {
         CANCEL_REQUEST_METHOD, INTERRUPTION_ENDED_METHOD, REQUEST_RESOLVED_METHOD,
         TURN_ENDED_METHOD, TURN_STARTED_METHOD,
     };
-    use crate::prompt_queue::{QUEUE_ADMISSION, QUEUE_CHANGED};
+    use crate::prompt_queue::{QUEUE_ADMISSION, QUEUE_CHANGED, QUEUE_LIST};
     use crate::restore::replay_stored;
     use crate::server::{
         AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Open, Server, TabParams,
@@ -1415,8 +1415,8 @@ mod tests {
     use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
     use crate::turn::{
-        DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PLAN_CHOICE,
-        META_RUN_ID, PLAN_CHOICE_STOP,
+        DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_MESSAGE_ID,
+        META_PLAN_CHOICE, META_RUN_ID, PLAN_CHOICE_STOP,
     };
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
@@ -1939,6 +1939,100 @@ mod tests {
                     .any(|message| message.is_compaction_summary),
                 "{KEPT}"
             );
+        });
+    }
+
+    fn keyed_prompt(sid: &Value, group: MessageId) -> Value {
+        let mut params = prompt_params(sid, PROMPT);
+        params["_meta"] = json!({META_NAMESPACE: {META_MESSAGE_ID: group}});
+        params
+    }
+
+    #[test_case(false ; "while_running")]
+    #[test_case(true ; "while_queued")]
+    fn a_resent_prompt_waits_for_the_original_turn(queued: bool) {
+        isolated(|| {
+            let host = Host::start();
+            let mut sender = host.connect();
+            let mut resender = host.connect();
+            let (cwd, script) = sender.project(PROJECT);
+            let (sid, _) = sender.open(&cwd);
+            resender.load(&sid, &cwd);
+            let group = MessageId::generate();
+            let mut original = keyed_prompt(&sid, group);
+            if queued {
+                sender.prompt(&sid, STEER);
+                script.requested();
+                original["_meta"][META_NAMESPACE][META_DELIVERY] = json!(DELIVERY_QUEUE);
+            }
+            let first = sender.request(methods::SESSION_PROMPT, original);
+            if queued {
+                sender.until(|f| {
+                    f["method"] == QUEUE_CHANGED
+                        && f["params"]["items"][0][META_MESSAGE_ID] == json!(group)
+                });
+            } else {
+                script.requested();
+            }
+
+            let duplicate = resender.request(methods::SESSION_PROMPT, keyed_prompt(&sid, group));
+            let fence = resender.request(QUEUE_LIST, json!({"sessionId": sid}));
+            let waiting = resender.until_response(fence);
+            assert!(!waiting.iter().any(|f| is_response(f, duplicate)));
+            assert_eq!(
+                waiting.last().unwrap()["result"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(queued)
+            );
+
+            script.reply(Reply::Text(REPLY));
+            if queued {
+                script.reply(Reply::Text(OTHER_REPLY));
+            }
+            let outcome = sender.response(first)["result"].take();
+            assert_eq!(outcome["stopReason"], END_TURN);
+            assert_eq!(resender.response(duplicate)["result"], outcome);
+            let again = resender.request(methods::SESSION_PROMPT, keyed_prompt(&sid, group));
+            assert_eq!(resender.response(again)["result"], outcome);
+            assert_eq!(script.sent.len(), 1 + usize::from(queued));
+            host.shutdown();
+        });
+    }
+
+    #[test_case(())]
+    fn a_resent_prompt_after_reload_is_scoped_to_its_stored_session(_: ()) {
+        isolated(|| {
+            let mut first = Client::start();
+            first.initialize();
+            let (cwd, script) = first.project(PROJECT);
+            let (sid, _) = first.open(&cwd);
+            let group = MessageId::generate();
+            script.reply(Reply::Text(REPLY));
+            let sent = first.request(methods::SESSION_PROMPT, keyed_prompt(&sid, group));
+            assert_eq!(first.response(sent)["result"]["stopReason"], END_TURN);
+            first.hang_up().0.unwrap();
+
+            let mut client = Client::start();
+            client.initialize();
+            let script = script_for(&client.models, &cwd);
+            let (other, _) = client.open(&cwd);
+            client.load(&sid, &cwd);
+            let duplicate = client.request(methods::SESSION_PROMPT, keyed_prompt(&sid, group));
+            assert_eq!(
+                client.response(duplicate)["result"],
+                json!({"stopReason": END_TURN})
+            );
+            assert!(script.sent.is_empty());
+
+            script.reply(Reply::Text(OTHER_REPLY));
+            let independent = client.request(methods::SESSION_PROMPT, keyed_prompt(&other, group));
+            assert_eq!(
+                client.response(independent)["result"]["stopReason"],
+                END_TURN
+            );
+            assert_eq!(script.sent.len(), 1);
         });
     }
 

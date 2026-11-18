@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,7 @@ const DUPLICATE_MESSAGE: &str = "a prompt with this message id is already pendin
 pub(crate) const STORED_MESSAGE: &str =
     "_meta.caudra.messageId names a message the conversation already holds";
 const ADMISSION_REFUSED: &str = "the session did not accept the prompt";
+const MAX_RECENT_ANSWERS: usize = 256;
 /// The longest `_meta.promptId` a client may give a prompt, which every
 /// update of its turn carries.
 pub(crate) const MAX_PROMPT_ID_BYTES: usize = 128;
@@ -185,6 +186,7 @@ impl Delivery {
 pub(crate) struct Prompt {
     pub(crate) group: MessageId,
     pub(crate) caller: Caller,
+    duplicates: Vec<Caller>,
     identity: PromptIdentity,
     controller: Controller,
     delivery: Delivery,
@@ -212,6 +214,7 @@ impl Prompt {
             group,
             echo_skips: directive.delivery.shown_by(caller.connection),
             caller,
+            duplicates: Vec::new(),
             identity: directive.identity,
             controller,
             delivery: directive.delivery,
@@ -246,11 +249,28 @@ impl Prompt {
     }
 
     /// Answers it as `end`, with nothing spent, since no turn ran it.
-    fn answer(self, outbound: &Outbound, end: &Result<StopReason, AcpError>) {
-        let result = end.clone().map(|stop| {
-            AgentResponse::PromptResponse(TurnSpend::default().into_response(stop, &self.identity))
-        });
-        outbound.reply(self.caller, result);
+    fn answer(
+        self,
+        answers: &mut Answers,
+        outbound: &Outbound,
+        end: &Result<StopReason, AcpError>,
+    ) {
+        let result = end
+            .clone()
+            .map(|stop| TurnSpend::default().into_response(stop, &self.identity));
+        self.finish(answers, outbound, result);
+    }
+
+    fn finish(self, answers: &mut Answers, outbound: &Outbound, result: PromptResult) {
+        answers.insert(self.group, result.clone());
+        self.reply(outbound, result);
+    }
+
+    fn reply(self, outbound: &Outbound, result: PromptResult) {
+        for caller in self.duplicates {
+            outbound.reply(caller, result.clone().map(AgentResponse::PromptResponse));
+        }
+        outbound.reply(self.caller, result.map(AgentResponse::PromptResponse));
     }
 }
 
@@ -275,12 +295,36 @@ pub(crate) enum TurnEnd {
     Failed(AcpError),
 }
 
+type PromptResult = Result<PromptResponse, AcpError>;
+
+#[derive(Default)]
+struct Answers(VecDeque<(MessageId, PromptResult)>);
+
+impl Answers {
+    fn insert(&mut self, group: MessageId, result: PromptResult) {
+        if let Some(index) = self.0.iter().position(|(id, _)| *id == group) {
+            self.0.remove(index);
+        } else if self.0.len() == MAX_RECENT_ANSWERS {
+            self.0.pop_front();
+        }
+        self.0.push_back((group, result));
+    }
+
+    fn get(&self, group: MessageId) -> Option<&PromptResult> {
+        self.0
+            .iter()
+            .rev()
+            .find_map(|(id, result)| (*id == group).then_some(result))
+    }
+}
+
 /// The prompts a session owes answers, whichever connection sent them and
 /// however they were delivered: each is answered when the turn that took it
 /// in ends, or when it leaves the queue untaken.
 #[derive(Default)]
 pub(crate) struct Turns {
     controllers: HashMap<ConnectionId, Controller>,
+    answers: Answers,
     pub(crate) prompts: Vec<Prompt>,
     /// A retry waiting on its rewind, before its prompt reaches the queue.
     retry: Option<Prompt>,
@@ -318,6 +362,39 @@ impl Turns {
 
     pub(crate) fn forget_controller(&mut self, connection: ConnectionId) {
         self.controllers.remove(&connection);
+        for prompt in self.prompts.iter_mut().chain(&mut self.retry) {
+            prompt
+                .duplicates
+                .retain(|caller| caller.connection != connection);
+        }
+    }
+
+    /// An in-flight prompt owns its answer even if its user message is already in history.
+    pub(crate) fn duplicate(
+        &mut self,
+        group: MessageId,
+        caller: &Caller,
+        outbound: &Outbound,
+    ) -> bool {
+        if let Some(prompt) = self
+            .prompts
+            .iter_mut()
+            .chain(&mut self.retry)
+            .find(|p| p.group == group)
+        {
+            if prompt.caller != *caller && !prompt.duplicates.contains(caller) {
+                prompt.duplicates.push(caller.clone());
+            }
+            return true;
+        }
+        if let Some(result) = self.answers.get(group) {
+            outbound.reply(
+                caller.clone(),
+                result.clone().map(AgentResponse::PromptResponse),
+            );
+            return true;
+        }
+        false
     }
 
     /// A run took in one of its prompts.
@@ -399,7 +476,7 @@ impl Turns {
         end: &Result<StopReason, AcpError>,
     ) {
         if let Some(retry) = self.retry.take_if(|retry| sent_by(&retry.caller)) {
-            retry.answer(outbound, end);
+            retry.answer(&mut self.answers, outbound, end);
             outbound.turn_ended(end);
         }
     }
@@ -489,19 +566,17 @@ impl Turns {
             .prompts
             .extract_if(.., |prompt| prompt.run.is_some() && !prompt.compact)
         {
-            let response = result.clone().map(|stop| {
-                AgentResponse::PromptResponse(match lead.as_deref() {
-                    Some(turn) if prompt.delivery == Delivery::Steer => {
-                        steered(stop, &prompt.identity, turn)
-                    }
-                    _ => spend
-                        .take()
-                        .unwrap_or_default()
-                        .into_response(stop, &prompt.identity),
-                })
+            let response = result.clone().map(|stop| match lead.as_deref() {
+                Some(turn) if prompt.delivery == Delivery::Steer => {
+                    steered(stop, &prompt.identity, turn)
+                }
+                _ => spend
+                    .take()
+                    .unwrap_or_default()
+                    .into_response(stop, &prompt.identity),
             });
             lead.get_or_insert_with(|| prompt.identity.id.clone());
-            outbound.reply(prompt.caller, response);
+            prompt.finish(&mut self.answers, outbound, response);
         }
         outbound.turn_ended(&result);
     }
@@ -524,14 +599,16 @@ impl Turns {
             CompactOutcome::Cancelled => Ok(StopReason::Cancelled),
             CompactOutcome::Failed { reason } => Err(control_error(ControlError::Failed(reason))),
         };
-        self.prompts.remove(index).answer(outbound, &result);
+        self.prompts
+            .remove(index)
+            .answer(&mut self.answers, outbound, &result);
     }
 
     /// Answers every prompt, the retry too, as `end`, and closes the turn.
     pub(crate) fn close(&mut self, outbound: &Outbound, end: &Result<StopReason, AcpError>) {
         self.cancelled = false;
         for prompt in self.retry.take().into_iter().chain(self.prompts.drain(..)) {
-            prompt.answer(outbound, end);
+            prompt.answer(&mut self.answers, outbound, end);
         }
         outbound.turn_ended(end);
     }
@@ -554,7 +631,7 @@ impl Turns {
         for prompt in self.prompts.extract_if(.., |prompt| {
             prompt.run.is_some_and(|run| run < first_run_id)
         }) {
-            outbound.reply(prompt.caller, Err(session_ended()));
+            prompt.finish(&mut self.answers, outbound, Err(session_ended()));
         }
     }
 
@@ -573,7 +650,9 @@ impl Turns {
             .position(|prompt| prompt.run.is_none() && prompt.group == message_id)
         {
             let end = failure.map_or(Ok(StopReason::Cancelled), |reason| Err(stop_failed(reason)));
-            self.prompts.remove(index).answer(outbound, &end);
+            self.prompts
+                .remove(index)
+                .answer(&mut self.answers, outbound, &end);
         }
     }
 
@@ -637,7 +716,7 @@ impl Turns {
     /// Answers the prompt stored under `group` with `error`.
     pub(crate) fn refuse(&mut self, group: MessageId, error: AcpError, outbound: &Outbound) {
         if let Some(index) = self.prompts.iter().position(|prompt| prompt.group == group) {
-            outbound.reply(self.prompts.remove(index).caller, Err(error));
+            self.prompts.remove(index).reply(outbound, Err(error));
         }
     }
 }
@@ -708,6 +787,29 @@ mod tests {
     const UNKNOWN_PLAN_CHOICE: &str = "ask";
     const RUN: u64 = 4;
     const STEER_REQUEST: i64 = 2;
+
+    #[test_case(false ; "reading_does_not_refresh_an_answer")]
+    #[test_case(true ; "a_new_outcome_refreshes_its_message")]
+    fn overflow_evicts_the_oldest_completed_answer(replaced: bool) {
+        let mut answers = Answers::default();
+        let groups: Vec<_> = (0..MAX_RECENT_ANSWERS)
+            .map(|_| MessageId::generate())
+            .collect();
+        for &group in &groups {
+            answers.insert(group, Ok(PromptResponse::new(StopReason::EndTurn)));
+        }
+        assert!(answers.get(groups[0]).is_some());
+        if replaced {
+            answers.insert(groups[0], Ok(PromptResponse::new(StopReason::Cancelled)));
+        }
+        let newest = MessageId::generate();
+        answers.insert(newest, Ok(PromptResponse::new(StopReason::EndTurn)));
+
+        let evicted = groups[usize::from(replaced)];
+        for group in groups.into_iter().chain([newest]) {
+            assert_eq!(answers.get(group).is_some(), group != evicted);
+        }
+    }
 
     fn prompt(id: &str, delivery: Delivery) -> Prompt {
         Prompt::new(

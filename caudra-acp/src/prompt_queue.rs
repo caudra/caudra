@@ -2,7 +2,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, SessionId};
+use agent_client_protocol_schema::v1::{
+    AgentResponse, ContentBlock, Error as AcpError, PromptResponse, SessionId, StopReason,
+};
 use caudra_agent::session::control::{
     ControlError, QueueAdmission, QueueAttachments, QueueLane, QueueListing, QueuePrompt,
     QueueRequest, QueuedMode, SessionCommand,
@@ -23,7 +25,7 @@ use crate::owner::{Owner, tell};
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
 use crate::translate::prompt_blocks;
-use crate::turn::{Delivery, Prompt, PromptDirective, fresh_message};
+use crate::turn::{Delivery, Prompt, PromptDirective};
 
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
 pub(crate) const META_QUEUE: &str = "queue";
@@ -435,13 +437,27 @@ impl SessionState {
         blocks: &[ContentBlock],
     ) -> Result<(), AcpError> {
         {
-            let pending = locked(&self.pending);
+            let mut pending = locked(&self.pending);
+            if let Some(group) = directive.message {
+                if pending.turns.duplicate(group, &caller, &self.outbound) {
+                    return Ok(());
+                }
+                if self.owner.handle().holds_message(group) {
+                    // History remembers the message, not the original ACP outcome or usage.
+                    self.outbound.reply(
+                        caller,
+                        Ok(AgentResponse::PromptResponse(PromptResponse::new(
+                            StopReason::EndTurn,
+                        ))),
+                    );
+                    return Ok(());
+                }
+            }
             if pending.agent_gone {
                 return Err(session_ended());
             }
             pending.turns.admits(directive.delivery)?;
         }
-        fresh_message(self.owner.handle(), directive.message, None)?;
         let group = directive.message.unwrap_or_else(MessageId::generate);
         let submission = self.submission(blocks, Some(group))?;
         let delivery = directive.delivery;
