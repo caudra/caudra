@@ -88,7 +88,7 @@ impl From<ServeError> for MailHubError {
 }
 
 /// The server of `state_dir` while it runs and has published where.
-fn local_hub(state_dir: &StateDir) -> Result<Option<ServeRecord>, ServeError> {
+pub(crate) fn local_hub(state_dir: &StateDir) -> Result<Option<ServeRecord>, ServeError> {
     if try_serve_lock(state_dir)?.is_some() {
         return Ok(None);
     }

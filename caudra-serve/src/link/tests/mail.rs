@@ -301,7 +301,7 @@ pub(super) fn listed(session: &PeerSession, wanted: SessionId) -> PeerInfo {
     found.unwrap()
 }
 
-fn listing(session: &PeerSession, wanted: SessionId) -> Option<PeerInfo> {
+pub(super) fn listing(session: &PeerSession, wanted: SessionId) -> Option<PeerInfo> {
     block_on(session.list())
         .ok()?
         .into_iter()

@@ -1950,6 +1950,8 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
     assert!(kept.authorize(now_ms()).is_ok(), "{PIN_LOST}");
 }
 
+#[cfg(unix)]
+mod agents;
 mod connect;
 mod directory;
 mod headless;

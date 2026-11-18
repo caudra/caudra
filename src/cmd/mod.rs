@@ -1,5 +1,6 @@
 mod accounts;
 mod acp;
+mod agents;
 mod config;
 mod connect;
 mod decisions;
@@ -507,7 +508,9 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         Some(Command::Remote { .. }) if !features.enabled(Feature::Sandboxes) => {
             features.require(Feature::RemoteWorkcell)
         }
-        Some(Command::Message { .. }) => features.require(Feature::CrossSessionMessaging),
+        Some(Command::Message { .. } | Command::Agents { .. }) => {
+            features.require(Feature::CrossSessionMessaging)
+        }
         Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
             features.require(Feature::Serve)
         }
@@ -594,6 +597,7 @@ pub fn dispatch(
             decisions::run(action, &cli)?;
         }
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
+        Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

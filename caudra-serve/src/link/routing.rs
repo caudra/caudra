@@ -217,11 +217,33 @@ impl Linked {
                 }),
             };
         }
+        self.admitted(selection, selection.session.is_some())
+    }
+
+    /// The process that opens a persistent agent's conversation in `cwd`,
+    /// `new` when it was never opened: one that starts sessions it did not
+    /// announce, so never a TUI, and the only one the policy admits.
+    pub(super) fn agent_host(&self, cwd: &str, new: bool) -> Result<&Attached, RoutingRefusal> {
+        let selection = Selection {
+            cwd: Some(cwd.to_owned()),
+            new_session: new,
+            mutation: true,
+            ..Selection::default()
+        };
+        self.admitted(&selection, true)
+    }
+
+    /// The one serving process `selection` admits, where a TUI serves only
+    /// the sessions it announced and so never one `unannounced` asks for.
+    fn admitted(
+        &self,
+        selection: &Selection,
+        unannounced: bool,
+    ) -> Result<&Attached, RoutingRefusal> {
         let mut admitted = None;
         let mut candidates = Vec::new();
         for attached in self.serving() {
-            let reason = if selection.session.is_some() && attached.process_kind == ProcessKind::Tui
-            {
+            let reason = if unannounced && attached.process_kind == ProcessKind::Tui {
                 Some(SESSION_NOT_SERVED.to_owned())
             } else {
                 selection.reason(&attached.policy)

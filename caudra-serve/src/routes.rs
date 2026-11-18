@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
+use crate::agents;
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
@@ -148,6 +149,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(link::routes())
         .merge(connect::routes())
         .merge(mail_tokens::routes())
+        .merge(agents::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

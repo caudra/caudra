@@ -1,0 +1,500 @@
+//! Persistent agents through the hub: the owner's `/api/agents`, and the
+//! wake that opens an agent's conversation on the node it is pinned to when
+//! mail waits for it, delivering through the conversation's inbox.
+
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use caudra_agent::AgentMode;
+use caudra_agent::peers::hub::{MailStore, SqliteMailStore};
+use caudra_agent::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, handle_address};
+use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
+use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
+use caudra_storage::id::{AgentId, SessionRef};
+use caudra_storage::sessions::{OpenSession, PermissionMode};
+use futures_lite::future::{self, block_on};
+use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_case::test_case;
+
+use super::headless::{StopOnDrop, parts, run, state_dir};
+use super::mail::{Machine, REQUEST, TEXT, listing, routing_mail};
+use super::{HUB_LABEL, INSTANCES_FIELD, Rig, eventually};
+use crate::agents::{
+    AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent, RECLAIM_MISMATCH,
+    REVISION_CONFLICT, ReclaimAlias,
+};
+use crate::link::NodeParts;
+use crate::link::registry::node_id;
+use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
+use crate::link::{LinkStore, pair_hub};
+use crate::test_server::{Reply, private_dir};
+use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
+
+const ALIAS: &str = "deployer";
+const OTHER_ALIAS: &str = "reviewer";
+const SESSION_NAME: &str = "agent";
+const INITIALIZE: &str = "initialize";
+const AGENT_OPEN: &str = "_caudra/agent/open";
+const MAIL_CONTROLLER: &str = "mail:";
+const REASON_FIELD: &str = "reason";
+const CHANGED_MODEL: &str = "anthropic/claude-test";
+const NEVER_WOKEN: &str = "the hub never woke the agent";
+const NEVER_DELIVERED: &str = "the woken agent's inbox never got the mail";
+const NEVER_NOTED: &str = "the hub never noted why the agent did not wake";
+const NEVER_LINKED: &str = "the sender never reached the hub";
+const STILL_HELD: &str = "the hub still lists the stopped conversation";
+const BUILD_MODE: &str = "build";
+const AUTO_INBOUND: &str = "auto";
+const ASK_CEILING: &str = "ask";
+const ID_PLACEHOLDER: &str = "{id}";
+const RETIRE_SUFFIX: &str = "/retire";
+const RECLAIM_SUFFIX: &str = "/reclaim";
+const PROTOCOL_VERSION: u64 = 1;
+
+/// Stands in for a node's ACP host as the hub's agent host reaches it: each
+/// open registers the agent's conversation as a messaging session of the
+/// node, which it keeps until stopped, and is never prompted.
+struct AgentHost {
+    peers: PeerHost,
+    opened: Arc<Mutex<Opened>>,
+}
+
+#[derive(Default)]
+struct Opened {
+    /// The params of each open, and the controller of its connection.
+    opens: Vec<(Value, String)>,
+    sessions: Vec<PeerSession>,
+}
+
+impl AgentHost {
+    fn new(peers: PeerHost) -> Arc<Self> {
+        Arc::new(Self {
+            peers,
+            opened: Arc::default(),
+        })
+    }
+
+    fn opened(&self) -> MutexGuard<'_, Opened> {
+        self.opened.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn opens(&self) -> Vec<(Value, String)> {
+        self.opened().opens.clone()
+    }
+
+    /// The conversation the last open registered, once one did.
+    fn session(&self) -> PeerSession {
+        eventually(NEVER_WOKEN, || !self.opened().sessions.is_empty());
+        self.opened().sessions.last().unwrap().clone()
+    }
+
+    /// Ends every conversation, as a host restart does.
+    fn stop_conversations(&self) {
+        self.opened().sessions.clear();
+    }
+}
+
+impl HostSessions for AgentHost {
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        Some(Vec::new())
+    }
+
+    fn claim(&self, _: &Path) -> Option<HostClaim> {
+        Some(HostClaim::new(|_, _| IdleClose::Closed))
+    }
+}
+
+impl AcpConnector for AgentHost {
+    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize, _: Option<String>) -> Option<u64> {
+        None
+    }
+
+    fn connect_agent(
+        &self,
+        mut input: AcpInput,
+        mut output: AcpOutput,
+        _: usize,
+        controller: String,
+    ) -> Option<u64> {
+        let (peers, opened) = (self.peers.clone(), Arc::clone(&self.opened));
+        thread::spawn(move || {
+            future::block_on(async {
+                let mut line = String::new();
+                while input.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    let result = match request["method"].as_str() {
+                        Some(INITIALIZE) => {
+                            json!({ "protocolVersion": PROTOCOL_VERSION, "agentCapabilities": {} })
+                        }
+                        Some(AGENT_OPEN) => open(&peers, &opened, &request["params"], &controller),
+                        _ => continue,
+                    };
+                    let answer = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+                    if output
+                        .write_all(format!("{answer}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        });
+        Some(1)
+    }
+
+    fn shutdown(&self) -> Result<(), AcpStopError> {
+        Ok(())
+    }
+}
+
+/// Registers the conversation `params` names as the agent it runs as.
+fn open(peers: &PeerHost, opened: &Mutex<Opened>, params: &Value, controller: &str) -> Value {
+    let conversation: SessionRef = params["conversationId"].as_str().unwrap().parse().unwrap();
+    let agent: AgentId = params["agentId"].as_str().unwrap().parse().unwrap();
+    let descriptor = PeerDescriptor {
+        session_id: conversation.id(),
+        name: SESSION_NAME.to_owned(),
+        cwd: PathBuf::from(params["revision"]["cwd"].as_str().unwrap()),
+        mode: AgentMode::Build,
+        permission_mode: PermissionMode::Ask,
+        inbound: InboundPolicy::Auto,
+        blocked: false,
+        busy: false,
+    };
+    let peer = PeerAgent {
+        id: agent,
+        alias: params["alias"].as_str().map(str::to_owned),
+        inbound: None,
+    };
+    let session = peers
+        .register_agent(descriptor, &MessagingConfig::default(), None, &peer)
+        .unwrap();
+    session.claim_handle().unwrap();
+    let mut opened = opened.lock().unwrap_or_else(PoisonError::into_inner);
+    opened.opens.push((params.clone(), controller.to_owned()));
+    opened.sessions.push(session);
+    json!({
+        "sessionId": conversation.to_string(),
+        "generation": params["generation"],
+        "resumed": false,
+    })
+}
+
+/// A machine paired with the hub whose `caudra node` processes run
+/// [`AgentHost`]s, serving its peers directory.
+struct AgentMachine {
+    id: String,
+    state: TempDir,
+    peers_dir: TempDir,
+    peers: PeerHost,
+}
+
+impl AgentMachine {
+    fn paired(rig: &Rig) -> Self {
+        let state = private_dir();
+        let store = LinkStore::open(state.path()).unwrap();
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+        let peers_dir = private_dir();
+        let peers = PeerHost::unlinked_in(peers_dir.path().canonicalize().unwrap(), Arc::default())
+            .unwrap();
+        Self {
+            id: node_id(store.identity().public()),
+            state,
+            peers_dir,
+            peers,
+        }
+    }
+
+    fn cwd(&self) -> PathBuf {
+        self.peers_dir.path().canonicalize().unwrap()
+    }
+
+    /// Starts a `caudra node` process serving `host`, with this machine's messaging.
+    fn start(&self, host: &Arc<AgentHost>) -> StopOnDrop {
+        let parts = parts(
+            &state_dir(&self.state),
+            &self.cwd(),
+            LinkService::ALL.into(),
+            false,
+        );
+        let (stop, _, _) = run(
+            LinkStore::open(self.state.path()).unwrap(),
+            NodeParts {
+                acp: Arc::clone(host) as Arc<dyn AcpConnector>,
+                peer_host: Some(self.peers.clone()),
+                ..parts
+            },
+        );
+        stop
+    }
+
+    fn definition(&self) -> AgentDefinition {
+        AgentDefinition {
+            cwd: self.cwd().to_string_lossy().into_owned(),
+            model: None,
+            profile: None,
+            mode: BUILD_MODE.to_owned(),
+            inbound_policy: AUTO_INBOUND.to_owned(),
+            permission_ceiling: ASK_CEILING.to_owned(),
+            enabled: true,
+            wake: WakeLimits {
+                max_concurrent: NonZeroU32::MIN,
+                per_hour: NonZeroU32::MIN,
+            },
+            budget: None,
+        }
+    }
+
+    /// A persistent agent pinned to this machine, answering to `alias`.
+    fn agent(&self, rig: &Rig, alias: Option<&str>) -> AgentView {
+        let request = CreateAgent {
+            alias: alias.map(str::to_owned),
+            node: Some(self.id.clone()),
+            definition: self.definition(),
+        };
+        let reply = rig.send(
+            Method::POST,
+            AGENTS_PATH,
+            Some(serde_json::to_value(request).unwrap()),
+        );
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+}
+
+/// Sends `TEXT` to `alias` from a session on another linked machine.
+fn mail(sender: &Machine, alias: &str) {
+    let from = sender.register(None);
+    eventually(NEVER_LINKED, || block_on(from.list()).is_ok());
+    block_on(from.send_named(&handle_address(alias), TEXT, None, REQUEST)).unwrap();
+}
+
+/// Why the hub last could not offer the mail queued for `agent`, once it noted why.
+fn noted(rig: &Rig, agent: &AgentId, wanted: &str) {
+    eventually(NEVER_NOTED, || {
+        SqliteMailStore::open(&rig.hub.state_dir)
+            .ok()
+            .and_then(|mut store| store.queued(agent).ok())
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.problem.as_deref() == Some(wanted))
+            })
+    });
+}
+
+fn reason(reply: &Reply) -> String {
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    body[REASON_FIELD].as_str().unwrap().to_owned()
+}
+
+fn at(template: &str, agent: &str) -> String {
+    template.replace(ID_PLACEHOLDER, agent)
+}
+
+#[test]
+fn mail_wakes_an_agent_on_its_node_into_its_inbox() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    let agent = machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+
+    mail(&sender, ALIAS);
+
+    let woken = host.session();
+    eventually(NEVER_DELIVERED, || !woken.held().is_empty());
+    let (params, controller) = host.opens().pop().unwrap();
+    assert!(controller.starts_with(MAIL_CONTROLLER), "{controller}");
+    assert_eq!(params["agentId"], agent.agent.id.to_string());
+    assert_eq!(params["alias"], ALIAS);
+    let bound = AgentRegistry::open(&rig.hub.state_dir)
+        .unwrap()
+        .conversation(&agent.agent.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(params["conversationId"], bound.session.to_string());
+    assert_eq!(params["generation"], bound.generation);
+}
+
+#[test]
+fn a_conversation_woken_again_after_it_stopped_is_the_same_one() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    let watcher = sender.register(None);
+    mail(&sender, ALIAS);
+    let first = host.session();
+    eventually(NEVER_DELIVERED, || !first.held().is_empty());
+    let stopped = first.session_id();
+    drop(first);
+    host.stop_conversations();
+    eventually(STILL_HELD, || listing(&watcher, stopped).is_none());
+
+    mail(&sender, ALIAS);
+
+    eventually(NEVER_WOKEN, || host.opens().len() == 2);
+    eventually(NEVER_DELIVERED, || !host.session().held().is_empty());
+    let opens: Vec<Value> = host.opens().into_iter().map(|(params, _)| params).collect();
+    assert_eq!(opens[0]["conversationId"], opens[1]["conversationId"]);
+    assert_eq!(
+        [&opens[0]["generation"], &opens[1]["generation"]],
+        [&json!(1), &json!(2)]
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Unavailable {
+    Stopped,
+    Revoked,
+    Ambiguous,
+}
+
+#[test_case(Unavailable::Stopped, NODE_STOPPED; "stopped_node")]
+#[test_case(Unavailable::Revoked, NODE_REVOKED; "revoked_node")]
+#[test_case(Unavailable::Ambiguous, AMBIGUOUS_HOST; "ambiguous_node")]
+fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
+    unavailable: Unavailable,
+    expected: &str,
+) {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let agent = machine.agent(&rig, Some(ALIAS));
+    let _nodes: Vec<StopOnDrop> = match unavailable {
+        Unavailable::Stopped => Vec::new(),
+        Unavailable::Revoked => {
+            assert_eq!(rig.revoke(&machine.id), StatusCode::NO_CONTENT);
+            Vec::new()
+        }
+        Unavailable::Ambiguous => {
+            let nodes = vec![machine.start(&host), machine.start(&host)];
+            eventually(NEVER_WOKEN, || {
+                rig.node(&machine.id).is_some_and(|node| {
+                    node[INSTANCES_FIELD]
+                        .as_array()
+                        .is_some_and(|all| all.len() == 2)
+                })
+            });
+            nodes
+        }
+    };
+    let sender = Machine::linked(&rig);
+
+    mail(&sender, ALIAS);
+
+    noted(&rig, &agent.agent.id, expected);
+    assert!(host.opens().is_empty());
+}
+
+#[test]
+fn an_edit_naming_a_stale_revision_conflicts() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let agent = machine.agent(&rig, Some(ALIAS));
+    let path = at(AGENT_PATH, ALIAS);
+    let edit = |revision| {
+        let request = EditAgent {
+            revision,
+            definition: AgentDefinition {
+                model: Some(CHANGED_MODEL.to_owned()),
+                ..machine.definition()
+            },
+        };
+        rig.send(
+            Method::PATCH,
+            &path,
+            Some(serde_json::to_value(request).unwrap()),
+        )
+    };
+    let first = agent.revision.unwrap().revision;
+
+    let edited = edit(first);
+    let stale = edit(first);
+
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    let edited: AgentView = serde_json::from_str(&edited.body).unwrap();
+    assert_eq!(edited.revision.unwrap().revision, first + 1);
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(reason(&stale), REVISION_CONFLICT);
+}
+
+#[test]
+fn a_retired_alias_is_a_tombstone_until_reclaimed_naming_its_last_agent() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let old = machine.agent(&rig, Some(ALIAS));
+    let retired = rig.send(
+        Method::POST,
+        &format!("{}{RETIRE_SUFFIX}", at(AGENT_PATH, ALIAS)),
+        None,
+    );
+    assert_eq!(retired.status, StatusCode::OK, "{}", retired.body);
+    let new = machine.agent(&rig, None);
+    let reclaim = |old: AgentId| {
+        let request = ReclaimAlias {
+            alias: ALIAS.to_owned(),
+            old,
+        };
+        rig.send(
+            Method::POST,
+            &format!(
+                "{}{RECLAIM_SUFFIX}",
+                at(AGENT_PATH, &new.agent.id.to_string())
+            ),
+            Some(serde_json::to_value(request).unwrap()),
+        )
+    };
+    let taken = rig.send(
+        Method::POST,
+        AGENTS_PATH,
+        Some(
+            serde_json::to_value(CreateAgent {
+                alias: Some(ALIAS.to_owned()),
+                node: None,
+                definition: machine.definition(),
+            })
+            .unwrap(),
+        ),
+    );
+    let other = machine.agent(&rig, Some(OTHER_ALIAS));
+
+    let mismatched = reclaim(other.agent.id);
+    let reclaimed = reclaim(old.agent.id);
+
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+    assert_eq!(reason(&taken), ALIAS_RETIRED);
+    assert_eq!(
+        mismatched.status,
+        StatusCode::CONFLICT,
+        "{}",
+        mismatched.body
+    );
+    assert_eq!(reason(&mismatched), RECLAIM_MISMATCH);
+    assert_eq!(reclaimed.status, StatusCode::OK, "{}", reclaimed.body);
+    let reclaimed: AgentView = serde_json::from_str(&reclaimed.body).unwrap();
+    let binding = reclaimed.alias.unwrap();
+    assert_eq!(
+        (binding.agent, binding.requires_agent_id),
+        (new.agent.id, true)
+    );
+    let shown = rig.send(
+        Method::GET,
+        &at(AGENT_PATH, &old.agent.id.to_string()),
+        None,
+    );
+    let shown: AgentView = serde_json::from_str(&shown.body).unwrap();
+    assert_eq!(shown.alias, None);
+}

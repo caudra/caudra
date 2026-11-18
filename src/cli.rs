@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
@@ -27,7 +28,7 @@ use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
-use caudra_storage::id::MailTokenId;
+use caudra_storage::id::{AgentId, MailTokenId};
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
@@ -55,6 +56,7 @@ const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
 const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
 const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 const INVALID_TOKEN_ID: &str = "an ingress token id looks like mtk_01m74j70wseejvse8rx38arjz7";
+const INVALID_AGENT_ID: &str = "an agent id looks like agt_01m74j70wseejvse8rx38arjz7";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -830,6 +832,11 @@ pub enum Command {
         #[command(subcommand)]
         action: MessageAction,
     },
+    /// Create, edit, pause, resume, retire, and list the persistent agents of this machine's hub
+    Agents {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
 }
 
 impl Command {
@@ -939,6 +946,153 @@ pub enum MessageAction {
         #[command(subcommand)]
         action: TokenAction,
     },
+}
+
+#[derive(Subcommand)]
+pub enum AgentAction {
+    /// List the hub's persistent agents that are not retired
+    List {
+        /// One JSON object per agent
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one agent, its definition, and its conversation
+    Show(AgentTarget),
+    /// Create a persistent agent, which wakes on mail into a conversation of its own
+    Create {
+        /// The messaging name the agent answers to; without one it may reclaim a retired name later
+        #[arg(long, value_name = "NAME", value_parser = parse_bare_handle)]
+        alias: Option<String>,
+        /// The id of the node the agent runs on, as `caudra link nodes` prints it; the hub's own by default
+        #[arg(long, value_name = "NODE")]
+        node: Option<String>,
+        /// The absolute directory the agent works in, on its node
+        #[arg(long, value_name = "DIR")]
+        cwd: String,
+        #[command(flatten)]
+        definition: AgentDefinitionArgs,
+        /// Create the agent disabled, so it never wakes until enabled
+        #[arg(long)]
+        disabled: bool,
+        /// Print the agent as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change an agent's definition, refused when another change landed since it was read
+    #[command(group(
+        ArgGroup::new("agent_changes")
+            .required(true)
+            .multiple(true)
+            .args(["cwd", "model", "default_model", "profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "enable", "disable"])
+    ))]
+    Edit {
+        #[command(flatten)]
+        target: AgentTarget,
+        /// The definition revision the change replaces; the current one by default
+        #[arg(long, value_name = "N")]
+        revision: Option<u32>,
+        /// The absolute directory the agent works in, on its node
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        #[command(flatten)]
+        definition: AgentDefinitionArgs,
+        /// Run new conversations on the node's default model
+        #[arg(long, conflicts_with = "model")]
+        default_model: bool,
+        /// Open new conversations with the default system prompt profile
+        #[arg(long, conflicts_with = "profile")]
+        default_profile: bool,
+        /// Let the agent wake again
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Keep the agent from waking; its mail stays queued
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Stop waking the agent; mail to it queues until it is resumed
+    Pause(AgentTarget),
+    /// Wake the agent again for the mail queued while it was paused
+    Resume(AgentTarget),
+    /// Retire the agent for good, which turns its messaging name into a tombstone
+    Retire(AgentTarget),
+    /// Give a retired messaging name to another agent; senders must then name that agent's id
+    Reclaim {
+        /// The retired messaging name
+        #[arg(value_name = "NAME", value_parser = parse_bare_handle)]
+        alias: String,
+        /// The id of the retired agent that last answered to the name
+        #[arg(long, value_name = "AGENT_ID", value_parser = parse_agent_id)]
+        old: AgentId,
+        /// The agent that takes the name, by id
+        #[arg(long, value_name = "AGENT_ID", value_parser = parse_agent_id)]
+        new: AgentId,
+        /// Print the agent as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct AgentTarget {
+    /// The agent's id, or the messaging name it answers to
+    #[arg(value_name = "AGENT", value_parser = parse_agent_name)]
+    pub agent: String,
+    /// Print the agent as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct AgentDefinitionArgs {
+    /// The model spec new conversations run on; the node's default when unset
+    #[arg(long, value_name = "SPEC")]
+    pub model: Option<String>,
+    /// The system prompt profile new conversations open with
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
+    /// What the agent's conversation does with mail it receives
+    #[arg(long, value_name = "POLICY", value_enum)]
+    pub inbound: Option<InboundArg>,
+    /// The most permissive permission mode the agent's conversation may run in
+    #[arg(long, value_name = "MODE", value_enum)]
+    pub ceiling: Option<CeilingArg>,
+    /// Wakes of the agent that may run at once
+    #[arg(long, value_name = "N")]
+    pub max_concurrent: Option<NonZeroU32>,
+    /// Wakes of the agent an hour may start
+    #[arg(long, value_name = "N")]
+    pub per_hour: Option<NonZeroU32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum InboundArg {
+    Accept,
+    Auto,
+    Hold,
+    Refuse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CeilingArg {
+    Ask,
+    Auto,
+    Yolo,
+}
+
+fn parse_bare_handle(value: &str) -> Result<String, String> {
+    parse_handle(value.strip_prefix('@').unwrap_or(value))
+}
+
+fn parse_agent_id(value: &str) -> Result<AgentId, String> {
+    value.parse().map_err(|_| INVALID_AGENT_ID.to_owned())
+}
+
+/// An agent id, or a messaging name with or without its @.
+fn parse_agent_name(value: &str) -> Result<String, String> {
+    match value.parse::<AgentId>() {
+        Ok(id) => Ok(id.to_string()),
+        Err(_) => parse_bare_handle(value),
+    }
 }
 
 #[derive(Subcommand)]

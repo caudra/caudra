@@ -233,8 +233,14 @@ async fn serve_channel(
         let host = served.native_host();
         return serve_native(header, responder, host, control, policy, activity).await;
     }
-    let acp = kind == ChannelKind::Acp.as_str();
-    let opened = if acp || kind == ChannelKind::Http.as_str() {
+    let agent = kind == ChannelKind::Agent.as_str();
+    let acp = agent || kind == ChannelKind::Acp.as_str();
+    let paused = agent
+        && policy.as_ref().is_some_and(|(policy, _)| {
+            let snapshot = policy.subscribe().borrow().clone();
+            snapshot.paused || !snapshot.enabled
+        });
+    let opened = if !paused && (acp || kind == ChannelKind::Http.as_str()) {
         responder.accept().await
     } else {
         responder
@@ -254,7 +260,7 @@ async fn serve_channel(
         .map(|(activity, hub)| activity.client(&hub));
     let serving = async {
         if acp {
-            serve_acp(channel, served.node.as_ref(), header.controller).await;
+            serve_acp(channel, served.node.as_ref(), header.controller, agent).await;
         } else {
             serve_http(channel, Arc::clone(&served.node), hub).await;
         }
@@ -277,16 +283,25 @@ async fn serve_channel(
 }
 
 /// Bridges an ACP channel to the node's host through two pipes, as a
-/// browser socket is, until the host's side ends.
-async fn serve_acp(channel: Channel, node: &dyn Node, controller: String) {
+/// browser socket is, until the host's side ends. An `agent` channel is the
+/// hub's agent host, which a host that opens no agent never serves.
+async fn serve_acp(channel: Channel, node: &dyn Node, controller: String, agent: bool) {
     let (input, mut to_host) = piper::pipe(PIPE_CAPACITY);
     let (mut from_host, output) = piper::pipe(PIPE_CAPACITY);
-    node.connect_acp(AcpClient {
+    let client = AcpClient {
         input: Box::new(BufReader::new(input)),
         output: Box::new(output),
         max_line: SOCKET_LIMITS.max_frame_bytes,
         controller,
-    });
+    };
+    if agent {
+        if !node.connect_agent(client) {
+            tracing::debug!("refused the hub's agent host: this host opens no agent");
+            return;
+        }
+    } else {
+        node.connect_acp(client);
+    }
     let (from_hub, mut to_hub) = split(channel);
     let upstream = async {
         let _ = copy(from_hub, &mut to_host).await;

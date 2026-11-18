@@ -80,6 +80,12 @@ pub(crate) trait Node: Send + Sync {
     fn join_native(&self, _session: SessionId, _controller: String) -> Option<NativeJoin> {
         None
     }
+
+    /// Serves the hub's agent host, as [`AcpConnector::connect_agent`] does.
+    /// False from a node that opens no agent.
+    fn connect_agent(&self, _client: AcpClient) -> bool {
+        false
+    }
 }
 
 /// What the hub learned of a request before handing it to a node: who sent
@@ -298,6 +304,17 @@ impl Node for LocalNode {
 
     fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
         self.host.join_native(session, controller)
+    }
+
+    fn connect_agent(&self, client: AcpClient) -> bool {
+        self.host
+            .connect_agent(
+                client.input,
+                client.output,
+                client.max_line,
+                client.controller,
+            )
+            .is_some()
     }
 }
 

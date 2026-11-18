@@ -194,11 +194,12 @@ const TEST_HISTORY_DIRECTORY: &str = "history";
 static REGISTRATIONS: OnceLock<Mutex<HashMap<SessionId, Weak<SessionInner>>>> = OnceLock::new();
 static PROCESS_BYTES: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
 
-/// The persistent agent a session runs as, and the inbound policy its
-/// revision sets, if any.
+/// The persistent agent a session runs as, the alias its hub knows it by,
+/// and the inbound policy its revision sets, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAgent {
     pub id: AgentId,
+    pub alias: Option<String>,
     pub inbound: Option<StoredInboundPolicy>,
 }
 
@@ -1890,7 +1891,8 @@ impl PeerHost {
 
     /// [`Self::register_with_controls`] for a session that runs as the
     /// persistent `agent`, which the hub matches its wakes and queued mail to.
-    /// The inbound policy the agent's revision sets replaces the stored one.
+    /// The inbound policy the agent's revision sets replaces the stored one,
+    /// and the agent's alias the stored name.
     pub fn register_agent(
         &self,
         descriptor: PeerDescriptor,
@@ -1898,14 +1900,14 @@ impl PeerHost {
         controls: Option<StoredPeerControls>,
         agent: &PeerAgent,
     ) -> Result<PeerSession, String> {
-        let controls = match &agent.inbound {
-            Some(inbound) => Some(StoredPeerControls {
-                inbound: Some(inbound.clone()),
-                ..controls.unwrap_or_default()
-            }),
-            None => controls,
-        };
-        self.register_as(descriptor, messaging, controls, Some(agent.id))
+        let mut controls = controls.unwrap_or_default();
+        if let Some(inbound) = &agent.inbound {
+            controls.inbound = Some(inbound.clone());
+        }
+        if let Some(alias) = &agent.alias {
+            controls.handle = Some(alias.clone());
+        }
+        self.register_as(descriptor, messaging, Some(controls), Some(agent.id))
     }
 
     fn register_as(

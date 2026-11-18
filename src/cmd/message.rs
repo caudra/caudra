@@ -41,7 +41,7 @@ const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const ADMITTED: [&str; 2] = ["queued", "held"];
 const INDENT: &str = "  ";
 const RECIPIENT_PREFIX: &str = "  -> ";
-const SEPARATOR: &str = " · ";
+pub(in crate::cmd) const SEPARATOR: &str = " · ";
 const UNKNOWN_SESSION: &str = "unknown session";
 const UNKNOWN_TIME: &str = "-";
 const NO_MESSAGES: &str = "No recorded messages";
@@ -888,7 +888,7 @@ fn render_attempt(attempt: &WorkAttempt) -> String {
     text
 }
 
-fn local_time(ms: u64) -> String {
+pub(in crate::cmd) fn local_time(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
         .and_then(|ms| Timestamp::from_millisecond(ms).ok())

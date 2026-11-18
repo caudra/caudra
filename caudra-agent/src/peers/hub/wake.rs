@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use caudra_storage::agents::{ConversationBinding, Lifecycle, Revision};
+use caudra_storage::agents::{ConversationBinding, Lifecycle, Resolution, Revision};
 use caudra_storage::id::AgentId;
 
 use super::{
-    AgentPin, DRAIN_RETRY_DELAY, MailFuture, MailRouter, MailStore, Router, SenderNode, lock,
+    AgentPin, DRAIN_RETRY_DELAY, MailFuture, MailRouter, MailStore, MailTask, Router, SenderNode,
+    agent_pin, lock,
 };
 use crate::peers::Delivery;
 
@@ -63,6 +64,19 @@ struct Reservation {
     attempts: u32,
 }
 
+impl Wakes {
+    /// Drops `agent`'s reservation unless a wake of it runs now.
+    fn forget_backoff(&mut self, agent: &AgentId) {
+        if self
+            .reservations
+            .get(agent)
+            .is_some_and(|reservation| !reservation.running)
+        {
+            self.reservations.remove(agent);
+        }
+    }
+}
+
 impl<S: MailStore> MailRouter<S> {
     /// With no host, mail remains queued. Install before accepting mail.
     pub fn set_wake_host(
@@ -74,6 +88,26 @@ impl<S: MailStore> MailRouter<S> {
         state.wakes.host = Some(host);
         state.wakes.admission = admission;
     }
+
+    /// Offers the mail queued for `agent` under `alias` again, waking the
+    /// agent when nothing holds it, as once its owner resumed it, without
+    /// waiting out an earlier wake's backoff. `None` when `alias` does not
+    /// reach `agent` or a drain runs already.
+    pub fn wake(&self, alias: &str, agent: &AgentId) -> Option<MailTask> {
+        let pin = {
+            let mut state = lock(&self.0.state);
+            let Ok(Resolution::Agent { agent, binding }) = state.store.resolve(alias, Some(agent))
+            else {
+                return None;
+            };
+            state.wakes.forget_backoff(&agent.id);
+            if !state.draining.insert(agent.id) {
+                return None;
+            }
+            agent_pin(agent, binding)
+        };
+        Some(Arc::clone(&self.0).drain(pin))
+    }
 }
 
 impl<S: MailStore> Router<S> {
@@ -84,6 +118,8 @@ impl<S: MailStore> Router<S> {
                 return false;
             };
             if state.holder(pin).is_some() {
+                // Held, so the last wake worked: the next starts without backoff.
+                state.wakes.forget_backoff(&pin.agent);
                 return false;
             }
             let now = (self.options.clock)();

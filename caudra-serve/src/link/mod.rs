@@ -22,6 +22,7 @@ mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
+mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -87,6 +88,7 @@ pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
 use mail::{HubRouter, mail_only};
+pub(crate) use mail_client::local_hub;
 pub use mail_client::{
     MAIL_OFF, MailHubError, MailLink, NO_SUCH_TOKEN, NOT_THE_HUB, change_mail_token,
     create_mail_token, mail_command, mail_tokens, revoke_mail_token,

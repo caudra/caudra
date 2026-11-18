@@ -2,6 +2,7 @@
 //! own beside the smol agent side.
 
 mod acp_socket;
+pub mod agents;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
@@ -689,6 +690,7 @@ impl Server {
                 feed: status,
             };
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
+            links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
         }
         let mail = links.as_ref().ok().and_then(|links| {
             let router = links.mail_router()?;

@@ -56,7 +56,7 @@ const UNAVAILABLE: &str = "mail_unavailable";
 const NOT_FOUND: &str = "token_not_found";
 
 pub(crate) struct MailIngress {
-    state: StateDir,
+    pub(crate) state: StateDir,
     pub(crate) router: MailRouter<SqliteMailStore>,
     pub(crate) node: SenderNode,
 }
@@ -313,7 +313,7 @@ pub(crate) struct MailError {
 }
 
 impl MailError {
-    fn new(status: StatusCode, reason: &'static str) -> Self {
+    pub(crate) fn new(status: StatusCode, reason: &'static str) -> Self {
         Self {
             status,
             reason,

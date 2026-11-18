@@ -81,6 +81,7 @@ impl Receiver {
                 None,
                 &PeerAgent {
                     id: self.agent,
+                    alias: None,
                     inbound: None,
                 },
             )

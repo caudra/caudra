@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::Error as AcpError;
-use caudra_agent::peers::PeerAgent;
+use caudra_agent::peers::{PeerAgent, parse_handle};
 use caudra_storage::id::{AgentId, SessionRef};
 use caudra_storage::mail_journal::{MailJournal, SessionBind};
 use caudra_storage::sessions::{
@@ -28,6 +28,7 @@ pub(crate) const UNATTESTED_CONTROLLER: &str =
     "The agent host names its controller mail:<sender>, up to 256 bytes";
 pub(crate) const INVALID_AGENT_ID: &str = "agentId is not an agent ID";
 pub(crate) const INVALID_CONVERSATION_ID: &str = "conversationId is not a session ID";
+pub(crate) const INVALID_ALIAS: &str = "alias is not a messaging name";
 pub(crate) const NO_GENERATION: &str = "An agent opens under a fencing generation of 1 or more";
 pub(crate) const RELATIVE_AGENT_CWD: &str = "An agent's working directory must be absolute";
 pub(crate) const PLAN_MODE: &str = "An agent runs in build mode";
@@ -41,6 +42,9 @@ struct AgentOpenRequest {
     agent_id: String,
     conversation_id: String,
     generation: u64,
+    /// The hub's live alias for the agent, which its conversation answers to.
+    #[serde(default)]
+    alias: Option<String>,
     revision: AgentRevision,
 }
 
@@ -78,6 +82,7 @@ pub(crate) struct AgentOpened {
 pub(crate) struct AgentOpen {
     pub(crate) agent: AgentId,
     pub(crate) generation: u64,
+    pub(crate) alias: Option<String>,
     pub(crate) revision: AgentRevision,
 }
 
@@ -113,11 +118,16 @@ pub(crate) fn parse(
     if request.revision.mode == Some(StoredMode::Plan) {
         return Err(invalid_params(PLAN_MODE));
     }
+    let alias = request
+        .alias
+        .map(|alias| parse_handle(&alias).map_err(|_| invalid_params(INVALID_ALIAS)))
+        .transpose()?;
     Ok((
         session,
         AgentOpen {
             agent,
             generation: request.generation,
+            alias,
             revision: request.revision,
         },
     ))
@@ -127,6 +137,7 @@ impl AgentOpen {
     pub(crate) fn peer(&self) -> PeerAgent {
         PeerAgent {
             id: self.agent,
+            alias: self.alias.clone(),
             inbound: self.revision.inbound_policy.clone(),
         }
     }

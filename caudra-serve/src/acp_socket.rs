@@ -137,6 +137,20 @@ pub trait AcpConnector: HostSessions {
     fn join_native(&self, _session: SessionId, _controller: String) -> Option<NativeJoin> {
         None
     }
+
+    /// Serves the hub's agent host as [`Self::connect`] serves a client,
+    /// held by `controller`: the one client that may open a persistent
+    /// agent's conversation. `None` from a host that opens no agent, or once
+    /// it stopped.
+    fn connect_agent(
+        &self,
+        _input: AcpInput,
+        _output: AcpOutput,
+        _max_line: usize,
+        _controller: String,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 /// Serves one native channel, its frames in on the input and out on the

@@ -328,19 +328,21 @@ impl AgentRegistry {
         Ok(())
     }
 
-    /// Registers a persistent agent under `alias` with `definition` as
-    /// revision 1, all or nothing.
+    /// Registers a persistent agent with `definition` as revision 1, all or
+    /// nothing, under `alias` unless it takes one later, as by reclaiming.
     pub fn create(
         &mut self,
         agent: &NewAgent,
-        alias: &str,
+        alias: Option<&str>,
         definition: &AgentDefinition,
         now_ms: u64,
     ) -> Result<Revision, AgentError> {
         validate(definition)?;
         let transaction = self.immediate()?;
         register_on(&transaction, agent)?;
-        bind_on(&transaction, alias, &agent.id, now_ms)?;
+        if let Some(alias) = alias {
+            bind_on(&transaction, alias, &agent.id, now_ms)?;
+        }
         let revision = promote_on(&transaction, &agent.id, definition, now_ms)?;
         transaction.commit()?;
         Ok(revision)
@@ -1013,7 +1015,9 @@ mod tests {
 
     fn persistent(registry: &mut AgentRegistry, alias: &str) -> AgentId {
         let agent = new_agent();
-        registry.create(&agent, alias, &definition(), NOW).unwrap();
+        registry
+            .create(&agent, Some(alias), &definition(), NOW)
+            .unwrap();
         agent.id
     }
 
@@ -1249,14 +1253,16 @@ mod tests {
         let last = persistent(&mut registry, OTHER_ALIAS);
         let over = new_agent();
         assert!(matches!(
-            registry.create(&over, ALIAS, &definition(), NOW),
+            registry.create(&over, Some(ALIAS), &definition(), NOW),
             Err(AgentError::TooManyAgents { .. })
         ));
         assert!(registry.agent(&over.id).unwrap().is_none());
         registry
             .set_lifecycle(&last, Lifecycle::Retired, NOW)
             .unwrap();
-        registry.create(&over, ALIAS, &definition(), NOW).unwrap();
+        registry
+            .create(&over, Some(ALIAS), &definition(), NOW)
+            .unwrap();
     }
 
     #[test]
@@ -1292,7 +1298,7 @@ mod tests {
         change(&mut invalid);
         let agent = new_agent();
         assert!(matches!(
-            registry.create(&agent, ALIAS, &invalid, NOW),
+            registry.create(&agent, Some(ALIAS), &invalid, NOW),
             Err(AgentError::InvalidDefinition(refused)) if refused == reason
         ));
         assert!(registry.agent(&agent.id).unwrap().is_none());
@@ -1305,7 +1311,9 @@ mod tests {
             cwd: WINDOWS_CWD.into(),
             ..definition()
         };
-        registry.create(&new_agent(), ALIAS, &windows, NOW).unwrap();
+        registry
+            .create(&new_agent(), Some(ALIAS), &windows, NOW)
+            .unwrap();
     }
 
     #[test]

@@ -283,6 +283,27 @@ impl AcpConnector for SharedHost {
         Some(connection.into())
     }
 
+    fn connect_agent(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: String,
+    ) -> Option<u64> {
+        if self.stopping() {
+            return None;
+        }
+        let host = self.host();
+        let connection = host.as_ref()?.connect_agent_host(
+            input,
+            output,
+            max_line,
+            controller,
+            self.policy.clone(),
+        );
+        Some(connection.into())
+    }
+
     /// Joins the running `session` for a hub's native client, refused once the stop began,
     /// while the host does not serve the session, or while it runs above the link's cap.
     fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {

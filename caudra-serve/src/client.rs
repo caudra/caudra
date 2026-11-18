@@ -18,6 +18,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use rustix::process::geteuid;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 #[cfg(windows)]
 use tokio::net::TcpStream;
@@ -323,6 +324,23 @@ impl Client {
             timeout,
         )
         .map(drop)
+    }
+
+    /// Sends `body` as JSON with `method` to `path`, and reads the JSON reply.
+    pub(crate) fn json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<T, ServeError> {
+        let body = match body {
+            Some(body) => Body::from(serde_json::to_vec(body).map_err(failed(record))?),
+            None => Body::empty(),
+        };
+        let reply = self.send(record, method, path, body, MAX_MAIL_REPLY_BYTES, timeout)?;
+        parse(record, &reply)
     }
 
     fn post(

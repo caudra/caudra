@@ -40,6 +40,9 @@ pub enum ChannelKind {
     Http,
     Native,
     Mail,
+    /// An ACP client the hub opens as its agent host, which alone may open
+    /// a persistent agent's conversation.
+    Agent,
 }
 
 impl ChannelKind {
@@ -50,6 +53,7 @@ impl ChannelKind {
             Self::Http => "http",
             Self::Native => "native",
             Self::Mail => "mail",
+            Self::Agent => "agent",
         }
     }
 }
@@ -88,7 +92,7 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
-            "acp" | "http" | "mail" => Ok(()),
+            "acp" | "http" | "mail" | "agent" => Ok(()),
             "native"
                 if self.native_version.is_some()
                     && self.native_version == negotiated.native_version =>

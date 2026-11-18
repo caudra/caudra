@@ -844,10 +844,20 @@ impl<S: MailStore> Drop for MailConnection<S> {
 }
 
 impl<S: MailStore> MailRouter<S> {
+    fn refresh(&self) -> Vec<MailTask> {
+        self.0.refresh()
+    }
+
+    fn drains(&self, pins: Vec<AgentPin>) -> Option<MailTask> {
+        self.0.drains(pins)
+    }
+}
+
+impl<S: MailStore> Router<S> {
     /// Reads the roster of every instance in this process, outside the lock,
     /// since a host dropped meanwhile unlinks itself.
-    fn refresh(&self) -> Vec<MailTask> {
-        let router = &self.0;
+    fn refresh(self: &Arc<Self>) -> Vec<MailTask> {
+        let router = self;
         let sources: Vec<(u64, RosterSource)> = lock(&router.state)
             .endpoints
             .iter()
@@ -868,10 +878,10 @@ impl<S: MailStore> MailRouter<S> {
         self.drains(drains).into_iter().collect()
     }
 
-    fn drains(&self, pins: Vec<AgentPin>) -> Option<MailTask> {
+    fn drains(self: &Arc<Self>, pins: Vec<AgentPin>) -> Option<MailTask> {
         join(
             pins.into_iter()
-                .map(|pin| Arc::clone(&self.0).drain(pin))
+                .map(|pin| Arc::clone(self).drain(pin))
                 .collect(),
         )
     }
@@ -1045,6 +1055,11 @@ impl<S: MailStore> Router<S> {
                         (self.options.drain_retry)().await;
                         if !lock(&self.state).draining.insert(pin.agent) {
                             return;
+                        }
+                        // A woken agent's conversation may run in this process,
+                        // whose roster the hub reads rather than hears.
+                        if let Some(others) = join(self.refresh()) {
+                            smol::spawn(others).detach();
                         }
                         retry_wake = self.request_wake(&pin).await;
                     }
@@ -1746,15 +1761,7 @@ impl<S: MailStore> RouterState<S> {
             .resolve(alias, agent)
             .map_err(QueueRefusal::Store)?
         {
-            Resolution::Agent { agent, binding } => AgentPin {
-                agent: agent.id,
-                alias: binding.alias,
-                node: agent.node,
-                origin_hub: agent.origin_hub,
-                generated: agent.generated,
-                created_ms: agent.created_ms,
-                seen_ms: agent.seen_ms,
-            },
+            Resolution::Agent { agent, binding } => agent_pin(agent, binding),
             Resolution::Retired { .. } => return Err(QueueRefusal::Policy(ALIAS_RETIRED)),
             Resolution::RequiresAgentId => return Err(QueueRefusal::Policy(ALIAS_AGENT_REQUIRED)),
             Resolution::Unknown => return Ok(None),
@@ -1781,6 +1788,18 @@ impl<S: MailStore> RouterState<S> {
         };
         let row = self.store.enqueue(&mail).map_err(QueueRefusal::Store)?;
         Ok(Some((pin, row)))
+    }
+}
+
+fn agent_pin(agent: Agent, binding: AliasBinding) -> AgentPin {
+    AgentPin {
+        agent: agent.id,
+        alias: binding.alias,
+        node: agent.node,
+        origin_hub: agent.origin_hub,
+        generated: agent.generated,
+        created_ms: agent.created_ms,
+        seen_ms: agent.seen_ms,
     }
 }
 

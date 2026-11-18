@@ -352,7 +352,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
 }
 
 /// Stops a node when the test that started it ends.
-struct StopOnDrop(CancellationToken);
+pub(super) struct StopOnDrop(CancellationToken);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -490,7 +490,7 @@ pub(super) fn parts(
 
 /// Starts a node from `parts` as `caudra node` does, and answers what stops
 /// it, what it printed, and what its stop came to.
-fn run(
+pub(super) fn run(
     store: LinkStore,
     parts: NodeParts,
 ) -> (StopOnDrop, String, Receiver<Result<(), NodeError>>) {
