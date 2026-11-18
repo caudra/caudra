@@ -3,17 +3,27 @@ import { parsePushRoute } from "@/push/route"
 
 declare const self: ServiceWorkerGlobalScope
 
+// Session ids cannot contain a slash, so this never replaces a session alert.
+const QUIET_TAG = "/quiet"
+
 self.addEventListener("install", (event) => event.waitUntil(self.skipWaiting()))
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()))
 
 const windows = () => self.clients.matchAll({ type: "window", includeUncontrolled: true })
 
+async function acknowledgeQuietly() {
+  // userVisibleOnly requires a notification even when we suppress the alert.
+  await self.registration.showNotification("Caudra", { tag: QUIET_TAG, silent: true })
+  for (const notification of await self.registration.getNotifications({ tag: QUIET_TAG })) notification.close()
+}
+
 self.addEventListener("push", (event) => {
   event.waitUntil((async () => {
-    const alert = event.data?.json()
-    if (typeof alert?.url !== "string" || typeof alert.title !== "string" || typeof alert.body !== "string") return
+    let alert
+    try { alert = event.data?.json() } catch { return acknowledgeQuietly() }
+    if (typeof alert?.url !== "string" || typeof alert.title !== "string" || typeof alert.body !== "string") return acknowledgeQuietly()
     const route = parsePushRoute(alert.url)
-    if (!route || route.session !== alert.id || (await windows()).some((tab) => tab.focused)) return
+    if (!route || route.session !== alert.id || (await windows()).some((tab) => tab.focused)) return acknowledgeQuietly()
     await self.registration.showNotification(alert.title, { body: alert.body, tag: alert.id, data: alert.url })
   })())
 })

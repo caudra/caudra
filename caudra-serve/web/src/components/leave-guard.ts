@@ -29,7 +29,12 @@ export function useLeaveGuard() {
       event.preventDefault()
       event.returnValue = ""
     }
+    const flush = () => store.getState().untitled.flush()
     window.addEventListener("beforeunload", ask)
-    return () => window.removeEventListener("beforeunload", ask)
+    window.addEventListener("pagehide", flush)
+    return () => {
+      window.removeEventListener("beforeunload", ask)
+      window.removeEventListener("pagehide", flush)
+    }
   }, [store])
 }

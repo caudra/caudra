@@ -35,7 +35,6 @@ type Options = {
   node?: NodeId
   instance?: string
   fetch?: (path: string, init?: RequestInit) => Promise<Response>
-  origin?: string
   /** The sessions the hub's own node says made `commits`, for a worktree a
    * terminal on the hub's machine serves: it names only the sessions it has
    * open, and the hub reads the same store. */
@@ -182,9 +181,9 @@ export function workbenchClient(id: string, options: Options) {
     stashApply: (entry: StashEntry) => command("stash/apply", entry),
     stashPop: (entry: StashEntry) => command("stash/pop", entry),
     stashDrop: (entry: StashEntry) => command("stash/drop", entry),
-    async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, include_ignored = false) {
+    async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, origin: string, include_ignored = false) {
       const { ticket } = ticketSchema.parse(await (await post(`${kind}/ticket`)).json())
-      const url = new URL(path(`${kind}/connect`, { include_ignored }), options.origin ?? globalThis.location.origin)
+      const url = new URL(path(`${kind}/connect`, { include_ignored }), origin)
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
       const socket = new WebSocket(url, [PROTOCOL, `caudra.ticket.${ticket}`])
       socket.addEventListener("message", event => {

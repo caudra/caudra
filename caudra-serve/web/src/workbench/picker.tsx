@@ -96,7 +96,7 @@ function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree:
           flush()
           setPhase(event.truncated ? "Result limit reached. Narrow your search." : event.cancelled ? "Search cancelled" : "Search complete")
         } else if (event.type === "error") { setError(event.error); setPhase("Search failed") }
-      }).then(next => {
+      }, window.location.origin).then(next => {
         connection = next
         socket.current = next
         if (disposed) { next.close(); return }

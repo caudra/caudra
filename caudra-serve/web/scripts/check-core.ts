@@ -8,6 +8,21 @@ const browserPackage = /^(?:(?:react-dom|lucide-react|radix-ui|sonner)(?:\/|$)|@
 // Expo supplies structuredClone; runtime/polyfills.ts supplies the array-by-copy methods
 // and crypto's random methods, not the rest of Web Crypto.
 const missingProperties = new Set(["Intl.Segmenter", "Crypto.subtle"])
+const phoneGlobals = new Set([
+  // Hermes language builtins, not every value declared by lib.es2023.
+  "Array", "ArrayBuffer", "BigInt", "Boolean", "DataView", "Date", "Error", "EvalError", "Float32Array", "Float64Array",
+  "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "JSON", "Map", "Math", "NaN", "Number",
+  "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Set", "String", "Symbol",
+  "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap",
+  "WeakSet", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "globalThis", "isFinite", "isNaN",
+  "parseFloat", "parseInt", "undefined",
+  // RN and Expo's native runtime, including expo/src/winter/runtime.native.ts.
+  "AbortController", "AbortSignal", "Blob", "FileReader", "FormData", "Headers", "Request", "Response", "TextDecoder",
+  "TextDecoderStream", "TextEncoder", "URL", "URLSearchParams", "WebSocket", "atob", "btoa", "clearInterval",
+  "clearTimeout", "console", "fetch", "navigator", "performance", "setInterval", "setTimeout", "structuredClone",
+  // caudra-mobile/src/runtime/polyfills.ts and its streams import. The web can be checked without the app checkout.
+  "crypto", "ReadableStream", "TransformStream", "WritableStream",
+])
 
 // Pre-existing runtime cycles: the machine's mutually recursive transition helpers,
 // and store slices that read back through the store barrel. Untangling these changes
@@ -72,8 +87,11 @@ function cycles(graph: Map<string, Set<string>>): string[][] {
   return result
 }
 
-for (const { program, files, platform } of corePrograms()) {
+export function checkCore(program: ts.Program, files: ts.SourceFile[], platform: string) {
   const checker = program.getTypeChecker()
+  const lib = program.getSourceFiles().find(file => program.isSourceFileDefaultLibrary(file))!
+  const unavailable = new Map(checker.getSymbolsInScope(lib, ts.SymbolFlags.Value)
+    .filter(symbol => !phoneGlobals.has(symbol.name)).map(symbol => [symbol.name, symbol]))
   const graph = new Map(files.map((file) => [file.fileName, new Set<string>()]))
   const errors: string[] = []
   for (const file of program.getSourceFiles()) {
@@ -91,6 +109,14 @@ for (const { program, files, platform } of corePrograms()) {
         if (browserPackage.test(name.text)) report(`browser-only import ${name.text}`)
         const target = checker.getSymbolAtLocation(name)?.declarations?.[0]?.getSourceFile().fileName
         if (target && graph.has(target) && !erased(node)) graph.get(file.fileName)!.add(target)
+      }
+      if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && unavailable.has(node.text) && !ts.isPartOfTypeNode(node)) {
+        const parent = node.parent
+        const symbol = ts.isShorthandPropertyAssignment(parent) ? checker.getShorthandAssignmentValueSymbol(parent)
+          : ts.isBindingElement(parent) && !parent.propertyName && ts.isObjectBindingPattern(parent.parent)
+            ? checker.getTypeAtLocation(parent.parent).getProperty(node.text)
+            : checker.getSymbolAtLocation(node)
+        if (symbol === unavailable.get(node.text)) report(`${node.text} is unavailable on Hermes`)
       }
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
         const key = ts.isPropertyAccessExpression(node) ? node.name.text
@@ -113,5 +139,9 @@ for (const { program, files, platform } of corePrograms()) {
   }
   if (errors.length) throw new Error(`${platform}:\n${errors.join("\n")}`)
   checkDiagnostics(ts.getPreEmitDiagnostics(program))
+}
+
+if (import.meta.main) for (const { program, files, platform } of corePrograms()) {
+  checkCore(program, files, platform)
   console.log(`${platform}: checked ${files.length} shared files without the DOM.`)
 }

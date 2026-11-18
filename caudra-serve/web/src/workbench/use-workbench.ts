@@ -214,7 +214,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
           if (event.type === "changes") sync(event)
           if (event.type === "git") setStatus(event.status)
           if (event.type === "error") setWatch(event.error)
-        }, includeIgnored)
+        }, window.location.origin, includeIgnored)
         if (disposed) { next.close(); return }
         socket = next
         next.addEventListener("close", reconnect)

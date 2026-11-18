@@ -63,7 +63,6 @@ export function untitledDrafts(storage: TokenStorage, kept: Set<string>): Untitl
     if (refused.size !== before) notify()
   }
   if (dropped.size > 0) write()
-  globalThis.addEventListener?.("pagehide", () => timer !== null && write())
   return {
     text: (nonce) => texts.get(nonce) ?? "",
     set: (nonce, text) => {

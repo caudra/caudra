@@ -80,16 +80,27 @@ test("Settings and device sign-out both remove the subscription", async ({ page 
   expect(await page.evaluate(async () => (await navigator.serviceWorker.ready).pushManager.getSubscription())).toBeNull()
 })
 
-async function deliver(worker: Worker) {
-  return worker.evaluate(async (alert) => {
-    const event = new PushEvent("push", { data: JSON.stringify(alert) })
+async function deliver(worker: Worker, data = JSON.stringify(ALERT)) {
+  return worker.evaluate(async (data) => {
+    const event = new PushEvent("push", { data })
+    const { registration } = self as unknown as ServiceWorkerGlobalScope
+    const show = registration.showNotification
+    const shown: NotificationOptions[] = []
+    registration.showNotification = async (title, options) => {
+      await show.call(registration, title, options)
+      shown.push(options ?? {})
+    }
     let done: Promise<unknown> | undefined
     Object.defineProperty(event, "waitUntil", { value: (task: Promise<unknown>) => { done = task } })
-    self.dispatchEvent(event)
-    await done
-    const scope = self as unknown as ServiceWorkerGlobalScope
-    return (await scope.registration.getNotifications()).map(({ title, body, data }) => ({ title, body, data }))
-  }, ALERT)
+    try {
+      self.dispatchEvent(event)
+      await done
+      const visible = (await registration.getNotifications()).map(({ title, body, data }) => ({ title, body, data }))
+      return { shown, visible }
+    } finally {
+      registration.showNotification = show
+    }
+  }, data)
 }
 
 test("the updated worker suppresses focused alerts and routes a click with no tab open", async ({}, info) => {
@@ -128,9 +139,14 @@ test("the updated worker suppresses focused alerts and routes a click with no ta
     const worker = await next
     expect(worker.url()).toBe(`${origin}/sw.js`)
     await page.bringToFront()
-    expect(await deliver(worker)).toEqual([])
+    const quiet = [expect.objectContaining({ silent: true, tag: "/quiet" })]
+    expect(await deliver(worker)).toEqual({ shown: quiet, visible: [] })
     await page.close()
-    expect(await deliver(worker)).toEqual([{ title: ALERT.title, body: ALERT.body, data: ALERT.url }])
+    const alert = [{ title: ALERT.title, body: ALERT.body, data: ALERT.url }]
+    expect((await deliver(worker)).visible).toEqual(alert)
+    for (const invalid of ["{", "null", JSON.stringify({ ...ALERT, id: "other" })]) {
+      expect(await deliver(worker, invalid)).toEqual({ shown: quiet, visible: alert })
+    }
     const opened = await worker.evaluate(async () => {
       const scope = self as unknown as ServiceWorkerGlobalScope
       const [notification] = await scope.registration.getNotifications()
