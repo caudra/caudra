@@ -25,7 +25,6 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use caudra_terminal_host::status::PaneState;
 use http::{Method, StatusCode};
-use serde_json::Value;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::net::{TcpListener, UnixStream};
@@ -41,6 +40,7 @@ use super::{
     accepted, dialer_holding, link_hub, told_status,
 };
 use crate::Access;
+use crate::acp_socket::NODE_FIELD;
 use crate::link::api::local::own_uid;
 use crate::link::channels::{HostedSessions, Served, open_native, serve_control};
 use crate::link::dial::{self, Hub, LinkStore};
@@ -48,7 +48,7 @@ use crate::link::headless::{LinkedProcess, NodeParts};
 use crate::link::moves::{Holding, Moves, Releases};
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, hello};
-use crate::node::NODES_PREFIX;
+use crate::node::{NODES_PREFIX, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
 use crate::routes::UNKNOWN_NODE;
 use crate::take_over::Releaser;
@@ -61,12 +61,16 @@ const SHORT_DEADLINE: Duration = Duration::from_millis(200);
 const CONTROLLER: &str = "controller";
 const SESSION_FIELD: &str = "session";
 const HELD_BY_FIELD: &str = "held_by";
+const HOLDER_FIELD: &str = "holder";
 const TUI_KIND: &str = "tui";
+const TERMINAL_HOLDER: &str = "terminal";
 const NEVER_ASKED: &str = "the holder never heard the Move";
 const NEVER_ANNOUNCED: &str = "the hub never heard the holder's session";
 const NEVER_ANSWERED: &str = "the Move never ended";
 const PRIVATE_SHOWN: &str = "the status showed a private session";
 const CONTROL_LISTED: &str = "the hub listed a process linked for local control only as a node";
+const CONTROL_ROUTED: &str =
+    "the status routed the page to a process linked for local control only";
 const NON_OWNER_HEARD: &str = "a hub that does not share the state handed its Move on";
 
 /// A process sharing the hub's state, linked for local control over its
@@ -224,10 +228,18 @@ fn tui(
     LinkedProcess::tui(LinkStore::open(storage.persistent_path()).unwrap(), parts).unwrap()
 }
 
-fn shown_by_a_tui(rig: &Rig, session: SessionId) -> Value {
+/// Waits until the status tells `session`, which a TUI holds, as the
+/// server's own when the TUI is linked for local control only, which serves
+/// the page nothing, and as its own node's otherwise.
+fn shown_by_a_tui(rig: &Rig, session: SessionId, control_only: bool) {
     let status = told_status(rig, |status| status[SESSION_FIELD] == session.to_string());
-    assert_eq!(status[HELD_BY_FIELD][KIND_FIELD], TUI_KIND);
-    status
+    if control_only {
+        assert_eq!(status[NODE_FIELD], SELF_NODE, "{CONTROL_ROUTED}");
+        assert_eq!(status[HOLDER_FIELD], TERMINAL_HOLDER);
+        assert_eq!(status.get(HELD_BY_FIELD), None, "{CONTROL_ROUTED}");
+    } else {
+        assert_eq!(status[HELD_BY_FIELD][KIND_FIELD], TUI_KIND);
+    }
 }
 
 #[test_case(true, true; "linked_locally")]
@@ -250,8 +262,8 @@ fn a_tuis_sessions_reach_the_status_of_its_server_with_messaging_off(
 
     let process = tui(&storage, root.path(), &[session], auto_local, enabled);
 
-    shown_by_a_tui(&rig, session);
     let control_only = !(auto_local && enabled);
+    shown_by_a_tui(&rig, session, control_only);
     assert_eq!(rig.node(&id).is_none(), control_only, "{CONTROL_LISTED}");
     if control_only {
         let reply = rig.send(
@@ -277,7 +289,7 @@ fn a_tuis_sessions_reach_a_server_of_its_state_started_after_it() {
 
     let rig = Rig::around(TestServer::start_claimed_in(state, Access::default()));
 
-    shown_by_a_tui(&rig, session);
+    shown_by_a_tui(&rig, session, true);
     process.disconnect().unwrap();
 }
 

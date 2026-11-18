@@ -690,7 +690,9 @@ impl LinkHub {
     }
 
     /// What each session a node announced does, offline once the process
-    /// that holds it went.
+    /// that holds it went. A process linked for local control only serves
+    /// the server nothing, so its sessions are told as the server's own
+    /// node's, held by a terminal.
     pub(crate) fn statuses(&self) -> Vec<SessionStatus> {
         self.linked()
             .iter()
@@ -710,13 +712,18 @@ impl LinkHub {
                             announced.offline,
                         )
                     };
-                    match announced.activity.as_ref().filter(|_| !announced.offline) {
+                    let status = match announced.activity.as_ref().filter(|_| !announced.offline) {
                         Some(activity) => status.running(
                             activity.subagents.iter().map(pane_subagent).collect(),
                             activity.more,
                             activity.shells,
                         ),
                         None => status,
+                    };
+                    if node.controls_only(&announced.holder.instance) {
+                        status.in_local_terminal()
+                    } else {
+                        status
                     }
                 })
             })

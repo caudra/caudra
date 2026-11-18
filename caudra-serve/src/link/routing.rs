@@ -175,6 +175,13 @@ impl Linked {
             .filter(|attached| attached.carries == Carries::Channels)
     }
 
+    /// Whether `instance` is linked for local control only.
+    pub(super) fn controls_only(&self, instance: &Locator) -> bool {
+        self.instances
+            .iter()
+            .any(|attached| attached.instance == *instance && attached.carries == Carries::Control)
+    }
+
     /// The process that announced `session`, while its link carries channels.
     pub(super) fn holder(&self, session: SessionId) -> Option<&Attached> {
         let announced = self.sessions.get(&session).filter(|told| !told.offline)?;

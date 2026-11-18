@@ -379,6 +379,18 @@ impl SessionStatus {
         }
     }
 
+    /// The session as the server's own node tells it: held by a terminal of
+    /// the server's state whose link serves the server nothing, so the page
+    /// reaches the session, and offers to take it over, through the server.
+    pub(crate) fn in_local_terminal(self) -> Self {
+        Self {
+            node: SELF_NODE.to_owned(),
+            holder: Some(Holder::Terminal),
+            held_by: None,
+            ..self
+        }
+    }
+
     /// What a linked node told its session runs: `subagents`, as many
     /// `more` it does not list, and `shells`.
     pub(crate) fn running(self, subagents: Vec<PaneSubagent>, more: usize, shells: usize) -> Self {
