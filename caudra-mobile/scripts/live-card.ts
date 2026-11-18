@@ -15,6 +15,22 @@ export interface LiveCard {
   chip: string | null
 }
 
+export interface Bounds {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+/** The screen bounds of the first node showing exactly `text` in an `adb exec-out uiautomator dump /dev/tty`. */
+export function textBounds(dump: string, text: string): Bounds | null {
+  const node = dump.split("<node ").find((attributes) => attributes.includes(` text="${text}"`))
+  const match = node && /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node)
+  if (!match) return null
+  const [left, top, right, bottom] = match.slice(1).map(Number) as [number, number, number, number]
+  return { left, top, right, bottom }
+}
+
 /** The live card `app` posts, or null when it shows none. */
 export function liveCard(dump: string, app: string): LiveCard | null {
   const record = dump.split(RECORD).slice(1).find((block) => block.includes(`pkg=${app} `) && /tag=\S*:live:/.test(block))

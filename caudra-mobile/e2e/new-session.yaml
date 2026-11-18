@@ -1,6 +1,6 @@
 appId: ${APP_ID}
 ---
-- back
+# The runner opens the session list first.
 - extendedWaitUntil:
     visible:
       id: sessions

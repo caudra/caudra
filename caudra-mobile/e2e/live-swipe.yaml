@@ -1,15 +1,8 @@
 appId: ${APP_ID}
 ---
-# Swipes the card away in the notification shade while the app's process is dead.
+# Opens the notification shade on the card while the app's process is dead. The runner swipes it away with adb,
+# because Maestro's swipe from the card's text is too short for the shade to dismiss it.
 - runFlow:
     file: notification-shade.yaml
     env:
       SHADE_TEXT: "Now: Fix the bug"
-- swipe:
-    from:
-      text: "Now: Fix the bug"
-    direction: RIGHT
-- extendedWaitUntil:
-    notVisible: "Now: Fix the bug"
-    timeout: 10000
-- pressKey: Back

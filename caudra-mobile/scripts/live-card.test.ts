@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { liveCard } from "./live-card"
+import { liveCard, textBounds } from "./live-card"
 
 const APP = "ai.caudra.app.debug"
 const TAG = "server-1:live:self:0190abcd"
@@ -37,6 +37,16 @@ test.each(["0x2", "ONGOING_EVENT|SILENT"])("an ordinary ongoing card is not prom
 
 test.each(["0x0", "0"])("a card without flags is not ongoing (%s)", (flags) => {
   expect(liveCard(record(APP, TAG, flags, PROGRESS), APP)?.ongoing).toBe(false)
+})
+
+const SHADE = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="Now: Fix the bug and more" bounds="[0,0][10,10]" /><node index="1" text="Now: Fix the bug" resource-id="android:id/text" bounds="[179,917][453,960]" /></hierarchy>`
+
+test("finds the bounds of the node showing exactly the text", () => {
+  expect(textBounds(SHADE, "Now: Fix the bug")).toEqual({ left: 179, top: 917, right: 453, bottom: 960 })
+})
+
+test("finds no bounds for text the screen does not show", () => {
+  expect(textBounds(SHADE, "Now: Run the tests")).toBeNull()
 })
 
 test("finds no card from another app or among alerts", () => {

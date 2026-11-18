@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
 import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
-import { liveCard, type LiveCard } from "./live-card"
+import { liveCard, textBounds, type LiveCard } from "./live-card"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -23,7 +23,13 @@ const LINK_PROMPT = "Summarize the fixture file"
 const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
 const LIVE_WAIT_MS = 60_000
 const POLL_MS = 500
+const AM_KILL_WAIT_MS = 5_000
 const DISMISSED = "refused a live push: DISMISSED"
+/** The card's text while its first todo runs, which live-swipe.yaml opens the shade on. */
+const SWIPED_TEXT = "Now: Fix the bug"
+/** Where the swipe ends, as a share of the screen's width, and how long it takes: a slow, full swipe the shade reads as a dismissal. */
+const SWIPE_END = 0.95
+const SWIPE_MS = 300
 const ONGOING_CHECK = "the card is ongoing"
 const PROMOTION_CHECK = PROMOTED === "1" ? "the card is promoted" : PROMOTED === "0" ? "the card is not promoted" : "promotion (MOBILE_LIVE_PROMOTED is unset)"
 const CHIP_CHECK = "the chip shows the todo count"
@@ -198,8 +204,25 @@ async function release() {
 
 /** Kills the backgrounded app the way Android reclaims memory, never with force-stop, which would stop its push receiver too. */
 async function killApp() {
+  const pid = () => run(ADB, ["-s", SERIAL, "shell", "pidof", APP]).then((output) => output.trim(), () => null)
   await run(ADB, ["-s", SERIAL, "shell", "am", "kill", APP])
-  await until("the app's process to end", () => run(ADB, ["-s", SERIAL, "shell", "pidof", APP]).then(() => false, () => true))
+  if (await until("am kill to end the app", async () => (await pid()) === null, AM_KILL_WAIT_MS).catch(() => false)) return
+  // `am kill` spares a process Android does not count as cached, as after a card's dismissal starts it. The low-memory
+  // killer does not wait for that, and neither does a kill from the app's own user.
+  const running = await pid()
+  if (running) await run(ADB, ["-s", SERIAL, "shell", "run-as", APP, "kill", "-9", running])
+  await until("the app's process to end", async () => (await pid()) === null)
+}
+
+/** Swipes the card away across the open shade, as a person would, and closes the shade once it is gone. */
+async function swipeCard() {
+  const shown = textBounds(await run(ADB, ["-s", SERIAL, "exec-out", "uiautomator", "dump", "/dev/tty"]), SWIPED_TEXT)
+  if (!shown) throw new Error(`The shade does not show "${SWIPED_TEXT}"; artifacts: ${ROOT}`)
+  const width = Number(/(\d+)x\d+/.exec(await run(ADB, ["-s", SERIAL, "shell", "wm", "size"]))?.[1])
+  const y = String(Math.round((shown.top + shown.bottom) / 2))
+  await run(ADB, ["-s", SERIAL, "shell", "input", "swipe", String(shown.left), y, String(Math.round(width * SWIPE_END)), y, String(SWIPE_MS)])
+  await until("the swiped card to leave the shade", async () => !(await card()))
+  await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
 }
 
 /** Kills the app, lets the turn go on, and checks that the dismissed card stays gone after process death. */
@@ -231,6 +254,7 @@ async function liveFlows(maestroArgs: string[]) {
     await cardAt(1)
     await killApp()
     await flow("live-swipe")
+    await swipeCard()
     await staysDismissed("a swipe")
     passed(SWIPE_CHECK)
     await release()
@@ -306,6 +330,8 @@ try {
   try {
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
     await liveFlows(maestroArgs)
+    // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
+    await openApp("/")
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/new-session.yaml")], true)
     // Maestro cannot send a share, so another app's share comes from adb before the flow that answers it.
     await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
