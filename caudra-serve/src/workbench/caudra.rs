@@ -150,7 +150,7 @@ pub(super) fn resolve(state: &NodeState, root: &CaudraRoot) -> Result<PathBuf, A
         return Err(ApiError::new(StatusCode::FORBIDDEN, CONFIG_NEEDS_TERMINAL));
     }
     let worktree = match root.parent {
-        Some(parent) => state.projects.worktree(parent)?.1.root,
+        Some(parent) => state.projects.browsable(parent)?.0,
         None => PathBuf::new(),
     };
     state
@@ -168,7 +168,7 @@ fn unresolved(kind: Kind) -> &'static str {
     }
 }
 
-/// Caudra's directories for the project of the listed worktree `id`, in the
+/// Caudra's directories for the project of the listed worktree or folder `id`, in the
 /// order the page stacks them. Those a session would make are made now,
 /// owner-only, so the page can watch them before the first file lands. The
 /// config directory is left out where it is missing or not served.
@@ -183,14 +183,14 @@ pub(super) async fn mounts(
 }
 
 fn listed(state: &NodeState, worktree_id: &str) -> Result<MountsReply, ApiError> {
-    let (_, worktree) = state.projects.worktree(worktree_id)?;
+    let (root, _) = state.projects.browsable(worktree_id)?;
     let serves_config = state.serves(LinkService::Terminal);
     let dirs = state.projects.caudra_dirs();
     let mounts = Kind::ALL
         .into_iter()
         .filter(|kind| *kind != Kind::Config || serves_config)
         .filter_map(|kind| {
-            let (directory, base) = dirs.place(&state.state_dir, kind, &worktree.root)?;
+            let (directory, base) = dirs.place(&state.state_dir, kind, &root)?;
             let ready = match kind {
                 Kind::Config => Ok(directory.is_dir()),
                 _ => ensure_below(&base, &directory).map(|()| true),

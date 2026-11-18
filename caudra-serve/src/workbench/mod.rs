@@ -188,14 +188,14 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
 }
 
 /// The root of one of Caudra's directories by its id, else of the listed
-/// worktree `id`, else of the directory a terminal opened a file in by that
-/// id, while the node serves terminals. Blocks.
+/// worktree or project outside git `id`, else of the directory a terminal
+/// opened a file in by that id, while the node serves terminals. Blocks.
 fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
     if let Some(root) = caudra::parse(id) {
         return caudra::resolve(state, &root);
     }
-    match state.projects.worktree(id) {
-        Ok((_, worktree)) => Ok(worktree.root),
+    match state.projects.browsable(id) {
+        Ok((root, _)) => Ok(root),
         Err(error @ ProjectError::UnknownWorktree(_)) => match state.terminals.opened_root(id) {
             Some(_) if !state.serves(LinkService::Terminal) => {
                 Err(ApiError::new(StatusCode::FORBIDDEN, TERMINALS_OFF))
@@ -207,19 +207,21 @@ fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
     }
 }
 
-/// How much of worktree `id` a watch covers: the tree, but for a directory
-/// outside every checkout that a terminal opened a file in, which [`worktree_root`]
-/// finds after Caudra's directories and the listed worktrees. Blocks.
+/// How much of worktree `id` a watch covers: the tree, but for a listed
+/// project that holds the home folder, and for a directory outside every
+/// checkout that a terminal opened a file in, which [`worktree_root`] finds
+/// after Caudra's directories and the listed ones. Blocks.
 fn watch_reach(state: &NodeState, id: &str) -> Reach {
-    let opened = caudra::parse(id).is_none()
-        && matches!(
-            state.projects.worktree(id),
-            Err(ProjectError::UnknownWorktree(_))
-        );
-    opened
-        .then(|| state.terminals.opened_reach(id))
-        .flatten()
-        .unwrap_or_default()
+    if caudra::parse(id).is_some() {
+        return Reach::default();
+    }
+    match state.projects.browsable(id) {
+        Ok((_, reach)) => reach,
+        Err(ProjectError::UnknownWorktree(_)) => {
+            state.terminals.opened_reach(id).unwrap_or_default()
+        }
+        Err(_) => Reach::default(),
+    }
 }
 
 async fn run<T: Send + 'static>(

@@ -80,6 +80,7 @@ import { lockedText, unsentText } from "@/headless/composer"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { controlsOf, projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
+import { browsable } from "@/workbench/model"
 
 import "@/composer/composer.css"
 
@@ -170,7 +171,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const locked = lockedText(session.readiness)
   const trigger = dismissed || locked ? null : triggerAt(draft.text, cursor)
   const worktree = projectTree
-    ?.flatMap((project) => project.worktrees ?? [])
+    ?.flatMap(browsable)
     .filter((tree) => session.cwd === tree.root || session.cwd?.startsWith(`${tree.root}/`))
     .toSorted((a, b) => b.root.length - a.root.length)[0]
   const fileQuery = trigger?.kind === "mention" ? trigger.query : null

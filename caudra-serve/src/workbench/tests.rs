@@ -209,6 +209,17 @@ impl Fixture {
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
         git(root.path(), &["add", FILE]);
         git(root.path(), &["commit", "-m", INITIAL]);
+        Self::serving(root, config)
+    }
+
+    /// A project outside git holding the fixture file, browsed by its id.
+    fn outside_git() -> Self {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join(FILE), ORIGINAL).unwrap();
+        Self::serving(root, CodeIntelConfig::default())
+    }
+
+    fn serving(root: TempDir, config: CodeIntelConfig) -> Self {
         let (sender, receiver) = mpsc::channel();
         let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
             let projects = projects_of(state).with_code_intel(config);
@@ -224,7 +235,11 @@ impl Fixture {
         });
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         let project: Value = serde_json::from_str(&reply.body).unwrap();
-        let id = project["worktrees"][0]["id"].as_str().unwrap().to_owned();
+        let id = project["worktrees"][0]["id"]
+            .as_str()
+            .or(project["id"].as_str())
+            .unwrap()
+            .to_owned();
         Self {
             root,
             server,
@@ -2522,6 +2537,31 @@ fn watch_delivers_a_file_write_after_ready(_: ()) {
         }
         socket.close(None).await.unwrap();
     });
+}
+
+#[test_case((); "outside_git")]
+fn a_project_outside_git_browses_edits_and_watches_without_git(_: ()) {
+    let fixture = Fixture::outside_git();
+    assert_eq!(fixture.json("tree")["entries"][0]["path"], FILE);
+    assert_eq!(fixture.get(&format!("read?path={FILE}")).body, ORIGINAL);
+    let status = fixture.get("git/status");
+    assert_eq!(
+        status.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        status.body
+    );
+    let ticket = fixture.ticket("watch");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut socket = socket(&fixture, "watch", &ticket).await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        let saved = thread::scope(|scope| scope.spawn(|| fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}))).join().unwrap());
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        changes_until(&mut socket, FILE).await;
+        socket.close(None).await.unwrap();
+    });
+    assert_eq!(fixture.read_file(), CHANGED);
 }
 
 /// The `changes` frames a watch sends until one lists `path`. A watch never

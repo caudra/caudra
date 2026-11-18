@@ -7,11 +7,12 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "@/components/ui/input"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
-import { PLACE_SEPARATOR, worktreeName, type Project } from "@/projects/api"
-import { everyProject, nodeLabel, useApp, type AppState } from "@/store"
+import { PLACE_SEPARATOR, worktreeName } from "@/projects/api"
+import { everyProject, nodeLabel, useApp } from "@/store"
 import { CAUDRA_TITLES } from "./caudra-panel"
 import { WorkbenchError } from "./client"
 import { extensionFor } from "./language"
+import { browsable } from "./model"
 import { errorMessage } from "@/lib/error-message"
 import type { CaudraKind } from "./schema"
 import { caudraMountsOf, keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
@@ -22,17 +23,13 @@ export const REPLACE = "Replace"
 export const BINARY_TARGET = "That file is binary, so text cannot replace it. Pick another name."
 const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
 const WORKTREE_PLACE = "worktree"
-const NO_WORKTREES = "Add a git project first, then save the file in one of its worktrees."
+const NO_WORKTREES = "Add a project first, then save the file in it or one of its worktrees."
 const UNTITLED_STEM = "untitled"
 
 type Saving = { id: TabId; close?: boolean }
 type Place = typeof WORKTREE_PLACE | CaudraKind
 type Untitled = Extract<CenterTab, { kind: "untitled" }>
 
-/** Every listed project with worktrees, the server's own first. */
-function gitProjects(state: AppState): Project[] {
-  return everyProject(state).filter(project => (project.worktrees ?? []).length > 0)
-}
 
 function joined(...parts: string[]): string {
   return parts.map(part => part.replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/")
@@ -53,8 +50,8 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
   const setCaudraMounts = useApp(state => state.setCaudraMounts)
   const drafts = useApp(state => state.untitled)
   const shown = useApp(state => state.shownLanguage[saving.id])
-  const projects = useApp(useShallow(gitProjects))
-  const worktrees = projects.flatMap(project => project.worktrees ?? [])
+  const projects = useApp(useShallow(everyProject))
+  const worktrees = projects.flatMap(browsable)
   const machines = useApp(useShallow(state => Object.fromEntries(projects.map(project => {
     const node = nodeOf(project)
     return [node, node === SELF_NODE ? THIS_MACHINE : nodeLabel(state, node)]
@@ -161,7 +158,7 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
                   Worktree
                   <select aria-label="Worktree" className={SELECT} value={chosen ?? ""} onChange={event => { setChosen(event.target.value); setPlace(WORKTREE_PLACE); setFolder("") }}>
                     {projects.map(project => <optgroup key={`${nodeOf(project)}/${project.instance ?? ""}/${project.id}`} label={remote ? `${machines[nodeOf(project)]}${PLACE_SEPARATOR}${project.name}` : project.name}>
-                      {(project.worktrees ?? []).map(tree => <option key={keyOf(tree)} value={keyOf(tree)}>{worktreeName(tree)}</option>)}
+                      {browsable(project).map(tree => <option key={keyOf(tree)} value={keyOf(tree)}>{worktreeName(tree)}</option>)}
                     </optgroup>)}
                   </select>
                 </label>

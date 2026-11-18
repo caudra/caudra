@@ -71,6 +71,8 @@ export interface Worktree {
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
   instance?: string
+  /** A project outside git, which the workbench browses without source control. */
+  folder?: true
 }
 
 /** A directory sessions work in or a user added, a git repository once
