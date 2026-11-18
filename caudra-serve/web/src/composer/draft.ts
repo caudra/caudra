@@ -198,7 +198,9 @@ export function promptLabel(draft: Draft): string {
     .join("\n")
 }
 
-export async function imageAttachment(file: File): Promise<Attachment> {
+type AttachmentFile = File | (Pick<File, "name" | "type" | "size"> & { base64(): Promise<string> })
+
+export async function imageAttachment(file: AttachmentFile): Promise<Attachment> {
   const refusal = imageRefusal(file)
   if (refusal) throw new Error(refusal)
   const data = await fileBase64(file)
@@ -212,7 +214,8 @@ export async function imageAttachment(file: File): Promise<Attachment> {
   }
 }
 
-function fileBase64(file: File): Promise<string> {
+function fileBase64(file: AttachmentFile): Promise<string> {
+  if ("base64" in file) return file.base64()
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result).split(",")[1])
@@ -221,7 +224,7 @@ function fileBase64(file: File): Promise<string> {
   })
 }
 
-export async function readAttachment(file: File, pdf: boolean): Promise<Attachment> {
+export async function readAttachment(file: AttachmentFile, pdf: boolean): Promise<Attachment> {
   if (file.type !== "application/pdf") return imageAttachment(file)
   if (!pdf) throw new Error(NEWER_SERVER)
   if (file.size > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE)

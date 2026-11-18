@@ -36,10 +36,12 @@ export default (): ExpoConfig => {
         monochromeImage: "./assets/android-icon-monochrome.png",
       },
       permissions: ["android.permission.POST_NOTIFICATIONS"],
+      blockedPermissions: ["android.permission.READ_EXTERNAL_STORAGE"],
       predictiveBackGestureEnabled: true,
     },
     plugins: [
       "expo-router",
+      ["expo-image-picker", { microphonePermission: false, cameraPermission: "Allow Caudra to take a photo to attach to your message." }],
       ["expo-secure-store", { configureAndroidBackup: false }],
       "./plugins/with-push-backup",
       "./plugins/with-android-signing",

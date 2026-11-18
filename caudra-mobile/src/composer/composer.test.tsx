@@ -1,17 +1,29 @@
-import { expect, jest, test } from "@jest/globals"
+import { afterEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
+import { getDocumentAsync } from "expo-document-picker"
+import { launchCameraAsync, launchImageLibraryAsync, requestCameraPermissionsAsync } from "expo-image-picker"
 
+import { PDF_FEATURE } from "@/acp/composer"
 import { emptySession } from "@/chat/reducer"
 import type { ChatSession, Readiness } from "@/chat/types"
+import { ATTACHMENTS_TOO_LARGE, MAX_ATTACHMENTS, type Attachment } from "@/composer/draft"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL } from "@/composer/send-keys"
+import { featureNotice } from "@/connection/compatibility"
 import { StoreContext, type AppState } from "@/store"
 import { Composer, LOCKED_TEXT } from "~/composer/composer"
+import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 
 const SESSION = "s1"
 const PROMPT = "Explain the failing test"
 const RUNNING = { promptId: null }
 const LOCKED: Readiness[] = ["held", "closed"]
+const URI = "file:///cache/diagram.png"
+
+jest.mock("expo-image-picker", () => ({ launchImageLibraryAsync: jest.fn(), requestCameraPermissionsAsync: jest.fn(), launchCameraAsync: jest.fn() }))
+jest.mock("expo-document-picker", () => ({ getDocumentAsync: jest.fn() }))
+jest.mock("expo-file-system", () => ({ File: class { size = 1; base64 = async () => "YQ==" } }))
+afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks() })
 
 function session(readiness: Readiness, turn: ChatSession["turn"] = null): ChatSession {
   return { ...emptySession(SESSION, null), readiness, turn }
@@ -67,4 +79,92 @@ test("Send hands the typed prompt to the store", async () => {
   await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
   await fireEvent.press(screen.getByTestId("send"))
   expect(submitDraft).toHaveBeenCalledWith(SESSION, expect.objectContaining({ text: PROMPT }), SEND_DELIVERY.next)
+})
+
+test("tapping a slash command completes the token under the cursor and keeps the rest", async () => {
+  const store = quietStore()
+  store.setState({ commands: { [SESSION]: [{ name: "compact", description: "Compact context" }] } })
+  await renderComposer(session("ready"), store)
+  const prompt = screen.getByTestId("prompt")
+  await fireEvent.changeText(prompt, "/co later")
+  await fireEvent(prompt, "selectionChange", { nativeEvent: { selection: { start: 3, end: 3 } } })
+  await fireEvent.press(screen.getByRole("button", { name: "/compact" }))
+  expect(store.getState().drafts[SESSION].text).toBe("/compact  later")
+  expect(screen.queryByRole("button", { name: "/compact" })).toBeNull()
+})
+
+test("a mention can link a file under this cwd or insert a matching session", async () => {
+  const store = quietStore()
+  const tree = { root: "/repo", id: "tree", branch: null, main: true, sessions: [] }
+  store.setState({
+    projectTree: [{ root: tree.root, id: "project", name: "repo", sessions: [], worktrees: [tree] }],
+    listed: [{ id: "other", title: "Fix docs", name: "other", cwd: tree.root }],
+    findFiles: async () => ["app/docs.md", "elsewhere/docs.md"]
+  })
+  await renderComposer({ ...session("ready"), cwd: "/repo/app" }, store)
+  const prompt = screen.getByTestId("prompt")
+  await fireEvent.changeText(prompt, "Read @doc")
+  const file = await screen.findByRole("button", { name: "docs.md" })
+  expect(screen.queryByText("elsewhere/docs.md")).toBeNull()
+  await fireEvent.press(file)
+  expect(store.getState().drafts[SESSION]).toMatchObject({ text: "Read ", attachments: [{ block: { type: "resource_link", uri: "file:///repo/app/docs.md" } }] })
+  await fireEvent.changeText(prompt, "Read @doc")
+  await fireEvent.press(screen.getByRole("button", { name: "Fix docs" }))
+  expect(store.getState().drafts[SESSION].text).toBe("Read @session:other ")
+})
+
+test("picking a photo attaches it without requesting camera access, and the strip removes it", async () => {
+  const store = quietStore()
+  jest.mocked(launchImageLibraryAsync).mockResolvedValue({ canceled: false, assets: [{ uri: URI, width: 1, height: 1, fileName: "diagram.png", mimeType: "image/png" }] })
+  await renderComposer(session("ready"), store)
+  await fireEvent.press(screen.getByRole("button", { name: "Photos" }))
+  const remove = await screen.findByRole("button", { name: "Remove diagram.png" })
+  expect(store.getState().drafts[SESSION].attachments).toMatchObject([{ kind: "image", mimeType: "image/png", data: "YQ==" }])
+  expect(requestCameraPermissionsAsync).not.toHaveBeenCalled()
+  expect(screen.getByTestId("send")).toBeEnabled()
+  await fireEvent.press(remove)
+  expect(screen.queryByRole("button", { name: "Remove diagram.png" })).toBeNull()
+  expect(screen.getByTestId("send")).toBeDisabled()
+})
+
+test("canceling the document picker or denying camera permission leaves the draft alone", async () => {
+  const store = quietStore()
+  const error = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
+  jest.mocked(getDocumentAsync).mockResolvedValue({ canceled: true, assets: null })
+  jest.mocked(requestCameraPermissionsAsync).mockResolvedValue({ granted: false, status: "denied", expires: "never", canAskAgain: false } as Awaited<ReturnType<typeof requestCameraPermissionsAsync>>)
+  await renderComposer(session("ready"), store)
+  await fireEvent.press(screen.getByRole("button", { name: "File" }))
+  expect(error).not.toHaveBeenCalled()
+  expect(requestCameraPermissionsAsync).not.toHaveBeenCalled()
+  await fireEvent.press(screen.getByRole("button", { name: "Camera" }))
+  expect(error).toHaveBeenCalledWith(expect.stringContaining("camera access"))
+  expect(launchCameraAsync).not.toHaveBeenCalled()
+  expect(store.getState().drafts[SESSION]).toBeUndefined()
+})
+
+test("a picked file cannot exceed the shared draft's attachment count", async () => {
+  const store = quietStore()
+  const attachments = Array.from({ length: MAX_ATTACHMENTS }, (_, index): Attachment => ({ id: String(index), name: String(index), kind: "text", text: "a", size: 1 }))
+  store.getState().setDraft(SESSION, { text: PROMPT, attachments })
+  const error = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
+  jest.mocked(getDocumentAsync).mockResolvedValue({ canceled: false, assets: [{ uri: URI, name: "diagram.png", mimeType: "image/png", lastModified: 0 }] })
+  await renderComposer(session("ready"), store)
+  await fireEvent.press(screen.getByRole("button", { name: "File" }))
+  expect(error).toHaveBeenCalledWith(ATTACHMENTS_TOO_LARGE)
+  expect(store.getState().drafts[SESSION]).toEqual({ text: PROMPT, attachments })
+})
+
+test.each([true, false])("PDF selection follows the session's advertised PDF support (%s)", async (supported) => {
+  const store = quietStore()
+  if (supported) store.setState({ serverFeatures: [PDF_FEATURE] })
+  const error = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
+  jest.mocked(getDocumentAsync).mockResolvedValue({ canceled: false, assets: [{ uri: "file:///cache/plan.pdf", name: "plan.pdf", mimeType: "application/pdf", lastModified: 0 }] })
+  await renderComposer(session("ready"), store)
+  await fireEvent.press(screen.getByRole("button", { name: "File" }))
+  if (supported) {
+    expect(store.getState().drafts[SESSION].attachments).toMatchObject([{ kind: "resource", block: { type: "resource", resource: { mimeType: "application/pdf", blob: "YQ==" } } }])
+  } else {
+    expect(error).toHaveBeenCalledWith(featureNotice([], PDF_FEATURE, "PDF attachments")!)
+    expect(store.getState().drafts[SESSION]).toBeUndefined()
+  }
 })

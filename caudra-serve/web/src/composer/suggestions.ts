@@ -1,6 +1,7 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 
+import { draftRefusal, fileMention, type Draft } from "@/composer/draft"
 import { Refused, type Send } from "@/lib/api"
 import type { ListedSession } from "@/sessions/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -84,6 +85,20 @@ export function complete(text: string, trigger: Trigger, insert: string): { text
     text: text.slice(0, trigger.start) + replacement + text.slice(trigger.end),
     cursor: trigger.start + replacement.length,
   }
+}
+
+/** A file choice links the worktree file rather than pasting its path as plain text. */
+export function completeDraft(draft: Draft, trigger: Trigger, item: Suggestion, cwd: string | null) {
+  if (trigger.kind === "mention" && item.detail === "File" && cwd) {
+    const link = fileMention(cwd, item.id)
+    if (!link) return { error: "Choose a file inside this session's worktree." } as const
+    const next = { text: draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end), attachments: [...draft.attachments, link] }
+    const error = draftRefusal(next)
+    if (error) return { error } as const
+    return { draft: next, cursor: trigger.start } as const
+  }
+  const { text, cursor } = complete(draft.text, trigger, item.insert)
+  return { draft: { ...draft, text }, cursor } as const
 }
 
 export function commandSuggestions(commands: AvailableCommand[], query: string): Suggestion[] {

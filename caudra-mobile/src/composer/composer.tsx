@@ -1,11 +1,19 @@
-import { Pressable, Text, TextInput, View } from "react-native"
+import type { AvailableCommand } from "@agentclientprotocol/sdk"
+import { useContext, useState } from "react"
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native"
 
+import { PDF_FEATURE } from "@/acp/composer"
 import type { ChatSession, Readiness } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
+import { completeDraft, type Suggestion } from "@/composer/suggestions"
+import { featureNotice } from "@/connection/compatibility"
 import { unsentText } from "@/headless/composer"
-import { controlsOf, useApp } from "@/store"
+import { useSuggestions } from "@/headless/use-suggestions"
+import type { ListedSession } from "@/sessions/api"
+import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
+import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { nativeNotifier } from "~/servers/notifier"
 
 const PROMPT_PLACEHOLDER = "Ask Caudra"
@@ -13,6 +21,8 @@ const DEFER_PLACEHOLDER = "Add a follow-up. Next waits for this run, Guide joins
 const STOP_LABEL = "Stop"
 const MAX_INPUT_LINES_CLASS = "max-h-40"
 const NO_QUEUE_LANE = "held"
+const NO_COMMANDS: AvailableCommand[] = []
+const NO_SESSIONS: ListedSession[] = []
 /** Why the composer takes no text, by what keeps the session: the phone can neither take it over nor reopen it. */
 export const LOCKED_TEXT: Partial<Record<Readiness, string>> = {
   held: "Open in another process. Close it there to continue here.",
@@ -56,6 +66,10 @@ function Waiting({ sessionId }: { sessionId: string }) {
  * Send waits for it, Guide joins it before its next model request, and Stop
  * ends it. */
 export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
+  const store = useContext(StoreContext)!
+  const [cursor, setCursor] = useState<number | null>(null)
+  const [selection, setSelection] = useState<{ start: number; end: number }>()
+  const [reading, setReading] = useState(false)
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
@@ -63,7 +77,37 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const running = session.turn !== null
   const defers = useApp((state) => promptDefers(running, controlsOf(state, session.id).queue))
   const locked = LOCKED_TEXT[session.readiness] ?? null
-  const sendable = ready && hasPrompt(draft)
+  const sendable = ready && !reading && hasPrompt(draft)
+  const commands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
+  const listed = useApp((state) => state.listed ?? NO_SESSIONS)
+  const pdfNotice = useApp((state) => featureNotice(sessionFeatures(state, session.id), PDF_FEATURE, "PDF attachments"))
+  const { trigger, suggestions, filesError } = useSuggestions(session, draft.text, locked ? null : cursor, commands, listed)
+
+  function choose(item: Suggestion) {
+    if (!trigger) return
+    const next = completeDraft(draft, trigger, item, session.cwd)
+    if (!next.draft) return nativeNotifier.error(next.error)
+    setDraft(session.id, next.draft)
+    setCursor(null)
+    setSelection({ start: next.cursor, end: next.cursor })
+  }
+
+  async function attach(source: PickSource) {
+    setReading(true)
+    try {
+      const attachment = await pickAttachment(source, pdfNotice)
+      if (!attachment) return
+      const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
+      const next = { ...current, attachments: [...current.attachments, attachment] }
+      const refusal = draftRefusal(next)
+      if (refusal) nativeNotifier.error(refusal)
+      else setDraft(session.id, next)
+    } catch (error) {
+      nativeNotifier.error(error instanceof Error ? error.message : "Could not read the file.")
+    } finally {
+      setReading(false)
+    }
+  }
 
   function send(action: SendAction) {
     const refusal = draftRefusal(draft)
@@ -74,18 +118,47 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   return (
     <View testID="composer" className="gap-2 border-t border-border bg-background px-3 py-2">
       <Waiting sessionId={session.id} />
+      {draft.attachments.length > 0 && (
+        <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
+          {draft.attachments.map((item) => (
+            <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Remove ${item.name}`} disabled={locked !== null}
+              onPress={() => setDraft(session.id, { ...draft, attachments: draft.attachments.filter((other) => other.id !== item.id) })}
+              className="mr-2 min-h-11 max-w-64 justify-center rounded-md bg-muted px-3">
+              <Text numberOfLines={1} className="text-sm text-foreground">{item.name} ×</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+      {trigger && (
+        <SuggestionList items={suggestions()} choose={choose} empty={filesError ?? (trigger.kind === "command" ? "No matching commands." : "No matching files or sessions.")} />
+      )}
       <TextInput
+        selection={selection}
         placeholderTextColorClassName="accent-muted-foreground"
         testID="prompt"
         accessibilityLabel="Message"
         multiline
         editable={locked === null}
         value={draft.text}
-        onChangeText={(text) => setDraft(session.id, { ...draft, text })}
+        onChangeText={(text) => {
+          setSelection(undefined)
+          setDraft(session.id, { ...draft, text })
+          setCursor(text.length)
+        }}
+        onSelectionChange={({ nativeEvent: { selection } }) => {
+          setSelection(undefined)
+          setCursor(selection.start === selection.end ? selection.end : null)
+        }}
+        onBlur={() => setCursor(null)}
         placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
       />
-      <View className="flex-row items-center justify-end gap-2">
+      <View className="flex-row flex-wrap items-center justify-end gap-2">
+        {locked === null && PICK_SOURCES.map((source) => (
+          <Pressable key={source} accessibilityRole="button" accessibilityLabel={source} disabled={reading} onPress={() => void attach(source)} className="min-h-11 justify-center px-2">
+            <Text className="text-sm text-foreground">{source}</Text>
+          </Pressable>
+        ))}
         {running && locked === null && <ComposerButton testID="stop" label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} tone="outline" />}
         {defers && locked === null && (
           <ComposerButton testID="guide" label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!sendable} tone="outline" />
@@ -100,5 +173,20 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         />
       </View>
     </View>
+  )
+}
+
+function SuggestionList({ items, empty, choose }: { items: Suggestion[]; empty: string; choose: (item: Suggestion) => void }) {
+  return (
+    <ScrollView keyboardShouldPersistTaps="handled" className="max-h-32 grow-0 rounded-md border border-border bg-background">
+      {items.length === 0 && <Text className="px-3 py-2 text-sm text-muted-foreground">{empty}</Text>}
+      {items.map((item) => (
+        <Pressable key={`${item.detail}:${item.id}`} accessibilityRole="button" accessibilityLabel={item.label} accessibilityHint={item.detail}
+          onPress={() => choose(item)} className="min-h-11 justify-center px-3 py-1">
+          <Text numberOfLines={1} className="text-sm text-foreground">{item.label}</Text>
+          <Text numberOfLines={1} className="text-xs text-muted-foreground">{item.detail}</Text>
+        </Pressable>
+      ))}
+    </ScrollView>
   )
 }
