@@ -56,6 +56,14 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Undoes schema 57.
+#[cfg(test)]
+macro_rules! sessions_listing_downgrade {
+    () => {
+        "DROP INDEX sessions_listing;"
+    };
+}
+
 /// Schema 56 changes data, not the table layout.
 #[cfg(test)]
 macro_rules! prefixed_ids_downgrade {
@@ -89,12 +97,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 56 to 52, for the tests here and in the modules below that
+/// Undoes schemas 57 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            sessions_listing_downgrade!(),
             prefixed_ids_downgrade!(),
             board_downgrade!(),
             commit_origins_downgrade!(),
@@ -160,7 +169,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = prefixed_ids::VERSION;
+const SCHEMA_VERSION: i64 = 57;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1129,7 +1138,26 @@ const MIGRATIONS: &[Migration] = &[
         to: prefixed_ids::VERSION,
         sql: "",
     },
+    Migration {
+        from: prefixed_ids::VERSION,
+        to: 57,
+        sql: SESSIONS_LISTING_INDEX,
+    },
 ];
+
+/// Every column a list of sessions reads, so listing them scans this index
+/// instead of the rows with their large columns.
+const SESSIONS_LISTING_INDEX: &str = r#"
+CREATE INDEX sessions_listing ON sessions(
+    workspace_source, updated_at DESC, id DESC, cwd, title, model, pin_order,
+    archived_at, write_version
+);
+"#;
+const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order, archived_at, workspace_source \
+     FROM sessions ORDER BY updated_at DESC, id DESC";
+const LOCAL_SESSION_LOCATIONS_QUERY: &str = "SELECT id, title, cwd, updated_at, write_version FROM sessions \
+     WHERE workspace_source IN ('', ?1) AND (?2 IS NULL OR cwd = ?2) \
+     ORDER BY updated_at DESC, id DESC";
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
 /// and what each user turn spent and how long it took, keyed by the id of
@@ -1430,7 +1458,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -4258,10 +4286,7 @@ impl SessionDatabase {
     /// archived, or saved past another, and stays as a save keeps the order or
     /// anything else is written. Stable within a process only.
     pub fn listing_fingerprint(&self) -> Result<u64, SessionError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, title, cwd, model, pin_order, archived_at, workspace_source \
-             FROM sessions ORDER BY updated_at DESC, id DESC",
-        )?;
+        let mut statement = self.connection.prepare(LISTING_FINGERPRINT_QUERY)?;
         let columns = statement.column_count();
         let mut rows = statement.query([])?;
         let mut hasher = DefaultHasher::new();
@@ -5286,11 +5311,7 @@ fn local_session_locations_on(
     cwd: Option<&str>,
 ) -> Result<Vec<SessionLocation>, SessionError> {
     let local = StoredWorkspaceBinding::local_from_cwd("");
-    let mut statement = connection.prepare(
-        "SELECT id, title, cwd, updated_at, write_version FROM sessions \
-         WHERE workspace_source IN ('', ?1) AND (?2 IS NULL OR cwd = ?2) \
-         ORDER BY updated_at DESC, id DESC",
-    )?;
+    let mut statement = connection.prepare(LOCAL_SESSION_LOCATIONS_QUERY)?;
     let mut rows = statement.query(params![local.trust_anchor().as_str(), cwd])?;
     let mut locations = Vec::new();
     while let Some(row) = rows.next()? {
@@ -8535,11 +8556,16 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const BOARD_DOWNGRADE: &str = board_downgrade!();
+    const BOARD_DOWNGRADE: &str = concat!(sessions_listing_downgrade!(), board_downgrade!());
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
-    const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(board_downgrade!(), commit_origins_downgrade!());
+    const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        sessions_listing_downgrade!(),
+        board_downgrade!(),
+        commit_origins_downgrade!()
+    );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        sessions_listing_downgrade!(),
         board_downgrade!(),
         commit_origins_downgrade!(),
         tool_call_record_downgrade!()
@@ -16388,6 +16414,55 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn sessions_listing_migration_adds_the_index() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(sessions_listing_downgrade!())
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", prefixed_ids::VERSION)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test_case(LISTING_FINGERPRINT_QUERY ; "fingerprint")]
+    #[test_case(LOCAL_SESSION_LOCATIONS_QUERY ; "locations")]
+    fn a_session_listing_reads_only_the_listing_index(query: &str) {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let mut statement = database
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        let unbound = vec![SqlValue::Null; statement.parameter_count()];
+        let plan: Vec<String> = statement
+            .query_map(params_from_iter(unbound), |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("COVERING INDEX sessions_listing")),
+            "{plan:?}"
+        );
+    }
+
     fn turn_request(cost_usd: Option<f64>) -> TurnTotals {
         TurnTotals {
             input_tokens: 10,
@@ -17399,6 +17474,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(SESSIONS_LISTING_INDEX, "")
                     .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")
@@ -17524,6 +17600,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(SESSIONS_LISTING_INDEX, "")
                     .replace(crate::board::TABLES, "")
                     .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")

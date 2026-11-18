@@ -8,6 +8,7 @@
 //! started in it. A removed project leaves the listing, its sessions
 //! archived, until it is used again.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 #[cfg(unix)]
@@ -40,7 +41,7 @@ use caudra_storage::paths::home;
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
 };
-use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey, StateStore};
+use caudra_storage::state::{SCOPE_GLOBAL, StateKey, StateStore};
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use caudra_terminal_host::bounded_process::{ProcessGroups, run_detached};
@@ -1046,6 +1047,8 @@ pub struct Projects {
     checkouts: OnceLock<Option<Mutex<DirWatch>>>,
     /// The code host of each checkout the last listing held.
     code_hosts: Mutex<HashMap<PathBuf, ReadCodeHost>>,
+    /// The connection the listings keep to each state database they read.
+    databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
     caudra_dirs: CaudraDirs,
@@ -1201,6 +1204,7 @@ impl Projects {
             changes,
             checkouts: OnceLock::new(),
             code_hosts: Mutex::default(),
+            databases: Mutex::default(),
             roots: None,
             caudra_dirs: CaudraDirs::resolve(),
             #[cfg(test)]
@@ -1367,9 +1371,10 @@ impl Projects {
     /// those the host shows, and those a removal recorded as leaving.
     pub(crate) fn listing(&self) -> Result<Vec<Project>, ProjectError> {
         let visibility = self.host.session_visibility();
-        if let Err(error) =
-            recorded::reconcile_removed_where(&self.storage, |id| visibility.contains(id))
-        {
+        let reconciled = self.read(&self.storage, |database| {
+            recorded::reconcile_removed_where(database, &self.storage, |id| visibility.contains(id))
+        });
+        if let Err(error) = reconciled {
             tracing::warn!(%error, "could not move sessions out of removed worktrees");
         }
         self.list()
@@ -1379,18 +1384,28 @@ impl Projects {
     /// session the server has open works in it, or one of its saved
     /// sessions is unarchived or saved after the removal.
     pub(crate) fn list(&self) -> Result<Vec<Project>, ProjectError> {
-        let added: Vec<PathBuf> =
-            state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
-        let removed: Vec<RemovedProject> =
-            state::get(&self.storage, SCOPE_GLOBAL, REMOVED_PROJECTS)?.unwrap_or_default();
+        let (added, removed): (Vec<PathBuf>, Vec<RemovedProject>) = self.read(
+            &self.storage.for_class(StateClass::Persistent),
+            |database| {
+                Ok((
+                    database
+                        .state_get(SCOPE_GLOBAL, ADDED_PROJECTS.name)?
+                        .unwrap_or_default(),
+                    database
+                        .state_get(SCOPE_GLOBAL, REMOVED_PROJECTS.name)?
+                        .unwrap_or_default(),
+                ))
+            },
+        )?;
         let open = self.host.open_sessions().unwrap_or_default();
-        let database = SessionDatabase::open_state(&self.storage)?;
-        let sessions = database.local_session_locations()?;
-        let archived = if removed.is_empty() {
-            HashMap::new()
-        } else {
-            database.arrangements()?
-        };
+        let (sessions, archived) = self.read(&self.storage, |database| {
+            let archived = if removed.is_empty() {
+                HashMap::new()
+            } else {
+                database.arrangements()?
+            };
+            Ok((database.local_session_locations()?, archived))
+        })?;
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
         for (root, repository) in added.iter().filter_map(|root| locate(root)) {
@@ -1475,6 +1490,29 @@ impl Projects {
         {
             self.changes.projects();
         }
+    }
+
+    /// `read` through the connection the listings keep to the database of
+    /// `dir`, opened once rather than for every listing, and opened afresh
+    /// after a read through it failed.
+    fn read<T>(
+        &self,
+        dir: &StateDir,
+        read: impl FnOnce(&SessionDatabase) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let mut databases = self
+            .databases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let database = match databases.entry(dir.path().to_path_buf()) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(closed) => closed.insert(SessionDatabase::open_state(dir)?),
+        };
+        let read = read(database);
+        if read.is_err() {
+            databases.remove(dir.path());
+        }
+        read
     }
 
     fn code_hosts(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadCodeHost>> {

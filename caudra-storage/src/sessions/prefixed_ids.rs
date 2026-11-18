@@ -1266,7 +1266,12 @@ mod tests {
     fn database() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(&full_schema()).unwrap();
-        connection.execute_batch(prefixed_ids_downgrade!()).unwrap();
+        connection
+            .execute_batch(concat!(
+                sessions_listing_downgrade!(),
+                prefixed_ids_downgrade!()
+            ))
+            .unwrap();
         connection.pragma_update(None, "user_version", 55).unwrap();
         connection
             .pragma_update(None, "foreign_keys", true)
