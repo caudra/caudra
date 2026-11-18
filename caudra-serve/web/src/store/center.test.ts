@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { TEST_PAGE } from "@/test/page"
 import { CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, HOME, HOME_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
@@ -51,6 +52,7 @@ const refusingStorage: TokenStorage = {
 
 function store(storage: TokenStorage, tabStorage: TokenStorage = storage) {
   return createAppStore({
+    page: TEST_PAGE,
     fetch: async () => Response.json([]),
     storage,
     tabStorage,

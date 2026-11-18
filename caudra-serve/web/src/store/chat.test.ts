@@ -3,6 +3,7 @@ import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
+import { TEST_PAGE } from "@/test/page"
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
 import { INTERRUPTION_ENDED, SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_DELIVERY, SESSION_UNSHOWN, STEER_DELIVERY } from "@/acp/wire"
 import { activeTab, tabId } from "@/center/model"
@@ -246,6 +247,7 @@ function start(agent: ScriptedAgent, overrides: Partial<StoreDeps> = {}) {
   const retries: number[] = []
   const timers: { ms: number; run: () => void }[] = []
   const store = createAppStore({
+    page: TEST_PAGE,
     fetch: async () => Response.json({ ticket: "ticket" }),
     storage: memoryStorage(),
     openSocket: async () => agent.socket(),

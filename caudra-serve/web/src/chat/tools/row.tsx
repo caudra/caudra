@@ -21,6 +21,7 @@ import { foldsWithWork, frameOf, headerOf, rowName, tierOf, toolDetails } from "
 import { Nest, useNestingDepth } from "@/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
+import { toolIcons } from "@/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext, TranscriptContext, useShownItem, useTranscript } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
@@ -77,7 +78,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
     >
       <ToolHeader
         parts={parts}
-        icon={entry.icon}
+        icon={toolIcons[entry.icon]}
         open={open}
         onToggle={() => setOpen(!open)}
         details={<ChatRowMenu rowKey={item.key} {...details} label={rowName(parts)} placement={depth === 0 ? "gutter" : "trailing"} {...detailsKey.control} />}

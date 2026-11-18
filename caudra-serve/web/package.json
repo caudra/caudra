@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build && bun scripts/check-bundle.ts",
     "typecheck": "tsc --noEmit && bun scripts/check-core.ts",
-    "test": "bun test"
+    "test": "bun scripts/test-web.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",

@@ -5,6 +5,7 @@ import type { Update } from "@/store/status"
  * platform's own notices in the app. */
 export interface Notifier {
   message: (text: string) => void
+  success?: (text: string) => void
   error: (text: string) => void
   /** Offers `undo`, already in the undo history, under `text`. */
   undo: (text: string, undo: () => Promise<void>) => void

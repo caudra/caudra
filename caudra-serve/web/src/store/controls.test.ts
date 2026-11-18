@@ -1,7 +1,5 @@
 import { expect, test } from "bun:test"
-import { createElement } from "react"
 import { toast } from "sonner"
-import { renderToStaticMarkup } from "react-dom/server"
 
 import {
   CANCEL_FEATURE,
@@ -26,9 +24,8 @@ import {
   type OwnerQueue,
   type OwnerQueueItem,
 } from "@/acp/controls"
-import { EDITING_TEXT, MOVE_CHAIN_LIMIT, SECTION_NAMES, TOGETHER_LABEL, type QueueMove } from "@/composer/lanes"
-import { QueueTray } from "@/composer/queue-tray"
-import { controlsOf, NO_CONTROLS, noticeOf, sessionFeatures, shownQueue, StoreContext, type QueueNotice } from "@/store"
+import { MOVE_CHAIN_LIMIT, type QueueMove } from "@/composer/lanes"
+import { controlsOf, NO_CONTROLS, noticeOf, sessionFeatures, shownQueue, type QueueNotice } from "@/store"
 import { ADDED_TO_STASH } from "@/store/composer"
 import { adoptedListing, FEATURES, listing, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, placing, until } from "@/test/owner-agent"
 
@@ -522,26 +519,4 @@ test.each([
   store.getState().submitDraft(SESSION, draft("first"), "queue")
 
   expect(store.getState().submitDraft(SESSION, draft(COMPACT_PROMPT), "queue")).toBe(queued)
-})
-
-test("the owner's queue shows each lane, who queued each prompt, and an entry open in the TUI", async () => {
-  const [store] = await opened()
-  store.getState().receiveOwnerQueue(SESSION, {
-    revision: REVISION + 1,
-    delivery: "batch",
-    items: [
-      { id: 1, messageId: "m1", lane: "steer", controller: { id: "c1", label: PHONE }, summary: "use the cache", editing: false },
-      { id: 2, messageId: "m2", lane: "queue", controller: null, summary: "then the docs", editing: false },
-      { id: 3, messageId: null, lane: "held", controller: null, summary: "later", editing: true },
-    ],
-  })
-
-  store.getInitialState = store.getState
-  const html = renderToStaticMarkup(
-    createElement(StoreContext.Provider, { value: store }, createElement(QueueTray, { sessionId: SESSION, returnFocus: () => undefined }))
-  )
-
-  for (const shown of [SECTION_NAMES.guide, SECTION_NAMES.next, SECTION_NAMES.held, PHONE, EDITING_TEXT, TOGETHER_LABEL, 'aria-pressed="true"']) {
-    expect(html).toContain(shown)
-  }
 })

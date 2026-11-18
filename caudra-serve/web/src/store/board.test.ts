@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { TEST_PAGE } from "@/test/page"
 import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { createAppStore, type TokenStorage } from "@/store"
@@ -30,6 +31,7 @@ function memoryStorage(): TokenStorage & { items: Map<string, string> } {
 function store(storage: TokenStorage, answer: () => Response) {
   const links: unknown[] = []
   const app = createAppStore({
+    page: TEST_PAGE,
     fetch: async (input, init) => {
       if (!String(input).endsWith(LINK_PATH)) return new Promise(() => undefined)
       links.push(JSON.parse(String(init?.body)))

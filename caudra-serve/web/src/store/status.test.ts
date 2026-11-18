@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { TEST_PAGE } from "@/test/page"
 import { browserProjectKey } from "@/center/model"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
@@ -114,6 +115,7 @@ function statusStore(answers: (() => Promise<Response>)[], deps: Partial<StoreDe
   const timers: { ms: number; run: () => void; cancelled?: true }[] = []
   const silences: { ms: number; run: () => void }[] = []
   const store = createAppStore({
+    page: TEST_PAGE,
     fetch: (async (path: string) => {
       expect(path).toBe(EVENTS_PATH)
       const answer = answers.shift()
@@ -395,6 +397,7 @@ async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>
   const opened = stream()
   let listings = 0
   const store = createAppStore({
+    page: TEST_PAGE,
     fetch: (async (path: string) => {
       if (path === NODES_PATH) {
         listings++

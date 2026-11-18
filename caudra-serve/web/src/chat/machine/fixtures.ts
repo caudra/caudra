@@ -92,6 +92,17 @@ export function shownSession(id: string, node: NodeId = SELF, instance?: string,
   return { ...emptySession(id, cwd, node), ...(instance === undefined ? {} : { instance }) }
 }
 
+type Permission = Extract<Ask, { kind: "permission" }>
+
+export function permissionWith(change: Partial<Permission>): Ask {
+  return { ...(permission() as Permission), ...change }
+}
+
+export const REJECTS = [
+  { optionId: "reject_once", name: "Reject once", kind: "reject_once" as const },
+  { optionId: "reject_always", name: "Reject always", kind: "reject_always" as const },
+]
+
 export function permission(requestId: string = ASKED): Ask {
   return { kind: "permission", requestId, toolCall: { toolCallId: "edit", title: "Edit the build" }, options: [ALLOW], replaced: false }
 }

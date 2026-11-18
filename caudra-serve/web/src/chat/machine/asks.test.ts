@@ -1,15 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { createElement } from "react"
-import { renderToStaticMarkup } from "react-dom/server"
 
 import { answeredText, DEFERRED_ANSWER, questionReply, type QuestionDelivery } from "@/acp/controls"
-import { PermissionCard } from "@/chat/ask-card"
 import type { AskDraft } from "@/chat/question"
 import { itemsOf, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
 import { scopedRequestId } from "@/chat/machine/asks"
 import {
-  ALLOW,
   ALLOWED,
   alsoReady,
   ASKED,
@@ -25,6 +21,8 @@ import {
   message,
   model,
   permission,
+  permissionWith,
+  REJECTS,
   says,
   SECOND_SESSION,
   SELF,
@@ -44,15 +42,7 @@ const SAID_FIRST = "Let me check the build."
 const PICKED = questionReply([["Yes"]])
 const REFUSED = "That question is no longer open."
 const PAUSED = "Remote control is paused in this process"
-const POLICY_DENIED = "Saving a permission rule needs a higher link cap"
-const STOOD_IN = "[message, 9.0 MiB, not shown in the browser]"
-const EDIT = "edit"
 const RELEASE = "release-1"
-const REJECTS = [
-  { optionId: "reject_once", name: "Reject once", kind: "reject_once" as const },
-  { optionId: "reject_always", name: "Reject always", kind: "reject_always" as const },
-]
-
 function question(requestId: string = ASKED, nativeId: string = NATIVE): Ask {
   return { kind: "question", requestId, nativeId, message: "Ship it?", questions: [], source: null, subagentId: null }
 }
@@ -60,12 +50,6 @@ function question(requestId: string = ASKED, nativeId: string = NATIVE): Ask {
 /** The question the call `CALL` asks under `requestId`, the agent waiting on it as `delivery` says. */
 function deferrable(requestId: string, delivery: QuestionDelivery): Ask {
   return { ...(question(requestId, requestId) as Extract<Ask, { kind: "question" }>), callId: CALL, delivery }
-}
-
-type Permission = Extract<Ask, { kind: "permission" }>
-
-function permissionWith(change: Partial<Permission>): Ask {
-  return { ...(permission() as Permission), ...change }
 }
 
 function textOf(item: { type: string }): string | undefined {
@@ -181,35 +165,6 @@ test("a turn told it was not all shown says so, and a permission standing in for
   expect(session.asks[0]).toMatchObject({ kind: "permission", replaced: true })
 })
 
-test("a permission asked again as a stand-in after a change shown shortened offers only reject and Dismiss", () => {
-  const stoodIn = permissionWith({ toolCall: { toolCallId: EDIT, title: STOOD_IN }, options: REJECTS, replaced: true })
-  const final = chatStory(
-    given(),
-    ...selfReady(),
-    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permissionWith({ options: [ALLOW, ...REJECTS] }) }),
-    message({
-      type: "ReceivedUpdate",
-      key: SELF,
-      channel: 1,
-      sessionId: SESSION,
-      update: { sessionUpdate: "tool_call_update", toolCallId: EDIT, content: [{ type: "content", content: { type: "text", text: STOOD_IN } }] },
-    }),
-    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: stoodIn }),
-    effects.expectExact([{ type: "ScheduleFlush" }]),
-    message({ type: "FlushDue" }),
-    model((current) => expect(current.sessions[SESSION]!.asks).toEqual([stoodIn])),
-    message({ type: "AnsweredAsk", requestId: ASKED, answer: CANCELLED }),
-    effects.expectExact([{ type: "AnswerAsk", requestId: ASKED, answer: CANCELLED }, { type: "ScheduleFlush" }]),
-    model((current) => expect(current.sessions[SESSION]!.asks).toHaveLength(1))
-  )
-
-  const [ask] = final.sessions[SESSION]!.asks
-  if (ask?.kind !== "permission") throw new Error("a permission")
-  const card = document.createElement("div")
-  card.innerHTML = renderToStaticMarkup(createElement(PermissionCard, { ask, answer: () => undefined }))
-  expect([...card.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Reject once", "Reject always", "Dismiss"])
-})
-
 test("a paused answer is reopened by refusal and can be answered once after resume", () => {
   const asks = (count: number) => model((current) => expect(current.sessions[SESSION]!.asks).toHaveLength(count))
   const final = chatStory(
@@ -236,35 +191,6 @@ test("a paused answer is reopened by refusal and can be answered once after resu
   )
 
   expect(itemsOf(final.sessions[SESSION]!).some((item) => item.type === "notice" && item.text === PAUSED)).toBe(true)
-})
-
-test("a policy refusal stays on the re-sent permission card and permits another answer", () => {
-  chatStory(
-    given(),
-    ...selfReady(),
-    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
-    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
-    effects.ignore(),
-    message({ type: "RequestRefused", key: SELF, channel: 1, sessionId: SESSION, requestId: ASKED, kind: "policy_denied", message: POLICY_DENIED }),
-    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
-    effects.expectNo("AnswerAsk"),
-    message({ type: "FlushDue" }),
-    model((current) => {
-      const [ask] = current.sessions[SESSION]!.asks
-      if (ask?.kind !== "permission") throw new Error("a permission")
-      const card = document.createElement("div")
-      card.innerHTML = renderToStaticMarkup(createElement(PermissionCard, { ask, answer: () => undefined }))
-      expect(card.textContent).toContain(POLICY_DENIED)
-      const buttons = [...card.querySelectorAll("button")]
-      expect(buttons).toHaveLength(1)
-      expect(buttons.every((button) => !button.disabled)).toBe(true)
-    }),
-    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
-    effects.expect("AnswerAsk", { requestId: ASKED, answer: ALLOWED }),
-    message({ type: "FlushDue" }),
-    model((current) => expect(current.sessions[SESSION]!.asks).toEqual([])),
-    effects.ignore("ScheduleFlush")
-  )
 })
 
 test.each([true, false])("a stand-in that crosses the answer to its permission shows no card and waits on nothing (resolved: %s)", (resolved) => {

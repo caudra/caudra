@@ -248,7 +248,7 @@ GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google
 .PHONY: mobile-check mobile-android mobile-android-dev mobile-apk-check mobile-page-size-check mobile-android-install mobile-e2e
 mobile-check:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
-	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) x tsc --noEmit && $(BUN) test && $(BUN) run test:components
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
 
 mobile-android:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install

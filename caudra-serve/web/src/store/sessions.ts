@@ -1,4 +1,3 @@
-import { toast } from "sonner"
 import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
@@ -498,7 +497,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
               deleted++
             }
           } finally {
-            if (deleted > 0) toast.success(sessionsDeleted(deleted))
+            if (deleted > 0) (notify.success ?? notify.message)(sessionsDeleted(deleted))
           }
         }),
       reorderPin: (id, beforeId) =>

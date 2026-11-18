@@ -14,6 +14,7 @@ import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LAB
 import { Nest } from "@/chat/tools/nesting"
 import { useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "@/chat/tools/provenance"
+import { toolIcons } from "@/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
 import type { Execution, Provenance } from "@/chat/types"
@@ -78,7 +79,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     <section className={`tool ${STICKY_SCOPE}`} data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
       <ToolHeader
         parts={shown}
-        icon={entry.icon}
+        icon={toolIcons[entry.icon]}
         open={open}
         onToggle={() => setOpen(!open)}
         details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control}><CopyMenuItem kind={call.tool === "shell" && call.source ? "copyCommand" : "copyInput"} noun={call.tool === "shell" && call.source ? "Command" : "Input"} text={call.source?.code ?? copyValue(call.input)} /><CopyMenuItem kind="copyOutput" noun="Output" text={copyValue(call.output ?? call.error)} /></RowDetails>}

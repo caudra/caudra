@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { FileTextIcon, PlugIcon, SquareTerminalIcon, WrenchIcon } from "lucide-react"
 
+import { toolIcons } from "@/chat/tools/icons"
 import { fallbackVerb, toolEntry, type WorkKind } from "@/chat/tools/registry"
 
 test.each([
@@ -11,7 +12,7 @@ test.each([
   ["any other tool", null, "something_new", WrenchIcon],
   ["a call that names no tool", null, null, WrenchIcon],
 ])("a row's icon comes from %s", (_name, family, toolName, icon) => {
-  expect(toolEntry(family, toolName).icon).toBe(icon)
+  expect(toolIcons[toolEntry(family, toolName).icon]).toBe(icon)
 })
 
 test.each<[string, string | null, string, WorkKind | undefined]>([

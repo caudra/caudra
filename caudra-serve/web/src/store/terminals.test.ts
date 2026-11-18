@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { TEST_PAGE } from "@/test/page"
 import { activeTab, ALL_SCOPE, HOME_TAB, CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, DEFAULT_LAYOUT, openTab, parseLayouts, tabId } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
@@ -82,6 +83,7 @@ const tabOf = (id: number, node: NodeId = SELF_NODE) => tabId(terminalTab(id, no
 function rig(running: TerminalInfo[], storage = memoryStorage(), opened: OpenNotice | null = null) {
   const requests: { method: string; path: string; body: unknown }[] = []
   const store: AppStore = createAppStore({
+    page: TEST_PAGE,
     fetch: (async (path: string, init?: RequestInit) => {
       const method = init?.method ?? "GET"
       requests.push({ method, path, body: init?.body === undefined ? null : JSON.parse(String(init.body)) })
@@ -249,6 +251,7 @@ test("a new terminal starts in the picked project or worktree, else where the op
 async function twoMachines(machine: LinkedNode = MACHINE) {
   const requests: { method: string; path: string }[] = []
   const store = createAppStore({
+    page: TEST_PAGE,
     fetch: (async (path: string, init?: RequestInit) => {
       requests.push({ method: init?.method ?? "GET", path })
       if (path === terminalsPath(NODE)) return Response.json([{ ...terminal(1), cwd: REMOTE_ROOT }])

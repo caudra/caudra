@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { AnyMessage, ContentBlock } from "@agentclientprotocol/sdk"
 
+import { TEST_PAGE } from "@/test/page"
 import { MODELS_CHANGED, MODELS_LIST, TURN_ENDED } from "@/acp/wire"
 import {
   EMPTY_DRAFT,
@@ -52,6 +53,7 @@ function fixture(storage?: TokenStorage) {
   let incoming: ReadableStreamDefaultController<AnyMessage>
   let sessions = 0
   const store = createAppStore({
+    page: TEST_PAGE,
     storage: saved,
     fetch: async () => Response.json({ ticket: "ticket" }),
     route: { read: () => null, write: () => undefined },

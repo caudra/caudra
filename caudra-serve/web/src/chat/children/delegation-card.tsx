@@ -12,6 +12,7 @@ import { Qualifier, StateSlot } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
 import { headerOf, toolDetails } from "@/chat/tools/model"
 import { Nest, useNestingDepth } from "@/chat/tools/nesting"
+import { toolIcons } from "@/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
@@ -120,7 +121,7 @@ export function StandingIcons({ standing }: { standing: Standing }) {
 /** One call of a child, as a line of its card, with what goes under it. */
 export function StepLine({ call, children }: { call: ToolCallState; children?: ReactNode }) {
   const parts = useMemo(() => headerOf(call), [call])
-  const Icon = toolEntry(call.structured?.card?.family, call.toolName).icon
+  const Icon = toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]
   return (
     <li data-testid="delegation-step" data-status={call.execution}>
       <div className="tool-header delegation-step" data-tone={parts.tone ?? undefined}>
