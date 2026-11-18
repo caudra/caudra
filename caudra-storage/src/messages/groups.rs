@@ -8,8 +8,8 @@
 //! lease lapsed can no longer change an item that has moved on without it.
 
 use super::{
-    MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage, json_list, row_u64, sql_ms,
-    stored_message,
+    MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage, commissions, json_list, row_u64,
+    sql_ms, stored_message,
 };
 use crate::topics::{MAX_PATTERNS, parse_pattern, pattern_matches};
 use crate::words::derived_phrase;
@@ -52,7 +52,9 @@ const WORK_COLUMNS: &str = "w.id, w.name, g.name, w.state, w.attempts, g.max_att
 const WORK_FROM: &str =
     "FROM group_work w JOIN work_groups g ON g.id = w.group_id JOIN messages m ON m.seq = w.seq";
 /// What a [`WorkFilter`] selects besides its publisher, over `?2` to `?4`.
-const WORK_FILTER: &str = "(?2 IS NULL OR g.name = ?2) AND (?3 IS NULL OR w.owner_session = ?3)
+/// Commission items stay out of every ordinary listing.
+const WORK_FILTER: &str = "g.internal = 0
+    AND (?2 IS NULL OR g.name = ?2) AND (?3 IS NULL OR w.owner_session = ?3)
     AND (?4 = '[]' OR w.state IN (SELECT value FROM json_each(?4)))";
 /// Narrows a work query to the publications of session `?5`, which
 /// `messages_publisher` finds.
@@ -137,6 +139,19 @@ CREATE TRIGGER group_work_delete_revision AFTER DELETE ON group_work BEGIN
     UPDATE message_history_revision SET revision = revision + 1 WHERE id = 1;
 END;
 ";
+/// Schema 60: each item's chain position, and the internal group holding
+/// commission items. It matches no topic and stays out of group listings,
+/// creation and limits.
+pub(crate) const COMMISSION_GROUP_SCHEMA: &str = "
+ALTER TABLE group_work ADD COLUMN chain_id TEXT;
+ALTER TABLE group_work ADD COLUMN hop INTEGER CHECK (hop >= 0);
+ALTER TABLE work_groups ADD COLUMN internal INTEGER NOT NULL DEFAULT 0 CHECK (internal IN (0, 1));
+INSERT INTO work_groups (name, patterns, concurrency, max_attempts, max_backlog, paused,
+    created_ms, updated_ms, internal)
+VALUES ('caudra:commissions', '[]', 16, 3, 1000, 0, 0, 0, 1);
+";
+/// The internal group of commission items, a name no user group can take.
+pub(super) const COMMISSION_GROUP: &str = "caudra:commissions";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkRefusal {
@@ -176,6 +191,8 @@ pub enum WorkRefusal {
     },
     #[error("Could not name a new work item")]
     NamesExhausted,
+    #[error("The lease on work item {work:?} expired, so it can no longer be reported on")]
+    LeaseExpired { work: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -402,13 +419,15 @@ pub enum WorkFence {
     Owner(String),
 }
 
-struct Current {
-    id: i64,
-    state: WorkState,
+pub(super) struct Current {
+    pub(super) id: i64,
+    pub(super) state: WorkState,
     token: Option<String>,
     owner: Option<String>,
     attempts: u32,
     max_attempts: u32,
+    lease_until: Option<i64>,
+    internal: bool,
 }
 
 impl WorkFence {
@@ -419,6 +438,13 @@ impl WorkFence {
                 current.state == WorkState::Paused && current.owner.as_deref() == Some(session)
             }
         }
+    }
+
+    /// Whether the lease this caller reports under lapsed by `now`.
+    fn lapsed(&self, current: &Current, now: i64) -> bool {
+        matches!(self, Self::Lease(_))
+            && matches!(current.state, WorkState::Leased | WorkState::Pausing)
+            && current.lease_until.is_none_or(|until| until < now)
     }
 
     /// Whether this caller reported the completion a repeated report names.
@@ -446,12 +472,15 @@ impl MessageLog {
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count: i64 =
-            transaction.query_row("SELECT COUNT(*) FROM work_groups", [], |row| row.get(0))?;
+        let count: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM work_groups WHERE internal = 0",
+            [],
+            |row| row.get(0),
+        )?;
         if count >= MAX_GROUPS {
             return Err(WorkRefusal::TooManyGroups.into());
         }
-        if group_id(&transaction, name)?.is_some() {
+        if name == COMMISSION_GROUP || group_id(&transaction, name)?.is_some() {
             return Err(WorkRefusal::GroupExists(name.into()).into());
         }
         transaction.execute(
@@ -537,7 +566,7 @@ impl MessageLog {
     pub fn groups(&self) -> Result<Vec<WorkGroup>, MessageLogError> {
         let mut statement = self.database.connection().prepare(&format!(
             "SELECT {GROUP_COLUMNS} FROM work_groups g LEFT JOIN group_work w ON w.group_id = g.id
-             GROUP BY g.id ORDER BY g.name"
+             WHERE g.internal = 0 GROUP BY g.id ORDER BY g.name"
         ))?;
         let groups = statement.query_map([], group_row)?;
         Ok(groups.collect::<Result<_, _>>()?)
@@ -674,8 +703,8 @@ impl MessageLog {
     ) -> Result<(), MessageLogError> {
         let mut statement = self.database.connection().prepare(&format!(
             "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM}
-             WHERE w.state = 'pending' AND g.name IN (SELECT value FROM json_each(?1))
-               AND m.sender_session != ?2"
+             WHERE w.state = 'pending' AND g.internal = 0
+               AND g.name IN (SELECT value FROM json_each(?1)) AND m.sender_session != ?2"
         ))?;
         let mut rows = statement.query(params![json_list(groups, "groups")?, session])?;
         while let Some(row) = rows.next()? {
@@ -713,7 +742,7 @@ impl MessageLog {
             let mut statement = transaction.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM}
                  WHERE w.state = 'pending' AND w.available_ms <= ?1 AND g.paused = 0
-                   AND g.name IN (SELECT value FROM json_each(?2))
+                   AND g.internal = 0 AND g.name IN (SELECT value FROM json_each(?2))
                    AND m.sender_session != ?3
                    AND (SELECT COUNT(*) FROM group_work a WHERE a.group_id = w.group_id
                         AND a.state IN ('leased', 'pausing')) < g.concurrency
@@ -739,31 +768,7 @@ impl MessageLog {
             transaction.commit()?;
             return Ok(None);
         };
-        let token = lease_token()?;
-        let lease_until = now + sql_ms(LEASE_MS)?;
-        transaction.execute(
-            "UPDATE group_work SET state = 'leased', attempts = attempts + 1, owner_session = ?2,
-                owner_route = ?3, owner_name = ?4, owner_handle = ?5, token = ?6,
-                lease_until_ms = ?7, reason = NULL, updated_ms = ?8
-             WHERE id = ?1",
-            params![
-                work.id,
-                worker.session,
-                worker.route,
-                worker.name,
-                worker.handle,
-                token,
-                lease_until,
-                now
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO work_attempts (work_id, attempt, owner_session, owner_name, owner_handle,
-                started_ms)
-             SELECT ?1, COALESCE(MAX(attempt), 0) + 1, ?2, ?3, ?4, ?5
-             FROM work_attempts WHERE work_id = ?1",
-            params![work.id, worker.session, worker.name, worker.handle, now],
-        )?;
+        let token = lease_item(&transaction, work.id, worker, now_ms)?;
         work.changed = transaction.query_row(
             "SELECT changed FROM group_work WHERE id = ?1",
             [work.id],
@@ -782,18 +787,18 @@ impl MessageLog {
         Ok(Some(Assignment { work, token }))
     }
 
-    /// Extends the lease `token` holds and returns its new end.
+    /// Extends the lease `token` holds and returns its new end. A lease
+    /// that lapsed by `now_ms` stays lapsed, whether or not a sweep has
+    /// returned its item yet.
     pub fn renew_work(&self, name: &str, token: &str, now_ms: u64) -> Result<u64, MessageLogError> {
-        let lease_until = now_ms + LEASE_MS;
-        let changed = self.database.connection().execute(
-            "UPDATE group_work SET lease_until_ms = ?3
-             WHERE name = ?1 AND token = ?2 AND state IN ('leased', 'pausing')",
-            params![name, token, sql_ms(lease_until)?],
-        )?;
-        if changed == 0 {
-            return Err(stale(self.database.connection(), name)?);
-        }
-        Ok(lease_until)
+        let connection = self.database.connection();
+        renew(
+            connection,
+            &ordinary(connection, name)?,
+            name,
+            token,
+            now_ms,
+        )
     }
 
     /// Reports how the work went. Repeating a completion is harmless; any
@@ -810,7 +815,7 @@ impl MessageLog {
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = current(&transaction, name)?;
+        let current = ordinary(&transaction, name)?;
         if matches!(outcome, WorkOutcome::Completed(_)) && fence.completed(&current) {
             drop(transaction);
             return self.work_item(name);
@@ -826,41 +831,10 @@ impl MessageLog {
             }
             .into());
         }
-        let (attempt, detail) = match outcome {
-            WorkOutcome::Completed(summary) => {
-                transaction.execute(
-                    "UPDATE group_work SET state = 'completed', lease_until_ms = NULL,
-                        reason = NULL, result = ?2, updated_ms = ?3
-                     WHERE id = ?1",
-                    params![current.id, summary, now],
-                )?;
-                (ATTEMPT_COMPLETED, summary.clone())
-            }
-            WorkOutcome::Retry(reason) if current.attempts < current.max_attempts => {
-                transaction.execute(
-                    "UPDATE group_work SET state = 'pending', owner_session = NULL,
-                        owner_route = NULL, owner_name = NULL, owner_handle = NULL, token = NULL,
-                        lease_until_ms = NULL, reason = ?2, available_ms = ?3, updated_ms = ?4
-                     WHERE id = ?1",
-                    params![current.id, reason, now + retry_delay(current.attempts), now],
-                )?;
-                (ATTEMPT_RETRIED, Some(reason.clone()))
-            }
-            WorkOutcome::Retry(reason) | WorkOutcome::Failed(reason) => {
-                let reason = match outcome {
-                    WorkOutcome::Retry(_) => format!("{reason}; {NO_ATTEMPTS_LEFT}"),
-                    _ => reason.clone(),
-                };
-                transaction.execute(
-                    "UPDATE group_work SET state = 'failed', owner_route = NULL, token = NULL,
-                        lease_until_ms = NULL, reason = ?2, updated_ms = ?3
-                     WHERE id = ?1",
-                    params![current.id, reason, now],
-                )?;
-                (ATTEMPT_FAILED, Some(reason))
-            }
-        };
-        end_attempt(&transaction, current.id, now, attempt, detail.as_deref())?;
+        if fence.lapsed(&current, now) {
+            return Err(WorkRefusal::LeaseExpired { work: name.into() }.into());
+        }
+        apply_outcome(&transaction, &current, outcome, now)?;
         transaction.commit()?;
         self.work_item(name)
     }
@@ -881,16 +855,8 @@ impl MessageLog {
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = current(&transaction, name)?;
-        if !matches!(current.state, WorkState::Leased | WorkState::Pausing)
-            || current.token.as_deref() != Some(token)
-        {
-            return Err(WorkRefusal::Stale {
-                work: name.into(),
-                state: current.state,
-            }
-            .into());
-        }
+        let current = ordinary(&transaction, name)?;
+        check_lease(&current, name, token, now)?;
         let state = if stopped {
             transaction.execute(
                 "UPDATE group_work SET state = 'paused', lease_until_ms = NULL, reason = ?2,
@@ -925,14 +891,15 @@ impl MessageLog {
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = current(&transaction, name)?;
-        if current.state != WorkState::Leased || current.token.as_deref() != Some(token) {
+        let current = ordinary(&transaction, name)?;
+        if current.state != WorkState::Leased {
             return Err(WorkRefusal::Stale {
                 work: name.into(),
                 state: current.state,
             }
             .into());
         }
+        check_lease(&current, name, token, now)?;
         transaction.execute(
             "UPDATE group_work SET state = 'pending', attempts = attempts - 1,
                 owner_session = NULL, owner_route = NULL, owner_name = NULL, owner_handle = NULL,
@@ -1003,7 +970,7 @@ impl MessageLog {
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = current(&transaction, name)?;
+        let current = ordinary(&transaction, name)?;
         if !from.contains(&current.state) {
             return Err(WorkRefusal::WrongState {
                 work: name.into(),
@@ -1046,6 +1013,7 @@ pub(super) fn enqueue(
         Ok(connection.query_row(
             "SELECT COUNT(*) FROM group_work
              WHERE (?1 IS NULL OR group_id = ?1)
+               AND group_id NOT IN (SELECT id FROM work_groups WHERE internal = 1)
                AND state IN ('pending', 'leased', 'pausing', 'paused')",
             [group],
             |row| row.get(0),
@@ -1079,8 +1047,10 @@ fn matching(
     connection: &Connection,
     topic: &str,
 ) -> Result<Vec<(i64, String, i64)>, MessageLogError> {
-    let mut statement = connection
-        .prepare("SELECT id, name, patterns, max_backlog FROM work_groups ORDER BY name")?;
+    let mut statement = connection.prepare(
+        "SELECT id, name, patterns, max_backlog FROM work_groups WHERE internal = 0
+             ORDER BY name",
+    )?;
     let groups = statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -1123,7 +1093,7 @@ pub(super) fn queued(
 /// Settles every lease that lapsed: an item its owner was pausing pauses,
 /// any other returns to the queue a delay after its lease ended, or fails
 /// once it has used its attempts.
-fn recover_expired(connection: &Connection, now: i64) -> Result<(), MessageLogError> {
+pub(super) fn recover_expired(connection: &Connection, now: i64) -> Result<(), MessageLogError> {
     connection.execute(
         "UPDATE work_attempts SET ended_ms = ?1, outcome = ?2
          WHERE ended_ms IS NULL AND work_id IN (SELECT id FROM group_work
@@ -1156,7 +1126,7 @@ fn recover_expired(connection: &Connection, now: i64) -> Result<(), MessageLogEr
          WHERE state = 'leased' AND lease_until_ms < ?1",
         params![now, format!("{LEASE_EXPIRED}; {NO_ATTEMPTS_LEFT}")],
     )?;
-    Ok(())
+    commissions::follow_items(connection, now)
 }
 
 fn check_patterns(patterns: &[String]) -> Result<(), WorkRefusal> {
@@ -1180,7 +1150,51 @@ fn retry_delay(attempts: u32) -> i64 {
     }
 }
 
-fn end_attempt(
+/// Moves `current` on as `outcome` says and closes its open attempt.
+pub(super) fn apply_outcome(
+    connection: &Connection,
+    current: &Current,
+    outcome: &WorkOutcome,
+    now: i64,
+) -> Result<(), MessageLogError> {
+    let (attempt, detail) = match outcome {
+        WorkOutcome::Completed(summary) => {
+            connection.execute(
+                "UPDATE group_work SET state = 'completed', lease_until_ms = NULL,
+                    reason = NULL, result = ?2, updated_ms = ?3
+                 WHERE id = ?1",
+                params![current.id, summary, now],
+            )?;
+            (ATTEMPT_COMPLETED, summary.clone())
+        }
+        WorkOutcome::Retry(reason) if current.attempts < current.max_attempts => {
+            connection.execute(
+                "UPDATE group_work SET state = 'pending', owner_session = NULL,
+                    owner_route = NULL, owner_name = NULL, owner_handle = NULL, token = NULL,
+                    lease_until_ms = NULL, reason = ?2, available_ms = ?3, updated_ms = ?4
+                 WHERE id = ?1",
+                params![current.id, reason, now + retry_delay(current.attempts), now],
+            )?;
+            (ATTEMPT_RETRIED, Some(reason.clone()))
+        }
+        WorkOutcome::Retry(reason) | WorkOutcome::Failed(reason) => {
+            let reason = match outcome {
+                WorkOutcome::Retry(_) => format!("{reason}; {NO_ATTEMPTS_LEFT}"),
+                _ => reason.clone(),
+            };
+            connection.execute(
+                "UPDATE group_work SET state = 'failed', owner_route = NULL, token = NULL,
+                    lease_until_ms = NULL, reason = ?2, updated_ms = ?3
+                 WHERE id = ?1",
+                params![current.id, reason, now],
+            )?;
+            (ATTEMPT_FAILED, Some(reason))
+        }
+    };
+    end_attempt(connection, current.id, now, attempt, detail.as_deref())
+}
+
+pub(super) fn end_attempt(
     connection: &Connection,
     work: i64,
     now: i64,
@@ -1196,10 +1210,11 @@ fn end_attempt(
     Ok(())
 }
 
-fn current(connection: &Connection, name: &str) -> Result<Current, MessageLogError> {
+pub(super) fn current(connection: &Connection, name: &str) -> Result<Current, MessageLogError> {
     connection
         .query_row(
-            "SELECT w.id, w.state, w.token, w.owner_session, w.attempts, g.max_attempts
+            "SELECT w.id, w.state, w.token, w.owner_session, w.attempts, g.max_attempts,
+                w.lease_until_ms, g.internal
              FROM group_work w JOIN work_groups g ON g.id = w.group_id WHERE w.name = ?1",
             [name],
             |row| {
@@ -1210,11 +1225,103 @@ fn current(connection: &Connection, name: &str) -> Result<Current, MessageLogErr
                     owner: row.get(3)?,
                     attempts: row.get(4)?,
                     max_attempts: row.get(5)?,
+                    lease_until: row.get(6)?,
+                    internal: row.get(7)?,
                 })
             },
         )
         .optional()?
         .ok_or_else(|| WorkRefusal::UnknownWork(name.into()).into())
+}
+
+/// `name`'s item unless it belongs to a commission, which only the
+/// commission store changes.
+fn ordinary(connection: &Connection, name: &str) -> Result<Current, MessageLogError> {
+    let current = current(connection, name)?;
+    if current.internal {
+        return Err(WorkRefusal::UnknownWork(name.into()).into());
+    }
+    Ok(current)
+}
+
+/// Refuses a caller whose `token` no longer holds `current`'s lease at
+/// `now`, whatever any sweep has done since.
+pub(super) fn check_lease(
+    current: &Current,
+    name: &str,
+    token: &str,
+    now: i64,
+) -> Result<(), MessageLogError> {
+    if !matches!(current.state, WorkState::Leased | WorkState::Pausing)
+        || current.token.as_deref() != Some(token)
+    {
+        return Err(WorkRefusal::Stale {
+            work: name.into(),
+            state: current.state.clone(),
+        }
+        .into());
+    }
+    if current.lease_until.is_none_or(|until| until < now) {
+        return Err(WorkRefusal::LeaseExpired { work: name.into() }.into());
+    }
+    Ok(())
+}
+
+/// Extends the lease `token` holds on `current` to `now_ms` + [`LEASE_MS`].
+pub(super) fn renew(
+    connection: &Connection,
+    current: &Current,
+    name: &str,
+    token: &str,
+    now_ms: u64,
+) -> Result<u64, MessageLogError> {
+    let now = sql_ms(now_ms)?;
+    check_lease(current, name, token, now)?;
+    let lease_until = now_ms + LEASE_MS;
+    let changed = connection.execute(
+        "UPDATE group_work SET lease_until_ms = ?3
+         WHERE id = ?1 AND token = ?2 AND state IN ('leased', 'pausing') AND lease_until_ms >= ?4",
+        params![current.id, token, sql_ms(lease_until)?, now],
+    )?;
+    if changed == 0 {
+        return Err(stale(connection, name)?);
+    }
+    Ok(lease_until)
+}
+
+/// Leases item `work` to `worker` under a fresh token, opening an attempt.
+pub(super) fn lease_item(
+    connection: &Connection,
+    work: i64,
+    worker: &Worker,
+    now_ms: u64,
+) -> Result<String, MessageLogError> {
+    let now = sql_ms(now_ms)?;
+    let token = lease_token()?;
+    connection.execute(
+        "UPDATE group_work SET state = 'leased', attempts = attempts + 1, owner_session = ?2,
+            owner_route = ?3, owner_name = ?4, owner_handle = ?5, token = ?6,
+            lease_until_ms = ?7, reason = NULL, updated_ms = ?8
+         WHERE id = ?1",
+        params![
+            work,
+            worker.session,
+            worker.route,
+            worker.name,
+            worker.handle,
+            token,
+            sql_ms(now_ms + LEASE_MS)?,
+            now
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO work_attempts (work_id, attempt, owner_session, owner_name, owner_handle,
+            started_ms)
+         SELECT ?1, COALESCE(MAX(attempt), 0) + 1, ?2, ?3, ?4, ?5
+         FROM work_attempts WHERE work_id = ?1",
+        params![work, worker.session, worker.name, worker.handle, now],
+    )?;
+    Ok(token)
 }
 
 fn stale(connection: &Connection, name: &str) -> Result<MessageLogError, MessageLogError> {
@@ -1232,7 +1339,7 @@ fn read_group(connection: &Connection, name: &str) -> Result<WorkGroup, MessageL
             &format!(
                 "SELECT {GROUP_COLUMNS} FROM work_groups g
                  LEFT JOIN group_work w ON w.group_id = g.id
-                 WHERE g.name = ?1 GROUP BY g.id"
+                 WHERE g.name = ?1 AND g.internal = 0 GROUP BY g.id"
             ),
             [name],
             group_row,
@@ -1244,7 +1351,7 @@ fn read_group(connection: &Connection, name: &str) -> Result<WorkGroup, MessageL
 fn group_id(connection: &Connection, name: &str) -> Result<Option<i64>, MessageLogError> {
     Ok(connection
         .query_row(
-            "SELECT id FROM work_groups WHERE name = ?1",
+            "SELECT id FROM work_groups WHERE name = ?1 AND internal = 0",
             [name],
             |row| row.get(0),
         )
@@ -1253,7 +1360,11 @@ fn group_id(connection: &Connection, name: &str) -> Result<Option<i64>, MessageL
 
 /// A readable name derived from the group and message, unique among the
 /// stored items.
-fn work_name(connection: &Connection, group: i64, seq: i64) -> Result<String, MessageLogError> {
+pub(super) fn work_name(
+    connection: &Connection,
+    group: i64,
+    seq: i64,
+) -> Result<String, MessageLogError> {
     for attempt in 0..MAX_NAME_ATTEMPTS {
         let mut value = Vec::with_capacity(3 * size_of::<i64>());
         value.extend(group.to_be_bytes());
@@ -1356,9 +1467,9 @@ fn optional_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Assignment, FIRST_RETRY_DELAY_MS, GroupChange, GroupPolicy, LEASE_EXPIRED, LEASE_MS,
-        MAX_BACKLOG, MAX_CONCURRENCY, MAX_GROUPS, NO_ATTEMPTS_LEFT, PAUSED_BY_USER, WorkFence,
-        WorkFilter, WorkOutcome, WorkRefusal, WorkState, Worker,
+        Assignment, COMMISSION_GROUP, FIRST_RETRY_DELAY_MS, GroupChange, GroupPolicy,
+        LEASE_EXPIRED, LEASE_MS, MAX_BACKLOG, MAX_CONCURRENCY, MAX_GROUPS, NO_ATTEMPTS_LEFT,
+        PAUSED_BY_USER, WorkFence, WorkFilter, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use crate::StateDir;
     use crate::messages::{
@@ -1753,6 +1864,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(done.state, WorkState::Completed);
+    }
+
+    #[test]
+    fn a_lapsed_lease_is_refused_before_any_sweep_returns_it() {
+        let (_root, _state, mut log) = fixture();
+        group(&mut log, &GroupPolicy::default());
+        let name = publish(&mut log, "a").remove(0);
+        let assignment = claim(&mut log, WORKER, NOW_MS).unwrap();
+        let lapsed = NOW_MS + LEASE_MS + 1;
+        let expired = WorkRefusal::LeaseExpired { work: name.clone() };
+
+        assert_eq!(
+            refusal(log.renew_work(&name, &assignment.token, lapsed)),
+            expired
+        );
+        assert_eq!(
+            refusal(log.finish_work(
+                &name,
+                &lease(&assignment),
+                &WorkOutcome::Completed(None),
+                lapsed
+            )),
+            expired
+        );
+        assert_eq!(
+            refusal(log.pause_work(&name, &assignment.token, true, REASON, lapsed)),
+            expired
+        );
+        assert_eq!(
+            refusal(log.release_work(&name, &assignment.token, lapsed)),
+            expired
+        );
+        assert_eq!(state_of(&log, &name), WorkState::Leased);
+    }
+
+    #[test]
+    fn commission_items_stay_out_of_ordinary_groups() {
+        let (_root, _state, mut log) = fixture();
+
+        assert_eq!(
+            refusal(log.create_group(
+                COMMISSION_GROUP,
+                &owned(&[TOPIC]),
+                &GroupPolicy::default(),
+                NOW_MS
+            )),
+            WorkRefusal::GroupExists(COMMISSION_GROUP.into())
+        );
+        assert!(log.groups().unwrap().is_empty());
     }
 
     #[test]

@@ -1400,7 +1400,12 @@ mod tests {
         database
             .connection()
             .execute_batch(&format!(
-                "DROP TABLE agent_sessions; DROP TABLE mail_owed; DROP TABLE mail_held; \
+                "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
+                 DROP TABLE spend_reports; DROP TABLE agent_spend; DROP TABLE chains; \
+                 DROP TABLE mail_links; DELETE FROM work_groups WHERE internal = 1; \
+                 ALTER TABLE work_groups DROP COLUMN internal; \
+                 ALTER TABLE group_work DROP COLUMN hop; ALTER TABLE group_work DROP COLUMN chain_id; \
+                 DROP TABLE agent_sessions; DROP TABLE mail_owed; DROP TABLE mail_held; \
                  DROP TABLE mail_journal; DROP TABLE mail_outcomes; \
                  DROP TABLE agent_conversations; DROP TABLE agent_revisions; \
                  DROP TABLE mail_idempotency; DROP TABLE mail_token_usage; \

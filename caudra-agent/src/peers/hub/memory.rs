@@ -61,6 +61,7 @@ impl MemoryMailStore {
                 created_ms: row.mail.created_ms,
                 finished_ms: now_ms,
                 attempts: row.attempts,
+                chain: row.mail.chain,
             },
         );
         self.trim(kind);

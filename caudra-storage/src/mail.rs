@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
 use crate::agents::{self, AgentError, NewAgent, agent_id};
+use crate::chains::{ChainStamp, chain_stamp};
 use crate::id::AgentId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
@@ -98,6 +99,49 @@ CREATE INDEX mail_outcomes_message ON mail_outcomes(sender_route, message_id);
 CREATE INDEX mail_outcomes_finished ON mail_outcomes(finished_ms);
 "#;
 
+/// Schema 60: the queue rebuilt so one message fans out to many agents,
+/// unique per receiving agent, with each row's chain position. The
+/// AUTOINCREMENT high-water mark moves with the rows.
+pub(crate) const FAN_OUT: &str = r#"
+DROP INDEX mail_queue_agent_id;
+DROP INDEX mail_queue_expires;
+ALTER TABLE mail_queue RENAME TO mail_queue_v59;
+CREATE TABLE mail_queue (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id         TEXT NOT NULL REFERENCES agents(agent_id),
+    sender_route     TEXT NOT NULL,
+    message_id       TEXT NOT NULL,
+    delivery         TEXT NOT NULL,
+    created_ms       INTEGER NOT NULL,
+    expires_ms       INTEGER NOT NULL,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    problem          TEXT,
+    admission        TEXT CHECK (admission IN ('delivered', 'held', 'queued')),
+    settlement_token TEXT,
+    admitted_ms      INTEGER,
+    chain_id         TEXT,
+    hop              INTEGER CHECK (hop >= 0),
+    CHECK ((admission IS NULL) = (settlement_token IS NULL)),
+    CHECK ((admission IS NULL) = (admitted_ms IS NULL)),
+    CHECK ((chain_id IS NULL) = (hop IS NULL)),
+    UNIQUE (agent_id, sender_route, message_id)
+) STRICT;
+CREATE INDEX mail_queue_agent_id ON mail_queue(agent_id, id);
+CREATE INDEX mail_queue_expires ON mail_queue(expires_ms);
+CREATE INDEX mail_queue_chain ON mail_queue(chain_id) WHERE chain_id IS NOT NULL;
+INSERT INTO mail_queue
+    (id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts,
+     problem, admission, settlement_token, admitted_ms)
+    SELECT id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts,
+        problem, admission, settlement_token, admitted_ms
+    FROM mail_queue_v59;
+DELETE FROM sqlite_sequence WHERE name = 'mail_queue';
+UPDATE sqlite_sequence SET name = 'mail_queue' WHERE name = 'mail_queue_v59';
+DROP TABLE mail_queue_v59;
+ALTER TABLE mail_outcomes ADD COLUMN chain_id TEXT;
+ALTER TABLE mail_outcomes ADD COLUMN hop INTEGER CHECK (hop >= 0);
+"#;
+
 /// Settled and rejected records kept, each.
 pub const MAX_OUTCOME_RECORDS: usize = 10_000;
 /// Expired and dead-lettered records kept, each. They keep their payload.
@@ -107,9 +151,9 @@ pub const OUTCOME_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_INBOX_PAGE: usize = 200;
 
 const QUEUE_COLUMNS: &str = "id, agent_id, sender_route, message_id, delivery, created_ms, \
-     expires_ms, attempts, problem, admission, settlement_token, admitted_ms";
+     expires_ms, attempts, problem, admission, settlement_token, admitted_ms, chain_id, hop";
 const OUTCOME_COLUMNS: &str = "id, agent_id, sender_route, message_id, outcome, reason, \
-     delivery, created_ms, finished_ms, attempts";
+     delivery, created_ms, finished_ms, attempts, chain_id, hop";
 const TIME_FIELD: &str = "mail time";
 const COUNT_FIELD: &str = "mail count";
 const ADMISSION_FIELD: &str = "mail_queue.admission";
@@ -171,6 +215,8 @@ pub struct NewMail {
     pub delivery: String,
     pub created_ms: u64,
     pub expires_ms: u64,
+    /// The chain position the hub stamped on the message for this agent.
+    pub chain: Option<ChainStamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +268,7 @@ pub struct MailOutcome {
     pub created_ms: u64,
     pub finished_ms: u64,
     pub attempts: u32,
+    pub chain: Option<ChainStamp>,
 }
 
 /// Opaque position in the inbox: entries strictly older than it follow.
@@ -356,6 +403,7 @@ impl MailQueue {
 
     pub fn queued_id(
         &self,
+        agent: &AgentId,
         sender_route: &str,
         message_id: &str,
     ) -> Result<Option<i64>, SessionError> {
@@ -363,19 +411,23 @@ impl MailQueue {
             .database
             .connection()
             .query_row(
-                "SELECT id FROM mail_queue WHERE sender_route = ?1 AND message_id = ?2",
-                params![sender_route, message_id],
+                "SELECT id FROM mail_queue
+                 WHERE agent_id = ?1 AND sender_route = ?2 AND message_id = ?3",
+                params![agent.to_string(), sender_route, message_id],
                 |row| row.get(0),
             )
             .optional()?)
     }
 
+    /// Queues `mail` for its agent, answering the row id. The same message
+    /// for the same agent answers the row it already has.
     pub fn enqueue(&self, mail: &NewMail) -> Result<i64, SessionError> {
         Ok(self.database.connection().query_row(
             "INSERT INTO mail_queue
-             (agent_id, sender_route, message_id, delivery, created_ms, expires_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(sender_route, message_id) DO UPDATE SET message_id = mail_queue.message_id
+             (agent_id, sender_route, message_id, delivery, created_ms, expires_ms, chain_id, hop)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (agent_id, sender_route, message_id)
+                 DO UPDATE SET message_id = mail_queue.message_id
              RETURNING id",
             params![
                 mail.agent.to_string(),
@@ -384,6 +436,8 @@ impl MailQueue {
                 mail.delivery,
                 to_i64(mail.created_ms, TIME_FIELD)?,
                 to_i64(mail.expires_ms, TIME_FIELD)?,
+                mail.chain.as_ref().map(|chain| chain.chain_id.as_str()),
+                mail.chain.as_ref().map(|chain| chain.hop),
             ],
             |row| row.get(0),
         )?)
@@ -528,7 +582,7 @@ impl MailQueue {
             &format!(
                 "INSERT INTO mail_outcomes ({OUTCOME_COLUMNS})
                  SELECT id, agent_id, sender_route, message_id, 'expired', problem, delivery,
-                     created_ms, ?1, attempts
+                     created_ms, ?1, attempts, chain_id, hop
                  FROM mail_queue WHERE expires_ms <= ?1"
             ),
             [now],
@@ -571,10 +625,11 @@ impl MailQueue {
             .transpose()
     }
 
-    /// The newest outcome of a sender's message, for answering a resend
-    /// after the row left the queue.
+    /// The newest outcome of a sender's message to `agent`, for answering a
+    /// resend after the row left the queue.
     pub fn outcome_of(
         &self,
+        agent: &AgentId,
         sender_route: &str,
         message_id: &str,
     ) -> Result<Option<MailOutcome>, SessionError> {
@@ -583,9 +638,10 @@ impl MailQueue {
             .query_row(
                 &format!(
                     "SELECT {OUTCOME_COLUMNS} FROM mail_outcomes
-                     WHERE sender_route = ?1 AND message_id = ?2 ORDER BY id DESC LIMIT 1"
+                     WHERE agent_id = ?1 AND sender_route = ?2 AND message_id = ?3
+                     ORDER BY id DESC LIMIT 1"
                 ),
-                params![sender_route, message_id],
+                params![agent.to_string(), sender_route, message_id],
                 |row| Ok(outcome_row(row)),
             )
             .optional()?
@@ -607,12 +663,14 @@ impl MailQueue {
         let transaction = self.immediate()?;
         let requeued = transaction.execute(
             "INSERT INTO mail_queue
-             (id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts)
-             SELECT id, agent_id, sender_route, message_id, delivery, created_ms, ?2, attempts
+             (id, agent_id, sender_route, message_id, delivery, created_ms, expires_ms, attempts,
+              chain_id, hop)
+             SELECT id, agent_id, sender_route, message_id, delivery, created_ms, ?2, attempts,
+                 chain_id, hop
              FROM mail_outcomes
              WHERE id = ?1 AND outcome IN ('expired', 'dead_lettered')
                  AND EXISTS (SELECT 1 FROM agents WHERE agents.agent_id = mail_outcomes.agent_id)
-             ON CONFLICT (sender_route, message_id) DO NOTHING",
+             ON CONFLICT (agent_id, sender_route, message_id) DO NOTHING",
             params![id, to_i64(expires_ms, TIME_FIELD)?],
         )? > 0;
         if requeued {
@@ -697,45 +755,26 @@ fn finish(
     reason: Option<&str>,
     now_ms: u64,
 ) -> Result<bool, SessionError> {
-    let removed = connection
-        .query_row(
-            "DELETE FROM mail_queue WHERE id = ?1
-             RETURNING agent_id, sender_route, message_id, delivery, created_ms, attempts",
-            [id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((agent, sender_route, message_id, delivery, created_ms, attempts)) = removed else {
-        return Ok(false);
-    };
     let keeps_payload = matches!(kind, OutcomeKind::Expired | OutcomeKind::DeadLettered);
-    connection.execute(
+    let moved = connection.execute(
         &format!(
             "INSERT INTO mail_outcomes ({OUTCOME_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+             SELECT id, agent_id, sender_route, message_id, ?2, ?3,
+                 CASE WHEN ?4 THEN delivery END, created_ms, ?5, attempts, chain_id, hop
+             FROM mail_queue WHERE id = ?1"
         ),
         params![
             id,
-            agent,
-            sender_route,
-            message_id,
             kind.as_str(),
             reason,
-            keeps_payload.then_some(delivery),
-            created_ms,
+            keeps_payload,
             to_i64(now_ms, TIME_FIELD)?,
-            attempts,
         ],
     )?;
+    if moved == 0 {
+        return Ok(false);
+    }
+    connection.execute("DELETE FROM mail_queue WHERE id = ?1", [id])?;
     trim(connection, kind)?;
     Ok(true)
 }
@@ -772,6 +811,7 @@ fn queued_row(row: &Row<'_>) -> Result<QueuedMail, SessionError> {
             delivery: row.get(4)?,
             created_ms: from_i64(row.get(5)?, TIME_FIELD)?,
             expires_ms: from_i64(row.get(6)?, TIME_FIELD)?,
+            chain: chain_stamp(row, 12)?,
         },
         attempts: row.get(7)?,
         problem: row.get(8)?,
@@ -791,6 +831,7 @@ fn outcome_row(row: &Row<'_>) -> Result<MailOutcome, SessionError> {
         created_ms: from_i64(row.get(7)?, TIME_FIELD)?,
         finished_ms: from_i64(row.get(8)?, TIME_FIELD)?,
         attempts: row.get(9)?,
+        chain: chain_stamp(row, 10)?,
     })
 }
 
@@ -829,6 +870,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::agents::{AgentError, AgentRegistry};
+    use crate::chains::ChainStamp;
     use crate::id::AgentId;
 
     const ALIAS: &str = "ci-watcher";
@@ -846,6 +888,9 @@ mod tests {
     const NOW: u64 = 1_800_000_000_000;
     const EXPIRES: u64 = NOW + 1_000;
     const PAGE: usize = 2;
+    const MESSAGE: &str = "message";
+    const CHAIN: &str = "chain";
+    const HOP: u32 = 2;
 
     fn fixture() -> (TempDir, StateDir, MailQueue) {
         let temp = tempdir().unwrap();
@@ -879,6 +924,7 @@ mod tests {
                 delivery: DELIVERY.into(),
                 created_ms: NOW,
                 expires_ms: EXPIRES,
+                chain: None,
             })
             .unwrap()
     }
@@ -987,7 +1033,7 @@ mod tests {
             _ => assert!(queue.reject(row, REASON, NOW).unwrap()),
         }
         assert_eq!(queue.counts(&agent).unwrap().total, 0);
-        let outcome = queue.outcome_of(ROUTE, "message").unwrap().unwrap();
+        let outcome = queue.outcome_of(&agent, ROUTE, "message").unwrap().unwrap();
         assert_eq!((outcome.id, outcome.kind, outcome.attempts), (row, kind, 1));
         let listed = queue.inbox(&query(&[], None, None)).unwrap().entries;
         assert_eq!(outcome.delivery.is_some(), kind != OutcomeKind::Rejected);
@@ -1148,5 +1194,44 @@ mod tests {
             }),
             Err(AgentError::AliasRetired(_))
         ));
+    }
+
+    #[test]
+    fn one_message_fans_out_to_one_row_per_agent_with_its_chain() {
+        let (_temp, _state, mut queue) = fixture();
+        let first = pin(&mut queue, ALIAS, false);
+        let second = pin(&mut queue, OTHER_ALIAS, false);
+        let stamped = |agent| NewMail {
+            agent,
+            sender_route: ROUTE.into(),
+            message_id: MESSAGE.into(),
+            delivery: DELIVERY.into(),
+            created_ms: NOW,
+            expires_ms: EXPIRES,
+            chain: Some(ChainStamp {
+                chain_id: CHAIN.into(),
+                hop: HOP,
+            }),
+        };
+        let first_row = queue.enqueue(&stamped(first)).unwrap();
+        let second_row = queue.enqueue(&stamped(second)).unwrap();
+        assert_ne!(first_row, second_row);
+        assert_eq!(queue.enqueue(&stamped(first)).unwrap(), first_row);
+        assert_eq!(
+            queue.queued_id(&second, ROUTE, MESSAGE).unwrap(),
+            Some(second_row)
+        );
+        assert!(queue.dead_letter(first_row, REASON, NOW).unwrap());
+        assert_eq!(
+            queue
+                .outcome_of(&first, ROUTE, MESSAGE)
+                .unwrap()
+                .unwrap()
+                .chain,
+            stamped(first).chain
+        );
+        assert!(queue.outcome_of(&second, ROUTE, MESSAGE).unwrap().is_none());
+        assert!(queue.requeue(first_row, EXPIRES).unwrap());
+        assert_eq!(queue.queued(&first).unwrap()[0].mail, stamped(first));
     }
 }

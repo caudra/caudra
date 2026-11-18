@@ -2,20 +2,29 @@
 //! became of it for each recipient, and how far each session has caught up
 //! on every topic. One database serves every project, so retention is global.
 
+mod commissions;
 mod groups;
 
-pub(crate) use groups::SCHEMA as GROUP_SCHEMA;
+pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
+pub use commissions::{
+    Approval, COMMISSION_EVENT, Claimed, Commission, CommissionError, CommissionState, Commissions,
+    DEADLINE_EXCEEDED, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_KEY_BYTES,
+    MAX_OPEN_COMMISSIONS, MAX_OPEN_PER_ASSIGNEE, MAX_REASON_BYTES, MAX_RESULT_BYTES, NewCommission,
+    Requested,
+};
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,
     MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, MAX_GROUPS, MAX_OUTSTANDING, PAUSED_BY_USER,
     QueuedWork, Recorded, WorkAttempt, WorkCounts, WorkDetail, WorkFence, WorkFilter, WorkGroup,
     WorkItem, WorkOutcome, WorkOwner, WorkRefusal, WorkState, Worker,
 };
+pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
 
 use crate::StateDir;
+use crate::mail_events::MailEventError;
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
 use rusqlite::types::{ToSql, Type};
-use rusqlite::{Row, TransactionBehavior, params};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -127,6 +136,8 @@ pub enum MessageLogError {
     Refused(#[from] WorkRefusal),
     #[error("could not draw a random lease token: {0}")]
     Random(getrandom::Error),
+    #[error(transparent)]
+    Event(#[from] MailEventError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,42 +332,11 @@ impl MessageLog {
         max_work: usize,
     ) -> Result<Recorded, MessageLogError> {
         let created = sql_ms(message.created_ms)?;
-        let sender = &message.sender;
         let transaction = self
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = transaction.execute(
-            "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
-                sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
-                text, reply_to, created_ms, sender_automation, sender_node, sender_token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-             ON CONFLICT (sender_route, message_id) DO NOTHING",
-            params![
-                sender.route,
-                message.message_id,
-                message.audience.kind(),
-                message.audience.topic(),
-                sender.session,
-                sender.name,
-                sender.handle,
-                sender.cwd,
-                sender.mode,
-                sender.permission,
-                sender.external,
-                message.text,
-                message.reply_to,
-                created,
-                sender.automation,
-                sender.node,
-                sender.token,
-            ],
-        )?;
-        let seq: i64 = transaction.query_row(
-            "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
-            params![sender.route, message.message_id],
-            |row| row.get(0),
-        )?;
+        let (seq, inserted) = insert_message(&transaction, message)?;
         for recipient in recipients {
             transaction.execute(
                 "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
@@ -374,7 +354,7 @@ impl MessageLog {
             )?;
         }
         let work = match message.audience.topic() {
-            Some(topic) if inserted > 0 => {
+            Some(topic) if inserted => {
                 groups::enqueue(&transaction, seq, topic, created, max_work)?
             }
             Some(_) => groups::queued(&transaction, seq)?,
@@ -685,6 +665,47 @@ impl MessageLog {
         )?;
         Ok(aged + excess)
     }
+}
+
+/// Records `message` unless its sender recorded it before, answering its
+/// sequence number and whether this call inserted it.
+fn insert_message(
+    connection: &Connection,
+    message: &NewMessage,
+) -> Result<(i64, bool), MessageLogError> {
+    let sender = &message.sender;
+    let inserted = connection.execute(
+        "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
+            sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
+            text, reply_to, created_ms, sender_automation, sender_node, sender_token)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT (sender_route, message_id) DO NOTHING",
+        params![
+            sender.route,
+            message.message_id,
+            message.audience.kind(),
+            message.audience.topic(),
+            sender.session,
+            sender.name,
+            sender.handle,
+            sender.cwd,
+            sender.mode,
+            sender.permission,
+            sender.external,
+            message.text,
+            message.reply_to,
+            sql_ms(message.created_ms)?,
+            sender.automation,
+            sender.node,
+            sender.token,
+        ],
+    )?;
+    let seq = connection.query_row(
+        "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
+        params![sender.route, message.message_id],
+        |row| row.get(0),
+    )?;
+    Ok((seq, inserted > 0))
 }
 
 fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {

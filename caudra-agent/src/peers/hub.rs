@@ -125,9 +125,14 @@ pub trait MailStore: Send + 'static {
     /// Drops pins of generated names last seen before `seen_before_ms` that
     /// hold no mail, answering how many.
     fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String>;
-    fn queued_id(&mut self, sender_route: &str, message_id: &str) -> Result<Option<i64>, String>;
-    /// Queues `mail` unless its sender route and message id are queued
-    /// already, answering the row either way.
+    fn queued_id(
+        &mut self,
+        agent: &AgentId,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<i64>, String>;
+    /// Queues `mail` unless its agent already has its sender route and
+    /// message id queued, answering the row either way.
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String>;
     /// `agent`'s mail, oldest row first.
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String>;
@@ -251,15 +256,22 @@ impl MailStore for MemoryMailStore {
         Ok(before - self.agents.len())
     }
 
-    fn queued_id(&mut self, sender_route: &str, message_id: &str) -> Result<Option<i64>, String> {
+    fn queued_id(
+        &mut self,
+        agent: &AgentId,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<i64>, String> {
         Ok(self.queue.values().find_map(|queued| {
-            (queued.mail.sender_route == sender_route && queued.mail.message_id == message_id)
+            (queued.mail.agent == *agent
+                && queued.mail.sender_route == sender_route
+                && queued.mail.message_id == message_id)
                 .then_some(queued.id)
         }))
     }
 
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String> {
-        if let Some(id) = self.queued_id(&mail.sender_route, &mail.message_id)? {
+        if let Some(id) = self.queued_id(&mail.agent, &mail.sender_route, &mail.message_id)? {
             return Ok(id);
         }
         self.next_id += 1;
@@ -1797,7 +1809,7 @@ impl<S: MailStore> RouterState<S> {
         };
         if let Some(row) = self
             .store
-            .queued_id(&sender_route, &delivery.message_id)
+            .queued_id(&pin.agent, &sender_route, &delivery.message_id)
             .map_err(QueueRefusal::Store)?
         {
             return Ok(Some((pin, row)));
@@ -1814,6 +1826,7 @@ impl<S: MailStore> RouterState<S> {
                 .map_err(|error| QueueRefusal::Store(error.to_string()))?,
             created_ms: now,
             expires_ms: now.saturating_add(MAIL_RETENTION.as_millis() as u64),
+            chain: None,
         };
         let row = self.store.enqueue(&mail).map_err(QueueRefusal::Store)?;
         Ok(Some((pin, row)))
@@ -2093,10 +2106,11 @@ mod tests {
         }
         fn queued_id(
             &mut self,
+            agent: &AgentId,
             sender_route: &str,
             message_id: &str,
         ) -> Result<Option<i64>, String> {
-            self.0.queued_id(sender_route, message_id)
+            self.0.queued_id(agent, sender_route, message_id)
         }
         fn enqueue(&mut self, _: &NewMail) -> Result<i64, String> {
             Err(DISK_FULL.into())
@@ -2530,6 +2544,7 @@ mod tests {
                         per_hour: 1.try_into().unwrap(),
                     },
                     budget: None,
+                    subscriptions: Default::default(),
                 },
             },
         );
@@ -2978,6 +2993,7 @@ mod tests {
                 delivery: String::new(),
                 created_ms: wall_ms(),
                 expires_ms: u64::MAX,
+                chain: None,
             };
             store.queue.insert(
                 id,

@@ -145,6 +145,7 @@ fn new_definition(cwd: String, args: AgentDefinitionArgs, enabled: bool) -> Agen
             per_hour: DEFAULT_PER_HOUR,
         },
         budget: None,
+        subscriptions: Default::default(),
     };
     edited(defaults, args)
 }

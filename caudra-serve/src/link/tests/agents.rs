@@ -281,6 +281,7 @@ fn definition(cwd: &Path) -> AgentDefinition {
             per_hour: NonZeroU32::MIN,
         },
         budget: None,
+        subscriptions: Default::default(),
     }
 }
 

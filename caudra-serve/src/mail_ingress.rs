@@ -290,7 +290,7 @@ fn reservation_response(reserved: Reservation, now: u64) -> Result<Option<Respon
     match reserved {
         Reservation::Replay(result) => Ok(Some(json_response(result))),
         Reservation::Charged => Ok(None),
-        Reservation::Revoked => Err(MailError::unauthorized()),
+        Reservation::Revoked | Reservation::SubscribeOnly => Err(MailError::unauthorized()),
         Reservation::Stale => Err(MailError::bad(STALE)),
         Reservation::Mismatch => Err(MailError::new(StatusCode::CONFLICT, MISMATCH)),
         Reservation::InFlight => Err(MailError::new(StatusCode::CONFLICT, IN_FLIGHT)),

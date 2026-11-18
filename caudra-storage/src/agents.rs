@@ -14,12 +14,14 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::StateDir;
 use crate::id::{AgentId, SessionId};
-use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
+use crate::sessions::{
+    SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize, to_i64,
+};
+use crate::topics::{MAX_PATTERNS, parse_pattern};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
+use crate::{StateDir, StorageError};
 
 /// Schema 59: identities split from their aliases, definition revisions and
 /// conversation bindings. Every `mail_agents` pin becomes a non-persistent
@@ -79,6 +81,15 @@ INSERT INTO agent_aliases
     SELECT alias, 1, agent_id, 0, created_ms, NULL FROM mail_agents;
 "#;
 
+/// Schema 60: the topics, consumer groups and broadcasts a persistent agent
+/// subscribes to by definition, so its mail for them is durable.
+pub(crate) const SUBSCRIPTIONS: &str = r#"
+ALTER TABLE agent_revisions ADD COLUMN topics TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE agent_revisions ADD COLUMN groups TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE agent_revisions ADD COLUMN broadcasts INTEGER NOT NULL DEFAULT 0
+    CHECK (broadcasts IN (0, 1));
+"#;
+
 pub const MAX_ALIAS_BYTES: usize = 64;
 /// Persistent agents that are not retired. Retired ones keep their records.
 pub const MAX_PERSISTENT_AGENTS: usize = 256;
@@ -88,19 +99,28 @@ pub const MAX_CWD_BYTES: usize = 4096;
 /// Bound on every short definition field: model, profile, mode, inbound
 /// policy, permission ceiling.
 pub const MAX_DEFINITION_FIELD_BYTES: usize = 256;
-pub const MAX_BUDGET_BYTES: usize = 16 * 1024;
+pub const MAX_SUBSCRIBED_TOPICS: usize = MAX_PATTERNS;
+pub const MAX_SUBSCRIBED_GROUPS: usize = 16;
+pub const MAX_GROUP_NAME_BYTES: usize = 64;
+/// Forwards a message may take from its chain's root before the hub refuses
+/// the next one, unless the agent's budget sets another.
+pub const DEFAULT_MAX_HOPS: u32 = 8;
+pub const MAX_HOPS: u32 = 64;
 
 const AGENT_COLUMNS: &str =
     "agent_id, node, origin_hub, persistent, generated, lifecycle, created_ms, seen_ms";
 const ALIAS_COLUMNS: &str = "alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms";
 const REVISION_COLUMNS: &str = "agent_id, revision, cwd, model, profile, mode, inbound_policy, \
-     permission_ceiling, enabled, max_concurrent, wakes_per_hour, budget, created_ms";
+     permission_ceiling, enabled, max_concurrent, wakes_per_hour, budget, created_ms, topics, groups, \
+     broadcasts";
 const AGENT_ID_FIELD: &str = "agent_id";
 const LIFECYCLE_FIELD: &str = "agents.lifecycle";
 const TIME_FIELD: &str = "agent time";
 const GENERATION_FIELD: &str = "agent generation";
 const WAKE_FIELD: &str = "agent_revisions wake limit";
 const BUDGET_FIELD: &str = "agent_revisions.budget";
+const TOPICS_FIELD: &str = "agent_revisions.topics";
+const GROUPS_FIELD: &str = "agent_revisions.groups";
 const SESSION_FIELD: &str = "agent_conversations.session_id";
 const PERSISTENT_FIELD: &str = "persistent agent count";
 const EMPTY_ALIAS: &str = "alias is empty";
@@ -109,8 +129,13 @@ const RELATIVE_CWD: &str = "cwd must be an absolute path on the agent's node";
 const LONG_CWD: &str = "cwd is too long";
 const LONG_FIELD: &str = "a definition field is too long";
 const EMPTY_FIELD: &str = "mode, inbound policy and permission ceiling must be set";
-const BUDGET_NOT_OBJECT: &str = "budget policy must be a JSON object";
-const LONG_BUDGET: &str = "budget policy is too large";
+const INVALID_USD: &str = "budget amounts must be finite and not negative";
+const INVALID_HOPS: &str = "max hops must be 1 to 64";
+const ZERO_CHAIN_TURNS: &str = "chain turns must be at least 1";
+const TOO_MANY_TOPICS: &str = "an agent subscribes to at most 16 topic patterns";
+const INVALID_TOPIC_PATTERN: &str = "a subscribed topic pattern is invalid";
+const TOO_MANY_GROUPS: &str = "an agent joins at most 16 consumer groups";
+const INVALID_GROUP_NAME: &str = "a consumer group name is empty or too long";
 
 // `paused` stops wakes while mail still queues. `retired` is terminal: the
 // agent never wakes or changes again and its alias is a tombstone.
@@ -245,8 +270,97 @@ pub struct AgentDefinition {
     pub permission_ceiling: String,
     pub enabled: bool,
     pub wake: WakeLimits,
-    /// Phase 4 budget policy, a JSON object.
-    pub budget: Option<Value>,
+    /// `None` spends without a limit of its own.
+    pub budget: Option<AgentBudget>,
+    #[serde(flatten)]
+    pub subscriptions: AgentSubscriptions,
+}
+
+/// What an agent may spend, in US dollars at list price, and how far mail
+/// may travel from its chain's root to wake it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_usd: Option<f64>,
+    /// Spend one chain may cause across every agent it wakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_usd: Option<f64>,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u32,
+    /// Turns one chain may cause, which also bounds unpriced models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_turns: Option<u32>,
+}
+
+impl Default for AgentBudget {
+    fn default() -> Self {
+        Self {
+            daily_usd: None,
+            chain_usd: None,
+            max_hops: DEFAULT_MAX_HOPS,
+            chain_turns: None,
+        }
+    }
+}
+
+impl AgentBudget {
+    fn validate(&self) -> Result<(), AgentError> {
+        let invalid_usd = |usd: Option<f64>| usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0);
+        if invalid_usd(self.daily_usd) || invalid_usd(self.chain_usd) {
+            return Err(AgentError::InvalidDefinition(INVALID_USD));
+        }
+        if !(1..=MAX_HOPS).contains(&self.max_hops) {
+            return Err(AgentError::InvalidDefinition(INVALID_HOPS));
+        }
+        if self.chain_turns == Some(0) {
+            return Err(AgentError::InvalidDefinition(ZERO_CHAIN_TURNS));
+        }
+        Ok(())
+    }
+}
+
+fn default_max_hops() -> u32 {
+    DEFAULT_MAX_HOPS
+}
+
+/// The mail a persistent agent receives durably, waking it, besides what
+/// is sent to it by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSubscriptions {
+    /// Topic patterns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
+    /// Consumer groups it takes work from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broadcasts: bool,
+}
+
+impl AgentSubscriptions {
+    fn validate(&self) -> Result<(), AgentError> {
+        if self.topics.len() > MAX_SUBSCRIBED_TOPICS {
+            return Err(AgentError::InvalidDefinition(TOO_MANY_TOPICS));
+        }
+        if self
+            .topics
+            .iter()
+            .any(|pattern| parse_pattern(pattern).is_err())
+        {
+            return Err(AgentError::InvalidDefinition(INVALID_TOPIC_PATTERN));
+        }
+        if self.groups.len() > MAX_SUBSCRIBED_GROUPS {
+            return Err(AgentError::InvalidDefinition(TOO_MANY_GROUPS));
+        }
+        if self
+            .groups
+            .iter()
+            .any(|group| group.is_empty() || group.len() > MAX_GROUP_NAME_BYTES)
+        {
+            return Err(AgentError::InvalidDefinition(INVALID_GROUP_NAME));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -758,7 +872,7 @@ fn insert_revision(
     connection.execute(
         &format!(
             "INSERT INTO agent_revisions ({REVISION_COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             id.to_string(),
@@ -772,8 +886,17 @@ fn insert_revision(
             definition.enabled,
             definition.wake.max_concurrent.get(),
             definition.wake.per_hour.get(),
-            definition.budget.as_ref().map(Value::to_string),
+            definition
+                .budget
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(StorageError::from)
+                .map_err(SessionError::from)?,
             to_i64(now_ms, TIME_FIELD)?,
+            json_text(&definition.subscriptions.topics)?,
+            json_text(&definition.subscriptions.groups)?,
+            definition.subscriptions.broadcasts,
         ],
     )?;
     if let Some(dropped) = revision.checked_sub(MAX_REVISIONS) {
@@ -829,15 +952,15 @@ fn validate(definition: &AgentDefinition) -> Result<(), AgentError> {
     {
         return Err(AgentError::InvalidDefinition(LONG_FIELD));
     }
-    match &definition.budget {
-        Some(budget) if !budget.is_object() => {
-            Err(AgentError::InvalidDefinition(BUDGET_NOT_OBJECT))
-        }
-        Some(budget) if budget.to_string().len() > MAX_BUDGET_BYTES => {
-            Err(AgentError::InvalidDefinition(LONG_BUDGET))
-        }
-        _ => Ok(()),
+    if let Some(budget) = &definition.budget {
+        budget.validate()?;
     }
+    definition.subscriptions.validate()
+}
+
+fn json_text(values: &[String]) -> Result<String, AgentError> {
+    serde_json::to_string(values)
+        .map_err(|error| AgentError::Session(StorageError::from(error).into()))
 }
 
 /// Absolute on a Unix or a Windows node: the hub cannot ask its own OS.
@@ -900,12 +1023,7 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
     };
     let budget = row
         .get::<_, Option<String>>(11)?
-        .map(|budget| {
-            serde_json::from_str(&budget).map_err(|error| SessionError::CorruptDatabaseValue {
-                field: BUDGET_FIELD,
-                reason: error.to_string(),
-            })
-        })
+        .map(|budget| deserialize_json(&budget, BUDGET_FIELD))
         .transpose()?;
     Ok(Revision {
         agent: agent_id(row, 0)?,
@@ -923,6 +1041,11 @@ fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
                 per_hour: wake(10)?,
             },
             budget,
+            subscriptions: AgentSubscriptions {
+                topics: deserialize_json(&row.get::<_, String>(13)?, TOPICS_FIELD)?,
+                groups: deserialize_json(&row.get::<_, String>(14)?, GROUPS_FIELD)?,
+                broadcasts: row.get(15)?,
+            },
         },
         created_ms: from_i64(row.get(12)?, TIME_FIELD)?,
     })
@@ -935,14 +1058,14 @@ mod tests {
     use std::thread;
 
     use rusqlite::params;
-    use serde_json::json;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     use super::{
-        AgentDefinition, AgentError, AgentRegistry, BUDGET_NOT_OBJECT, EMPTY_FIELD, LONG_ALIAS,
-        Lifecycle, MAX_ALIAS_BYTES, MAX_PERSISTENT_AGENTS, MAX_REVISIONS, NewAgent, RELATIVE_CWD,
-        Resolution, WakeLimits,
+        AgentBudget, AgentDefinition, AgentError, AgentRegistry, AgentSubscriptions,
+        DEFAULT_MAX_HOPS, EMPTY_FIELD, INVALID_GROUP_NAME, INVALID_HOPS, INVALID_TOPIC_PATTERN,
+        INVALID_USD, LONG_ALIAS, Lifecycle, MAX_ALIAS_BYTES, MAX_PERSISTENT_AGENTS, MAX_REVISIONS,
+        NewAgent, RELATIVE_CWD, Resolution, WakeLimits,
     };
     use crate::StateDir;
     use crate::id::{AgentId, SessionId};
@@ -959,6 +1082,11 @@ mod tests {
     const OTHER_MODEL: &str = "anthropic/claude-sonnet";
     const NOW: u64 = 1_800_000_000_000;
     const BINDERS: usize = 4;
+    const DAILY_USD: f64 = 5.0;
+    const TOPIC_PATTERN: &str = "ci.*";
+    const INVALID_PATTERN: &str = "CI";
+    const GROUP: &str = "reviewers";
+    const LEGACY_BUDGET: &str = r#"{"daily_usd":5}"#;
 
     enum History {
         NeverBound,
@@ -1010,6 +1138,14 @@ mod tests {
                 per_hour: NonZeroU32::MIN,
             },
             budget: None,
+            subscriptions: Default::default(),
+        }
+    }
+
+    fn budget(daily_usd: f64) -> AgentBudget {
+        AgentBudget {
+            daily_usd: Some(daily_usd),
+            ..AgentBudget::default()
         }
     }
 
@@ -1027,7 +1163,12 @@ mod tests {
         let agent = persistent(&mut registry, ALIAS);
         let changed = AgentDefinition {
             model: Some(OTHER_MODEL.into()),
-            budget: Some(json!({ "daily_usd": 5 })),
+            budget: Some(budget(DAILY_USD)),
+            subscriptions: AgentSubscriptions {
+                topics: vec![TOPIC_PATTERN.into()],
+                groups: vec![GROUP.into()],
+                broadcasts: true,
+            },
             ..definition()
         };
         assert_eq!(
@@ -1291,7 +1432,10 @@ mod tests {
 
     #[test_case(|definition| definition.cwd = "project".into(), RELATIVE_CWD; "relative_cwd")]
     #[test_case(|definition| definition.mode = String::new(), EMPTY_FIELD; "empty_mode")]
-    #[test_case(|definition| definition.budget = Some(json!(5)), BUDGET_NOT_OBJECT; "scalar_budget")]
+    #[test_case(|definition| definition.budget = Some(budget(-1.0)), INVALID_USD; "negative_budget")]
+    #[test_case(|definition| definition.budget = Some(AgentBudget { max_hops: 0, ..budget(1.0) }), INVALID_HOPS; "zero_hops")]
+    #[test_case(|definition| definition.subscriptions.topics = vec![INVALID_PATTERN.into()], INVALID_TOPIC_PATTERN; "invalid_topic")]
+    #[test_case(|definition| definition.subscriptions.groups = vec![String::new()], INVALID_GROUP_NAME; "empty_group")]
     fn invalid_definitions_are_refused(change: fn(&mut AgentDefinition), reason: &str) {
         let (_temp, _state, mut registry) = fixture();
         let mut invalid = definition();
@@ -1325,5 +1469,22 @@ mod tests {
             registry.bind_alias(&"a".repeat(MAX_ALIAS_BYTES + 1), &agent.id, NOW),
             Err(AgentError::InvalidAlias(LONG_ALIAS))
         ));
+    }
+
+    #[test]
+    fn a_stored_budget_from_before_typed_budgets_still_loads() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        registry
+            .database
+            .connection()
+            .execute(
+                "UPDATE agent_revisions SET budget = ?2 WHERE agent_id = ?1",
+                params![agent.to_string(), LEGACY_BUDGET],
+            )
+            .unwrap();
+        let stored = registry.current(&agent).unwrap().unwrap().definition.budget;
+        assert_eq!(stored, Some(budget(DAILY_USD)));
+        assert_eq!(stored.unwrap().max_hops, DEFAULT_MAX_HOPS);
     }
 }

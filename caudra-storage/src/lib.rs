@@ -16,6 +16,7 @@ pub mod backups;
 pub mod board;
 #[path = "sessions/cache_warming.rs"]
 pub mod cache_warming;
+pub mod chains;
 pub mod changelog;
 pub mod checkout;
 pub mod commit_origins;
@@ -38,6 +39,7 @@ pub mod learning;
 pub mod local_documents;
 pub mod log;
 pub mod mail;
+pub mod mail_events;
 pub mod mail_ingress;
 pub mod mail_journal;
 pub mod mcp_trust;

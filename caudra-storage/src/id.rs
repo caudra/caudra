@@ -127,6 +127,10 @@ id_kinds! {
     Agent / AgentId => "agt",
     /// A hub ingress token, which machines outside every session post mail with.
     MailToken / MailTokenId => "mtk",
+    /// A structured request one agent makes of another.
+    Commission / CommissionId => "com",
+    /// A durable cursor an ingress token reads the hub's mail events through.
+    Subscription / SubscriptionId => "sub",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,

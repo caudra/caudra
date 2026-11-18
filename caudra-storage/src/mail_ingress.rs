@@ -79,6 +79,22 @@ text_enum! {
     }
 }
 
+/// What a token is for. A `subscribe` token only reads the hub's mail
+/// events and can never send.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeKind {
+    #[default]
+    Send,
+    Subscribe,
+}
+
+impl ScopeKind {
+    fn is_send(&self) -> bool {
+        *self == Self::Send
+    }
+}
+
 /// What a token may reach: `@alias` names and topic patterns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenScopes {
@@ -86,6 +102,8 @@ pub struct TokenScopes {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "ScopeKind::is_send")]
+    pub kind: ScopeKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +175,8 @@ pub enum Reservation {
     Mismatch,
     /// The token is revoked or unknown.
     Revoked,
+    /// The token may only subscribe to mail events.
+    SubscribeOnly,
     RateLimited,
     DailyMessages,
     DailyBytes,
@@ -297,7 +317,7 @@ impl IngressTokens {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let limits = transaction
             .query_row(
-                "SELECT rate_per_minute, daily_messages, daily_bytes FROM mail_tokens
+                "SELECT rate_per_minute, daily_messages, daily_bytes, scopes FROM mail_tokens
                  WHERE token_id = ?1 AND revoked_ms IS NULL",
                 [&token],
                 |row| {
@@ -305,13 +325,17 @@ impl IngressTokens {
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((rate_per_minute, daily_messages, daily_bytes)) = limits else {
+        let Some((rate_per_minute, daily_messages, daily_bytes, scopes)) = limits else {
             return Ok(Reservation::Revoked);
         };
+        if deserialize_json::<TokenScopes>(&scopes, SCOPES_FIELD)?.kind == ScopeKind::Subscribe {
+            return Ok(Reservation::SubscribeOnly);
+        }
         let now = to_i64(now_ms, TIME_FIELD)?;
         transaction.execute(
             "DELETE FROM mail_idempotency WHERE token_id = ?1 AND created_ms <= ?2",
@@ -485,7 +509,7 @@ mod tests {
 
     use super::{
         IDEMPOTENCY_RETENTION_MS, IngressRequest, IngressTokens, NewIngressToken, Reservation,
-        SecretHash, TIMESTAMP_WINDOW_MS, TokenLimits, TokenPolicy, TokenScopes,
+        ScopeKind, SecretHash, TIMESTAMP_WINDOW_MS, TokenLimits, TokenPolicy, TokenScopes,
     };
     use crate::StateDir;
     use crate::id::MailTokenId;
@@ -523,6 +547,7 @@ mod tests {
                     scopes: TokenScopes {
                         aliases: vec![ALIAS.into()],
                         topics: vec![TOPIC.into()],
+                        kind: ScopeKind::Send,
                     },
                     policy: TokenPolicy::Hold,
                     limits,
@@ -567,6 +592,33 @@ mod tests {
             assert_eq!(stored.label, change.label);
             assert_eq!(reopened.lookup(&SecretHash::of(SECRET)).unwrap(), updated);
         }
+    }
+
+    #[test_case(ScopeKind::Send, Reservation::Charged; "send")]
+    #[test_case(ScopeKind::Subscribe, Reservation::SubscribeOnly; "subscribe")]
+    fn a_subscribe_token_cannot_send(kind: ScopeKind, expected: Reservation) {
+        let (_temp, state, mut tokens, id) = fixture(limits());
+        let scopes = TokenScopes {
+            aliases: vec![ALIAS.into()],
+            topics: vec![TOPIC.into()],
+            kind,
+        };
+        let change = NewIngressToken {
+            signed: false,
+            label: LABEL.into(),
+            scopes: scopes.clone(),
+            policy: TokenPolicy::Hold,
+            limits: limits(),
+        };
+        tokens.update(&id, &change).unwrap();
+        assert_eq!(
+            IngressTokens::open(&state).unwrap().list().unwrap()[0].scopes,
+            scopes
+        );
+        assert_eq!(
+            tokens.reserve(&request(id, REQUEST, 1), NOW).unwrap(),
+            expected
+        );
     }
 
     #[test_case(false; "past")]

@@ -113,9 +113,14 @@ impl MailStore for SqliteMailStore {
             .map_err(|error| error.to_string())
     }
 
-    fn queued_id(&mut self, sender_route: &str, message_id: &str) -> Result<Option<i64>, String> {
+    fn queued_id(
+        &mut self,
+        agent: &AgentId,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<i64>, String> {
         self.queue
-            .queued_id(sender_route, message_id)
+            .queued_id(agent, sender_route, message_id)
             .map_err(|error| error.to_string())
     }
 
@@ -216,6 +221,7 @@ mod tests {
             delivery: DELIVERY.into(),
             created_ms: NOW,
             expires_ms: EXPIRES,
+            chain: None,
         }
     }
 
@@ -325,11 +331,18 @@ mod tests {
         let first_mail = mail(&first);
         let first_id = store.enqueue(&first_mail).unwrap();
         store.attempted(first_id).unwrap();
-        let mut duplicate = mail(&second);
+        let mut duplicate = first_mail.clone();
         duplicate.delivery = OTHER_DELIVERY.into();
         duplicate.expires_ms += 1;
         assert_eq!(store.enqueue(&duplicate).unwrap(), first_id);
-        assert_eq!(store.queued_id(ROUTE, MESSAGE).unwrap(), Some(first_id));
+        assert_eq!(
+            store.queued_id(&first.agent, ROUTE, MESSAGE).unwrap(),
+            Some(first_id)
+        );
+        assert_eq!(
+            store.queued_id(&second.agent, ROUTE, MESSAGE).unwrap(),
+            None
+        );
 
         let mut other_message = first_mail.clone();
         other_message.message_id = OTHER_MESSAGE.into();
@@ -377,7 +390,10 @@ mod tests {
         store.delete(second_id).unwrap();
         store.delete(second_id).unwrap();
         store.attempted(MISSING_ROW).unwrap();
-        assert_eq!(store.queued_id(ROUTE, OTHER_MESSAGE).unwrap(), None);
+        assert_eq!(
+            store.queued_id(&first.agent, ROUTE, OTHER_MESSAGE).unwrap(),
+            None
+        );
         assert_eq!(
             store.counts(&first.agent).unwrap(),
             MailCounts { agent: 2, total: 2 }

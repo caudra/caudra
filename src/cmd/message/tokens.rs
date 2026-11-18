@@ -85,6 +85,7 @@ fn token_scopes(scopes: TokenScopeArgs) -> TokenScopes {
     TokenScopes {
         aliases: scopes.to,
         topics: scopes.topics,
+        ..TokenScopes::default()
     }
 }
 

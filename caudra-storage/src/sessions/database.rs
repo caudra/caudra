@@ -56,6 +56,44 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Undoes schema 60, restoring schema 59's queue with its rows and
+/// AUTOINCREMENT high-water mark.
+#[cfg(test)]
+macro_rules! commissions_downgrade {
+    () => {
+        "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
+         DROP TABLE spend_reports; DROP TABLE agent_spend; DROP TABLE chains; \
+         DROP TABLE mail_links; \
+         DELETE FROM work_groups WHERE internal = 1; \
+         ALTER TABLE work_groups DROP COLUMN internal; \
+         ALTER TABLE group_work DROP COLUMN hop; ALTER TABLE group_work DROP COLUMN chain_id; \
+         ALTER TABLE agent_revisions DROP COLUMN broadcasts; \
+         ALTER TABLE agent_revisions DROP COLUMN groups; \
+         ALTER TABLE agent_revisions DROP COLUMN topics; \
+         ALTER TABLE mail_outcomes DROP COLUMN hop; ALTER TABLE mail_outcomes DROP COLUMN chain_id; \
+         DROP INDEX mail_queue_chain; DROP INDEX mail_queue_agent_id; DROP INDEX mail_queue_expires; \
+         ALTER TABLE mail_queue RENAME TO mail_queue_v60; \
+         CREATE TABLE mail_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             agent_id TEXT NOT NULL REFERENCES agents(agent_id), \
+             sender_route TEXT NOT NULL, message_id TEXT NOT NULL, delivery TEXT NOT NULL, \
+             created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, \
+             attempts INTEGER NOT NULL DEFAULT 0, problem TEXT, \
+             admission TEXT CHECK (admission IN ('delivered', 'held', 'queued')), \
+             settlement_token TEXT, admitted_ms INTEGER, \
+             CHECK ((admission IS NULL) = (settlement_token IS NULL)), \
+             CHECK ((admission IS NULL) = (admitted_ms IS NULL)), \
+             UNIQUE (sender_route, message_id)) STRICT; \
+         CREATE INDEX mail_queue_agent_id ON mail_queue(agent_id, id); \
+         CREATE INDEX mail_queue_expires ON mail_queue(expires_ms); \
+         INSERT INTO mail_queue SELECT id, agent_id, sender_route, message_id, delivery, \
+             created_ms, expires_ms, attempts, problem, admission, settlement_token, admitted_ms \
+             FROM mail_queue_v60; \
+         DELETE FROM sqlite_sequence WHERE name = 'mail_queue'; \
+         UPDATE sqlite_sequence SET name = 'mail_queue' WHERE name = 'mail_queue_v60'; \
+         DROP TABLE mail_queue_v60;"
+    };
+}
+
 /// Undoes schema 59, restoring schema 57's empty pin and queue tables.
 #[cfg(test)]
 macro_rules! agents_downgrade {
@@ -126,12 +164,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 59 to 52, for the tests here and in the modules below that
+/// Undoes schemas 60 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            commissions_downgrade!(),
             agents_downgrade!(),
             mail_ingress_downgrade!(),
             mail_downgrade!(),
@@ -200,7 +239,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 59;
+const SCHEMA_VERSION: i64 = 60;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1184,6 +1223,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 59,
         sql: crate::agents::TABLES,
     },
+    Migration {
+        from: 59,
+        to: 60,
+        sql: crate::mail::FAN_OUT,
+    },
 ];
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
@@ -1485,7 +1529,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{}{}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1519,9 +1563,20 @@ fn full_schema() -> String {
         crate::mail_ingress::TABLES,
         crate::agents::TABLES,
         crate::mail::SETTLEMENT,
-        crate::mail_journal::TABLE
+        crate::mail_journal::TABLE,
+        crate::mail::FAN_OUT,
+        COMMISSIONS_SCHEMA.concat()
     )
 }
+
+/// What schema 60 adds besides [`crate::mail::FAN_OUT`], in order.
+const COMMISSIONS_SCHEMA: [&str; 5] = [
+    crate::agents::SUBSCRIPTIONS,
+    crate::chains::TABLES,
+    crate::messages::COMMISSION_GROUP_SCHEMA,
+    crate::messages::COMMISSIONS_TABLE,
+    crate::mail_events::TABLES,
+];
 
 /// One turn on its way into [`usage_ledger`](USAGE_LEDGER_TABLE). Borrowed
 /// because the caller already owns every string and this runs per turn.
@@ -6865,6 +6920,11 @@ fn migrate_to_current(
             transaction.execute_batch(crate::mail::SETTLEMENT)?;
             transaction.execute_batch(crate::mail_journal::TABLE)?;
         }
+        if step.to == 60 {
+            for sql in COMMISSIONS_SCHEMA {
+                transaction.execute_batch(sql)?;
+            }
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
             label: COMMIT_PHASE,
@@ -8477,7 +8537,7 @@ mod tests {
     use std::sync::{Barrier, mpsc};
 
     use super::*;
-    use crate::agents::{AgentRegistry, Lifecycle, Resolution};
+    use crate::agents::{AgentBudget, AgentRegistry, AgentSubscriptions, Lifecycle, Resolution};
     use crate::automation::{
         AutomationActionKind, AutomationActionStatus, AutomationArming, AutomationDelivery,
         AutomationFiringStatus, AutomationOrigin, AutomationScope, AutomationTrigger,
@@ -8649,7 +8709,11 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const AGENTS_DOWNGRADE: &str = agents_downgrade!();
+    const COMMISSIONS_DOWNGRADE: &str = commissions_downgrade!();
+    const COMMISSIONS_PREVIOUS_SCHEMA: i64 = 59;
+    const OLD_BUDGET: &str = r#"{"daily_usd":5}"#;
+    const OLD_DAILY_USD: f64 = 5.0;
+    const AGENTS_DOWNGRADE: &str = concat!(commissions_downgrade!(), agents_downgrade!());
     const AGENTS_PREVIOUS_SCHEMA: i64 = 58;
     const PIN_ALIAS: &str = "ci-watcher";
     const GENERATED_PIN_ALIAS: &str = "brave-otter";
@@ -8663,15 +8727,21 @@ mod tests {
     const QUEUED_MESSAGES: [&str; 3] = ["first", "second", "third"];
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
-    const MAIL_INGRESS_DOWNGRADE: &str = concat!(agents_downgrade!(), mail_ingress_downgrade!());
+    const MAIL_INGRESS_DOWNGRADE: &str = concat!(
+        commissions_downgrade!(),
+        agents_downgrade!(),
+        mail_ingress_downgrade!()
+    );
     const MAIL_INGRESS_PREVIOUS_SCHEMA: i64 = 57;
     const MAIL_DOWNGRADE: &str = concat!(
+        commissions_downgrade!(),
         agents_downgrade!(),
         mail_ingress_downgrade!(),
         mail_downgrade!()
     );
     const MAIL_PREVIOUS_SCHEMA: i64 = 56;
     const BOARD_DOWNGRADE: &str = concat!(
+        commissions_downgrade!(),
         agents_downgrade!(),
         mail_ingress_downgrade!(),
         mail_downgrade!(),
@@ -8679,6 +8749,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        commissions_downgrade!(),
         agents_downgrade!(),
         mail_ingress_downgrade!(),
         mail_downgrade!(),
@@ -8687,6 +8758,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        commissions_downgrade!(),
         agents_downgrade!(),
         mail_ingress_downgrade!(),
         mail_downgrade!(),
@@ -14696,7 +14768,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "deliveries",
             "cursors",
             "decisions",
-            "work_groups",
+            "work_groups WHERE internal = 0",
             "group_work",
             "work_attempts",
         ] {
@@ -16729,9 +16801,127 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 delivery: PIN_DELIVERY.into(),
                 created_ms: PIN_CREATED_MS as u64,
                 expires_ms: PIN_EXPIRES_MS as u64,
+                chain: None,
             })
             .unwrap();
         assert!(next > high_water, "a migrated queue reused row id {next}");
+    }
+
+    #[test]
+    fn commissions_migration_keeps_the_queue_its_ids_and_old_budgets() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(COMMISSIONS_DOWNGRADE)
+            .unwrap();
+        let (agent, other) = (AgentId::generate(), AgentId::generate());
+        for id in [agent, other] {
+            database
+                .connection
+                .execute(
+                    "INSERT INTO agents (agent_id, node, origin_hub, persistent, generated,
+                         lifecycle, created_ms, seen_ms)
+                     VALUES (?1, ?2, ?3, 1, 0, 'active', ?4, ?4)",
+                    params![id.to_string(), PIN_NODE, PIN_HUB, PIN_CREATED_MS],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .execute(
+                "INSERT INTO agent_revisions (agent_id, revision, cwd, mode, inbound_policy,
+                     permission_ceiling, enabled, max_concurrent, wakes_per_hour, budget, created_ms)
+                 VALUES (?1, 1, ?2, 'build', 'open', 'ask', 1, 1, 1, ?3, ?4)",
+                params![agent.to_string(), CWD, OLD_BUDGET, PIN_CREATED_MS],
+            )
+            .unwrap();
+        for message in QUEUED_MESSAGES {
+            database
+                .connection
+                .execute(
+                    "INSERT INTO mail_queue
+                     (agent_id, sender_route, message_id, delivery, created_ms, expires_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        agent.to_string(),
+                        PIN_ROUTE,
+                        message,
+                        PIN_DELIVERY,
+                        PIN_CREATED_MS,
+                        PIN_EXPIRES_MS
+                    ],
+                )
+                .unwrap();
+        }
+        let high_water: i64 = database
+            .connection
+            .query_row("SELECT max(id) FROM mail_queue", [], |row| row.get(0))
+            .unwrap();
+        database
+            .connection
+            .execute("DELETE FROM mail_queue WHERE id = ?1", [high_water])
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", COMMISSIONS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let sequence: i64 = migrated
+            .connection
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'mail_queue'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sequence, high_water);
+        drop(migrated);
+        let revision = AgentRegistry::open(&state)
+            .unwrap()
+            .current(&agent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            revision.definition.budget,
+            Some(AgentBudget {
+                daily_usd: Some(OLD_DAILY_USD),
+                ..AgentBudget::default()
+            })
+        );
+        assert_eq!(
+            revision.definition.subscriptions,
+            AgentSubscriptions::default()
+        );
+        let queue = MailQueue::open(&state).unwrap();
+        assert_eq!(
+            queue.queued(&agent).unwrap().len(),
+            QUEUED_MESSAGES.len() - 1
+        );
+        for recipient in [agent, other] {
+            let next = queue
+                .enqueue(&NewMail {
+                    agent: recipient,
+                    sender_route: PIN_ROUTE.into(),
+                    message_id: PIN_ALIAS.into(),
+                    delivery: PIN_DELIVERY.into(),
+                    created_ms: PIN_CREATED_MS as u64,
+                    expires_ms: PIN_EXPIRES_MS as u64,
+                    chain: None,
+                })
+                .unwrap();
+            assert!(next > high_water, "a migrated queue reused row id {next}");
+        }
     }
 
     #[test_case(true; "committed_save")]
@@ -17782,6 +17972,8 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&COMMISSIONS_SCHEMA.concat(), "")
+                    .replace(crate::mail::FAN_OUT, "")
                     .replace(crate::mail_journal::TABLE, "")
                     .replace(crate::mail::SETTLEMENT, "")
                     .replace(crate::agents::TABLES, "")
@@ -17912,6 +18104,8 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&COMMISSIONS_SCHEMA.concat(), "")
+                    .replace(crate::mail::FAN_OUT, "")
                     .replace(crate::mail_journal::TABLE, "")
                     .replace(crate::mail::SETTLEMENT, "")
                     .replace(crate::agents::TABLES, "")
