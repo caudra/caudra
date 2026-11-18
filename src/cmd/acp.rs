@@ -405,7 +405,7 @@ pub(super) fn prepare(
     let stored_tools = stored_tools(cli.startup.features)?;
     let accounts = accounts(model_arg, &config.provider, &storage);
     let forks = HostForks::default();
-    let peer_host = headless::messaging_host(config.agent.features, &config.agent.messaging);
+    let peer_host = headless::messaging_host(config.agent.features);
     Ok(Served {
         params: AcpParams {
             model,

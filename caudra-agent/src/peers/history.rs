@@ -11,12 +11,10 @@ use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
-    ChannelSummary, DeliveryRecord, HistoryChannel, HistoryVersion, MessageLog, MessageLogError,
-    MessageRecipient, NewMessage, QueuedWork, Retention, StoredMessage, TopicSummary, WorkRefusal,
+    MessageLog, MessageLogError, MessageRecipient, NewMessage, Retention, WorkRefusal,
 };
 use flume::{Receiver, Sender};
 
-use super::topics::pattern_matches;
 use super::wall_ms;
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -170,22 +168,6 @@ impl MessageHistory {
             .await
     }
 
-    /// Records a publication with the work it queues for consumer groups,
-    /// refusing it whole when more than `max_work` groups would take it.
-    pub(super) async fn record_publication(
-        &self,
-        message: NewMessage,
-        recipients: Vec<MessageRecipient>,
-        max_work: usize,
-    ) -> Result<Result<Vec<QueuedWork>, WorkRefusal>, String> {
-        self.decide(move |log| {
-            Ok(log
-                .record_publication(&message, &recipients, max_work)?
-                .work)
-        })
-        .await
-    }
-
     /// How many consumer groups a publication on `audience` would queue
     /// work for.
     pub(super) async fn group_destinations(
@@ -217,102 +199,6 @@ impl MessageHistory {
                 wall_ms(),
             )
         });
-    }
-
-    pub(super) fn transition(
-        &self,
-        sender_route: String,
-        message_id: String,
-        recipient: MessageRecipient,
-        status: &'static str,
-        reason: Option<String>,
-    ) {
-        self.report(move |log| {
-            log.transition(
-                &sender_route,
-                &message_id,
-                &recipient,
-                status,
-                reason.as_deref(),
-                wall_ms(),
-            )
-        });
-    }
-
-    pub(super) fn seen(&self, session: String, sender_route: String, message_id: String) {
-        self.report(move |log| log.mark_seen(&session, &sender_route, &message_id));
-    }
-
-    pub(super) async fn unseen(
-        &self,
-        session: String,
-        patterns: Vec<String>,
-        limit: usize,
-    ) -> Result<Vec<StoredMessage>, String> {
-        self.query(move |log| {
-            log.unseen(
-                &session,
-                |topic| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern_matches(pattern, topic))
-                },
-                limit,
-            )
-        })
-        .await
-    }
-
-    pub(super) async fn directory(&self) -> Result<Vec<TopicSummary>, String> {
-        self.query(|log| log.directory()).await
-    }
-
-    /// Messages on every stored topic `pattern` matches, or on broadcasts
-    /// without one, newest first.
-    pub(super) async fn history(
-        &self,
-        pattern: Option<String>,
-        before: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<StoredMessage>, String> {
-        self.query(move |log| {
-            let channel = match pattern {
-                Some(pattern) => HistoryChannel::Topics(
-                    log.directory()?
-                        .into_iter()
-                        .map(|summary| summary.topic)
-                        .filter(|topic| pattern_matches(&pattern, topic))
-                        .collect(),
-                ),
-                None => HistoryChannel::Broadcast,
-            };
-            log.history(&channel, before, limit)
-        })
-        .await
-    }
-
-    pub(super) async fn channels(&self, session: String) -> Result<Vec<ChannelSummary>, String> {
-        self.query(move |log| log.channels(&session)).await
-    }
-
-    /// Messages on `channel`, newest first, with every recipient's outcome.
-    pub(super) async fn channel_page(
-        &self,
-        channel: HistoryChannel,
-        before: Option<i64>,
-        limit: usize,
-    ) -> Result<(Vec<StoredMessage>, Vec<DeliveryRecord>), String> {
-        self.query(move |log| {
-            let messages = log.history(&channel, before, limit)?;
-            let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();
-            let deliveries = log.deliveries(&seqs)?;
-            Ok((messages, deliveries))
-        })
-        .await
-    }
-
-    pub(super) async fn version(&self) -> Result<HistoryVersion, String> {
-        self.query(|log| log.version()).await
     }
 }
 

@@ -10,7 +10,7 @@ use std::str::FromStr;
 use caudra_automation::event::WorkOutcome;
 use caudra_automation::meta::{INVALID_NAME, is_valid_name};
 use caudra_providers::PeerAudience;
-use caudra_storage::messages::{PAUSED_BY_USER, WorkItem, WorkRefusal, WorkState};
+use caudra_storage::messages::{PAUSED_BY_USER, WorkItem, WorkState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -163,17 +163,6 @@ impl SendFailure {
 
     pub(super) fn unavailable(reason: impl Into<String>) -> Self {
         Self::new(SendFailureKind::Unavailable, reason)
-    }
-
-    /// Why the history refused to record a publication.
-    pub(super) fn refused_work(refusal: WorkRefusal) -> Self {
-        let kind = match refusal {
-            WorkRefusal::BacklogFull(_)
-            | WorkRefusal::OutstandingFull
-            | WorkRefusal::GroupFanout { .. } => SendFailureKind::GroupFull,
-            _ => SendFailureKind::Unavailable,
-        };
-        Self::new(kind, refusal.to_string())
     }
 }
 

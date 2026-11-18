@@ -919,7 +919,7 @@ fn linked_messaging(
     storage: &StateDir,
 ) -> (Option<Arc<PeerHost>>, Option<MailLink>) {
     let host = (!remote)
-        .then(|| headless::messaging_host(config.agent.features, &config.agent.messaging))
+        .then(|| headless::messaging_host(config.agent.features))
         .flatten();
     let mail = host
         .as_deref()
@@ -1825,7 +1825,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         } else {
             cli.startup.features
         };
-        match PeerHost::start_listed(features, &stack.config.agent.messaging) {
+        match PeerHost::start_listed(features) {
             Ok(host) => host.map(Arc::new),
             Err(error) if messaging_flags => {
                 return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));

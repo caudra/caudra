@@ -18,8 +18,8 @@ use super::super::script::{parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
     Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, RecipientReceipt, Route,
-    SendReceipt, Sender, WireMode, audience_members, check_publication, check_text, handle_address,
-    lock, message_name, parse_handle_address, recipient_room, token, wall_ms,
+    SendReceipt, Sender, WireMode, check_text, handle_address, lock, message_name,
+    parse_handle_address, token, wall_ms,
 };
 use super::{MailRouter, MailStore, RouterState, root};
 
@@ -30,8 +30,8 @@ pub const MAX_COMMAND_ROWS: usize = 500;
 
 /// The message history and consumer groups of the hub's own database.
 pub struct HubHistory {
-    history: MessageHistory,
-    max_fanout: usize,
+    pub(super) history: MessageHistory,
+    pub(super) max_fanout: usize,
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
 }
@@ -44,6 +44,17 @@ impl HubHistory {
             max_fanout: messaging.max_fanout,
             _writer: writer,
         })
+    }
+
+    /// A history whose writer is gone, so it records nothing.
+    #[cfg(test)]
+    pub(crate) fn stopped() -> Self {
+        let (history, writer) = MessageHistory::stopped();
+        Self {
+            history,
+            max_fanout: MessagingConfig::default().max_fanout,
+            _writer: writer,
+        }
     }
 }
 
@@ -102,7 +113,10 @@ impl<S: MailStore> MailRouter<S> {
         };
         history
             .history
-            .record(delivery.history_entry(), vec![recipient.clone()])
+            .record(
+                delivery.history_entry((router.options.clock)()),
+                vec![recipient.clone()],
+            )
             .await
             .map_err(|error| format!("{NOT_RECORDED}: {error}"))?;
         let (sender_route, message_id) =
@@ -133,9 +147,9 @@ impl<S: MailStore> MailRouter<S> {
         })
     }
 
-    /// Publishes `text` from `sender` on `topic` to every listed session
-    /// subscribed to it, up to the history's fan-out, and queues work for
-    /// the consumer groups it feeds.
+    /// Publishes `text` from `sender` on `topic` to every listed session and
+    /// persistent agent subscribed to it, up to the history's fan-out, and
+    /// queues work for the consumer groups it feeds.
     pub async fn publish_external(
         &self,
         sender: &ExternalSender,
@@ -148,83 +162,25 @@ impl<S: MailStore> MailRouter<S> {
         self.fan_out_external(sender, audience, text).await
     }
 
-    /// Sends `text` from `sender` to every listed session `audience`
-    /// reaches, up to the history's fan-out, and queues work for the
-    /// consumer groups a topic feeds.
+    /// Sends `text` from `sender` to every listed session and subscribed
+    /// persistent agent `audience` reaches, up to the history's fan-out, and
+    /// queues work for the consumer groups a topic feeds.
     async fn fan_out_external(
         &self,
         sender: &ExternalSender,
         audience: PeerAudience,
         text: &str,
     ) -> Result<PublishReceipt, String> {
-        let history = self.history()?;
-        check_publication(&audience, text)?;
-        let groups = history
-            .history
-            .group_destinations(&audience)
+        self.history()?;
+        let delivery = external_delivery(sender, audience, text)?;
+        let mut receipt = self
+            .fan_out(delivery, |_, delivery| Ok((root(delivery), None)))
             .await
-            .map_err(|error| format!("{NOT_RECORDED}: {error}"))?;
-        let room = recipient_room(groups, history.max_fanout)?;
-        self.refresh_detached();
-        let router = &self.0;
-        let listed = lock(&router.state).listed();
-        let (selected, skipped) = audience_members(listed, &audience, room);
-        let template = external_delivery(sender, audience, text)?;
-        let recipients = selected
-            .iter()
-            .map(|peer| MessageRecipient {
-                session: peer.session_id.to_string(),
-                name: Some(peer.name.clone()),
-                handle: peer.handle.clone(),
-            })
-            .collect();
-        let queued = history
-            .history
-            .record_publication(
-                template.history_entry(),
-                recipients,
-                history.max_fanout.saturating_sub(selected.len()),
-            )
-            .await
-            .and_then(|recorded| recorded.map_err(|refusal| refusal.to_string()))
-            .map_err(|error| format!("{NOT_RECORDED}: {error}"))?;
-        let admissions: Vec<_> = {
-            let now = (router.options.clock)();
-            let stamp = root(&template);
-            let mut state = lock(&router.state);
-            selected
-                .iter()
-                .map(|peer| {
-                    state.route(
-                        &peer.target,
-                        template.clone(),
-                        stamp.clone(),
-                        now,
-                        &router.options,
-                    )
-                })
-                .collect()
-        };
-        let sender_route = template.sender.route.target();
-        let mut receipts = Vec::with_capacity(selected.len());
-        for (peer, admission) in selected.into_iter().zip(admissions) {
-            let sent = Arc::clone(router).settle(admission).await;
-            history.history.receipt(
-                sender_route.clone(),
-                template.message_id.clone(),
-                peer.session_id.to_string(),
-                sent.status.clone(),
-                sent.reason.clone(),
-            );
-            receipts.push(recipient_receipt(peer.name, peer.handle, sent));
+            .map_err(|refusal| refusal.reason)?;
+        for recipient in &mut receipt.recipients {
+            recipient.target.clear();
         }
-        Ok(PublishReceipt {
-            message_id: template.message_id,
-            audience: template.audience,
-            recipients: receipts,
-            skipped,
-            queued,
-        })
+        Ok(receipt)
     }
 
     /// Runs `command` from a client outside every session on the machine
@@ -327,7 +283,7 @@ impl<S: MailStore> MailRouter<S> {
 
     /// Reads the rosters of this process's instances, draining what came
     /// back in the background, so the directory is current.
-    fn refresh_detached(&self) {
+    pub(super) fn refresh_detached(&self) {
         for drain in self.refresh() {
             smol::spawn(drain).detach();
         }
@@ -348,7 +304,7 @@ impl<S: MailStore> RouterState<S> {
     }
 }
 
-fn rows(limit: u32) -> usize {
+pub(super) fn rows(limit: u32) -> usize {
     (limit as usize).min(MAX_COMMAND_ROWS)
 }
 

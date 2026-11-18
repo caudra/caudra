@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use async_io::Timer;
 use caudra_storage::agents::{
-    Agent, AliasBinding, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle, Resolution, Revision,
+    Agent, AgentSubscriptions, AliasBinding, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle,
+    Resolution, Revision,
 };
 use caudra_storage::chains::{
     Chain, ChainStamp, Charge, LinkRecipient, MailLink, Spend, SpendReport,
@@ -44,6 +45,7 @@ use super::mail::{
 mod budget;
 mod command;
 mod inbox;
+mod ledger;
 mod memory;
 mod wake;
 use super::{
@@ -220,6 +222,17 @@ pub trait MailStore: Send + 'static {
     fn waiting(&mut self) -> Result<Vec<AgentPin>, String>;
     fn paused(&mut self) -> Result<bool, String>;
     fn set_paused(&mut self, paused: bool) -> Result<(), String>;
+    /// Every persistent agent that is not retired and holds a live alias,
+    /// with what its current definition subscribes it to.
+    fn subscribers(&mut self) -> Result<Vec<Subscriber>, String>;
+}
+
+/// A persistent agent whose topic and broadcast mail the hub queues for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscriber {
+    pub agent: AgentId,
+    pub alias: String,
+    pub subscriptions: AgentSubscriptions,
 }
 
 #[derive(Default)]
@@ -595,6 +608,29 @@ impl MailStore for MemoryMailStore {
     fn set_paused(&mut self, paused: bool) -> Result<(), String> {
         self.paused = paused;
         Ok(())
+    }
+    fn subscribers(&mut self) -> Result<Vec<Subscriber>, String> {
+        Ok(self
+            .agents
+            .values()
+            .filter(|agent| agent.persistent && agent.lifecycle != Lifecycle::Retired)
+            .filter_map(|agent| {
+                let binding =
+                    self.aliases.values().flatten().find(|binding| {
+                        binding.agent == agent.id && binding.retired_ms.is_none()
+                    })?;
+                Some(Subscriber {
+                    agent: agent.id,
+                    alias: binding.alias.clone(),
+                    subscriptions: self
+                        .revisions
+                        .get(&agent.id)?
+                        .definition
+                        .subscriptions
+                        .clone(),
+                })
+            })
+            .collect())
     }
 }
 
@@ -1019,6 +1055,15 @@ impl<S: MailStore> MailConnection<S> {
                 id,
                 target,
                 delivery,
+            } if router.history.is_some() => {
+                let mut tasks = self.router.refresh();
+                tasks.push(self.send_recorded(id, target, *delivery)?);
+                Ok(join(tasks))
+            }
+            MailFrame::Send {
+                id,
+                target,
+                delivery,
             } => {
                 let mut tasks = self.router.refresh();
                 let (admission, outbound) = {
@@ -1145,6 +1190,10 @@ impl<S: MailStore> MailConnection<S> {
                     let _ = outbound.send_async(MailFrame::Answer { id, answer }).await;
                 })))
             }
+            MailFrame::Work { id, route, op } => self.work(id, &route, *op),
+            MailFrame::Recall { id, route, read } => self.recall(id, &route, *read),
+            MailFrame::Note { route, note } => self.note(&route, *note).map(|()| None),
+            MailFrame::Publish { id, delivery } => self.publish(id, *delivery),
             answer @ (MailFrame::Reviewed { id, .. } | MailFrame::Decided { id, .. }) => {
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
@@ -1167,7 +1216,10 @@ impl<S: MailStore> MailConnection<S> {
             | MailFrame::Review { .. }
             | MailFrame::Decide { .. }
             | MailFrame::Settled { .. }
-            | MailFrame::Charged { .. } => Err(MailError::Protocol(HUB_FRAME)),
+            | MailFrame::Charged { .. }
+            | MailFrame::Worked { .. }
+            | MailFrame::Recalled { .. }
+            | MailFrame::Published { .. } => Err(MailError::Protocol(HUB_FRAME)),
         }
     }
 }
@@ -2039,14 +2091,48 @@ impl<S: MailStore> RouterState<S> {
         now: u64,
         options: &RouterOptions,
     ) -> Admission {
+        match self.placed(endpoint, target, &mut delivery, now, options) {
+            Ok(stamp) => self.route(target, delivery, stamp, now, options),
+            Err(answer) => *answer,
+        }
+    }
+
+    /// Attests `delivery`'s sender, stamping its machine, and places it in
+    /// its chain; else answers why not.
+    fn placed(
+        &mut self,
+        endpoint: u64,
+        target: &str,
+        delivery: &mut Delivery,
+        now: u64,
+        options: &RouterOptions,
+    ) -> Result<ChainStamp, Box<Admission>> {
         let message_id = delivery.message_id.clone();
-        let answer =
-            |status: &str, reason: &str| Admission::Answer(receipt(status, &message_id, reason));
+        let listed =
+            self.attest(endpoint, delivery, now, options)
+                .map_err(|(status, reason)| {
+                    Box::new(Admission::Answer(receipt(status, &message_id, reason)))
+                })?;
+        self.place(endpoint, &listed, delivery)
+            .map_err(|refusal| Box::new(refusal.answer(&message_id, target)))
+    }
+
+    /// Counts a send of `endpoint` against its rates and, once its roster
+    /// lists the sending session under the host the channel said hello
+    /// with, stamps the sender's machine and answers its listing. Else the
+    /// status and reason it refuses.
+    fn attest(
+        &mut self,
+        endpoint: u64,
+        delivery: &mut Delivery,
+        now: u64,
+        options: &RouterOptions,
+    ) -> Result<PeerInfo, (&'static str, &'static str)> {
         let Some(linked) = self.endpoints.get_mut(&endpoint) else {
-            return answer(STATUS_UNAVAILABLE, HELLO_FIRST);
+            return Err((STATUS_UNAVAILABLE, HELLO_FIRST));
         };
         if !take_send(&mut linked.sends, now, options.max_sends_per_minute) {
-            return answer(STATUS_RATE_LIMITED, HUB_RATE_LIMITED);
+            return Err((STATUS_RATE_LIMITED, HUB_RATE_LIMITED));
         }
         if !take_keyed_send(
             &mut self.node_sends,
@@ -2054,7 +2140,7 @@ impl<S: MailStore> RouterState<S> {
             now,
             options.max_node_sends_per_minute,
         ) {
-            return answer(STATUS_RATE_LIMITED, NODE_RATE_LIMITED);
+            return Err((STATUS_RATE_LIMITED, NODE_RATE_LIMITED));
         }
         let sender = delivery.sender.route.target();
         let listed = linked
@@ -2062,19 +2148,16 @@ impl<S: MailStore> RouterState<S> {
             .iter()
             .find(|peer| peer.target == sender)
             .cloned();
-        let Some(listed) = listed.filter(|_| {
-            !delivery.sender.external
-                && delivery.sender.ingress_token.is_none()
-                && !delivery.sender.external_hold
-                && linked.host.as_deref() == Some(delivery.sender.route.host.as_str())
-        }) else {
-            return answer(STATUS_REFUSED, NOT_ATTESTED);
-        };
+        let listed = listed
+            .filter(|_| {
+                !delivery.sender.external
+                    && delivery.sender.ingress_token.is_none()
+                    && !delivery.sender.external_hold
+                    && linked.host.as_deref() == Some(delivery.sender.route.host.as_str())
+            })
+            .ok_or((STATUS_REFUSED, NOT_ATTESTED))?;
         delivery.sender.node = Some(linked.node.clone());
-        match self.place(endpoint, &listed, &delivery) {
-            Ok(stamp) => self.route(target, delivery, stamp, now, options),
-            Err(refusal) => refusal.answer(&message_id, target),
-        }
+        Ok(listed)
     }
 
     /// Where `delivery` from `sender` sits in its chain: one forward past
@@ -2361,7 +2444,28 @@ fn agent_pin(agent: Agent, binding: AliasBinding) -> AgentPin {
 pub fn attach_local<S: MailStore>(router: &MailRouter<S>, host: &PeerHost) -> Result<(), String> {
     let weak = host.downgrade();
     let source: RosterSource = Arc::new(move || weak.upgrade().map(|host| host.mail_roster()));
-    let (connection, inbound) = router.connect_with(router.hub().clone(), Some(source));
+    attach(router, host, router.hub().clone(), Some(source))
+}
+
+/// Links `host` to `router` in this process as the machine `node` would
+/// over a link, telling the hub its roster itself.
+#[cfg(test)]
+pub(crate) fn attach_remote<S: MailStore>(
+    router: &MailRouter<S>,
+    host: &PeerHost,
+    node: SenderNode,
+) -> Result<(), String> {
+    attach(router, host, node, None)
+}
+
+fn attach<S: MailStore>(
+    router: &MailRouter<S>,
+    host: &PeerHost,
+    node: SenderNode,
+    source: Option<RosterSource>,
+) -> Result<(), String> {
+    let reads_roster = source.is_some();
+    let (connection, inbound) = router.connect_with(node, source);
     connection
         .receive(host.mail_hello())
         .map_err(|error| error.to_string())?;
@@ -2386,30 +2490,44 @@ pub fn attach_local<S: MailStore>(router: &MailRouter<S>, host: &PeerHost) -> Re
         SenderNode { id: node, label },
         (outbound, inbound),
         Some(pump),
-        true,
+        reads_roster,
+    );
+    #[cfg(debug_assertions)]
+    host.0.keep_hub_history(
+        router
+            .0
+            .history
+            .as_ref()
+            .map(|history| history.history.clone()),
     );
     Ok(())
 }
 
 /// The in-memory hub every host started in `directory` links to, as if one
-/// `caudra serve` ran on this machine.
+/// `caudra serve` ran on this machine, keeping its message history under
+/// `directory`.
 #[cfg(debug_assertions)]
-pub(super) fn loopback(directory: &Path) -> MailRouter<MemoryMailStore> {
+pub(super) fn loopback(directory: &Path) -> Result<MailRouter<MemoryMailStore>, String> {
     let mut loopbacks = lock(LOOPBACKS.get_or_init(Mutex::default));
     loopbacks.retain(|_, router| router.strong_count() > 0);
     if let Some(router) = loopbacks.get(directory).and_then(Weak::upgrade) {
-        return MailRouter(router);
+        return Ok(MailRouter(router));
     }
-    let router = MailRouter::new(
+    let history = HubHistory::open(
+        &PeerHost::test_state(directory),
+        &caudra_config::MessagingConfig::default(),
+    )?;
+    let router = MailRouter::with_history(
         MemoryMailStore::default(),
         SenderNode {
             id: LOOPBACK_NODE.into(),
             label: LOOPBACK_LABEL.into(),
         },
         RouterOptions::default(),
+        history,
     );
     loopbacks.insert(directory.to_owned(), Arc::downgrade(&router.0));
-    router
+    Ok(router)
 }
 
 #[cfg(test)]
@@ -2735,6 +2853,9 @@ mod tests {
         }
         fn set_paused(&mut self, paused: bool) -> Result<(), String> {
             self.0.set_paused(paused)
+        }
+        fn subscribers(&mut self) -> Result<Vec<super::Subscriber>, String> {
+            self.0.subscribers()
         }
     }
 
@@ -4152,6 +4273,9 @@ mod tests {
     }
 
     const DAILY_USD: f64 = 1.0;
+    const HISTORY_PAGE: usize = 8;
+    const ONE_RECORD: &str = "a retried publication must leave one record and one queued mail";
+    const ATTESTED_ORIGIN: &str = "the hub must record the machine it attested the sender on";
     const CHAIN_USD: f64 = 0.5;
     const TOKEN_USD: f64 = 2.0;
     const SPENT_MICROS: u64 = 1_234;
@@ -4308,6 +4432,105 @@ mod tests {
         release.send(()).unwrap();
         assert!(smol::block_on(hub.router.0.request_wake(&pin)));
         assert_eq!(entered.try_recv(), Ok(agent));
+    }
+
+    /// Publishes `delivery` on `TOPIC` from `node` and answers the hub's receipt.
+    fn publish_topic(node: &Node, delivery: &Delivery) -> PublishReceipt {
+        let delivery = Delivery {
+            audience: PeerAudience::Topic {
+                topic: TOPIC.into(),
+            },
+            ..delivery.clone()
+        };
+        node.receive(MailFrame::Publish {
+            id: CALL,
+            delivery: Box::new(delivery),
+        });
+        match node.next() {
+            MailFrame::Published {
+                id: CALL,
+                result: Ok(receipt),
+            } => *receipt,
+            frame => panic!("expected a publication receipt, got {frame:?}"),
+        }
+    }
+
+    #[test]
+    fn an_offline_subscribed_agent_gets_a_publication_once_its_budget_allows_a_wake() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let route = holder.route.clone();
+        let budget = AgentBudget {
+            daily_usd: Some(DAILY_USD),
+            ..AgentBudget::default()
+        };
+        let agent = budgeted(&hub, route.session, Some(budget), 1, 1);
+        lock(&hub.router.0.state)
+            .store
+            .revisions
+            .get_mut(&agent)
+            .unwrap()
+            .definition
+            .subscriptions
+            .topics = vec![TOPIC.into()];
+        drop(holder);
+        let publisher = Node::link(&hub, OTHER_NODE, None);
+        let published = delivery(&publisher.route);
+
+        let receipt = publish_topic(&publisher, &published);
+        let retried = publish_topic(&publisher, &published);
+
+        let queued = (
+            receipt.recipients[0].handle.as_deref(),
+            receipt.recipients[0].status.as_str(),
+            receipt.recipients[0].reason.as_deref(),
+        );
+        assert_eq!(queued, (Some(ALIAS), STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        assert_eq!(retried.recipients.len(), receipt.recipients.len());
+        assert_eq!(retried.recipients[0].handle, receipt.recipients[0].handle);
+        assert_eq!(hub.queued(), 1, "{ONE_RECORD}");
+        let recorded = smol::block_on(
+            hub.router
+                .0
+                .history
+                .as_ref()
+                .unwrap()
+                .history
+                .query(|log| log.history(&HistoryChannel::All, None, HISTORY_PAGE)),
+        )
+        .unwrap();
+        assert_eq!(recorded.len(), 1, "{ONE_RECORD}");
+        assert_eq!(
+            recorded[0].message.sender.node.as_deref(),
+            Some(OTHER_NODE),
+            "{ATTESTED_ORIGIN}"
+        );
+
+        report(&hub, Some(agent), None, spent(usd_micros(DAILY_USD)));
+        let (entered, release) = install_budgets(&hub);
+        let pin = pin(&hub);
+        assert!(!smol::block_on(hub.router.0.request_wake(&pin)));
+        assert!(entered.is_empty());
+        hub.advance(DAY_MS - now(&hub) % DAY_MS);
+        release.send(()).unwrap();
+        assert!(smol::block_on(hub.router.0.request_wake(&pin)));
+        assert_eq!(entered.try_recv(), Ok(agent));
+
+        let woken = Node::link_as(&hub, NODE, route.clone(), None);
+        let mut listed = peer(&route, Some(ALIAS));
+        listed.agent = Some(agent);
+        run(woken
+            .connection
+            .receive(MailFrame::Roster {
+                peers: vec![listed],
+            })
+            .unwrap());
+        let (_, taken, _) = woken.durable_delivery();
+        assert_eq!(
+            (taken.message_id, taken.audience.topic()),
+            (published.message_id, Some(TOPIC))
+        );
     }
 
     #[test_case(true; "reported_by_its_agent")]

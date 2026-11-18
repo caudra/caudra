@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use super::mail::SettlementToken;
-use caudra_storage::agents::{Agent, AgentRegistry, ConversationBinding, Resolution, Revision};
+use caudra_storage::agents::{
+    Agent, AgentError, AgentRegistry, ConversationBinding, Resolution, Revision,
+};
 use caudra_storage::chains::{Chain, Chains, Charge, LinkRecipient, MailLink, Spend, SpendReport};
 use caudra_storage::id::MailTokenId;
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
 use caudra_storage::mail_ingress::IngressTokens;
 use caudra_storage::{StateDir, id::AgentId, mail};
 
-use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail};
+use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail, Subscriber};
 
 /// Called after a write that may change what the inbox lists.
 pub type InboxChanged = Arc<dyn Fn() + Send + Sync>;
@@ -258,6 +260,23 @@ impl MailStore for SqliteMailStore {
     fn set_paused(&mut self, paused: bool) -> Result<(), String> {
         let set = self.chains.set_paused(paused);
         self.told(set)
+    }
+
+    fn subscribers(&mut self) -> Result<Vec<Subscriber>, String> {
+        let unreadable = |error: AgentError| error.to_string();
+        let mut subscribers = Vec::new();
+        for agent in self.agents.persistent_agents().map_err(unreadable)? {
+            let alias = self.agents.alias_of(&agent.id).map_err(unreadable)?;
+            let revision = self.agents.current(&agent.id).map_err(unreadable)?;
+            if let (Some(alias), Some(revision)) = (alias, revision) {
+                subscribers.push(Subscriber {
+                    agent: agent.id,
+                    alias: alias.alias,
+                    subscriptions: revision.definition.subscriptions,
+                });
+            }
+        }
+        Ok(subscribers)
     }
 }
 

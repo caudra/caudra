@@ -25,6 +25,10 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tracing::warn;
 
+use super::ledger::{
+    HistoryAnswer, HistoryNote, HistoryRead, LedgerFailure, Publication, PublishRefusal,
+    PublishRefusalKind, WorkAnswer, WorkOp,
+};
 use super::{
     Delivery, NO_PEER, PeerDecision, PeerHost, PeerInfo, PeerReviewToken, PublishReceipt,
     STALE_REVIEW, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
@@ -49,6 +53,9 @@ pub const HUB_LOST: &str = "The link to the messaging hub closed";
 pub const HUB_SILENT: &str = "The messaging hub did not answer in time";
 /// A charge the hub could not record, which the node reports again.
 pub const CHARGE_UNRECORDED: &str = "The messaging hub could not record the spend";
+
+/// Where the answer to a work or history call goes.
+type LedgerReply<T> = flume::Sender<Result<Box<T>, LedgerFailure>>;
 
 /// A machine as the hub attests it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +184,45 @@ pub enum MailFrame {
     Charged {
         id: u64,
         refusal: Option<String>,
+    },
+    /// Runs `op` on the hub's consumer groups for the session `route` names,
+    /// after every frame the node sent before it.
+    Work {
+        id: u64,
+        route: String,
+        op: Box<WorkOp>,
+    },
+    Worked {
+        id: u64,
+        result: Result<Box<WorkAnswer>, LedgerFailure>,
+    },
+    /// Reads the hub's message history for the session `route` names.
+    Recall {
+        id: u64,
+        route: String,
+        read: Box<HistoryRead>,
+    },
+    Recalled {
+        id: u64,
+        result: Result<Box<HistoryAnswer>, LedgerFailure>,
+    },
+    /// What became of a message for the session `route` names. The hub
+    /// records it and answers nothing.
+    Note {
+        route: String,
+        note: Box<HistoryNote>,
+    },
+    /// Records a topic or broadcast message in the hub's history, queues
+    /// its group work and its subscribed agents' mail, and sends it to every
+    /// live subscriber. Sending it again leaves one record and its first
+    /// audience.
+    Publish {
+        id: u64,
+        delivery: Box<Delivery>,
+    },
+    Published {
+        id: u64,
+        result: Publication,
     },
 }
 
@@ -410,12 +456,48 @@ pub trait MailLink: Send + Sync {
         let _ = spend;
         Box::pin(async { Err(HUB_LOST.into()) })
     }
+    /// Runs `command` at the hub as a client outside every session would.
+    fn command(&self, command: MailCommand) -> MailFuture<'_, CommandAnswer> {
+        let _ = command;
+        Box::pin(async { CommandAnswer::refused(HUB_LOST) })
+    }
+    /// Sends `op` for the session `route` names before this returns, so the
+    /// hub runs it after whatever this host sent earlier, and answers the
+    /// hub's result.
+    fn work(&self, route: String, op: WorkOp) -> LedgerFuture<WorkAnswer> {
+        let _ = (route, op);
+        Box::pin(async { Err(LedgerFailure::unavailable(HUB_LOST)) })
+    }
+    /// Reads the hub's history for the session `route` names.
+    fn recall(&self, route: String, read: HistoryRead) -> LedgerFuture<HistoryAnswer> {
+        let _ = (route, read);
+        Box::pin(async { Err(LedgerFailure::unavailable(HUB_LOST)) })
+    }
+    /// Tells the hub what became of a message for the session `route` names.
+    fn note(&self, route: String, note: HistoryNote) {
+        let _ = (route, note);
+    }
+    /// Publishes `delivery` through the hub, which records it and picks its
+    /// audience.
+    fn publish(&self, delivery: Delivery) -> MailFuture<'_, Publication> {
+        let _ = delivery;
+        Box::pin(async {
+            Err(PublishRefusal::new(
+                PublishRefusalKind::Unavailable,
+                HUB_LOST,
+            ))
+        })
+    }
     /// Whether the hub reads this instance's roster itself whenever it needs
     /// it, so the host never pushes one.
     fn reads_roster(&self) -> bool {
         false
     }
 }
+
+/// The hub's answer to a history or work operation, which outlives the link
+/// it went out on.
+pub type LedgerFuture<T> = MailFuture<'static, Result<T, LedgerFailure>>;
 
 impl MailFrame {
     /// The hello of a client outside every session, under a host token of
@@ -527,6 +609,9 @@ struct Calls {
     settlements: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     charges: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     commands: Mutex<HashMap<u64, flume::Sender<CommandAnswer>>>,
+    works: Mutex<HashMap<u64, LedgerReply<WorkAnswer>>>,
+    recalls: Mutex<HashMap<u64, LedgerReply<HistoryAnswer>>>,
+    publications: Mutex<HashMap<u64, flume::Sender<Publication>>>,
     /// The tokens of the reviews the hub asked for, newest last.
     reviews: Mutex<VecDeque<(u64, SessionId, PeerReviewToken)>>,
 }
@@ -662,6 +747,9 @@ async fn read(
             MailFrame::Settled { id, refusal } => Calls::answer(&calls.settlements, id, refusal),
             MailFrame::Charged { id, refusal } => Calls::answer(&calls.charges, id, refusal),
             MailFrame::Answer { id, answer } => Calls::answer(&calls.commands, id, *answer),
+            MailFrame::Worked { id, result } => Calls::answer(&calls.works, id, result),
+            MailFrame::Recalled { id, result } => Calls::answer(&calls.recalls, id, result),
+            MailFrame::Published { id, result } => Calls::answer(&calls.publications, id, result),
             MailFrame::Deliver {
                 id,
                 delivery,
@@ -727,7 +815,11 @@ async fn read(
             | MailFrame::Command { .. }
             | MailFrame::Reviewed { .. }
             | MailFrame::Decided { .. }
-            | MailFrame::Spent { .. } => {
+            | MailFrame::Spent { .. }
+            | MailFrame::Work { .. }
+            | MailFrame::Recall { .. }
+            | MailFrame::Note { .. }
+            | MailFrame::Publish { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
                 break;
             }
@@ -739,6 +831,9 @@ async fn read(
     lock(&calls.settlements).clear();
     lock(&calls.charges).clear();
     lock(&calls.commands).clear();
+    lock(&calls.works).clear();
+    lock(&calls.recalls).clear();
+    lock(&calls.publications).clear();
     if let (Some(host), Some(client)) = (host.upgrade(), client.upgrade()) {
         let link: Arc<dyn MailLink> = client;
         host.detach_mail(&link);
@@ -865,46 +960,149 @@ impl MailLink for MailClient {
     fn reads_roster(&self) -> bool {
         self.reads_roster
     }
+
+    fn command(&self, command: MailCommand) -> MailFuture<'_, CommandAnswer> {
+        Box::pin(async move {
+            let (id, answer) = self.calls.open(&self.calls.commands);
+            if self
+                .outbound
+                .send_async(MailFrame::Command {
+                    id,
+                    command: Box::new(command),
+                })
+                .await
+                .is_err()
+            {
+                lock(&self.calls.commands).remove(&id);
+                return CommandAnswer::refused(HUB_LOST);
+            }
+            let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            lock(&self.calls.commands).remove(&id);
+            answer.unwrap_or_else(|| CommandAnswer::refused(HUB_SILENT))
+        })
+    }
+
+    fn work(&self, route: String, op: WorkOp) -> LedgerFuture<WorkAnswer> {
+        let calls = Arc::clone(&self.calls);
+        let (id, answer) = calls.open(&calls.works);
+        let sent = queue(
+            &self.outbound,
+            MailFrame::Work {
+                id,
+                route,
+                op: Box::new(op),
+            },
+        );
+        Box::pin(async move {
+            let answer = answered(sent, answer).await;
+            lock(&calls.works).remove(&id);
+            answer?.map(|answer| *answer)
+        })
+    }
+
+    fn recall(&self, route: String, read: HistoryRead) -> LedgerFuture<HistoryAnswer> {
+        let calls = Arc::clone(&self.calls);
+        let (id, answer) = calls.open(&calls.recalls);
+        let sent = queue(
+            &self.outbound,
+            MailFrame::Recall {
+                id,
+                route,
+                read: Box::new(read),
+            },
+        );
+        Box::pin(async move {
+            let answer = answered(sent, answer).await;
+            lock(&calls.recalls).remove(&id);
+            answer?.map(|answer| *answer)
+        })
+    }
+
+    fn note(&self, route: String, note: HistoryNote) {
+        let frame = MailFrame::Note {
+            route,
+            note: Box::new(note),
+        };
+        if let Err(error) = self.outbound.try_send(frame) {
+            warn!(%error, "a history note did not reach the messaging hub");
+        }
+    }
+
+    fn publish(&self, delivery: Delivery) -> MailFuture<'_, Publication> {
+        Box::pin(async move {
+            let (id, answer) = self.calls.open(&self.calls.publications);
+            let frame = MailFrame::Publish {
+                id,
+                delivery: Box::new(delivery),
+            };
+            let answer = answered(self.outbound.send_async(frame), answer).await;
+            lock(&self.calls.publications).remove(&id);
+            answer.unwrap_or_else(|failure| {
+                Err(PublishRefusal::new(
+                    PublishRefusalKind::Unavailable,
+                    failure.reason(),
+                ))
+            })
+        })
+    }
 }
 
-impl MailClient {
-    /// Runs `command` at the hub as a client outside every session would.
-    pub async fn command(&self, command: MailCommand) -> CommandAnswer {
-        let (id, answer) = self.calls.open(&self.calls.commands);
-        if self
-            .outbound
-            .send_async(MailFrame::Command {
-                id,
-                command: Box::new(command),
-            })
-            .await
-            .is_err()
-        {
-            lock(&self.calls.commands).remove(&id);
-            return CommandAnswer::refused(HUB_LOST);
+/// Sends `frame` now when the channel has room, else once it has, so what a
+/// caller queues keeps its place behind what it queued before unless the
+/// channel is full. Resolves to whether the frame went out.
+fn queue(
+    outbound: &flume::Sender<MailFrame>,
+    frame: MailFrame,
+) -> impl Future<Output = Result<(), ()>> + Send + 'static {
+    let waiting = match outbound.try_send(frame) {
+        Ok(()) => Ok(None),
+        Err(flume::TrySendError::Full(frame)) => Ok(Some((outbound.clone(), frame))),
+        Err(flume::TrySendError::Disconnected(_)) => Err(()),
+    };
+    async move {
+        match waiting? {
+            Some((outbound, frame)) => outbound.send_async(frame).await.map_err(drop),
+            None => Ok(()),
         }
-        let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
-        lock(&self.calls.commands).remove(&id);
-        answer.unwrap_or_else(|| CommandAnswer::refused(HUB_SILENT))
     }
+}
+
+/// The answer to a call whose frame `sent` sends, within the send deadline.
+async fn answered<T, E>(
+    sent: impl Future<Output = Result<(), E>>,
+    answer: flume::Receiver<T>,
+) -> Result<T, LedgerFailure> {
+    if sent.await.is_err() {
+        return Err(LedgerFailure::unavailable(HUB_LOST));
+    }
+    within(SEND_TIMEOUT, async { answer.recv_async().await.ok() })
+        .await
+        .ok_or_else(|| LedgerFailure::unavailable(HUB_SILENT))
 }
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::InboundPolicy;
     use caudra_providers::PeerAudience;
     use caudra_storage::chains::ChainStamp;
     use caudra_storage::id::{AgentId, SessionId};
+    use caudra_storage::messages::WorkOutcome;
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
     use super::{
-        LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
+        HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
         SettlementOutcome, SettlementToken, TurnSpend, decode, encode, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
+    use crate::peers::ledger::{
+        ChannelRead, HistoryNote, HistoryRead, LedgerFailure, PublishRefusal, PublishRefusalKind,
+        WorkAdmission, WorkAnswer, WorkOp,
+    };
     use crate::peers::{
-        Delivery, MessageKey, Route, STALE_REVIEW, STATUS_QUEUED, SendReceipt, Sender, WireMode,
+        Delivery, MessageKey, PolicyHold, Route, STALE_REVIEW, STATUS_QUEUED, SendReceipt, Sender,
+        SkippedWork, WireMode, WorkAction,
     };
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
@@ -918,6 +1116,8 @@ mod tests {
     const ISSUED_MS: u64 = 1_800_000_000_000;
     const TURN_KEY: &str = "ses_0123/turn-1";
     const MICROS: u64 = 12_345;
+    const WORK: &str = "wrk_nightly";
+    const GROUP: &str = "ci-triage";
 
     /// A delivery that answers another, as the hub placed it in its chain.
     fn chained() -> Delivery {
@@ -977,6 +1177,24 @@ mod tests {
         }
     }
 
+    fn claim() -> MailFrame {
+        MailFrame::Work {
+            id: 9,
+            route: HOST.into(),
+            op: Box::new(WorkOp::Claim {
+                name: SENDER_NAME.into(),
+                handle: None,
+                groups: vec![GROUP.into()],
+                admission: WorkAdmission {
+                    inbound: InboundPolicy::Auto,
+                    mode: WireMode::Plan,
+                    canonical_cwd: None,
+                    permission_mode: PermissionMode::Ask,
+                },
+            }),
+        }
+    }
+
     fn spent(agent: Option<AgentId>, chain: Option<&str>) -> MailFrame {
         MailFrame::Spent {
             id: 8,
@@ -1005,6 +1223,17 @@ mod tests {
     #[test_case(spent(None, None); "spent_outside_an_agent_and_chain")]
     #[test_case(MailFrame::Charged { id: 8, refusal: None }; "charged")]
     #[test_case(MailFrame::Charged { id: 8, refusal: Some(STALE_REVIEW.into()) }; "charged_refused")]
+    #[test_case(claim(); "work")]
+    #[test_case(MailFrame::Work { id: 9, route: HOST.into(), op: Box::new(WorkOp::Finish { work: WORK.into(), token: Some(HOST.into()), outcome: WorkOutcome::Retry(TEXT.into()) }) }; "work_finish")]
+    #[test_case(MailFrame::Work { id: 9, route: HOST.into(), op: Box::new(WorkOp::Manage { work: WORK.into(), action: WorkAction::Retry }) }; "work_manage")]
+    #[test_case(MailFrame::Worked { id: 9, result: Ok(Box::new(WorkAnswer::Renewed { until_ms: ISSUED_MS })) }; "worked")]
+    #[test_case(MailFrame::Worked { id: 9, result: Ok(Box::new(WorkAnswer::Skipped { skipped: vec![SkippedWork { group: GROUP.into(), hold: PolicyHold::Cohort, count: 2 }] })) }; "worked_skipped")]
+    #[test_case(MailFrame::Worked { id: 9, result: Err(LedgerFailure::Refused { reason: STALE_REVIEW.into() }) }; "worked_refused")]
+    #[test_case(MailFrame::Recall { id: 10, route: HOST.into(), read: Box::new(HistoryRead::Page { channel: ChannelRead::Direct { peer: HOST.into() }, before: Some(4), limit: 20 }) }; "recall")]
+    #[test_case(MailFrame::Recalled { id: 10, result: Err(LedgerFailure::unavailable(HUB_LOST)) }; "recalled")]
+    #[test_case(MailFrame::Note { route: HOST.into(), note: Box::new(HistoryNote::Seen { sender_route: HOST.into(), message_id: MESSAGE_ID.into() }) }; "note")]
+    #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()) }; "publish")]
+    #[test_case(MailFrame::Published { id: 11, result: Err(PublishRefusal::new(PublishRefusalKind::GroupFull, STALE_REVIEW)) }; "published_refused")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
         let bytes = encode(&frame).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();

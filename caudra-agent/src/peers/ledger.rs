@@ -1,0 +1,422 @@
+//! What a node asks of the message history and consumer groups its hub
+//! keeps, which only the hub writes: the operations its mail frames carry
+//! and their answers. Each names the session it acts for by route, which the
+//! hub attests by the host token of the channel it arrives on.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use caudra_config::InboundPolicy;
+use caudra_storage::messages::{
+    ChannelSummary, DeliveryRecord, HistoryVersion, StoredMessage, TopicSummary, WorkGroup,
+    WorkItem, WorkOutcome, WorkState,
+};
+use caudra_storage::sessions::PermissionMode;
+use futures_lite::future;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use super::mail::{LedgerFuture, MailFrame, MailLink, encode, fit_list};
+use super::{
+    Attached, NO_HUB, PublishReceipt, Route, SendFailure, SendFailureKind, SkippedWork, WireMode,
+    WorkAction, lock,
+};
+
+pub(super) const UNEXPECTED_ANSWER: &str =
+    "The messaging hub answered with something else than was asked";
+
+/// An operation on the hub's consumer groups for one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkOp {
+    /// Fails unless every group in `groups` exists.
+    Check {
+        groups: Vec<String>,
+    },
+    Groups,
+    /// Leases the oldest item of `groups` that `admission` admits.
+    Claim {
+        name: String,
+        handle: Option<String>,
+        groups: Vec<String>,
+        admission: WorkAdmission,
+    },
+    /// Returns a claim no turn took in to the queue.
+    Release {
+        work: String,
+        token: String,
+    },
+    Renew {
+        work: String,
+        token: String,
+    },
+    /// Reports under the claim's `token`, or as the item's last owner
+    /// without one.
+    Finish {
+        work: String,
+        token: Option<String>,
+        outcome: WorkOutcome,
+    },
+    Pause {
+        work: String,
+        token: String,
+        stopped: bool,
+        reason: String,
+    },
+    /// The session's items in `states`, newest first.
+    Owned {
+        states: Vec<WorkState>,
+        limit: u32,
+    },
+    /// Pending items of `groups` that `admission` passes over, by group and reason.
+    Skipped {
+        groups: Vec<String>,
+        admission: WorkAdmission,
+    },
+    /// The stamp of the latest change to any item.
+    Cursor,
+    /// Items the session's publications queued that changed after `after`,
+    /// oldest change first.
+    Published {
+        after: u64,
+        limit: u32,
+    },
+    /// What a person does to an item, whichever member it was queued for.
+    Manage {
+        work: String,
+        action: WorkAction,
+    },
+    /// One item, for a test of the hub's records.
+    #[cfg(debug_assertions)]
+    Item {
+        work: String,
+    },
+}
+
+/// What a member's inbound policy admits, which the hub applies to the work
+/// it offers and the member checks again on what it receives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkAdmission {
+    pub(super) inbound: InboundPolicy,
+    pub(super) mode: WireMode,
+    pub(super) canonical_cwd: Option<PathBuf>,
+    pub(super) permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkAnswer {
+    Done,
+    Groups {
+        groups: Vec<WorkGroup>,
+    },
+    /// The claimed item and the token every later transition of it needs.
+    Claimed {
+        claim: Option<Box<WorkClaim>>,
+    },
+    Renewed {
+        until_ms: u64,
+    },
+    Item {
+        item: Box<WorkItem>,
+    },
+    Paused {
+        state: WorkState,
+    },
+    /// `cut` once the oldest were left out to fit a frame.
+    Items {
+        items: Vec<WorkItem>,
+        cut: bool,
+    },
+    Skipped {
+        skipped: Vec<SkippedWork>,
+    },
+    Cursor {
+        changed: u64,
+    },
+    Managed {
+        item: Box<WorkItem>,
+        repeats_claims: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkClaim {
+    pub item: WorkItem,
+    pub token: String,
+}
+
+/// Why the hub did not run an operation: it refused the change, or could
+/// not answer at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "failure", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LedgerFailure {
+    Refused { reason: String },
+    Unavailable { reason: String },
+}
+
+impl LedgerFailure {
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::Unavailable {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn reason(self) -> String {
+        match self {
+            Self::Refused { reason } | Self::Unavailable { reason } => reason,
+        }
+    }
+}
+
+/// A read of the hub's message history for one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "read", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HistoryRead {
+    /// The newest message on each topic `patterns` match that the session
+    /// neither sent nor saw, newest first.
+    Unseen {
+        patterns: Vec<String>,
+        limit: u32,
+    },
+    Directory,
+    /// Messages on every stored topic `pattern` matches, or on broadcasts
+    /// without one, newest first.
+    Topics {
+        pattern: Option<String>,
+        before: Option<i64>,
+        limit: u32,
+    },
+    /// Every topic, the broadcasts, and the session's direct conversations.
+    Channels,
+    /// A page of one channel with every recipient's outcome.
+    Page {
+        channel: ChannelRead,
+        before: Option<i64>,
+        limit: u32,
+    },
+    Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "channel", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChannelRead {
+    Topic {
+        topic: String,
+    },
+    Broadcast,
+    /// The session's direct conversation with the session `peer`.
+    Direct {
+        peer: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HistoryAnswer {
+    /// `cut` once the oldest were left out to fit a frame.
+    Messages {
+        messages: Vec<StoredMessage>,
+        cut: bool,
+    },
+    Directory {
+        topics: Vec<TopicSummary>,
+    },
+    Channels {
+        channels: Vec<ChannelSummary>,
+    },
+    Page {
+        messages: Vec<StoredMessage>,
+        deliveries: Vec<DeliveryRecord>,
+        cut: bool,
+    },
+    Version {
+        version: HistoryVersion,
+    },
+}
+
+/// What a session reports of a message it received, which the hub records
+/// without answering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "note", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HistoryNote {
+    /// The message reached `status` for the session.
+    Reached {
+        sender_route: String,
+        message_id: String,
+        name: String,
+        handle: Option<String>,
+        status: String,
+        reason: Option<String>,
+    },
+    /// The session's cursor on the message's topic moves to it.
+    Seen {
+        sender_route: String,
+        message_id: String,
+    },
+}
+
+/// Why the hub recorded and sent no publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishRefusal {
+    pub kind: PublishRefusalKind,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishRefusalKind {
+    Refused,
+    RateLimited,
+    GroupFull,
+    Unavailable,
+}
+
+impl PublishRefusal {
+    pub fn new(kind: PublishRefusalKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<PublishRefusal> for SendFailure {
+    fn from(refusal: PublishRefusal) -> Self {
+        let kind = match refusal.kind {
+            PublishRefusalKind::Refused => SendFailureKind::Refused,
+            PublishRefusalKind::RateLimited => SendFailureKind::RateLimited,
+            PublishRefusalKind::GroupFull => SendFailureKind::GroupFull,
+            PublishRefusalKind::Unavailable => SendFailureKind::Unavailable,
+        };
+        Self::new(kind, refusal.reason)
+    }
+}
+
+/// Answers a publication, its queued work with it.
+pub type Publication = Result<Box<PublishReceipt>, PublishRefusal>;
+
+/// Where a session's history and work operations go: the hub its host is
+/// linked to, for the session `route` names.
+#[derive(Clone)]
+pub(super) struct Ledger {
+    mail: Arc<Mutex<Option<Attached>>>,
+    route: String,
+}
+
+impl Ledger {
+    pub(super) fn new(mail: Arc<Mutex<Option<Attached>>>, route: &Route) -> Self {
+        Self {
+            mail,
+            route: route.target(),
+        }
+    }
+
+    fn link(&self) -> Option<Arc<dyn MailLink>> {
+        lock(&self.mail)
+            .as_ref()
+            .map(|attached| Arc::clone(&attached.link))
+    }
+
+    /// Sends `op` before this returns, so the hub runs it after whatever
+    /// this host sent earlier.
+    pub(super) fn work(&self, op: WorkOp) -> LedgerFuture<WorkAnswer> {
+        match self.link() {
+            Some(link) => link.work(self.route.clone(), op),
+            None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
+        }
+    }
+
+    /// [`Self::work`] for a change that already happened here, whose
+    /// failure is only logged.
+    pub(super) fn report(&self, op: WorkOp) {
+        let working = self.work(op);
+        smol::spawn(async move {
+            if let Err(failure) = working.await {
+                warn!(reason = %failure.reason(), "the messaging hub did not record a work change");
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn recall(&self, read: HistoryRead) -> LedgerFuture<HistoryAnswer> {
+        match self.link() {
+            Some(link) => link.recall(self.route.clone(), read),
+            None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
+        }
+    }
+
+    pub(super) fn note(&self, note: HistoryNote) {
+        if let Some(link) = self.link() {
+            link.note(self.route.clone(), note);
+        }
+    }
+}
+
+/// The value `pick` takes from the hub's `answer`, as a reason when the hub
+/// refused, could not answer, or answered something else.
+pub(super) fn picked<A, T>(
+    answer: Result<A, LedgerFailure>,
+    pick: impl FnOnce(A) -> Option<T>,
+) -> Result<T, String> {
+    pick(answer.map_err(LedgerFailure::reason)?).ok_or_else(|| UNEXPECTED_ANSWER.into())
+}
+
+impl WorkAnswer {
+    /// Leaves the oldest items out until the answer to call `id` fits one frame.
+    pub(super) fn fit(&mut self, id: u64) {
+        if let Self::Items { items, cut } = self {
+            let total = items.len();
+            fit_list(items, |items| MailFrame::Worked {
+                id,
+                result: Ok(Box::new(Self::Items { items, cut: true })),
+            });
+            *cut |= items.len() < total;
+        }
+    }
+}
+
+impl HistoryAnswer {
+    /// Leaves the oldest messages out until the answer to call `id` fits one frame.
+    pub(super) fn fit(&mut self, id: u64) {
+        let frame = |answer: Self| MailFrame::Recalled {
+            id,
+            result: Ok(Box::new(answer)),
+        };
+        match self {
+            Self::Messages { messages, cut } => {
+                let total = messages.len();
+                fit_list(messages, |messages| {
+                    frame(Self::Messages {
+                        messages,
+                        cut: true,
+                    })
+                });
+                *cut |= messages.len() < total;
+            }
+            Self::Page {
+                messages,
+                deliveries,
+                cut,
+            } => {
+                let total = messages.len();
+                while encode(&frame(Self::Page {
+                    messages: messages.clone(),
+                    deliveries: deliveries.clone(),
+                    cut: true,
+                }))
+                .is_err()
+                    && messages.pop().is_some()
+                {
+                    let kept: Vec<i64> = messages.iter().map(|message| message.seq).collect();
+                    deliveries.retain(|delivery| kept.contains(&delivery.seq));
+                }
+                *cut |= messages.len() < total;
+            }
+            Self::Directory { .. } | Self::Channels { .. } | Self::Version { .. } => {}
+        }
+    }
+}

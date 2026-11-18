@@ -24,7 +24,7 @@ use crate::StateDir;
 use crate::mail_events::MailEventError;
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
 use rusqlite::types::{ToSql, Type};
-use rusqlite::{Connection, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -34,7 +34,8 @@ const MS_PER_DAY: u64 = 86_400_000;
 const DIRECT: &str = "direct";
 const TOPIC: &str = "topic";
 const BROADCAST: &str = "broadcast";
-const PENDING: &str = "pending";
+/// The status of a recipient nothing reported on yet.
+pub const PENDING: &str = "pending";
 /// Every message column of `messages m`, in the order [`stored_message`] reads them.
 const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.topic, \
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
@@ -226,7 +227,7 @@ pub struct MessageRecipient {
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicSummary {
     pub topic: String,
     pub count: u64,
@@ -260,7 +261,8 @@ pub enum HistoryChannel {
 }
 
 /// One channel of the history as a session browses it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageChannel {
     Topic(String),
     Broadcast,
@@ -268,7 +270,7 @@ pub enum MessageChannel {
     Direct(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSummary {
     pub channel: MessageChannel,
     /// The other party's newest known title, in a direct conversation.
@@ -375,6 +377,24 @@ impl MessageLog {
         };
         transaction.commit()?;
         Ok(Recorded { seq, work })
+    }
+
+    /// The sequence number of the message `sender_route` sent as
+    /// `message_id`, once recorded.
+    pub fn recorded(
+        &self,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<i64>, MessageLogError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
+                [sender_route, message_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Applies the sender's receipt for one recipient, unless that recipient

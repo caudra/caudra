@@ -18,8 +18,8 @@ use caudra_automation::untrusted::Untrusted;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, MessagingConfig, ModelPolicy,
-    ResumeInterrupted, SnapshotsConfig,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, ModelPolicy, ResumeInterrupted,
+    SnapshotsConfig,
 };
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::pricing::settle_session;
@@ -5177,11 +5177,8 @@ impl PreparedInteractive {
 
 /// The process's cross-session messaging for the sessions it runs here: `None` while the
 /// experiment is off, or where messaging cannot start, which the log says.
-pub fn messaging_host(
-    features: FeatureFlags,
-    messaging: &MessagingConfig,
-) -> Option<Arc<PeerHost>> {
-    PeerHost::start(features, messaging)
+pub fn messaging_host(features: FeatureFlags) -> Option<Arc<PeerHost>> {
+    PeerHost::start(features)
         .inspect_err(|error| warn!(%error, "cross-session messaging unavailable"))
         .ok()
         .flatten()

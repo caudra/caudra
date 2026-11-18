@@ -7,20 +7,18 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::mem;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use caudra_config::InboundPolicy;
 use caudra_providers::{Message, PeerAssignment};
-use caudra_storage::messages::{
-    WorkFence, WorkFilter, WorkGroup, WorkItem, WorkOutcome, WorkState, Worker,
-};
-use caudra_storage::sessions::PermissionMode;
+use caudra_storage::messages::{WorkGroup, WorkItem, WorkOutcome, WorkState};
 use event_listener::{Event, EventListener};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::ledger::{
+    Ledger, LedgerFailure, UNEXPECTED_ANSWER, WorkAdmission, WorkAnswer, WorkClaim, WorkOp, picked,
+};
 use super::{
     Delivery, PeerHost, PeerSession, PolicyHold, Route, Sender, SessionInner, SessionState,
     WireMode, WorkCursor, WorkReported, lock, policy_hold, same_cohort, valid_handle, wall_ms,
@@ -33,7 +31,7 @@ pub const MAX_OUTCOME_BYTES: usize = 4 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(20);
 /// How often an idle member looks for work it may take.
 pub const WORK_POLL: Duration = Duration::from_secs(3);
-const MAX_OWNED: usize = 16;
+const MAX_OWNED: u32 = 16;
 const MAX_NOTICES: usize = 16;
 /// Outcomes kept for a runtime that takes them; older ones give way.
 const MAX_REPORTS: usize = 64;
@@ -165,7 +163,8 @@ pub struct WorkNotice {
 }
 
 /// What a person may do to a work item, whichever member it was queued for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkAction {
     /// Queues a paused, failed, or cancelled item again with fresh attempts.
     Retry,
@@ -219,52 +218,64 @@ pub struct ManagedWork {
 
 /// Pending work of one of this session's groups that its inbound policy
 /// passes over for one reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedWork {
     pub group: String,
     pub hold: PolicyHold,
     pub count: u64,
 }
 
-/// What decides, outside the session lock, whether this registration may
-/// take an item.
-struct Admission {
-    route: Route,
-    inbound: InboundPolicy,
-    mode: AgentMode,
-    canonical_cwd: Option<PathBuf>,
-    permission_mode: PermissionMode,
+/// Counts each group's passed-over items by reason.
+pub(super) fn tally(skipped: Vec<(String, PolicyHold)>) -> Vec<SkippedWork> {
+    let mut counts: BTreeMap<(String, PolicyHold), u64> = BTreeMap::new();
+    for key in skipped {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|((group, hold), count)| SkippedWork { group, hold, count })
+        .collect()
 }
 
-impl Admission {
-    fn admits(&self, item: &WorkItem) -> bool {
-        self.publisher(item)
-            .is_some_and(|sender| self.hold(&sender).is_none())
+impl WorkAdmission {
+    /// Whether the session `route` names on the machine `node` may take `item`.
+    pub(super) fn admits(&self, item: &WorkItem, route: &Route, node: &str) -> bool {
+        self.publisher(item, route)
+            .is_some_and(|sender| self.hold(&sender, node).is_none())
     }
 
-    /// Why this registration's inbound policy passes over `item`, if it does.
-    fn passes_over(&self, item: &WorkItem) -> Option<PolicyHold> {
-        self.publisher(item).and_then(|sender| self.hold(&sender))
+    /// Why the inbound policy passes over `item`, if it does.
+    pub(super) fn passes_over(
+        &self,
+        item: &WorkItem,
+        route: &Route,
+        node: &str,
+    ) -> Option<PolicyHold> {
+        self.publisher(item, route)
+            .and_then(|sender| self.hold(&sender, node))
     }
 
     /// The publisher of `item`, unless it is a ReadOnly session, whose work
     /// no member takes.
-    fn publisher(&self, item: &WorkItem) -> Option<Sender> {
-        Delivery::from_history(item.message.clone(), &self.route)
+    fn publisher(&self, item: &WorkItem, route: &Route) -> Option<Sender> {
+        Delivery::from_history(item.message.clone(), route)
             .map(|delivery| delivery.sender)
             .filter(|sender| sender.mode != WireMode::ReadOnly)
     }
 
-    fn hold(&self, sender: &Sender) -> Option<PolicyHold> {
+    fn hold(&self, sender: &Sender, node: &str) -> Option<PolicyHold> {
+        let same_node = sender.node.as_ref().is_none_or(|sent| sent.id == node);
         policy_hold(
             &self.inbound,
             sender,
-            same_cohort(
-                &self.mode,
-                self.canonical_cwd.as_deref(),
-                &self.permission_mode,
-                sender,
-            ),
+            same_node
+                && same_cohort(
+                    self.mode,
+                    self.canonical_cwd.as_deref(),
+                    &self.permission_mode,
+                    sender,
+                ),
         )
     }
 }
@@ -355,11 +366,10 @@ impl SessionState {
             && policy_hold(&self.descriptor.inbound, sender, self.same_cohort(sender)).is_none()
     }
 
-    fn admission(&self, route: &Route) -> Admission {
-        Admission {
-            route: route.clone(),
+    fn admission(&self) -> WorkAdmission {
+        WorkAdmission {
             inbound: self.descriptor.inbound.clone(),
-            mode: self.descriptor.mode.clone(),
+            mode: WireMode::from(&self.descriptor.mode),
             canonical_cwd: self.canonical_cwd.clone(),
             permission_mode: self.descriptor.permission_mode.clone(),
         }
@@ -383,9 +393,10 @@ impl SessionState {
     /// one of its attempts.
     fn release_offered(&mut self) {
         if let Some(work) = self.work.owned.take_if(|work| work.stage == Stage::Offered) {
-            let OwnedWork { item, token, .. } = work;
-            self.history
-                .report(move |log| log.release_work(&item.name, &token, wall_ms()));
+            self.ledger.report(WorkOp::Release {
+                work: work.item.name,
+                token: work.token,
+            });
         }
     }
 
@@ -412,9 +423,11 @@ impl SessionState {
             self.work
                 .record(WorkReported::paused(group, name.clone(), SESSION_CLOSED));
         }
-        self.history.report(move |log| {
-            log.pause_work(&name, &token, !busy, SESSION_CLOSED, wall_ms())
-                .map(drop)
+        self.ledger.report(WorkOp::Pause {
+            work: name,
+            token,
+            stopped: !busy,
+            reason: SESSION_CLOSED.into(),
         });
     }
 }
@@ -464,6 +477,14 @@ fn pause_reason(stage: &Stage, ending: Option<DoneReason>) -> &'static str {
     }
 }
 
+/// The items of a work answer that lists some.
+fn items(answer: WorkAnswer) -> Option<Vec<WorkItem>> {
+    match answer {
+        WorkAnswer::Items { items, .. } => Some(items),
+        _ => None,
+    }
+}
+
 /// Renews the lease of the work `token` claimed while `session` owns it.
 fn heartbeat(session: Weak<SessionInner>, token: String) {
     smol::spawn(async move {
@@ -481,6 +502,10 @@ fn heartbeat(session: Weak<SessionInner>, token: String) {
 }
 
 impl PeerSession {
+    pub(super) fn ledger(&self) -> Ledger {
+        lock(&self.0.state).ledger.clone()
+    }
+
     /// The consumer groups this session takes work from.
     pub fn groups(&self) -> Vec<String> {
         lock(&self.0.state).groups.clone()
@@ -505,12 +530,12 @@ impl PeerSession {
                 return Err(TOO_MANY_MEMBERSHIPS.into());
             }
         }
-        let group = name.clone();
-        self.0
-            .host
-            .history
-            .query(move |log| log.group(&group).map(drop))
-            .await?;
+        let checked = self.ledger().work(WorkOp::Check {
+            groups: vec![name.clone()],
+        });
+        picked(checked.await, |answer| {
+            matches!(answer, WorkAnswer::Done).then_some(())
+        })?;
         let mut state = lock(&self.0.state);
         state.ensure_open()?;
         if !state.groups.contains(&name) {
@@ -577,31 +602,26 @@ impl PeerSession {
     /// offers it to the next turn. False when there was none to take or the
     /// session cannot take work now.
     pub async fn acquire_work(&self) -> Result<bool, String> {
-        let (worker, groups, admission) = {
+        let claiming = {
             let state = lock(&self.0.state);
             if !state.can_take_work() {
                 return Ok(false);
             }
-            let worker = Worker {
-                session: self.session_id().to_string(),
-                route: self.0.route.target(),
-                name: Some(state.descriptor.name.clone()),
+            state.ledger.work(WorkOp::Claim {
+                name: state.descriptor.name.clone(),
                 handle: state.claimed_handle(),
-            };
-            (worker, state.groups.clone(), state.admission(&self.0.route))
-        };
-        let claimed = self
-            .0
-            .host
-            .history
-            .query(move |log| {
-                log.claim_work(&worker, &groups, wall_ms(), |item| admission.admits(item))
+                groups: state.groups.clone(),
+                admission: state.admission(),
             })
-            .await?;
-        let Some(assignment) = claimed else {
+        };
+        let claimed = picked(claiming.await, |answer| match answer {
+            WorkAnswer::Claimed { claim } => Some(claim),
+            _ => None,
+        })?;
+        let Some(claim) = claimed else {
             return Ok(false);
         };
-        let (item, token) = (assignment.work, assignment.token);
+        let WorkClaim { item, token } = *claim;
         let mut state = lock(&self.0.state);
         let delivery =
             Delivery::from_history(item.message.clone(), &self.0.route).filter(|delivery| {
@@ -611,10 +631,10 @@ impl PeerSession {
             });
         let naming = delivery.map(|delivery| (state.naming(&delivery), delivery));
         let Some((Ok(naming), delivery)) = naming else {
-            let (name, release) = (item.name.clone(), token.clone());
-            state
-                .history
-                .report(move |log| log.release_work(&name, &release, wall_ms()));
+            state.ledger.report(WorkOp::Release {
+                work: item.name,
+                token,
+            });
             return Ok(false);
         };
         let origin = naming.origin(
@@ -654,29 +674,29 @@ impl PeerSession {
                 _ => return false,
             }
         };
-        let renewal = {
-            let (name, token) = (name.clone(), token.to_owned());
-            self.0
-                .host
-                .history
-                .decide(move |log| log.renew_work(&name, &token, wall_ms()))
-                .await
-        };
+        let renewal = self
+            .ledger()
+            .work(WorkOp::Renew {
+                work: name.clone(),
+                token: token.to_owned(),
+            })
+            .await;
         let mut state = lock(&self.0.state);
         let Some(work) = state.work.owned.as_mut().filter(|work| work.token == token) else {
             return false;
         };
         let lost = match renewal {
-            Ok(Ok(until)) => {
-                work.lease_until_ms = until;
+            Ok(WorkAnswer::Renewed { until_ms }) => {
+                work.lease_until_ms = until_ms;
                 return true;
             }
-            Ok(Err(refusal)) => refusal.to_string(),
-            Err(error) if wall_ms() < work.lease_until_ms => {
-                warn!(%error, work = %name, "renewing a work lease failed");
+            Err(LedgerFailure::Refused { reason }) => reason,
+            Err(LedgerFailure::Unavailable { reason }) if wall_ms() < work.lease_until_ms => {
+                warn!(%reason, work = %name, "renewing a work lease failed");
                 return true;
             }
-            Err(error) => error,
+            Err(LedgerFailure::Unavailable { reason }) => reason,
+            Ok(_) => UNEXPECTED_ANSWER.into(),
         };
         let stop = work.stage != Stage::Offered;
         let group = work.item.group.clone();
@@ -702,21 +722,25 @@ impl PeerSession {
         outcome: WorkOutcome,
     ) -> Result<AssignedWork, String> {
         check_outcome(&outcome)?;
-        let (fence, token) = {
+        let (finishing, token) = {
             let state = lock(&self.0.state);
             state.ensure_open()?;
-            match state.work.taken().filter(|(name, _)| name == work) {
-                Some((_, token)) => (WorkFence::Lease(token.clone()), Some(token)),
-                None => (WorkFence::Owner(self.session_id().to_string()), None),
-            }
+            let token = state
+                .work
+                .taken()
+                .filter(|(name, _)| name == work)
+                .map(|(_, token)| token);
+            let finishing = state.ledger.work(WorkOp::Finish {
+                work: work.to_owned(),
+                token: token.clone(),
+                outcome,
+            });
+            (finishing, token)
         };
-        let name = work.to_owned();
-        let reported = self
-            .0
-            .host
-            .history
-            .decide(move |log| log.finish_work(&name, &fence, &outcome, wall_ms()))
-            .await?;
+        let reported = match finishing.await {
+            Err(LedgerFailure::Unavailable { reason }) => return Err(reason),
+            reported => reported,
+        };
         let mut state = lock(&self.0.state);
         if let Some(token) = token
             && state.work.owns(&token)
@@ -724,7 +748,10 @@ impl PeerSession {
             state.work.owned = None;
             self.0.host.changed.notify(usize::MAX);
         }
-        let item = reported.map_err(|refusal| refusal.to_string())?;
+        let item = picked(reported, |answer| match answer {
+            WorkAnswer::Item { item } => Some(*item),
+            _ => None,
+        })?;
         if let Some(report) = WorkReported::reported(&item) {
             state.work.record(report);
         }
@@ -745,17 +772,11 @@ impl PeerSession {
             state.ensure_open()?;
             state.work.taken().map(|(name, _)| name)
         };
-        let filter = WorkFilter {
-            owner: Some(self.session_id().to_string()),
+        let owned = self.ledger().work(WorkOp::Owned {
             states: vec![WorkState::Leased, WorkState::Pausing, WorkState::Paused],
-            ..WorkFilter::default()
-        };
-        let items = self
-            .0
-            .host
-            .history
-            .query(move |log| log.work(&filter, None, MAX_OWNED))
-            .await?;
+            limit: MAX_OWNED,
+        });
+        let items = picked(owned.await, items)?;
         let mut owned: Vec<_> = items
             .iter()
             .filter(|item| item.state == WorkState::Paused || current.as_ref() == Some(&item.name))
@@ -786,12 +807,12 @@ impl PeerSession {
                 });
             taken.map(|(name, token)| {
                 state.work.pausing = Some(unanswered);
-                let pause = {
-                    let (name, token) = (name.clone(), token.clone());
-                    self.0.host.history.decided(move |log| {
-                        log.pause_work(&name, &token, false, PAUSED_BY_CANCEL, wall_ms())
-                    })
-                };
+                let pause = state.ledger.work(WorkOp::Pause {
+                    work: name.clone(),
+                    token: token.clone(),
+                    stopped: false,
+                    reason: PAUSED_BY_CANCEL.into(),
+                });
                 (name, token, pause)
             })
         };
@@ -801,15 +822,17 @@ impl PeerSession {
                 return Ok(());
             };
             let outcome = match pause.await {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(refusal)) => {
+                Ok(_) => Ok(()),
+                Err(LedgerFailure::Refused { reason }) => {
                     let mut state = lock(&session.state);
                     if state.work.owns(&token) {
                         state.work.owned = None;
                     }
-                    Err(refusal.to_string())
+                    Err(reason)
                 }
-                Err(error) => Err(format!("{PAUSE_UNCONFIRMED} {name}: {error}")),
+                Err(LedgerFailure::Unavailable { reason }) => {
+                    Err(format!("{PAUSE_UNCONFIRMED} {name}: {reason}"))
+                }
             };
             drop(answered);
             outcome
@@ -840,28 +863,29 @@ impl PeerSession {
         let Some((group, name, token, reason)) = taken else {
             return;
         };
-        let pause = {
-            let (name, token) = (name.clone(), token.clone());
-            self.0
-                .host
-                .history
-                .decide(move |log| log.pause_work(&name, &token, true, reason, wall_ms()))
-                .await
-        };
+        let pause = self
+            .ledger()
+            .work(WorkOp::Pause {
+                work: name.clone(),
+                token: token.clone(),
+                stopped: true,
+                reason: reason.into(),
+            })
+            .await;
         let mut state = lock(&self.0.state);
         if state.work.owns(&token) {
             state.work.owned = None;
         }
         let text = match pause {
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 state
                     .work
                     .record(WorkReported::paused(group, name.clone(), reason));
                 format!("Paused work {name}: {reason}. /groups to retry or cancel it")
             }
-            Ok(Err(refusal)) => refusal.to_string(),
-            Err(error) => format!(
-                "{PAUSE_UNCONFIRMED} {name}: {error}; it returns to the queue once its lease lapses"
+            Err(LedgerFailure::Refused { reason }) => reason,
+            Err(LedgerFailure::Unavailable { reason }) => format!(
+                "{PAUSE_UNCONFIRMED} {name}: {reason}; it returns to the queue once its lease lapses"
             ),
         };
         state.work.notify(text, false);
@@ -872,30 +896,18 @@ impl PeerSession {
     /// policy passes over, by group and reason. Its own publications, which
     /// it never takes, do not count.
     pub async fn skipped_work(&self) -> Result<Vec<SkippedWork>, String> {
-        let (groups, admission) = {
+        let counting = {
             let state = lock(&self.0.state);
             state.ensure_open()?;
-            (state.groups.clone(), state.admission(&self.0.route))
-        };
-        let session = self.session_id().to_string();
-        let counts = self
-            .0
-            .host
-            .history
-            .query(move |log| {
-                let mut counts: BTreeMap<(String, PolicyHold), u64> = BTreeMap::new();
-                log.for_each_pending(&groups, &session, |item| {
-                    if let Some(hold) = admission.passes_over(&item) {
-                        *counts.entry((item.group, hold)).or_insert(0) += 1;
-                    }
-                })?;
-                Ok(counts)
+            state.ledger.work(WorkOp::Skipped {
+                groups: state.groups.clone(),
+                admission: state.admission(),
             })
-            .await?;
-        Ok(counts
-            .into_iter()
-            .map(|((group, hold), count)| SkippedWork { group, hold, count })
-            .collect())
+        };
+        picked(counting.await, |answer| match answer {
+            WorkAnswer::Skipped { skipped } => Some(skipped),
+            _ => None,
+        })
     }
 
     /// Whether a notice since the last call asked the turn working on this session's work to
@@ -941,12 +953,11 @@ impl PeerSession {
     /// The stamp of the latest change to any work item, where a cursor over
     /// this session's published work starts.
     pub async fn work_cursor(&self) -> Result<WorkCursor, String> {
-        self.0
-            .host
-            .history
-            .query(|log| log.last_work_change())
-            .await
-            .map(WorkCursor)
+        let cursor = self.ledger().work(WorkOp::Cursor).await;
+        picked(cursor, |answer| match answer {
+            WorkAnswer::Cursor { changed } => Some(WorkCursor(changed)),
+            _ => None,
+        })
     }
 
     /// Up to `limit` items that this session's publications queued and that
@@ -957,16 +968,11 @@ impl PeerSession {
         after: WorkCursor,
         limit: usize,
     ) -> Result<Vec<(WorkCursor, WorkItem)>, String> {
-        let filter = WorkFilter {
-            publisher: Some(self.session_id().to_string()),
-            ..WorkFilter::default()
-        };
-        let items = self
-            .0
-            .host
-            .history
-            .query(move |log| log.work_changed_after(&filter, after.0, limit))
-            .await?;
+        let changed = self.ledger().work(WorkOp::Published {
+            after: after.0,
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
+        });
+        let items = picked(changed.await, items)?;
         Ok(items
             .into_iter()
             .map(|item| (WorkCursor(item.changed), item))
@@ -975,27 +981,28 @@ impl PeerSession {
 
     /// Every consumer group, for a person choosing what to join.
     pub async fn consumer_groups(&self) -> Result<Vec<WorkGroup>, String> {
-        self.0.host.history.query(|log| log.groups()).await
+        let groups = self.ledger().work(WorkOp::Groups).await;
+        picked(groups, |answer| match answer {
+            WorkAnswer::Groups { groups } => Some(groups),
+            _ => None,
+        })
     }
 
     /// Retries, pauses, or cancels the item `work` for this session's person,
     /// whichever member it was queued for.
     pub async fn manage_work(&self, work: &str, action: WorkAction) -> Result<ManagedWork, String> {
-        let name = work.to_owned();
         let held = action == WorkAction::Pause;
-        let (item, repeats_claims) = self
-            .0
-            .host
-            .history
-            .query(move |log| match action {
-                WorkAction::Retry => {
-                    let claimed = !log.work_detail(&name)?.attempts.is_empty();
-                    Ok((log.retry_work(&name, wall_ms())?, claimed))
-                }
-                WorkAction::Pause => Ok((log.hold_work(&name, wall_ms())?, false)),
-                WorkAction::Cancel => Ok((log.cancel_work(&name, wall_ms())?, false)),
-            })
-            .await?;
+        let managing = self.ledger().work(WorkOp::Manage {
+            work: work.to_owned(),
+            action,
+        });
+        let (item, repeats_claims) = picked(managing.await, |answer| match answer {
+            WorkAnswer::Managed {
+                item,
+                repeats_claims,
+            } => Some((*item, repeats_claims)),
+            _ => None,
+        })?;
         let mut state = lock(&self.0.state);
         state.work.polled = None;
         if held && let Some(reason) = &item.reason {
@@ -1016,15 +1023,12 @@ impl PeerHost {
     /// Fails unless every group in `groups` exists, so a session never waits
     /// on a group nobody created.
     pub async fn check_groups(&self, groups: &[String]) -> Result<(), String> {
-        let groups = groups.to_vec();
-        self.0
-            .history
-            .query(move |log| {
-                groups
-                    .iter()
-                    .try_for_each(|group| log.group(group).map(drop))
-            })
-            .await
+        let checked = self.0.ledger()?.work(WorkOp::Check {
+            groups: groups.to_vec(),
+        });
+        picked(checked.await, |answer| {
+            matches!(answer, WorkAnswer::Done).then_some(())
+        })
     }
 }
 
@@ -1062,27 +1066,34 @@ mod tests {
 pub(crate) mod unix_tests {
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
 
     use caudra_automation::event::WorkOutcome as ReportedOutcome;
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::{PeerAssignment, PeerAudience};
+    use caudra_storage::StateDir;
     use caudra_storage::messages::{
         DEFAULT_MAX_ATTEMPTS, GroupPolicy, LEASE_MS, MAX_GROUPS, MAX_OUTSTANDING, MessageAudience,
         NewMessage, WorkItem, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use caudra_storage::sessions::StoredPeerControls;
+    use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
         COMPLETION_REQUIRED, MAX_MEMBERSHIPS, NOT_MEMBER, PAUSED_BY_CANCEL, SESSION_CLOSED,
-        SkippedWork, TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, WorkTap,
-        check_memberships,
+        SkippedWork, TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, WorkAnswer, WorkOp,
+        WorkTap, check_memberships, picked,
     };
+    use crate::peers::hub::{
+        HubHistory, MailRouter, MemoryMailStore, RouterOptions, attach_remote,
+    };
+    use crate::peers::mail::SenderNode;
     use crate::peers::script::tests::{script, script_hub, script_publish};
-    use crate::peers::tests::{Recorder, descriptor, directory, host, observe};
+    use crate::peers::tests::{Recorder, configured_host, descriptor, directory, host, observe};
     use crate::peers::{
         PeerDescriptor, PeerHost, PeerSession, PolicyHold, PublishReceipt, SendFailure,
         SendFailureKind, SendOrigin, WorkCursor, WorkPause, WorkReported, lock, recipient_room,
@@ -1132,7 +1143,7 @@ pub(crate) mod unix_tests {
         session
             .0
             .host
-            .history
+            .hub_history()
             .query(move |log| {
                 log.create_group(&name, &[PATTERN.to_owned()], &policy, wall_ms())
                     .map(drop)
@@ -1161,15 +1172,17 @@ pub(crate) mod unix_tests {
         receipt.queued[0].work.clone()
     }
 
+    /// The hub's record of `work`, read through the session's own channel so
+    /// it follows whatever the session's host sent before.
     async fn item(session: &PeerSession, work: &str) -> WorkItem {
-        let work = work.to_owned();
-        session
-            .0
-            .host
-            .history
-            .query(move |log| log.work_item(&work))
-            .await
-            .unwrap()
+        let read = session.ledger().work(WorkOp::Item {
+            work: work.to_owned(),
+        });
+        picked(read.await, |answer| match answer {
+            WorkAnswer::Item { item } => Some(*item),
+            _ => None,
+        })
+        .unwrap()
     }
 
     /// Claims the oldest item and takes it into a turn, as a wake does.
@@ -1208,7 +1221,7 @@ pub(crate) mod unix_tests {
             self.worker
                 .0
                 .host
-                .history
+                .hub_history()
                 .query(move |log| log.claim_work(&recovery, &[], lapsed, |_| false))
                 .await
                 .unwrap();
@@ -1612,7 +1625,7 @@ pub(crate) mod unix_tests {
             publisher
                 .0
                 .host
-                .history
+                .hub_history()
                 .query(move |log| log.claim_work(&recovery, &[], lapsed, |_| false))
                 .await
                 .unwrap();
@@ -1904,6 +1917,7 @@ pub(crate) mod unix_tests {
     enum Full {
         Backlog,
         Outstanding,
+        /// A retry after a group was added, which the hub counts again.
         Fanout,
         Destinations,
     }
@@ -1931,7 +1945,7 @@ pub(crate) mod unix_tests {
         publisher
             .0
             .host
-            .history
+            .hub_history()
             .query(move |log| {
                 messages.iter().try_for_each(|message| {
                     log.record_publication(message, &[], usize::MAX).map(drop)
@@ -1943,7 +1957,6 @@ pub(crate) mod unix_tests {
 
     async fn group_full(full: Full) -> (SendFailure, String) {
         let directory = directory();
-        let host = host(directory.path());
         let max_fanout = match full {
             Full::Fanout | Full::Destinations => SINGLE,
             Full::Backlog | Full::Outstanding => MessagingConfig::default().max_fanout,
@@ -1952,6 +1965,7 @@ pub(crate) mod unix_tests {
             max_fanout,
             ..MessagingConfig::default()
         };
+        let (_hub, host) = configured_host(directory.path(), &messaging);
         let publisher = host
             .register_with_controls(
                 descriptor(directory.path(), InboundPolicy::Auto),
@@ -1983,11 +1997,10 @@ pub(crate) mod unix_tests {
                 publish_as(&publisher, &automation, 1).await.unwrap_err();
                 create_group(&publisher, OTHER_GROUP, GroupPolicy::default()).await;
                 let failure = publish_as(&publisher, &automation, 1).await.unwrap_err();
-                let refusal = WorkRefusal::GroupFanout {
-                    groups: BOTH_GROUPS.len(),
-                    room: SINGLE,
-                };
-                (failure, refusal.to_string())
+                (
+                    failure,
+                    recipient_room(BOTH_GROUPS.len(), SINGLE).unwrap_err(),
+                )
             }
             Full::Destinations => {
                 for group in BOTH_GROUPS {
@@ -2012,5 +2025,299 @@ pub(crate) mod unix_tests {
             (failure.kind, failure.reason),
             (SendFailureKind::GroupFull, reason)
         );
+    }
+
+    const HUB_NODE: &str = "hub";
+    const NODES: [&str; 2] = ["laptop", "desktop"];
+    const PUBLISHING: usize = 0;
+    const WORKING: usize = 1;
+    const ONE_WINNER: &str = "exactly one of two competing workers must claim the one item";
+    const LATE_REPORT: &str = "a completion past the hub's lease must be refused";
+    const RETRY_KEPT: &str = "the member that retried the work must own its outcome";
+    const SAME_HISTORY: &str = "every machine must read the hub's one history";
+
+    /// Two instances on machines of their own, linked to one hub whose clock
+    /// only the test turns.
+    struct SharedHub {
+        hub_directory: TempDir,
+        clock: Arc<AtomicU64>,
+        hub: MailRouter<MemoryMailStore>,
+        publisher: PeerSession,
+        hosts: [PeerHost; 2],
+        directories: [TempDir; 2],
+    }
+
+    impl SharedHub {
+        async fn new() -> Self {
+            let hub_directory = directory();
+            let directories = [directory(), directory()];
+            let clock = Arc::new(AtomicU64::new(wall_ms()));
+            let hosts = [PUBLISHING, WORKING].map(|machine| {
+                PeerHost::unlinked_in(directories[machine].path().to_owned(), Arc::default())
+                    .unwrap()
+            });
+            let hub = Self::router(hub_directory.path(), &clock);
+            for machine in [PUBLISHING, WORKING] {
+                attach_remote(&hub, &hosts[machine], Self::node(machine)).unwrap();
+            }
+            let publisher = hosts[PUBLISHING]
+                .register(descriptor(
+                    directories[PUBLISHING].path(),
+                    InboundPolicy::Auto,
+                ))
+                .unwrap();
+            create_group(&publisher, GROUP, GroupPolicy::default()).await;
+            Self {
+                hub_directory,
+                clock,
+                hub,
+                publisher,
+                hosts,
+                directories,
+            }
+        }
+
+        fn node(machine: usize) -> SenderNode {
+            SenderNode {
+                id: NODES[machine].into(),
+                label: NODES[machine].into(),
+            }
+        }
+
+        fn router(directory: &Path, clock: &Arc<AtomicU64>) -> MailRouter<MemoryMailStore> {
+            let now = Arc::clone(clock);
+            let state = StateDir::from_path(directory.to_owned());
+            MailRouter::with_history(
+                MemoryMailStore::default(),
+                SenderNode {
+                    id: HUB_NODE.into(),
+                    label: HUB_NODE.into(),
+                },
+                RouterOptions {
+                    clock: Arc::new(move || now.load(Ordering::Relaxed)),
+                    ..RouterOptions::default()
+                },
+                HubHistory::open(&state, &MessagingConfig::default()).unwrap(),
+            )
+        }
+
+        /// A member of [`GROUP`] on `machine` that takes work from any machine.
+        fn member(&self, machine: usize) -> PeerSession {
+            member(
+                &self.hosts[machine],
+                self.directories[machine].path(),
+                InboundPolicy::Accept,
+            )
+        }
+
+        fn advance(&self, by: u64) {
+            self.clock.fetch_add(by, Ordering::Relaxed);
+        }
+
+        /// Cuts `machine` off the hub.
+        fn partition(&self, machine: usize) {
+            lock(&self.hosts[machine].0.mail).take();
+        }
+
+        fn relink(&self, machine: usize) {
+            attach_remote(&self.hub, &self.hosts[machine], Self::node(machine)).unwrap();
+        }
+
+        /// Starts the hub again on the history it kept, as a restarted
+        /// `caudra serve` does, and both machines link to it again.
+        fn restart(&mut self) {
+            self.hub = Self::router(self.hub_directory.path(), &self.clock);
+            for machine in [PUBLISHING, WORKING] {
+                self.relink(machine);
+            }
+        }
+    }
+
+    fn token_of(worker: &PeerSession) -> String {
+        lock(&worker.0.state)
+            .work
+            .owned
+            .as_ref()
+            .unwrap()
+            .token
+            .clone()
+    }
+
+    fn lost_once(worker: &PeerSession) {
+        let notices = worker.take_work_notices();
+        assert!(
+            notices.len() == 1 && notices[0].stop && notices[0].text.starts_with(LOST),
+            "{notices:?}"
+        );
+        assert!(worker.take_stop() && !worker.take_stop(), "{STOPPED_ONCE}");
+    }
+
+    #[test]
+    fn a_member_on_another_machine_takes_and_completes_published_work() {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let worker = shared.member(WORKING);
+            let work = publish(&shared.publisher).await;
+            start(&worker).await;
+            worker
+                .report_work(&work, WorkOutcome::Completed(Some(SUMMARY.into())))
+                .await
+                .unwrap();
+            let done = item(&shared.publisher, &work).await;
+            assert_eq!(
+                (
+                    done.state,
+                    done.result.as_deref(),
+                    done.attempts,
+                    done.owner.map(|owner| owner.session)
+                ),
+                (
+                    WorkState::Completed,
+                    Some(SUMMARY),
+                    1,
+                    Some(worker.session_id().to_string())
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn competing_workers_on_two_machines_claim_one_item_once() {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let near = shared.member(PUBLISHING);
+            let far = shared.member(WORKING);
+            publish(&shared.publisher).await;
+            let (near_claimed, far_claimed) =
+                future::zip(near.acquire_work(), far.acquire_work()).await;
+            assert!(near_claimed.unwrap() ^ far_claimed.unwrap(), "{ONE_WINNER}");
+        });
+    }
+
+    #[test]
+    fn a_completion_after_a_partition_longer_than_the_lease_loses_to_the_retry() {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let partitioned = shared.member(PUBLISHING);
+            let work = publish(&shared.publisher).await;
+            start(&partitioned).await;
+            let token = token_of(&partitioned);
+            shared.partition(PUBLISHING);
+            assert!(partitioned.renew_work(&token).await);
+            shared.advance(2 * LEASE_MS);
+            let retrying = shared.member(WORKING);
+            start(&retrying).await;
+            shared.relink(PUBLISHING);
+            assert!(!partitioned.renew_work(&token).await);
+            lost_once(&partitioned);
+            assert!(
+                partitioned
+                    .report_work(&work, WorkOutcome::Completed(None))
+                    .await
+                    .is_err(),
+                "{LATE_REPORT}"
+            );
+            retrying
+                .report_work(&work, WorkOutcome::Completed(Some(SUMMARY.into())))
+                .await
+                .unwrap();
+            let done = item(&retrying, &work).await;
+            assert_eq!(
+                (
+                    done.state,
+                    done.result.as_deref(),
+                    done.attempts,
+                    done.owner.map(|owner| owner.session)
+                ),
+                (
+                    WorkState::Completed,
+                    Some(SUMMARY),
+                    2,
+                    Some(retrying.session_id().to_string())
+                ),
+                "{RETRY_KEPT}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_lease_outlives_a_hub_restart() {
+        smol::block_on(async {
+            let mut shared = SharedHub::new().await;
+            let worker = shared.member(WORKING);
+            let work = publish(&shared.publisher).await;
+            start(&worker).await;
+            let token = token_of(&worker);
+            shared.restart();
+            shared.advance(LEASE_MS / 2);
+            assert!(worker.renew_work(&token).await);
+            shared.advance(LEASE_MS * 3 / 4);
+            assert!(!shared.member(PUBLISHING).acquire_work().await.unwrap());
+            let done = worker
+                .report_work(&work, WorkOutcome::Completed(Some(SUMMARY.into())))
+                .await
+                .unwrap();
+            assert_eq!(done.state, COMPLETED);
+        });
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Stale {
+        Renew,
+        Finish,
+    }
+
+    #[test_case(Stale::Renew; "renew")]
+    #[test_case(Stale::Finish; "finish")]
+    fn a_lapsed_lease_refuses_its_worker_before_any_sweep(stale: Stale) {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let worker = shared.member(WORKING);
+            let work = publish(&shared.publisher).await;
+            start(&worker).await;
+            let token = token_of(&worker);
+            shared.advance(2 * LEASE_MS);
+            match stale {
+                Stale::Renew => {
+                    assert!(!worker.renew_work(&token).await);
+                    lost_once(&worker);
+                }
+                Stale::Finish => assert!(
+                    worker
+                        .report_work(&work, WorkOutcome::Completed(None))
+                        .await
+                        .is_err(),
+                    "{LATE_REPORT}"
+                ),
+            }
+            let retrying = shared.member(PUBLISHING);
+            assert!(retrying.acquire_work().await.unwrap());
+            assert_eq!(item(&retrying, &work).await.attempts, 2);
+        });
+    }
+
+    #[test]
+    fn both_machines_read_one_history_with_its_provenance() {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let readers = [shared.member(PUBLISHING), shared.member(WORKING)];
+            let work = publish(&shared.publisher).await;
+            let mut pages = Vec::new();
+            for reader in &readers {
+                pages.push(
+                    reader
+                        .read_history(Some(TOPIC.into()), None, PAGE)
+                        .await
+                        .unwrap(),
+                );
+            }
+            assert_eq!(pages[0], pages[1], "{SAME_HISTORY}");
+            assert_eq!(pages[0].messages.len(), 1);
+            let sender = item(&readers[WORKING], &work).await.message.message.sender;
+            assert_eq!(
+                (sender.node.as_deref(), sender.node_label.as_deref()),
+                (Some(NODES[PUBLISHING]), Some(NODES[PUBLISHING]))
+            );
+        });
     }
 }
