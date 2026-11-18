@@ -9,12 +9,12 @@ import { Textarea } from "@/components/ui/textarea"
 import { SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
-import { everyProject, newSessionRefusal, nodeLabel, remoteMachines, StoreContext, useApp } from "@/store"
+import { placeRefusal, START_FAILED, startSession } from "@/sessions/start"
+import { everyProject, nodeLabel, StoreContext, useApp } from "@/store"
 
 const PlacePicker = lazy(() => import("@/sessions/place-picker"))
 
 export const CHOOSE_PLACE = "Choose a place"
-export const START_FAILED = "Could not start the session"
 const PROMPT_HINT = "What should it do? Leave empty to open the chat first."
 
 /** Starts a session in a place it offers, `place` first when given, and sends
@@ -48,10 +48,7 @@ export default function SessionStarter({
     const where = placeLabel(target.cwd, everyProject(state))
     return target.node === SELF_NODE ? where : `${where} · ${nodeLabel(state, target.node)}`
   })
-  const refusal = useApp((state) => {
-    const machine = target === null ? undefined : remoteMachines(state).find((remote) => remote.id === target.node)
-    return machine === undefined ? null : newSessionRefusal(machine, target?.instance)
-  })
+  const refusal = useApp((state) => (target === null ? null : placeRefusal(state, target)))
   const [text, setText] = useState(initialText)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -64,13 +61,7 @@ export default function SessionStarter({
     working(true)
     setError(null)
     try {
-      const previous = store.getState().activeSessionId
-      await store.getState().newSession(target.cwd, undefined, target.node, target.instance, placement)
-      const state = store.getState()
-      const session = state.activeSessionId
-      if (state.chatError || session === null || session === previous) throw new Error(state.chatError ?? START_FAILED)
-      const draft = { text: text.trim(), attachments: [] }
-      if (draft.text !== "" && !(sends && state.submitDraft(session, draft, "queue"))) state.setDraft(session, draft)
+      const session = await startSession(store, target, { placement, text, sends })
       setText("")
       complete?.(session)
     } catch (error) {

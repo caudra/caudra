@@ -1,0 +1,106 @@
+import { beforeEach, expect, jest, test } from "@jest/globals"
+import { fireEvent, render, screen } from "@testing-library/react-native"
+
+import { SELF_NODE, nodeIdSchema } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
+import { NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
+import { NewSession } from "~/sessions/new-session"
+import { quietStore } from "~/test/quiet-store"
+
+const STARTED = "s-started"
+const MODEL = "scripted/fast"
+const REFUSED = "The directory is outside the shared roots"
+const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [] }
+const FEATURE: Worktree = { id: "feature", root: "/work/app-feature", branch: "feature", main: false, sessions: [] }
+const APP: Project = { id: "app", root: MAIN.root, name: "app", worktrees: [MAIN, FEATURE], sessions: [] }
+const CATALOG = {
+  defaultModel: "scripted/slow",
+  models: [
+    { id: "scripted/slow", name: "Slow", provider: "scripted", contextWindow: 1000, efforts: [], fast: false },
+    { id: MODEL, name: "Fast", provider: "scripted", contextWindow: 1000, efforts: [], fast: true },
+  ],
+}
+const CLOSED: LinkedNode = {
+  id: nodeIdSchema.parse("r".repeat(43)), label: "Laptop", kind: "remote", online: true,
+  instances: [{
+    instance: "first", process_kind: "tui", pid: 1, app_version: "0.2.0", linked_at: 0,
+    policy: { revision: 1, paused: false, allow_new_sessions: false, roots: [], max_permission_mode: "ask", services: [] },
+  }],
+  sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
+}
+
+const mockLeave = jest.fn()
+jest.mock("~/navigation/leave-screen", () => ({ useLeaveScreen: () => mockLeave }))
+
+beforeEach(() => {
+  mockLeave.mockReset()
+})
+
+async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppState> = { activeSessionId: STARTED }) {
+  const store = quietStore()
+  const newSession = jest.fn<AppState["newSession"]>(async () => store.setState(outcome))
+  const idle = async () => undefined
+  store.setState({
+    connection: "online",
+    nodeListing: { kind: "listed", nodes: [] },
+    projectTree: [APP],
+    serverFeatures: ["session/new/model"],
+    modelCatalog: CATALOG,
+    refreshNodes: idle,
+    refreshProjects: idle,
+    refreshModels: idle,
+    newSession,
+    ...state,
+  })
+  await render(
+    <StoreContext value={store}>
+      <NewSession />
+    </StoreContext>
+  )
+  return newSession
+}
+
+test("starting runs the session in the chosen worktree on the chosen model, then leaves for its chat", async () => {
+  const newSession = await renderNewSession({})
+
+  expect(screen.getByTestId("worktree-main")).toBeSelected()
+  expect(screen.getByTestId("model-default")).toBeSelected()
+  await fireEvent.press(screen.getByTestId("worktree-feature"))
+  await fireEvent.press(screen.getByTestId(`model-${MODEL}`))
+  await fireEvent.press(screen.getByTestId("start-session"))
+
+  expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, undefined, "route")
+  expect(mockLeave).toHaveBeenCalled()
+})
+
+test("a start the server refuses says why and stays on the screen", async () => {
+  await renderNewSession({}, { chatError: REFUSED })
+
+  await fireEvent.press(screen.getByTestId("start-session"))
+
+  expect(await screen.findByTestId("new-session-error")).toHaveTextContent(REFUSED)
+  expect(mockLeave).not.toHaveBeenCalled()
+})
+
+test("a linked machine that starts no session says why and cannot be chosen", async () => {
+  await renderNewSession({ nodeListing: { kind: "listed", nodes: [CLOSED] } })
+
+  expect(screen.getByTestId(`machine-${CLOSED.id}`)).toBeDisabled()
+  expect(screen.getByTestId(`machine-${CLOSED.id}`)).toHaveTextContent(NO_NEW_SESSIONS, { exact: false })
+  expect(screen.getByTestId("machine-self")).toBeSelected()
+})
+
+test("a server that takes no model at start offers none", async () => {
+  await renderNewSession({ serverFeatures: [] })
+
+  expect(screen.queryByTestId("model-default")).toBeNull()
+  expect(screen.getByTestId("start-session")).toBeEnabled()
+})
+
+test("with no project listed there is nothing to start", async () => {
+  await renderNewSession({ projectTree: [] })
+
+  expect(screen.getByText(NO_PROJECTS)).toBeOnTheScreen()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+})

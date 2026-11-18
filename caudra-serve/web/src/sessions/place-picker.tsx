@@ -7,7 +7,7 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { PROCESS_KINDS, THIS_MACHINE } from "@/nodes/nodes-panel"
 import { instancePolicy, soleInstance } from "@/nodes/routing"
 import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
-import type { SessionPlace } from "@/sessions/place"
+import { placeOptions, type SessionPlace } from "@/sessions/place"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "@/workbench/client"
@@ -43,11 +43,8 @@ export default function PlacePicker({
   const [instance, setInstance] = useState(() =>
     place?.instance !== undefined && place.node === node ? place.instance : soleInstance(machine)?.instance
   )
-  const needsInstance = machine !== undefined && machine.instances.length > 1 && instance === undefined
   const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
-  const listedProjects = useApp((state) => projectsOf(state, node))
-  const projects = listedProjects?.filter((project) => !needsInstance && (instance === undefined || project.instance === instance))
-  const roots = (instancePolicy(machine, instance)?.roots ?? []).filter((root) => !projects?.some((project) => project.root === root))
+  const { needsInstance, projects, roots } = placeOptions(machine, instance, useApp((state) => projectsOf(state, node)))
   const directory = place?.cwd !== undefined && (place.node ?? SELF_NODE) === node ? place.cwd : null
   const at = directory === null ? undefined : checkoutAt(directory, projects ?? [])
   const initial = at?.project ?? projects?.[0]

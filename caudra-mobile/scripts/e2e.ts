@@ -3,7 +3,7 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY, scriptedModel } from "../../caudra-serve/web/e2e/model"
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -164,7 +164,7 @@ try {
     APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
-    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
   // Starting an activity preserves existing pairings and does not force-stop push receivers.

@@ -1,6 +1,26 @@
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import { instancePolicy } from "@/nodes/routing"
 import { checkouts, type Project } from "@/projects/api"
 import { everyProject, sessionNode, type AppState } from "@/store"
+
+/** Where a session may start on a machine: its projects, and the roots it shares that none of them covers. */
+export interface PlaceOptions {
+  /** True while the machine runs several instances and none is chosen, which lists nothing. */
+  needsInstance: boolean
+  /** Undefined until the machine listed its projects. */
+  projects: Project[] | undefined
+  roots: string[]
+}
+
+/** What `listed`, the projects of `machine` (the server's own when
+ * undefined), offers on `instance`. */
+export function placeOptions(machine: LinkedNode | undefined, instance: string | undefined, listed: Project[] | null): PlaceOptions {
+  const needsInstance = machine !== undefined && machine.instances.length > 1 && instance === undefined
+  const projects = listed?.filter((project) => !needsInstance && (instance === undefined || project.instance === instance))
+  const roots = (instancePolicy(machine, instance)?.roots ?? []).filter((root) => !projects?.some((project) => project.root === root))
+  return { needsInstance, projects, roots }
+}
 
 /** Where a session starts: a directory on a machine, on one of its instances when it runs several. */
 export interface SessionPlace {

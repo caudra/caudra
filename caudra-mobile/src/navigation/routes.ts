@@ -3,6 +3,7 @@ import type { NodeId } from "@/lib/node"
 export const HOME_ROUTE = "/"
 export const PAIR_ROUTE = "/pair"
 export const SETTINGS_ROUTE = "/settings"
+export const NEW_SESSION_ROUTE = "/new"
 const CHAT_ROUTE = "/n/[node]/s/[session]" as const
 const FILE_ROUTE = "/files/[node]/[worktree]" as const
 const CHANGES_ROUTE = "/changes/[node]/[session]" as const
