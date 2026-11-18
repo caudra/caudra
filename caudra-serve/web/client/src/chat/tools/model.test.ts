@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import type { CardHints, StructuredTool } from "@/acp/structured"
 import type { CountFact, RowFacts } from "@/chat/count-facts"
 import { TODO_TOOL } from "@/chat/todos/model"
-import { BLANK_CLOCK, DETAIL_LABELS, exactEstimate, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS, tierOf, toolDetails, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import { BLANK_CLOCK, callFile, DETAIL_LABELS, exactEstimate, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS, tierOf, toolDetails, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -294,5 +294,20 @@ describe("what a call's details say", () => {
     ["a call with nothing known", { toolName: null }, undefined, { facts: [], notes: [] }],
   ])("%s", (_name, overrides, id, details) => {
     expect(toolDetails(shell(overrides), id)).toEqual(details)
+  })
+})
+
+describe("the file a call names", () => {
+  test.each<[string, Pick<ToolCallState, "kind" | "rawInput">, string | null]>([
+    ["file_read's filePath", { kind: "read", rawInput: { filePath: "src/a.ts", offset: 3 } }, "src/a.ts"],
+    ["file_edit's filePath", { kind: "edit", rawInput: { filePath: "b.md", oldString: "a", newString: "b" } }, "b.md"],
+    ["no file for file_index's path, which can name a directory", { kind: "read", rawInput: { path: "src" } }, null],
+    ["no file for a file_path spelling", { kind: "edit", rawInput: { file_path: "c.md" } }, null],
+    ["no file for a search", { kind: "search", rawInput: { filePath: "src" } }, null],
+    ["no file for an empty filePath", { kind: "read", rawInput: { filePath: "" } }, null],
+    ["no file for a filePath that is no string", { kind: "read", rawInput: { filePath: 1 } }, null],
+    ["no file without arguments", { kind: "read", rawInput: null }, null],
+  ])("%s", (_name, call, file) => {
+    expect(callFile(call)).toBe(file)
   })
 })

@@ -17,7 +17,7 @@ import { ReviewPanel } from "#web/chat/review-panel"
 import { reviewSources } from "#web/chat/review-sources"
 import { splitChildSession } from "@/chat/children/session"
 import { placeOf } from "#web/chat/tools/bodies/registry"
-import { copyValue, shownCommand, toolOutputText } from "@/chat/tools/model"
+import { callFile, copyValue, shownCommand, toolOutputText } from "@/chat/tools/model"
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { turnFacts } from "@/chat/turn/facts"
 import { lastPrompt } from "@/chat/turns"
@@ -88,8 +88,7 @@ function ToolLinks({ item }: { item: ToolItem }) {
   const delegated = useDelegated(item, useContext(ServicesContext).sessionId)
   const output = item.call.structured?.output
   const place = output && !("deferred" in output) ? placeOf(output) : null
-  const input = item.call.rawInput
-  const file = item.call.toolName?.startsWith("file_") && typeof input === "object" && input !== null && "filePath" in input && typeof input.filePath === "string" ? input.filePath : null
+  const file = callFile(item.call)
   const task = output && "Tasks" in output ? output.Tasks : null
   return <>
     {delegated && <DropdownMenuItem asChild><TaskLink taskId={delegated}><ExternalLinkIcon />Open subagent</TaskLink></DropdownMenuItem>}

@@ -7,6 +7,9 @@ import type { CountFact, RowFacts } from "@/chat/count-facts"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
+/** The kinds of call whose `filePath` argument names the one file they read or change. */
+const FILE_KINDS: ReadonlySet<ToolCallState["kind"]> = new Set(["read", "edit"])
+
 /** How much of the timeline a call takes: one line, a header and its body,
  * or a header over a bounded box that follows what it prints. */
 export type Tier = "row" | "card" | "window"
@@ -404,6 +407,14 @@ export function opensWide(call: ToolCallState): boolean {
 
 export function copyValue(value: unknown): string {
   return typeof value === "string" ? value : value == null ? "" : JSON.stringify(value, null, 2)
+}
+
+/** The file a read or edit call names. Caudra's `file_read`, `file_write` and
+ * `file_edit` name it `filePath`; the `path` that `file_index` takes can name
+ * a directory. */
+export function callFile({ kind, rawInput }: Pick<ToolCallState, "kind" | "rawInput">): string | null {
+  if (!FILE_KINDS.has(kind) || typeof rawInput !== "object" || rawInput === null || !("filePath" in rawInput)) return null
+  return typeof rawInput.filePath === "string" && rawInput.filePath !== "" ? rawInput.filePath : null
 }
 
 export function toolContentText(call: ToolCallState): string {

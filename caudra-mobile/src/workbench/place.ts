@@ -1,4 +1,3 @@
-import type { ToolCallState } from "@/chat/types"
 import { isAbsolute } from "@/lib/paths"
 
 const SEPARATOR = "/"
@@ -6,17 +5,6 @@ const ANY_SEPARATOR = /[\\/]/
 const WINDOWS_ROOT = /^[A-Za-z]:\\/
 const CURRENT = "."
 const PARENT = ".."
-/** The kinds of call whose path argument names one file. */
-const FILE_KINDS: ReadonlySet<ToolCallState["kind"]> = new Set(["read", "edit"])
-const PATH_ARGUMENTS = ["filePath", "file_path", "path"] as const
-
-/** The file a read or edit call names in its arguments. */
-export function callFile({ kind, rawInput }: Pick<ToolCallState, "kind" | "rawInput">): string | null {
-  if (!FILE_KINDS.has(kind) || typeof rawInput !== "object" || rawInput === null) return null
-  const input = rawInput as Record<string, unknown>
-  const named = PATH_ARGUMENTS.map((key) => input[key]).find((value) => typeof value === "string" && value !== "")
-  return typeof named === "string" ? named : null
-}
 
 /** `segments` with `.` and `..` resolved, or null when `..` climbs above the first. */
 function resolved(segments: readonly string[]): string[] | null {

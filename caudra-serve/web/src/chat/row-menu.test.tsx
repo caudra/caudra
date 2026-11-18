@@ -305,7 +305,7 @@ test("review from a child's real session id collects notes for the parent compos
 
 test("file tools retain workbench and full-output links with menu semantics", async () => {
   const [store] = await opened(listing(FEATURES))
-  const item: ToolItem = { ...TOOL, call: { ...TOOL.call, toolName: "file_read", rawInput: { filePath: "notes.md" }, structured: { output: { ReadCode: { path: "notes.md", lines: [TEXT], start_line: 1, total_lines: 1, instructions: null } } } } }
+  const item: ToolItem = { ...TOOL, call: { ...TOOL.call, toolName: "file_read", kind: "read", rawInput: { filePath: "notes.md" }, structured: { output: { ReadCode: { path: "notes.md", lines: [TEXT], start_line: 1, total_lines: 1, instructions: null } } } } }
   await mount(store, item)
   const links = [...document.querySelectorAll<HTMLAnchorElement>(`${PANEL} a[role="menuitem"]`)]
   expect(links.map((link) => link.textContent)).toEqual(["Open in workbench"])

@@ -1,11 +1,11 @@
 import { useContext } from "react"
 import { Pressable, Text } from "react-native"
 
+import { callFile } from "@/chat/tools/model"
 import type { ToolCallState } from "@/chat/types"
 import { StoreContext } from "@/store"
 import { MediaScopeContext } from "~/chat/media"
 import { openSessionFile } from "~/workbench/open-file"
-import { callFile } from "~/workbench/place"
 
 const OPEN_FILE = "Open in editor"
 
