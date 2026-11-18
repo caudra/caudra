@@ -3,6 +3,7 @@ import { Linking, Pressable, ScrollView, Text, View } from "react-native"
 
 import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { useClippedText } from "@/headless/clipped"
+import { CodeBlock } from "~/markdown/code-block"
 import { parseMarkdown, type Block, type Emphasis, type Inline, type ListItem } from "~/markdown/model"
 import { MONO } from "~/markdown/fonts"
 
@@ -54,17 +55,6 @@ function Paragraph({ nodes, className = "text-base" }: { nodes: Inline[]; classN
   )
 }
 
-/** A code block that keeps its lines and scrolls sideways. */
-export function CodeBlock({ text }: { text: string }) {
-  return (
-    <ScrollView horizontal className="rounded-md bg-muted" contentContainerClassName="p-2">
-      <Text selectable style={MONO} className="text-sm text-foreground">
-        {text}
-      </Text>
-    </ScrollView>
-  )
-}
-
 function ItemMark({ ordered, number, checked }: { ordered: boolean; number: number; checked: boolean | null }) {
   const mark = checked === null ? (ordered ? `${number}.` : BULLET) : checked ? TASK_DONE : TASK_OPEN
   return <Text className="min-w-5 text-base text-muted-foreground">{mark}</Text>
@@ -110,7 +100,7 @@ function BlockNode({ block }: { block: Block }) {
     case "heading":
       return <Paragraph nodes={block.children} className={`font-semibold ${HEADING_CLASSES[block.depth - 1]}`} />
     case "code":
-      return <CodeBlock text={block.text} />
+      return <CodeBlock text={block.text} language={block.language} />
     case "list":
       return <List ordered={block.ordered} start={block.start} items={block.items} />
     case "quote":
