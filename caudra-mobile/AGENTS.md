@@ -14,7 +14,8 @@ Read the `expo` major version in `package.json` and check `https://docs.expo.dev
 - `src/servers/`: the paired servers. `registry.ts` keeps them in expo-secure-store, with what the web keeps in `localStorage` for each (the device token among it) held in memory and saved behind. `connection.ts` makes one web store per server with `createAppStore`, behind a `fetch` that prefixes the address that answers and sets `Origin`: RN's `fetch` sends none, and serve refuses writes without it. `provider.tsx` hands the shown server's store to screens through the web's `StoreContext`, and in the background holds its requests and closes its sockets.
 - Pure modules have a `*.test.ts` beside them, run with `bun test`. `tsconfig.json` leaves those tests out.
 - Component tests are `*.test.tsx`, run with jest-expo (`bun run test:components`), and `bunfig.toml` keeps `bun test` off them. They import Jest's globals from `@jest/globals`, and `tsc` checks them. `jest.config.js` mirrors Metro's aliases and resolves the web's shared packages from this app. Keep them out of `src/app/`, where expo-router would take them for routes, and render a screen by importing it. `~/test/quiet-store` makes a store that never reaches a server.
-- `modules/push/`: the local UnifiedPush module (Kotlin). It is the only push path on Android. Never add `expo-notifications`, Firebase, or other Google Play services libraries to the Android build.
+- `modules/intents/` accepts Android shares and publishes launcher shortcuts. `src/intents/` puts shared content into drafts and opens prompt links on the paired server they name.
+- `modules/push/` handles UnifiedPush and the Android live progress card in Kotlin. It stores the follow generation, last revision, and dismissals on the device so stale pushes cannot restore a card while JavaScript is stopped. JavaScript sends pending unfollows when it resumes. Never add `expo-notifications`, Firebase, or other Google Play services libraries to the Android build.
 - iOS push goes through the same module's `ios/` part (`CaudraApplePush`): the APNs token goes to the relay at `push.caudra.ai`, which answers with a Web Push endpoint for one server's VAPID key (`src/push/apns.ts`). The Notification Service Extension in `modules/push/ios-extension/` decrypts each push. `plugins/with-ios-push.js` copies it, together with `ios/PushKeys.swift`, into a generated target, so edit those files there. The keys live in a keychain group that the app and the extension share: one P-256 key pair per install, and one auth secret per server. The secret that decrypts a push tells the extension which server sent it.
 - `web-theme.js` writes `src/theme/web-tokens.css` from the web's `index.css` when Metro starts. Change tokens in the web, never in the generated file.
 
@@ -24,3 +25,9 @@ Read the `expo` major version in `package.json` and check `https://docs.expo.dev
 - Restart Metro after changing `metro.config.js`, `app.config.ts`, a config plugin, or the web's theme tokens. Never run Metro with `CI=1`, which turns off its file watcher.
 - Debug builds sign with the debug key. Never commit a keystore or write its path into a tracked file; release-like builds read it from the environment or an untracked `keystore.properties`.
 - Typecheck with `bunx tsc --noEmit`.
+
+## Android tests
+
+- `make mobile-android-test` runs the push module's JVM tests without a device.
+- Restart the app before `make mobile-e2e`. Fast Refresh can leave two stores running. If Gboard autocorrects Maestro input, clear its data on the test device with `adb shell pm clear com.google.android.inputmethod.latin`.
+- Set `MOBILE_LIVE_PROMOTED=1` to require a promoted card or `MOBILE_LIVE_PROMOTED=0` to require an ordinary card. Leave it unset to test the card without checking promotion.
