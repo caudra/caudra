@@ -5,8 +5,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
 import { NO_TURNS } from "@/chat/turns"
+import { featureNotice } from "@/connection/compatibility"
 import { errorMessage } from "@/lib/error-message"
-import { sessionFeatures, StoreContext, useApp } from "@/store"
+import { chatOpenFor, sessionFeatures, StoreContext, useApp } from "@/store"
 import ChangesDom from "~/dom/changes"
 import { useDark } from "~/dom/use-dark"
 import { ServerScreen } from "~/servers/server-screen"
@@ -14,12 +15,12 @@ import { changeSections } from "~/workbench/changes"
 import { openSessionFile } from "~/workbench/open-file"
 
 const TITLE = "Changes"
-const UNSUPPORTED = "This server does not keep the files a session changed."
 const EMPTY_TRANSCRIPT = { entities: {}, turns: NO_TURNS }
 const DOM_STYLE = { style: { flex: 1 } }
 
 function SessionChanges({ sessionId }: { sessionId: string }) {
-  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(CHANGES_FEATURE))
+  const missing = useApp((state) => featureNotice(sessionFeatures(state, sessionId), CHANGES_FEATURE, "session changes"))
+  const connected = useApp((state) => chatOpenFor(state, sessionId))
   const changes = useApp((state) => state.turnChanges[sessionId])
   const transcript = useApp((state) => state.sessions[sessionId]) ?? EMPTY_TRANSCRIPT
   const loadChanges = useApp((state) => state.loadChanges)
@@ -30,10 +31,10 @@ function SessionChanges({ sessionId }: { sessionId: string }) {
   const sections = useMemo(() => changeSections(Object.values(changes?.turns ?? {}), transcript), [changes, transcript])
 
   useEffect(() => {
-    if (supported) void loadChanges(sessionId)
-  }, [supported, loadChanges, sessionId])
+    if (!missing) void loadChanges(sessionId)
+  }, [missing, loadChanges, sessionId])
 
-  if (!supported) return <Text className="p-4 text-sm text-muted-foreground">{UNSUPPORTED}</Text>
+  if (missing) return <Text className="p-4 text-sm text-muted-foreground">{connected ? missing : "Waiting for the session to connect."}</Text>
   return (
     <View testID="changes-screen" className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
       <ChangesDom

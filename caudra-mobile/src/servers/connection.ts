@@ -1,16 +1,19 @@
 import { router } from "expo-router"
+import { fetch as nativeFetch } from "expo/fetch"
+import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
 import { devicesApi } from "@/devices/api"
+import { responseFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
 import { signedIn, type Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { frameScheduler } from "@/lib/frame"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
-import { createAppStore, INFO_PATH, UNAUTHORIZED, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
+import { createAppStore, INFO_PATH, LOGIN_PATH, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
 import type { PageLocation } from "@/store/connect"
-import { ADDRESSES_PATH, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type Candidate } from "~/servers/address"
+import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type Candidate } from "~/servers/address"
 import { createGate } from "~/servers/gate"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { ServerRecord } from "~/servers/registry"
@@ -29,6 +32,7 @@ export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorkin
 export interface ServerConnection {
   readonly id: string
   readonly store: AppStore
+  readonly probeFailure: StoreApi<ConnectionFailure | null>
   /** Signed, address-aware requests without opening sockets or waiting for the foreground. */
   request: Send
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
@@ -55,10 +59,14 @@ function later(run: () => void, ms: number): () => void {
   return () => clearTimeout(timer)
 }
 
-/** Whether a Caudra server answers at `url` within its time: signed in or not, but no other server. */
-async function probe({ url, timeoutMs }: Candidate): Promise<boolean> {
-  const response = await fetch(new URL(INFO_PATH, url).href, { signal: AbortSignal.timeout(timeoutMs) })
-  return response.ok || response.status === UNAUTHORIZED
+async function probe({ url, timeoutMs }: Candidate): Promise<ConnectionFailure | null> {
+  const signal = AbortSignal.timeout(timeoutMs)
+  try {
+    const response = await nativeFetch(new URL(INFO_PATH, url).href, { signal, headers: { Origin: url }, credentials: "omit" })
+    return response.ok ? null : responseFailure(response.status, response.status === 403 ? await response.text() : "")
+  } catch (error) {
+    return signal.aborted ? "timeout" : transportFailure(error)
+  }
 }
 
 export function createConnection(server: ServerRecord, { storage, notify, changed }: ConnectionDeps): ServerConnection {
@@ -76,11 +84,21 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let reprobeMs = REPROBE_FIRST_MS
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
+  const probeFailure = createStore<ConnectionFailure | null>(() => null)
 
   const addressedFetch: Fetch = async (path, init = {}) => {
     const headers = new Headers(init.headers)
     headers.set(ORIGIN_HEADER, origin.origin)
     headers.set(USER_AGENT_HEADER, USER_AGENT)
+    // Native errors retain the certificate failure that the default fetch hides.
+    if (path === LOGIN_PATH || path === INFO_PATH) {
+      const signal = init.signal ?? AbortSignal.timeout(CONNECT_PROBE_MS)
+      try {
+        return await nativeFetch(new URL(path, origin).href, { ...init, headers, signal })
+      } catch (error) {
+        throw signal.aborted ? signal.reason : error
+      }
+    }
     return fetch(new URL(path, origin).href, { ...init, headers })
   }
 
@@ -147,8 +165,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
 
   function pick(): Promise<void> {
     picking ??= firstReachable(probeOrder(addresses, lastWorking), probe)
-      .then((reached) => {
-        if (reached !== null) origin = new URL(reached)
+      .then(({ url, failure }) => {
+        if (url !== null) origin = new URL(url)
+        probeFailure.setState(failure)
       })
       .finally(() => (picking = null))
     return picking
@@ -208,6 +227,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   return {
     id: server.id,
     store,
+    probeFailure,
     request: async (path, init) => {
       const send = signedIn(addressedFetch, storage)
       try {

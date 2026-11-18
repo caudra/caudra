@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { AppState } from "@/store"
+import { CONNECTION_NOTES, responseFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
 
 export const DEVICE_TOKEN = "caudra-device-token"
 export const INFO_PATH = "/api/info"
@@ -32,6 +33,7 @@ export interface TokenStorage {
 
 export interface ShellState {
   connection: Connection
+  connectionFailure: ConnectionFailure | null
   /** The server last seen online, kept while it is unreachable. */
   info: ServerInfo | null
   refusal: string | null
@@ -46,7 +48,7 @@ export interface ShellState {
   watch: () => () => void
 }
 
-type Outcome = Pick<ShellState, "connection"> & Partial<Pick<ShellState, "info">>
+type Outcome = Pick<ShellState, "connection"> & Partial<Pick<ShellState, "info" | "connectionFailure">>
 
 /** What a request the server answered 401 throws: the page then shows the
  * sign-in, not an error. */
@@ -84,7 +86,7 @@ export function createShellSlice(
 
     function unreachable(error: unknown): Outcome {
       console.debug("Caudra server unreachable", error)
-      return { connection: "unreachable" }
+      return { connection: "unreachable", connectionFailure: transportFailure(error) }
     }
 
     /**
@@ -93,7 +95,7 @@ export function createShellSlice(
      */
     function settle(outcome: Outcome, keepRefusal: boolean) {
       const superseded = !keepRefusal && outcome.connection !== get().connection
-      set(superseded ? { ...outcome, refusal: null } : outcome)
+      set({ connectionFailure: null, ...outcome, ...(superseded && { refusal: null }) })
     }
 
     async function signIn(code: string): Promise<string | null> {
@@ -103,7 +105,8 @@ export function createShellSlice(
         body: JSON.stringify({ code }),
       })
       if (!response.ok) {
-        return response.text()
+        const body = await response.text()
+        return responseFailure(response.status, body) === "origin" ? CONNECTION_NOTES.origin : body
       }
       const { token } = (await response.json()) as { token: string }
       storage.setItem(DEVICE_TOKEN, token)
@@ -124,7 +127,8 @@ export function createShellSlice(
         return { connection: "signed-out", info: null }
       }
       if (!response.ok) {
-        return unreachable(`${response.status} ${response.statusText}`)
+        const body = response.status === 403 ? await response.text().catch(() => "") : ""
+        return { connection: "unreachable", connectionFailure: responseFailure(response.status, body) }
       }
       try {
         return { connection: "online", info: (await response.json()) as ServerInfo }
@@ -149,6 +153,7 @@ export function createShellSlice(
 
     return {
       connection: "connecting",
+      connectionFailure: null,
       info: null,
       refusal: null,
       streamRefusal: null,

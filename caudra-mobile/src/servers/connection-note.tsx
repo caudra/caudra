@@ -1,25 +1,32 @@
 import { Pressable, Text, View } from "react-native"
 import { router } from "expo-router"
+import { useStore } from "zustand"
 
-import { useApp, type Connection } from "@/store"
+import { versionNotice } from "@/connection/compatibility"
+import { bestFailure, CONNECTION_NOTES } from "@/connection/diagnosis"
+import { useApp } from "@/store"
 import { PAIR_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 
 const PAIR_AGAIN = "Pair again"
 const TRY_AGAIN = "Try again"
-const CONNECTION_NOTES: Record<Exclude<Connection, "online">, string> = {
-  connecting: "Connecting…",
-  unreachable: "Caudra cannot reach the server and keeps trying its addresses.",
-  "signed-out": "This phone is signed out of the server.",
-}
 
 /** What keeps the shown server from answering, with the way out of it. */
-export function ConnectionNote({ connection }: { connection: ServerConnection }) {
+export function ConnectionNote({ connection }: { connection: Pick<ServerConnection, "wake" | "probeFailure"> }) {
   const state = useApp((app) => app.connection)
-  if (state === "online") return null
+  const failure = useApp((app) => app.connectionFailure)
+  const version = useApp((app) => versionNotice(app.info?.version))
+  const probed = useStore(connection.probeFailure)
+  const note = {
+    online: version,
+    connecting: "Connecting…",
+    unreachable: CONNECTION_NOTES[bestFailure(failure ?? "unreachable", probed ?? "unreachable")],
+    "signed-out": CONNECTION_NOTES["signed-out"],
+  }[state]
+  if (!note) return null
   return (
     <View testID="connection-note" className="gap-2 border-b border-border bg-muted px-4 py-2">
-      <Text className="text-sm text-muted-foreground">{CONNECTION_NOTES[state]}</Text>
+      <Text className="text-sm text-muted-foreground">{note}</Text>
       {state === "signed-out" && (
         <Pressable onPress={() => router.push(PAIR_ROUTE)}>
           <Text className="text-primary">{PAIR_AGAIN}</Text>

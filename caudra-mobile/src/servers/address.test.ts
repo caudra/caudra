@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import type { ConnectionFailure } from "@/connection/diagnosis"
 
 import { CONNECT_PROBE_MS, NEARBY_PROBE_MS, firstReachable, parseAddresses, probeOrder, type Address, type Candidate } from "./address"
 
@@ -47,35 +48,36 @@ test.each<[string, string | null, Candidate[]]>([
 
 /** A probe each candidate settles by hand, in whatever order a test picks. */
 function manualProbes() {
-  const pending = new Map<string, PromiseWithResolvers<boolean>>()
+  const pending = new Map<string, PromiseWithResolvers<ConnectionFailure | null>>()
   const probe = (candidate: Candidate) => {
-    const settle = Promise.withResolvers<boolean>()
+    const settle = Promise.withResolvers<ConnectionFailure | null>()
     pending.set(candidate.url, settle)
     return settle.promise
   }
-  return { probe, answer: (url: string, reachable: boolean) => pending.get(url)!.resolve(reachable), fail: (url: string) => pending.get(url)!.reject(new Error(url)) }
+  return { probe, answer: (url: string, failure: ConnectionFailure | null) => pending.get(url)!.resolve(failure), fail: (url: string) => pending.get(url)!.reject(new Error(url)) }
 }
 
 test("every address is probed at once, and the first in order that answers wins", async () => {
   const { probe, answer } = manualProbes()
   const reached = firstReachable(probeOrder(ADDRESSES, null), probe)
-  answer(CONNECT, true)
-  answer(TAILNET, true)
-  answer(DIRECT, false)
-  expect(await reached).toBe(TAILNET)
+  answer(CONNECT, null)
+  answer(TAILNET, "signed-out")
+  answer(DIRECT, "timeout")
+  expect(await reached).toEqual({ url: TAILNET, failure: null })
 })
 
 test("a probe that throws counts as unreachable", async () => {
   const { probe, answer, fail } = manualProbes()
   const reached = firstReachable(probeOrder(ADDRESSES, null), probe)
   fail(DIRECT)
-  answer(TAILNET, false)
-  answer(CONNECT, true)
-  expect(await reached).toBe(CONNECT)
+  answer(TAILNET, "unreachable")
+  answer(CONNECT, null)
+  expect(await reached).toEqual({ url: CONNECT, failure: null })
 })
 
-test("no address answering reaches none", async () => {
-  expect(await firstReachable(probeOrder(ADDRESSES, null), async () => false)).toBeNull()
+test("a relay certificate failure is not lost behind an unreachable local address", async () => {
+  const result = await firstReachable(probeOrder(ADDRESSES, null), async ({ url }) => url === CONNECT ? "tls" : "timeout")
+  expect(result).toEqual({ url: null, failure: "tls" })
 })
 
 test("addresses keep the kinds this build knows, as origins", () => {

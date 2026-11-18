@@ -4,6 +4,7 @@ import { router } from "expo-router"
 import { useStore } from "zustand"
 
 import { randomId } from "@/lib/random-id"
+import { CONNECTION_NOTES } from "@/connection/diagnosis"
 import { StoreContext } from "@/store"
 import { pairedKind } from "~/servers/address"
 import { createConnection, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
@@ -14,7 +15,6 @@ import { createPushManager, PushProvider } from "~/push/provider"
 
 /** How long signing out waits on a server before the app forgets it all the same. */
 const SIGN_OUT_WAIT_MS = 5000
-const REFUSED = "The server refused the sign-in link. Run caudra serve pair for a new one."
 const NOT_PROVIDED = "useServers needs a ServersProvider"
 
 export interface Servers {
@@ -35,14 +35,6 @@ export function useServers(): Servers {
   const servers = useContext(ServersContext)
   if (servers === null) throw new Error(NOT_PROVIDED)
   return servers
-}
-
-/** Why a sign-in at `origin` reached no server. A new connect address serves a placeholder certificate for its first minutes. */
-function unreachable(origin: string): string {
-  const { host, protocol } = new URL(origin)
-  return protocol === "https:"
-    ? `Caudra could not reach ${host}. A new connect address can take a few minutes to get its certificate, so try again shortly.`
-    : `Caudra could not reach ${host}. Check that this phone is on the same network as the server.`
 }
 
 function waitAtMost(work: Promise<void>, ms: number): Promise<void> {
@@ -111,11 +103,11 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
       registry.update(server.id, change)
     })
     await connection.store.getState().connect(link.code)
-    const { connection: reached, refusal } = connection.store.getState()
+    const { connection: reached, connectionFailure, refusal } = connection.store.getState()
     if (reached !== "online") {
       connection.suspend()
       registry.remove(server.id)
-      throw new Error(reached === "unreachable" ? unreachable(link.origin) : (refusal ?? REFUSED))
+      throw new Error(refusal?.trim() || CONNECTION_NOTES[connectionFailure ?? (reached === "signed-out" ? "signed-out" : "unreachable")])
     }
     for (const previous of registry.state.getState().servers.filter((known) => known.name === server.name)) forget(previous.id)
     connections.set(server.id, connection)
