@@ -98,9 +98,9 @@ use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
-use accounts::Accounts;
 #[cfg(test)]
 use accounts::AccountSource;
+use accounts::Accounts;
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
 use assets::web_ui_build;
@@ -648,12 +648,12 @@ impl Server {
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             if let Ok(push) = &push {
                 Notifier {
+                    live: Arc::clone(&live),
                     push: Arc::clone(push),
                     devices: Arc::clone(auth.devices()),
                     sockets: Arc::clone(&sockets),
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
-                    state_dir: state_dir.clone(),
                 }
                 .start(stop.clone());
                 LiveNotifier::new(

@@ -6,8 +6,8 @@
 //! linked one, then tells only what changed.
 //! The server's own sessions are told by its host as they change; terminals,
 //! leases, whether the store saved each session, and whether the session
-//! list or a board changed are asked once a second, and only while a stream
-//! is open.
+//! list or a board changed are asked once a second while a stream is open
+//! or a device follows a local session the server does not host.
 //! The projects, terminals and browsers are listed again as they say they
 //! changed, and only while a stream is open; a linked node's are fetched
 //! again by the link hub as the node says they changed. A stream also tells
@@ -38,7 +38,7 @@ use http::header::CONNECTION;
 #[cfg(test)]
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -185,6 +185,8 @@ struct Feed {
     transitions: Mutex<VecDeque<Transition>>,
     changed: Changes,
     terminals: Arc<dyn TerminalSessions>,
+    followed_terminals: watch::Sender<HashSet<SessionId>>,
+    terminal_states: Mutex<HashMap<SessionId, PaneState>>,
 }
 
 /// Wakes the event streams, the push notifier and the live notifier each on
@@ -238,6 +240,8 @@ impl StatusFeed {
             transitions: Mutex::default(),
             changed: Changes::default(),
             terminals,
+            followed_terminals: watch::Sender::default(),
+            terminal_states: Mutex::default(),
         }))
     }
 
@@ -256,6 +260,17 @@ impl StatusFeed {
                 },
             )
             .map(|hosted| hosted.activity.state);
+        self.transition(session, before, now, background);
+        self.0.changed.notify_one();
+    }
+
+    fn transition(
+        &self,
+        session: SessionId,
+        before: Option<PaneState>,
+        now: PaneState,
+        background: usize,
+    ) {
         if let Some(before) = before.filter(|&before| before != now) {
             let mut transitions = self.pending_transitions();
             if transitions.len() == MAX_PENDING_TRANSITIONS {
@@ -268,7 +283,53 @@ impl StatusFeed {
                 background,
             });
         }
-        self.0.changed.notify_one();
+    }
+
+    pub(crate) fn follow_terminals(&self, local: impl Iterator<Item = SessionId>) {
+        let wanted = {
+            let hosted = self.hosted_sessions();
+            local
+                .filter(|session| !hosted.contains_key(session))
+                .collect()
+        };
+        self.0.followed_terminals.send_if_modified(|held| {
+            if *held == wanted {
+                return false;
+            }
+            *held = wanted;
+            true
+        });
+    }
+
+    pub(crate) fn terminal_state(&self, session: SessionId) -> Option<PaneState> {
+        self.0
+            .terminal_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .copied()
+    }
+
+    fn terminal_poll(&self, listed: &[ListedSession]) {
+        let wanted = self.0.followed_terminals.borrow();
+        let mut states = self
+            .0
+            .terminal_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now: HashMap<_, _> = listed
+            .iter()
+            .filter(|entry| wanted.contains(&entry.id))
+            .filter_map(|entry| Some((entry.id, entry.activity.as_ref()?.state)))
+            .collect();
+        if *states != now {
+            for (&session, &state) in &now {
+                self.transition(session, states.get(&session).copied(), state, 0);
+            }
+            *states = now;
+            self.0.changed.live.notify_one();
+            self.0.changed.alerts.notify_one();
+        }
     }
 
     /// `session`, which the server hosted, has closed, so nothing it told is
@@ -538,7 +599,7 @@ impl SessionStatus {
             subagents,
             more: more.saturating_add(unlisted),
             shells: Some(shells),
-            todos: todos.map(TodoSummary::bounded),
+            todos,
             ..self
         }
     }
@@ -653,7 +714,7 @@ struct Seen {
 
 impl EventHub {
     /// Starts the hub on the current runtime. It asks nothing until a stream
-    /// opens, and stops with `stop`. Every stream opens with `info`. The
+    /// opens or a terminal is followed, and stops with `stop`. Every stream opens with `info`. The
     /// sessions and lists of the nodes linked to `links` are told as they
     /// announce them, and the lists of `projects` as it says they changed.
     pub(crate) fn start(
@@ -699,6 +760,7 @@ impl Sources {
         let mut listings = JoinSet::new();
         let mut changes = self.projects.changes().subscribe();
         let mut seen = Seen::default();
+        let mut follows = self.feed.0.followed_terminals.subscribe();
         let mut sent = Told::default();
         let mut lists = Lists::default();
         let mut listed_for: Option<Versions> = None;
@@ -709,6 +771,7 @@ impl Sources {
         keep_alive.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let open = !streams.is_empty();
+            let following = !follows.borrow_and_update().is_empty();
             let asking = open || !waiting.is_empty();
             let ends = streams
                 .iter()
@@ -739,13 +802,15 @@ impl Sources {
                     waiting.retain(|stream| stream.ends_at > now);
                     tracing::debug!("ended the event streams that reached their age");
                 }
-                () = time::sleep_until(next_poll), if open && polls.is_empty() => {}
+                () = time::sleep_until(next_poll), if (open || following) && polls.is_empty() => {}
+                Ok(()) = follows.changed() => { if follows.borrow().is_empty() { self.feed.terminal_poll(&[]); } }
                 () = self.feed.0.changed.streams(), if open => {}
                 () = linked_changes(self.links.as_deref()), if open => {}
                 Ok(()) = changes.changed(), if asking => {}
                 Some(asked) = polls.join_next() => {
                     if let Some(asked) = self.settle(asked) {
                         lists.clock = Some(asked.clock);
+                        self.feed.terminal_poll(&asked.listed);
                         seen = asked;
                     }
                     for stream in &mut waiting {
@@ -759,7 +824,7 @@ impl Sources {
             streams.retain(Joined::signed_in);
             waiting.retain(Joined::signed_in);
             let now = time::Instant::now();
-            let due = !streams.is_empty() && now >= next_poll;
+            let due = (!streams.is_empty() || !follows.borrow().is_empty()) && now >= next_poll;
             if polls.is_empty() && (due || waiting.iter().any(|stream| !stream.polled)) {
                 self.ask(&mut polls, seen.saved.clone());
                 next_poll = now + POLL_EVERY;

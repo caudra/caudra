@@ -47,6 +47,7 @@ pub(crate) use api::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, VAPID_PATH};
 pub(crate) use api::{PushOff, routes};
 pub(crate) use follows::Timing;
 pub(crate) use live::{Live, LiveNotifier};
+use triggers::Alert;
 pub(crate) use triggers::Notifier;
 
 const HTTPS: &str = "https";
@@ -187,8 +188,15 @@ impl Registration {
         !self.browser && self.live.is_some_and(|version| version >= LIVE_VERSION)
     }
 
-    pub(crate) fn receives_alert(&self, socket_open: bool) -> bool {
-        self.browser || !socket_open
+    fn receives_alert(
+        &self,
+        socket_open: bool,
+        alert: Alert,
+        follows: impl FnOnce() -> bool,
+    ) -> bool {
+        self.browser
+            || !socket_open
+            || self.renders_live() && matches!(alert, Alert::Finished | Alert::Failed) && follows()
     }
 
     pub(crate) fn subscription(&self) -> Result<Subscription, PushError> {
@@ -463,6 +471,7 @@ mod tests {
     use test_case::test_case;
     use url::Url;
 
+    use super::Alert;
     use super::encryption::tests::{UA_PUBLIC, UNCOMPRESSED_POINT};
     use super::{
         AES128GCM, AUTH_BYTES, Delivery, LIVE_VERSION, MAX_RETRY_AFTER, Message, OCTET_STREAM,
@@ -599,17 +608,29 @@ mod tests {
         assert!(URL_SAFE_NO_PAD.decode(topic).is_ok());
     }
 
-    #[test_case(true, true, true ; "background_browser")]
-    #[test_case(false, true, false ; "open_app")]
-    #[test_case(false, false, true ; "closed_app")]
-    fn registration_selects_alerts(browser: bool, socket: bool, expected: bool) {
+    #[test_case(true, true, false, Alert::Permission, true ; "background_browser")]
+    #[test_case(false, true, false, Alert::Finished, false ; "open_app")]
+    #[test_case(false, false, false, Alert::Finished, true ; "closed_app")]
+    #[test_case(false, true, true, Alert::Finished, true ; "follower_finish_with_socket")]
+    #[test_case(false, true, true, Alert::Failed, true ; "follower_failure_with_socket")]
+    #[test_case(false, true, true, Alert::Permission, false ; "follower_permission_with_socket")]
+    fn registration_selects_alerts(
+        browser: bool,
+        socket: bool,
+        follows: bool,
+        alert: Alert,
+        expected: bool,
+    ) {
         let sent = json!({
             ENDPOINT_FIELD: ENDPOINT, P256DH_FIELD: URL_SAFE_NO_PAD.encode(point()),
             AUTH_FIELD: URL_SAFE_NO_PAD.encode(AUTH), KIND_FIELD: UNIFIED_PUSH,
             "browser": browser, LIVE_FIELD: LIVE_VERSION,
         });
         let registration: Registration = serde_json::from_value(sent).unwrap();
-        assert_eq!(registration.receives_alert(socket), expected);
+        assert_eq!(
+            registration.receives_alert(socket, alert, || follows),
+            expected
+        );
         assert_eq!(registration.renders_live(), !browser);
     }
 

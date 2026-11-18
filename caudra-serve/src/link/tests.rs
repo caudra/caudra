@@ -80,6 +80,7 @@ use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::{PROJECTS_PATH, Projects};
+use crate::push::{Live, Timing};
 use crate::qr;
 use crate::roots::Roots;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
@@ -1817,29 +1818,54 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
         (SHARING_NODE, NodeKind::Local, shared),
         (REMOTE_NODE, NodeKind::Remote, remote),
     ] {
-        let announced = Announced {
-            holder: Holder {
-                instance: random_id().unwrap(),
-                kind: ProcessKind::Tui,
-            },
-            pid: HOLDER_PID,
-            state: None,
-            activity: None,
-            offline: false,
-            saved: false,
-        };
-        hub.linked().insert(
-            node.to_owned(),
-            LinkedNode {
-                kind,
-                instances: Vec::new(),
-                sessions: BTreeMap::from([(session, announced)]),
-                watched: Watched::default(),
-            },
-        );
+        announce_title(&hub, node, kind, session);
     }
-
     assert_eq!(hub.sharing_state(), [shared]);
+}
+
+fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId) {
+    let announced = Announced {
+        title: node.to_owned(),
+        holder: Holder {
+            instance: random_id().unwrap(),
+            kind: ProcessKind::Tui,
+        },
+        pid: HOLDER_PID,
+        state: None,
+        activity: None,
+        offline: false,
+        saved: false,
+    };
+    hub.linked().insert(
+        node.to_owned(),
+        LinkedNode {
+            kind,
+            instances: Vec::new(),
+            sessions: BTreeMap::from([(session, announced)]),
+            watched: Watched::default(),
+        },
+    );
+}
+
+#[test_case([SHARING_NODE, REMOTE_NODE] ; "shared_node_first")]
+#[test_case([REMOTE_NODE, SHARING_NODE] ; "remote_node_first")]
+#[tokio::test]
+async fn push_titles_for_the_same_session_id_stay_with_their_node(order: [&str; 2]) {
+    let state = private_dir();
+    let hub = link_hub(&state.path().canonicalize().unwrap());
+    let session = SessionId::generate();
+    announce_title(&hub, REMOTE_NODE, NodeKind::Remote, session);
+    announce_title(&hub, SHARING_NODE, NodeKind::Local, session);
+    let live = Live::new(
+        no_status(),
+        Some(Arc::new(hub)),
+        StateDir::from_path(state.path().to_owned()),
+        Timing::STANDARD,
+        Timestamp::now,
+    );
+    for node in order {
+        assert_eq!(live.title(node, session).await, node);
+    }
 }
 
 /// The link records of the next WebSocket dialed to `listener`.

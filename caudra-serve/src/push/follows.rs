@@ -20,7 +20,7 @@ use crate::events::{Activity, SessionStatus};
 pub(crate) const MAX_FOLLOWS: usize = 8;
 
 /// How the live card's pushes are paced.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Timing {
     /// The least time between two live pushes to one device.
     pub spacing: Duration,
@@ -77,7 +77,7 @@ impl Snapshot {
         Some(Self {
             state: status.state?,
             todos: status.todos.clone(),
-            subagents: status.subagents.len() + status.more,
+            subagents: status.subagents.len().saturating_add(status.more),
             shells: status.shells.unwrap_or_default(),
         })
     }
@@ -87,7 +87,7 @@ impl Snapshot {
     fn busy(&self) -> bool {
         match self.state {
             PaneState::Working | PaneState::Blocked(_) => true,
-            PaneState::Idle | PaneState::Done => self.subagents + self.shells > 0,
+            PaneState::Idle | PaneState::Done => self.subagents > 0 || self.shells > 0,
             PaneState::Error => false,
         }
     }
@@ -202,6 +202,7 @@ struct Wanted {
 #[derive(Default)]
 pub(crate) struct Tracker {
     follows: HashMap<FollowKey, Follow>,
+    ended: HashMap<FollowKey, (u64, Instant)>,
     last_sent: HashMap<DeviceId, Instant>,
     generation: u64,
     rev: u64,
@@ -215,6 +216,13 @@ fn next_number(last: u64, wall: Timestamp) -> u64 {
 }
 
 impl Tracker {
+    pub(super) fn active(&self) -> impl Iterator<Item = &FollowKey> {
+        self.follows.keys()
+    }
+
+    pub(super) fn receives_end(&self, key: &FollowKey, now: Instant) -> bool {
+        self.follows.contains_key(key) || self.ended.get(key).is_some_and(|(_, until)| now < *until)
+    }
     /// Starts or restarts `key`'s follow under a new generation.
     pub(crate) fn follow(
         &mut self,
@@ -231,6 +239,7 @@ impl Tracker {
             return Err(TooManyFollows);
         }
         self.generation = next_number(self.generation, wall);
+        self.ended.remove(&key);
         self.follows.insert(
             key,
             Follow {
@@ -245,6 +254,13 @@ impl Tracker {
 
     /// Ends `key`'s follow, only that of `generation` when it names one.
     pub(crate) fn unfollow(&mut self, key: &FollowKey, generation: Option<u64>) -> Unfollowed {
+        if self
+            .ended
+            .get(key)
+            .is_some_and(|(ended, _)| generation.is_none_or(|g| g == *ended))
+        {
+            self.ended.remove(key);
+        }
         match self.follows.get(key) {
             None => Unfollowed::Absent,
             Some(follow) if generation.is_some_and(|wanted| wanted != follow.generation) => {
@@ -275,6 +291,7 @@ impl Tracker {
     /// Drops the follows of each device `keep` refuses, as one signed out.
     pub(crate) fn retain_devices(&mut self, keep: impl Fn(&DeviceId) -> bool) {
         self.follows.retain(|key, _| keep(&key.device));
+        self.ended.retain(|key, _| keep(&key.device));
         self.last_sent.retain(|device, _| keep(device));
     }
 
@@ -337,6 +354,13 @@ impl Tracker {
                 step.due.push(due);
             }
         }
+        self.ended.retain(|_, (_, until)| {
+            if now >= *until {
+                return false;
+            }
+            step.wake_at(*until);
+            true
+        });
         step
     }
 
@@ -365,6 +389,8 @@ impl Tracker {
         });
         if want == Want::End {
             self.follows.remove(&key);
+            self.ended
+                .insert(key.clone(), (generation, now + timing.end_grace));
         }
         self.rev = next_number(self.rev, wall);
         Some(Due {
@@ -761,6 +787,24 @@ mod tests {
         let ended = world.sent(start + TIMING.spacing + TIMING.end_grace);
 
         assert_eq!(ended[0].phase, Phase::Ended);
+    }
+
+    #[test_case(idle() ; "idle_after_working")]
+    #[test_case(Observed::Closed ; "closed_after_working")]
+    fn follower_receives_turn_end_for_one_grace_after_card_ends(last: Observed) {
+        let mut world = World::new();
+        let key = key(ONE_DEVICE);
+        let start = Instant::now();
+        world.follow(&key, start);
+        world.see(&key, working(0));
+        world.sent(start);
+        assert!(world.tracker.receives_end(&key, start));
+        world.see(&key, last);
+        world.step(start + TIMING.spacing);
+        let end = start + TIMING.spacing + TIMING.end_grace;
+        assert_eq!(world.sent(end)[0].phase, Phase::Ended);
+        assert!(world.tracker.receives_end(&key, end));
+        assert!(!world.tracker.receives_end(&key, end + TIMING.end_grace));
     }
 
     #[test_case(idle() ; "idle_before_the_prompt")]

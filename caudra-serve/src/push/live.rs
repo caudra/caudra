@@ -50,6 +50,7 @@ const TOPIC_SEPARATOR: char = '\0';
 
 /// The follows, and where the server sees their sessions.
 pub(crate) struct Live {
+    titles: Mutex<TitleCache>,
     tracker: Mutex<Tracker>,
     changed: Notify,
     feed: StatusFeed,
@@ -69,6 +70,7 @@ impl Live {
         clock: fn() -> Timestamp,
     ) -> Self {
         Self {
+            titles: Mutex::default(),
             tracker: Mutex::default(),
             changed: Notify::new(),
             feed,
@@ -86,7 +88,9 @@ impl Live {
     }
 
     pub(super) fn unfollow(&self, key: &FollowKey, generation: Option<u64>) -> Unfollowed {
-        self.tracker().unfollow(key, generation)
+        let result = self.tracker().unfollow(key, generation);
+        self.changed.notify_one();
+        result
     }
 
     pub(super) fn followed(&self, device: &DeviceId) -> Vec<Followed> {
@@ -125,22 +129,38 @@ impl Live {
 
     fn step(&self, reachable: impl Fn(&DeviceId) -> bool) -> Step {
         let linked = self.linked();
-        self.tracker().step(
+        let mut tracker = self.tracker();
+        let step = tracker.step(
             &self.timing,
             Instant::now(),
             (self.clock)(),
             reachable,
             |node, session| self.observe(&linked, node, session),
-        )
+        );
+        self.feed.follow_terminals(
+            tracker
+                .active()
+                .filter(|key| key.node == SELF_NODE)
+                .map(|key| key.session),
+        );
+        step
     }
 
     fn observe(&self, linked: &[SessionStatus], node: &str, session: SessionId) -> Observed {
         if node == SELF_NODE {
+            if let Some(activity) = self.feed.activity(session) {
+                return Observed::Seen(Snapshot::of_activity(&activity));
+            }
             return self
                 .feed
-                .activity(session)
-                .map_or(Observed::Closed, |activity| {
-                    Observed::Seen(Snapshot::of_activity(&activity))
+                .terminal_state(session)
+                .map_or(Observed::Closed, |state| {
+                    Observed::Seen(Snapshot {
+                        state,
+                        todos: None,
+                        subagents: 0,
+                        shells: 0,
+                    })
                 });
         }
         linked
@@ -168,6 +188,23 @@ impl Live {
     fn tracker(&self) -> MutexGuard<'_, Tracker> {
         self.tracker.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    pub(super) fn receives_end(
+        &self,
+        device: &DeviceId,
+        node: &str,
+        session: SessionId,
+        now: Instant,
+    ) -> bool {
+        self.tracker().receives_end(
+            &FollowKey {
+                device: device.clone(),
+                node: node.to_owned(),
+                session,
+            },
+            now,
+        )
+    }
 }
 
 async fn linked_changed(links: Option<&LinkHub>) {
@@ -177,7 +214,7 @@ async fn linked_changed(links: Option<&LinkHub>) {
     }
 }
 
-async fn wake_at(at: Option<Instant>) {
+pub(super) async fn wake_at(at: Option<Instant>) {
     match at {
         Some(at) => time::sleep_until(at.into()).await,
         None => future::pending().await,
@@ -189,8 +226,9 @@ pub(crate) struct LiveNotifier {
     live: Arc<Live>,
     push: Arc<WebPush>,
     devices: Arc<Devices>,
-    titles: Mutex<HashMap<SessionId, (String, Instant)>>,
 }
+
+type TitleCache = HashMap<(String, SessionId), (String, Instant)>;
 
 impl LiveNotifier {
     pub(crate) fn new(live: Arc<Live>, push: Arc<WebPush>, devices: Arc<Devices>) -> Self {
@@ -198,7 +236,6 @@ impl LiveNotifier {
             live,
             push,
             devices,
-            titles: Mutex::default(),
         }
     }
 
@@ -245,7 +282,7 @@ impl LiveNotifier {
     }
 
     async fn send(&self, due: Due, registration: Registration, delivery: PendingDelivery) {
-        let title = self.title(due.key.session).await;
+        let title = self.live.title(&due.key.node, due.key.session).await;
         let payload = match encode(&due, &title) {
             Ok(payload) => payload,
             Err(error) => {
@@ -270,24 +307,27 @@ impl LiveNotifier {
         )
         .await;
     }
+}
 
-    /// The session's title, read again once it is [`TITLE_FRESH`] old.
-    async fn title(&self, session: SessionId) -> String {
+impl Live {
+    /// The title for a card or alert, read again once it is [`TITLE_FRESH`] old.
+    pub(crate) async fn title(&self, node: &str, session: SessionId) -> String {
+        let key = (node.to_owned(), session);
         if let Some((title, _)) = self
             .titles()
-            .get(&session)
+            .get(&key)
             .filter(|(_, read)| read.elapsed() < TITLE_FRESH)
         {
             return title.clone();
         }
-        let read = session_title(&self.live.state_dir, session).await;
+        let read = session_title(&self.state_dir, self.links.as_deref(), node, session).await;
         let mut titles = self.titles();
         titles.retain(|_, (_, at)| at.elapsed() < TITLE_FRESH);
-        titles.insert(session, (read.clone(), Instant::now()));
+        titles.insert(key, (read.clone(), Instant::now()));
         read
     }
 
-    fn titles(&self) -> MutexGuard<'_, HashMap<SessionId, (String, Instant)>> {
+    fn titles(&self) -> MutexGuard<'_, TitleCache> {
         self.titles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -369,13 +409,13 @@ fn drop_peripheral(todos: &mut TodoSummary) -> bool {
     if todos.items.is_empty() {
         return false;
     }
-    let last = todos.first + todos.items.len() - 1;
+    let last = todos.first.saturating_add(todos.items.len() - 1);
     let focus = todos.focus.unwrap_or(todos.first);
     if last.abs_diff(focus) >= focus.abs_diff(todos.first) {
         todos.items.pop();
     } else {
         todos.items.remove(0);
-        todos.first += 1;
+        todos.first = todos.first.saturating_add(1);
     }
     true
 }
@@ -393,7 +433,7 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{LIVE_BUDGET_BYTES, encode, topic};
+    use super::{LIVE_BUDGET_BYTES, drop_peripheral, encode, topic};
     use crate::devices::DeviceId;
     use crate::push::encryption::MAX_PAYLOAD_BYTES;
     use crate::push::follows::{Due, FollowKey, Phase, Snapshot};
@@ -497,6 +537,15 @@ mod tests {
         assert_eq!(sent["state"], named);
         assert_eq!(sent["reason"], reason);
         assert_eq!(sent["todos"], Value::Null);
+    }
+
+    #[test_case(0 ; "focus_at_the_start")]
+    #[test_case(usize::MAX ; "largest_offset")]
+    fn shrinking_a_peer_window_never_overflows(first: usize) {
+        let mut summary = list(&[TodoState::Pending; MAX_LIVE_TODOS], TITLE);
+        summary.first = first;
+        assert!(drop_peripheral(&mut summary));
+        assert_eq!(summary.items.len(), MAX_LIVE_TODOS - 1);
     }
 
     #[test_case(0 ; "focus_at_the_start")]

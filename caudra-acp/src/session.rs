@@ -393,7 +393,9 @@ impl SessionState {
         {
             directive.plan_choice.get_or_insert(PlanChoice::Ask);
         }
-        self.queue_prompt(caller, directive, &request.prompt)
+        self.queue_prompt(caller, directive, |group| {
+            self.submission(&request.prompt, Some(group))
+        })
     }
 
     /// A prompt naming an offered slash command runs it as the TUI does;

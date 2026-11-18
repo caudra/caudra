@@ -17,7 +17,8 @@ use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{Delivery, Message, Registration, Topic, Urgency, WebPush};
+use super::live::wake_at;
+use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
 use crate::devices::{DeviceId, Devices};
 use crate::events::StatusFeed;
@@ -133,12 +134,12 @@ fn backoff(attempt: u32) -> Duration {
 
 /// Pushes to the apps as sessions change, until the server stops.
 pub(crate) struct Notifier {
+    pub live: Arc<Live>,
     pub push: Arc<WebPush>,
     pub devices: Arc<Devices>,
     pub sockets: Arc<Sockets>,
     pub feed: StatusFeed,
     pub links: Option<Arc<LinkHub>>,
-    pub state_dir: StateDir,
 }
 
 /// What a linked node's session does.
@@ -160,7 +161,13 @@ fn resting(state: PaneState) -> bool {
 /// The turn ends whose [`Alert::Finished`] waits for the session's
 /// subagents and shells to end, each with the node it runs on.
 #[derive(Default)]
-struct Deferred(HashMap<SessionId, String>);
+struct Deferred(HashMap<(String, SessionId), Option<Instant>>);
+
+enum Progress {
+    Seen(PaneState, usize),
+    Closed,
+    Unknown,
+}
 
 impl Deferred {
     /// What `session` on `node` alerts as it moves from `before` to `now`
@@ -175,12 +182,13 @@ impl Deferred {
         now: PaneState,
         background: usize,
     ) -> Option<Alert> {
+        let key = (node.to_owned(), session);
         if !resting(now) {
-            self.0.remove(&session);
+            self.0.remove(&key);
         }
         let alert = Alert::of(before, now)?;
         if alert == Alert::Finished && background > 0 {
-            self.0.insert(session, node.to_owned());
+            self.0.insert(key, None);
             return None;
         }
         Some(alert)
@@ -188,21 +196,38 @@ impl Deferred {
 
     /// The waiting finishes now due, where the session rests with nothing
     /// left running. `doing` tells each session's state and background
-    /// work, `None` once it is gone, which drops its finish.
+    /// work. An unknown session has one card lease to report back.
     fn due(
         &mut self,
-        doing: impl Fn(SessionId) -> Option<(PaneState, usize)>,
+        now: Instant,
+        doing: impl Fn(&str, SessionId) -> Progress,
     ) -> Vec<(SessionId, String)> {
         let mut due = Vec::new();
-        self.0.retain(|&session, node| match doing(session) {
-            Some((state, 0)) if resting(state) => {
-                due.push((session, node.clone()));
-                false
+        self.0.retain(|(node, session), expires| {
+            if expires.is_some_and(|at| now >= at) {
+                return false;
             }
-            Some((state, _)) => resting(state),
-            None => false,
+            match doing(node, *session) {
+                Progress::Seen(state, 0) if resting(state) => {
+                    due.push((*session, node.clone()));
+                    false
+                }
+                Progress::Seen(state, _) => {
+                    *expires = None;
+                    resting(state)
+                }
+                Progress::Closed => false,
+                Progress::Unknown => {
+                    expires.get_or_insert(now + Timing::STANDARD.lease);
+                    true
+                }
+            }
         });
         due
+    }
+
+    fn expires(&self) -> Option<Instant> {
+        self.0.values().flatten().copied().min()
     }
 }
 
@@ -280,6 +305,7 @@ impl Notifier {
             tokio::select! {
                 () = self.feed.alerted() => {}
                 () = linked_alerts(self.links.as_deref()) => {}
+                () = wake_at(deferred.expires()) => {}
                 () = stop.cancelled() => break,
             }
             let now = self.linked();
@@ -303,12 +329,26 @@ impl Notifier {
                     deferred.moved(*session, &seen.node, before, seen.state, seen.background);
                 alerts.extend(alert.map(|alert| (*session, seen.node.clone(), alert)));
             }
-            let finished = deferred.due(|session| match now.get(&session) {
-                Some(seen) => Some((seen.state, seen.background)),
-                None => self
-                    .feed
-                    .activity(session)
-                    .map(|activity| (activity.state, activity.background())),
+            let finished = deferred.due(Instant::now(), |node, session| {
+                if node == SELF_NODE {
+                    return self
+                        .feed
+                        .activity(session)
+                        .map_or(Progress::Closed, |activity| {
+                            Progress::Seen(activity.state, activity.background())
+                        });
+                }
+                if let Some(seen) = now.get(&session).filter(|seen| seen.node == node) {
+                    Progress::Seen(seen.state, seen.background)
+                } else if self
+                    .links
+                    .as_ref()
+                    .is_some_and(|links| links.session_closed(node, session))
+                {
+                    Progress::Closed
+                } else {
+                    Progress::Unknown
+                }
             });
             alerts.extend(
                 finished
@@ -332,8 +372,11 @@ impl Notifier {
             .into_iter()
             .filter(|status| !status.offline)
             .filter_map(|status| {
-                let background =
-                    status.subagents.len() + status.more + status.shells.unwrap_or_default();
+                let background = status
+                    .subagents
+                    .len()
+                    .saturating_add(status.more)
+                    .saturating_add(status.shells.unwrap_or_default());
                 Some((
                     status.session,
                     Linked {
@@ -366,7 +409,7 @@ impl Notifier {
         let now = Instant::now();
         let recipients: Vec<_> = subscribed
             .into_iter()
-            .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device)))
+            .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || self.live.receives_end(device, node, session, now)))
             .filter(|(device, _)| {
                 let admitted = limit.admit(device, now);
                 if !admitted {
@@ -390,7 +433,7 @@ impl Notifier {
         let notifier = Arc::clone(self);
         let node = node.to_owned();
         tokio::spawn(async move {
-            let title = session_title(&notifier.state_dir, session).await;
+            let title = notifier.live.title(&node, session).await;
             let payload = match payload(session, &node, &title, alert) {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -425,9 +468,18 @@ impl Notifier {
     }
 }
 
-/// The session's title in the server's store, which also holds those of the
-/// processes sharing its state; [`UNTITLED`] for one it lacks.
-pub(super) async fn session_title(state_dir: &StateDir, session: SessionId) -> String {
+/// The title from the node that holds the session, or [`UNTITLED`] if it has none.
+pub(super) async fn session_title(
+    state_dir: &StateDir,
+    links: Option<&LinkHub>,
+    node: &str,
+    session: SessionId,
+) -> String {
+    if node != SELF_NODE {
+        return links
+            .and_then(|links| links.session_title(node, session))
+            .unwrap_or_else(|| UNTITLED.to_owned());
+    }
     let state_dir = state_dir.clone();
     let read = task::spawn_blocking(move || {
         SessionDatabase::open_read_only_nonblocking(&state_dir)
@@ -575,7 +627,8 @@ mod tests {
     use super::{
         APP_URL_PREFIX, Alert, Channel, Deferred, FAILED_BODY, FIRST_BACKOFF, KEEP_FOR,
         MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, Pending, PendingDelivery, PendingKey,
-        RATE_BURST, RATE_WINDOW, RateLimit, SESSION_SEGMENT, backoff, deliver, payload,
+        Progress, RATE_BURST, RATE_WINDOW, RateLimit, SESSION_SEGMENT, Timing, backoff, deliver,
+        payload,
     };
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
     use crate::node::SELF_NODE;
@@ -786,7 +839,11 @@ mod tests {
         let alert = deferred.moved(session, node, Some(PaneState::Working), PaneState::Idle, 0);
 
         assert_eq!(alert, Some(Alert::Finished));
-        assert!(deferred.due(|_| Some((PaneState::Idle, 0))).is_empty());
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
     }
 
     #[test_case(SELF_NODE ; "hosted")]
@@ -796,13 +853,41 @@ mod tests {
         let session = SessionId::generate();
 
         let alert = deferred.moved(session, node, Some(PaneState::Working), PaneState::Idle, 2);
-        let while_one_runs = deferred.due(|_| Some((PaneState::Idle, 1)));
-        let once_none_runs = deferred.due(|_| Some((PaneState::Idle, 0)));
+        let while_one_runs =
+            deferred.due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 1));
+        let once_none_runs =
+            deferred.due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0));
 
         assert_eq!(alert, None);
         assert!(while_one_runs.is_empty());
         assert_eq!(once_none_runs, [(session, node.to_owned())]);
-        assert!(deferred.due(|_| Some((PaneState::Idle, 0))).is_empty());
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
+    }
+
+    #[test_case(true ; "reconnect_before_expiry")]
+    #[test_case(false ; "lease_expires")]
+    fn deferred_finish_survives_a_short_disconnect(reconnects: bool) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+        deferred.moved(
+            session,
+            LINKED_NODE,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            1,
+        );
+        let start = Instant::now();
+        assert!(deferred.due(start, |_, _| Progress::Unknown).is_empty());
+        let expires = start + Timing::STANDARD.lease;
+        assert_eq!(deferred.expires(), Some(expires));
+        let back = if reconnects { start } else { expires };
+        let alerted = deferred.due(back, |_, _| Progress::Seen(PaneState::Idle, 0));
+        assert_eq!(alerted.len(), usize::from(reconnects));
+        assert!(deferred.expires().is_none());
     }
 
     #[test_case(true ; "new_turn_told")]
@@ -828,10 +913,18 @@ mod tests {
             );
             assert_eq!(started, None);
         } else {
-            assert!(deferred.due(|_| Some((PaneState::Working, 1))).is_empty());
+            assert!(
+                deferred
+                    .due(Instant::now(), |_, _| Progress::Seen(PaneState::Working, 1))
+                    .is_empty()
+            );
         }
 
-        assert!(deferred.due(|_| Some((PaneState::Idle, 0))).is_empty());
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -846,8 +939,16 @@ mod tests {
             1,
         );
 
-        assert!(deferred.due(|_| None).is_empty());
-        assert!(deferred.due(|_| Some((PaneState::Idle, 0))).is_empty());
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Closed)
+                .is_empty()
+        );
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
     }
 
     #[test_case(PaneState::Error, Alert::Failed ; "failed")]

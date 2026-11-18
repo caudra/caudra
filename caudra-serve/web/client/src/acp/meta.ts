@@ -9,6 +9,7 @@ type Json = Record<string, unknown>
 const MS_PER_SECOND = 1000
 
 export const CHANGE_REQUEST_COMPOSE_FEATURE = "changeRequestCompose"
+export const PROMPT_RETRY_FEATURE = "promptRetry"
 export type ComposeRequest = { sessionId: string; base: string; head: string; template?: string; noun: string }
 
 export interface CaudraMeta {

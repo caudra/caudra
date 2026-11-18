@@ -51,6 +51,7 @@ const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
 pub(crate) const META_FEATURES: &str = "features";
 /// A prompt may carry a PDF as an `application/pdf` blob resource.
 pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
+const PROMPT_RETRY_FEATURE: &str = "promptRetry";
 /// A side question may start a new thread. A session's owner that keeps its
 /// own threads never offers it.
 const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
@@ -149,6 +150,7 @@ fn session_features(
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
+        .chain([PROMPT_RETRY_FEATURE])
         .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
         .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
@@ -156,9 +158,8 @@ fn session_features(
         .chain(client.task_queue.then_some(IMPLEMENT_PLAN_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
-                "queue" | "queue/messageId" | "queue/lanes" | "queue/details" => {
-                    &[UnsupportedControl::Queue]
-                }
+                "queue" | "queue/messageId" | "queue/lanes" | "queue/details"
+                | PROMPT_RETRY_FEATURE => &[UnsupportedControl::Queue],
                 "queue/place" | "queue/send" | "queue/replace" | "queue/content" => {
                     &[UnsupportedControl::Queue, UnsupportedControl::QueuedPrompts]
                 }
@@ -479,6 +480,18 @@ mod tests {
         assert!(features.contains(&"queue"));
         assert!(offered.iter().all(|&shown| shown == offered[0]));
         offered[0]
+    }
+
+    #[test_case(true => true ; "a_host_that_holds_a_prompt_for_it")]
+    #[test_case(false => false ; "a_host_without_queue_control")]
+    fn prompt_retry_is_a_session_feature(queue: bool) -> bool {
+        let test = TestServer::with_session();
+        let capabilities = ControlCapabilities::matching(|capability| {
+            queue || *capability != UnsupportedControl::Queue
+        });
+        let features = session_features(test.session(), &capabilities, &ClientProfile::default());
+        assert!(!FEATURES.contains(&PROMPT_RETRY_FEATURE));
+        features.contains(&PROMPT_RETRY_FEATURE)
     }
 
     #[test_case(true => true ; "a_host_that_holds_a_prompt_for_it")]

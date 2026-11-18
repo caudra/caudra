@@ -80,7 +80,14 @@ impl TodoSummary {
 
     /// Held to the bounds [`Self::of`] keeps, as a summary a peer sent may not be.
     pub fn bounded(mut self) -> Self {
-        self.items.truncate(MAX_LIVE_TODOS);
+        self.items.truncate(MAX_LIVE_TODOS.min(self.total));
+        self.first = self.first.min(self.total - self.items.len());
+        self.focus = self.focus.and_then(|focus| {
+            let last = self.items.len().checked_sub(1)?;
+            Some(focus.clamp(self.first, self.first + last))
+        });
+        self.done = self.done.min(self.total);
+        self.cancelled = self.cancelled.min(self.total - self.done);
         for item in &mut self.items {
             item.text = one_line(&item.text);
         }
@@ -213,6 +220,7 @@ mod tests {
         };
         let sent = TodoSummary {
             items: vec![item; MAX_LIVE_TODOS * 2],
+            total: MAX_LIVE_TODOS * 2,
             ..TodoSummary::default()
         };
 
@@ -224,5 +232,20 @@ mod tests {
                 .iter()
                 .all(|item| item.text.chars().count() == MAX_TODO_CHARS)
         );
+    }
+
+    #[test_case(0, None ; "empty_list")]
+    #[test_case(2, Some(1) ; "window_exceeds_list")]
+    #[test_case(usize::MAX, Some(usize::MAX - 1) ; "largest_index")]
+    fn peer_indices_fit_the_told_list(total: usize, focus: Option<usize>) {
+        let sent = TodoSummary {
+            first: usize::MAX,
+            focus: Some(usize::MAX),
+            total,
+            ..summary(&[TodoState::Pending; MAX_LIVE_TODOS])
+        };
+        let kept = sent.bounded();
+        assert_eq!(kept.first + kept.items.len(), total);
+        assert_eq!(kept.focus, focus);
     }
 }

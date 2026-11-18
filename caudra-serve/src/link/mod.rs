@@ -38,6 +38,7 @@ use caudra_link::control::{
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
+use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
     Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
@@ -203,6 +204,7 @@ async fn blocking<T: Send + 'static>(
 
 /// One process of a node with a link open.
 struct Attached {
+    inventoried: bool,
     instance: Locator,
     process_kind: ProcessKind,
     pid: u32,
@@ -217,6 +219,7 @@ struct Attached {
 
 /// A session a node announced, as it last told it.
 struct Announced {
+    title: String,
     holder: Holder,
     pid: u32,
     state: Option<PaneState>,
@@ -681,6 +684,14 @@ impl LinkHub {
             .collect()
     }
 
+    pub(crate) fn session_closed(&self, node: &str, session: SessionId) -> bool {
+        self.linked().get(node).is_some_and(|node| {
+            !node.sessions.contains_key(&session)
+                && !node.instances.is_empty()
+                && node.instances.iter().all(|instance| instance.inventoried)
+        })
+    }
+
     /// The sessions announced by processes that share the server's state,
     /// so that they save them in the server's own store.
     pub(crate) fn sharing_state(&self) -> Vec<SessionId> {
@@ -748,6 +759,7 @@ impl LinkHub {
                 .close(CloseCode::Superseded);
         }
         node.instances.push(Attached {
+            inventoried: false,
             instance: hello.instance.clone(),
             process_kind: hello.process_kind.clone(),
             pid: hello.pid,
@@ -836,7 +848,10 @@ impl LinkHub {
                 }) => {
                     self.tell(id, instance, &session, |announced| {
                         announced.state = parse_state(&state);
-                        announced.activity = activity;
+                        announced.activity = activity.map(|mut activity| {
+                            activity.todos = activity.todos.map(TodoSummary::bounded);
+                            activity
+                        });
                     });
                     Ok(())
                 }
@@ -899,11 +914,12 @@ impl LinkHub {
         };
         let Some(attached) = node
             .instances
-            .iter()
+            .iter_mut()
             .find(|attached| attached.instance == *instance)
         else {
             return;
         };
+        attached.inventoried = true;
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
         let mut kept: BTreeMap<SessionId, (Option<PaneState>, Option<StatusActivity>, bool)> =
@@ -933,6 +949,7 @@ impl LinkHub {
             node.sessions.insert(
                 session,
                 Announced {
+                    title: announced.title,
                     holder: announced.holder,
                     pid,
                     state,
