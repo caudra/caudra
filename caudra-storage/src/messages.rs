@@ -39,7 +39,7 @@ const PENDING: &str = "pending";
 const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.topic, \
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
     m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation, \
-    m.sender_node, m.sender_token";
+    m.sender_node, m.sender_token, m.sender_node_label, m.sender_hold";
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
 /// may match more topics than SQLite allows parameters.
 const TOPICS_FILTER: &str = "m.kind = 'topic' AND m.topic IN (SELECT value FROM json_each(?3))";
@@ -51,6 +51,12 @@ const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
 const NAMED_FILTER: &str = "m.kind = 'direct' AND (m.sender_handle = ?3 OR EXISTS (
     SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3))";
 const ALL_FILTER: &str = "1";
+/// Schema 60: what a message read back from history needs to keep the
+/// provenance the hub attested when it arrived.
+pub(crate) const PROVENANCE_COLUMNS: &str = "
+ALTER TABLE messages ADD COLUMN sender_node_label TEXT;
+ALTER TABLE messages ADD COLUMN sender_hold INTEGER NOT NULL DEFAULT 0;
+";
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,6 +194,13 @@ pub struct MessageSender {
     /// The ingress token a machine outside every session posted it with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// The label of the machine `node` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_label: Option<String>,
+    /// The hub holds the message for review even under the inbound policy
+    /// `accept`, as its ingress token asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,8 +690,10 @@ fn insert_message(
     let inserted = connection.execute(
         "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
             sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
-            text, reply_to, created_ms, sender_automation, sender_node, sender_token)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            text, reply_to, created_ms, sender_automation, sender_node, sender_token,
+            sender_node_label, sender_hold)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19)
          ON CONFLICT (sender_route, message_id) DO NOTHING",
         params![
             sender.route,
@@ -698,6 +713,8 @@ fn insert_message(
             sender.automation,
             sender.node,
             sender.token,
+            sender.node_label,
+            sender.hold,
         ],
     )?;
     let seq = connection.query_row(
@@ -733,6 +750,8 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
                 automation: row.get(15)?,
                 node: row.get(16)?,
                 token: row.get(17)?,
+                node_label: row.get(18)?,
+                hold: row.get(19)?,
             },
             text: row.get(12)?,
             reply_to: row.get(13)?,
@@ -792,6 +811,9 @@ mod tests {
     const OTHER_TOPIC: &str = "deploy.done";
     const TEXT: &str = "The build failed";
     const AUTOMATION: &str = "ci-triage";
+    const NODE: &str = "node-laptop";
+    const NODE_LABEL: &str = "laptop";
+    const INGRESS_TOKEN: &str = "mtk_brisk-calm-otter";
     const QUEUED: &str = "queued";
     const DELIVERED: &str = "delivered";
     const UNKNOWN: &str = "unknown";
@@ -833,6 +855,8 @@ mod tests {
                 automation: None,
                 node: None,
                 token: None,
+                node_label: None,
+                hold: false,
             },
             text: TEXT.into(),
             reply_to: None,
@@ -914,6 +938,21 @@ mod tests {
         let (_root, _state, mut log) = fixture();
         let mut sent = message("a", topic(TOPIC), ROUTE, SESSION);
         sent.sender.automation = automation.map(str::to_owned);
+        log.record(&sent, &[]).unwrap();
+        let history = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
+        assert_eq!(history[0].message, sent);
+    }
+
+    #[test_case(false; "accepted")]
+    #[test_case(true; "held")]
+    fn history_keeps_the_provenance_the_hub_attested(hold: bool) {
+        let (_root, _state, mut log) = fixture();
+        let mut sent = message("a", topic(TOPIC), ROUTE, SESSION);
+        sent.sender.external = true;
+        sent.sender.node = Some(NODE.into());
+        sent.sender.node_label = Some(NODE_LABEL.into());
+        sent.sender.token = Some(INGRESS_TOKEN.into());
+        sent.sender.hold = hold;
         log.record(&sent, &[]).unwrap();
         let history = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
         assert_eq!(history[0].message, sent);

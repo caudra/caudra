@@ -1402,7 +1402,9 @@ mod tests {
             .execute_batch(&format!(
                 "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
                  DROP TABLE spend_reports; DROP TABLE agent_spend; DROP TABLE chains; \
-                 DROP TABLE mail_links; DELETE FROM work_groups WHERE internal = 1; \
+                 DROP TABLE mail_links; ALTER TABLE messages DROP COLUMN sender_hold; \
+                 ALTER TABLE messages DROP COLUMN sender_node_label; \
+                 DELETE FROM work_groups WHERE internal = 1; \
                  ALTER TABLE work_groups DROP COLUMN internal; \
                  ALTER TABLE group_work DROP COLUMN hop; ALTER TABLE group_work DROP COLUMN chain_id; \
                  DROP TABLE agent_sessions; DROP TABLE mail_owed; DROP TABLE mail_held; \

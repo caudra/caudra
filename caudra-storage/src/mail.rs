@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
 use crate::agents::{self, AgentError, NewAgent, agent_id};
-use crate::chains::{ChainStamp, chain_stamp};
+use crate::chains::{self, ChainError, ChainStamp, LinkRecipient, MailLink, chain_stamp};
 use crate::id::AgentId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
@@ -419,10 +419,12 @@ impl MailQueue {
             .optional()?)
     }
 
-    /// Queues `mail` for its agent, answering the row id. The same message
-    /// for the same agent answers the row it already has.
-    pub fn enqueue(&self, mail: &NewMail) -> Result<i64, SessionError> {
-        Ok(self.database.connection().query_row(
+    /// Queues `mail` for its agent, answering the row id, and links the
+    /// agent to its chain in the same transaction. The same message for the
+    /// same agent answers the row it already has.
+    pub fn enqueue(&mut self, mail: &NewMail) -> Result<i64, ChainError> {
+        let transaction = self.immediate()?;
+        let id = transaction.query_row(
             "INSERT INTO mail_queue
              (agent_id, sender_route, message_id, delivery, created_ms, expires_ms, chain_id, hop)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -440,7 +442,21 @@ impl MailQueue {
                 mail.chain.as_ref().map(|chain| chain.hop),
             ],
             |row| row.get(0),
-        )?)
+        )?;
+        if let Some(stamp) = &mail.chain {
+            chains::link_on(
+                &transaction,
+                &MailLink {
+                    recipient: LinkRecipient::Agent(mail.agent),
+                    sender_route: mail.sender_route.clone(),
+                    message_id: mail.message_id.clone(),
+                    stamp: stamp.clone(),
+                    created_ms: mail.created_ms,
+                },
+            )?;
+        }
+        transaction.commit()?;
+        Ok(id)
     }
 
     /// `agent`'s mail, admitted or not, oldest row first.
@@ -870,7 +886,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::agents::{AgentError, AgentRegistry};
-    use crate::chains::ChainStamp;
+    use crate::chains::{ChainStamp, Chains, LinkRecipient};
     use crate::id::AgentId;
 
     const ALIAS: &str = "ci-watcher";
@@ -915,7 +931,7 @@ mod tests {
         agent
     }
 
-    fn enqueue(queue: &MailQueue, agent: AgentId, message: &str) -> i64 {
+    fn enqueue(queue: &mut MailQueue, agent: AgentId, message: &str) -> i64 {
         queue
             .enqueue(&NewMail {
                 agent,
@@ -955,7 +971,7 @@ mod tests {
         let (_temp, _state, mut queue) = fixture();
         let agent = pin(&mut queue, ALIAS, false);
         let stranger = pin(&mut queue, OTHER_ALIAS, false);
-        let row = enqueue(&queue, agent, "message");
+        let row = enqueue(&mut queue, agent, "message");
         assert_eq!(
             queue.settle(row, &agent, TOKEN, NOW).unwrap(),
             Settlement::NotAdmitted
@@ -998,7 +1014,7 @@ mod tests {
     fn a_failed_settlement_keeps_the_queued_payload() {
         let (_temp, _state, mut queue) = fixture();
         let agent = pin(&mut queue, ALIAS, false);
-        let row = enqueue(&queue, agent, "message");
+        let row = enqueue(&mut queue, agent, "message");
         queue.mark_admitted(row, &admission(TOKEN)).unwrap();
         queue
             .database
@@ -1025,7 +1041,7 @@ mod tests {
     fn terminal_records_keep_payloads_only_for_the_inbox(kind: OutcomeKind) {
         let (_temp, _state, mut queue) = fixture();
         let agent = pin(&mut queue, ALIAS, false);
-        let row = enqueue(&queue, agent, "message");
+        let row = enqueue(&mut queue, agent, "message");
         queue.attempted(row).unwrap();
         match kind {
             OutcomeKind::Expired => assert_eq!(queue.expire(EXPIRES).unwrap(), 1),
@@ -1079,7 +1095,7 @@ mod tests {
                 [cap],
             )
             .unwrap();
-        let row = enqueue(&queue, agent, "message");
+        let row = enqueue(&mut queue, agent, "message");
         assert!(queue.dead_letter(row, REASON, NOW).unwrap());
         assert!(queue.outcome(1).unwrap().is_none());
         assert!(queue.outcome(2).unwrap().is_some());
@@ -1097,14 +1113,14 @@ mod tests {
         let (_temp, _state, mut queue) = fixture();
         let agent = pin(&mut queue, ALIAS, false);
         let other = pin(&mut queue, OTHER_ALIAS, false);
-        let held = enqueue(&queue, agent, "held");
+        let held = enqueue(&mut queue, agent, "held");
         queue.mark_admitted(held, &admission(TOKEN)).unwrap();
-        let problem = enqueue(&queue, other, "problem");
+        let problem = enqueue(&mut queue, other, "problem");
         queue.note_problem(problem, PROBLEM).unwrap();
-        enqueue(&queue, agent, "quiet");
-        let dead = enqueue(&queue, other, "dead");
+        enqueue(&mut queue, agent, "quiet");
+        let dead = enqueue(&mut queue, other, "dead");
         queue.dead_letter(dead, REASON, NOW).unwrap();
-        let later_held = enqueue(&queue, agent, "later-held");
+        let later_held = enqueue(&mut queue, agent, "later-held");
         queue.mark_admitted(later_held, &admission(TOKEN)).unwrap();
 
         let first = queue.inbox(&query(&[], None, None)).unwrap();
@@ -1198,7 +1214,7 @@ mod tests {
 
     #[test]
     fn one_message_fans_out_to_one_row_per_agent_with_its_chain() {
-        let (_temp, _state, mut queue) = fixture();
+        let (_temp, state, mut queue) = fixture();
         let first = pin(&mut queue, ALIAS, false);
         let second = pin(&mut queue, OTHER_ALIAS, false);
         let stamped = |agent| NewMail {
@@ -1217,6 +1233,14 @@ mod tests {
         let second_row = queue.enqueue(&stamped(second)).unwrap();
         assert_ne!(first_row, second_row);
         assert_eq!(queue.enqueue(&stamped(first)).unwrap(), first_row);
+        let chains = Chains::open(&state).unwrap();
+        for agent in [first, second] {
+            let link = chains
+                .linked(&LinkRecipient::Agent(agent), ROUTE, MESSAGE)
+                .unwrap()
+                .unwrap();
+            assert_eq!(Some(link.stamp), stamped(agent).chain);
+        }
         assert_eq!(
             queue.queued_id(&second, ROUTE, MESSAGE).unwrap(),
             Some(second_row)

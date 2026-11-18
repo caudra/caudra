@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use async_io::Timer;
 use caudra_storage::agents::{
-    Agent, AliasBinding, ConversationBinding, Lifecycle, Resolution, Revision,
+    Agent, AliasBinding, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle, Resolution, Revision,
 };
+use caudra_storage::chains::{ChainStamp, LinkRecipient, MailLink};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
@@ -26,6 +27,8 @@ use caudra_storage::mail::{
 use futures_lite::future;
 use sha2::{Digest, Sha256};
 use tracing::warn;
+
+use crate::permissions::hex_encode;
 
 pub use super::hub_store::{InboxChanged, SqliteMailStore};
 pub use caudra_storage::mail::{AgentPin, MailCounts, NewMail, QueuedMail};
@@ -41,8 +44,8 @@ mod inbox;
 mod memory;
 mod wake;
 use super::{
-    CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, PeerHost,
-    PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
+    CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, MessageKey,
+    PeerHost, PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
     STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
     UNKNOWN_HANDLE, generated_handles, lock, parse_handle, token, valid_handle, valid_token,
     wall_ms,
@@ -87,6 +90,14 @@ pub const NO_ANSWER: &str =
 pub const RECIPIENT_BACKLOG: &str = "The recipient's machine is not reading its mail";
 pub const HUB_STORE: &str = "The hub could not store the message";
 pub const ALIAS_HELD: &str = "The hub granted this messaging name to a live session on";
+pub const INVALID_CAUSE: &str =
+    "The hub never gave this session the message it says it is answering";
+pub const HOP_LIMIT: &str =
+    "Agents passed this chain of messages along more times than the recipient allows";
+pub const CHAIN_STOPPED: &str = "This message belongs to a chain of agent turns that was stopped";
+/// A root chain's id: this prefix, then the start of its first message's digest.
+const CHAIN_PREFIX: &str = "chn_";
+const CHAIN_DIGEST_BYTES: usize = 16;
 pub const TOO_MANY_CLAIMS: &str =
     "This instance claimed as many messaging names as it may before its sessions list them";
 const HELLO_FIRST: &str = "A node says hello before anything else";
@@ -150,6 +161,21 @@ pub trait MailStore: Send + 'static {
     /// Drops mail that expired by `now_ms`, answering how much.
     fn expire(&mut self, now_ms: u64) -> Result<usize, String>;
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String>;
+    /// Records `link` unless its recipient has the message already, whose
+    /// first link holds.
+    fn link(&mut self, link: &MailLink) -> Result<(), String>;
+    fn linked(
+        &mut self,
+        recipient: &LinkRecipient,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<MailLink>, String>;
+    /// Whether the hub gave the message to any recipient it still links.
+    fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String>;
+    /// Why the chain was stopped, unless it runs.
+    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String>;
+    /// Stops a linked chain, keeping the first reason. Answers whether it ran.
+    fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String>;
 }
 
 #[derive(Default)]
@@ -161,6 +187,9 @@ pub struct MemoryMailStore {
     revisions: HashMap<AgentId, Revision>,
     conversations: HashMap<AgentId, ConversationBinding>,
     outcomes: BTreeMap<i64, MailOutcome>,
+    links: HashMap<(LinkRecipient, String, String), MailLink>,
+    /// Every linked chain, with why it was stopped.
+    chains: HashMap<String, Option<String>>,
 }
 
 impl MailStore for MemoryMailStore {
@@ -273,6 +302,15 @@ impl MailStore for MemoryMailStore {
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String> {
         if let Some(id) = self.queued_id(&mail.agent, &mail.sender_route, &mail.message_id)? {
             return Ok(id);
+        }
+        if let Some(stamp) = &mail.chain {
+            self.link(&MailLink {
+                recipient: LinkRecipient::Agent(mail.agent),
+                sender_route: mail.sender_route.clone(),
+                message_id: mail.message_id.clone(),
+                stamp: stamp.clone(),
+                created_ms: mail.created_ms,
+            })?;
         }
         self.next_id += 1;
         self.queue.insert(
@@ -393,6 +431,49 @@ impl MailStore for MemoryMailStore {
                 .count(),
             total: self.queue.len(),
         })
+    }
+
+    fn link(&mut self, link: &MailLink) -> Result<(), String> {
+        self.chains.entry(link.stamp.chain_id.clone()).or_default();
+        self.links
+            .entry((
+                link.recipient.clone(),
+                link.sender_route.clone(),
+                link.message_id.clone(),
+            ))
+            .or_insert_with(|| link.clone());
+        Ok(())
+    }
+
+    fn linked(
+        &mut self,
+        recipient: &LinkRecipient,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<MailLink>, String> {
+        Ok(self
+            .links
+            .get(&(recipient.clone(), sender_route.into(), message_id.into()))
+            .cloned())
+    }
+
+    fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String> {
+        Ok(self
+            .links
+            .values()
+            .any(|link| link.sender_route == sender_route && link.message_id == message_id))
+    }
+
+    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
+        Ok(self.chains.get(chain_id).cloned().flatten())
+    }
+
+    fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
+        let Some(stopped @ None) = self.chains.get_mut(chain_id) else {
+            return Ok(false);
+        };
+        *stopped = Some(reason.into());
+        Ok(true)
     }
 }
 
@@ -536,6 +617,33 @@ enum QueueRefusal {
     Full,
     Store(String),
     Policy(&'static str),
+}
+
+impl QueueRefusal {
+    /// The answer to the sender of `message_id` to `target`.
+    fn answer(self, message_id: &str, target: &str) -> Admission {
+        Admission::Answer(match self {
+            Self::Full => receipt(STATUS_REFUSED, message_id, HUB_FULL),
+            Self::Policy(reason) => receipt(STATUS_REFUSED, message_id, reason),
+            Self::Store(error) => {
+                warn!(%error, target, "mail not routed");
+                receipt(STATUS_UNAVAILABLE, message_id, HUB_STORE)
+            }
+        })
+    }
+}
+
+/// The chain `delivery` starts, named after it, so every recipient of one
+/// publication shares it and a retry finds it again.
+fn root(delivery: &Delivery) -> ChainStamp {
+    let digest = Sha256::digest(MessageKey::of(delivery).to_string().as_bytes());
+    ChainStamp {
+        chain_id: format!(
+            "{CHAIN_PREFIX}{}",
+            hex_encode(&digest[..CHAIN_DIGEST_BYTES])
+        ),
+        hop: 0,
+    }
 }
 
 enum Admission {
@@ -1715,39 +1823,160 @@ impl<S: MailStore> RouterState<S> {
         }
         linked.sends.push_back(now);
         let sender = delivery.sender.route.target();
-        if delivery.sender.external
-            || delivery.sender.ingress_token.is_some()
-            || delivery.sender.external_hold
-            || linked.host.as_deref() != Some(delivery.sender.route.host.as_str())
-            || !linked.roster.iter().any(|peer| peer.target == sender)
-        {
+        let listed = linked
+            .roster
+            .iter()
+            .find(|peer| peer.target == sender)
+            .cloned();
+        let Some(listed) = listed.filter(|_| {
+            !delivery.sender.external
+                && delivery.sender.ingress_token.is_none()
+                && !delivery.sender.external_hold
+                && linked.host.as_deref() == Some(delivery.sender.route.host.as_str())
+        }) else {
             return answer(STATUS_REFUSED, NOT_ATTESTED);
-        }
+        };
         delivery.sender.node = Some(linked.node.clone());
-        self.route(target, delivery, now)
+        match self.place(endpoint, &listed, &delivery) {
+            Ok(stamp) => self.route(target, delivery, stamp, now),
+            Err(refusal) => refusal.answer(&message_id, target),
+        }
     }
 
-    /// Routes an attested `delivery` to `target`, an `@alias` or a route.
-    fn route(&mut self, target: &str, mut delivery: Delivery, now: u64) -> Admission {
+    /// Where `delivery` from `sender` sits in its chain: one forward past
+    /// the message its turn took in when the hub gave that message to this
+    /// sender, else the root of a chain of its own. A message the hub gave
+    /// someone else is no cause this sender may name.
+    fn place(
+        &mut self,
+        endpoint: u64,
+        sender: &PeerInfo,
+        delivery: &Delivery,
+    ) -> Result<ChainStamp, QueueRefusal> {
+        let Some(cause) = &delivery.cause else {
+            return Ok(root(delivery));
+        };
+        for recipient in self
+            .recipients_of(endpoint, sender)
+            .map_err(QueueRefusal::Store)?
+        {
+            if let Some(link) = self
+                .store
+                .linked(&recipient, &cause.sender_route, &cause.message_id)
+                .map_err(QueueRefusal::Store)?
+            {
+                return Ok(ChainStamp {
+                    chain_id: link.stamp.chain_id,
+                    hop: link.stamp.hop.saturating_add(1),
+                });
+            }
+        }
+        if self
+            .store
+            .delivered(&cause.sender_route, &cause.message_id)
+            .map_err(QueueRefusal::Store)?
+        {
+            return Err(QueueRefusal::Policy(INVALID_CAUSE));
+        }
+        Ok(root(delivery))
+    }
+
+    /// Whom the hub gives mail for `sender` as: its session, and the agents
+    /// it speaks for, by the agent it advertises and the alias it holds.
+    fn recipients_of(
+        &mut self,
+        endpoint: u64,
+        sender: &PeerInfo,
+    ) -> Result<Vec<LinkRecipient>, String> {
+        let mut recipients = vec![LinkRecipient::Session(sender.session_id.to_string())];
+        recipients.extend(sender.agent.map(LinkRecipient::Agent));
+        if let Some(handle) = &sender.handle
+            && self.owners.get(handle).is_some_and(|owner| {
+                owner.endpoint == endpoint && owner.session == sender.session_id
+            })
+            && let Some(pin) = self.store.pin(handle)?
+        {
+            recipients.push(LinkRecipient::Agent(pin.agent));
+        }
+        Ok(recipients)
+    }
+
+    /// Refuses `stamp` once it is more forwards from its root than `agent`
+    /// takes, or the hub's default for a recipient that is no persistent agent.
+    fn check_hops(
+        &mut self,
+        agent: Option<&AgentId>,
+        stamp: &ChainStamp,
+    ) -> Result<(), QueueRefusal> {
+        let mut max_hops = DEFAULT_MAX_HOPS;
+        if let Some(agent) = agent
+            && self
+                .store
+                .agent(agent)
+                .map_err(QueueRefusal::Store)?
+                .is_some_and(|agent| agent.persistent)
+            && let Some(budget) = self
+                .store
+                .revision(agent)
+                .map_err(QueueRefusal::Store)?
+                .and_then(|revision| revision.definition.budget)
+        {
+            max_hops = budget.max_hops;
+        }
+        if stamp.hop > max_hops {
+            return Err(QueueRefusal::Policy(HOP_LIMIT));
+        }
+        Ok(())
+    }
+
+    /// Routes an attested `delivery` to `target`, an `@alias` or a route,
+    /// under `stamp`, which replaces any chain the sender set.
+    fn route(
+        &mut self,
+        target: &str,
+        mut delivery: Delivery,
+        stamp: ChainStamp,
+        now: u64,
+    ) -> Admission {
         let message_id = delivery.message_id.clone();
         let answer =
             |status: &str, reason: &str| Admission::Answer(receipt(status, &message_id, reason));
         if !delivery.has_valid_metadata() {
             return answer(STATUS_REFUSED, INVALID_MAIL);
         }
+        match self.store.stopped(&stamp.chain_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return answer(STATUS_REFUSED, CHAIN_STOPPED),
+            Err(error) => return QueueRefusal::Store(error).answer(&message_id, target),
+        }
         let sender = delivery.sender.route.target();
         delivery.target = target.to_owned();
+        delivery.cause = None;
+        delivery.chain = Some(stamp.clone());
         let Some(alias) = target.strip_prefix(HANDLE_PREFIX) else {
             let Ok(route) = Route::parse(target) else {
                 return answer(STATUS_REFUSED, INVALID_TARGET);
             };
-            let Some(recipient) = self.endpoints.iter().find_map(|(&id, linked)| {
-                (linked.host.as_deref() == Some(route.host.as_str())
-                    && linked.roster.iter().any(|peer| peer.target == target))
-                .then_some(id)
+            let Some((recipient, agent)) = self.endpoints.iter().find_map(|(&id, linked)| {
+                let peer = linked.roster.iter().find(|peer| peer.target == target)?;
+                (linked.host.as_deref() == Some(route.host.as_str())).then_some((id, peer.agent))
             }) else {
                 return answer(STATUS_REFUSED, STALE_TARGET);
             };
+            let linked = self.check_hops(agent.as_ref(), &stamp).and_then(|()| {
+                self.store
+                    .link(&MailLink {
+                        recipient: LinkRecipient::Session(route.session.to_string()),
+                        sender_route: sender,
+                        message_id: message_id.clone(),
+                        stamp,
+                        created_ms: now,
+                    })
+                    .map_err(QueueRefusal::Store)
+            });
+            if let Err(refusal) = linked {
+                return refusal.answer(&message_id, target);
+            }
             return match self.forward(recipient, delivery, None, None) {
                 Some(forward) => Admission::Forward(forward),
                 None => answer(STATUS_UNAVAILABLE, RECIPIENT_BACKLOG),
@@ -1764,7 +1993,7 @@ impl<S: MailStore> RouterState<S> {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
         }
         self.expire(now);
-        match self.queue(alias, agent.as_ref(), sender, delivery, now) {
+        match self.queue(alias, agent.as_ref(), sender, delivery, &stamp, now) {
             Ok(Some((pin, row))) => {
                 let (waiting, waiter) = flume::bounded(1);
                 self.waiters.insert(row, (pin.agent, waiting));
@@ -1778,12 +2007,7 @@ impl<S: MailStore> RouterState<S> {
                 }
             }
             Ok(None) => answer(STATUS_REFUSED, UNKNOWN_HANDLE),
-            Err(QueueRefusal::Full) => answer(STATUS_REFUSED, HUB_FULL),
-            Err(QueueRefusal::Policy(reason)) => answer(STATUS_REFUSED, reason),
-            Err(QueueRefusal::Store(error)) => {
-                warn!(%error, alias, "mail not queued");
-                answer(STATUS_UNAVAILABLE, HUB_STORE)
-            }
+            Err(refusal) => refusal.answer(&message_id, alias),
         }
     }
 
@@ -1795,6 +2019,7 @@ impl<S: MailStore> RouterState<S> {
         agent: Option<&AgentId>,
         sender_route: String,
         delivery: Delivery,
+        stamp: &ChainStamp,
         now: u64,
     ) -> Result<Option<(AgentPin, i64)>, QueueRefusal> {
         let pin = match self
@@ -1814,6 +2039,7 @@ impl<S: MailStore> RouterState<S> {
         {
             return Ok(Some((pin, row)));
         }
+        self.check_hops(Some(&pin.agent), stamp)?;
         let counts = self.store.counts(&pin.agent).map_err(QueueRefusal::Store)?;
         if counts.agent >= MAX_AGENT_MAIL || counts.total >= MAX_HUB_MAIL {
             return Err(QueueRefusal::Full);
@@ -1826,7 +2052,7 @@ impl<S: MailStore> RouterState<S> {
                 .map_err(|error| QueueRefusal::Store(error.to_string()))?,
             created_ms: now,
             expires_ms: now.saturating_add(MAIL_RETENTION.as_millis() as u64),
-            chain: None,
+            chain: Some(stamp.clone()),
         };
         let row = self.store.enqueue(&mail).map_err(QueueRefusal::Store)?;
         Ok(Some((pin, row)))
@@ -1910,25 +2136,31 @@ mod tests {
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::agents::{
-        Agent, AgentDefinition, ConversationBinding, Resolution, Revision, WakeLimits,
+        Agent, AgentBudget, AgentDefinition, ConversationBinding, DEFAULT_MAX_HOPS, Resolution,
+        Revision, WakeLimits,
     };
+    use caudra_storage::chains::{ChainStamp, LinkRecipient, MailLink};
     use caudra_storage::id::{AgentId, MailTokenId, SessionId};
     use caudra_storage::mail::{
         Admission as StoredAdmission, InboxPage, InboxQuery, MailOutcome, OutcomeKind, Settlement,
     };
-    use caudra_storage::messages::{GroupPolicy, WorkFilter};
+    use caudra_storage::messages::{
+        GroupPolicy, HistoryChannel, MessageLog, Retention, WorkFilter,
+    };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
     use serde_json::Value;
+    use sha2::{Digest, Sha256};
     use tempfile::tempdir;
     use test_case::test_case;
 
     use super::command::NO_HUB_HISTORY;
     use super::{
-        ALIAS_HELD, AgentPin, ExternalSender, HELLO_FIRST, HUB_FRAME, HUB_FULL, HUB_RATE_LIMITED,
-        HUB_STORE, HubHistory, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection,
-        MailCounts, MailRouter, MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED,
-        NewMail, QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG, RouterOptions,
+        ALIAS_HELD, AgentPin, CHAIN_STOPPED, ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME,
+        HUB_FULL, HUB_RATE_LIMITED, HUB_STORE, HubHistory, INVALID_CAUSE, MAIL_RETENTION,
+        MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection, MailCounts, MailRouter, MailStore, MailTask,
+        MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB, QueuedMail,
+        RECIPIENT_BACKLOG, RouterOptions, SqliteMailStore, root,
     };
     #[cfg(unix)]
     use crate::peers::PeerHost;
@@ -1939,10 +2171,11 @@ mod tests {
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
-        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_REMOTE, PeerInfo, PublishReceipt,
-        RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, STALE_TARGET, STATUS_HELD,
-        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
-        SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token, wall_ms,
+        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_REMOTE, MessageKey, PeerInfo,
+        PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, STALE_TARGET,
+        STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+        STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token,
+        wall_ms,
     };
 
     const HUB: &str = "hub";
@@ -1964,6 +2197,12 @@ mod tests {
     const VERSION_FIELD: &str = "v";
     const QUEUED_UNTIL_FIELD: &str = "queued_until_ms";
     const REJECTED: &str = "The owner rejected this message";
+    const FORGED_CHAIN: &str = "chn_forged";
+    const UNKNOWN_MESSAGE: &str = "pmsg_never-sent-here";
+    const STOP_REASON: &str = "The owner stopped this chain";
+    const AGENT_MAX_HOPS: u32 = 2;
+    const HISTORY_DAYS: u64 = 30;
+    const HISTORY_MESSAGES: u64 = 100;
 
     enum Timeout {
         Never,
@@ -2133,6 +2372,26 @@ mod tests {
         fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
             self.0.counts(agent)
         }
+        fn link(&mut self, link: &MailLink) -> Result<(), String> {
+            self.0.link(link)
+        }
+        fn linked(
+            &mut self,
+            recipient: &LinkRecipient,
+            sender_route: &str,
+            message_id: &str,
+        ) -> Result<Option<MailLink>, String> {
+            self.0.linked(recipient, sender_route, message_id)
+        }
+        fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String> {
+            self.0.delivered(sender_route, message_id)
+        }
+        fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
+            self.0.stopped(chain_id)
+        }
+        fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
+            self.0.stop_chain(chain_id, reason)
+        }
     }
 
     fn node(id: &str) -> SenderNode {
@@ -2190,6 +2449,8 @@ mod tests {
             reply_to: None,
             reply_sender: None,
             audience: PeerAudience::Direct,
+            cause: None,
+            chain: None,
         }
     }
 
@@ -3298,5 +3559,251 @@ mod tests {
 
         assert_ne!(first.status, STATUS_REFUSED, "{first:?}");
         assert_eq!(again, first);
+    }
+
+    /// Who names which cause for the message it sends.
+    #[derive(Debug, Clone, Copy)]
+    enum Cause {
+        /// The recipient of the first message answers it.
+        Received,
+        /// A third machine names the first message, which it never got.
+        Foreign,
+        /// The recipient names a message the hub never routed.
+        Unknown,
+        /// The recipient names no cause, and claims a chain of its own.
+        Forged,
+    }
+
+    fn key(delivery: &Delivery) -> MessageKey {
+        MessageKey::of(delivery)
+    }
+
+    /// The hub places a message by its own record of what it gave the
+    /// sender, whatever chain the sender claims.
+    #[test_case(Cause::Received; "received_cause_follows_one_hop_further")]
+    #[test_case(Cause::Foreign; "foreign_cause_is_refused")]
+    #[test_case(Cause::Unknown; "unknown_cause_starts_a_new_chain")]
+    #[test_case(Cause::Forged; "forged_chain_is_overwritten")]
+    fn the_hub_places_each_message_in_its_chain(cause: Cause) {
+        let hub = Hub::default();
+        let mut first = Node::link(&hub, NODE, None);
+        let mut second = Node::link(&hub, OTHER_NODE, None);
+        let mut third = Node::link(&hub, THIRD_NODE, None);
+        let opening = delivery(&first.route);
+        first.send(&second.route.target(), opening.clone());
+        let (id, received) = second.delivered();
+        second.answer(id, &received);
+        first.sent();
+        assert_eq!(received.chain, Some(root(&opening)));
+        assert_eq!(received.cause, None);
+
+        let sender = match cause {
+            Cause::Foreign => &mut third,
+            _ => &mut second,
+        };
+        let mut answer = delivery(&sender.route);
+        match cause {
+            Cause::Received | Cause::Foreign => answer.cause = Some(key(&opening)),
+            Cause::Unknown => {
+                answer.cause = Some(MessageKey {
+                    message_id: UNKNOWN_MESSAGE.into(),
+                    ..key(&opening)
+                });
+            }
+            Cause::Forged => {
+                answer.chain = Some(ChainStamp {
+                    chain_id: FORGED_CHAIN.into(),
+                    hop: DEFAULT_MAX_HOPS,
+                });
+            }
+        }
+        sender.send(&first.route.target(), answer.clone());
+
+        if let Cause::Foreign = cause {
+            assert_eq!(
+                reason(&sender.sent()),
+                (STATUS_REFUSED, Some(INVALID_CAUSE))
+            );
+            return;
+        }
+        let (id, placed) = first.delivered();
+        first.answer(id, &placed);
+        sender.sent();
+        let expected = match cause {
+            Cause::Received => ChainStamp {
+                hop: 1,
+                ..root(&opening)
+            },
+            _ => root(&answer),
+        };
+        assert_eq!((placed.chain, placed.cause), (Some(expected), None));
+    }
+
+    /// A message past the hops its recipient takes is refused at send: the
+    /// hub's default for a plain session, its budget for a persistent agent.
+    #[test_case(None, DEFAULT_MAX_HOPS, STATUS_QUEUED, None; "default_at_the_limit")]
+    #[test_case(None, DEFAULT_MAX_HOPS + 1, STATUS_REFUSED, Some(HOP_LIMIT); "default_past_the_limit")]
+    #[test_case(Some(AGENT_MAX_HOPS), AGENT_MAX_HOPS, STATUS_QUEUED, None; "budget_at_the_limit")]
+    #[test_case(Some(AGENT_MAX_HOPS), AGENT_MAX_HOPS + 1, STATUS_REFUSED, Some(HOP_LIMIT); "budget_past_the_limit")]
+    fn a_message_past_its_recipients_hops_is_refused(
+        max_hops: Option<u32>,
+        hop: u32,
+        status: &str,
+        why: Option<&str>,
+    ) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        if let Some(max_hops) = max_hops {
+            let agent = persistent(&hub, holder.route.session);
+            lock(&hub.router.0.state)
+                .store
+                .revisions
+                .get_mut(&agent)
+                .unwrap()
+                .definition
+                .budget = Some(AgentBudget {
+                max_hops,
+                ..AgentBudget::default()
+            });
+            let mut listed = peer(&holder.route, Some(ALIAS));
+            listed.agent = Some(agent);
+            holder.receive(MailFrame::Roster {
+                peers: vec![listed],
+            });
+        }
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let cause = delivery(&holder.route);
+        lock(&hub.router.0.state)
+            .store
+            .link(&MailLink {
+                recipient: LinkRecipient::Session(sender.route.session.to_string()),
+                sender_route: cause.sender.route.target(),
+                message_id: cause.message_id.clone(),
+                stamp: ChainStamp {
+                    hop: hop - 1,
+                    ..root(&cause)
+                },
+                created_ms: wall_ms(),
+            })
+            .unwrap();
+        let mut answer = delivery(&sender.route);
+        answer.cause = Some(key(&cause));
+
+        sender.send(&handle_address(ALIAS), answer);
+
+        if status == STATUS_QUEUED {
+            let (id, received) = holder.delivered();
+            holder.answer(id, &received);
+            assert_eq!(received.chain.map(|chain| chain.hop), Some(hop));
+        }
+        assert_eq!(reason(&sender.sent()), (status, why));
+    }
+
+    #[test]
+    fn a_stopped_chain_takes_no_new_message() {
+        let hub = Hub::default();
+        let mut first = Node::link(&hub, NODE, None);
+        let mut second = Node::link(&hub, OTHER_NODE, None);
+        let opening = delivery(&first.route);
+        first.send(&second.route.target(), opening.clone());
+        let (id, received) = second.delivered();
+        second.answer(id, &received);
+        first.sent();
+        let stopped = lock(&hub.router.0.state)
+            .store
+            .stop_chain(&root(&opening).chain_id, STOP_REASON)
+            .unwrap();
+        let mut answer = delivery(&second.route);
+        answer.cause = Some(key(&opening));
+
+        second.send(&first.route.target(), answer);
+
+        assert!(stopped);
+        assert_eq!(
+            reason(&second.sent()),
+            (STATUS_REFUSED, Some(CHAIN_STOPPED))
+        );
+    }
+
+    /// Queued mail keeps the chain the hub stamped on it through a restart,
+    /// and the settlement digest covers that stamp.
+    #[test]
+    fn queued_mail_keeps_its_chain_across_a_hub_restart() {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let start = || {
+            Hub::with_store(
+                SqliteMailStore::open(&state).unwrap(),
+                Timeout::Never,
+                super::MAX_SENDS_PER_MINUTE,
+                None,
+            )
+        };
+        let sent = {
+            let hub = start();
+            drop(Node::link(&hub, NODE, Some(ALIAS)));
+            let mut sender = Node::link(&hub, OTHER_NODE, None);
+            let sent = delivery(&sender.route);
+            sender.send(&handle_address(ALIAS), sent.clone());
+            assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+            sent
+        };
+
+        let hub = start();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let (id, received, settlement) = holder.durable_delivery();
+        holder.answer(id, &received);
+
+        let stored = lock(&hub.router.0.state)
+            .store
+            .queued_row(settlement.token.row)
+            .unwrap()
+            .unwrap();
+        let covered: Delivery = serde_json::from_str(&stored.mail.delivery).unwrap();
+        assert_eq!(received.chain, Some(root(&sent)));
+        assert_eq!(
+            (stored.mail.chain, covered.chain),
+            (received.chain.clone(), received.chain)
+        );
+        assert_eq!(
+            settlement.digest,
+            <[u8; 32]>::from(Sha256::digest(stored.mail.delivery.as_bytes()))
+        );
+    }
+
+    /// A message read back from the hub's history keeps the machine the hub
+    /// attested and the review its ingress token asks for.
+    #[test_case(true; "held")]
+    #[test_case(false; "accepted")]
+    fn history_keeps_the_provenance_the_hub_attested(hold: bool) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let sender = ExternalSender {
+            label: LABEL.into(),
+            token: Some(MailTokenId::generate()),
+            node: node(HUB),
+            hold,
+        };
+        smol::block_on(hub.router.publish_external(&sender, TOPIC, TEXT)).unwrap();
+        let log = MessageLog::open(
+            &StateDir::from_path(directory.path().to_owned()),
+            &Retention {
+                days: HISTORY_DAYS,
+                max_messages: HISTORY_MESSAGES,
+            },
+            wall_ms(),
+        )
+        .unwrap();
+        let stored = log
+            .history(&HistoryChannel::Topics(vec![TOPIC.into()]), None, 1)
+            .unwrap()
+            .remove(0);
+
+        let reloaded = Delivery::from_history(stored, &route(NODE)).unwrap();
+
+        assert_eq!(
+            (reloaded.sender.node, reloaded.sender.external_hold),
+            (Some(node(HUB)), hold)
+        );
     }
 }

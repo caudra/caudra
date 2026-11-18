@@ -64,6 +64,8 @@ macro_rules! commissions_downgrade {
         "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
          DROP TABLE spend_reports; DROP TABLE agent_spend; DROP TABLE chains; \
          DROP TABLE mail_links; \
+         ALTER TABLE messages DROP COLUMN sender_hold; \
+         ALTER TABLE messages DROP COLUMN sender_node_label; \
          DELETE FROM work_groups WHERE internal = 1; \
          ALTER TABLE work_groups DROP COLUMN internal; \
          ALTER TABLE group_work DROP COLUMN hop; ALTER TABLE group_work DROP COLUMN chain_id; \
@@ -1570,8 +1572,9 @@ fn full_schema() -> String {
 }
 
 /// What schema 60 adds besides [`crate::mail::FAN_OUT`], in order.
-const COMMISSIONS_SCHEMA: [&str; 5] = [
+const COMMISSIONS_SCHEMA: [&str; 6] = [
     crate::agents::SUBSCRIPTIONS,
+    crate::messages::PROVENANCE_COLUMNS,
     crate::chains::TABLES,
     crate::messages::COMMISSION_GROUP_SCHEMA,
     crate::messages::COMMISSIONS_TABLE,
@@ -16789,7 +16792,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             assert_eq!((binding.agent, binding.generation), (agent, 1));
             assert!(!binding.requires_agent_id);
         }
-        let queue = MailQueue::open(&state).unwrap();
+        let mut queue = MailQueue::open(&state).unwrap();
         let survived = queue.queued(&named).unwrap();
         assert_eq!(survived.len(), QUEUED_MESSAGES.len() - 1);
         assert!(survived.iter().all(|queued| queued.admission.is_none()));
@@ -16903,7 +16906,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             revision.definition.subscriptions,
             AgentSubscriptions::default()
         );
-        let queue = MailQueue::open(&state).unwrap();
+        let mut queue = MailQueue::open(&state).unwrap();
         assert_eq!(
             queue.queued(&agent).unwrap().len(),
             QUEUED_MESSAGES.len() - 1

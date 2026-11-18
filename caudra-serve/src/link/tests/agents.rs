@@ -375,7 +375,10 @@ fn decide(rig: &Rig, row: i64, token: u64, revision: &str) -> Reply {
 /// The first inbox version `stream` tells from here on that is at least `least`.
 fn inbox_version(stream: &mut StatusStream, rig: &Rig, least: u64) -> u64 {
     let told = stream.until(rig, |name, told| {
-        name == INBOX_EVENT && told[VERSION_FIELD].as_u64().is_some_and(|version| version >= least)
+        name == INBOX_EVENT
+            && told[VERSION_FIELD]
+                .as_u64()
+                .is_some_and(|version| version >= least)
     });
     told[VERSION_FIELD].as_u64().unwrap()
 }
@@ -581,7 +584,12 @@ fn the_inbox_is_unavailable_without_mail(path: &str) {
 
     let reply = rig.send(Method::GET, path, None);
 
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
     assert_eq!(reason(&reply), UNAVAILABLE);
 }
 

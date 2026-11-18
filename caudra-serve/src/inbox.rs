@@ -230,10 +230,7 @@ impl Aliases<'_> {
         if let Some(alias) = self.known.get(&agent) {
             return Ok(alias.clone());
         }
-        let alias = self
-            .registry
-            .alias_of(&agent)?
-            .map(|binding| binding.alias);
+        let alias = self.registry.alias_of(&agent)?.map(|binding| binding.alias);
         self.known.insert(agent, alias.clone());
         Ok(alias)
     }

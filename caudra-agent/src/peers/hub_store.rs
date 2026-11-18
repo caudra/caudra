@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::mail::SettlementToken;
 use caudra_storage::agents::{Agent, AgentRegistry, ConversationBinding, Resolution, Revision};
+use caudra_storage::chains::{Chains, LinkRecipient, MailLink};
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
 use caudra_storage::{StateDir, id::AgentId, mail};
 
@@ -13,6 +14,7 @@ pub type InboxChanged = Arc<dyn Fn() + Send + Sync>;
 pub struct SqliteMailStore {
     queue: mail::MailQueue,
     agents: AgentRegistry,
+    chains: Chains,
     changed: Option<InboxChanged>,
 }
 
@@ -21,6 +23,7 @@ impl SqliteMailStore {
         Ok(Self {
             queue: mail::MailQueue::open(state).map_err(|error| error.to_string())?,
             agents: AgentRegistry::open(state).map_err(|error| error.to_string())?,
+            chains: Chains::open(state).map_err(|error| error.to_string())?,
             changed: None,
         })
     }
@@ -125,7 +128,8 @@ impl MailStore for SqliteMailStore {
     }
 
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String> {
-        self.told(self.queue.enqueue(mail))
+        let enqueued = self.queue.enqueue(mail);
+        self.told(enqueued)
     }
 
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
@@ -146,7 +150,10 @@ impl MailStore for SqliteMailStore {
     }
 
     fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
-        let expired = self.queue.expire(now_ms).map_err(|error| error.to_string())?;
+        let expired = self
+            .queue
+            .expire(now_ms)
+            .map_err(|error| error.to_string())?;
         if expired > 0 {
             self.tell();
         }
@@ -155,6 +162,44 @@ impl MailStore for SqliteMailStore {
 
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
         self.queue.counts(agent).map_err(|error| error.to_string())
+    }
+
+    fn link(&mut self, link: &MailLink) -> Result<(), String> {
+        self.chains
+            .link(link)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    fn linked(
+        &mut self,
+        recipient: &LinkRecipient,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<MailLink>, String> {
+        self.chains
+            .linked(recipient, sender_route, message_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String> {
+        self.chains
+            .delivered(sender_route, message_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn stopped(&mut self, chain_id: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .chains
+            .chain(chain_id)
+            .map_err(|error| error.to_string())?
+            .and_then(|chain| chain.stopped))
+    }
+
+    fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
+        self.chains
+            .stop(chain_id, reason)
+            .map_err(|error| error.to_string())
     }
 }
 

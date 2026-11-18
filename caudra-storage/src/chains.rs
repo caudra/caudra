@@ -28,6 +28,7 @@ CREATE TABLE mail_links (
     PRIMARY KEY (recipient_kind, recipient, sender_route, message_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX mail_links_created ON mail_links(created_ms);
+CREATE INDEX mail_links_message ON mail_links(sender_route, message_id);
 CREATE TABLE chains (
     chain_id     TEXT PRIMARY KEY,
     root_ms      INTEGER NOT NULL,
@@ -112,7 +113,7 @@ pub struct ChainStamp {
 }
 
 /// Who received a message: a hub agent, or a live session that is none.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkRecipient {
     Agent(AgentId),
@@ -215,6 +216,15 @@ impl Chains {
             sender_route,
             message_id,
         )
+    }
+
+    /// Whether the hub gave the message to any recipient it still links.
+    pub fn delivered(&self, sender_route: &str, message_id: &str) -> Result<bool, ChainError> {
+        Ok(self.database.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM mail_links WHERE sender_route = ?1 AND message_id = ?2)",
+            params![sender_route, message_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn chain(&self, chain_id: &str) -> Result<Option<Chain>, ChainError> {
@@ -514,6 +524,7 @@ mod tests {
     const NOW_MS: u64 = 1_800_000_000_000;
     const ROUTE: &str = "route";
     const MESSAGE: &str = "message";
+    const OTHER_MESSAGE: &str = "other-message";
     const SESSION: &str = "live-session";
     const FIRST_CHAIN: &str = "chain-first";
     const SECOND_CHAIN: &str = "chain-second";
@@ -570,6 +581,22 @@ mod tests {
             Some(first)
         );
         assert_eq!(chains.chain(SECOND_CHAIN).unwrap(), None);
+    }
+
+    #[test_case(MESSAGE, true; "linked")]
+    #[test_case(OTHER_MESSAGE, false; "never_linked")]
+    fn a_message_reads_as_delivered_once_anyone_received_it(message_id: &str, delivered: bool) {
+        let (_temp, mut chains) = fixture();
+        chains
+            .link(&link(
+                LinkRecipient::Session(SESSION.into()),
+                FIRST_CHAIN,
+                0,
+                NOW_MS,
+            ))
+            .unwrap();
+
+        assert_eq!(chains.delivered(ROUTE, message_id).unwrap(), delivered);
     }
 
     #[test]

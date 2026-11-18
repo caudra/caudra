@@ -18,9 +18,10 @@ use caudra_automation::meta::is_valid_name;
 use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
 use caudra_providers::{
     HistoryItem, HistoryItemKind, Message, PeerAssignment, PeerAudience, PeerMessageOrigin,
-    UserOrigin,
+    PeerThread, UserOrigin,
 };
 use caudra_storage::StateDir;
+use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES};
 use caudra_storage::id::{AgentId, PeerMessage, PeerMessageId, SessionId, canonical_slug};
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
@@ -650,6 +651,9 @@ struct SessionState {
     claim: Option<HandleClaim>,
     open: bool,
     wakes_suppressed: bool,
+    /// The hub-chained peer message the current turn took in last, which
+    /// what the session sends next follows.
+    cause: Option<MessageKey>,
     epoch: u64,
     next_claim: u64,
     inbound_rate: usize,
@@ -913,6 +917,12 @@ impl Naming {
             assignment,
             sender_machine,
             delivery: None,
+            thread: delivery.chain.as_ref().map(|chain| {
+                Box::new(PeerThread {
+                    chain_id: chain.chain_id.clone(),
+                    hop: chain.hop,
+                })
+            }),
         }
     }
 }
@@ -951,6 +961,7 @@ struct Issued {
     issued_ms: u64,
     epoch: u64,
     sender: Sender,
+    cause: Option<MessageKey>,
 }
 
 impl Issued {
@@ -999,6 +1010,8 @@ impl Publication {
             reply_to: None,
             reply_sender: None,
             audience: self.receipt.audience.clone(),
+            cause: self.issued.cause.clone(),
+            chain: None,
         }
     }
 
@@ -1188,6 +1201,15 @@ pub struct Delivery {
     /// as a direct message.
     #[serde(default, skip_serializing_if = "PeerAudience::is_direct")]
     audience: PeerAudience,
+    /// The peer message the sending session's turn took in, which the hub
+    /// places this one after. The host sets it, never the model, and the
+    /// hub clears it once it has placed the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause: Option<MessageKey>,
+    /// Where the hub placed the message in its chain of agent turns. The
+    /// hub overwrites whatever a sender put here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain: Option<ChainStamp>,
 }
 
 impl Sender {
@@ -1207,6 +1229,8 @@ impl Sender {
             automation: self.automation.clone(),
             node: self.node.as_ref().map(|node| node.id.clone()),
             token: self.ingress_token.clone(),
+            node_label: self.node.as_ref().map(|node| node.label.clone()),
+            hold: self.external_hold,
         }
     }
 
@@ -1220,9 +1244,14 @@ impl Sender {
             permission_mode: parse_permission(&sender.permission)?,
             external: sender.external,
             automation: sender.automation.clone(),
-            node: None,
+            // A message recorded before labels were kept still names its
+            // machine, so it never reads as one from this machine.
+            node: sender.node.clone().map(|id| SenderNode {
+                label: sender.node_label.clone().unwrap_or_else(|| id.clone()),
+                id,
+            }),
             ingress_token: sender.token.clone(),
-            external_hold: false,
+            external_hold: sender.hold,
         })
     }
 }
@@ -1296,6 +1325,8 @@ impl Delivery {
             reply_to: None,
             reply_sender: None,
             audience: PeerAudience::Topic { topic },
+            cause: None,
+            chain: None,
         };
         delivery.has_valid_metadata().then_some(delivery)
     }
@@ -1339,6 +1370,13 @@ impl Delivery {
                 .as_deref()
                 .is_none_or(|token| token.len() <= MAX_LABEL_BYTES)
             && self.sender.automation.as_deref().is_none_or(is_valid_name)
+            && self.cause.as_ref().is_none_or(|cause| {
+                Route::parse(&cause.sender_route).is_ok()
+                    && cause.message_id.len() <= MAX_CORRELATION_BYTES
+            })
+            && self.chain.as_ref().is_none_or(|chain| {
+                !chain.chain_id.is_empty() && chain.chain_id.len() <= MAX_CHAIN_ID_BYTES
+            })
     }
 }
 
@@ -2010,6 +2048,7 @@ impl PeerHost {
                 descriptor,
                 open: true,
                 wakes_suppressed: false,
+                cause: None,
                 epoch: 0,
                 next_claim: 0,
                 inbound_rate: messaging.inbound_per_minute,
@@ -2699,6 +2738,7 @@ impl PeerSession {
                     issued_ms,
                     epoch: state.epoch,
                     sender: state.sender(&self.0.route, origin),
+                    cause: state.cause.clone(),
                 };
                 state.outgoing.insert(
                     request_id.to_owned(),
@@ -2718,6 +2758,8 @@ impl PeerSession {
                 reply_to: reply_to.map(str::to_owned),
                 reply_sender: reply_sender.map(str::to_owned),
                 audience: PeerAudience::Direct,
+                cause: issued.cause,
+                chain: None,
             };
             let entry = delivery.history_entry();
             (delivery, issued.epoch, entry)
@@ -2926,6 +2968,7 @@ impl PeerSession {
                 issued_ms,
                 epoch,
                 sender: state.sender(&self.0.route, origin),
+                cause: state.cause.clone(),
             },
             max_work: state.max_fanout - routes.len(),
             routes,
@@ -3334,9 +3377,11 @@ impl PeerSession {
         Ok(result)
     }
 
-    /// Genuine local input is the only way to clear a cancellation latch.
+    /// Genuine local input is the only way to clear a cancellation latch, and
+    /// what the session sends after it starts a chain of its own.
     pub fn resume_wakes(&self) {
         let mut state = lock(&self.0.state);
+        state.cause = None;
         if state.open && state.wakes_suppressed {
             state.wakes_suppressed = false;
             state.epoch += 1;
@@ -4276,6 +4321,16 @@ impl PeerClaim {
         let mut state = lock(&self.session.0.state);
         let mut bytes = 0;
         let retain = stage && state.open;
+        if let Some(cause) = state
+            .inbox
+            .iter()
+            .filter(|item| matches!(item.state, ItemState::Claimed(id) if id == self.claim_id))
+            .filter_map(|item| Some((item.delivery.chain.as_ref()?.hop, &item.delivery)))
+            .max_by_key(|(hop, _)| *hop)
+            .map(|(_, delivery)| MessageKey::of(delivery))
+        {
+            state.cause = Some(cause);
+        }
         for mut item in mem::take(&mut state.inbox) {
             if matches!(item.state, ItemState::Claimed(id) if id == self.claim_id) {
                 state.report_delivered(&item);
@@ -4554,6 +4609,7 @@ mod tests {
         InboundPolicy, MessagingConfig,
     };
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
+    use caudra_storage::agents::DEFAULT_MAX_HOPS;
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     use caudra_terminal_host::status::{PaneState, PaneSubagent};
@@ -4564,7 +4620,7 @@ mod tests {
     use crate::native::WirePeerCommand;
 
     use super::history::MessageHistory;
-    use super::hub::{ALIAS_HELD, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION};
+    use super::hub::{ALIAS_HELD, HOP_LIMIT, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION};
     use super::mail::{MailFuture, MailLink};
     use super::script::tests::{hosted, script, script_hub, script_send};
     use super::{
@@ -4719,6 +4775,8 @@ mod tests {
                 ingress_token: None,
                 external_hold: false,
             },
+            cause: None,
+            chain: None,
         }
     }
 
@@ -4769,6 +4827,7 @@ mod tests {
                     issued_ms: delivery.issued_ms,
                     epoch,
                     sender: delivery.sender.clone(),
+                    cause: None,
                 },
                 receipt: None,
             },
@@ -5769,6 +5828,69 @@ mod tests {
         });
     }
 
+    /// Two sessions answering each other stop where the hub's hop limit
+    /// does, unless a person speaks, which starts a chain of its own.
+    #[test_case(false, STATUS_REFUSED, Some(HOP_LIMIT); "agents_alone_stop_at_the_limit")]
+    #[test_case(true, STATUS_QUEUED, None; "a_person_starts_a_new_chain")]
+    fn sessions_answering_each_other_stop_at_the_hop_limit(
+        person_speaks: bool,
+        status: &str,
+        why: Option<&str>,
+    ) {
+        smol::block_on(async {
+            let directory = directory();
+            let first_host = host(directory.path());
+            let second_host = host(directory.path());
+            let first = first_host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let second = second_host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let toward_second = first.list_named().await.unwrap().remove(0).target;
+            let toward_first = second.list_named().await.unwrap().remove(0).target;
+            let turns = [
+                (&first, &toward_second, &second),
+                (&second, &toward_first, &first),
+            ];
+            for hop in 0..=DEFAULT_MAX_HOPS {
+                let (sender, target, receiver) = turns[hop as usize % turns.len()];
+                let receipt = sender
+                    .send_named(
+                        target,
+                        &format!("{TEXT} {hop}"),
+                        None,
+                        &format!("{REQUEST_ID}-{hop}"),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(receipt.status, QUEUED);
+                let claim = receiver.claim().unwrap();
+                let thread = claim.messages()[0]
+                    .peer_event
+                    .as_ref()
+                    .and_then(|origin| origin.thread.clone())
+                    .unwrap();
+                assert_eq!(thread.hop, hop);
+                claim.commit();
+            }
+            let (sender, target, _) = turns[(DEFAULT_MAX_HOPS as usize + 1) % turns.len()];
+            if person_speaks {
+                sender.resume_wakes();
+            }
+
+            let receipt = sender
+                .send_named(target, OTHER_TEXT, None, ORIGINAL_REQUEST_ID)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (receipt.status.as_str(), receipt.reason.as_deref()),
+                (status, why)
+            );
+        });
+    }
+
     #[test]
     fn independent_hosts_exchange_named_messages_and_reply_before_discovery() {
         smol::block_on(async {
@@ -6220,6 +6342,7 @@ mod tests {
                         issued_ms,
                         epoch,
                         sender: sender.clone(),
+                        cause: None,
                     },
                     receipt: None,
                 };

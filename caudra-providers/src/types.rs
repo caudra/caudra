@@ -802,6 +802,18 @@ pub struct PeerMessageOrigin {
     /// journals once the conversation takes it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Box<PeerDeliveryIdentity>>,
+    /// The chain of agent turns the hub placed the message in. Boxed, since
+    /// every message carries its origin inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<Box<PeerThread>>,
+}
+
+/// Where a peer message sits in its chain of agent turns: the chain the
+/// hub stamped on it and how many forwards separate it from the root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerThread {
+    pub chain_id: String,
+    pub hop: u32,
 }
 
 /// Which hub-queued envelope an agent received. The host supplies it.
@@ -2015,6 +2027,16 @@ mod tests {
     const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
     const TASK_ID: &str = "toolu_01ABC";
     const LEGACY_SENDER_SESSION_FIELD: &str = "sender_session_id";
+    const MAX_MESSAGE_BYTES: usize = 752;
+    const MAX_PEER_ORIGIN_BYTES: usize = 272;
+
+    /// Every history item embeds a message, and a message its peer origin
+    /// inline, so growing either deepens every stack that moves one.
+    #[test_case(size_of::<Message>(), MAX_MESSAGE_BYTES; "message")]
+    #[test_case(size_of::<PeerMessageOrigin>(), MAX_PEER_ORIGIN_BYTES; "peer_origin")]
+    fn inline_message_sizes_stay_bounded(size: usize, bound: usize) {
+        assert!(size <= bound, "{size} bytes, bound {bound}");
+    }
 
     fn hostile_origin() -> PeerMessageOrigin {
         PeerMessageOrigin {
@@ -2032,6 +2054,7 @@ mod tests {
             assignment: None,
             sender_machine: Some(PEER_ATTACK.into()),
             delivery: None,
+            thread: None,
         }
     }
 

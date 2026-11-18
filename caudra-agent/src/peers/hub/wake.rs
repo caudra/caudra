@@ -156,7 +156,15 @@ impl<S: MailStore> Router<S> {
             let Ok(rows) = state.store.queued(&pin.agent) else {
                 return false;
             };
-            let Some(row) = rows.into_iter().find(|row| row.mail.expires_ms > now) else {
+            let Some(row) = rows.into_iter().find(|row| {
+                row.mail.expires_ms > now
+                    && row.mail.chain.as_ref().is_none_or(|chain| {
+                        state
+                            .store
+                            .stopped(&chain.chain_id)
+                            .is_ok_and(|stopped| stopped.is_none())
+                    })
+            }) else {
                 return false;
             };
             let Ok(delivery) = serde_json::from_str::<Delivery>(&row.mail.delivery) else {
@@ -169,7 +177,11 @@ impl<S: MailStore> Router<S> {
                 ingress_token: delivery.sender.ingress_token,
             };
             if let Some(admission) = &state.wakes.admission
-                && let Err(reason) = admission.admit(&pin.agent, &sender, None)
+                && let Err(reason) = admission.admit(
+                    &pin.agent,
+                    &sender,
+                    row.mail.chain.as_ref().map(|chain| chain.chain_id.as_str()),
+                )
             {
                 let _ = state.store.note_problem(row.id, &reason);
                 return false;

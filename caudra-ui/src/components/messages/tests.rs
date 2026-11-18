@@ -3884,6 +3884,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
             automation: None,
             assignment: None,
             sender_machine: None,
+            thread: None,
         },
     ));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, REPLY.into()));

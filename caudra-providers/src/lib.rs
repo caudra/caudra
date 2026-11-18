@@ -57,7 +57,7 @@ pub use types::{
     MAX_TOOL_INPUT_BYTES, MIN_THINKING_BUDGET, Message, MessageKind, PDF_DATA_URL_PREFIX,
     PDF_MEDIA_TYPE, PEER_AUTOMATION_SENDER, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER,
     PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerDeliveryIdentity, PeerMessageOrigin,
-    ProviderEvent, ProviderUsage, ReasoningOption, ReasoningOptions, ReasoningSource,
+    PeerThread, ProviderEvent, ProviderUsage, ReasoningOption, ReasoningOptions, ReasoningSource,
     ReasoningTransport, RequestOptions, ResolvedThinking, ResponsesReasoning, Role,
     StandingReminderKind, SteeringKind, SteeringOrigin, StopReason, StreamResponse, THINKING_USAGE,
     TaskEventOrigin, ThinkingConfig, ToolNameAliases, UsageLimit, WorkflowEventOrigin,

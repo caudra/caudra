@@ -30,9 +30,7 @@ use super::{
     STALE_REVIEW, STALE_TARGET, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
     WeakPeerHost, lock, token,
 };
-use crate::native::{
-    FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult,
-};
+use crate::native::{FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 
 pub const MAIL_VERSION: u64 = 3;
 /// A 32 KiB body with its metadata, JSON escaping included.
@@ -523,9 +521,7 @@ impl Calls {
         session: SessionId,
         message_id: &str,
     ) -> Result<Box<WireHeldReview>, String> {
-        let review = host
-            .ok_or(NO_PEER)?
-            .review_hub_held(session, message_id)?;
+        let review = host.ok_or(NO_PEER)?.review_hub_held(session, message_id)?;
         Ok(Box::new(WireHeldReview {
             summary: review.summary.project(),
             text: review.text,
@@ -835,7 +831,10 @@ impl MailClient {
 
 #[cfg(test)]
 mod tests {
+    use caudra_providers::PeerAudience;
+    use caudra_storage::chains::ChainStamp;
     use caudra_storage::id::{AgentId, SessionId};
+    use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
@@ -844,11 +843,58 @@ mod tests {
         SettlementOutcome, SettlementToken, decode, encode, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
-    use crate::peers::{STALE_REVIEW, STATUS_QUEUED, SendReceipt};
+    use crate::peers::{
+        Delivery, MessageKey, Route, STALE_REVIEW, STATUS_QUEUED, SendReceipt, Sender, WireMode,
+    };
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
+    const CAUSE_ID: &str = "pmsg_gentle-bright-falcon";
     const HOST: &str = "0123456789abcdef0123456789abcdef";
     const SETTLEMENT_NONCE: &str = "settlement-nonce";
+    const SENDER_NAME: &str = "reviewer";
+    const TEXT: &str = "The build failed";
+    const CHAIN_ID: &str = "chn_0123456789abcdef";
+    const HOP: u32 = 3;
+    const ISSUED_MS: u64 = 1_800_000_000_000;
+
+    /// A delivery that answers another, as the hub placed it in its chain.
+    fn chained() -> Delivery {
+        let route = Route {
+            host: HOST.into(),
+            session: SessionId::generate(),
+            generation: HOST.into(),
+        };
+        Delivery {
+            message_id: MESSAGE_ID.into(),
+            issued_ms: ISSUED_MS,
+            target: route.target(),
+            sender: Sender {
+                route: route.clone(),
+                name: SENDER_NAME.into(),
+                handle: None,
+                canonical_cwd: None,
+                mode: WireMode::Build,
+                permission_mode: PermissionMode::Ask,
+                external: false,
+                automation: None,
+                node: None,
+                ingress_token: None,
+                external_hold: false,
+            },
+            text: TEXT.into(),
+            reply_to: None,
+            reply_sender: None,
+            audience: PeerAudience::Direct,
+            cause: Some(MessageKey {
+                sender_route: route.target(),
+                message_id: CAUSE_ID.into(),
+            }),
+            chain: Some(ChainStamp {
+                chain_id: CHAIN_ID.into(),
+                hop: HOP,
+            }),
+        }
+    }
 
     fn sent() -> MailFrame {
         MailFrame::Sent {
@@ -887,6 +933,20 @@ mod tests {
             serde_json::to_value(read.unwrap()).unwrap(),
             serde_json::to_value(frame).unwrap()
         );
+    }
+
+    #[test_case(|delivery| MailFrame::Send { id: 8, target: HOST.into(), delivery }; "send")]
+    #[test_case(|delivery| MailFrame::Deliver { id: 9, delivery, queued_until_ms: None, settlement: None }; "deliver")]
+    fn a_delivery_keeps_its_cause_and_chain_on_the_wire(frame: fn(Box<Delivery>) -> MailFrame) {
+        let sent = chained();
+        let bytes = encode(&frame(Box::new(sent.clone()))).unwrap();
+        let read = smol::block_on(read_frame(&mut Cursor::new(bytes)))
+            .unwrap()
+            .unwrap();
+        let (MailFrame::Send { delivery, .. } | MailFrame::Deliver { delivery, .. }) = read else {
+            panic!("expected a delivery, got {read:?}");
+        };
+        assert_eq!((delivery.cause, delivery.chain), (sent.cause, sent.chain));
     }
 
     #[test]

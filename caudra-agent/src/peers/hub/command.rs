@@ -21,7 +21,7 @@ use super::super::{
     SendReceipt, Sender, WireMode, audience_members, check_publication, check_text, handle_address,
     lock, message_name, parse_handle_address, recipient_room, token, wall_ms,
 };
-use super::{MailRouter, MailStore, RouterState};
+use super::{MailRouter, MailStore, RouterState, root};
 
 pub const NO_HUB_HISTORY: &str =
     "This hub keeps no message history, so it takes no mail from outside a session";
@@ -109,7 +109,8 @@ impl<S: MailStore> MailRouter<S> {
             (delivery.sender.route.target(), delivery.message_id.clone());
         let admission = {
             let now = (router.options.clock)();
-            lock(&router.state).route(&target, delivery, now)
+            let stamp = root(&delivery);
+            lock(&router.state).route(&target, delivery, stamp, now)
         };
         let sent = Arc::clone(router).settle(admission).await;
         history.history.receipt(
@@ -189,10 +190,11 @@ impl<S: MailStore> MailRouter<S> {
             .map_err(|error| format!("{NOT_RECORDED}: {error}"))?;
         let admissions: Vec<_> = {
             let now = (router.options.clock)();
+            let stamp = root(&template);
             let mut state = lock(&router.state);
             selected
                 .iter()
-                .map(|peer| state.route(&peer.target, template.clone(), now))
+                .map(|peer| state.route(&peer.target, template.clone(), stamp.clone(), now))
                 .collect()
         };
         let sender_route = template.sender.route.target();
@@ -425,5 +427,7 @@ fn external_delivery(
         reply_to: None,
         reply_sender: None,
         audience,
+        cause: None,
+        chain: None,
     })
 }

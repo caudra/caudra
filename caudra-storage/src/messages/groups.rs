@@ -45,7 +45,7 @@ const ATTEMPT_RETRIED: &str = "retried";
 const ATTEMPT_FAILED: &str = "failed";
 const ATTEMPT_PAUSED: &str = "paused";
 const ATTEMPT_EXPIRED: &str = "expired";
-const FIRST_WORK_COLUMN: usize = 18;
+const FIRST_WORK_COLUMN: usize = 20;
 const WORK_COLUMNS: &str = "w.id, w.name, g.name, w.state, w.attempts, g.max_attempts, \
     w.available_ms, w.owner_session, w.owner_name, w.owner_handle, w.lease_until_ms, w.reason, \
     w.result, w.created_ms, w.updated_ms, w.changed";
@@ -1537,6 +1537,8 @@ mod tests {
                 automation: None,
                 node: None,
                 token: None,
+                node_label: None,
+                hold: false,
             },
             text: TEXT.into(),
             reply_to: None,

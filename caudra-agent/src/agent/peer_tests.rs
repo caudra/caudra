@@ -13,7 +13,7 @@ mod peer_tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, CacheKey, HistoryItem, HistoryItemKind, Message, Model, ModelInfo,
-        PeerAudience, PeerMessageOrigin, ProviderEvent, RequestOptions, StopReason, StreamResponse,
+        PeerAudience, PeerMessageOrigin, PeerThread, ProviderEvent, RequestOptions, StopReason, StreamResponse,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, TitleSource};
@@ -83,6 +83,8 @@ mod peer_tests {
         target: String,
         reply_target: String,
         reply_to: String,
+        /// Where the sender's messages sit: one past the message it took in.
+        thread: Box<PeerThread>,
     }
 
     impl PeerFixture {
@@ -135,6 +137,15 @@ mod peer_tests {
                 .message_id
                 .clone();
             assert_eq!(reply_to, earlier.message_id);
+            let earlier_thread = claim.messages()[0]
+                .peer_event
+                .as_ref()
+                .and_then(|origin| origin.thread.clone())
+                .unwrap();
+            let thread = Box::new(PeerThread {
+                hop: earlier_thread.hop + 1,
+                ..*earlier_thread
+            });
             claim.commit();
             Self {
                 directory,
@@ -143,6 +154,7 @@ mod peer_tests {
                 target,
                 reply_target,
                 reply_to,
+                thread,
             }
         }
 
@@ -179,6 +191,7 @@ mod peer_tests {
                 assignment: None,
                 sender_machine: None,
                 delivery: None,
+                thread: Some(self.thread.clone()),
             }
         }
 

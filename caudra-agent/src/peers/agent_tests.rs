@@ -119,6 +119,8 @@ impl Receiver {
                 ingress_token: None,
                 external_hold: false,
             },
+            cause: None,
+            chain: None,
         }
     }
 

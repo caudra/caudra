@@ -298,6 +298,7 @@ pub(crate) mod test_support {
             assignment: None,
             sender_machine: None,
             delivery: None,
+            thread: None,
         }
     }
 

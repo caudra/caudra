@@ -1061,6 +1061,8 @@ mod tests {
                         automation: None,
                         node: None,
                         token: None,
+                        node_label: None,
+                        hold: false,
                     },
                     text: text.into(),
                     reply_to: None,

@@ -266,6 +266,7 @@ mod tests {
             assignment: None,
             sender_machine: None,
             delivery: None,
+            thread: None,
         }
     }
 
