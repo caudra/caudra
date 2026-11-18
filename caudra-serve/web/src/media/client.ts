@@ -191,3 +191,12 @@ export function downloadBlob(blob: Blob, name: string) {
   anchor.click()
   setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
+
+/** Saves what `url` serves under the name its reply gives, without reading
+ * it into the page. */
+export function downloadUrl(url: string) {
+  const anchor = document.createElement("a")
+  anchor.href = url
+  anchor.download = ""
+  anchor.click()
+}

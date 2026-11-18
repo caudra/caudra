@@ -11,6 +11,7 @@ use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
+use http::header::InvalidHeaderValue;
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
@@ -60,6 +61,10 @@ pub(crate) const ONLY_OWN_RESOURCES: &str =
     "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 pub(crate) const NO_SNIFF: &str = "nosniff";
 pub(crate) const NO_REFERRER: &str = "no-referrer";
+const FALLBACK_NAME: &str = "download";
+/// The marks a parameter value holds unencoded beside letters and digits
+/// (RFC 8187).
+const ATTRIBUTE_MARKS: &[u8] = b"!#$&+-.^_`|~";
 const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
 pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this server\n";
@@ -396,6 +401,34 @@ async fn login_code(
     }
 }
 
+/// A `Content-Disposition` that saves a reply as `name` (RFC 6266): its
+/// printable ASCII for old clients, and the whole name in UTF-8.
+pub(crate) fn attachment(name: &str) -> Result<HeaderValue, InvalidHeaderValue> {
+    let ascii: String = name
+        .chars()
+        .filter(|character| character.is_ascii_graphic() && !matches!(character, '"' | '\\'))
+        .collect();
+    let ascii = if ascii.is_empty() {
+        FALLBACK_NAME
+    } else {
+        &ascii
+    };
+    let encoded: String = name
+        .bytes()
+        .map(
+            |byte| match byte.is_ascii_alphanumeric() || ATTRIBUTE_MARKS.contains(&byte) {
+                true => char::from(byte).to_string(),
+                false => format!("%{byte:02X}"),
+            },
+        )
+        .collect();
+    let utf8 = match encoded.is_empty() {
+        true => String::new(),
+        false => format!("; filename*=UTF-8''{encoded}"),
+    };
+    HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"{utf8}"))
+}
+
 async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
     tracing::info!(source = "api", "stop requested");
     state.stop.cancel();
@@ -694,5 +727,12 @@ mod tests {
         assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], ONLY_OWN_RESOURCES);
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
         assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+    }
+
+    #[test_case("plain.txt", "attachment; filename=\"plain.txt\"; filename*=UTF-8''plain.txt" ; "ascii")]
+    #[test_case("naïve \"draft\".zip", "attachment; filename=\"navedraft.zip\"; filename*=UTF-8''na%C3%AFve%20%22draft%22.zip" ; "utf8_spaces_and_quotes")]
+    #[test_case("", "attachment; filename=\"download\"" ; "unnamed")]
+    fn attachments_name_the_file_for_every_client(name: &str, expected: &str) {
+        assert_eq!(attachment(name).unwrap(), expected);
     }
 }

@@ -1755,6 +1755,7 @@ dependencies = [
  "workcell-code-intel",
  "workspace-hack",
  "x509-parser",
+ "zip",
 ]
 
 [[package]]

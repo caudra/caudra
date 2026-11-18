@@ -2,6 +2,7 @@ mod board;
 mod caudra;
 mod conflict;
 mod diffs;
+mod download;
 mod files;
 mod git;
 pub(crate) mod intel;
@@ -46,11 +47,13 @@ pub(crate) use streams::PROTOCOL;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
+pub(crate) const DOWNLOAD_PATH: &str = "/worktrees/{id}/download";
 pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
+const DOWNLOAD_TICKET_PATH: &str = "/worktrees/{id}/download-ticket";
 const ID_SEGMENT: &str = "{id}";
 const PATH_FIELD: &str = "path";
 const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
@@ -361,6 +364,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/{stream}/ticket", post(streams::ticket))
         .route(PLAY_TICKET_PATH, post(files::play_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))
+        .route(DOWNLOAD_TICKET_PATH, post(download::ticket))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -373,6 +377,7 @@ pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
         )
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
+        .route(DOWNLOAD_PATH, get(download::download))
 }
 
 /// Where `route` of the node under `prefix` serves the file at `path`, which

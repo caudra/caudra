@@ -1,0 +1,14 @@
+[
+  {
+    "url": "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=recordings%2Frun+1.mp4&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "expiresAt": "2027-01-15T08:00:00Z"
+  },
+  {
+    "url": "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=build%2Fout+%26+logs&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "expiresAt": "2027-01-15T08:00:00Z"
+  },
+  {
+    "url": "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/download?path=&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "expiresAt": "2027-01-15T08:00:00Z"
+  }
+]

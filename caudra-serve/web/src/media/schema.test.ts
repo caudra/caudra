@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
 import fixture from "../chat/fixtures/structured/HtmlRender.json"
+import downloadTickets from "./download-ticket.json"
 import frameTicket from "./frame-ticket.json"
 import playTickets from "./play-ticket.json"
 import svgFrameTickets from "./svg-frame-ticket.json"
 import { nodeIdSchema } from "@/lib/node"
-import { documentSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
+import { documentSchema, downloadTicketSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
 
 const LINKED = nodeIdSchema.parse("Ab0_-".repeat(8) + "xyz")
 /** Ids no node has: too short, too long, a character outside base64url, and
@@ -56,10 +57,18 @@ test.each(svgFrameTickets)("parses the Rust SVG frame ticket fixture $url", (tic
   expect(svgFrameTicketSchema.safeParse({ url: ticket.url.replace("/svg-frame?", "/play?") }).success).toBe(false)
 })
 
+test.each(downloadTickets)("parses the Rust download ticket fixture $url", (ticket) => {
+  expect(downloadTicketSchema.parse(ticket)).toEqual(ticket)
+  expect(playTicketSchema.safeParse(ticket).success).toBe(false)
+  expect(downloadTicketSchema.safeParse({ ...ticket, url: `${ticket.url}&other=1` }).success).toBe(false)
+  expect(downloadTicketSchema.safeParse({ ...ticket, url: ticket.url.replace("/download?", "/play?") }).success).toBe(false)
+})
+
 test.each([
   ["frame", frameTicketSchema, [frameTicket]],
   ["playback", playTicketSchema, playTickets],
   ["SVG frame", svgFrameTicketSchema, svgFrameTickets],
+  ["download", downloadTicketSchema, downloadTickets],
 ] as const)("a %s ticket of a linked node parses, and one of a malformed node id does not", (_, schema, tickets) => {
   for (const ticket of tickets) {
     expect(schema.safeParse({ ...ticket, url: onNode(ticket.url, LINKED) }).success).toBe(true)
