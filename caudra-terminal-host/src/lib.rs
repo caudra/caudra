@@ -1,5 +1,6 @@
 //! The terminal around Caudra: which host it runs in, the status its pane
-//! shows, the alerts it raises, and the worktrees and panes a host manages.
+//! shows and the todo list beside it, the alerts it raises, and the
+//! worktrees and panes a host manages.
 //!
 //! A host is one adapter module plus one entry in [`detect_from`].
 
@@ -18,6 +19,7 @@ pub mod routing;
 pub mod skill;
 pub mod status;
 pub mod terminal_detect;
+pub mod todos;
 pub mod workspaces;
 
 use std::env;

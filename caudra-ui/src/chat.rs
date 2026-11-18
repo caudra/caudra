@@ -1192,6 +1192,11 @@ impl Chat {
             .map_or(&self.todos, |(_, items)| items)
     }
 
+    /// The list the last finished call stored, never one still streaming.
+    pub(crate) fn committed_todos(&self) -> &[TodoItem] {
+        &self.todos
+    }
+
     /// Whether `event` can change what [`Self::todos`] returns.
     pub(crate) fn touches_todos(event: &AgentEvent) -> bool {
         matches!(
@@ -2117,7 +2122,7 @@ fn build_tool_results_map(items: &[HistoryItem]) -> HashMap<&str, ToolResultRef<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use caudra_agent::decisions::{NoteAnchor, NoteOutcome};
     use caudra_agent::peers::{
@@ -2165,7 +2170,7 @@ mod tests {
         }))
     }
 
-    fn tool_done(id: &str, tool: &str, output: ToolOutput) -> AgentEvent {
+    pub(crate) fn tool_done(id: &str, tool: &str, output: ToolOutput) -> AgentEvent {
         tool_done_with_written_path(id, tool, output, None)
     }
 
@@ -2300,7 +2305,7 @@ mod tests {
         )
     }
 
-    fn subagent_chat() -> Chat {
+    pub(crate) fn subagent_chat() -> Chat {
         Chat::subagent(
             TASK_ID,
             SUBAGENT_NAME.into(),

@@ -178,18 +178,18 @@ internal object LiveCards {
       .addAction(0, UNPIN, dismissIntent(context, ACTION_UNPIN, UNPIN_REQUEST, instance, snapshot))
       .setTimeoutAfter(timeoutMillis(snapshot, now))
     if (usesProgressStyle(Build.VERSION.SDK_INT)) builder.setShortCriticalText(text.chip).setStyle(progressStyle(context, snapshot.todos))
-    else builder.setStyle(NotificationCompat.BigTextStyle().bigText(text.text ?: text.subText)).setProgress(snapshot.todos?.total ?: 0, snapshot.todos?.done ?: 0, snapshot.todos == null)
+    else builder.setStyle(NotificationCompat.BigTextStyle().bigText(text.text)).setProgress(snapshot.todos?.total ?: 0, snapshot.todos?.done ?: 0, snapshot.todos == null)
     runCatching { manager.notify(tag, NOTIFICATION_ID, builder.build()) }.onFailure { Log.e(TAG, "could not post the live card", it) }
   }
 
   private fun progressStyle(context: Context, todos: LiveTodos?): NotificationCompat.ProgressStyle {
     val style = NotificationCompat.ProgressStyle()
       .setProgressTrackerIcon(IconCompat.createWithResource(context, android.R.drawable.sym_action_chat))
-    val parts = todos?.let(::segments).orEmpty()
-    if (todos == null || parts.isEmpty()) return style.setProgressIndeterminate(true)
+    val spec = todos?.let(::progressSpec)?.takeIf { it.segments.isNotEmpty() } ?: return style.setProgressIndeterminate(true)
     return style
-      .setProgressSegments(parts.map { NotificationCompat.ProgressStyle.Segment(it.length).setColor(SEGMENT_COLORS.getValue(it.status)) })
-      .setProgress(todos.done)
+      .setProgressSegments(spec.segments.map { NotificationCompat.ProgressStyle.Segment(it.length).setColor(SEGMENT_COLORS.getValue(it.status)) })
+      .setProgressPoints(spec.points.map { NotificationCompat.ProgressStyle.Point(it) })
+      .setProgress(spec.progress)
   }
 
   /** One pending intent per follow generation, so a newer card's update never rewrites what an older card sends. */

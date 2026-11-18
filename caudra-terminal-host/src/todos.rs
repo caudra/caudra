@@ -1,6 +1,7 @@
 //! What a session's todo list tells beside its state: the items around the
 //! one the agent is on, and how far along the whole list is. The server's own
-//! sessions, its links and its event stream all tell it in this one shape.
+//! sessions, the terminals, the links and the event stream all tell it in
+//! this one shape.
 
 use serde::{Deserialize, Serialize};
 

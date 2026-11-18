@@ -9,7 +9,12 @@ import org.json.JSONObject
 internal const val LIVE_VERSION = 1
 internal const val LIVE_KIND = "live"
 internal const val RECORD_PREFIX = "live.record:"
-private const val MAX_ITEM_SEGMENTS = 12
+/** Android 16 draws at most this many segments and merges any more into one. */
+private const val MAX_STEP_SEGMENTS = 10
+/** Android 16 draws at most this many points. */
+private const val MAX_STEP_POINTS = 4
+/** Each step's segment length, even so the tracker can sit mid-step. */
+private const val STEP_LENGTH = 2
 private const val PROGRESS_STYLE_API = 36
 private const val MILLIS_PER_SECOND = 1000L
 /** Leeway for the wall clock against the elapsed-time alarm that times the card out. */
@@ -17,8 +22,7 @@ private const val TIMEOUT_SLACK_MS = 1000L
 private const val KEY_SEPARATOR = ":"
 private const val ENCODING = "UTF-8"
 private const val COUNT_SEPARATOR = " · "
-private const val NOW = "Now: "
-private const val NEXT = "Next: "
+private const val STEP_SEPARATOR = ": "
 private const val REVIEW_CHIP = "Review"
 private const val ACTIVE_CHIP = "Active"
 private const val UNTITLED = "Session"
@@ -33,7 +37,6 @@ private val BLOCKED: Map<String, String> = mapOf(
 
 internal enum class LiveState(val wire: String) { WORKING("working"), BLOCKED("blocked"), ENDED("ended") }
 
-/** In the order the card's progress bar lays them out: what is done fills it from the start. */
 internal enum class TodoStatus(val wire: String) { COMPLETED("completed"), CANCELLED("cancelled"), IN_PROGRESS("in_progress"), PENDING("pending") }
 
 internal data class LiveTodo(val text: String, val status: TodoStatus)
@@ -157,7 +160,9 @@ internal fun parseLive(payload: JSONObject): LiveSnapshot? = runCatching {
   )
 }.getOrNull()
 
-private fun parseTodos(json: JSONObject): LiveTodos {
+/** Null for an empty list, which the card shows as no list. */
+private fun parseTodos(json: JSONObject): LiveTodos? {
+  if (json.getInt("total") <= 0) return null
   val items: JSONArray = json.getJSONArray("items")
   return LiveTodos(
     items = (0 until items.length()).map { index ->
@@ -188,8 +193,8 @@ internal fun parseRecordKey(key: String): Triple<String, String, String>? {
 /** What the card says. The public version shows on a locked screen and never names the session or a todo. */
 internal data class CardText(
   val title: String,
-  val text: String?,
-  val subText: String,
+  val text: String,
+  val subText: String?,
   val chip: String,
   val publicTitle: String,
   val publicText: String?,
@@ -205,9 +210,9 @@ internal fun cardText(snapshot: LiveSnapshot, countsOnly: Boolean): CardText {
     plural(snapshot.shells, "shell").takeIf { snapshot.shells > 0 },
   )
   val todos = snapshot.todos
-  val progress = todos?.let { "${it.done} of ${it.total} done" }
+  val step = todos?.let(::stepLabel)
   val focused = todos?.focused?.takeUnless { countsOnly }
-  val text = focused?.let { (if (it.status == TodoStatus.IN_PROGRESS) NOW else NEXT) + it.text } ?: progress
+  val text = step?.let { label -> focused?.let { label + STEP_SEPARATOR + it.text } ?: label } ?: state
   val chip = when {
     snapshot.state == LiveState.BLOCKED -> REVIEW_CHIP
     todos != null -> "${todos.done}/${todos.total}"
@@ -216,30 +221,48 @@ internal fun cardText(snapshot: LiveSnapshot, countsOnly: Boolean): CardText {
   return CardText(
     title = snapshot.title.ifBlank { UNTITLED },
     text = text,
-    subText = (listOf(state) + counts).joinToString(COUNT_SEPARATOR),
+    subText = (listOfNotNull(state.takeIf { todos != null }) + counts).joinToString(COUNT_SEPARATOR).ifEmpty { null },
     chip = chip,
     publicTitle = state,
-    publicText = progress,
+    publicText = step,
   )
 }
+
+/** "Step N of M" for the step in hand, or how many are done once none is left. */
+private fun stepLabel(todos: LiveTodos): String =
+  todos.focus?.let { "Step ${it + 1} of ${todos.total}" } ?: "${todos.done} of ${todos.total} done"
 
 private fun plural(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"
 
 internal data class SegmentSpec(val status: TodoStatus, val length: Int)
 
+/** The progress bar: its segments in order, the points between them, and where the tracker stands. */
+internal data class ProgressSpec(val segments: List<SegmentSpec>, val points: List<Int>, val progress: Int)
+
 /**
- * The progress bar's segments: one per todo while the whole list fits, else one per status
- * with lengths summing to the total. Completed items come first, since progress fills from the start.
+ * The progress bar as steps, the way navigation shows a route: one segment per todo in list order while the whole
+ * list fits, a point at each step boundary while those fit too, and the tracker halfway along the step in hand. A
+ * longer list gets one segment per status, finished work first, with the tracker where it ends.
  */
-internal fun segments(todos: LiveTodos): List<SegmentSpec> {
-  if (todos.total <= MAX_ITEM_SEGMENTS && todos.first == 0 && todos.items.size == todos.total) {
-    return todos.items.map { it.status }.sorted().map { SegmentSpec(it, 1) }
+internal fun progressSpec(todos: LiveTodos): ProgressSpec {
+  if (todos.total <= MAX_STEP_SEGMENTS && todos.first == 0 && todos.items.size == todos.total) {
+    val boundaries = todos.total - 1
+    return ProgressSpec(
+      segments = todos.items.map { SegmentSpec(it.status, STEP_LENGTH) },
+      points = if (boundaries <= MAX_STEP_POINTS) (1..boundaries).map { it * STEP_LENGTH } else emptyList(),
+      progress = todos.focus?.let { it * STEP_LENGTH + STEP_LENGTH / 2 } ?: (todos.total * STEP_LENGTH),
+    )
   }
-  return listOf(
-    SegmentSpec(TodoStatus.COMPLETED, todos.done),
-    SegmentSpec(TodoStatus.CANCELLED, todos.cancelled),
-    SegmentSpec(TodoStatus.PENDING, todos.total - todos.done - todos.cancelled),
-  ).filter { it.length > 0 }
+  val finished = todos.done + todos.cancelled
+  return ProgressSpec(
+    segments = listOf(
+      SegmentSpec(TodoStatus.COMPLETED, todos.done),
+      SegmentSpec(TodoStatus.CANCELLED, todos.cancelled),
+      SegmentSpec(TodoStatus.PENDING, todos.total - finished),
+    ).filter { it.length > 0 },
+    points = emptyList(),
+    progress = finished,
+  )
 }
 
 /** Android 16 draws segmented progress and the status chip; older versions get a plain bar. */

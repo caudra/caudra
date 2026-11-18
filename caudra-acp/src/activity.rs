@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::types::{TodoItem, TodoStatus};
-use caudra_link::todos::{TodoState, TodoSummary};
+use caudra_link::todos::TodoSummary;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 
 /// What one session is doing, as it changes.
@@ -144,19 +143,6 @@ pub(crate) fn session_state(
         None if plan_waits => PaneState::Blocked(Some(BlockKind::Plan)),
         None => PaneState::Idle,
     }
-}
-
-/// What a status tells of the whole todo list `todos`.
-pub(crate) fn todo_summary(todos: &[TodoItem]) -> TodoSummary {
-    TodoSummary::of(todos, |todo| {
-        let state = match todo.status {
-            TodoStatus::Pending => TodoState::Pending,
-            TodoStatus::InProgress => TodoState::InProgress,
-            TodoStatus::Completed => TodoState::Completed,
-            TodoStatus::Cancelled => TodoState::Cancelled,
-        };
-        (&todo.content, state)
-    })
 }
 
 fn wall_ms() -> u64 {

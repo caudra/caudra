@@ -27,6 +27,7 @@ pub use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_terminal_host::todos::{TodoState, TodoSummary};
 use caudra_workflow::{
     AgentRosterEntry, LogLine, PhaseRecord, RosterState, RunSnapshot, RunStatus, RunUsage,
 };
@@ -282,6 +283,19 @@ impl TodoStatus {
             Self::Cancelled => "[x]",
         }
     }
+}
+
+/// What a status tells of the whole todo list `todos`.
+pub fn todo_summary(todos: &[TodoItem]) -> TodoSummary {
+    TodoSummary::of(todos, |todo| {
+        let state = match todo.status {
+            TodoStatus::Pending => TodoState::Pending,
+            TodoStatus::InProgress => TodoState::InProgress,
+            TodoStatus::Completed => TodoState::Completed,
+            TodoStatus::Cancelled => TodoState::Cancelled,
+        };
+        (&todo.content, state)
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, strum::Display)]

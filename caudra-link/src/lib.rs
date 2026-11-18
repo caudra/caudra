@@ -9,10 +9,10 @@ mod link;
 mod secure;
 #[cfg(debug_assertions)]
 pub mod testing;
-pub mod todos;
 pub mod transport;
 pub mod trust;
 
+pub use caudra_terminal_host::todos;
 pub use channel::Channel;
 pub use error::{CloseCode, LinkError, Result};
 pub use handshake::{

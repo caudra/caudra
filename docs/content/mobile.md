@@ -93,7 +93,7 @@ A device gets at most 6 alerts a minute, and the server drops the rest. When the
 
 ### Live progress on Android
 
-With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app. It shows the session state, running subagent and shell counts, and the current todo and progress when available. A session held by a terminal shows only its state. Tap **Follow** in another session's header to show its card. **Unpin** in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
+With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app. It shows the session state, running subagent and shell counts, and the todo list as steps when the agent keeps one, such as **Step 2 of 5** with that step's text. On Android 16, a list of up to 10 todos gets one bar segment per step. Sessions open in a terminal show the same progress. Tap **Follow** in another session's header to show its card. **Unpin** in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
 
 In **Settings**, under **Live progress**, turn off **Show progress of messages sent from this phone** to follow only the sessions you choose. **Counts only** hides todo text on the card. On Android 16, Android can promote the card to a Live Update with a status bar chip. If promotion is blocked, tap **Open live update settings** to allow it. Earlier versions show an ongoing notification.
 

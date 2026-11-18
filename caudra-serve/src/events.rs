@@ -112,7 +112,8 @@ pub struct Activity {
     /// [`MAX_LISTED_SHELLS`](caudra_agent::peers::MAX_LISTED_SHELLS).
     pub running_shells: Vec<PaneShell>,
     /// The list the main agent last committed. `None` where it never wrote
-    /// one, and where the holder does not say, as a terminal.
+    /// one, and where the holder does not say, as a terminal too old to
+    /// tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todos: Option<TodoSummary>,
 }
@@ -191,7 +192,7 @@ struct Feed {
     changed: Changes,
     terminals: Arc<dyn TerminalSessions>,
     followed_terminals: watch::Sender<HashSet<SessionId>>,
-    terminal_states: Mutex<HashMap<SessionId, PaneState>>,
+    terminal_activities: Mutex<HashMap<SessionId, Activity>>,
 }
 
 /// Wakes the event streams, the push notifier and the live notifier each on
@@ -246,7 +247,7 @@ impl StatusFeed {
             changed: Changes::default(),
             terminals,
             followed_terminals: watch::Sender::default(),
-            terminal_states: Mutex::default(),
+            terminal_activities: Mutex::default(),
         }))
     }
 
@@ -306,32 +307,34 @@ impl StatusFeed {
         });
     }
 
-    pub(crate) fn terminal_state(&self, session: SessionId) -> Option<PaneState> {
+    /// What `session`, which a followed terminal holds, did at the last poll.
+    pub(crate) fn terminal_activity(&self, session: SessionId) -> Option<Activity> {
         self.0
-            .terminal_states
+            .terminal_activities
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&session)
-            .copied()
+            .cloned()
     }
 
     fn terminal_poll(&self, listed: &[ListedSession]) {
         let wanted = self.0.followed_terminals.borrow();
-        let mut states = self
+        let mut activities = self
             .0
-            .terminal_states
+            .terminal_activities
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let now: HashMap<_, _> = listed
             .iter()
             .filter(|entry| wanted.contains(&entry.id))
-            .filter_map(|entry| Some((entry.id, entry.activity.as_ref()?.state)))
+            .filter_map(|entry| Some((entry.id, entry.activity.clone()?)))
             .collect();
-        if *states != now {
-            for (&session, &state) in &now {
-                self.transition(session, states.get(&session).copied(), state, 0);
+        if *activities != now {
+            for (&session, activity) in &now {
+                let before = activities.get(&session).map(|before| before.state);
+                self.transition(session, before, activity.state, 0);
             }
-            *states = now;
+            *activities = now;
             self.0.changed.live.notify_one();
             self.0.changed.alerts.notify_one();
         }

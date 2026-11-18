@@ -1380,6 +1380,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "caudra-storage",
+ "caudra-terminal-host",
  "futures",
  "rcgen",
  "ring",

@@ -30,12 +30,14 @@ use caudra_storage::messages::{
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
 use caudra_storage::{derived_phrase, random_task_id};
 use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
+use caudra_terminal_host::todos::TodoSummary;
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::AgentMode;
+use crate::types::{TodoItem, todo_summary};
 pub use history::history_retention;
 use history::{HistoryWriter, MessageHistory};
 pub use observe::{
@@ -254,6 +256,10 @@ pub struct PeerStatus {
     /// Builds before the list never send it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_shells: Vec<PaneShell>,
+    /// The todo list the main agent last committed. `None` where it wrote
+    /// none, and from builds before the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos: Option<TodoSummary>,
 }
 
 impl PeerStatus {
@@ -273,15 +279,30 @@ impl PeerStatus {
             more,
             shells: running_shells.len(),
             running_shells: listed_shells(running_shells),
+            todos: None,
         }
     }
 
-    /// Lists none of the subagents or shells, only how many run.
+    /// Tells the main agent's committed list `todos`, none where it is empty.
+    #[must_use]
+    pub fn with_todos(self, todos: &[TodoItem]) -> Self {
+        Self {
+            todos: (!todos.is_empty()).then(|| todo_summary(todos)),
+            ..self
+        }
+    }
+
+    /// Lists none of the subagents, shells or todo items, only how many there
+    /// are.
     #[cfg(unix)]
     fn without_subagents(&mut self) {
         self.more += self.subagents.len();
         self.subagents.clear();
         self.running_shells.clear();
+        if let Some(todos) = &mut self.todos {
+            todos.items.clear();
+            todos.focus = None;
+        }
     }
 }
 
@@ -4118,8 +4139,10 @@ mod tests {
         valid_handle, valid_name, wall_ms,
     };
     use crate::AgentMode;
+    use crate::types::{TodoItem, TodoPriority, TodoStatus};
 
     const TEXT: &str = "/compact !not-a-command @not-an-attachment";
+    const TODO_TEXT: &str = "Write the parser";
     const OTHER_TEXT: &str = "A separate request with its own text";
     const REPLY_TEXT: &str = "A reply to the original request";
     const QUEUED: &str = "queued";
@@ -5768,6 +5791,17 @@ mod tests {
         )
     }
 
+    fn todo_items(states: &[TodoStatus]) -> Vec<TodoItem> {
+        states
+            .iter()
+            .map(|&status| TodoItem {
+                content: TODO_TEXT.into(),
+                status,
+                priority: TodoPriority::default(),
+            })
+            .collect()
+    }
+
     fn running_shells(count: usize) -> Vec<PaneShell> {
         (0..count)
             .map(|index| PaneShell {
@@ -5944,7 +5978,8 @@ mod tests {
                     presence.report(
                         SHOWN_TITLE,
                         directory.path(),
-                        PeerStatus::new(PaneState::Working, subagents.clone(), Vec::new()),
+                        PeerStatus::new(PaneState::Working, subagents.clone(), Vec::new())
+                            .with_todos(&todo_items(&[TodoStatus::InProgress])),
                     );
                     presence
                 })
@@ -5955,7 +5990,12 @@ mod tests {
             assert_eq!(sessions.len(), presences.len());
             assert!(sessions.iter().all(|listed| {
                 listed.status.as_ref().is_some_and(|status| {
-                    status.subagents.is_empty() && status.more == super::MAX_LISTED_SUBAGENTS
+                    status.subagents.is_empty()
+                        && status.more == super::MAX_LISTED_SUBAGENTS
+                        && status
+                            .todos
+                            .as_ref()
+                            .is_some_and(|todos| todos.items.is_empty() && todos.total == 1)
                 })
             }));
         });
@@ -6035,6 +6075,20 @@ mod tests {
         assert_eq!(serde_json::from_value::<PeerStatus>(written).unwrap(), idle);
     }
 
+    #[test_case(&[] ; "no_list_as_from_an_older_terminal")]
+    #[test_case(&[TodoStatus::Completed, TodoStatus::InProgress] ; "a_list")]
+    fn a_status_reads_back_with_its_todo_list(states: &[TodoStatus]) {
+        let status = working().with_todos(&todo_items(states));
+
+        let written = serde_json::to_value(&status).unwrap();
+
+        assert_eq!(written.get("todos").is_some(), !states.is_empty());
+        assert_eq!(
+            serde_json::from_value::<PeerStatus>(written).unwrap(),
+            status
+        );
+    }
+
     #[test]
     fn a_status_counts_the_subagents_it_does_not_list() {
         let running = super::MAX_LISTED_SUBAGENTS + SUBAGENTS_NOT_LISTED;
@@ -6066,6 +6120,7 @@ mod tests {
     #[test_case(SHOWN_TITLE, Some(MOVED_DIRECTORY), working(); "a_move")]
     #[test_case(SHOWN_TITLE, None, PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()); "a_new_state")]
     #[test_case(SHOWN_TITLE, None, PeerStatus::new(PaneState::Working, Vec::new(), running_shells(2)); "running_shells")]
+    #[test_case(SHOWN_TITLE, None, working().with_todos(&todo_items(&[TodoStatus::InProgress])); "a_todo_list")]
     fn a_presence_lists_each_change(name: &str, moved_to: Option<&str>, status: PeerStatus) {
         smol::block_on(async {
             let directory = directory();

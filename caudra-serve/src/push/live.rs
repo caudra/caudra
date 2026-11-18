@@ -148,19 +148,12 @@ impl Live {
 
     fn observe(&self, linked: &[SessionStatus], node: &str, session: SessionId) -> Observed {
         if node == SELF_NODE {
-            if let Some(activity) = self.feed.activity(session) {
-                return Observed::Seen(Snapshot::of_activity(&activity));
-            }
             return self
                 .feed
-                .terminal_state(session)
-                .map_or(Observed::Closed, |state| {
-                    Observed::Seen(Snapshot {
-                        state,
-                        todos: None,
-                        subagents: 0,
-                        shells: 0,
-                    })
+                .activity(session)
+                .or_else(|| self.feed.terminal_activity(session))
+                .map_or(Observed::Closed, |activity| {
+                    Observed::Seen(Snapshot::of_activity(&activity))
                 });
         }
         linked

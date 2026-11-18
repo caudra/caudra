@@ -26,6 +26,7 @@ use caudra_serve::{
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
+use caudra_terminal_host::todos::TodoSummary;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use crossterm::QueueableCommand;
@@ -348,6 +349,7 @@ pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<Lis
                         StatusActivity::new(status.state, status.subagents, status.running_shells);
                     activity.more = activity.more.saturating_add(status.more);
                     activity.shells = status.shells;
+                    activity.todos = status.todos.map(TodoSummary::bounded);
                     activity
                 }),
             })
@@ -709,9 +711,13 @@ mod tests {
     use std::thread;
 
     use caudra_acp::{AcpAccounts, AcpRuntime, AcpRuntimeResolver};
+    use caudra_agent::peers::PeerStatus;
+    use caudra_config::InboundPolicy;
     use caudra_providers::Timeouts;
     use caudra_providers::model::Model;
     use caudra_storage::try_instance_lock;
+    use caudra_terminal_host::status::PaneState;
+    use caudra_terminal_host::todos::{MAX_LIVE_TODOS, TodoState};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -743,6 +749,50 @@ mod tests {
     const WAITED_PAST: &str = "a removal must stop waiting on closes once its wait runs out";
     const CLOSE_IN_TIME_REFUSED: &str =
         "a close that ends before the wait runs out must count as closed";
+    const TODO_TEXT: &str = "Write the parser";
+
+    fn todo_list(len: usize) -> TodoSummary {
+        TodoSummary::of(&vec![TodoState::Pending; len], |state| (TODO_TEXT, *state))
+    }
+
+    /// The todo list the status stream lists for a terminal session that sent `todos`.
+    fn listed_todos(todos: Option<TodoSummary>) -> Option<TodoSummary> {
+        let peer = PeerInfo {
+            target: String::new(),
+            session_id: SessionId::generate(),
+            name: String::new(),
+            handle: None,
+            cwd: PathBuf::new(),
+            busy: true,
+            blocked: false,
+            inbound: InboundPolicy::Auto,
+            topics: Vec::new(),
+            broadcasts: false,
+            groups: Vec::new(),
+            status: Some(PeerStatus {
+                todos,
+                ..PeerStatus::new(PaneState::Working, Vec::new(), Vec::new())
+            }),
+            status_only: true,
+        };
+        listed_sessions(Ok(vec![peer])).pop()?.activity?.todos
+    }
+
+    #[test_case(None ; "no_list")]
+    #[test_case(Some(todo_list(2)) ; "a_list")]
+    fn a_terminal_session_lists_its_todos(todos: Option<TodoSummary>) {
+        assert_eq!(listed_todos(todos.clone()), todos);
+    }
+
+    #[test]
+    fn a_terminals_oversized_todo_list_is_bounded() {
+        let mut sent = todo_list(MAX_LIVE_TODOS);
+        sent.items.extend(sent.items.clone());
+
+        let listed = listed_todos(Some(sent)).map(|todos| todos.items.len());
+
+        assert_eq!(listed, Some(MAX_LIVE_TODOS));
+    }
 
     #[test_case("abc", 80, 1 ; "short_line")]
     #[test_case("abcdef", 3, 2 ; "line_that_wraps")]

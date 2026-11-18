@@ -25,6 +25,7 @@ use caudra_config::{Feature, InboundPolicy};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionLease};
+use caudra_terminal_host::status::{PaneShell, PaneState};
 #[cfg(test)]
 use flume::RecvTimeoutError;
 use flume::{Receiver, TryRecvError};
@@ -453,6 +454,14 @@ fn lists_status(app: &App) -> bool {
     }
 }
 
+/// What `app`'s session tells the other processes it does: `state`, its
+/// running subagents and `shells`, and the list its main agent committed,
+/// never a subagent's.
+fn peer_status(app: &App, state: PaneState, shells: Vec<PaneShell>) -> PeerStatus {
+    PeerStatus::new(state, app.running_subagents(), shells)
+        .with_todos(app.chats[0].committed_todos())
+}
+
 fn peer_blocked(app: &App) -> bool {
     app.automatic_wakes_suppressed
         || app.background_delivery.retry_pending(Instant::now())
@@ -708,11 +717,7 @@ impl SessionRuntime {
         let shells = self.app.session_tasks().map_or_else(Vec::new, |tasks| {
             tasks.shells_snapshot().running(tasks.snapshot().cards())
         });
-        let status = PeerStatus::new(
-            self.pane_status().state,
-            self.app.running_subagents(),
-            shells,
-        );
+        let status = peer_status(&self.app, self.pane_status().state, shells);
         if let Some(presence) = &mut self.presence {
             let session = &self.app.state.session;
             presence.report(&session.title, Path::new(&session.cwd), status);
@@ -2473,11 +2478,15 @@ mod tests {
         NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT,
         SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
         ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
-        poll_due, poll_load, subscription_request, subscriptions_summary,
+        peer_status, poll_due, poll_load, subscription_request, subscriptions_summary,
     };
+    use caudra_agent::types::{TodoItem, TodoPriority, TodoStatus, ToolOutput};
+    use caudra_terminal_host::status::PaneState;
+
     use crate::AppSession;
     use crate::app::App;
     use crate::app::tests::{remote_binding, test_app};
+    use crate::chat::tests::{subagent_chat, tool_done};
     use crate::components::peer_manager::{HISTORY_POLL, SubscriptionChange};
     use crate::components::{ExitRequest, Status};
 
@@ -2497,6 +2506,11 @@ mod tests {
     const PUBLISHER: &str = "nightly";
     const HOSTILE_REASON: &str = "Retry later\x1b[2J";
     const ESCAPE: char = '\x1b';
+    const TODO_TOOL: &str = "todo_write";
+    const MAIN_TODO_CALL: &str = "main-todos";
+    const SUBAGENT_TODO_CALL: &str = "subagent-todos";
+    const MAIN_TODO: &str = "Ship the parser";
+    const SUBAGENT_TODO: &str = "Read the grammar";
 
     type Answer = Result<(), String>;
 
@@ -2657,6 +2671,37 @@ mod tests {
         }
         app.sandbox_live.name = sandboxed.then(|| SandboxName::parse(SANDBOX).unwrap());
         assert_eq!(lists_status(&app), expected);
+    }
+
+    fn todo_list(content: &str) -> ToolOutput {
+        ToolOutput::TodoList(vec![TodoItem {
+            content: content.into(),
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::default(),
+        }])
+    }
+
+    fn listed_todos(app: &App) -> Option<Vec<String>> {
+        let todos = peer_status(app, PaneState::Working, Vec::new()).todos?;
+        Some(todos.items.into_iter().map(|item| item.text).collect())
+    }
+
+    #[test]
+    fn the_listed_status_tells_the_main_agents_todos_and_never_a_subagents() {
+        let mut app = test_app();
+        app.chats.push(subagent_chat());
+        app.chats[1].handle_event(
+            tool_done(SUBAGENT_TODO_CALL, TODO_TOOL, todo_list(SUBAGENT_TODO)),
+            None,
+        );
+        assert_eq!(listed_todos(&app), None);
+
+        app.chats[0].handle_event(
+            tool_done(MAIN_TODO_CALL, TODO_TOOL, todo_list(MAIN_TODO)),
+            None,
+        );
+
+        assert_eq!(listed_todos(&app), Some(vec![MAIN_TODO.to_owned()]));
     }
 
     #[test_case(|app| app.automatic_wakes_suppressed = true; "cancelled")]

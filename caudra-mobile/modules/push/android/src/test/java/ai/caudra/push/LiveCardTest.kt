@@ -128,49 +128,87 @@ class LiveCardTest {
   }
 
   @Test
-  fun texts_name_the_focus_unless_counts_only() {
+  fun texts_name_the_step_in_hand_unless_counts_only() {
     val text = cardText(snapshot(), countsOnly = false)
     assertEquals(TITLE, text.title)
-    assertEquals("Now: Edit", text.text)
+    assertEquals("Step 2 of 3: Edit", text.text)
     assertEquals("Working · 2 subagents · 1 shell", text.subText)
     assertEquals("1/3", text.chip)
     assertEquals("Working", text.publicTitle)
-    assertEquals("1 of 3 done", text.publicText)
-    assertEquals("1 of 3 done", cardText(snapshot(), countsOnly = true).text)
+    assertEquals("Step 2 of 3", text.publicText)
+    assertEquals("Step 2 of 3", cardText(snapshot(), countsOnly = true).text)
   }
 
   @Test
-  fun texts_say_next_for_a_pending_focus() {
+  fun texts_name_a_pending_step_the_same_way() {
     val next = payload(todos = """{"items":[{"text":"Read","status":"completed"},{"text":"Test","status":"pending"}],"first":0,"done":1,"total":2,"cancelled":0,"focus":1}""")
-    assertEquals("Next: Test", cardText(snapshot(next), countsOnly = false).text)
+    assertEquals("Step 2 of 2: Test", cardText(snapshot(next), countsOnly = false).text)
+  }
+
+  @Test
+  fun a_finished_list_says_how_many_are_done() {
+    val finished = payload(todos = """{"items":[{"text":"Read","status":"completed"}],"first":0,"done":1,"total":1,"cancelled":0}""")
+    assertEquals("1 of 1 done", cardText(snapshot(finished), countsOnly = false).text)
+  }
+
+  @Test
+  fun without_a_list_the_card_says_working_without_steps() {
+    val text = cardText(snapshot(payload(todos = null)), countsOnly = false)
+    assertEquals("Working", text.text)
+    assertEquals("2 subagents · 1 shell", text.subText)
+    assertNull(text.publicText)
+    assertNull(snapshot(payload(todos = """{"items":[],"first":0,"done":0,"total":0,"cancelled":0}""")).todos)
   }
 
   @Test
   fun blocked_card_asks_for_review() {
     val text = cardText(snapshot(payload(state = "blocked", reason = "permission", todos = null)), countsOnly = false)
     assertEquals("Review", text.chip)
-    assertEquals("Needs your approval · 2 subagents · 1 shell", text.subText)
-    assertNull(text.text)
+    assertEquals("Needs your approval", text.text)
+    assertEquals("2 subagents · 1 shell", text.subText)
   }
 
   @Test
-  fun a_whole_short_list_gets_one_segment_per_item_with_done_first() {
+  fun a_whole_short_list_gets_one_step_per_item_in_list_order() {
     val todos = LiveTodos(
-      listOf(LiveTodo("a", TodoStatus.PENDING), LiveTodo("b", TodoStatus.COMPLETED), LiveTodo("c", TodoStatus.CANCELLED)),
-      first = 0, done = 1, total = 3, cancelled = 1, focus = 0,
+      listOf(LiveTodo("a", TodoStatus.COMPLETED), LiveTodo("b", TodoStatus.CANCELLED), LiveTodo("c", TodoStatus.IN_PROGRESS), LiveTodo("d", TodoStatus.PENDING)),
+      first = 0, done = 1, total = 4, cancelled = 1, focus = 2,
     )
     assertEquals(
-      listOf(SegmentSpec(TodoStatus.COMPLETED, 1), SegmentSpec(TodoStatus.CANCELLED, 1), SegmentSpec(TodoStatus.PENDING, 1)),
-      segments(todos),
+      ProgressSpec(
+        segments = listOf(TodoStatus.COMPLETED, TodoStatus.CANCELLED, TodoStatus.IN_PROGRESS, TodoStatus.PENDING).map { SegmentSpec(it, 2) },
+        points = listOf(2, 4, 6),
+        progress = 5,
+      ),
+      progressSpec(todos),
     )
   }
 
   @Test
-  fun a_windowed_list_gets_segments_by_status_summing_to_the_total() {
+  fun a_list_past_the_point_cap_keeps_its_steps_without_points() {
+    val items = List(10) { LiveTodo("step", if (it < 9) TodoStatus.COMPLETED else TodoStatus.IN_PROGRESS) }
+    val spec = progressSpec(LiveTodos(items, first = 0, done = 9, total = 10, cancelled = 0, focus = 9))
+    assertEquals(10, spec.segments.size)
+    assertEquals(emptyList<Int>(), spec.points)
+    assertEquals(19, spec.progress)
+  }
+
+  @Test
+  fun a_finished_list_puts_the_tracker_at_the_end() {
+    val items = List(2) { LiveTodo("step", TodoStatus.COMPLETED) }
+    assertEquals(4, progressSpec(LiveTodos(items, first = 0, done = 2, total = 2, cancelled = 0, focus = null)).progress)
+  }
+
+  @Test
+  fun a_list_past_the_segment_cap_gets_segments_by_status_summing_to_the_total() {
+    val items = List(11) { LiveTodo("step", TodoStatus.PENDING) }
+    val whole = progressSpec(LiveTodos(items, first = 0, done = 0, total = 11, cancelled = 0, focus = 0))
+    assertEquals(listOf(SegmentSpec(TodoStatus.PENDING, 11)), whole.segments)
     val todos = LiveTodos(listOf(LiveTodo("x", TodoStatus.IN_PROGRESS)), first = 7, done = 5, total = 20, cancelled = 2, focus = 7)
-    val parts = segments(todos)
-    assertEquals(listOf(SegmentSpec(TodoStatus.COMPLETED, 5), SegmentSpec(TodoStatus.CANCELLED, 2), SegmentSpec(TodoStatus.PENDING, 13)), parts)
-    assertEquals(todos.total, parts.sumOf { it.length })
+    val spec = progressSpec(todos)
+    assertEquals(listOf(SegmentSpec(TodoStatus.COMPLETED, 5), SegmentSpec(TodoStatus.CANCELLED, 2), SegmentSpec(TodoStatus.PENDING, 13)), spec.segments)
+    assertEquals(todos.total, spec.segments.sumOf { it.length })
+    assertEquals(7, spec.progress)
   }
 
   @Test
