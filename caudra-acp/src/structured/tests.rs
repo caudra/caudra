@@ -17,7 +17,10 @@ use caudra_agent::{
 };
 use caudra_config::UiConfig;
 use caudra_config::decisions::FeatureMode;
-use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
+use caudra_providers::{
+    Billing, ContentBlock, Message, PeerAudience, PeerMessageOrigin, PeerScreening,
+    PeerScreeningKind, Role, TokenUsage,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
@@ -54,6 +57,9 @@ const CALL_UPDATE: &str = "tool_call_update";
 const MESSAGE_CHUNK: &str = "agent_message_chunk";
 const THINKING_LEVEL: &str = "high";
 const FOREIGN_META: &str = "editor";
+const PEER_MESSAGE: &str = "pmsg_brisk-calm-otter";
+const PEER_SENDER: &str = "reviewer";
+const SCREENING_FLAG: &str = "chunk 1 of 1: 97% injection, 99% addressed to agent";
 const SETTLED_MS: u64 = 12;
 const SETTLED_TOKENS: u32 = 340;
 
@@ -350,6 +356,19 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
             json!({"type": "injected", "text": BODY}),
         ),
         (
+            AgentEvent::Injected {
+                text: BODY.into(),
+                task_event: None,
+                peer_event: Some(screened_peer()),
+                automation_event: None,
+                autopilot_event: None,
+            },
+            json!({"type": "injected", "text": BODY, "peer_event": {
+                "message_id": PEER_MESSAGE, "sender_name": PEER_SENDER,
+                "reply_target": PEER_SENDER, "reply_to": null,
+                "screening": {"kind": "flagged", "details": [SCREENING_FLAG]}}}),
+        ),
+        (
             AgentEvent::PromptProgress {
                 processed: 1,
                 total: 2,
@@ -359,6 +378,31 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
         ),
         (AgentEvent::AuthRestored, json!({"type": "auth_restored"})),
     ]
+}
+
+/// A peer message the model read with the caution screening adds, as a
+/// client's owner sees its flags.
+fn screened_peer() -> PeerMessageOrigin {
+    PeerMessageOrigin {
+        message_id: PEER_MESSAGE.into(),
+        audience: PeerAudience::Direct,
+        sender_name: PEER_SENDER.into(),
+        sender_handle: None,
+        reply_target: PEER_SENDER.into(),
+        reply_to: None,
+        external: false,
+        ingress: false,
+        automation: None,
+        assignment: None,
+        sender_machine: None,
+        delivery: None,
+        thread: None,
+        commission: None,
+        screening: Some(Box::new(PeerScreening {
+            kind: PeerScreeningKind::Flagged,
+            details: vec![SCREENING_FLAG.into()],
+        })),
+    }
 }
 
 #[test_case((); "runtime_events_reach_each_opted_in_connection")]

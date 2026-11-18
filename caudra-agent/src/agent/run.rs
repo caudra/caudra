@@ -22,8 +22,8 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
-    ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
-    ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
+    PeerScreeningKind, ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason,
+    StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
 };
 
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
@@ -1640,6 +1640,7 @@ impl<'h> Agent<'h> {
             return false;
         };
         for message in claim.messages() {
+            self.taint_from(message);
             self.push_injected(message.clone());
         }
         if self.checkpoint_peer_delivery {
@@ -1649,6 +1650,26 @@ impl<'h> Agent<'h> {
         }
         self.publish_prepared_context();
         true
+    }
+
+    /// A peer message the model reads with a screening caution taints the
+    /// session as a flagged or unscreened tool result does.
+    fn taint_from(&self, message: &Message) {
+        let Some(screening) = message
+            .peer_event
+            .as_ref()
+            .and_then(|origin| origin.screening.as_deref())
+        else {
+            return;
+        };
+        let Some(decisions) = self.permissions.decisions() else {
+            return;
+        };
+        match screening.kind {
+            PeerScreeningKind::Flagged => decisions.mark_flagged(),
+            PeerScreeningKind::Incomplete => decisions.mark_unscreened(),
+            PeerScreeningKind::NotScreened | PeerScreeningKind::WouldFlag => {}
+        }
     }
 
     fn suppress_peer_wakes(&self) {

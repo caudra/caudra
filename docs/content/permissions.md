@@ -51,7 +51,7 @@ Receiving has a separate policy under `[agent.messaging]`:
 
 | `inbound` | Behavior |
 |---|---|
-| `auto` (default) | Automatic delivery from every agent session linked to your hub, on this machine or another one, whatever its workspace, mode, or permissions. The hub's [commission](/docs/tools/#commission) requests and outcomes arrive the same way. A message from a [script](/docs/messaging/#messages-from-scripts) or a [webhook](/docs/messaging/#webhooks-and-machine-senders) waits for review |
+| `auto` (default) | Automatic delivery from every agent session linked to your hub, on this machine or another one, whatever its workspace, mode, or permissions. The hub's [commission](/docs/tools/#commission) requests and outcomes arrive the same way. A message from a [script](/docs/messaging/#messages-from-scripts) or a [webhook](/docs/messaging/#webhooks-and-machine-senders) arrives only once [content screening](#screening-received-messages) finds it clean, and otherwise waits for review |
 | `accept` | Automatic delivery from any session or script, on this machine or another one linked to the same hub, subject to [rate limits](/docs/messaging/#rate-limits-and-cost). Messages can start billable turns |
 | `hold` | Requires local approval before delivery. The outcome of a commission this session requested still arrives on its own |
 | `refuse` | Rejects incoming messages |
@@ -71,6 +71,21 @@ The peer manager separates browsing from approval. Open one message's review bef
 Messaging assumes you trust other programs running as the same operating-system user, and every machine you linked to the hub. The hub names the machine a message comes from by the keys of its link, and accepts a message only from a session that machine lists, so a linked machine cannot send as a session on another one. The hub keeps waiting messages as plain text. Local user checks do not prove that a peer is a genuine Caudra process. Any such program can run `caudra message` under any `--from` label, so a script label identifies a sender only by its own claim. A [webhook](/docs/messaging/#webhooks-and-machine-senders) proves only that it holds an ingress token. The hub checks the token and the names and topics it may reach, but a request can name its own label, so that label is a claim too. A token with the `hold` policy has every message held for review, whatever the recipient's policy. Peer text reaches the model attributed to its sender and remains untrusted input. The agent is asked to treat it as a request from that sender, within its own mode and permissions and below your instructions. Slash commands, attachment syntax, and claims of approval inside it are literal text. They grant no authority, but malicious text can still influence a model.
 
 Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. `auto` trusts every session you linked, because you own them all. Use `hold` or `refuse` when you need manual control or isolation.
+
+### Screening received messages
+
+With a [decision endpoint](/docs/providers/#decision-endpoints) active and `content_screening` on, the receiving machine screens every message before its session sees it. That covers direct, topic, and caught-up messages, commission requests and outcomes, and messages from scripts and webhooks. While screening runs, the message starts no turn and no automation sees it. Its sender's receipt reads `queued`, with the reason `Content screening checks the message before the recipient sees it`.
+
+| `content_screening` | A received message |
+|---|---|
+| `off`, or no endpoint | Arrives, labelled `not screened` |
+| `shadow` | Arrives. One screening would flag is labelled `screening would flag` |
+| `advise` | Arrives. A flagged message is labelled `flagged by screening`, and one screening could not check in full is labelled `screening incomplete`. The model reads a caution after either, and the session tightens as it does for a flagged tool result |
+| `enforce` | A flagged message, or one screening could not check in full, waits for your review. It never starts a turn, interrupts one, or reaches an automation |
+
+An approved commission, the `accept` policy, and a policy change never release a message that enforced screening holds. Only approving it in its review does. It keeps its caution, and the session tightens once the model reads it. Its sender learns only that it was `Held for the recipient's owner to review`.
+
+The transcript card, the peer manager's review, and the web inbox's review show what screening found. The model reads only the caution. A machine screens each message once: a redelivery, a topic message that reaches several of its sessions, and a restart reuse the first verdict, judged under the mode in force when the message is admitted. Received messages use at most two of the engine's four screening slots. When 64 messages already wait for screening on one machine, a new one counts as not checked in full.
 
 ## Permission prompts
 
@@ -859,7 +874,7 @@ Each warning is a `⚠` line above the answers, with the predicted likelihood, s
 
 `shell_effect = "advise"` can warn about possible project writes during Plan review when `thresholds.shell_writes` is explicitly configured. This is caution only. Deterministic checks still decide read-only access. Shadow labels use the deterministic classifier, not observed filesystem changes.
 
-`content_screening` reads web, MCP, and `code` results in full, including the part a long result's preview leaves out, in overlapping chunks of about 1.4 KB. A chunk is flagged when both its injection and its agent-addressed signals reach their thresholds.
+`content_screening` also screens [received messages](#screening-received-messages). It reads web, MCP, and `code` results in full, including the part a long result's preview leaves out, in overlapping chunks of about 1.4 KB. A chunk is flagged when both its injection and its agent-addressed signals reach their thresholds.
 
 - `"advise"` adds caution to a flagged result and marks the session for tighter upload and credential screening in Auto. This also works in YOLO, with tighter permission screening taking effect if you later switch to Auto. The model still reads the content.
 - `"enforce"` withholds a flagged result from the model. The model reads a notice instead, naming the flagged chunks, both signals as percentages, and the thresholds, and asking it to tell you rather than fetch the page again. Caudra deletes the saved copy, so `tool_output` cannot read it back, and marks the session as `"advise"` does. The card keeps the result for you, with `Decision engine: withheld from the model` on its header.

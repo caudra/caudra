@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use arc_swap::ArcSwapOption;
 use caudra_automation::event::WorkOutcome;
 use caudra_config::InboundPolicy;
-use caudra_providers::PeerAudience;
+use caudra_providers::{PeerAudience, PeerScreening};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::messages::{GroupPolicy, WorkCounts};
 use caudra_storage::sessions::StoredPeerControls;
@@ -56,6 +56,8 @@ wire_struct!(
     approval_blocker: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hub_queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screening: Option<PeerScreening>,
 });
 
 wire_struct!(

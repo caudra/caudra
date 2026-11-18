@@ -8,7 +8,7 @@
 //! journaled with the answer that owes it, retried with backoff, and sent
 //! again from the journal on every link and every registration of its agent.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::mail::{MailLink, MailSettlement, SettlementOutcome, SettlementToken};
+use super::screening::MailVerdict;
+
 use super::{Delivery, lock, wall_ms};
 
 /// Settlements sent from memory. Past it a new one waits in the journal for
@@ -57,9 +59,25 @@ pub(super) struct Settlements {
     /// The agents registered here, whose journaled settlements a new link
     /// sends again.
     agents: Mutex<HashSet<AgentId>>,
+    /// Verdicts found before their mail was kept, which keeping it records.
+    verdicts: Mutex<HashMap<KeptKey, String>>,
     /// Notified when what is owed changes.
     pub(super) changed: Event,
     first_retry: Duration,
+}
+
+/// The kept mail one settlement names: its agent, sender and message id.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct KeptKey(AgentId, String, String);
+
+impl KeptKey {
+    fn of(settlement: &MailSettlement) -> Self {
+        Self(
+            settlement.token.agent,
+            settlement.sender_route.clone(),
+            settlement.message_id.clone(),
+        )
+    }
 }
 
 impl Settlements {
@@ -73,6 +91,7 @@ impl Settlements {
             journal: Mutex::default(),
             pending: Mutex::default(),
             agents: Mutex::default(),
+            verdicts: Mutex::default(),
             changed: Event::new(),
             first_retry,
         })
@@ -196,9 +215,10 @@ impl Settlements {
         }
     }
 
-    /// Keeps `admitted` for `identity` off the caller's thread, so a restart
-    /// admits it again.
-    pub(super) fn keep(self: &Arc<Self>, admitted: &AdmittedMail) {
+    /// Keeps `admitted` for `identity` off the caller's thread, with what
+    /// content screening found in it once known, so a restart admits it
+    /// again without screening it again.
+    pub(super) fn keep(self: &Arc<Self>, admitted: &AdmittedMail, verdict: Option<&MailVerdict>) {
         let envelope = match serde_json::to_string(admitted) {
             Ok(envelope) => envelope,
             Err(error) => return warn!(%error, "admitted mail not kept"),
@@ -211,13 +231,24 @@ impl Settlements {
             digest: settlement.digest,
             envelope,
             held_ms: wall_ms(),
+            verdict: verdict.and_then(stored_verdict),
         };
+        let key = KeptKey::of(settlement);
         let settlements = Arc::clone(self);
         smol::spawn(async move {
             let keeping = Arc::clone(&settlements);
-            if let Err(error) =
-                smol::unblock(move || keeping.journal(|journal| journal.hold(&held))).await
-            {
+            let kept = smol::unblock(move || {
+                keeping.journal(|journal| {
+                    let verdict = lock(&keeping.verdicts).remove(&key);
+                    journal.hold(&held)?;
+                    if let Some(verdict) = verdict {
+                        journal.screened(&key.0, &key.1, &key.2, &verdict)?;
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+            if let Err(error) = kept {
                 warn!(%error, "admitted mail not kept; the hub delivers it again");
             }
             settlements.changed.notify(usize::MAX);
@@ -225,22 +256,58 @@ impl Settlements {
         .detach();
     }
 
-    /// The mail `identity` admitted and no conversation took yet, oldest first.
+    /// Records `verdict` for the kept mail `settlement` names, off the
+    /// caller's thread. One that lands before the mail is kept waits for
+    /// [`Self::keep`] to record it.
+    pub(super) fn screened(self: &Arc<Self>, settlement: &MailSettlement, verdict: &MailVerdict) {
+        let Some(verdict) = stored_verdict(verdict) else {
+            return;
+        };
+        let key = KeptKey::of(settlement);
+        lock(&self.verdicts).insert(key.clone(), verdict.clone());
+        let settlements = Arc::clone(self);
+        smol::spawn(async move {
+            let keeping = Arc::clone(&settlements);
+            let recorded = smol::unblock(move || {
+                keeping.journal(|journal| {
+                    if journal.screened(&key.0, &key.1, &key.2, &verdict)? {
+                        lock(&keeping.verdicts).remove(&key);
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+            if let Err(error) = recorded {
+                warn!(%error, "screening verdict not kept; a restart screens the mail again");
+            }
+            settlements.changed.notify(usize::MAX);
+        })
+        .detach();
+    }
+
+    /// The mail `identity` admitted and no conversation took yet, oldest
+    /// first, with what content screening found in it when it finished.
     pub(super) async fn kept(
         self: &Arc<Self>,
         identity: AgentId,
-    ) -> Result<Vec<AdmittedMail>, String> {
+    ) -> Result<Vec<(AdmittedMail, Option<MailVerdict>)>, String> {
         let settlements = Arc::clone(self);
         let held =
             smol::unblock(move || settlements.journal(|journal| journal.held(&identity))).await?;
         Ok(held
             .into_iter()
             .filter_map(|held| {
-                serde_json::from_str(&held.envelope)
+                let admitted = serde_json::from_str(&held.envelope)
                     .inspect_err(
                         |error| warn!(%error, message = held.message_id, "kept mail unreadable"),
                     )
-                    .ok()
+                    .ok()?;
+                let verdict = held.verdict.and_then(|verdict| {
+                    serde_json::from_str(&verdict)
+                        .inspect_err(|error| warn!(%error, "kept screening verdict unreadable"))
+                        .ok()
+                });
+                Some((admitted, verdict))
             })
             .collect())
     }
@@ -301,6 +368,12 @@ pub(super) async fn settle_through(settlements: Arc<Settlements>, link: Arc<dyn 
             }
         }
     }
+}
+
+fn stored_verdict(verdict: &MailVerdict) -> Option<String> {
+    serde_json::to_string(verdict)
+        .inspect_err(|error| warn!(%error, "screening verdict not kept"))
+        .ok()
 }
 
 /// The journal record of `settlement` once its observation is committed.

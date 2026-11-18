@@ -173,7 +173,7 @@ The `--from` label names the sender, `script` by default. Recipients see the mes
 
 The [message history](#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
-The `auto` inbound policy delivers only messages from agent sessions, and a script is not one. It holds a script message for review, and `read_topic` counts script messages as withheld. A session that should wake on script events needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`. See [inbound policy and trust](/docs/permissions/#cross-session-messages).
+The `auto` inbound policy delivers a script's message only once [content screening](/docs/permissions/#screening-received-messages) finds it clean. Without a decision endpoint, or when screening flags it or cannot check all of it, the message waits for review. `read_topic` counts script messages as withheld. A session that should wake on script events needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`. See [inbound policy and trust](/docs/permissions/#cross-session-messages).
 
 ## Webhooks and machine senders
 
@@ -207,7 +207,7 @@ The hub refuses any other field, and a body over 40 KiB. It answers an admitted 
 
 A retry with the same `request_id` and the same body within 24 hours gets the first receipt and sends nothing again, even after the hub restarts or the timestamp has gone stale. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits.
 
-Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](/docs/permissions/#cross-session-messages) decides, and `auto` holds it as it holds a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
+Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](/docs/permissions/#cross-session-messages) decides, and `auto` delivers it only once [content screening](/docs/permissions/#screening-received-messages) finds it clean, as it does a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
 
 A refusal is JSON such as `{"reason": "out_of_scope"}`:
 

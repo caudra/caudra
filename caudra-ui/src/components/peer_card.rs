@@ -6,7 +6,9 @@ use caudra_agent::{
     },
 };
 use caudra_config::InboundPolicy;
-use caudra_providers::{PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin};
+use caudra_providers::{
+    PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin, PeerScreening, PeerScreeningKind,
+};
 use caudra_storage::messages::{Approval, Commission, CommissionState};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -62,6 +64,7 @@ const DUE_LABEL: &str = "Due ";
 const PROGRESS_LABEL: &str = "Progress: ";
 const EVIDENCE_LABEL: &str = "Evidence: ";
 const REQUEST_LABEL: &str = "Request: ";
+const SCREENING_LABEL: &str = "Screening: ";
 pub(crate) const ON_MACHINE: &str = " on ";
 
 pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Line<'static>>, bool) {
@@ -265,6 +268,27 @@ pub(crate) fn external_sender(ingress: bool) -> &'static str {
     }
 }
 
+/// What content screening made of a received message, with the flags it
+/// raised or why it could not finish, which only the owner sees.
+pub(crate) fn screening_line(screening: &PeerScreening) -> Line<'static> {
+    let theme = theme::current();
+    let style = match screening.kind {
+        PeerScreeningKind::Flagged | PeerScreeningKind::Incomplete => theme.tool_warning,
+        PeerScreeningKind::NotScreened | PeerScreeningKind::WouldFlag => theme.tool_dim,
+    };
+    let mut spans = vec![
+        Span::styled(SCREENING_LABEL, theme.tool_dim),
+        Span::styled(screening.kind.label(), style),
+    ];
+    spans.extend(screening.details.iter().map(|detail| {
+        Span::styled(
+            format!("{SEPARATOR}{}", literal(detail, false)),
+            theme.tool_dim,
+        )
+    }));
+    Line::from(spans)
+}
+
 /// A delivered peer message as its transcript card: who sent it to which
 /// audience, the work it assigns, then the sender's text drawn literally.
 /// Also returns the text a transcript search matches.
@@ -333,6 +357,9 @@ pub(crate) fn delivery(
                 theme.tool_dim,
             ),
         ]));
+    }
+    if let Some(screening) = &origin.screening {
+        lines.push(screening_line(screening));
     }
     let body = literal(body, true);
     let mut search_text: String = lines.iter().map(|line| format!("{line}\n")).collect();
@@ -624,6 +651,7 @@ mod tests {
     use caudra_config::{InboundPolicy, ToolOutputLines};
     use caudra_providers::{
         PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin,
+        PeerScreening, PeerScreeningKind,
     };
     use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::messages::{Approval, Commission, CommissionState};
@@ -634,8 +662,8 @@ mod tests {
         AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL, GROUPS_LABEL,
         NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER,
         ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING, REASON_LABEL, REPLY_TARGET_LABEL,
-        REQUEST_LABEL, RESULT_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL,
-        TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
+        REQUEST_LABEL, RESULT_LABEL, SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL,
+        TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::theme;
@@ -667,6 +695,7 @@ mod tests {
     const ATTEMPT: u32 = 2;
     const MAX_ATTEMPTS: u32 = 3;
     const MACHINE: &str = "build-box";
+    const SCREENING_FLAG: &str = "chunk 1 of 1: 97% injection, 99% addressed to agent";
 
     fn stored(topic: Option<&str>, text: &str) -> StoredPeerMessage {
         StoredPeerMessage {
@@ -1392,6 +1421,7 @@ mod tests {
 
     fn delivered() -> PeerMessageOrigin {
         PeerMessageOrigin {
+            screening: None,
             message_id: MESSAGE.into(),
             delivery: None,
             audience: PeerAudience::Direct,
@@ -1470,6 +1500,37 @@ mod tests {
                 "{FROM_LABEL}{NAME} ({sender}){ON_MACHINE}{MACHINE}{SEPARATOR}{}",
                 PeerAudience::Direct
             )
+        );
+    }
+
+    #[test_case(None, None; "clean")]
+    #[test_case(Some(PeerScreeningKind::NotScreened), None; "not_screened")]
+    #[test_case(Some(PeerScreeningKind::Flagged), Some(SCREENING_FLAG); "flagged_with_its_flag")]
+    #[test_case(Some(PeerScreeningKind::Incomplete), Some(SCREENING_FLAG); "incomplete_with_its_reason")]
+    fn delivered_messages_show_what_screening_found(
+        kind: Option<PeerScreeningKind>,
+        detail: Option<&str>,
+    ) {
+        let origin = PeerMessageOrigin {
+            screening: kind.map(|kind| {
+                Box::new(PeerScreening {
+                    kind,
+                    details: detail.into_iter().map(str::to_owned).collect(),
+                })
+            }),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        let chip = kind.map(|kind| {
+            let details: String = detail
+                .map(|detail| format!("{SEPARATOR}{detail}"))
+                .unwrap_or_default();
+            format!("{SCREENING_LABEL}{}{details}", kind.label())
+        });
+        assert_eq!(
+            drawn.lines().find(|line| line.starts_with(SCREENING_LABEL)),
+            chip.as_deref(),
+            "{drawn}"
         );
     }
 

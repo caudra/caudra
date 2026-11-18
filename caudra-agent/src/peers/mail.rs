@@ -236,6 +236,15 @@ pub enum MailFrame {
         id: u64,
         result: Result<Box<CommissionAnswer>, LedgerFailure>,
     },
+    /// What became of the queued mail `token` names once content screening
+    /// finished, after its receipt said it was queued. The hub records it
+    /// and answers nothing.
+    Admitted {
+        token: SettlementToken,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// The hub voided the lease the session `route` names held on
     /// `commission`, so the turn working on it stops.
     Revoke {
@@ -501,6 +510,11 @@ pub trait MailLink: Send + Sync {
     /// Tells the hub what became of a message for the session `route` names.
     fn note(&self, route: String, note: HistoryNote) {
         let _ = (route, note);
+    }
+    /// Tells the hub what became of the queued mail `token` names after its
+    /// receipt: queued for a turn, or held with `reason`.
+    fn admitted(&self, token: SettlementToken, status: String, reason: Option<String>) {
+        let _ = (token, status, reason);
     }
     /// Publishes `delivery` through the hub, which records it and picks its
     /// audience.
@@ -857,6 +871,7 @@ async fn read(
             | MailFrame::Work { .. }
             | MailFrame::Recall { .. }
             | MailFrame::Note { .. }
+            | MailFrame::Admitted { .. }
             | MailFrame::Publish { .. }
             | MailFrame::Commission { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
@@ -1086,6 +1101,18 @@ impl MailLink for MailClient {
         }
     }
 
+    fn admitted(&self, token: SettlementToken, status: String, reason: Option<String>) {
+        let row = token.row;
+        let frame = MailFrame::Admitted {
+            token,
+            status,
+            reason,
+        };
+        if let Err(error) = self.outbound.try_send(frame) {
+            warn!(%error, row, "a screened admission did not reach the messaging hub");
+        }
+    }
+
     fn publish(&self, delivery: Delivery) -> MailFuture<'_, Publication> {
         Box::pin(async move {
             let (id, answer) = self.calls.open(&self.calls.publications);
@@ -1163,8 +1190,8 @@ mod tests {
         WorkAdmission, WorkAnswer, WorkOp,
     };
     use crate::peers::{
-        Delivery, MessageKey, PolicyHold, Route, STALE_REVIEW, STATUS_QUEUED, SendReceipt, Sender,
-        SkippedWork, WireMode, WorkAction,
+        Delivery, MessageKey, PolicyHold, Route, STALE_REVIEW, STATUS_HELD, STATUS_QUEUED,
+        SendReceipt, Sender, SkippedWork, WireMode, WorkAction,
     };
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
@@ -1351,6 +1378,7 @@ mod tests {
     #[test_case(MailFrame::Recall { id: 10, route: HOST.into(), read: Box::new(HistoryRead::Page { channel: ChannelRead::Direct { peer: HOST.into() }, before: Some(4), limit: 20 }) }; "recall")]
     #[test_case(MailFrame::Recalled { id: 10, result: Err(LedgerFailure::unavailable(HUB_LOST)) }; "recalled")]
     #[test_case(MailFrame::Note { route: HOST.into(), note: Box::new(HistoryNote::Seen { sender_route: HOST.into(), message_id: MESSAGE_ID.into() }) }; "note")]
+    #[test_case(MailFrame::Admitted { token: SettlementToken { row: 4, agent: AgentId::generate(), nonce: SETTLEMENT_NONCE.into() }, status: STATUS_HELD.into(), reason: Some(TEXT.into()) }; "admitted")]
     #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()) }; "publish")]
     #[test_case(MailFrame::Published { id: 11, result: Err(PublishRefusal::new(PublishRefusalKind::GroupFull, STALE_REVIEW)) }; "published_refused")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {

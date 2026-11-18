@@ -7,14 +7,16 @@ mod peer_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use caudra_config::decisions::FeatureMode;
     use caudra_config::{
-        Effect, Feature, FeatureFlags, InboundPolicy, PermissionRule, PermissionsConfig, ToolKey,
+        Effect, Feature, FeatureFlags, InboundPolicy, MessagingConfig, PermissionRule,
+        PermissionsConfig, ToolKey,
     };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, CacheKey, HistoryItem, HistoryItemKind, Message, Model, ModelInfo,
-        PeerAudience, PeerMessageOrigin, PeerThread, ProviderEvent, RequestOptions, StopReason,
-        StreamResponse,
+        PeerAudience, PeerMessageOrigin, PeerScreening, PeerScreeningKind, PeerThread,
+        ProviderEvent, RequestOptions, StopReason, StreamResponse,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, TitleSource};
@@ -31,7 +33,10 @@ mod peer_tests {
         tool_use_response,
     };
     use crate::autopilot::AutopilotHandle;
-    use crate::peers::{PeerDescriptor, PeerHost, PeerSession, SendReceipt};
+    use crate::peers::screening_testing::{FLAGGED, screening, source};
+    use crate::peers::{
+        PeerDecision, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SendReceipt,
+    };
     use crate::permissions::{
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRisk,
         StructuredPermissionEffect,
@@ -89,6 +94,11 @@ mod peer_tests {
 
     impl PeerFixture {
         async fn new() -> Self {
+            Self::screening_with(None).await
+        }
+
+        /// A fixture whose receiver screens what it receives through `screener`.
+        async fn screening_with(screener: Option<ScreenerSource>) -> Self {
             let directory = Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
                 .tempdir()
@@ -106,7 +116,17 @@ mod peer_tests {
                 busy: false,
             };
             let sender = host.register(descriptor(PEER_SENDER)).unwrap();
-            let receiver = host.register(descriptor(PEER_RECEIVER)).unwrap();
+            let receiver = match screener {
+                Some(screener) => host.register_screened(
+                    descriptor(PEER_RECEIVER),
+                    &MessagingConfig::default(),
+                    None,
+                    None,
+                    screener,
+                ),
+                None => host.register(descriptor(PEER_RECEIVER)),
+            }
+            .unwrap();
             let target = sender
                 .list_named()
                 .await
@@ -193,6 +213,10 @@ mod peer_tests {
                 delivery: None,
                 thread: Some(self.thread.clone()),
                 commission: None,
+                screening: Some(Box::new(PeerScreening {
+                    kind: PeerScreeningKind::NotScreened,
+                    details: Vec::new(),
+                })),
             }
         }
 
@@ -447,6 +471,46 @@ mod peer_tests {
             message: String::new(),
             ..default_input()
         }
+    }
+
+    #[test_case(FeatureMode::Advise, false, true; "advise_taints_on_delivery")]
+    #[test_case(FeatureMode::Enforce, true, true; "owner_release_taints")]
+    #[test_case(FeatureMode::Enforce, false, false; "a_hold_never_taints")]
+    #[test_case(FeatureMode::Shadow, false, false; "shadow_never_taints")]
+    fn flagged_peer_mail_taints_the_session_once_the_model_reads_it(
+        mode: FeatureMode,
+        release: bool,
+        tainted: bool,
+    ) {
+        smol::block_on(async {
+            let engine_directory = TempDir::new().unwrap();
+            let held = usize::from(mode == FeatureMode::Enforce && !release);
+            let (decisions, _) = screening(engine_directory.path(), Some(mode), FLAGGED);
+            let fixture = PeerFixture::screening_with(Some(source(&decisions))).await;
+            fixture.queue(PEER_ATTACK).await;
+            fixture.receiver.screened().await;
+            if release {
+                let held = fixture.receiver.held();
+                let review = fixture.receiver.review_held(&held[0].message_id).unwrap();
+                fixture
+                    .receiver
+                    .decide_held(&review.token, PeerDecision::Approve)
+                    .unwrap();
+            }
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(
+                MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+                &mut history,
+            );
+            fixture.bind(&mut agent);
+            agent.permissions.set_decisions(Some(decisions.clone()));
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            assert_eq!(decisions.is_tainted(), tainted);
+            assert_eq!(fixture.receiver.held_count(), held);
+        });
     }
 
     #[test_case(InboundPolicy::Auto, true; "queued_human_input")]

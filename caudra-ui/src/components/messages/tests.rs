@@ -3870,6 +3870,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
     panel.push(DisplayMessage::peer(
         &format!("{ASSISTANT_HEADING}\n\n{REQUEST}"),
         PeerMessageOrigin {
+            screening: None,
             message_id: "kind-amber-fox".into(),
             delivery: None,
             audience: PeerAudience::Topic {

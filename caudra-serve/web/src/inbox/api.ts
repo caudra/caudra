@@ -97,6 +97,22 @@ const listSchema = z.object({
   next: z.number().int().nullable(),
 })
 
+const screeningKindSchema = z.enum(["not_screened", "would_flag", "flagged", "incomplete"])
+
+/** What content screening on the holding machine made of the message, for its owner. */
+const screeningSchema = z.object({
+  kind: screeningKindSchema,
+  details: z.array(z.string()).default([]),
+})
+
+/** Matches the labels the terminal shows. */
+export const SCREENING_LABELS: Record<ScreeningKind, string> = {
+  not_screened: "not screened",
+  would_flag: "screening would flag",
+  flagged: "flagged by screening",
+  incomplete: "screening incomplete",
+}
+
 const reviewSchema = z.object({
   revision: z.string(),
   token: z.number().int().nonnegative(),
@@ -107,6 +123,7 @@ const reviewSchema = z.object({
     external: z.boolean(),
     ingress_token: z.string().optional(),
     reason: z.string(),
+    screening: screeningSchema.optional(),
   }),
 })
 
@@ -117,6 +134,7 @@ export type InboxSender = z.infer<typeof senderSchema>
 export type InboxItem = z.infer<typeof itemSchema>
 export type InboxPage = z.infer<typeof listSchema>
 export type HeldReview = z.infer<typeof reviewSchema>
+export type ScreeningKind = z.infer<typeof screeningKindSchema>
 export type Decision = "approve" | "reject"
 export type Decided = z.infer<typeof decidedSchema>["result"]
 export type CommissionState = z.infer<typeof commissionStateSchema>

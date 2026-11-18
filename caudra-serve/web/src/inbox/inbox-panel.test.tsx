@@ -76,6 +76,7 @@ const AWAITING: InboxItem = { ...HELD, kind: "commission", row: null, agent: COM
 const RUNNING: CommissionView = { ...COMMISSION, id: "com_01m74j70wseejvse8rx38arjz8", state: "in_progress", approval: "none" }
 const PROBLEM: InboxItem = { ...HELD, kind: "queue_problem", row: ROW + 1, reason: "No process of the agent's node is linked; its mail waits until one is" }
 const APPROVAL: InboxItem = { ...HELD, kind: "approval", row: null, sender: null, session: "ses_1", node: "node-hub", block: "permission" }
+const FLAG = "chunk 1 of 1: 97% injection, 99% addressed to agent"
 const REVIEW: HeldReview = { revision: REVISION, token: TOKEN, text: TEXT, summary: { sender_name: "nightly-ci", external: true, reason: "Held by the webhook's policy" } }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -90,14 +91,14 @@ type Asked = { method: string; path: string; body?: unknown }
 
 /** A hub whose inbox answers `pages` by cursor, that records each request.
  * `decided` answers each decision, the first taking precedence. */
-function fakeHub(pages: Record<string, InboxPage | CommissionPage>, decided: Response[] = []) {
+function fakeHub(pages: Record<string, InboxPage | CommissionPage>, decided: Response[] = [], review: HeldReview = REVIEW) {
   const asked: Asked[] = []
   const fetch = async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET"
     asked.push({ method, path, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
     if (pages[path] !== undefined) return Response.json(pages[path])
     if (path.startsWith(COMMISSIONS_PATH) && method === "POST") return decided.shift() ?? Response.json(COMMISSION)
-    if (path === itemPath(ROW, "review")) return Response.json(REVIEW)
+    if (path === itemPath(ROW, "review")) return Response.json(review)
     if (path === itemPath(ROW, "decision")) return decided.shift() ?? Response.json({ result: "queued" })
     return new Promise<Response>(() => undefined)
   }
@@ -197,6 +198,21 @@ test("approving a held message sends the review's token and revision, then says 
   expect(hub.asked.filter((asked) => asked.path === INBOX_PATH)).toHaveLength(2)
   expect(document.querySelector(ITEM)).toBeNull()
   expect(byTestId("review-said")?.textContent).toBe("Approved.")
+})
+
+test.each([
+  ["no screening", undefined, null],
+  ["a flag", { kind: "flagged", details: [FLAG] }, `flagged by screening · ${FLAG}`],
+  ["an unfinished check", { kind: "incomplete", details: [] }, "screening incomplete"],
+] as const)("a review shows the owner %s found by the holding machine", async (_, screening, shown) => {
+  const review: HeldReview = { ...REVIEW, summary: { ...REVIEW.summary, ...(screening && { screening: { ...screening, details: [...screening.details] } }) } }
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page([HELD]) }, [], review).fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  await click(byTestId("review-held"))
+
+  expect(byTestId("held-screening")?.textContent ?? null).toBe(shown)
 })
 
 test("a decision under a stale review says so and reads the review again", async () => {

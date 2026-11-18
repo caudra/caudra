@@ -215,7 +215,10 @@ pub(crate) mod test_support {
     use std::sync::Arc;
 
     use crate::history::{HistoryItem, expand_message, project_messages};
-    use crate::types::{PeerAssignment, PeerAudience, PeerCommission, PeerMessageOrigin};
+    use crate::types::{
+        PeerAssignment, PeerAudience, PeerCommission, PeerMessageOrigin, PeerScreening,
+        PeerScreeningKind,
+    };
     use crate::{
         AutomationEventOrigin, ContentBlock, DocumentSource, ImageMediaType, ImageSource, Message,
         Role, TaskEventOrigin, WorkflowEventOrigin,
@@ -281,6 +284,8 @@ pub(crate) mod test_support {
     const PEER_COMMISSION: &str = "com_01jcz6vq8hf3t9xw2y5kbn4m7a";
     const PEER_DEADLINE_MS: u64 = 1_800_000_000_000;
     const PEER_OUTCOME: &str = "completed";
+    pub(crate) const PEER_SCREENING_DETAIL: &str =
+        "0.99  injection, 0.97  addressed_to_agent  in chunk 1 of 1";
     const COMMISSION_REQUEST_OPEN: &str = "<commission-request>";
     const COMMISSION_REQUEST_CLOSE: &str = "</commission-request>";
     const COMMISSION_OUTCOME_OPEN: &str = "<commission-outcome>";
@@ -308,6 +313,17 @@ pub(crate) mod test_support {
             delivery: None,
             thread: None,
             commission: None,
+            screening: None,
+        }
+    }
+
+    pub(crate) fn screened_message_origin(kind: PeerScreeningKind) -> PeerMessageOrigin {
+        PeerMessageOrigin {
+            screening: Some(Box::new(PeerScreening {
+                kind,
+                details: vec![PEER_SCREENING_DETAIL.into()],
+            })),
+            ..peer_message_origin()
         }
     }
 
@@ -451,6 +467,14 @@ pub(crate) mod test_support {
             }
             assert_eq!(lines.next(), Some(close));
         }
+        if let Some(caution) = origin
+            .screening
+            .as_ref()
+            .and_then(|screening| screening.kind.caution())
+        {
+            assert_eq!(lines.next(), Some(caution));
+        }
+        assert!(!text.contains(PEER_SCREENING_DETAIL));
         assert!(lines.next().is_none());
     }
 

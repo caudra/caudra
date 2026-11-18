@@ -976,6 +976,7 @@ mod tests {
     /// A direct message from a session.
     fn peer_message() -> PeerMessageOrigin {
         PeerMessageOrigin {
+            screening: None,
             message_id: MESSAGE_ID.into(),
             delivery: None,
             audience: PeerAudience::Direct,

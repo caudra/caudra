@@ -51,8 +51,8 @@ pub use active::{
     resolve_active_decisions, resolve_decision_endpoint, save_decision_endpoint,
     use_decision_endpoint,
 };
-use admission::{Admission, EngineLimits, Settled};
-pub use content::{Flag, Screening, ScreeningVerdict, Unscreened, Withholding};
+use admission::{Admission, EngineLimits, Lane, Settled};
+pub use content::{ContentVerdict, Flag, Screening, ScreeningVerdict, Unscreened, Withholding};
 pub use note::{
     DecisionNote, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, PendingDecision, PendingNote,
     PendingPhase, counted, placement, score_line,
@@ -886,14 +886,15 @@ impl Decisions {
         Ok((deadline, engine))
     }
 
-    /// A content screening slot, if one is free now.
-    fn try_admit(&self) -> Option<Admission> {
-        self.0.limits.try_admit()
+    /// A content screening slot on `lane`, if one is free now.
+    fn try_admit(&self, lane: Lane) -> Option<Admission> {
+        self.0.limits.try_admit(lane)
     }
 
-    /// A content screening slot, or `None` once `until` passes without one.
-    async fn admit(&self, until: Instant) -> Option<Admission> {
-        self.0.limits.admit(until).await
+    /// A content screening slot on `lane`, or `None` once `until` passes
+    /// without one.
+    async fn admit(&self, lane: Lane, until: Instant) -> Option<Admission> {
+        self.0.limits.admit(lane, until).await
     }
 
     async fn record(

@@ -268,6 +268,7 @@ mod tests {
             delivery: None,
             thread: None,
             commission: None,
+            screening: None,
         }
     }
 

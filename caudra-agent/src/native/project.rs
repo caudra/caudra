@@ -16,8 +16,9 @@ use caudra_config::decisions::FeatureMode;
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, HistoryItem, ImageSource,
-    MessageKind, PeerAudience, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
-    StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage, WorkflowEventOrigin,
+    MessageKind, PeerAudience, PeerMessageOrigin, PeerScreening, ReasoningSource,
+    ResponsesReasoning, Role, StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage,
+    WorkflowEventOrigin,
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
 use caudra_storage::background::{JobKind, JobOwner};
@@ -224,6 +225,7 @@ carried!(
 
 carried!(
     PeerAudience,
+    PeerScreening,
     WorkOutcome,
     AssignedWork,
     HistoryVersion,

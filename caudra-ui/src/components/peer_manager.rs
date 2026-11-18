@@ -32,7 +32,7 @@ use crate::components::document_view::{DocumentMouse, DocumentView, MAX_ROWS, Pa
 use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
-use crate::components::peer_card::{ON_MACHINE, external_sender};
+use crate::components::peer_card::{ON_MACHINE, external_sender, screening_line};
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
 use crate::pointer;
 use crate::repaint::Cadence;
@@ -2633,7 +2633,13 @@ impl PeerManager {
                 .clone()
                 .unwrap_or_else(|| format!("Held: {}", literal(&review.summary.reason, false)))
         };
-        let header = format!("{identity}\n{status}");
+        let screening = review
+            .summary
+            .screening
+            .as_ref()
+            .map(|screening| format!("\n{}", screening_line(screening)))
+            .unwrap_or_default();
+        let header = format!("{identity}\n{status}{screening}");
         let header_rows = wrapped_height(&header, area.width);
         if review.resolved || review.notice.is_some() || self.decision_pending {
             let height = header_rows.min(area.height.saturating_sub(MIN_BODY_ROWS));
@@ -3538,6 +3544,7 @@ mod tests {
 
     fn held(id: &str) -> HeldMessageSummary {
         HeldMessageSummary {
+            screening: None,
             message_id: id.to_owned(),
             sender_name: TITLE.to_owned(),
             sender_machine: None,

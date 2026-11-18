@@ -18,14 +18,18 @@ use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
 use futures_lite::future;
+use serde_json::json;
 use smol::Task;
 use tracing::warn;
 
 use crate::AgentMode;
 use crate::automation::handle::AutomationHandle;
 use crate::headless::{Live, peer_name};
-use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession};
+use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource};
 use crate::permissions::PermissionManager;
+
+const MAIL_SURFACE_KEY: &str = "surface";
+const MAIL_SURFACE: &str = "peer_mail";
 
 /// What only a session's front end and its other controllers know of whether its peer may take
 /// messages and work. They set it, and the session's runtime tells its peers.
@@ -243,14 +247,21 @@ impl PeerRegistrar {
         notices: &mut Vec<PeerNotice>,
     ) -> Option<LivePeer> {
         let session_id = descriptor.session_id;
-        let registered = match &self.agent {
-            Some(agent) => self
-                .host
-                .register_agent(descriptor, &self.messaging, controls, agent),
-            None => self
-                .host
-                .register_with_controls(descriptor, &self.messaging, controls),
-        };
+        let permissions = Arc::clone(&self.permissions);
+        let screener: ScreenerSource = Arc::new(move || {
+            let decisions = permissions.decisions()?;
+            Some((
+                decisions,
+                permissions.decision_context(json!({MAIL_SURFACE_KEY: MAIL_SURFACE})),
+            ))
+        });
+        let registered = self.host.register_screened(
+            descriptor,
+            &self.messaging,
+            controls,
+            self.agent.as_ref(),
+            screener,
+        );
         let peer = registered
             .inspect_err(|error| {
                 warn!(%error, session = %session_id, "cross-session messaging registration unavailable");

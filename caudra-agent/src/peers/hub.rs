@@ -1232,6 +1232,17 @@ impl<S: MailStore> MailConnection<S> {
             MailFrame::Work { id, route, op } => self.work(id, &route, *op),
             MailFrame::Recall { id, route, read } => self.recall(id, &route, *read),
             MailFrame::Note { route, note } => self.note(&route, *note).map(|()| None),
+            MailFrame::Admitted {
+                token,
+                status,
+                reason,
+            } => {
+                let mut state = lock(&router.state);
+                state.helloed(self.endpoint)?;
+                let now = (router.options.clock)();
+                state.readmit(self.endpoint, &token, &status, reason.as_deref(), now);
+                Ok(None)
+            }
             MailFrame::Publish { id, delivery } => self.publish(id, *delivery),
             MailFrame::Commission { id, route, op } => self.commission(id, &route, *op),
             answer @ (MailFrame::Reviewed { id, .. } | MailFrame::Decided { id, .. }) => {
@@ -1603,6 +1614,51 @@ impl<S: MailStore> RouterState<S> {
         }
         self.offered.remove(&token.row);
         Ok(())
+    }
+
+    /// Records what the node at `endpoint` made of queued mail it admitted
+    /// once screening finished, so the inbox shows a hold that came after
+    /// its receipt. Mail offered elsewhere or admitted again since stays.
+    fn readmit(
+        &mut self,
+        endpoint: u64,
+        token: &SettlementToken,
+        status: &str,
+        reason: Option<&str>,
+        now: u64,
+    ) {
+        if !self
+            .offered
+            .get(&token.row)
+            .is_some_and(|owner| owner.endpoint == endpoint)
+        {
+            return;
+        }
+        let status = match status {
+            STATUS_HELD => AdmissionStatus::Held,
+            STATUS_QUEUED => AdmissionStatus::Queued,
+            _ => return,
+        };
+        let admitted = match self.store.queued_row(token.row) {
+            Ok(row) => row.is_some_and(|row| {
+                row.mail.agent == token.agent
+                    && row
+                        .admission
+                        .is_some_and(|admission| admission.token == token.nonce)
+            }),
+            Err(error) => return warn!(%error, row = token.row, "screened admission not read"),
+        };
+        if !admitted {
+            return;
+        }
+        let stored = StoredAdmission {
+            status,
+            token: token.nonce.clone(),
+            admitted_ms: now,
+        };
+        if let Err(error) = self.store.mark_admitted(token.row, &stored) {
+            warn!(%error, row = token.row, reason, "screened admission not stored");
+        }
     }
 
     fn helloed(&self, endpoint: u64) -> Result<(), MailError> {
@@ -2591,7 +2647,8 @@ mod tests {
     };
     use caudra_storage::id::{AgentId, MailTokenId, SessionId};
     use caudra_storage::mail::{
-        Admission as StoredAdmission, InboxPage, InboxQuery, MailOutcome, OutcomeKind, Settlement,
+        Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
+        Settlement,
     };
     use caudra_storage::messages::{
         GroupPolicy, HistoryChannel, MessageLog, Retention, WorkFilter,
@@ -2628,11 +2685,11 @@ mod tests {
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
-        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_INGRESS, MessageKey, PeerInfo,
-        PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, STALE_TARGET,
-        STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
-        STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token,
-        wall_ms,
+        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_FOR_REVIEW, HELD_INGRESS, MessageKey,
+        PeerInfo, PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, SCREENING,
+        STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+        STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode,
+        handle_address, lock, token, wall_ms,
     };
 
     const HUB: &str = "hub";
@@ -3133,6 +3190,40 @@ mod tests {
 
     fn reason(receipt: &SendReceipt) -> (&str, Option<&str>) {
         (receipt.status.as_str(), receipt.reason.as_deref())
+    }
+
+    #[test]
+    fn the_hub_inbox_shows_mail_its_receiver_held_after_screening() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let impostor = Node::link(&hub, NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (id, received, settlement) = holder.durable_delivery();
+        holder.answer_with(id, &received, STATUS_QUEUED, Some(SCREENING));
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(SCREENING)));
+        let held = || {
+            hub.router
+                .inbox(&InboxQuery {
+                    kinds: Vec::new(),
+                    agent: None,
+                    before: None,
+                    limit: 1,
+                })
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.kind == InboxKind::Held)
+        };
+        let admitted = MailFrame::Admitted {
+            token: settlement.token,
+            status: STATUS_HELD.into(),
+            reason: Some(HELD_FOR_REVIEW.into()),
+        };
+        impostor.receive(admitted.clone());
+        assert!(!held());
+        holder.receive(admitted);
+        assert!(held());
     }
 
     #[test_case(false; "settled")]

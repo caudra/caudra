@@ -15,10 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
 use caudra_automation::meta::is_valid_name;
+use caudra_config::decisions::FeatureMode;
 use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
 use caudra_providers::{
     HistoryItem, HistoryItemKind, Message, PeerAssignment, PeerAudience, PeerMessageOrigin,
-    PeerThread, UserOrigin,
+    PeerScreening, PeerThread, UserOrigin,
 };
 use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
@@ -38,6 +39,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::AgentMode;
+use crate::decisions::{DecisionContext, Decisions};
 #[cfg(debug_assertions)]
 use history::MessageHistory;
 pub use history::history_retention;
@@ -54,7 +56,12 @@ pub use release::{
     ReleaseRequest, ReleaseStep, ReleaseWhen, TERMINAL_GONE, TOO_MANY_RELEASES, UNKNOWN_SESSION,
     deadline_at,
 };
+pub(crate) use screening::ScreenerSource;
+#[cfg(test)]
+pub(crate) use screening::testing as screening_testing;
+use screening::{Judgement, MailVerdict, ScreenKey, Screener, Submitted, judge, screening_mode};
 use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Settlements, settle_through};
+
 use spend::{Spends, report_through};
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
@@ -82,6 +89,9 @@ pub mod ledger;
 pub mod mail;
 mod observe;
 mod release;
+mod screening;
+#[cfg(all(test, unix))]
+mod screening_tests;
 pub mod script;
 mod settlement;
 mod spend;
@@ -124,7 +134,15 @@ const CLOSED: &str = "The peer session is closed";
 const REFUSED_POLICY: &str = "Inbound messaging is refused by receiver policy";
 const HELD_POLICY: &str = "Receiver policy requires local approval";
 const HELD_BLOCKED: &str = "Receiver is blocked; local input must resume it";
-const HELD_EXTERNAL: &str = "Automatic delivery admits only sessions; a script's message needs approval or the inbound policy accept";
+const HELD_EXTERNAL: &str = "Automatic delivery admits a script's or webhook's message only once content screening finds it clean; this one needs approval or the inbound policy accept";
+/// Why a received message is queued but waits for no turn yet.
+pub const SCREENING: &str = "Content screening checks the message before the recipient sees it";
+pub const HELD_SCREENED: &str =
+    "Content screening found possible instructions to an agent; the owner must release it";
+pub const HELD_UNSCREENED: &str =
+    "Content screening could not check all of it; the owner must release it";
+/// What a sender learns of a screening hold, never what screening found.
+const HELD_FOR_REVIEW: &str = "Held for the recipient's owner to review";
 pub const HELD_INGRESS: &str =
     "The hub holds a machine's message for approval unless its ingress token accepts it";
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
@@ -500,6 +518,8 @@ pub struct HeldMessageSummary {
     /// The hub keeps the message until this session settles it, as taken
     /// or rejected, so it survives a restart.
     pub hub_queued: bool,
+    /// What content screening found, for the owner's review.
+    pub screening: Option<PeerScreening>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -597,6 +617,8 @@ struct HostInner {
     node: Arc<ArcSwapOption<String>>,
     settlements: Arc<Settlements>,
     spends: Arc<Spends>,
+    screener: Arc<Screener>,
+    _screeners: Vec<smol::Task<()>>,
 }
 
 /// A [`PeerHost`] that does not keep its host alive.
@@ -639,6 +661,9 @@ struct Presence {
 pub struct PeerSession(Arc<SessionInner>);
 
 struct SessionInner {
+    /// This registration, which a message waiting for screening reaches
+    /// once it is screened.
+    this: Weak<SessionInner>,
     route: Route,
     /// The persistent agent this registration runs as.
     agent: Option<AgentId>,
@@ -687,6 +712,9 @@ struct SessionState {
     ledger: Ledger,
     observer: Option<Arc<dyn MessageObserver>>,
     node: Arc<ArcSwapOption<String>>,
+    /// Where the session's content screening comes from; none screens
+    /// nothing, as with no decision engine.
+    screener: Option<ScreenerSource>,
 }
 
 struct Arrival {
@@ -723,6 +751,9 @@ struct InboxItem {
     released: bool,
     /// The hub's queue entry, which it keeps until this session settles it.
     settlement: Option<MailSettlement>,
+    /// Why content screening holds it for the owner, until the owner
+    /// releases it.
+    screen_hold: Option<&'static str>,
 }
 
 impl InboxItem {
@@ -747,8 +778,13 @@ impl InboxItem {
 
     fn receipt(&self) -> SendReceipt {
         match &self.state {
-            ItemState::Held(reason) => {
-                SendReceipt::new(STATUS_HELD, &self.delivery.message_id, Some(reason))
+            ItemState::Held(reason) => SendReceipt::new(
+                STATUS_HELD,
+                &self.delivery.message_id,
+                Some(outward(reason)),
+            ),
+            ItemState::Screening => {
+                SendReceipt::new(STATUS_QUEUED, &self.delivery.message_id, Some(SCREENING))
             }
             ItemState::Pending
             | ItemState::Consumed
@@ -814,7 +850,22 @@ impl InboxItem {
             epoch,
             approval_blocker: approval_blocker.map(str::to_owned),
             hub_queued: self.settlement.is_some(),
+            screening: self.origin.screening.as_deref().cloned(),
         })
+    }
+
+    /// Whether content screening found it clean in a mode that screens.
+    fn cleared(&self) -> bool {
+        self.origin.screening.is_none()
+    }
+}
+
+/// What the sender of a message held for `reason` learns.
+fn outward(reason: &str) -> &str {
+    if reason == HELD_SCREENED || reason == HELD_UNSCREENED {
+        HELD_FOR_REVIEW
+    } else {
+        reason
     }
 }
 
@@ -938,6 +989,7 @@ impl Naming {
                 })
             }),
             commission: delivery.commission.as_ref().map(CommissionTag::origin),
+            screening: None,
         }
     }
 }
@@ -951,8 +1003,11 @@ impl Name {
 }
 
 enum ItemState {
+    /// Waits for content screening, which no turn, observer or wake sees.
+    Screening,
     Pending,
     Held(String),
+
     /// Taken by an automation instead of the model, until the automation
     /// settles or releases it.
     Consumed,
@@ -1774,15 +1829,35 @@ impl PolicyHold {
     }
 }
 
-/// Why `inbound` holds what `sender` sent for review, if it does.
-fn policy_hold(inbound: &InboundPolicy, sender: &Sender) -> Option<PolicyHold> {
+/// Why `inbound` holds what `sender` sent for review, if it does. `auto`
+/// admits a script or webhook once content screening `cleared` its text,
+/// unless its ingress token holds everything.
+fn policy_hold(inbound: &InboundPolicy, sender: &Sender, cleared: bool) -> Option<PolicyHold> {
     match inbound {
         InboundPolicy::Accept if sender.external_hold => Some(PolicyHold::Script),
         InboundPolicy::Accept => None,
         InboundPolicy::Hold | InboundPolicy::Refuse => Some(PolicyHold::Policy),
         InboundPolicy::Auto if attested_session(sender) => None,
+        InboundPolicy::Auto
+            if cleared && !sender.external_hold && sender.mode != WireMode::ReadOnly =>
+        {
+            None
+        }
         InboundPolicy::Auto => Some(PolicyHold::Script),
     }
+}
+
+/// `controls` with what `agent`'s revision sets in place of the stored
+/// inbound policy and name.
+fn agent_controls(controls: Option<StoredPeerControls>, agent: &PeerAgent) -> StoredPeerControls {
+    let mut controls = controls.unwrap_or_default();
+    if let Some(inbound) = &agent.inbound {
+        controls.inbound = Some(inbound.clone());
+    }
+    if let Some(alias) = &agent.alias {
+        controls.handle = Some(alias.clone());
+    }
+    controls
 }
 
 fn stored_policy(policy: &InboundPolicy) -> StoredInboundPolicy {
@@ -1843,9 +1918,11 @@ impl PeerHost {
     /// A host that takes messages when it has the state directory `state`,
     /// whose database journals the hub mail it takes.
     fn new(bytes: Arc<AtomicUsize>, state: Option<StateDir>) -> Result<Self, String> {
+        let messaging = state.is_some();
+        let screener = Arc::new(Screener::default());
         Ok(Self(Arc::new(HostInner {
             incarnation: token()?,
-            messaging: state.is_some(),
+            messaging,
             sessions: Mutex::default(),
             presences: Mutex::default(),
             reserved: Mutex::default(),
@@ -1858,6 +1935,12 @@ impl PeerHost {
             node: Arc::default(),
             settlements: Settlements::new(state),
             spends: Spends::new(),
+            _screeners: if messaging {
+                Screener::start(&screener)
+            } else {
+                Vec::new()
+            },
+            screener,
         })))
     }
 
@@ -1920,7 +2003,31 @@ impl PeerHost {
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
     ) -> Result<PeerSession, String> {
-        self.register_as(descriptor, messaging, controls, None)
+        self.register_as(descriptor, messaging, controls, None, None)
+    }
+
+    /// [`Self::register_with_controls`], or [`Self::register_agent`] for
+    /// `agent`, for a session that screens what it receives through
+    /// `screener` from the moment it registers.
+    pub(crate) fn register_screened(
+        &self,
+        descriptor: PeerDescriptor,
+        messaging: &MessagingConfig,
+        controls: Option<StoredPeerControls>,
+        agent: Option<&PeerAgent>,
+        screener: ScreenerSource,
+    ) -> Result<PeerSession, String> {
+        let Some(agent) = agent else {
+            return self.register_as(descriptor, messaging, controls, None, Some(screener));
+        };
+        let controls = agent_controls(controls, agent);
+        self.register_as(
+            descriptor,
+            messaging,
+            Some(controls),
+            Some(agent.id),
+            Some(screener),
+        )
     }
 
     /// [`Self::register_with_controls`] for a session that runs as the
@@ -1934,14 +2041,8 @@ impl PeerHost {
         controls: Option<StoredPeerControls>,
         agent: &PeerAgent,
     ) -> Result<PeerSession, String> {
-        let mut controls = controls.unwrap_or_default();
-        if let Some(inbound) = &agent.inbound {
-            controls.inbound = Some(inbound.clone());
-        }
-        if let Some(alias) = &agent.alias {
-            controls.handle = Some(alias.clone());
-        }
-        self.register_as(descriptor, messaging, Some(controls), Some(agent.id))
+        let controls = agent_controls(controls, agent);
+        self.register_as(descriptor, messaging, Some(controls), Some(agent.id), None)
     }
 
     fn register_as(
@@ -1950,6 +2051,7 @@ impl PeerHost {
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
         agent: Option<AgentId>,
+        screener: Option<ScreenerSource>,
     ) -> Result<PeerSession, String> {
         if !self.0.messaging {
             return Err(MESSAGING_OFF.into());
@@ -2002,9 +2104,11 @@ impl PeerHost {
             session: id,
             generation: token()?,
         };
-        let session = Arc::new(SessionInner {
+        let session = Arc::new_cyclic(|this| SessionInner {
+            this: Weak::clone(this),
             host: self.0.clone(),
             agent,
+
             state: Mutex::new(SessionState {
                 canonical_cwd: descriptor.cwd.canonicalize().ok(),
                 floor,
@@ -2039,6 +2143,7 @@ impl PeerHost {
                 ledger: Ledger::new(Arc::clone(&self.0.mail), &route),
                 observer: None,
                 node: Arc::clone(&self.0.node),
+                screener,
             }),
             route,
         });
@@ -3258,7 +3363,9 @@ impl PeerSession {
         let result = match decision {
             PeerDecision::Approve => {
                 state.inbox[index].approved_epoch = Some(state.epoch);
+                state.inbox[index].screen_hold = None;
                 state.reevaluate();
+
                 // Local approval may start a turn even for a caught-up message.
                 state.inbox[index].passive = false;
                 PeerDecisionResult::Queued
@@ -3443,12 +3550,22 @@ impl PeerSession {
         };
         self.0.host.settlements.replay([agent]).await;
         let admitted = self.0.host.settlements.kept(agent).await?;
-        for AdmittedMail {
-            delivery,
-            settlement,
-            queued_until_ms,
-        } in admitted
+        for (
+            AdmittedMail {
+                delivery,
+                settlement,
+                queued_until_ms,
+            },
+            verdict,
+        ) in admitted
         {
+            if let Some(verdict) = verdict {
+                self.0
+                    .host
+                    .screener
+                    .remember(ScreenKey::of(&delivery), verdict);
+            }
+
             let delivery = Delivery {
                 target: self.0.route.target(),
                 ..delivery
@@ -3471,6 +3588,22 @@ impl PeerSession {
             }
         }
         Ok(())
+    }
+
+    /// Waits until no message here waits for content screening.
+    #[cfg(test)]
+    pub(crate) async fn screened(&self) {
+        loop {
+            let changed = self.0.host.changed.listen();
+            if !lock(&self.0.state)
+                .inbox
+                .iter()
+                .any(|item| matches!(item.state, ItemState::Screening))
+            {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Installs `observer`, which first sees every message already waiting
@@ -3784,15 +3917,17 @@ impl SessionState {
         }
     }
 
-    fn hold_reason(
-        &self,
-        delivery: &Delivery,
-        approved_epoch: Option<u64>,
-    ) -> Option<&'static str> {
+    /// Why `item` waits for review, if it does. A screening hold outlasts
+    /// every approval but the owner's release of it.
+    fn hold_reason(&self, item: &InboxItem) -> Option<&'static str> {
         if let Some(blocker) = self.approval_blocker() {
             return Some(blocker);
         }
-        if approved_epoch == Some(self.epoch)
+        if let Some(hold) = item.screen_hold {
+            return Some(hold);
+        }
+        let delivery = &item.delivery;
+        if item.approved_epoch == Some(self.epoch)
             || delivery
                 .commission
                 .as_ref()
@@ -3800,10 +3935,20 @@ impl SessionState {
         {
             return None;
         }
-        policy_hold(&self.descriptor.inbound, &delivery.sender).map(|hold| match hold {
-            PolicyHold::Script if delivery.sender.external_hold => HELD_INGRESS,
-            hold => hold.reason(),
+        policy_hold(&self.descriptor.inbound, &delivery.sender, item.cleared()).map(|hold| {
+            match hold {
+                PolicyHold::Script if delivery.sender.external_hold => HELD_INGRESS,
+                hold => hold.reason(),
+            }
         })
+    }
+
+    /// The decision engine the session screens with and its mode, unless
+    /// screening is off or has no engine.
+    fn screening(&self) -> Option<((Decisions, DecisionContext), FeatureMode)> {
+        let (decisions, context) = self.screener.as_ref().and_then(|source| source())?;
+        let mode = screening_mode(&decisions)?;
+        Some(((decisions, context), mode))
     }
 
     /// Whether stored messages may be read without checking their senders:
@@ -3850,11 +3995,14 @@ impl SessionState {
             let item = &self.inbox[index];
             if matches!(
                 item.state,
-                ItemState::Consumed | ItemState::Claimed(_) | ItemState::Staged
+                ItemState::Screening
+                    | ItemState::Consumed
+                    | ItemState::Claimed(_)
+                    | ItemState::Staged
             ) {
                 continue;
             }
-            let reason = self.hold_reason(&item.delivery, item.approved_epoch);
+            let reason = self.hold_reason(item);
             let unchanged = match (&item.state, reason) {
                 (ItemState::Pending, None) => true,
                 (ItemState::Held(held), Some(reason)) => held == reason,
@@ -3887,7 +4035,11 @@ impl SessionState {
     /// queued. A queued message the observer takes becomes consumed.
     fn offer(&mut self, index: usize) {
         let item = &self.inbox[index];
-        let Some(observer) = self.observer.as_ref().filter(|_| !item.released) else {
+        let Some(observer) = self.observer.as_ref().filter(|_| {
+            !item.released
+                && item.screen_hold.is_none()
+                && !matches!(item.state, ItemState::Screening)
+        }) else {
             return;
         };
         let message = item.observed();
@@ -3896,10 +4048,24 @@ impl SessionState {
         }
     }
 
+    /// Settles what screening means for `item`: the label it carries, the
+    /// hold only its owner may release, and whether it waits for a turn or
+    /// for review.
+    fn admit_screened(&self, item: &mut InboxItem, judgement: Judgement) {
+        item.origin.screening = judgement.screening;
+        item.screen_hold = judgement.hold;
+        item.state = self
+            .hold_reason(item)
+            .map_or(ItemState::Pending, |reason| ItemState::Held(reason.into()));
+    }
+
     /// Reports whether a received message waits for a turn or for review.
     fn report_state(&self, item: &InboxItem) {
         match &item.state {
-            ItemState::Held(reason) => self.report(&item.delivery, STATUS_HELD, Some(reason)),
+            ItemState::Held(reason) => {
+                self.report(&item.delivery, STATUS_HELD, Some(outward(reason)));
+            }
+            ItemState::Screening => self.report(&item.delivery, STATUS_QUEUED, Some(SCREENING)),
             ItemState::Pending
             | ItemState::Consumed
             | ItemState::Claimed(_)
@@ -3956,7 +4122,10 @@ impl SessionInner {
             match item.state {
                 ItemState::Claimed(_) => state.inbox.push_back(item),
                 ItemState::Staged => released += item.bytes,
-                ItemState::Pending | ItemState::Consumed | ItemState::Held(_) => {
+                ItemState::Screening
+                | ItemState::Pending
+                | ItemState::Consumed
+                | ItemState::Held(_) => {
                     released += item.bytes;
                     state.report(&item.delivery, STATUS_DROPPED, Some(CLOSED));
                 }
@@ -4018,17 +4187,38 @@ impl SessionInner {
             return Ok(None);
         }
         state.bind_names(naming);
-        let reason = state.hold_reason(&delivery, None);
-        let item = InboxItem {
+        let mut item = InboxItem {
             delivery,
             origin,
             bytes,
-            state: reason.map_or(ItemState::Pending, |reason| ItemState::Held(reason.into())),
+            state: ItemState::Screening,
             approved_epoch: None,
             passive: entry.passive,
             released: entry.released,
             settlement: entry.settlement,
+            screen_hold: None,
         };
+        let key = ScreenKey::of(&item.delivery);
+        let judgement = match state.screening() {
+            None => Some(judge(None, None)),
+            Some((_, mode)) if let Some(verdict) = self.host.screener.cached(&key) => {
+                Some(judge(Some(&verdict), Some(&mode)))
+            }
+            Some((screener, mode)) => {
+                match self.host.screener.submit(
+                    key,
+                    &item.delivery,
+                    screener,
+                    Weak::clone(&self.this),
+                ) {
+                    Submitted::Waiting => None,
+                    Submitted::Refused(verdict) => Some(judge(Some(&verdict), Some(&mode))),
+                }
+            }
+        };
+        if let Some(judgement) = judgement {
+            state.admit_screened(&mut item, judgement);
+        }
         let receipt = item.receipt();
         state.report_state(&item);
         state.bytes += bytes;
@@ -4036,6 +4226,39 @@ impl SessionInner {
         state.offer(state.inbox.len() - 1);
         self.host.changed.notify(usize::MAX);
         Ok(Some(receipt))
+    }
+
+    /// Moves the message `key` names from screening to a turn or to the
+    /// owner's review, as `verdict` means under the mode in force now. A
+    /// `verdict` of `None` means screening turned off before it found one.
+    fn screened(&self, key: &ScreenKey, verdict: Option<&MailVerdict>) {
+        let mut state = lock(&self.state);
+        let Some(index) = state.inbox.iter().position(|item| {
+            matches!(item.state, ItemState::Screening) && ScreenKey::of(&item.delivery) == *key
+        }) else {
+            return;
+        };
+        let mode = state.screening().map(|(_, mode)| mode);
+        let Some(mut item) = state.inbox.remove(index) else {
+            return;
+        };
+        state.admit_screened(&mut item, judge(verdict, mode.as_ref()));
+        let receipt = item.receipt();
+        if let Some(entry) = state.dedup.get_mut(&item.delivery.dedup_key()) {
+            entry.receipt = receipt.clone();
+        }
+        state.report_state(&item);
+        if let Some(settlement) = &item.settlement {
+            if let Some(verdict) = verdict {
+                self.host.settlements.screened(settlement, verdict);
+            }
+            if let Some((link, _)) = self.host.mail() {
+                link.admitted(settlement.token.clone(), receipt.status, receipt.reason);
+            }
+        }
+        state.inbox.insert(index, item);
+        state.offer(index);
+        self.host.changed.notify(usize::MAX);
     }
 
     /// Queues a caught-up topic message as a passive item, unless this
@@ -4204,11 +4427,15 @@ impl SessionInner {
                         text,
                     });
                     if let Some(settlement) = settlement {
-                        self.host.settlements.keep(&AdmittedMail {
-                            delivery,
-                            settlement,
-                            queued_until_ms,
-                        });
+                        let verdict = self.host.screener.cached(&ScreenKey::of(&delivery));
+                        self.host.settlements.keep(
+                            &AdmittedMail {
+                                delivery,
+                                settlement,
+                                queued_until_ms,
+                            },
+                            verdict.as_ref(),
+                        );
                     }
                     receipt
                 }
@@ -4708,7 +4935,7 @@ mod tests {
             .is_some_and(|words| valid_name(words, MESSAGE_WORDS))
     }
 
-    fn delivery(session: &PeerSession) -> Delivery {
+    pub(super) fn delivery(session: &PeerSession) -> Delivery {
         let message_id = lock(&session.0.state)
             .message_names
             .fresh(None, message_name)
@@ -5216,7 +5443,7 @@ mod tests {
 
     /// Who sent a message, as the hub attests it.
     #[derive(Clone, Copy)]
-    enum Origin {
+    pub(super) enum Origin {
         SameWorkspace,
         OtherWorkspaceAndMode,
         RemoteMachine,
@@ -5230,7 +5457,7 @@ mod tests {
     }
 
     /// `delivery` as the hub delivers it from `origin`.
-    fn sent_from(mut delivery: Delivery, origin: Origin) -> Delivery {
+    pub(super) fn sent_from(mut delivery: Delivery, origin: Origin) -> Delivery {
         let remote = SenderNode {
             id: REMOTE_NODE.into(),
             label: REMOTE_NODE.into(),

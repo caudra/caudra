@@ -41,6 +41,7 @@ CREATE TABLE mail_held (
     digest       BLOB NOT NULL CHECK (length(digest) = 32),
     envelope     TEXT NOT NULL,
     held_ms      INTEGER NOT NULL,
+    verdict      TEXT,
     UNIQUE (identity, sender_route, message_id)
 ) STRICT;
 CREATE INDEX mail_held_identity ON mail_held(identity, id);
@@ -132,6 +133,8 @@ pub struct HeldEnvelope {
     /// What the receiver admits the message from again; opaque here.
     pub envelope: String,
     pub held_ms: u64,
+    /// What content screening found in it, once it finished; opaque here.
+    pub verdict: Option<String>,
 }
 
 /// What opening an agent's conversation on this node answered.
@@ -238,6 +241,7 @@ fn held_row(row: &Row<'_>) -> Result<HeldEnvelope, SessionError> {
         })?,
         envelope: row.get(4)?,
         held_ms: from_i64(row.get(5)?, TIME_FIELD)?,
+        verdict: row.get(6)?,
     })
 }
 
@@ -328,8 +332,8 @@ impl MailJournal {
         let transaction = self.immediate()?;
         transaction.execute(
             "INSERT INTO mail_held
-             (identity, sender_route, message_id, digest, envelope, held_ms)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (
+             (identity, sender_route, message_id, digest, envelope, held_ms, verdict)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT EXISTS (
                  SELECT 1 FROM mail_journal
                  WHERE identity = ?1 AND sender_route = ?2 AND message_id = ?3
                      AND status != 'held')
@@ -341,6 +345,7 @@ impl MailJournal {
                 held.digest.as_slice(),
                 held.envelope,
                 to_i64(held.held_ms, TIME_FIELD)?,
+                held.verdict,
             ],
         )?;
         transaction.execute(
@@ -358,6 +363,23 @@ impl MailJournal {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Records what content screening found in the message `identity` keeps
+    /// from `sender_route` as `message_id`, so a restart never screens it
+    /// again. False when nothing keeps it.
+    pub fn screened(
+        &mut self,
+        identity: &AgentId,
+        sender_route: &str,
+        message_id: &str,
+        verdict: &str,
+    ) -> Result<bool, SessionError> {
+        Ok(self.database.connection().execute(
+            "UPDATE mail_held SET verdict = ?4
+             WHERE identity = ?1 AND sender_route = ?2 AND message_id = ?3",
+            params![identity.to_string(), sender_route, message_id, verdict],
+        )? > 0)
     }
 
     /// What `identity` owes the hub and the hub has not acknowledged, oldest
@@ -390,7 +412,7 @@ impl MailJournal {
     /// What `identity` holds for review, oldest first.
     pub fn held(&self, identity: &AgentId) -> Result<Vec<HeldEnvelope>, SessionError> {
         let mut statement = self.database.connection().prepare(
-            "SELECT identity, sender_route, message_id, digest, envelope, held_ms
+            "SELECT identity, sender_route, message_id, digest, envelope, held_ms, verdict
              FROM mail_held WHERE identity = ?1 ORDER BY id",
         )?;
         let rows = statement.query_map([identity.to_string()], |row| Ok(held_row(row)))?;
@@ -486,6 +508,7 @@ mod tests {
     const ROUTE: &str = "sender-route";
     const MESSAGE: &str = "message";
     const ENVELOPE: &str = "{}";
+    const VERDICT: &str = "{\"verdict\":\"clean\"}";
     const DIGEST: [u8; DIGEST_BYTES] = [1; DIGEST_BYTES];
     const OTHER_DIGEST: [u8; DIGEST_BYTES] = [2; DIGEST_BYTES];
     const NOW: u64 = 1_800_000_000_000;
@@ -614,7 +637,22 @@ mod tests {
             digest,
             envelope: ENVELOPE.into(),
             held_ms: NOW,
+            verdict: None,
         }
+    }
+
+    #[test_case(MESSAGE => Some(VERDICT.to_owned()); "kept_message")]
+    #[test_case(ROUTE => None; "other_message")]
+    fn a_screening_verdict_stays_with_the_kept_message(message: &str) -> Option<String> {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        let identity = AgentId::generate();
+        journal.hold(&held(identity, DIGEST)).unwrap();
+        let kept = journal
+            .screened(&identity, ROUTE, message, VERDICT)
+            .unwrap();
+        assert_eq!(kept, message == MESSAGE);
+        journal.held(&identity).unwrap()[0].verdict.clone()
     }
 
     #[test_case(JournalStatus::Held => 1; "held_keeps_it")]

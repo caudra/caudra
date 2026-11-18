@@ -8,7 +8,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { formatTime, type PanelSheet } from "@/devices/devices-panel"
 import { useFocusReturn } from "@/hooks/use-focus-return"
-import { InboxRefused, STALE_REVIEW, type CommissionAction, type CommissionView, type Decision, type HeldReview, type InboxItem } from "@/inbox/api"
+import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionView, type Decision, type HeldReview, type InboxItem } from "@/inbox/api"
 import { awaitsApproval, cancellable, itemKey, NO_COMMISSIONS, parties, recipient, sections, senderKind, senderName, STATE_LABELS, why } from "@/inbox/model"
 import { failureText, useApp, type AppState } from "@/store"
 import { relativeTime } from "@/workbench/source-control/graph/format"
@@ -100,6 +100,14 @@ function ReviewHeld({ item, onClose }: { item: InboxItem | null; onClose: () => 
                 <dd className="break-all">{recipient(item)}</dd>
                 <dt className="text-muted-foreground">Held because</dt>
                 <dd>{review.summary.reason}</dd>
+                {review.summary.screening && (
+                  <>
+                    <dt className="text-muted-foreground">Screening</dt>
+                    <dd className="break-words" data-testid="held-screening">
+                      {[SCREENING_LABELS[review.summary.screening.kind], ...review.summary.screening.details].join(" · ")}
+                    </dd>
+                  </>
+                )}
               </dl>
               <p className="max-h-80 overflow-auto rounded-md border bg-muted/30 p-2 whitespace-pre-wrap break-words" data-testid="held-text">
                 {review.text}

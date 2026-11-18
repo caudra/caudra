@@ -245,13 +245,13 @@ impl WorkAdmission {
     /// Whether the session `route` names may take `item`.
     pub(super) fn admits(&self, item: &WorkItem, route: &Route) -> bool {
         self.publisher(item, route)
-            .is_some_and(|sender| policy_hold(&self.inbound, &sender).is_none())
+            .is_some_and(|sender| policy_hold(&self.inbound, &sender, false).is_none())
     }
 
     /// Why the inbound policy passes over `item`, if it does.
     pub(super) fn passes_over(&self, item: &WorkItem, route: &Route) -> Option<PolicyHold> {
         self.publisher(item, route)
-            .and_then(|sender| policy_hold(&self.inbound, &sender))
+            .and_then(|sender| policy_hold(&self.inbound, &sender, false))
     }
 
     /// The publisher of `item`, unless it is a ReadOnly session, whose work
@@ -346,7 +346,7 @@ impl SessionState {
         self.approval_blocker().is_none()
             && self.reports_work()
             && sender.mode != WireMode::ReadOnly
-            && policy_hold(&self.descriptor.inbound, sender).is_none()
+            && policy_hold(&self.descriptor.inbound, sender, false).is_none()
     }
 
     fn admission(&self) -> WorkAdmission {
