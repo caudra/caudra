@@ -33,7 +33,10 @@
       "details": [],
       "anchor": {
         "tool": "structured-call"
-      }
+      },
+      "label": "shell_effect",
+      "chip": "may write",
+      "tone": "loud"
     }
   },
   {
@@ -45,7 +48,10 @@
       "feature": "shell_effect",
       "anchor": {
         "tool": "structured-call"
-      }
+      },
+      "label": "shell_effect",
+      "chip": "checking writes",
+      "tone": "pending"
     }
   },
   {
@@ -57,7 +63,8 @@
       "feature": "shell_effect",
       "anchor": {
         "tool": "structured-call"
-      }
+      },
+      "label": "shell_effect"
     }
   },
   {

@@ -2343,21 +2343,24 @@ fn session_notification(
     }
 }
 
-/// The lines of a replay: each update, and after the last of a turn the
-/// totals it carried, as the event a structured client reads them from.
+/// The lines of a replay: each update, then the events it carried, the
+/// decisions it hosts and, after the last of a turn, the turn's totals, as
+/// the events a structured client reads them from.
 fn replay_lines(sid: &SessionId, updates: Vec<SessionUpdate>) -> Vec<Line> {
     updates
         .into_iter()
         .flat_map(|mut update| {
-            let totals = structured::take_turn_totals(&mut update).and_then(|totals| {
-                frame(Notification {
-                    method: Arc::from(structured::EVENT_METHOD),
-                    params: Some(json!({ "sessionId": sid, "runId": null, "event": totals })),
-                })
-            });
+            let carried = structured::take_carried(&mut update)
+                .into_iter()
+                .filter_map(|event| {
+                    frame(Notification {
+                        method: Arc::from(structured::EVENT_METHOD),
+                        params: Some(json!({ "sessionId": sid, "runId": null, "event": event })),
+                    })
+                });
             frame(session_notification(sid, update, None))
                 .into_iter()
-                .chain(totals)
+                .chain(carried)
         })
         .collect()
 }

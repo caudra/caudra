@@ -7,7 +7,8 @@ use agent_client_protocol_schema::v1::{InitializeRequest, SessionId};
 use caudra_agent::card::{CardPolicy, Tense};
 use caudra_agent::code::output::CodeProgressEvent;
 use caudra_agent::decisions::{
-    DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision,
+    DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision, PendingPhase,
+    ScreeningVerdict,
 };
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::types::AutopilotEvent;
@@ -16,6 +17,7 @@ use caudra_agent::{
     ImageSource, QueueItemId, StoredSession, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use caudra_config::UiConfig;
+use caudra_config::config_file::project_config_path;
 use caudra_config::decisions::FeatureMode;
 use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
 use caudra_storage::StateDir;
@@ -284,6 +286,89 @@ fn structured_events_contract(_: ()) {
         assert_eq!(fixtures.len(), events.len());
         golden(wire, "events", json!(fixtures));
     });
+}
+
+fn noted(
+    feature: DecisionFeature,
+    outcome: NoteOutcome,
+    screening: Option<ScreeningVerdict>,
+) -> AgentEvent {
+    AgentEvent::from(DecisionNote {
+        screening,
+        ..DecisionNote::new(
+            feature,
+            FeatureMode::Enforce,
+            outcome,
+            BODY,
+            Vec::new(),
+            NoteAnchor::Tool(CALL.into()),
+        )
+    })
+}
+
+fn waiting(
+    feature: DecisionFeature,
+    anchor: NoteAnchor,
+    phase: Option<PendingPhase>,
+) -> PendingDecision {
+    PendingDecision {
+        feature,
+        anchor,
+        cause: None,
+        details: Vec::new(),
+        phase,
+    }
+}
+
+fn asking(feature: DecisionFeature, phase: Option<PendingPhase>) -> AgentEvent {
+    AgentEvent::DecisionPending(Box::new(waiting(
+        feature,
+        NoteAnchor::Tool(CALL.into()),
+        phase,
+    )))
+}
+
+fn settled(feature: DecisionFeature, anchor: NoteAnchor) -> AgentEvent {
+    AgentEvent::DecisionSettled(Box::new(waiting(feature, anchor, None)))
+}
+
+/// A decision event names its feature by the config key a title shows, and
+/// says what its chip reads and how loud, beside the agent's own fields: a
+/// wait that settles on a call leaves no chip, one on the turn a quiet one.
+#[test_case(noted(DecisionFeature::ShellEffect, NoteOutcome::Acted, None), DecisionFeature::ShellEffect => (Some("may write".into()), Some("loud".into())) ; "a_loud_feature_that_acted")]
+#[test_case(noted(DecisionFeature::SourceCodeContext, NoteOutcome::Acted, None), DecisionFeature::SourceCodeContext => (Some("reranked".into()), Some("acted".into())) ; "a_feature_that_acted")]
+#[test_case(noted(DecisionFeature::MemorySearch, NoteOutcome::Shadow, None), DecisionFeature::MemorySearch => (Some("would rank".into()), Some("shadow".into())) ; "a_shadow")]
+#[test_case(noted(DecisionFeature::ContentScreening, NoteOutcome::FellBack, Some(ScreeningVerdict::TimedOut)), DecisionFeature::ContentScreening => (Some("screening timed out".into()), Some("loud".into())) ; "a_screening_verdict")]
+#[test_case(asking(DecisionFeature::ShellEffect, None), DecisionFeature::ShellEffect => (Some("checking writes".into()), Some("pending".into())) ; "a_wait")]
+#[test_case(asking(DecisionFeature::ContentScreening, Some(PendingPhase::Queued)), DecisionFeature::ContentScreening => (Some("waiting to screen".into()), Some("pending".into())) ; "a_queued_wait")]
+#[test_case(settled(DecisionFeature::ContentScreening, NoteAnchor::Tool(CALL.into())), DecisionFeature::ContentScreening => (None, None) ; "a_calls_own_wait_settling")]
+#[test_case(settled(DecisionFeature::MemoryRecall, NoteAnchor::Tool(CALL.into())), DecisionFeature::MemoryRecall => (Some("no notes".into()), Some("quiet".into())) ; "a_turn_feature_settling_on_a_call")]
+#[test_case(settled(DecisionFeature::ContentScreening, NoteAnchor::History(0)), DecisionFeature::ContentScreening => (Some("nothing flagged".into()), Some("quiet".into())) ; "a_turns_wait_settling")]
+fn a_decision_event_says_its_chip_and_label(
+    event: AgentEvent,
+    feature: DecisionFeature,
+) -> (Option<String>, Option<String>) {
+    let mut sent = super::event(&event).unwrap();
+    let fields = sent.as_object_mut().unwrap();
+    let label = fields.remove(super::DECISION_LABEL);
+    let chip = fields.remove(super::DECISION_CHIP);
+    let tone = fields.remove(super::DECISION_TONE);
+
+    assert_eq!(label, Some(json!(feature.label())));
+    assert_eq!(sent, serde_json::to_value(&event).unwrap());
+    let text = |value: Option<Value>| value.map(|value| value.as_str().unwrap().to_owned());
+    (text(chip), text(tone))
+}
+
+#[test_case(false ; "hidden")]
+#[test_case(true ; "shown")]
+fn a_sessions_ui_config_reads_its_projects_show_decisions(shown: bool) {
+    let project = TempDir::new().unwrap();
+    let config = project_config_path(project.path());
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, format!("[ui]\nshow_decisions = {shown}\n")).unwrap();
+
+    assert_eq!(super::ui_config(project.path()).show_decisions, shown);
 }
 
 pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
@@ -624,9 +709,13 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
             &history,
             Path::new(CWD),
             &storage,
-            session.tool_outputs(),
-            session.tool_records(),
-            session.turn_totals(),
+            &restore::Kept {
+                outputs: session.tool_outputs(),
+                records: session.tool_records(),
+                turn_totals: session.turn_totals(),
+                decisions: &[],
+                archived: 0,
+            },
         );
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);

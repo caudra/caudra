@@ -871,6 +871,7 @@ impl TestServer {
             thinking: ThinkingConfig::Off,
             fast: false,
             boolean_options: false,
+            show_decisions: true,
             updates: ClientUpdates::default(),
             child_tier: self
                 .server

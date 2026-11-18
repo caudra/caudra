@@ -1,5 +1,6 @@
 mod active;
 mod admission;
+mod chip;
 mod content;
 #[cfg(test)]
 mod eval;
@@ -52,6 +53,7 @@ pub use active::{
     use_decision_endpoint,
 };
 use admission::{Admission, EngineLimits, Settled};
+pub use chip::{ChipWords, Tone};
 pub use content::{Flag, Screening, ScreeningVerdict, Unscreened, Withholding};
 pub use note::{
     DecisionNote, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, PendingDecision, PendingNote,

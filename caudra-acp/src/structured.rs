@@ -8,6 +8,7 @@ use agent_client_protocol_schema::v1::{
     Error as AcpError, Meta, SessionId, SessionUpdate, ToolCallStatus,
 };
 use caudra_agent::card::{CardPolicy, Tense};
+use caudra_agent::decisions::{DecisionFeature, DecisionNote, Tone};
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::types::{Abandonment, Provenance};
 use caudra_agent::{AgentEvent, History, ToolOutput};
@@ -17,6 +18,7 @@ use caudra_config::config_file::{
     project_config_path, resolve_config_dir,
 };
 use caudra_providers::ContentBlock;
+use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{CallId, SessionRef};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::tool_calls::ToolCallRecord;
@@ -82,6 +84,15 @@ pub(crate) const THINKING: &str = "thinking";
 /// What storage keeps of a replayed turn, both the key it rides its last
 /// update under and the type of the event a structured client reads it as.
 pub(crate) const TURN_TOTALS: &str = "turnTotals";
+/// The `decision` events a replayed update hosts, the key they ride it under
+/// until the replay is framed.
+const DECISIONS: &str = "decisions";
+/// The config key a decision's title names its feature by.
+const DECISION_LABEL: &str = "label";
+/// What a decision's chip says.
+const DECISION_CHIP: &str = "chip";
+/// How loud a decision's chip is.
+const DECISION_TONE: &str = "tone";
 /// The type of the event that tells a structured client what one model
 /// request of the running turn spent.
 pub(crate) const TURN_USAGE: &str = "turnUsage";
@@ -220,6 +231,11 @@ pub(crate) fn stored_output(
 }
 
 pub(crate) fn policy(cwd: &Path) -> CardPolicy {
+    CardPolicy::from(&ui_config(cwd))
+}
+
+/// The `[ui]` settings of a session in `cwd`, as its config files say now.
+pub(crate) fn ui_config(cwd: &Path) -> UiConfig {
     let loaded = (|| {
         let path = global_config_path(&resolve_config_dir()?);
         let mut settings = load_global_config(&path)?.settings;
@@ -233,10 +249,10 @@ pub(crate) fn policy(cwd: &Path) -> CardPolicy {
                 .into_config(false)
                 .map_err(|error| error.to_string())
         }) {
-        Ok(config) => CardPolicy::from(&config.ui),
+        Ok(config) => config.ui,
         Err(error) => {
-            warn!(%error, "ACP card settings could not be loaded");
-            CardPolicy::from(&UiConfig::default())
+            warn!(%error, "ACP UI settings could not be loaded");
+            UiConfig::default()
         }
     }
 }
@@ -408,6 +424,7 @@ pub(crate) fn replay(
             if let SessionUpdate::ToolCallUpdate(call) = &mut ended {
                 call.fields.status = Some(status);
             }
+            take_field(update, DECISIONS);
             extend(update, json!({ PLAIN_ONLY: true }));
             updates.insert(at, ended);
             at += 1;
@@ -455,34 +472,65 @@ fn replayed_meta(update: &mut SessionUpdate) -> Option<&mut Option<Meta>> {
 }
 
 /// Puts a replayed turn's `totals` on `update`, the last of the turn, until
-/// the replay is framed and [`take_turn_totals`] sends them after it. Answers
+/// the replay is framed and [`take_carried`] sends them after it. Answers
 /// whether `update` can carry them.
 pub(crate) fn carry_turn_totals(update: &mut SessionUpdate, totals: &Value) -> bool {
-    let Some(meta) = replayed_meta(update) else {
-        return false;
-    };
-    let namespace = meta
-        .get_or_insert_with(Meta::new)
-        .entry(META_NAMESPACE.to_owned())
-        .or_insert_with(|| json!({}));
-    namespace[TURN_TOTALS] = totals.clone();
-    true
+    carried(update)
+        .map(|namespace| namespace.insert(TURN_TOTALS.into(), totals.clone()))
+        .is_some()
 }
 
-/// Takes the totals [`carry_turn_totals`] put on `update`, which leaves the
-/// update as it was before it carried them.
-pub(crate) fn take_turn_totals(update: &mut SessionUpdate) -> Option<Value> {
+/// Puts a replayed `decision` event on `update`, the update that hosts it,
+/// after any it already carries, until the replay is framed and
+/// [`take_carried`] sends it after the update. Answers whether `update` can
+/// carry it.
+pub(crate) fn carry_decision(update: &mut SessionUpdate, decision: Value) -> bool {
+    let Some(namespace) = carried(update) else {
+        return false;
+    };
+    match namespace
+        .entry(DECISIONS)
+        .or_insert_with(|| Value::Array(Vec::new()))
+    {
+        Value::Array(decisions) => {
+            decisions.push(decision);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn carried(update: &mut SessionUpdate) -> Option<&mut Map<String, Value>> {
+    replayed_meta(update)?
+        .get_or_insert_with(Meta::new)
+        .entry(META_NAMESPACE.to_owned())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+}
+
+/// Takes the events put on `update` to send after it, its decisions then its
+/// turn's totals, which leaves the update as it was before it carried them.
+pub(crate) fn take_carried(update: &mut SessionUpdate) -> Vec<Value> {
+    let mut events = match take_field(update, DECISIONS) {
+        Some(Value::Array(decisions)) => decisions,
+        _ => Vec::new(),
+    };
+    events.extend(take_field(update, TURN_TOTALS));
+    events
+}
+
+fn take_field(update: &mut SessionUpdate, field: &str) -> Option<Value> {
     let meta = replayed_meta(update)?;
     let fields = meta.as_mut()?;
     let namespace = fields.get_mut(META_NAMESPACE)?.as_object_mut()?;
-    let totals = namespace.shift_remove(TURN_TOTALS)?;
+    let taken = namespace.shift_remove(field)?;
     if namespace.is_empty() {
         fields.shift_remove(META_NAMESPACE);
     }
     if fields.is_empty() {
         *meta = None;
     }
-    Some(totals)
+    Some(taken)
 }
 
 pub(crate) fn preview(event: &AgentEvent) -> Option<Value> {
@@ -527,11 +575,19 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         AgentEvent::TurnComplete(turn) => Some(
             json!({ "type": TURN_USAGE, "usage": turn.usage, "costUsd": turn.cost, "model": turn.model, "provider": turn.provider }),
         ),
+        AgentEvent::Decision(note) => decision(event, &note.feature, Some(note.chip())),
+        AgentEvent::DecisionPending(pending) => decision(
+            event,
+            &pending.feature,
+            Some((pending.waiting_chip(), Tone::Pending)),
+        ),
+        AgentEvent::DecisionSettled(settled) => decision(
+            event,
+            &settled.feature,
+            settled.quiet_chip().map(|words| (words, Tone::Quiet)),
+        ),
         AgentEvent::ToolPending { .. }
         | AgentEvent::ToolAnnotation { .. }
-        | AgentEvent::Decision(_)
-        | AgentEvent::DecisionPending(_)
-        | AgentEvent::DecisionSettled(_)
         | AgentEvent::ModelUsage { .. }
         | AgentEvent::Compacting
         | AgentEvent::CompactionDone { .. }
@@ -610,6 +666,29 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::SessionState(_)
         | AgentEvent::Automation(_) => None,
     }
+}
+
+/// A decision event as the agent serializes it, with the config key its
+/// title names and, when it draws one, its chip's words and tone.
+fn decision(
+    event: &AgentEvent,
+    feature: &DecisionFeature,
+    chip: Option<(&str, Tone)>,
+) -> Option<Value> {
+    let mut value = serde_json::to_value(event).ok()?;
+    let fields = value.as_object_mut()?;
+    fields.insert(DECISION_LABEL.into(), json!(feature.label()));
+    if let Some((words, tone)) = chip {
+        fields.insert(DECISION_CHIP.into(), json!(words));
+        fields.insert(DECISION_TONE.into(), json!(tone.as_str()));
+    }
+    Some(value)
+}
+
+/// The `decision` event a stored row replays as, the one its note sent live,
+/// unless this build cannot name the row's feature.
+pub(crate) fn stored_decision(row: &StoredEngineDecision) -> Option<Value> {
+    event(&AgentEvent::from(DecisionNote::from_stored(row)?))
 }
 
 /// Whether the event `event` sends adds to what a stored run replays, so a

@@ -67,6 +67,9 @@ const TASK_BACKGROUND_FEATURE: &str = "task/background";
 /// one's sessions read as they did.
 pub(crate) const REVERT_AT_FEATURE: &str = "session/revertAt";
 pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
+/// Whether a structured client draws the decision engine's decisions, as the session's
+/// `[ui] show_decisions` said when it opened.
+const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
 pub(crate) const FEATURES: [&str; 27] = [
@@ -134,6 +137,9 @@ pub(crate) fn session_meta(
         state.goal_changes();
         let handle = state.owner.handle();
         caudra[META_GOAL_STATE] = json!(GoalState::read(&handle.goal, handle.autopilot.as_ref()));
+    }
+    if client.structured {
+        caudra[META_SHOW_DECISIONS] = json!(state.show_decisions);
     }
     caudra[META_FEATURES] = json!(features);
     meta
@@ -552,6 +558,25 @@ mod tests {
         let meta = session_meta(test.session(), None, &client);
 
         meta[META_NAMESPACE].get(META_PENDING_REVERT).cloned()
+    }
+
+    #[test_case(true, true => Some(json!(true)) ; "a_structured_client_of_a_session_that_shows_them")]
+    #[test_case(true, false => Some(json!(false)) ; "a_structured_client_of_a_session_that_hides_them")]
+    #[test_case(false, true => None ; "a_plain_client_reads_as_before")]
+    fn show_decisions_rides_on_a_structured_clients_session_meta(
+        structured: bool,
+        shown: bool,
+    ) -> Option<Value> {
+        let mut test = TestServer::with_session();
+        test.session_mut().show_decisions = shown;
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+
+        let meta = session_meta(test.session(), None, &client);
+
+        meta[META_NAMESPACE].get(META_SHOW_DECISIONS).cloned()
     }
 
     #[test_case(true, true => true; "structured_owner")]
