@@ -337,6 +337,7 @@ mod tests {
     const MISSING_ASSET: &str = "/assets/missing.js";
     const DEEP_LINK: &str = "/sessions/anything";
     const MANIFEST_PATH: &str = "/manifest.webmanifest";
+    const WORKER_PATH: &str = "/sw.js";
     const NONCE_ATTRIBUTE: &str = "nonce=\"";
     const NONCE_SOURCE: &str = "'nonce-";
     const BUILD_META: &str = "<meta name=\"caudra-web-ui\" content=\"";
@@ -416,6 +417,23 @@ mod tests {
         headers.append(ACCEPT_ENCODING, HeaderValue::from_static(first));
         headers.append(ACCEPT_ENCODING, HeaderValue::from_static(second));
         assert_eq!(accepts_gzip(&headers), expected);
+    }
+
+    #[test_case(WORKER_PATH ; "root_worker")]
+    fn service_worker_is_revalidated_javascript(path: &str) {
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let (parts, body) = runtime
+            .block_on(serve(Method::GET, path.parse().unwrap(), HeaderMap::new()))
+            .into_parts();
+        let bytes = runtime.block_on(to_bytes(body, usize::MAX)).unwrap();
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(parts.headers[CONTENT_TYPE], JAVASCRIPT);
+        assert_eq!(parts.headers[CACHE_CONTROL], REVALIDATE);
+        assert!(
+            str::from_utf8(&bytes)
+                .unwrap()
+                .contains("notificationclick")
+        );
     }
 
     #[test_case(true ; "gzip")]

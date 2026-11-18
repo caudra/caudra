@@ -20,7 +20,8 @@ export interface DevicesState {
 
 export function createDevicesSlice(
   fetch: Fetch,
-  storage: TokenStorage
+  storage: TokenStorage,
+  beforeSignOut?: () => Promise<void>
 ): StateCreator<AppState, [], [], DevicesState> {
   return (set, get) => {
     const api = devicesApi(fetch, storage)
@@ -46,6 +47,8 @@ export function createDevicesSlice(
      * not save signs this browser out all the same, and the list shows it to
      * every other browser to retry. */
     async function signOut(signOff: () => Promise<void>, signsOutThis: boolean) {
+      // Subscription cleanup must never prevent device revocation.
+      if (signsOutThis) await beforeSignOut?.().catch(() => undefined)
       try {
         await signOff()
       } catch (error) {

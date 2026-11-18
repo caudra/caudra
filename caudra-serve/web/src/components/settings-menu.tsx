@@ -23,6 +23,7 @@ import { useDocsNavigation } from "@/docs/navigation"
 import { SHELL_KEYS } from "@/lib/keybindings"
 import { serverVersion } from "@/lib/server-status"
 import type { PaletteAction } from "@/palette/palette"
+import { NotificationSetting } from "@/push/settings-item"
 import { useApp } from "@/store"
 
 export const SETTINGS = "Settings"
@@ -123,6 +124,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           Keyboard shortcuts
           <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
         </DropdownMenuItem>
+        <NotificationSetting online={online} />
         <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
           <MonitorSmartphoneIcon />
           Devices…

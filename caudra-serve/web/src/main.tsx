@@ -15,6 +15,7 @@ import { recoverStaleBuild } from "@/lib/stale-build"
 import { toastNotifier } from "@/lib/toast"
 import { BUILD_META, pageBuild } from "@/lib/version"
 import { images } from "@/media/image-store"
+import { beforeSignOut, subscription } from "@/push/browser"
 import { createAppStore, StoreContext } from "@/store"
 import { migrateStoredIds } from "@/store/stored-ids"
 
@@ -59,11 +60,15 @@ const store = createAppStore({
   newPromptId: randomId,
   setTimeout: later,
   notify: toastNotifier,
+  beforeSignOut,
   dev: import.meta.env.DEV,
   bundleBuild,
 })
 store.subscribe((state, previous) => {
-  if (state.connection === "signed-out" && previous.connection !== "signed-out") images.clear()
+  if (state.connection === "signed-out" && previous.connection !== "signed-out") {
+    images.clear()
+    void subscription().then((sub) => sub?.unsubscribe()).catch(() => undefined)
+  }
 })
 const redeem = () => void store.getState().connect(takeLoginCode())
 syncSessionRoute(router, store)

@@ -14,6 +14,7 @@ mod vapid;
 
 use std::io;
 use std::net::IpAddr;
+use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,6 +173,9 @@ pub(crate) struct Registration {
     pub p256dh: String,
     pub auth: String,
     pub kind: PushKind,
+    /// Browser tabs can hold sockets open while none is focused.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub browser: bool,
     /// The newest live payload schema the app renders. An app that sends
     /// none gets no live pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,7 +184,11 @@ pub(crate) struct Registration {
 
 impl Registration {
     pub(crate) fn renders_live(&self) -> bool {
-        self.live.is_some_and(|version| version >= LIVE_VERSION)
+        !self.browser && self.live.is_some_and(|version| version >= LIVE_VERSION)
+    }
+
+    pub(crate) fn receives_alert(&self, socket_open: bool) -> bool {
+        self.browser || !socket_open
     }
 
     pub(crate) fn subscription(&self) -> Result<Subscription, PushError> {
@@ -589,6 +597,20 @@ mod tests {
         assert_eq!(headers[AUTHORIZATION], VAPID_HEADER);
         assert_eq!(topic.len(), BASE64URL_TOPIC_CHARS);
         assert!(URL_SAFE_NO_PAD.decode(topic).is_ok());
+    }
+
+    #[test_case(true, true, true ; "background_browser")]
+    #[test_case(false, true, false ; "open_app")]
+    #[test_case(false, false, true ; "closed_app")]
+    fn registration_selects_alerts(browser: bool, socket: bool, expected: bool) {
+        let sent = json!({
+            ENDPOINT_FIELD: ENDPOINT, P256DH_FIELD: URL_SAFE_NO_PAD.encode(point()),
+            AUTH_FIELD: URL_SAFE_NO_PAD.encode(AUTH), KIND_FIELD: UNIFIED_PUSH,
+            "browser": browser, LIVE_FIELD: LIVE_VERSION,
+        });
+        let registration: Registration = serde_json::from_value(sent).unwrap();
+        assert_eq!(registration.receives_alert(socket), expected);
+        assert_eq!(registration.renders_live(), !browser);
     }
 
     #[test_case(None, false ; "older_app")]

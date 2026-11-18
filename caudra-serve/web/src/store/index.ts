@@ -83,6 +83,7 @@ export type StoreDeps = ChatDeps &
     page?: PageLocation
     /** How the store tells the user something; nothing when absent. */
     notify?: Notifier
+    beforeSignOut?: () => Promise<void>
   }
 
 /** The browser's location, which a store off the web is given instead. The
@@ -117,7 +118,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createReviewSlice(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
-    ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
+    ...createDevicesSlice(deps.fetch, deps.storage, deps.beforeSignOut)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntelSlice(deps.storage)(...slice),

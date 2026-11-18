@@ -1,8 +1,7 @@
 //! When the server pushes: a session asks for permission or an answer, which
 //! a plan choice also is, finishes its turn, or fails. It watches what the
 //! event streams show of the server's own sessions and of each linked node's,
-//! and pushes to each subscribed device whose app holds no ACP socket open,
-//! as an app with one open shows the change itself.
+//! and pushes to subscribed browsers and apps without an open ACP socket.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -347,8 +346,7 @@ impl Notifier {
             .collect()
     }
 
-    /// Pushes `alert` of `session` on `node` to each subscribed device with
-    /// no ACP socket open, within its rate.
+    /// Browsers check for a focused tab when they receive the alert.
     fn alert(
         self: &Arc<Self>,
         session: SessionId,
@@ -368,7 +366,7 @@ impl Notifier {
         let now = Instant::now();
         let recipients: Vec<_> = subscribed
             .into_iter()
-            .filter(|(device, _)| !self.sockets.device_open(device))
+            .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device)))
             .filter(|(device, _)| {
                 let admitted = limit.admit(device, now);
                 if !admitted {

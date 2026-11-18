@@ -11,6 +11,7 @@ const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
 /** The workspace manifest, whose `[workspace.package]` version every crate
  * and this bundle carry. */
 const WORKSPACE_MANIFEST = resolve(import.meta.dirname, "../../Cargo.toml")
+const alias = { "@": resolve(import.meta.dirname, "src") }
 const WORKSPACE_VERSION = /^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"/m
 /** The image addon's tile columns in `draw` and `extractTile`, counted on the
  * picture rescaled to the current cell size, and the same counted on the
@@ -20,21 +21,23 @@ const IMAGE_TILE_COLUMNS: [string, string][] = [
   ["o=Math.ceil(A.width/s)", "o=Math.ceil(t.orig.width/t.origCellSize.width)"],
 ]
 
-function domFrame(): Plugin {
+function standalone(name: string, entry: string, file: string): Plugin {
   return {
-    name: "dom-frame-entry",
+    name: file,
     apply: "build",
     async closeBundle() {
       await build({
         configFile: false,
         envDir: false,
+        publicDir: false,
+        resolve: { alias },
         build: {
           emptyOutDir: false,
           lib: {
-            entry: resolve(import.meta.dirname, "src/browser/dom-frame/replayer.ts"),
-            name: "CaudraDomFrame",
+            entry: resolve(import.meta.dirname, entry),
+            name,
             formats: ["iife"],
-            fileName: () => "dom-frame/replayer.js"
+            fileName: () => file,
           }
         }
       })
@@ -91,15 +94,21 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), domFrame()],
+  plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(),
+    standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
+    standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
+    name: "root-service-worker",
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        if (req.url === "/sw.js") req.url = "/src/push/sw.ts"
+        next()
+      })
+    },
+  }],
   optimizeDeps: { exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image"] },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
-  resolve: {
-    alias: {
-      "@": resolve(import.meta.dirname, "./src"),
-    },
-  },
+  resolve: { alias },
   build: {
     manifest: true,
     rolldownOptions: {
