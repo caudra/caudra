@@ -15,6 +15,7 @@ const TRANSFORMED = [
   "standard-navigation",
   "@agentclientprotocol/sdk",
   "uniwind",
+  "lucide-react-native",
 ]
 const SCRIPTS = "\\.[jt]sx?$"
 const [babelJest, babelOptions] = require("jest-expo/jest-preset").transform[SCRIPTS]
@@ -25,7 +26,7 @@ module.exports = {
   setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
   testMatch: ["<rootDir>/src/**/*.test.tsx"],
   modulePaths: [appModules],
-  transform: { [SCRIPTS]: [babelJest, { ...babelOptions, plugins: [path.join(__dirname, "jest.dynamic-import.js")] }] },
+  transform: { "\\.(?:mjs|[jt]sx?)$": [babelJest, { ...babelOptions, plugins: [path.join(__dirname, "jest.dynamic-import.js")] }] },
   transformIgnorePatterns: [
     `/node_modules/(?!(${TRANSFORMED.join("|")}))`,
     "/node_modules/react-native-reanimated/plugin/",

@@ -1,0 +1,35 @@
+import ChevronDownIcon from "lucide-react-native/icons/chevron-down"
+import { Pressable, Text } from "react-native"
+
+import { Icon, type IconProps } from "~/ui/icon"
+
+const BUTTON = "min-h-[44px] min-w-[44px] flex-row items-center justify-center rounded-md"
+const CHIP = "gap-1.5 border border-border px-3 py-1"
+
+type IconButtonProps = Pick<IconProps, "icon" | "size" | "testID"> & {
+  label: string
+  hint?: string
+  onPress: () => void
+  disabled?: boolean
+  chipLabel?: string
+  chevron?: boolean
+}
+
+export function IconButton({ icon, size, label, hint, onPress, disabled = false, chipLabel, chevron, testID }: IconButtonProps) {
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityHint={hint}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      className={`${BUTTON} ${chipLabel ? CHIP : ""} ${disabled ? "opacity-50" : "active:bg-accent"}`}
+    >
+      <Icon icon={icon} size={size} />
+      {chipLabel && <Text className="shrink text-sm font-medium text-foreground">{chipLabel}</Text>}
+      {chevron && <Icon icon={ChevronDownIcon} size="sm" className="text-muted-foreground" />}
+    </Pressable>
+  )
+}
