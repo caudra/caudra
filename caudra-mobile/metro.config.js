@@ -7,14 +7,16 @@ const { writeWebTheme } = require("./web-theme")
 
 const projectRoot = __dirname
 const appModules = path.resolve(projectRoot, "node_modules")
+const sharedSource = path.resolve(projectRoot, "../caudra-serve/web/client/src")
+/** The web's own modules, which only the DOM components import. */
 const webSource = path.resolve(projectRoot, "../caudra-serve/web/src")
 /** The web's own packages, after this app's: DOM components reuse its editor and terminal at the versions it pins. */
 const webModules = path.resolve(projectRoot, "../caudra-serve/web/node_modules")
-const ALIASES = { "@/": webSource, "~/": path.resolve(projectRoot, "src") }
+const ALIASES = { "@/": sharedSource, "#web/": webSource, "~/": path.resolve(projectRoot, "src") }
 
 const config = getDefaultConfig(projectRoot)
 
-config.watchFolders = [webSource, webModules]
+config.watchFolders = [sharedSource, webSource, webModules]
 
 /**
  * A lazy chunk outside the server root is asked for as `/../<dir>/…`, which URL parsing collapses to

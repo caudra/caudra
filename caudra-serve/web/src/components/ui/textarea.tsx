@@ -1,7 +1,7 @@
 import * as React from "react"
 import { cn } from "cn"
 
-import { useAutoFocus } from "@/lib/soft-keyboard"
+import { useAutoFocus } from "#web/lib/soft-keyboard"
 
 function Textarea({ className, ref, autoFocus, ...props }: React.ComponentProps<"textarea">) {
   return (

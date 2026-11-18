@@ -1,6 +1,6 @@
 import type { workbenchClient } from "@/workbench/client"
 import { ticketSchema } from "@/workbench/schema"
-import { enabledSchema, eventSchema, fileInfoSchema, replySchema, type IntelEvent } from "./schema"
+import { enabledSchema, eventSchema, fileInfoSchema, replySchema, type IntelEvent } from "@/intel/schema"
 
 export async function fileInfo(client: ReturnType<typeof workbenchClient>, path: string, signal?: AbortSignal) {
   return fileInfoSchema.parse(await (await client.send(client.url("intel/file", { path }), { signal })).json())

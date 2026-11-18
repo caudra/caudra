@@ -1,8 +1,8 @@
 import { BotIcon } from "lucide-react"
 
 import { ATTENTION_LABELS, type Activity } from "@/sessions/organization"
-import { Glyph } from "@/sessions/session-row"
-import { shellsLabel, subagentsLabel } from "@/status/session-status"
+import { Glyph } from "#web/sessions/session-row"
+import { shellsLabel, subagentsLabel } from "#web/status/session-status"
 
 const PART_SEPARATOR = ", "
 

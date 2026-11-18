@@ -8,7 +8,7 @@ import { SESSIONS_SETTLE_MS } from "@/store/sessions"
 import { boardKey } from "@/store/status"
 import { errorMessage } from "@/lib/error-message"
 import { selectedWorktree } from "@/workbench/model"
-import type { Board, BoardApi, NamedCards } from "./api"
+import type { Board, BoardApi, NamedCards } from "@/board/api"
 import { readAgain } from "./model"
 
 /** What the page read of a board, at the clock the board had then. */

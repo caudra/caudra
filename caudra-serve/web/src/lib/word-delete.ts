@@ -1,4 +1,4 @@
-import { matchesKey } from "@/lib/keybindings"
+import { matchesKey } from "#web/lib/keybindings"
 
 export const DELETE_WORD_KEY = "ctrl+w"
 /** fish's path-component separators, as the TUI's `Ctrl+W` uses them: `.`, `-` and `_` stay inside a word. */

@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import { useApp } from "@/store"
 import { IntegrationFailure, PersonLabel } from "../parts"
-import type { Issue } from "../schema"
+import type { Issue } from "@/integrations/schema"
 import { IssueDetailPane } from "./detail"
 
 export const ISSUE_SEARCH_DELAY = 250

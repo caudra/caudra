@@ -6,9 +6,9 @@ import { modelGroups } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
 import {
   Select,
   SelectContent,
@@ -17,7 +17,7 @@ import {
   SelectLabel,
   SelectTrigger,
   SelectValue
-} from "@/components/ui/select"
+} from "#web/components/ui/select"
 import { modelsOf, sessionNode, useApp } from "@/store"
 
 const PICKERS = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]

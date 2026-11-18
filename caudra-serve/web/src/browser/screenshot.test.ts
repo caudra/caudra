@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { MAX_CONTEXT_BYTES, byteLength } from "@/composer/draft"
 import { MAX_GRAB_LABEL_CHARS, type GrabPayload } from "./grab"
-import type { ScreenshotMessage } from "./schema"
+import type { ScreenshotMessage } from "@/browser/schema"
 import { SHOT_FAILED, SHOT_WITHOUT_ELEMENTS, receiveScreenshot, shotContext, type ShotContext } from "./screenshot"
 
 const PAGE = "http://127.0.0.1:5173/settings"

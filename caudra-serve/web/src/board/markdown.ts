@@ -1,6 +1,6 @@
-import { UNTITLED } from "@/browser/target"
+import { UNTITLED } from "#web/browser/target"
 import { SHORT_HASH } from "@/workbench/model"
-import type { Board, BoardCard, BoardLane, CardCommit, CardRef } from "./api"
+import type { Board, BoardCard, BoardLane, CardCommit, CardRef } from "@/board/api"
 import { boardSessions, filtering, LINK_HOW, shows, type BoardFilter } from "./model"
 
 /** What copies of a card and of the board name, in the toast they share. */

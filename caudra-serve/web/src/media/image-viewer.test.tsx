@@ -2,13 +2,13 @@ import { afterEach, beforeEach, expect, mock, spyOn, test, type Mock } from "bun
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { drag, hold, lift, settled, touch, type At, type Finger } from "@/test/touch"
+import { drag, hold, lift, settled, touch, type At, type Finger } from "#web/test/touch"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { imageCache } from "./image-cache"
 import { images as shared, readImage } from "./image-store"
 import { LOADING_IMAGE } from "./client"
 import ImageViewer, { type Neighbours } from "./image-viewer"
-import { mediaKey, type ImageMedia } from "./model"
+import { mediaKey, type ImageMedia } from "@/media/model"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

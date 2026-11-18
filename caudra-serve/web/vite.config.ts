@@ -11,7 +11,7 @@ const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
 /** The workspace manifest, whose `[workspace.package]` version every crate
  * and this bundle carry. */
 const WORKSPACE_MANIFEST = resolve(import.meta.dirname, "../../Cargo.toml")
-const alias = { "@": resolve(import.meta.dirname, "src") }
+const alias = { "@": resolve(import.meta.dirname, "client/src"), "#web": resolve(import.meta.dirname, "src") }
 const WORKSPACE_VERSION = /^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"/m
 /** The image addon's tile columns in `draw` and `extractTile`, counted on the
  * picture rescaled to the current cell size, and the same counted on the

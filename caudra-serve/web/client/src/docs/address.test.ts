@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { docsAddress, placeSearch, releaseNotesPlace, sectionHeading, siteAddress } from "@/docs/address"
 import type { DocsHeading } from "@/docs/api"
-import { panelSearch } from "@/lib/layout"
+import { panelSearch } from "#web/lib/layout"
 
 const RELEASE_NOTES = "release-notes"
 

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { treatPenHoverAsMouse } from "./pen-hover"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true

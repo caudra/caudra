@@ -4,13 +4,13 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { HOME_TAB, tabId, type CenterTab, type WorktreeRef } from "@/center/model"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import type { OpenTarget } from "@/chat/machine/messages"
-import Home, { MACHINES } from "@/home/home"
+import Home, { MACHINES } from "#web/home/home"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const NODE = nodeIdSchema.parse("r".repeat(43))

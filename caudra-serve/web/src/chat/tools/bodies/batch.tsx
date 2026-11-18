@@ -1,8 +1,8 @@
 import { useMemo } from "react"
 
 import type { BatchEntry } from "@/acp/structured"
-import type { BodyProps, OutputOf } from "@/chat/tools/bodies/kit"
-import { NestedCalls, type NestedCall } from "@/chat/tools/bodies/nested"
+import type { BodyProps, OutputOf } from "#web/chat/tools/bodies/kit"
+import { NestedCalls, type NestedCall } from "#web/chat/tools/bodies/nested"
 import type { LeftBehind } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 

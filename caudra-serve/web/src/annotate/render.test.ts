@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 
 import { MAX_IMAGE_BYTES, type ImageAttachment } from "@/composer/draft"
-import type { Mark } from "./marks"
+import type { Mark } from "@/annotate/marks"
 import { MARKED_IMAGE_TOO_LARGE, withMarks } from "./render"
 
 const IMAGE: ImageAttachment = {

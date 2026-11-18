@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { useVisualViewport } from "@/hooks/use-visual-viewport"
+import { useVisualViewport } from "#web/hooks/use-visual-viewport"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

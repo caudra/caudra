@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AcpSocket } from "@/acp/socket"
 import { CLIENT_CAPABILITIES } from "@/acp/wire"
-import { MessageList } from "@/chat/message-list"
+import { MessageList } from "#web/chat/message-list"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { fixedTranscript } from "@/chat/transcript"
 import type { ChatSession, ToolCallState } from "@/chat/types"

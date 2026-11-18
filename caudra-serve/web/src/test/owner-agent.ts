@@ -6,7 +6,7 @@ import type { AcpSocket } from "@/acp/socket"
 import { createAppStore, type AppStore } from "@/store"
 import type { TokenStorage } from "@/store/shell"
 import { itemsOf } from "@/chat/reducer"
-import { toastNotifier } from "@/lib/toast"
+import { toastNotifier } from "#web/lib/toast"
 
 export const SESSION = "s1"
 export const REVISION = 3

@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { PermissionCard } from "@/chat/ask-card"
-import { ALLOW, ALLOWED, ASKED, CANCELLED, chatStory, effects, given, message, model, permission, permissionWith, REJECTS, SELF, selfReady, SESSION } from "./fixtures"
+import { PermissionCard } from "#web/chat/ask-card"
+import { ALLOW, ALLOWED, ASKED, CANCELLED, chatStory, effects, given, message, model, permission, permissionWith, REJECTS, SELF, selfReady, SESSION } from "@/chat/machine/fixtures"
 
 const POLICY_DENIED = "Saving a permission rule needs a higher link cap"
 const STOOD_IN = "[message, 9.0 MiB, not shown in the browser]"

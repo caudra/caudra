@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
-import { integrationsClient } from "../client"
-import { issueDetailSchema, issueSchema, type IssueDetail } from "../schema"
+import { integrationsClient } from "@/integrations/client"
+import { issueDetailSchema, issueSchema, type IssueDetail } from "@/integrations/schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, TIME } from "../testing"
 import { IssuePicker } from "./dialog"
 import { IssueDetailPane } from "./detail"
@@ -151,7 +151,7 @@ test("start a session picks a place, starts there and attaches the issue to its 
   const create = mock(async () => { store.setState({ activeSessionId: SESSION }) })
   store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {} })
   await click(button("Start a session"))
-  await act(async () => { await import("@/sessions/session-starter"); await import("@/sessions/place-picker") })
+  await act(async () => { await import("#web/sessions/session-starter"); await import("#web/sessions/place-picker") })
   expect(document.querySelector('[data-testid="new-session-flow"]')).not.toBeNull()
   await type(document.querySelector<HTMLInputElement>('[data-testid="cwd"]')!, "/workspace/project")
   await act(async () => { document.querySelector<HTMLFormElement>('[data-testid="place-picker"]')!.requestSubmit() })

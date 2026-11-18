@@ -2,7 +2,7 @@ import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
 import { awaitsAck, type ActiveGoal, type GoalState, type GoalVerdict, type WorkflowRun } from "@/acp/controls"
 import { MODE_OPTION } from "@/acp/wire"
-import { relativeTime } from "@/workbench/source-control/graph/format"
+import { relativeTime } from "#web/workbench/source-control/graph/format"
 import type { RestoreMode } from "@/store/controls"
 
 export const RESTORE_MODES: Record<RestoreMode, string> = {

@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import type { ElicitationSchema, SessionConfigOption } from "@agentclientprotocol/sdk"
 
-import { FormCard, PermissionCard } from "@/chat/ask-card"
+import { FormCard, PermissionCard } from "#web/chat/ask-card"
 import { SHOWN_LINES } from "@/chat/budget"
 import { MODEL_OPTION } from "@/acp/wire"
 import {
@@ -14,19 +14,19 @@ import {
   omittedNote,
   omittedSettingsNote,
   REOPEN,
-} from "@/chat/chat-pane"
-import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
+} from "#web/chat/chat-pane"
+import { Markdown, WHOLE_PARSE_MS } from "#web/chat/markdown"
 import { CLOSED_PLACEHOLDER, HELD_PLACEHOLDER } from "@/headless/composer"
-import { MessageList } from "@/chat/message-list"
+import { MessageList } from "#web/chat/message-list"
 import { instanceRow, linkedNode, permission, INSTANCE, LINKED } from "@/chat/machine/fixtures"
-import { DeferredBody, LOAD_FULL, readablePreview } from "@/chat/deferred-output"
+import { DeferredBody, LOAD_FULL, readablePreview } from "#web/chat/deferred-output"
 import { emptySession, reduce } from "@/chat/reducer"
 import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
-import { COARSE_POINTER } from "@/lib/soft-keyboard"
+import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import type { LinkedNode } from "@/nodes/api"
 import {
   HELD_DETAIL,
@@ -34,10 +34,10 @@ import {
   TAKE_OVER_DETAIL,
   TAKE_OVER_NOW_QUESTION,
   TAKING_OVER,
-} from "@/sessions/held-banner"
+} from "#web/sessions/held-banner"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { shownList } from "@/test/plain-list"
-import { LONE_SEAT, seated } from "@/test/seat"
+import { shownList } from "#web/test/plain-list"
+import { LONE_SEAT, seated } from "#web/test/seat"
 import { sourceOf } from "@/test/transcript"
 import { WAITS_FOR_CONNECTION } from "@/chat/outbox"
 import { EDIT_HELD } from "@/headless/held-prompts"

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import type { Tree } from "../schema"
+import type { Tree } from "@/workbench/schema"
 import { inWorktree } from "./working-tree"
 
 const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })

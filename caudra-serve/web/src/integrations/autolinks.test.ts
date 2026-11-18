@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { Root } from "hast"
 import { autolinkText, autolinkUrl, numberedLink, rehypeAutolinks } from "./autolinks"
-import type { Autolink } from "./schema"
+import type { Autolink } from "@/integrations/schema"
 import { completionTrigger, insertCompletion } from "./completion"
 
 const REPO = { host: "forge.example.test", repo: "team/project" }

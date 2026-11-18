@@ -2,8 +2,8 @@ import { ChevronLeftIcon, ChevronRightIcon, HandIcon, MessageCircleQuestionIcon 
 import { useEffect, useMemo, useRef, useState } from "react"
 
 import { caudraMeta } from "@/acp/meta"
-import type { AskSeat } from "@/chat/ask-actions"
-import { AskCard } from "@/chat/ask-card"
+import type { AskSeat } from "#web/chat/ask-actions"
+import { AskCard } from "#web/chat/ask-card"
 import {
   APPROVAL_NEEDED,
   askPosition,
@@ -15,20 +15,20 @@ import {
   SEAT_LABEL,
   SHOW_ASIDE,
 } from "@/chat/ask-words"
-import { actionButton, askAction, ASKED_BY, askedBy, chosen, firstControl, onAttend, type AskAction } from "@/chat/attention"
+import { actionButton, askAction, ASKED_BY, askedBy, chosen, firstControl, onAttend, type AskAction } from "#web/chat/attention"
 import { askingChild } from "@/chat/children/session"
 import { askerName } from "@/chat/children/standing"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
 import { askDraftKey, isDeferred } from "@/chat/question"
 import type { Ask, RequestId, Subagent, Transcript } from "@/chat/types"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import type { Answer } from "@/headless/asks"
-import "@/chat/attention-seat.css"
-import { keyContext } from "@/lib/keybindings"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import "#web/chat/attention-seat.css"
+import { keyContext } from "#web/lib/keybindings"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { useApp } from "@/store"
-import { onMac } from "@/terminal/clipboard"
+import { onMac } from "#web/terminal/clipboard"
 
 const MAC = onMac()
 

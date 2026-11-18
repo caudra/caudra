@@ -1,7 +1,7 @@
 import { StateEffect, StateField, type Text } from "@codemirror/state"
 import { Decoration, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view"
 
-import type { Match } from "@/workbench/occurrences"
+import type { Match } from "#web/workbench/occurrences"
 import type { FindMatch } from "./find"
 import { fileLine, type Excerpt } from "./model"
 import { rowRanges } from "./occurrences"

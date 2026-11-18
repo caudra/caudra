@@ -1,4 +1,4 @@
-import type { GitGraph, GitRefs } from "../../schema"
+import type { GitGraph, GitRefs } from "@/workbench/schema"
 import { NO_GRAPH_REQUESTS, type GraphRequest, type GraphRequests } from "./requests"
 import { NO_BRANCH_SESSIONS, type BranchSessions } from "./sessions"
 

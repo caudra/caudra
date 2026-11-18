@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { SignedOut } from "@/store/shell"
 import { integrationsClient } from "./client"
 import { IntegrationError, detailSchema, integrationsSchema, errorSchema, checkSchema, fileRevisionsSchema, threadSchema, capabilitiesSchema, searchResultSchema, viewedSchema, repositoriesSchema } from "./schema"
-import { HOST, REPO, TIME, CONNECTION, DESCRIPTOR, DETAIL, REQUEST } from "./testing"
+import { HOST, REPO, TIME, CONNECTION, DESCRIPTOR, DETAIL, REQUEST } from "#web/integrations/testing"
 
 test("parses descriptors, connections and details without losing fields", () => {
   const catalog = { integrations: [DESCRIPTOR], connections: [CONNECTION] }

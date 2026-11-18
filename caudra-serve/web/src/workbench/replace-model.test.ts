@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 
-import type { Document } from "./model"
+import type { Document } from "@/workbench/model"
 import { defaultSelection, hasDraft, replacementResult, selectedFiles, selectedMatches } from "./replace-model"
-import type { ReplaceApply, ReplacePreview } from "./schema"
+import type { ReplaceApply, ReplacePreview } from "@/workbench/schema"
 
 const HASH = "a".repeat(64)
 const NEXT_HASH = "b".repeat(64)

@@ -2,21 +2,21 @@ import { useEffect, type ComponentProps } from "react"
 import { cn } from "cn"
 import { XIcon } from "lucide-react"
 
-import { Brand } from "@/components/brand"
-import { Button } from "@/components/ui/button"
-import { SettingsMenu } from "@/components/settings-menu"
-import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
-import { HoverCardsContext, useHoverCards } from "@/hooks/use-hover-cards"
+import { Brand } from "#web/components/brand"
+import { Button } from "#web/components/ui/button"
+import { SettingsMenu } from "#web/components/settings-menu"
+import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "#web/components/shell"
+import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
 import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
   SidebarHeader,
   useSidebar,
-} from "@/components/ui/sidebar"
-import { ScopePicker } from "@/projects/scope-picker"
-import { SearchBox, SessionList } from "@/sessions/session-list"
-import { SessionRail } from "@/sessions/session-rail"
+} from "#web/components/ui/sidebar"
+import { ScopePicker } from "#web/projects/scope-picker"
+import { SearchBox, SessionList } from "#web/sessions/session-list"
+import { SessionRail } from "#web/sessions/session-rail"
 import { useApp } from "@/store"
 
 /** Lists the nodes once the server is reachable, which the event stream

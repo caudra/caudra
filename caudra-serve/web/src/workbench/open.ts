@@ -2,8 +2,8 @@ import { toast } from "sonner"
 
 import { chatTabId, worktreeRef, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import type { Attachment } from "@/composer/draft"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { usePanel } from "@/router"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import type { DiffOptions, OpenFileOptions, Placing } from "@/store/center"
 

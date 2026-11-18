@@ -2,14 +2,14 @@ import { Compartment, EditorState } from "@codemirror/state"
 import { lintGutter, setDiagnostics } from "@codemirror/lint"
 import { keymap, type EditorView } from "@codemirror/view"
 import { pathDiagnostics, type IntelHostState } from "@/store/intel"
-import { completion, completionSlot } from "@/workbench/editing"
+import { completion, completionSlot } from "#web/workbench/editing"
 import { intelCompletion } from "./completion"
 import { intelHover } from "./hover"
 import { navigation } from "./navigation"
 import { positionAt, visibleRange } from "./positions"
 import type { IntelRuntime } from "./runtime"
-import type { IntelPreferences } from "./settings"
-import type { Position, Symbol } from "./schema"
+import type { IntelPreferences } from "@/intel/settings"
+import type { Position, Symbol } from "@/intel/schema"
 
 export type IntelBinding = { runtime?: IntelRuntime; state?: IntelHostState; preferences: IntelPreferences; revision: number; open: (target: Symbol) => void; references?: (position: Position) => void; problem?: (position: Position, direction: 1 | -1) => void; cursor?: (position: Position) => void }
 export const intelSlot = new Compartment()

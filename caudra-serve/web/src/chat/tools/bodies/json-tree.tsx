@@ -1,9 +1,9 @@
 import { useState } from "react"
 
 import { brief, SUMMARY_CHARS } from "@/chat/budget"
-import { BoundedText } from "@/chat/show-more"
-import { Entries } from "@/chat/tools/bodies/kit"
-import { Button } from "@/components/ui/button"
+import { BoundedText } from "#web/chat/show-more"
+import { Entries } from "#web/chat/tools/bodies/kit"
+import { Button } from "#web/components/ui/button"
 
 /** Levels a tree shows open before the reader opens more. */
 const OPEN_LEVELS = 2

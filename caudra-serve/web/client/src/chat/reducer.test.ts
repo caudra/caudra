@@ -302,7 +302,7 @@ test("a call keeps when this page saw it start and how long the server says it t
   expect(callOf(replayed).durationMs).toBe(2_500)
 })
 
-const SETTLED_META = JSON.parse(readFileSync(new URL("./fixtures/structured/settled.json", import.meta.url), "utf8"))._meta.caudra
+const SETTLED_META = JSON.parse(readFileSync(new URL("../../../src/chat/fixtures/structured/settled.json", import.meta.url), "utf8"))._meta.caudra
 const STREAMED_ANNOTATION = "3 of 9 files"
 const streamed: ChatEvent = { type: "structured", notification: { sessionId: SESSION, runId: null, event: { type: "tool_annotation", id: CALL, annotation: STREAMED_ANNOTATION } } }
 

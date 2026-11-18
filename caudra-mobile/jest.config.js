@@ -32,7 +32,8 @@ module.exports = {
     "/node_modules/@react-native/babel-preset/",
   ],
   moduleNameMapper: {
-    "^@/(.*)$": "<rootDir>/../caudra-serve/web/src/$1",
+    "^@/(.*)$": "<rootDir>/../caudra-serve/web/client/src/$1",
+    "^#web/(.*)$": "<rootDir>/../caudra-serve/web/src/$1",
     "^~/(.*)$": "<rootDir>/src/$1",
     "^react-native-keyboard-controller$": "react-native-keyboard-controller/jest",
     ...Object.fromEntries(

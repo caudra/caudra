@@ -3,13 +3,13 @@ import { useMemo } from "react"
 import { activeTab, isWorktreeTab, worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
-import { usePanel } from "@/router"
+import { usePanel } from "#web/router"
 import { isLocalNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
 import type { CaudraWorktree } from "@/store/center"
 import { DEVICE_TOKEN } from "@/store/shell"
-import { workbenchClient } from "./client"
-import { boardWorktree, noWorktreeReason, selectedWorktree } from "./model"
-import type { CaudraKind } from "./schema"
+import { workbenchClient } from "@/workbench/client"
+import { boardWorktree, noWorktreeReason, selectedWorktree } from "@/workbench/model"
+import type { CaudraKind } from "@/workbench/schema"
 
 /** The session's directory, else the picked row's while `sessionId` is null,
  * and the projects of its process. */

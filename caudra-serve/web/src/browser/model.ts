@@ -1,5 +1,5 @@
 import type { Project } from "@/projects/api"
-import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "./schema"
+import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "@/browser/schema"
 
 const INSTALLING = new Set<InstallProgress["state"]>(["resolving", "downloading", "unpacking"])
 

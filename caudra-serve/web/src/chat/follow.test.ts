@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { follow, FOLLOWING, unseenLabel, type FollowEvent, type FollowState } from "@/chat/follow"
+import { follow, FOLLOWING, unseenLabel, type FollowEvent, type FollowState } from "#web/chat/follow"
 
 const PROMPT = "user:1"
 const POSITION = { row: "agent:7", offset: -12 }

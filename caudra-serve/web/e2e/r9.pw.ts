@@ -4,9 +4,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
-import { RENAME_FEATURE, RENAME_METHOD } from "../src/sessions/rename"
-import { NEXT_LABEL } from "../src/composer/send-keys"
+import { QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../client/src/acp/composer"
+import { RENAME_FEATURE, RENAME_METHOD } from "../client/src/sessions/rename"
+import { NEXT_LABEL } from "../client/src/composer/send-keys"
 import { trayRows } from "./queue"
 import { lastTurnMenu } from "./timeline"
 import {

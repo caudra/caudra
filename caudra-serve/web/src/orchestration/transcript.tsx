@@ -2,16 +2,16 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 
 import { pageTranscript } from "@/chat/children/reconcile"
 import { deriveRows } from "@/chat/timeline"
-import { TimelineItem } from "@/chat/timeline-row"
+import { TimelineItem } from "#web/chat/timeline-row"
 import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { sessionFeatures, useApp } from "@/store"
 import {
   TRANSCRIPT_PAGE_MESSAGES,
   TRANSCRIPT_TAIL_FEATURE,
   type TranscriptPage,
   type TranscriptPosition
-} from "./model"
+} from "@/orchestration/model"
 import { transcriptStart } from "./refresh"
 import { useRemote, useTailTranscript } from "./use-remote"
 

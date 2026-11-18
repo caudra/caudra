@@ -1,8 +1,8 @@
 import { useCallback, useState, type ReactNode } from "react"
 
 import { EFFORT_OPTION, MODEL_OPTION } from "@/acp/wire"
-import { failure, optionChoices } from "@/controls/model"
-import { Button } from "@/components/ui/button"
+import { failure, optionChoices } from "#web/controls/model"
+import { Button } from "#web/components/ui/button"
 import { controlsOf, useApp } from "@/store"
 
 export const SWITCHED_TEXT = "Switched. The next request uses it."

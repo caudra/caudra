@@ -2,13 +2,13 @@ import { useState, type DragEvent, type KeyboardEvent } from "react"
 import { cn } from "cn"
 import { ArchiveIcon, CheckIcon, EllipsisIcon, MessagesSquareIcon, PlusIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenuSeparator,
   DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { Input } from "@/components/ui/input"
-import type { BoardCard, BoardLane, Place } from "./api"
+} from "#web/components/ui/dropdown-menu"
+import { Input } from "#web/components/ui/input"
+import type { BoardCard, BoardLane, Place } from "@/board/api"
 import { dropPlace, labelTone, stepPlace } from "./model"
 
 export const CARD_DRAG_TYPE = "application/x-caudra-board-card"

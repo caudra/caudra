@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { Refused } from "@/lib/api"
 import { SignedOut } from "@/store/shell"
 import { frameTicket, mediaError, UNAVAILABLE } from "./client"
-import { frameTicketUrl, mediaUrl } from "./schema"
+import { frameTicketUrl, mediaUrl } from "@/media/schema"
 
 const HASH = "a".repeat(64)
 

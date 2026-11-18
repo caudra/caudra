@@ -1,7 +1,7 @@
 import { useEffect, useRef, type PointerEvent } from "react"
 
-import { intentOf, pointOf, pressedWithoutPointer } from "@/lib/drag"
-import type { Point } from "@/lib/edge-swipe"
+import { intentOf, pointOf, pressedWithoutPointer } from "#web/lib/drag"
+import type { Point } from "#web/lib/edge-swipe"
 
 /** How long a finger rests before a press opens a menu, as long as Radix's context menus wait. */
 export const LONG_PRESS_MS = 700

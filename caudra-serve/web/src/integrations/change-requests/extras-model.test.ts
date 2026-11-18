@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { labelColors, mergeCandidates, overlayValue, reactionTooltip, settleViewed, toggleReaction, toggleTask, viewedRange, viewedValue } from "./extras-model"
-import type { ReactionGroup } from "../schema"
+import type { ReactionGroup } from "@/integrations/schema"
 
 const GROUP: ReactionGroup = { reaction: "heart", count: 5, viewer_reacted: true, users: ["me", "ada", "grace"] }
 

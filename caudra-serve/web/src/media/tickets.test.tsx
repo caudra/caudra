@@ -6,7 +6,7 @@ import { signedIn } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { frameTicket, playTicket, svgFrameTicket } from "./client"
-import type { FileMedia, MediaSource } from "./model"
+import type { FileMedia, MediaSource } from "@/media/model"
 import PlaybackPreview, { playbackSession } from "./playback-preview"
 import SvgPreview from "./svg-preview"
 

@@ -17,7 +17,7 @@ import {
   WEB_ASK_SIDE_ANSWER,
   WEB_ASK_SIDE_QUESTION,
 } from "./model"
-import { answeredCountText, DEFERRED_QUESTION, nextUnansweredText } from "../src/chat/ask-words"
+import { answeredCountText, DEFERRED_QUESTION, nextUnansweredText } from "../client/src/chat/ask-words"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)

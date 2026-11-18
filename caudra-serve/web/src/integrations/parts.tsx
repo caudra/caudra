@@ -1,11 +1,11 @@
 import { useContext, useEffect, type ReactNode } from "react"
 import { linkable } from "@/chat/markdown-blocks"
-import { MarkdownPreviewBody } from "@/media/markdown-preview"
-import { ShellContext } from "@/components/shell"
-import { Button } from "@/components/ui/button"
+import { MarkdownPreviewBody } from "#web/media/markdown-preview"
+import { ShellContext } from "#web/components/shell"
+import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 import { SignedOut } from "@/store/shell"
-import { IntegrationError, type Person } from "./schema"
+import { IntegrationError, type Person } from "@/integrations/schema"
 
 export function IntegrationFailure({ error }: { error: unknown }) {
   const shell = useContext(ShellContext)

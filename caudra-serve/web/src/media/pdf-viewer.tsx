@@ -18,12 +18,12 @@ import {
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import "pdfjs-dist/web/pdf_viewer.css"
 
-import { useNear } from "@/chat/near"
+import { useNear } from "#web/chat/near"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { downloadBlob, mediaError, mediaRequest, UNAVAILABLE } from "./client"
-import { sourceUrl } from "./source"
+import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
-import type { PdfMedia } from "./model"
+import type { PdfMedia } from "@/media/model"
 import "./pdf.css"
 
 GlobalWorkerOptions.workerSrc = workerUrl

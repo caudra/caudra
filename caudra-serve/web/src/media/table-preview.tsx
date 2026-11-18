@@ -3,7 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 
 import { parseDelimited, TABLE_COLUMNS } from "./delimited"
 import { Download } from "./download"
-import type { FileMedia } from "./model"
+import type { FileMedia } from "@/media/model"
 import { usePreviewText } from "./resource"
 
 const ROW_HEIGHT = 36

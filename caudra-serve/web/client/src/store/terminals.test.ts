@@ -21,7 +21,7 @@ import {
   type TokenStorage,
 } from "@/store"
 import { terminalPath, terminalsPath, type TerminalInfo, type TerminalSize } from "@/terminal/api"
-import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
+import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
 import { DEFAULT_MODE } from "@/terminal/adapt"
 import { refusedText, type OpenNotice } from "@/terminal/open"
 import { DEFAULT_PREDICT } from "@/terminal/predict"

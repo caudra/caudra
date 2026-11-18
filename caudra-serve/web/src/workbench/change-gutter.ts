@@ -3,9 +3,9 @@ import { defaultHighlightStyle, foldedRanges, language, unfoldEffect } from "@co
 import { EditorState, RangeSet, StateEffect, StateField, type Text } from "@codemirror/state"
 import { Decoration, EditorView, GutterMarker, WidgetType, gutter, keymap, type DecorationSet } from "@codemirror/view"
 
-import { renderOldLines } from "@/diff/editor"
-import { HUNK_KEYS } from "@/diff/hunk"
-import { diffModel, type DiffModel, type DiffStructure, type HunkRef } from "@/diff/model"
+import { renderOldLines } from "#web/diff/editor"
+import { HUNK_KEYS } from "#web/diff/hunk"
+import { diffModel, type DiffModel, type DiffStructure, type HunkRef } from "#web/diff/model"
 import { gutterButtons } from "./gutter-buttons"
 import { minimapHighlight } from "./minimap-frame"
 import "./change-gutter.css"

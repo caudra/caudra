@@ -1,7 +1,7 @@
 import { HistoryIcon } from "lucide-react"
 
 import type { Interrupted } from "@/acp/meta"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Alert, AlertDescription, AlertTitle } from "#web/components/ui/alert"
 
 /** The titles Caudra's TUI gives the same notice. */
 export const RESUMED_TITLE = "Resumed after interruption"

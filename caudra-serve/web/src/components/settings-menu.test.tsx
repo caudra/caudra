@@ -3,14 +3,14 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "@/components/effects"
-import { SettingsMenu, settingsActions, SETTINGS } from "@/components/settings-menu"
-import type { Shell } from "@/components/shell"
-import { Shortcuts } from "@/components/shortcuts"
-import { setTheme, THEME_KEY, useAppliedTheme } from "@/components/theme"
-import { SidebarProvider } from "@/components/ui/sidebar"
-import { TooltipProvider } from "@/components/ui/tooltip"
-import { appRouter } from "@/router"
+import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
+import { SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import type { Shell } from "#web/components/shell"
+import { Shortcuts } from "#web/components/shortcuts"
+import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
+import { SidebarProvider } from "#web/components/ui/sidebar"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo } from "@/store"
 
 const DEVICES = "Devices"
@@ -175,8 +175,8 @@ test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS])("%s opens its dialog, which 
   await openMenu()
 
   await select(menuItem(title))
-  if (title === INTEGRATIONS) await act(async () => { await import("@/integrations/settings-dialog") })
-  if (title === ACCOUNTS) await act(async () => { await import("@/accounts/panel") })
+  if (title === INTEGRATIONS) await act(async () => { await import("#web/integrations/settings-dialog") })
+  if (title === ACCOUNTS) await act(async () => { await import("#web/accounts/panel") })
   await settle()
 
   const opened = sheet(title)

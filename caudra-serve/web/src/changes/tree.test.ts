@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { FileChange } from "@/acp/changes"
-import { changeTotals, changeTree, unreportedEditsExplanation, type ChangeNode } from "@/changes/tree"
+import { changeTotals, changeTree, unreportedEditsExplanation, type ChangeNode } from "#web/changes/tree"
 
 const change = (path: string, additions = 1, deletions = 0): FileChange => ({
   path,

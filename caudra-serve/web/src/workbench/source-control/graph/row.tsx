@@ -2,23 +2,23 @@ import { useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "
 import { cn } from "cn"
 import { CheckIcon, CloudIcon, CopyIcon, FileIcon, GitBranchIcon, GitCommitHorizontalIcon, TagIcon, UnlinkIcon } from "lucide-react"
 
-import { FileTypeIcon } from "@/components/file-icon"
-import { Button } from "@/components/ui/button"
+import { FileTypeIcon } from "#web/components/file-icon"
+import { Button } from "#web/components/ui/button"
 import {
   ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent,
   ContextMenuSubTrigger, ContextMenuTrigger,
-} from "@/components/ui/context-menu"
+} from "#web/components/ui/context-menu"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent,
   DropdownMenuSubTrigger, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { useOpenChangeRequest } from "@/integrations/change-requests/open"
-import { copy } from "@/lib/clipboard"
-import { SHORT_HASH } from "../../model"
+} from "#web/components/ui/dropdown-menu"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { useOpenChangeRequest } from "#web/integrations/change-requests/open"
+import { copy } from "#web/lib/clipboard"
+import { SHORT_HASH } from "@/workbench/model"
 import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
-import type { RangeFiles } from "../../schema"
+import type { RangeFiles } from "@/workbench/schema"
 import { OpenOnHostItem } from "../commit-detail"
 import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, StatusLetter } from "../parts"

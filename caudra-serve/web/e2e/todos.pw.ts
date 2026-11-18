@@ -5,7 +5,7 @@ import { promisify } from "node:util"
 
 import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_NEXT_PROMPT, TODOS_NEXT_REPLY, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
 import { delegationCard, openConversation, shoot } from "./timeline"
-import { HIDE_TODOS, TODOS } from "../src/chat/todos/model"
+import { HIDE_TODOS, TODOS } from "../client/src/chat/todos/model"
 import { startSession } from "./actions"
 
 const SHOTS = "g3-todos"

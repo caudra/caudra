@@ -1,7 +1,7 @@
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { usePanel } from "@/router"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
-import type { RequestRef } from "../schema"
+import type { RequestRef } from "@/integrations/schema"
 import { normalizeHost } from "../connection"
 
 export function useOpenChangeRequest() {

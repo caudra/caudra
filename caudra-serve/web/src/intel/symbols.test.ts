@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { enclosingSymbols, flattenSymbols } from "./symbols"
 import { symbolQuery } from "./symbol-search"
-import type { DocumentSymbol } from "./schema"
+import type { DocumentSymbol } from "@/intel/schema"
 
 const symbol = (name: string, start: number, end: number, children: DocumentSymbol[] = []): DocumentSymbol => ({ name, kind: "function", range: { start: { line: start, character: 0 }, end: { line: end, character: 0 } }, selectionRange: { start: { line: start, character: 3 }, end: { line: start, character: 7 } }, children, exactness: "exact", provider: "graph" })
 

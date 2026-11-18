@@ -1,9 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
-import { FileTypeIcon } from "@/components/file-icon"
-import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu"
-import { useTouchTargets } from "@/hooks/use-mobile"
+import { FileTypeIcon } from "#web/components/file-icon"
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { useTouchTargets } from "#web/hooks/use-mobile"
 import { groupByPath } from "./problems"
 
 const ROW_HEIGHT = 24

@@ -1,8 +1,8 @@
 import { useState } from "react"
 import { SearchIcon } from "lucide-react"
 
-import { Input } from "@/components/ui/input"
-import { PopoverBody } from "@/components/ui/popover"
+import { Input } from "#web/components/ui/input"
+import { PopoverBody } from "#web/components/ui/popover"
 
 export type PickItem = { id: string; label: string; detail?: string }
 

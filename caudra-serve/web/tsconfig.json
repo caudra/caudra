@@ -17,8 +17,9 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true,
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./client/src/*"],
+      "#web/*": ["./src/*"]
     }
   },
-  "include": ["src", "vite.config.ts", "playwright.config.ts", "e2e", "scripts"]
+  "include": ["src", "client", "vite.config.ts", "playwright.config.ts", "e2e", "scripts"]
 }

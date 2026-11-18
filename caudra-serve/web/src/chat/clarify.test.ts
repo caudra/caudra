@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 
 import { btwAskSchema } from "@/acp/btw"
 import type { AskedQuestion } from "@/acp/controls"
-import { clarification, clarifiedTask } from "@/chat/clarify"
+import { clarification, clarifiedTask } from "#web/chat/clarify"
 import type { QuestionAsk } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 

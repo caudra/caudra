@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { useInlineConfirm } from "./use-inline-confirm"
 
 export function ConfirmButton({ label, confirmation, action, ...props }: Omit<ComponentProps<typeof Button>, "onClick" | "children"> & { label: string; confirmation: string; action: () => void }) {

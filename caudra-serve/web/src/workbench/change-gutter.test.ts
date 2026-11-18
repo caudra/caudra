@@ -4,7 +4,7 @@ import { EditorState } from "@codemirror/state"
 import { EditorView, runScopeHandlers } from "@codemirror/view"
 import { javascript } from "@codemirror/lang-javascript"
 
-import { fallbackStructure } from "@/diff/model"
+import { fallbackStructure } from "#web/diff/model"
 import { changeGutter, changeHunks, changeState, revertChange, setChanges } from "./change-gutter"
 import { editing } from "./editing"
 import { UNSAVED_HUNK } from "./hunk-actions"

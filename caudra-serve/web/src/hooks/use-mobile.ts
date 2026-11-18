@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react"
 
-import { maxWidthQuery, PHONE_LAYOUT_PX, SMALL_SCREEN_PX } from "@/lib/breakpoints"
-import { COARSE_POINTER } from "@/lib/soft-keyboard"
+import { maxWidthQuery, PHONE_LAYOUT_PX, SMALL_SCREEN_PX } from "#web/lib/breakpoints"
+import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 
 function mediaQueryHook(query: string) {
   const subscribe = (onChange: () => void) => {

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act, createElement } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { toggleSetting } from "@/lib/toggle-setting"
+import { toggleSetting } from "#web/lib/toggle-setting"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

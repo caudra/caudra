@@ -1,8 +1,8 @@
 import type { Account } from "@/accounts/api"
 import { accountStates, NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage } from "@/accounts/usage"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { useAccounts } from "@/headless/use-accounts"
 import { useApp } from "@/store"
 

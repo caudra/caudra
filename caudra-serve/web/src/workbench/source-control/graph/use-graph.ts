@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import type { workbenchClient } from "../../client"
+import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
-import type { GitGraph, GraphQuery } from "../../schema"
+import type { GitGraph, GraphQuery } from "@/workbench/schema"
 import { rowGraph, type GraphRow, type RowGraph } from "./lanes"
 import { originTarget, type OriginTarget } from "./origin"
 

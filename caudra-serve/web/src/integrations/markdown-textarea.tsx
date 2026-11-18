@@ -1,6 +1,6 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps } from "react"
 import { CircleDotIcon, CircleCheckIcon, GitMergeIcon, GitPullRequestDraftIcon, UserIcon, UsersIcon } from "lucide-react"
-import { Textarea } from "@/components/ui/textarea"
+import { Textarea } from "#web/components/ui/textarea"
 import { useApp } from "@/store"
 import { IntegrationContent } from "./content"
 import { COMPLETION_DELAY_MS, COMPLETION_LIMIT, completionTrigger, insertCompletion } from "./completion"

@@ -1,8 +1,8 @@
 import { useEffect } from "react"
 
-import { SidebarMenu } from "@/components/ui/sidebar"
-import { Note } from "@/sessions/session-list"
-import { SessionRow } from "@/sessions/session-row"
+import { SidebarMenu } from "#web/components/ui/sidebar"
+import { Note } from "#web/sessions/session-list"
+import { SessionRow } from "#web/sessions/session-row"
 import { useApp } from "@/store"
 
 export default function ArchivedSessions() {

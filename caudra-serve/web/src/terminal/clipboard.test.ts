@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { opensMenu, pastesOnKey, type MenuPress } from "@/terminal/clipboard"
+import { opensMenu, pastesOnKey, type MenuPress } from "#web/terminal/clipboard"
 
 const KEY = { type: "keydown", key: "v", code: "KeyV", ctrlKey: true, altKey: false, metaKey: false }
 const MAC = true

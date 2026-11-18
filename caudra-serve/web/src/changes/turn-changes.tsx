@@ -2,12 +2,12 @@ import { lazy, Suspense, useEffect, useState } from "react"
 import { InfoIcon } from "lucide-react"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
-import { useNear } from "@/chat/near"
-import { ABOUT_CHANGES, changedFilesLabel, changeTotals, unreportedEditsExplanation } from "@/changes/tree"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { useNear } from "#web/chat/near"
+import { ABOUT_CHANGES, changedFilesLabel, changeTotals, unreportedEditsExplanation } from "#web/changes/tree"
+import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { sessionFeatures, useApp } from "@/store"
 
-const TurnFiles = lazy(() => import("@/changes/turn-files"))
+const TurnFiles = lazy(() => import("#web/changes/turn-files"))
 
 /** What the turn its prompt `messageId` started changed, under its last row. */
 export function TurnChanges({ sessionId, messageId }: { sessionId: string; messageId: string }) {

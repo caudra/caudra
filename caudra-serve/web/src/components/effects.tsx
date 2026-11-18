@@ -1,7 +1,7 @@
 import { useEffect } from "react"
 
-import { choiceSetting } from "@/lib/choice-setting"
-import { pageGpu, type Gpu } from "@/lib/gpu"
+import { choiceSetting } from "#web/lib/choice-setting"
+import { pageGpu, type Gpu } from "#web/lib/gpu"
 
 export const EFFECTS = [
   ["auto", "Auto"],

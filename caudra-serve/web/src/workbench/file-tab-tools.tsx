@@ -1,14 +1,14 @@
 import { lazy, Suspense } from "react"
 import { worktreeKey, type TabId, type WorktreeRef } from "@/center/model"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
 import { useApp } from "@/store"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
-import { dirty, type Document } from "./model"
+import { dirty, type Document } from "@/workbench/model"
 import type { Workbench } from "./use-workbench"
 
-const IntelStatus = lazy(() => import("@/intel/status"))
+const IntelStatus = lazy(() => import("#web/intel/status"))
 
 export const SAVE = "Save"
 export const SAVING = "Saving…"

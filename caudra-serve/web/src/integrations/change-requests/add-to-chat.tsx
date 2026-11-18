@@ -1,9 +1,9 @@
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { byteLength, type Attachment } from "@/composer/draft"
 import { randomId } from "@/lib/random-id"
-import { usePanel } from "@/router"
-import { useAddToChat } from "@/workbench/open"
-import type { Capabilities, ChangeRequestDetail, Check, Thread } from "../schema"
+import { usePanel } from "#web/router"
+import { useAddToChat } from "#web/workbench/open"
+import type { Capabilities, ChangeRequestDetail, Check, Thread } from "@/integrations/schema"
 import { requestNames } from "./naming"
 
 export function requestText(request: ChangeRequestDetail, capabilities?: Capabilities): string {

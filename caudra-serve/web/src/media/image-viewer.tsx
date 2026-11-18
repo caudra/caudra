@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react"
 
-import { useCoarsePointer } from "@/hooks/use-mobile"
-import { copiedImage } from "@/lib/clipboard"
-import { useSwipePager } from "@/lib/swipe-pager"
+import { useCoarsePointer } from "#web/hooks/use-mobile"
+import { copiedImage } from "#web/lib/clipboard"
+import { useSwipePager } from "#web/lib/swipe-pager"
 import { downloadBlob, LOADING_IMAGE, mediaError } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { drawImage, imageCache, type DecodedImage, type ImageCache } from "./image-cache"
 import { imageKey, images as shared, readImage } from "./image-store"
-import { mediaKey, type ImageMedia } from "./model"
+import { mediaKey, type ImageMedia } from "@/media/model"
 
 const MIN_ZOOM = 1
 const MAX_ZOOM = 8

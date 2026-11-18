@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react"
 
 import type { ChangeDiff as TurnDiff, TurnChanges } from "@/acp/changes"
-import { FileLink } from "@/chat/file-link"
-import { ChangeDiff } from "@/chat/change-diff"
-import { DiffPending } from "@/diff/pending"
-import { changeTree, type ChangeNode } from "@/changes/tree"
+import { FileLink } from "#web/chat/file-link"
+import { ChangeDiff } from "#web/chat/change-diff"
+import { DiffPending } from "#web/diff/pending"
+import { changeTree, type ChangeNode } from "#web/changes/tree"
 import { useApp } from "@/store"
 
 const KIND_MARKS = { added: "A", modified: "M", deleted: "D" } as const

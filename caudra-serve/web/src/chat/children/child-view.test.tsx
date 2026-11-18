@@ -10,7 +10,7 @@ import { createAppStore, NO_CONTROLS, StoreContext, type AppStore } from "@/stor
 
 import { ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
 import { UnreadGuidance } from "./unread-guidance"
-import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, UNREAD_GUIDANCE } from "./words"
+import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, UNREAD_GUIDANCE } from "@/chat/children/words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 

@@ -2,10 +2,10 @@ import { useId, useLayoutEffect, useRef, useState } from "react"
 
 import { percentOf, rateLabel, type PrefillProgress } from "@/chat/prefill"
 import { formatTokens } from "@/chat/turn/facts"
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
-import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "@/status/prefill-words"
-import "@/status/strip.css"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { Popover, PopoverAnchor, PopoverContent } from "#web/components/ui/popover"
+import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "#web/status/prefill-words"
+import "#web/status/strip.css"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 
 const PERCENT = 100
 const MOUSE = "mouse"

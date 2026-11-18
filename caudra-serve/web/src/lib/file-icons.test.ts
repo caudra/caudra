@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { file, fileExtensions, fileNames, folder, folderExpanded, folderNames, folderNamesExpanded, light } from "material-icon-theme/dist/material-icons.json"
 
-import { fileIcon, folderIcon, iconUrl } from "@/lib/file-icons"
+import { fileIcon, folderIcon, iconUrl } from "#web/lib/file-icons"
 
 test.each([
   ["Cargo.toml", "toml"],

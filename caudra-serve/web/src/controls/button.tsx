@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react"
 
-const ControlsPanel = lazy(() => import("@/controls/panel"))
+const ControlsPanel = lazy(() => import("#web/controls/panel"))
 
 export const SESSION_CONTROLS = "Controls"
 

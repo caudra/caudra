@@ -17,7 +17,7 @@ import {
   type ActiveGoal,
   type GoalState,
 } from "@/acp/controls"
-import { GoalChip } from "@/chat/chat-actions"
+import { GoalChip } from "#web/chat/chat-actions"
 import { chatStory, DROPPED_CLOSE, given, selfReady, SELF } from "@/chat/machine/fixtures"
 import { update } from "@/chat/machine/update"
 import {
@@ -40,11 +40,11 @@ import {
   goalSummary,
   lastCheckText,
   setAtText,
-} from "@/controls/model"
-import ControlsPanel from "@/controls/panel"
+} from "#web/controls/model"
+import ControlsPanel from "#web/controls/panel"
 import { controlsOf, StoreContext, type AppStore } from "@/store"
 import { NO_CONTROLS } from "@/store/controls"
-import { listing, opened, SESSION, until } from "@/test/owner-agent"
+import { listing, opened, SESSION, until } from "#web/test/owner-agent"
 
 const CONDITION = "The test suite passes"
 const REPLACEMENT = "The release notes are written"

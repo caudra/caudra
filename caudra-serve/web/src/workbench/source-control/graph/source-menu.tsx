@@ -3,10 +3,10 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type R
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem,
   DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import type { GitRefs, GraphSource } from "../../schema"
+} from "#web/components/ui/dropdown-menu"
+import type { GitRefs, GraphSource } from "@/workbench/schema"
 import { splitRemoteBranch } from "./format"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 
 const REF = "ref:"
 const SOURCES = [

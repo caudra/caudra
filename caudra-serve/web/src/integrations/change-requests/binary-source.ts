@@ -1,9 +1,9 @@
 import { z } from "zod"
-import type { BinarySideName, BinarySource } from "@/binary/source"
-import { mediaRequest } from "@/media/client"
+import type { BinarySideName, BinarySource } from "#web/binary/source"
+import { mediaRequest } from "#web/media/client"
 import { previewKind } from "@/media/model"
-import { MEDIA_UNAVAILABLE } from "@/media/remote"
-import type { ChangedFile, fileRevisionsSchema, RequestRef } from "../schema"
+import { MEDIA_UNAVAILABLE } from "#web/media/remote"
+import type { ChangedFile, fileRevisionsSchema, RequestRef } from "@/integrations/schema"
 
 const TICKET_CACHE_MS = 5 * 60 * 1000
 const MEDIA_SUBTYPES: Record<string, string> = { jpg: "jpeg", mp3: "mpeg", m4a: "mp4", oga: "ogg", opus: "ogg", mov: "quicktime", ogv: "ogg", m4v: "mp4" }

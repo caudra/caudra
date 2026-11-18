@@ -1,10 +1,10 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import type { Options } from "react-markdown"
-import { LINK_STYLE, MarkdownLink, MarkdownPlugins } from "@/chat/markdown"
-import { createMediaResolver, MediaResolver } from "@/media/remote"
+import { LINK_STYLE, MarkdownLink, MarkdownPlugins } from "#web/chat/markdown"
+import { createMediaResolver, MediaResolver } from "#web/media/remote"
 import { useApp } from "@/store"
 import { connectionForHost, descriptorForHost, sameHost } from "./connection"
-import type { Capabilities, Repo, RequestRef } from "./schema"
+import type { Capabilities, Repo, RequestRef } from "@/integrations/schema"
 import { autolinkUrl, numberedLink, rehypeAutolinks } from "./autolinks"
 import { useOpenChangeRequest } from "./change-requests/open"
 

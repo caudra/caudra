@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import fixture from "../chat/fixtures/structured/HtmlRender.json"
+import fixture from "#web/chat/fixtures/structured/HtmlRender.json"
 import frameTicket from "./frame-ticket.json"
 import playTickets from "./play-ticket.json"
 import svgFrameTickets from "./svg-frame-ticket.json"

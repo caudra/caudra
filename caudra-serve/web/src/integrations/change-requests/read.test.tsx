@@ -6,7 +6,7 @@ import { ChangeRequestList, RepoPullRequests } from "./list"
 import { conversationItems, newestChangeRequest } from "./model"
 import ChangeRequestTab from "./tab"
 import { BINARY_DIFF } from "./files"
-import { NO_PREVIEW } from "@/binary/diff"
+import { NO_PREVIEW } from "#web/binary/diff"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, REQUEST, TIME } from "../testing"
 
 afterEach(cleanup)

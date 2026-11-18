@@ -2,9 +2,9 @@ import type { ComponentProps, ReactNode } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { useTouchTargets } from "@/hooks/use-mobile"
+import { Button } from "#web/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { useTouchTargets } from "#web/hooks/use-mobile"
 import type { ChangeRow, Status } from "./model"
 import type { GitRunner } from "./use-git"
 

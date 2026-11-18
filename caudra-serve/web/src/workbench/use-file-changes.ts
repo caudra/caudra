@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
-import { useLiveStructure } from "@/diff/live"
-import type { HunkRef } from "@/diff/model"
+import { useLiveStructure } from "#web/diff/live"
+import type { HunkRef } from "#web/diff/model"
 import type { FileChanges } from "./change-gutter"
 import { useFileDiff } from "./diff-body"
 import type { ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { UNSAVED_HUNK, useHunkActions } from "./hunk-actions"
-import { dirty } from "./model"
+import { dirty } from "@/workbench/model"
 
 const UPDATING_CHANGES = "Waiting for the saved changes."
 

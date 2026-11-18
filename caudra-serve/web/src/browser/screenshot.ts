@@ -18,7 +18,7 @@ import {
   grabPayloadSchema,
   sourceText
 } from "./grab"
-import type { ScreenshotMessage, ShotArea } from "./schema"
+import type { ScreenshotMessage, ShotArea } from "@/browser/schema"
 
 export const SHOT_FAILED = "The screenshot failed. Try again."
 export const SHOT_WITHOUT_ELEMENTS =

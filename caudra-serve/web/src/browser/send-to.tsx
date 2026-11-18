@@ -11,9 +11,9 @@ import {
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger
-} from "@/components/ui/dropdown-menu"
+} from "#web/components/ui/dropdown-menu"
 import { inProject, type Project } from "@/projects/api"
-import { usePanel } from "@/router"
+import { usePanel } from "#web/router"
 import { projectsOf, useApp } from "@/store"
 import { sessionBrowserProject } from "./discovery"
 import type { BrowserTab } from "./page"

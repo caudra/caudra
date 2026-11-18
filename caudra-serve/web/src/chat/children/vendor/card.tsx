@@ -1,18 +1,18 @@
 import { memo, useContext, useMemo } from "react"
 
-import { Markdown } from "@/chat/markdown"
-import { ChildControls } from "@/chat/subagent-card"
-import { Details } from "@/chat/tools/bodies/kit"
-import { Qualifier } from "@/chat/tools/header"
+import { Markdown } from "#web/chat/markdown"
+import { ChildControls } from "#web/chat/subagent-card"
+import { Details } from "#web/chat/tools/bodies/kit"
+import { Qualifier } from "#web/chat/tools/header"
 import { ServicesContext, useChildCalls, useShownItem } from "@/chat/transcript"
 import type { Subagent, ToolCallState } from "@/chat/types"
-import { TaskLink } from "@/orchestration/task-link"
+import { TaskLink } from "#web/orchestration/task-link"
 
 import { ChildFacts, ChildFrame, ChildTime, ChildUsage, COMPACT_LINK, Ending, NESTED_DEPTH, StandingIcons, StepLine, StepList } from "../delegation-card"
 import { useDelegated, useParent, useSubagent } from "../source"
-import { childAsking, childStanding } from "../standing"
-import { DELEGATED, DELEGATING } from "../words"
-import { cardKind } from "./links"
+import { childAsking, childStanding } from "@/chat/children/standing"
+import { DELEGATED, DELEGATING } from "@/chat/children/words"
+import { cardKind } from "@/chat/children/vendor/links"
 
 /** How the server titles a child's call on its parent's transcript: the child's label, then the call's own title. */
 const TITLE_SEPARATOR = ": "

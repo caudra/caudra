@@ -12,7 +12,7 @@ import {
   type TailPage,
   type TranscriptWindow
 } from "./refresh"
-import { TRANSCRIPT_PAGE_MESSAGES, type TranscriptPage, type TranscriptPosition } from "./model"
+import { TRANSCRIPT_PAGE_MESSAGES, type TranscriptPage, type TranscriptPosition } from "@/orchestration/model"
 
 const fixture = (name: string) =>
   JSON.parse(

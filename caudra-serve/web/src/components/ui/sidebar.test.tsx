@@ -2,8 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { Sidebar, SidebarProvider, useSidebar } from "@/components/ui/sidebar"
-import { drag, settled, type At } from "@/test/touch"
+import { Sidebar, SidebarProvider, useSidebar } from "#web/components/ui/sidebar"
+import { drag, settled, type At } from "#web/test/touch"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

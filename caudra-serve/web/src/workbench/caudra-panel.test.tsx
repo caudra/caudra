@@ -4,7 +4,7 @@ import { act } from "react"
 import { SELF_NODE } from "@/lib/node"
 import { CAUDRA_SPLIT, CaudraPanel } from "./caudra-panel"
 import type { HostedWorkbench } from "./editors"
-import type { CaudraMount } from "./schema"
+import type { CaudraMount } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
 
 const CONFIG: CaudraMount = { kind: "config", id: "caudra.config", root: "/home/me/.config/caudra" }

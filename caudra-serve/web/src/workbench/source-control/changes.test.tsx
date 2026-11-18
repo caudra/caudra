@@ -3,7 +3,7 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
-import type { CommitRequest, GitRefs, GitStatus } from "../schema"
+import type { CommitRequest, GitRefs, GitStatus } from "@/workbench/schema"
 import { CHANGES_VIEW } from "./file-view"
 import { SPLIT_LAYOUT } from "."
 import { NESTED_REPOSITORY } from "./change-list"

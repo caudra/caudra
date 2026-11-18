@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
+import { extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
 
 const NORMAL = { applicationCursor: false, control: false }
 const APPLICATION = { applicationCursor: true, control: false }

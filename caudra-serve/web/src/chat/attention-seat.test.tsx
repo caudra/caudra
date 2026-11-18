@@ -26,15 +26,15 @@ import {
   SUBMIT,
   UNANSWERED_MARK,
 } from "@/chat/ask-words"
-import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "@/chat/attention"
-import { clarification } from "@/chat/clarify"
+import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "#web/chat/attention"
+import { clarification } from "#web/chat/clarify"
 import { SHOWN_LINES } from "@/chat/budget"
-import { askedBy } from "@/chat/attention"
-import { AttentionSeat } from "@/chat/attention-seat"
+import { askedBy } from "#web/chat/attention"
+import { AttentionSeat } from "#web/chat/attention-seat"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { QuestionAsk } from "@/chat/question"
 import type { Ask, ChatSession, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
-import { quietStore, SEAT_SESSION, seated, seatSession } from "@/test/seat"
+import { quietStore, SEAT_SESSION, seated, seatSession } from "#web/test/seat"
 import { runAt, sessionOf } from "@/test/transcript"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true

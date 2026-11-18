@@ -6,7 +6,7 @@ import {
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, serverMessageSchema, statusSchema, ticketRequestSchema,
-} from "./schema"
+} from "@/browser/schema"
 
 const PROJECT = "p 1"
 const TAB = "8A1F"

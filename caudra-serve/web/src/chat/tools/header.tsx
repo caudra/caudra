@@ -14,12 +14,12 @@ import {
 import type { ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
-import { Clock } from "@/chat/clock-leaf"
-import { keepFoldInSight, measureHeader, STICKY_HEADER } from "@/chat/sticky"
+import { Clock } from "#web/chat/clock-leaf"
+import { keepFoldInSight, measureHeader, STICKY_HEADER } from "#web/chat/sticky"
 import { BLANK_CLOCK, EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
-import { cn } from "@/lib/utils"
-import "@/chat/tools/tools.css"
+import { cn } from "#web/lib/utils"
+import "#web/chat/tools/tools.css"
 
 /** The glyph each settled or waiting state draws; running and stopping draw the spinner. */
 const STATE_ICONS: Partial<Record<Execution, LucideIcon>> = {

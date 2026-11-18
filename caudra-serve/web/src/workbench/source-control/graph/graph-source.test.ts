@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import type { GraphSource } from "../../schema"
+import type { GraphSource } from "@/workbench/schema"
 import { AUTO_SOURCE, keepSource, MAX_GRAPH_SOURCES, storedSource } from "./graph-source"
 
 const HERE = "node/instance/here"

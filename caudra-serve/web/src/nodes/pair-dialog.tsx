@@ -1,10 +1,10 @@
 import { CheckIcon, LinkIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
-import { InterfacePicker, useChosenInterface } from "@/components/interface-picker"
-import { QrCode } from "@/components/qr-code"
-import { Button } from "@/components/ui/button"
-import { useCopied } from "@/hooks/use-copied"
+import { InterfacePicker, useChosenInterface } from "#web/components/interface-picker"
+import { QrCode } from "#web/components/qr-code"
+import { Button } from "#web/components/ui/button"
+import { useCopied } from "#web/hooks/use-copied"
 import {
   Dialog,
   DialogBody,
@@ -14,10 +14,10 @@ import {
   DialogHeader,
   DialogTitle,
   DialogTrigger,
-} from "@/components/ui/dialog"
+} from "#web/components/ui/dialog"
 import { invitationChoices, linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
-import { countdown, useNow } from "@/lib/countdown"
+import { countdown, useNow } from "#web/lib/countdown"
 import type { Qr } from "@/lib/qr"
 
 export const PAIR_DETAIL =

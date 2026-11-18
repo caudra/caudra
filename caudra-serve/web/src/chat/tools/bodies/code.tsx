@@ -1,10 +1,10 @@
 import { useMemo } from "react"
 
 import type { CodeCall } from "@/acp/structured"
-import { CodeBlock } from "@/chat/code-block"
-import { JsonTree } from "@/chat/tools/bodies/json-tree"
-import { Caption, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
-import { NestedCalls, type NestedCall } from "@/chat/tools/bodies/nested"
+import { CodeBlock } from "#web/chat/code-block"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
+import { Caption, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { NestedCalls, type NestedCall } from "#web/chat/tools/bodies/nested"
 import type { Execution } from "@/chat/types"
 
 type Outcome = OutputOf<"Code">["outcome"]

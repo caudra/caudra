@@ -12,7 +12,7 @@ import {
   wheelDelta
 } from "./input"
 import { ownership, selectedProject } from "./model"
-import type { ClientMessage } from "./schema"
+import type { ClientMessage } from "@/browser/schema"
 
 const RECT = { left: 30, top: 60, width: 640, height: 400 }
 const VIEWPORT = { width: 1280, height: 800 }

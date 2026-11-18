@@ -2,7 +2,7 @@ import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 import { expect, test } from "bun:test"
 
 import type { WorkflowRun } from "@/acp/controls"
-import { mergedRuns, optionChoices, pendingMode, runActions } from "@/controls/model"
+import { mergedRuns, optionChoices, pendingMode, runActions } from "#web/controls/model"
 
 const RUN_ID = "run-1"
 

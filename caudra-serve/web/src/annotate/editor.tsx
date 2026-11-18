@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react"
 import { ZoomInIcon, ZoomOutIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent } from "@/components/ui/dialog"
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogContent } from "#web/components/ui/dialog"
 import { EditorHelp } from "./help"
 import { canRedo, canUndo, commit, redo, startHistory, undo } from "./history"
 import { MAC, editorAction, keyTitle, pickedColor, type EditorAction } from "./keys"
@@ -31,7 +31,7 @@ import {
   type MarkStyle,
   type Point,
   type Size
-} from "./marks"
+} from "@/annotate/marks"
 import { drawMarks, drawSelection, drawSelectionBox, measureWith, pictureBlob, type Picture } from "./render"
 import { ActionButton, SIZES, TOOL_ACTIONS, Toolbar, type EditorTool } from "./toolbar"
 import {

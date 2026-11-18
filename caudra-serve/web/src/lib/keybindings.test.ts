@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { altLetterContext, CHAT_KEYS, dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
+import { altLetterContext, CHAT_KEYS, dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "#web/lib/keybindings"
 
 const SHELL: KeyContext = { typing: false, editor: false, terminal: false, dialog: false, online: true }
 

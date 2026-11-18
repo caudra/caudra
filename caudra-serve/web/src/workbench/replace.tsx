@@ -1,14 +1,14 @@
 import { useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
-import { usePanel } from "@/router"
-import type { workbenchClient } from "./client"
+import { usePanel } from "#web/router"
+import type { workbenchClient } from "@/workbench/client"
 import { WorkbenchDialog } from "./dialogs"
 import { readDrafts } from "./drafts"
 import { useHostedWorkbench } from "./editors"
 import { errorMessage } from "@/lib/error-message"
 import { defaultSelection, hasDraft, replacementResult, selectedFiles, selectedMatches, type ReplacementPreview, type ReplacementState } from "./replace-model"
-import type { ReplaceRequest } from "./schema"
+import type { ReplaceRequest } from "@/workbench/schema"
 
 export function Replacements({ hostKey, client, request, busy, setBusy, close }: {
   hostKey: string

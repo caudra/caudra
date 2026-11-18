@@ -9,7 +9,7 @@ import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOL
 import { shoot } from "./timeline"
 import { startSession } from "./actions"
 import { AT_END_PX } from "../src/chat/follow"
-import { THINKING_LABEL, THOUGHT_LABEL } from "../src/chat/reasoning-summary"
+import { THINKING_LABEL, THOUGHT_LABEL } from "../client/src/chat/reasoning-summary"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"

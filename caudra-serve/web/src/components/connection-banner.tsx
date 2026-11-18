@@ -1,6 +1,6 @@
 import { UnplugIcon } from "lucide-react"
 
-import { ServerText } from "@/components/server-text"
+import { ServerText } from "#web/components/server-text"
 import { CONNECTION_NOTES } from "@/connection/diagnosis"
 import { useApp } from "@/store"
 

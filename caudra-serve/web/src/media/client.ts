@@ -10,9 +10,9 @@ import {
   mediaUrl,
   playTicketSchema,
   svgFrameTicketSchema
-} from "./schema"
-import type { ImageSource, MediaSource } from "./model"
-import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
+} from "@/media/schema"
+import type { ImageSource, MediaSource } from "@/media/model"
+import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "@/media/source"
 
 export const UNAVAILABLE = "No longer available"
 export const LOADING_IMAGE = "Loading image…"

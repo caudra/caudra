@@ -1,6 +1,6 @@
 import { expect, type Locator, type Page } from "@playwright/test"
 
-import { ACTION_LOG_GLOBAL, type ActionEntry, type ActionLogView, type Summary } from "../src/lib/action-log"
+import { ACTION_LOG_GLOBAL, type ActionEntry, type ActionLogView, type Summary } from "../client/src/lib/action-log"
 
 const SESSION_PATH = /\/sessions\/[^/?]+/
 const PICK_STEP_MS = 5_000

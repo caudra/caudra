@@ -9,7 +9,7 @@ import {
   resourceAttachments,
   resourceSuggestions,
   TRUNCATED_MARK
-} from "@/mcp/resources"
+} from "#web/mcp/resources"
 
 const fixture = (name: string): unknown =>
   JSON.parse(readFileSync(new URL(`../chat/fixtures/acp/${name}`, import.meta.url), "utf8"))

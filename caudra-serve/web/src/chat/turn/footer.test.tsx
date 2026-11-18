@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import { TURN_DETAILS, TURN_LABELS, turnDetails, turnSummary } from "@/chat/turn/facts"
-import { COPY_PROMPT, COPY_RESPONSE, TurnFooter } from "@/chat/turn/footer"
+import { COPY_PROMPT, COPY_RESPONSE, TurnFooter } from "#web/chat/turn/footer"
 import type { ChatEvent } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
 

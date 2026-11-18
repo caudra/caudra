@@ -1,10 +1,10 @@
 import { useContext, useState } from "react"
 
-import { BackgroundChild } from "@/chat/children/background-child"
-import { Details, Entries } from "@/chat/tools/bodies/kit"
-import { ToolRow } from "@/chat/tools/row"
+import { BackgroundChild } from "#web/chat/children/background-child"
+import { Details, Entries } from "#web/chat/tools/bodies/kit"
+import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, useChildCalls } from "@/chat/transcript"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 
 export function openTranscriptText(calls: number): string {
   return `Open transcript · ${calls} calls`

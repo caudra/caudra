@@ -1,4 +1,4 @@
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { moreLabel, useClippedText } from "@/headless/clipped"
 
 /** A plain button, so one inside a form never submits it. */

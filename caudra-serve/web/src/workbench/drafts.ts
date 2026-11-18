@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { dirty, type Document } from "./model"
+import { dirty, type Document } from "@/workbench/model"
 
 const PREFIX = "caudra-workbench-drafts:"
 const draftSchema = z.array(z.object({ path: z.string(), draft: z.string(), snapshot: z.object({ kind: z.literal("text"), contents: z.string(), hash: z.string().regex(/^[a-f0-9]{64}$/) }) }))

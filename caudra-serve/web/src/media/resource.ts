@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react"
 
 import { mediaError, mediaRequest } from "./client"
-import { sourceUrl } from "./source"
+import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
-import { mediaKey, type FileMedia } from "./model"
+import { mediaKey, type FileMedia } from "@/media/model"
 
 export const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
 export const DOWNLOAD_BYTES = 64 * 1024 * 1024

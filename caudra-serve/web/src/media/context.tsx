@@ -14,7 +14,7 @@ import { nodeOf, SELF_NODE } from "@/lib/node"
 import { sessionTarget, type InstanceTarget } from "@/nodes/routing"
 import { projectsOf, StoreContext } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
-import type { MediaItem } from "./model"
+import type { MediaItem } from "@/media/model"
 import "./media.css"
 
 const Lightbox = lazy(() => import("./lightbox"))

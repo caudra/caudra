@@ -4,7 +4,7 @@ import { copyFile, mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { Page } from "@playwright/test"
 
-import type { SessionStatus } from "../src/events/stream"
+import type { SessionStatus } from "../client/src/events/stream"
 
 const STOP_TIMEOUT = 5_000
 const KEPT_SCREEN_BYTES = 262_144

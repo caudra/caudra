@@ -1,9 +1,9 @@
 import { Fragment, useId, useRef, useState, type ReactNode } from "react"
 
 import type { CountFact } from "@/chat/count-facts"
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
-import { cn } from "@/lib/utils"
-import "@/status/strip.css"
+import { Popover, PopoverAnchor, PopoverContent } from "#web/components/ui/popover"
+import { cn } from "#web/lib/utils"
+import "#web/status/strip.css"
 
 const MOUSE = "mouse"
 /** Keeps the details clear of the screen's edges on a phone. */

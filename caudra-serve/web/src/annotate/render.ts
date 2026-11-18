@@ -11,7 +11,7 @@ import {
   type Mark,
   type Measure,
   type Size
-} from "./marks"
+} from "@/annotate/marks"
 
 export const MARKS_FAILED = "Could not draw the marks on the image. Try again."
 export const MARKED_IMAGE_TOO_LARGE =

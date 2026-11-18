@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { IntegrationError } from "../schema"
+import { IntegrationError } from "@/integrations/schema"
 
 export type WriteAction = { busy: boolean; error?: unknown; run: (operation: () => Promise<unknown>) => Promise<boolean> }
 

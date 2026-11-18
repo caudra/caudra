@@ -1,7 +1,7 @@
 import { Text } from "@codemirror/state"
 import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view"
 
-import { MAX_MATCHES, findOccurrences, occurrence, occurrenceChanged, type Match } from "@/workbench/occurrences"
+import { MAX_MATCHES, findOccurrences, occurrence, occurrenceChanged, type Match } from "#web/workbench/occurrences"
 
 /** The CSS highlight that marks matches in the old lines a unified diff draws as widgets. */
 export const DELETED_OCCURRENCE = "dv-occurrence"

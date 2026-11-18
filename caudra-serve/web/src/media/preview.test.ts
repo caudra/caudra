@@ -2,9 +2,9 @@ import { expect, test } from "bun:test"
 
 import { parseDelimited, TABLE_BYTES, TABLE_COLUMNS, TABLE_ROWS } from "./delimited"
 import { frameHeight, frameThemeSchema, THEME_COLORS } from "./frame-messages"
-import { fileMedia, mediaKey, outputMedia, previewKind, type RevisionSource } from "./model"
+import { fileMedia, mediaKey, outputMedia, previewKind, type RevisionSource } from "@/media/model"
 import { boundedBlob } from "./resource"
-import { sourceUrl } from "./source"
+import { sourceUrl } from "@/media/source"
 
 const HEIGHT = { type: "caudra:height", version: 1, height: 420 }
 const THEME = {

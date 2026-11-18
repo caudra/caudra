@@ -17,7 +17,7 @@ const HELD_PROMPT_TOP_PX = 64
 const MARKER = "Long timeline replay is visible."
 const CHUNK = "Streaming the next line of the long conversation.\n"
 const PARAGRAPHS = 4000
-/** One page of a long reply: `SHOWN_LINES` in `src/chat/budget.ts`. */
+/** One page of a long reply: `SHOWN_LINES` in `client/src/chat/budget.ts`. */
 const PAGE_LINES = 500
 /** Every element the list may hold for one page of paragraphs and what frames them. */
 const PAGE_NODES = 2 * PAGE_LINES

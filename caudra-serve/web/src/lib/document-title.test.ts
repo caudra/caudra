@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { APP_TITLE, documentTitle, type TitlePart } from "@/lib/document-title"
+import { APP_TITLE, documentTitle, type TitlePart } from "#web/lib/document-title"
 
 test.each<[string, number, TitlePart[], string]>([
   ["nothing shown", 0, [], APP_TITLE],

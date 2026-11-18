@@ -1,5 +1,5 @@
-import { dirty, type Document } from "./model"
-import type { ReplaceApply, ReplacePreview, ReplaceRequest } from "./schema"
+import { dirty, type Document } from "@/workbench/model"
+import type { ReplaceApply, ReplacePreview, ReplaceRequest } from "@/workbench/schema"
 
 export type ReplacementPreview = { request: ReplaceRequest; preview: ReplacePreview; selected: ReadonlySet<string> }
 export type ReplacementState =

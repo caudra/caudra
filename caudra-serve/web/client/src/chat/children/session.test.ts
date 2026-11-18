@@ -21,7 +21,7 @@ const SECOND_GUIDANCE = "Skip the vendored code."
 const THIRD_GUIDANCE = "Skip vendor/ and dist/."
 const NOW = 1_000
 
-const fixtureTask = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8"))).tasks[0]
+const fixtureTask = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../../../src/sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8"))).tasks[0]
 
 function spawned(more: Partial<SubagentReport> = {}): ChatEvent {
   return { type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, label: LABEL, state: "working", ...more } }

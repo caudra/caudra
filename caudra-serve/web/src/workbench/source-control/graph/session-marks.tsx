@@ -1,13 +1,13 @@
 import { useMemo, type SyntheticEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { nodeOf } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
-import { usePlaceActivity } from "@/projects/use-place-activity"
-import { ActivityMark } from "@/sessions/activity-mark"
+import { usePlaceActivity } from "#web/projects/use-place-activity"
+import { ActivityMark } from "#web/sessions/activity-mark"
 import { ATTENTION_LABELS } from "@/sessions/organization"
-import { Glyph, TONES } from "@/sessions/session-row"
+import { Glyph, TONES } from "#web/sessions/session-row"
 import { projectsOf, useApp } from "@/store"
 import { branchSessions, pillsOn, type BranchSession, type BranchSessions } from "./sessions"
 

@@ -6,7 +6,7 @@ import type { ChatPlacement } from "@/center/model"
 import type { Draft } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project } from "@/projects/api"
-import SessionStarter, { CHOOSE_PLACE } from "@/sessions/session-starter"
+import SessionStarter, { CHOOSE_PLACE } from "#web/sessions/session-starter"
 import { createAppStore, StoreContext } from "@/store"
 
 const STARTED = "s-started"

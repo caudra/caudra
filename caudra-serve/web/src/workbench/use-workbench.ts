@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import { WorkbenchError, type workbenchClient } from "./client"
+import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
 import { errorMessage } from "@/lib/error-message"
-import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "./model"
-import type { GitStatus, Tree, WorkbenchEvent } from "./schema"
+import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
+import type { GitStatus, Tree, WorkbenchEvent } from "@/workbench/schema"
 
 const RECONNECT_DELAY = 1500
 const MAX_RECONNECT_DELAY = 15_000

@@ -3,25 +3,25 @@ import { LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { lazy, Suspense, useContext, useState } from "react"
 
-import { useSessionWorktree } from "@/board/use-board"
+import { useSessionWorktree } from "#web/board/use-board"
 import type { ChatTarget } from "@/chat/reveal"
-import { useSidebar } from "@/components/ui/sidebar"
+import { useSidebar } from "#web/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
-import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "@/sessions/delete-sessions"
-import { SelectionContext } from "@/sessions/selection"
+import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
+import { SelectionContext } from "#web/sessions/selection"
 import {
   actionFailed,
   ARCHIVE,
   SESSION_ARCHIVED,
   usePinMove,
-} from "@/sessions/session-row"
-import { moreSubagents, shellsLabel, useSessionStatus } from "@/status/session-status"
+} from "#web/sessions/session-row"
+import { moreSubagents, shellsLabel, useSessionStatus } from "#web/status/session-status"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
-import { copy } from "@/lib/clipboard"
+import { copy } from "#web/lib/clipboard"
 
-const SessionCardPicker = lazy(() => import("@/board/session-card-picker"))
+const SessionCardPicker = lazy(() => import("#web/board/session-card-picker"))
 
 export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"

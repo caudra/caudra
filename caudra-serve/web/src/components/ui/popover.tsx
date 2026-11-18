@@ -2,8 +2,8 @@ import * as React from "react"
 import { cn } from "cn"
 import { Popover as PopoverPrimitive } from "radix-ui"
 
-import { Button } from "@/components/ui/button"
-import { keepKeyboardDown } from "@/lib/soft-keyboard"
+import { Button } from "#web/components/ui/button"
+import { keepKeyboardDown } from "#web/lib/soft-keyboard"
 import { XIcon } from "lucide-react"
 
 function Popover({

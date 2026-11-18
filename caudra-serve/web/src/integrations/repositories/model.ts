@@ -1,6 +1,6 @@
 import type { Worktree } from "@/projects/api"
 import { sameHost } from "../connection"
-import type { Integrations, Owner } from "../schema"
+import type { Integrations, Owner } from "@/integrations/schema"
 
 export function repositoryConnections(data: Integrations | null) {
   return data?.connections.flatMap(connection => {

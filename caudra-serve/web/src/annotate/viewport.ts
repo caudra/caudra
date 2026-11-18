@@ -1,4 +1,4 @@
-import type { Box, Point, Size } from "./marks"
+import type { Box, Point, Size } from "@/annotate/marks"
 
 /** The most a zoom multiplies the fitted image by, unless 100% needs more. */
 export const MAX_ZOOM = 8

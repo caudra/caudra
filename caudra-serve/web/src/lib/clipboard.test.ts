@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 
-import { copiedImage, copiedLabel, copyText, couldNotCopy, sizeOf } from "@/lib/clipboard"
+import { copiedImage, copiedLabel, copyText, couldNotCopy, sizeOf } from "#web/lib/clipboard"
 
 const TEXT = "copied text"
 const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")

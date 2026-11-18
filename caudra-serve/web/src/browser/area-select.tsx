@@ -1,6 +1,6 @@
 import { useRef, useState } from "react"
 import { point } from "./input"
-import type { ShotArea } from "./schema"
+import type { ShotArea } from "@/browser/schema"
 
 /** The smallest side of an area, in viewport CSS pixels: `MIN_SHOT_SIDE` in `caudra-browser/src/screenshot.rs`. */
 export const MIN_AREA_SIDE = 4

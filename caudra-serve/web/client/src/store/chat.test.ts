@@ -29,7 +29,7 @@ import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessi
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
 import { itemsOf } from "@/chat/reducer"
-import { NoticeRow } from "@/chat/timeline-row"
+import { NoticeRow } from "#web/chat/timeline-row"
 import { STOP_FAILED_KIND } from "@/acp/controls"
 import { MESSAGE_ID } from "@/test/ids"
 

@@ -1,9 +1,9 @@
 import { createContext, useContext, type ReactNode } from "react"
 
 import { focusedSession, scopeKey, type CenterTab } from "@/center/model"
-import { usePhoneLayout } from "@/hooks/use-mobile"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 import type { NodeId } from "@/lib/node"
-import { useLeaveSession, useOpenSession, usePanel } from "@/router"
+import { useLeaveSession, useOpenSession, usePanel } from "#web/router"
 import { StoreContext } from "@/store"
 
 /** Where a link to what blocks a close or a removal goes: a session, or a

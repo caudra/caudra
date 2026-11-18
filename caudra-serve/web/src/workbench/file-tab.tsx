@@ -1,25 +1,25 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
 import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
-import { intelRuntime } from "@/intel/runtime"
-import { nextProblem, problems } from "@/intel/problems"
+import { intelRuntime } from "#web/intel/runtime"
+import { nextProblem, problems } from "#web/intel/problems"
 import type { Position, Symbol } from "@/intel/schema"
-import { dispatchKey, keyContext } from "@/lib/keybindings"
+import { dispatchKey, keyContext } from "#web/lib/keybindings"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { documentMedia, hasTextPreview, useSaveFile } from "./file-tab-tools"
 import { HostedTab } from "./hosted-tab"
 import { errorMessage } from "@/lib/error-message"
-import { dirty, snapshot } from "./model"
+import { dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
 import { useFileChanges } from "./use-file-changes"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
-const Preview = lazy(() => import("@/media/preview"))
+const Preview = lazy(() => import("#web/media/preview"))
 const BinaryFile = lazy(() => import("./binary-file"))
-const Breadcrumbs = lazy(() => import("@/intel/breadcrumbs"))
+const Breadcrumbs = lazy(() => import("#web/intel/breadcrumbs"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
 type FileTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "file" }>; shown: boolean; focused: boolean }

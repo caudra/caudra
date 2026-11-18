@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { useHostedWorkbench } from "@/workbench/editors"
+import { useHostedWorkbench } from "#web/workbench/editors"
 
 const PREVIEW_BYTES = 256 * 1024
 const PREVIEW_FILES = 64

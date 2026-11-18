@@ -1,4 +1,4 @@
-import type { StoredMedia } from "./schema"
+import type { StoredMedia } from "@/media/schema"
 
 /** What `view_image` captions an image with: `[image: <path> <size> <w>x<h><note>]`,
  * the note a run of `, …` parts. The path may hold spaces, so the match reads from the end. */

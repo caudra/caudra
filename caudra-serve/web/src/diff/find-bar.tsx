@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { SearchQuery } from "@codemirror/search"
 import { CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, RegexIcon, WholeWordIcon, XIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { findMatches, type DiffMode } from "./find"
 import type { DiffModel } from "./model"
 

@@ -15,17 +15,17 @@ import {
   Undo2Icon
 } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
-import { DialogTitle } from "@/components/ui/dialog"
+import { Button } from "#web/components/ui/button"
+import { DialogTitle } from "#web/components/ui/dialog"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuTrigger
-} from "@/components/ui/dropdown-menu"
+} from "#web/components/ui/dropdown-menu"
 import { COLOR_KEYS, MAC, ariaKeys, editorKey, keyLabel, keysOf, keyTitle, shortcutText, type EditorAction } from "./keys"
-import { MARK_COLORS, MARK_SIZES, type MarkColor, type MarkSizeName, type MarkStyle, type Tool } from "./marks"
+import { MARK_COLORS, MARK_SIZES, type MarkColor, type MarkSizeName, type MarkStyle, type Tool } from "@/annotate/marks"
 
 export type EditorTool = Tool | "select" | "eraser"
 const TOOLS: { tool: EditorTool; action: EditorAction; Icon: ComponentType }[] = [

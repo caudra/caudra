@@ -2,9 +2,9 @@ import * as React from "react"
 import { cn } from "cn"
 import { Dialog as SheetPrimitive } from "radix-ui"
 
-import { Button } from "@/components/ui/button"
-import { useEscapeFallback } from "@/components/ui/escape"
-import { keepKeyboardDown } from "@/lib/soft-keyboard"
+import { Button } from "#web/components/ui/button"
+import { useEscapeFallback } from "#web/components/ui/escape"
+import { keepKeyboardDown } from "#web/lib/soft-keyboard"
 import { XIcon } from "lucide-react"
 
 function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {

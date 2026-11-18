@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react"
 import { useApp } from "@/store"
 import { intelRuntime } from "./runtime"
-import type { DocumentSymbol } from "./schema"
+import type { DocumentSymbol } from "@/intel/schema"
 
 const QUERY_DELAY_MS = 180
 

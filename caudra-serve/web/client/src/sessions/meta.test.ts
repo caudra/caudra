@@ -14,7 +14,7 @@ import {
   taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
 } from "./meta"
 
-const fixtures = new URL("./fixtures/", import.meta.url)
+const fixtures = new URL("../../../src/sessions/fixtures/", import.meta.url)
 const SCHEMAS: Record<string, ZodType> = {
   "acp/initialize-extensions.json": agentExtensionsSchema,
   "acp/models-favorite.json": favoriteParamsSchema,

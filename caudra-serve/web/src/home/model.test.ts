@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { PaneState, SessionStatus } from "@/events/stream"
-import { homePlaces, homeSessions, scopeName, type HomeState } from "@/home/model"
+import { homePlaces, homeSessions, scopeName, type HomeState } from "#web/home/model"
 import { projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 

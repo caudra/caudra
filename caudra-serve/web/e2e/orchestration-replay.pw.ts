@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { closeConversation, delegationCard, openConversation, shoot, textsInOrder } from "./timeline"
 import { askedBy } from "../src/chat/attention"
-import { CHILD_STATES, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOP_CHILD, STOPPING, STOPPING_CHILD } from "../src/chat/children/words"
+import { CHILD_STATES, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOP_CHILD, STOPPING, STOPPING_CHILD } from "../client/src/chat/children/words"
 import { startSession } from "./actions"
 
 /** The recorded wire of two children of one parent, as `caudra-acp` sent it to a Sessions client. */

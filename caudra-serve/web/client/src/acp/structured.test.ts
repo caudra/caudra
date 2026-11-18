@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { structuredEventNotificationSchema, structuredTool, structuredToolSchema, toolOutputSchema } from "./structured"
 
-const fixtures = new URL("../chat/fixtures/structured/", import.meta.url)
+const fixtures = new URL("../../../src/chat/fixtures/structured/", import.meta.url)
 
 describe("Rust structured ACP contract", () => {
   const files = readdirSync(fixtures).filter((file) => file.endsWith(".json"))

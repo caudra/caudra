@@ -2,8 +2,8 @@ import { afterEach, expect, jest, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { LONG_PRESS_MS, useLongPress } from "@/lib/long-press"
-import { hold, lift, tap, touch, type At } from "@/test/touch"
+import { LONG_PRESS_MS, useLongPress } from "#web/lib/long-press"
+import { hold, lift, tap, touch, type At } from "#web/test/touch"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

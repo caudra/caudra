@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { copyText, counted } from "@/lib/clipboard"
+import { copyText, counted } from "#web/lib/clipboard"
 import { Inspector } from "./inspector"
 import { CHUNK_SIZE, COPY_LIMIT, COPY_TOO_LARGE, INVALID_OFFSET, chunksFor, clampOffset, encodeSelection, formatByte, formatOffset, parseOffset, printable, type CopyFormat } from "./model"
 import { ChunkCache, readSelection, type HexSource } from "./source"

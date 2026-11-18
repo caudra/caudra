@@ -1,8 +1,8 @@
 import { SquareCheckIcon, SquareDotIcon, SquareIcon, SquareXIcon, type LucideIcon } from "lucide-react"
 
 import type { Todo, TodoStatus } from "@/chat/todos/model"
-import "@/chat/tools/tools.css"
-import "@/chat/todos/todos.css"
+import "#web/chat/tools/tools.css"
+import "#web/chat/todos/todos.css"
 
 export const TODO_STATUS_LABELS: Record<TodoStatus, string> = {
   completed: "Done",

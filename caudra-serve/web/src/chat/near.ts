@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react"
 
-import { scrollerOf } from "@/lib/scroller"
+import { scrollerOf } from "#web/lib/scroller"
 
 /** How far outside the visible timeline content starts loading. */
 export const NEAR_MARGIN = "600px"

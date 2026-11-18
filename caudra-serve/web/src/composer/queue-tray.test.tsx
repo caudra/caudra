@@ -16,14 +16,14 @@ import {
   type OwnerQueueItem,
 } from "@/acp/controls"
 import { ACTION_LABELS, EDITING_TEXT, SECTION_NAMES, TOGETHER_LABEL, COLLAPSE_LABEL, DISMISS_LABEL, MOVE_CHAIN_LIMIT, MOVES_WAIT_TEXT, ROW_MENU_LABEL, sectionHeading } from "@/composer/lanes"
-import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
-import { AREA_ATTRIBUTE } from "@/composer/sortable"
-import { SendButton, SendHints } from "@/composer/send-button"
+import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
+import { AREA_ATTRIBUTE } from "#web/composer/sortable"
+import { SendButton, SendHints } from "#web/composer/send-button"
 import { hintText, NEXT_LABEL, SEND_LABEL } from "@/composer/send-keys"
-import { KEEPS_KEYBOARD } from "@/lib/soft-keyboard"
+import { KEEPS_KEYBOARD } from "#web/lib/soft-keyboard"
 import { controlsOf, noticeOf, StoreContext, type AppStore } from "@/store"
-import { FEATURES, listing, opened, PHONE, placing, REVISION, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
-import { tap, touch } from "@/test/touch"
+import { FEATURES, listing, opened, PHONE, placing, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
+import { tap, touch } from "#web/test/touch"
 
 const ROW = '[data-testid="owner-queued-prompt"]'
 const ANNOUNCEMENT = '[data-testid="queue-announcement"]'

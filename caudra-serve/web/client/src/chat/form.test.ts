@@ -5,7 +5,7 @@ import { draftsOf, fieldsOf, submission, type Drafts } from "@/chat/form"
 
 /** The `elicitation/create` frame `caudra serve` sent when a stdio MCP server
  * asked for a form with every kind of field, recorded with the fake provider. */
-const RECORDED = new URL("./fixtures/form.json", import.meta.url)
+const RECORDED = new URL("../../../src/chat/fixtures/form.json", import.meta.url)
 
 async function recordedSchema(): Promise<ElicitationSchema> {
   const frame = (await Bun.file(RECORDED).json()) as { params: CreateElicitationRequest & { requestedSchema: ElicitationSchema } }

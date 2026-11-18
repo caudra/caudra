@@ -1,8 +1,8 @@
-import { CodeBlock } from "@/chat/code-block"
-import { FileLink } from "@/chat/file-link"
-import { Entries, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { CodeBlock } from "#web/chat/code-block"
+import { FileLink } from "#web/chat/file-link"
+import { Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { outputMedia } from "@/media/model"
-import { MediaRow } from "@/media/row"
+import { MediaRow } from "#web/media/row"
 
 function languageOf(path: string): string | undefined {
   return path.split(".").at(-1)

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { classifyGpu, DEBUG_RENDERER_INFO, RENDERER, type GpuProbe } from "@/lib/gpu"
+import { classifyGpu, DEBUG_RENDERER_INFO, RENDERER, type GpuProbe } from "#web/lib/gpu"
 
 /** The parameter the fake context answers with its GPU's unmasked name. */
 const UNMASKED_RENDERER = 0x9246

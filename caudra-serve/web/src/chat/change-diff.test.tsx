@@ -4,9 +4,9 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { changeDiffSchema, type ChangeView, type EditRequest } from "@/acp/changes"
-import TurnFiles from "@/changes/turn-files"
-import { LiveOutput } from "@/chat/tools/bodies/kit"
-import { OutputBody } from "@/chat/tools/bodies/output"
+import TurnFiles from "#web/changes/turn-files"
+import { LiveOutput } from "#web/chat/tools/bodies/kit"
+import { OutputBody } from "#web/chat/tools/bodies/output"
 import { ServicesContext } from "@/chat/transcript"
 import { createAppStore, StoreContext, type AppState } from "@/store"
 

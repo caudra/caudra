@@ -27,7 +27,7 @@ import {
 import { MOVE_CHAIN_LIMIT, type QueueMove } from "@/composer/lanes"
 import { controlsOf, NO_CONTROLS, noticeOf, sessionFeatures, shownQueue, type QueueNotice } from "@/store"
 import { ADDED_TO_STASH } from "@/store/composer"
-import { adoptedListing, FEATURES, listing, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, placing, until } from "@/test/owner-agent"
+import { adoptedListing, FEATURES, listing, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, placing, until } from "#web/test/owner-agent"
 
 const RUN = 7
 const NEXT_RUN = 8

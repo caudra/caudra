@@ -2,10 +2,10 @@ import type { ToolCallContent } from "@agentclientprotocol/sdk"
 import { useMemo, useState } from "react"
 
 import { brief, clipLines } from "@/chat/budget"
-import { lineDiff } from "@/chat/diff"
-import { Markdown } from "@/chat/markdown"
-import { More } from "@/chat/show-more"
-import { cn } from "@/lib/utils"
+import { lineDiff } from "#web/chat/diff"
+import { Markdown } from "#web/chat/markdown"
+import { More } from "#web/chat/show-more"
+import { cn } from "#web/lib/utils"
 
 const DIFF_STYLES = {
   same: "text-muted-foreground",

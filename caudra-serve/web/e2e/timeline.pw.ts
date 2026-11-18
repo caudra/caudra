@@ -4,7 +4,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { TURN_LABELS } from "../src/chat/turn/facts"
+import { TURN_LABELS } from "../client/src/chat/turn/facts"
 import { TIMELINE_PROMPT } from "./model"
 import { chooseTheme } from "./settings"
 import { startSession } from "./actions"

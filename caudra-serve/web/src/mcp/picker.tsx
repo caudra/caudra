@@ -7,9 +7,9 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle
-} from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { MCP_CONNECTING, mcpTarget, resourceSuggestions, type McpTarget } from "@/mcp/resources"
+} from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
+import { MCP_CONNECTING, mcpTarget, resourceSuggestions, type McpTarget } from "#web/mcp/resources"
 
 export default function McpPicker({
   open,

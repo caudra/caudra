@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { Project, Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import type { Board, BoardCard, BoardLane } from "./api"
+import type { Board, BoardCard, BoardLane } from "@/board/api"
 import {
   BOARD_READ_TRIES, boardInstruction, boardLabels, boardRepositories, boardSessions, cardDraft, changeRequestRef, checkoutNameAt, checkoutSessions, dropPlace, filtering,
   LABEL_TONES, labelSuggestions, labelTone, launchDraft, movedCard, movedLane, NO_FILTER, readAgain, shows, stepPlace, withLabel,

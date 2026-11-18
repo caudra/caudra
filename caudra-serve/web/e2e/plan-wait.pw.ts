@@ -19,8 +19,8 @@ import {
 import { trayRows } from "./queue"
 import { PLAN_MODE, switchMode } from "./settings"
 import { shoot } from "./timeline"
-import { PLAN_CHOICE_TEXTS, SESSION_CANCEL } from "../src/acp/controls"
-import { ACTION_LABELS, MODE_NAMES, ROW_MENU_LABEL, STOP_WORK_LABEL, WAITS_FOR_WORK_TEXT } from "../src/composer/lanes"
+import { PLAN_CHOICE_TEXTS, SESSION_CANCEL } from "../client/src/acp/controls"
+import { ACTION_LABELS, MODE_NAMES, ROW_MENU_LABEL, STOP_WORK_LABEL, WAITS_FOR_WORK_TEXT } from "../client/src/composer/lanes"
 import { pendingModeText } from "../src/controls/model"
 import { startSession } from "./actions"
 

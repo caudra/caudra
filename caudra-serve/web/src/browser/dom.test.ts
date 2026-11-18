@@ -6,7 +6,7 @@ import { fromFrame, frameQueue, type FrameMessage, type ToFrame } from "./dom-me
 import { domTouches, installInput } from "./dom-frame/input"
 import { MAX_HOVER_LABEL_CHARS } from "./dom-frame/limits"
 import { decodeRegion, browserClient } from "./client"
-import { MAX_DOM_REGIONS, regionHeaderSchema, type DomInput } from "./schema"
+import { MAX_DOM_REGIONS, regionHeaderSchema, type DomInput } from "@/browser/schema"
 import golden from "./fixtures/golden.json"
 
 const TARGET = { doc: "document", generation: 1, node: 7, fx: 0.5, fy: 0.5 }

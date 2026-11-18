@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type OverviewCard, type OverviewCommit } from "@/home/api"
+import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type OverviewCard, type OverviewCommit } from "#web/home/api"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 
 const NODE = nodeIdSchema.parse("r".repeat(43))

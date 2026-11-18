@@ -1,5 +1,5 @@
 import type { Text } from "@codemirror/state"
-import type { Position, Range } from "./schema"
+import type { Position, Range } from "@/intel/schema"
 
 // CodeMirror stores one unit per line break, even with a CRLF lineSeparator.
 export function positionAt(doc: Text, offset: number): Position {

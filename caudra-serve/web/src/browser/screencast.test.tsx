@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import Screencast from "./screencast"
 import type { Frame } from "./client"
-import type { ClientMessage } from "./schema"
+import type { ClientMessage } from "@/browser/schema"
 
 const HEADER: Frame["header"] = {
   seq: 1,

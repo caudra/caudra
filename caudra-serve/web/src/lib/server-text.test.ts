@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { serverTextSpans } from "@/lib/server-text"
+import { serverTextSpans } from "#web/lib/server-text"
 
 const LOGIN_REFUSED =
   "This sign-in link was used already or has expired. Run `caudra serve` for a fresh one.\n"

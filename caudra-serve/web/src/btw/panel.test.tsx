@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { btwEndedSchema, type BtwEnded } from "@/acp/btw"
 import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
-import BtwPanel, { ASK_ABOUT_FORM } from "@/btw/panel"
+import BtwPanel, { ASK_ABOUT_FORM } from "#web/btw/panel"
 import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw } from "@/btw/reducer"
 import { emptySession } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"

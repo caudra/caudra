@@ -19,14 +19,14 @@ import {
 } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import { Favicon } from "@/browser/favicon"
-import { attachmentsWaiting } from "@/browser/target"
-import { useCloseTabs } from "@/center/close-tabs"
-import { useCenter } from "@/center/context"
-import { PanelToggle } from "@/center/panel-toggle"
-import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "@/center/tab-menu"
-import { useMachineNotes, useNewTabItems, type NewTabItem } from "@/center/new-tab-items"
-import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "@/center/dnd"
+import { Favicon } from "#web/browser/favicon"
+import { attachmentsWaiting } from "#web/browser/target"
+import { useCloseTabs } from "#web/center/close-tabs"
+import { useCenter } from "#web/center/context"
+import { PanelToggle } from "#web/center/panel-toggle"
+import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "#web/center/tab-menu"
+import { useMachineNotes, useNewTabItems, type NewTabItem } from "#web/center/new-tab-items"
+import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "#web/center/dnd"
 import {
   activeTab,
   browserProjectKey,
@@ -42,23 +42,23 @@ import {
   type GroupId,
   type TabId,
 } from "@/center/model"
-import { FileTypeIcon } from "@/components/file-icon"
-import { collectRepositories, scopedRepositories, searchNoun } from "@/integrations/change-requests/search-model"
-import { requestNames } from "@/integrations/change-requests/naming"
-import { descriptorForHost } from "@/integrations/connection"
-import { Button } from "@/components/ui/button"
+import { FileTypeIcon } from "#web/components/file-icon"
+import { collectRepositories, scopedRepositories, searchNoun } from "#web/integrations/change-requests/search-model"
+import { requestNames } from "#web/integrations/change-requests/naming"
+import { descriptorForHost } from "#web/integrations/connection"
+import { Button } from "#web/components/ui/button"
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuTrigger,
-} from "@/components/ui/context-menu"
+} from "#web/components/ui/context-menu"
 import {
   Sheet,
   SheetContent,
   SheetDescription,
   SheetHeader,
   SheetTitle,
-} from "@/components/ui/sheet"
+} from "#web/components/ui/sheet"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -68,23 +68,23 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import type { TitlePart } from "@/lib/document-title"
-import { ALL_TABS, TAB_SWITCHER } from "@/lib/menu-labels"
+} from "#web/components/ui/dropdown-menu"
+import type { TitlePart } from "#web/lib/document-title"
+import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { baseName } from "@/lib/paths"
-import { COARSE_POINTER } from "@/lib/soft-keyboard"
+import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import { NO_PROJECTS } from "@/projects/api"
-import { sessionTitle, UNTITLED_SESSION } from "@/chat/chat-pane"
+import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { Progress } from "@/terminal/signals"
-import { useHostedWorkbench } from "@/workbench/editors"
-import { FileTabTools } from "@/workbench/file-tab-tools"
+import { useHostedWorkbench } from "#web/workbench/editors"
+import { FileTabTools } from "#web/workbench/file-tab-tools"
 import { dirty, SHORT_HASH } from "@/workbench/model"
-import { useCommitDetail } from "@/workbench/source-control/commit-detail"
-import { keyOf, useWorktree } from "@/workbench/use-worktree"
+import { useCommitDetail } from "#web/workbench/source-control/commit-detail"
+import { keyOf, useWorktree } from "#web/workbench/use-worktree"
 
 export const EXITED = "Exited"
 export const NEEDS_ATTENTION = "Rang the bell"

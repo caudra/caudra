@@ -1,6 +1,6 @@
-import { LocalImages, Markdown } from "@/chat/markdown"
+import { LocalImages, Markdown } from "#web/chat/markdown"
 import { Download } from "./download"
-import type { FileMedia } from "./model"
+import type { FileMedia } from "@/media/model"
 import { usePreviewText } from "./resource"
 
 export function MarkdownPreviewBody({

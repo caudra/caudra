@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { tabId } from "@/center/model"
-import { useTabFace } from "@/center/tab-group"
+import { useTabFace } from "#web/center/tab-group"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, mount } from "../testing"
 import { requestText } from "./add-to-chat"
 import { RepoPullRequests } from "./list"

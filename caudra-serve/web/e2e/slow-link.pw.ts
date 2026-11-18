@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { constants, createDeflateRaw } from "node:zlib"
 
-import { TERMINAL_METRICS_GLOBAL, type MetricsSnapshot, type TerminalMetricsView } from "../src/terminal/metrics"
+import { TERMINAL_METRICS_GLOBAL, type MetricsSnapshot, type TerminalMetricsView } from "../client/src/terminal/metrics"
 import { LINK_VARIABLE } from "./slow-link"
 import { startSession } from "./actions"
 

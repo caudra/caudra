@@ -1,5 +1,5 @@
-import { Badge } from "@/components/ui/badge"
-import type { ChangeRequest } from "../schema"
+import { Badge } from "#web/components/ui/badge"
+import type { ChangeRequest } from "@/integrations/schema"
 
 export function RequestBadges({ request }: { request: ChangeRequest }) {
   return <>

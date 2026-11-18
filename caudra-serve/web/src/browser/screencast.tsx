@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { KeyboardIcon } from "lucide-react"
-import { useTouchTargets } from "@/hooks/use-mobile"
-import { copiedLabel, sayCopied } from "@/lib/clipboard"
+import { useTouchTargets } from "#web/hooks/use-mobile"
+import { copiedLabel, sayCopied } from "#web/lib/clipboard"
 import { AreaSelect, type AreaControl } from "./area-select"
 import type { Frame } from "./client"
 import {
@@ -15,7 +15,7 @@ import {
   touchPoints,
   wheelDelta
 } from "./input"
-import type { ClientMessage, ServerMessage } from "./schema"
+import type { ClientMessage, ServerMessage } from "@/browser/schema"
 
 const ESCAPE_WINDOW_MS = 600
 const SELECTION = "Selection"

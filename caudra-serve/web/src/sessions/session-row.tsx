@@ -27,22 +27,22 @@ import {
 } from "react"
 import { toast } from "sonner"
 
-import { endDrag, startSessionDrag } from "@/center/dnd"
+import { endDrag, startSessionDrag } from "#web/center/dnd"
 import { modelsOf } from "@/chat/machine/selectors"
-import { Button } from "@/components/ui/button"
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
-import { useHoverCard } from "@/hooks/use-hover-cards"
-import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
+import { Button } from "#web/components/ui/button"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
+import { useHoverCard } from "#web/hooks/use-hover-cards"
+import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "#web/components/ui/sidebar"
 import type { ModelCatalog } from "@/composer/catalog"
-import { useCoarsePointer, useTouchTargets } from "@/hooks/use-mobile"
-import { useNow } from "@/hooks/use-now"
-import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
+import { useCoarsePointer, useTouchTargets } from "#web/hooks/use-mobile"
+import { useNow } from "#web/hooks/use-now"
+import { HOLD_FOR_MENU, useLongPress } from "#web/lib/long-press"
 import { nodeOf } from "@/lib/node"
-import { scrollerOf } from "@/lib/scroller"
+import { scrollerOf } from "#web/lib/scroller"
 import { placeLabel, placeOf } from "@/projects/api"
 import { promptSnippet, sessionLabel, type ListedSession } from "@/sessions/api"
-import { RailCard } from "@/sessions/rail-card"
-import RenameSession, { RENAME_KEY } from "@/sessions/rename-form"
+import { RailCard } from "#web/sessions/rail-card"
+import RenameSession, { RENAME_KEY } from "#web/sessions/rename-form"
 import {
   age,
   ATTENTION_LABELS,
@@ -52,7 +52,7 @@ import {
   sessionAttention,
   type Attention,
 } from "@/sessions/organization"
-import { SelectionContext } from "@/sessions/selection"
+import { SelectionContext } from "#web/sessions/selection"
 import {
   SessionHolder,
   shellsLabel,
@@ -60,10 +60,10 @@ import {
   subagentsLabel,
   useShells,
   useSubagents,
-} from "@/status/session-status"
+} from "#web/status/session-status"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
-const SessionMenu = lazy(() => import("@/sessions/session-actions"))
+const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
 /** How long a pointer rests on a row before its card opens. */
 export const ROW_CARD_DELAY_MS = 600
 export const PIN_DRAG_TYPE = "application/x-caudra-session"

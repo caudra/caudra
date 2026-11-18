@@ -1,4 +1,4 @@
-import type { Integrations, IssueDetail } from "../schema"
+import type { Integrations, IssueDetail } from "@/integrations/schema"
 
 export const ISSUE_REPOSITORY_REQUIRED = "Select a worktree with a repository on this connection's host to find issues."
 

@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react"
 import { cn } from "cn"
 import { FileIcon, FolderIcon, FolderOpenIcon } from "lucide-react"
 
-type Icons = typeof import("@/lib/file-icons")
+type Icons = typeof import("#web/lib/file-icons")
 
 const DEFAULT_SIZE = "size-4 shrink-0"
 
@@ -12,7 +12,7 @@ const listeners = new Set<() => void>()
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener)
-  loading ??= import("@/lib/file-icons").then(loaded => {
+  loading ??= import("#web/lib/file-icons").then(loaded => {
     icons = loaded
     for (const notify of listeners) notify()
   }, (error: unknown) => console.warn("File icons failed to load", error))

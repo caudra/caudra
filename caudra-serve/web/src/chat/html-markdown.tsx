@@ -4,8 +4,8 @@ import ReactMarkdown, { type Options } from "react-markdown"
 import rehypeRaw from "rehype-raw"
 import rehypeSanitize, { defaultSchema, type Options as Schema } from "rehype-sanitize"
 
-import { COMPONENTS, MarkdownPlugins, REMARK_PLUGINS, TaskBox } from "@/chat/markdown"
-import { rehypeTaskStates } from "@/chat/task-states"
+import { COMPONENTS, MarkdownPlugins, REMARK_PLUGINS, TaskBox } from "#web/chat/markdown"
+import { rehypeTaskStates } from "#web/chat/task-states"
 
 const UNPREFIXED_IDS = { clobberPrefix: "" }
 const MATH_CLASSES = ["math-inline", "math-display"]

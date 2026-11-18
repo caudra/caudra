@@ -1,7 +1,7 @@
 import { expect, mock, test } from "bun:test"
 
 import type { Client } from "../commit-detail"
-import type { GitGraph, GraphQuery } from "../../schema"
+import type { GitGraph, GraphQuery } from "@/workbench/schema"
 import { AUTO_SOURCE } from "../graph/graph-source"
 import { commitNeighbours, knownNeighbours } from "./history"
 

@@ -3,13 +3,13 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CHANGES_LOST, CLOSE_TABS_ACTION, CloseTabsDialog, DONT_SAVE, SAVE, useCloseTabs } from "@/center/close-tabs"
+import { CHANGES_LOST, CLOSE_TABS_ACTION, CloseTabsDialog, DONT_SAVE, SAVE, useCloseTabs } from "#web/center/close-tabs"
 import { HOME_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
-import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "@/workbench/editors"
+import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
 import type { Document } from "@/workbench/model"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }

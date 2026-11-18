@@ -3,16 +3,16 @@ import { FolderIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { ChatPlacement } from "@/center/model"
-import { NEW_SESSION } from "@/components/shell"
-import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
+import { NEW_SESSION } from "#web/components/shell"
+import { Button } from "#web/components/ui/button"
+import { Textarea } from "#web/components/ui/textarea"
 import { SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, START_FAILED, startSession } from "@/sessions/start"
 import { everyProject, nodeLabel, StoreContext, useApp } from "@/store"
 
-const PlacePicker = lazy(() => import("@/sessions/place-picker"))
+const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 
 export const CHOOSE_PLACE = "Choose a place"
 const PROMPT_HINT = "What should it do? Leave empty to open the chat first."

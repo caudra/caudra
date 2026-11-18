@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { connectViewer, retryDelay } from "./connection"
 import type { Viewer, ViewerEvents } from "./client"
-import type { ClientMessage } from "./schema"
+import type { ClientMessage } from "@/browser/schema"
 
 const HELLO = {
   type: "hello",

@@ -1,4 +1,4 @@
-import { pageGpu, type Gpu } from "@/lib/gpu"
+import { pageGpu, type Gpu } from "#web/lib/gpu"
 
 export type Renderer = "webgl" | "dom"
 

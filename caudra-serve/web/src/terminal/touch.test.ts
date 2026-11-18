@@ -11,7 +11,7 @@ import {
   type Gesture,
   type Point,
   type TouchInput,
-} from "@/terminal/touch"
+} from "#web/terminal/touch"
 import { DEFAULT_FONT_SIZE, keptFontSize, MAX_FONT_SIZE, MIN_FONT_SIZE } from "@/terminal/font-size"
 
 const CELL = 20

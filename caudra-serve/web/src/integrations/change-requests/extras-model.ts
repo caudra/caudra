@@ -1,4 +1,4 @@
-import type { Participant, Reaction, ReactionGroup, ViewedState } from "../schema"
+import type { Participant, Reaction, ReactionGroup, ViewedState } from "@/integrations/schema"
 
 export const REACTIONS: { reaction: Reaction; emoji: string; name: string }[] = [
   { reaction: "thumbs_up", emoji: "👍", name: "Thumbs up" },

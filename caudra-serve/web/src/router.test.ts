@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test"
 import { createMemoryHistory } from "@tanstack/react-router"
 
 import { SELF_NODE } from "@/lib/node"
-import { appRouter, routedSession, routerSessionRoute, takePromptLink } from "@/router"
+import { appRouter, routedSession, routerSessionRoute, takePromptLink } from "#web/router"
 import type { AppState, AppStore } from "@/store"
 
 const LEGACY_SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"

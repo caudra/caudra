@@ -14,7 +14,7 @@ import {
   parsePointer,
   parsePromptMark,
   PromptMarks,
-} from "@/terminal/osc"
+} from "#web/terminal/osc"
 import type { IMarker } from "@xterm/xterm"
 
 const COPIED = "héllo, wörld"

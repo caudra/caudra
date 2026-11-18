@@ -1,6 +1,6 @@
 import { ASSISTANT_LABEL, noteCount, REVIEW_DISPLAY_NAMES, type CompiledNote } from "@/chat/review"
-import { STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
-import "@/chat/review.css"
+import { STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
+import "#web/chat/review.css"
 
 export function ReviewCard({ notes }: { notes: CompiledNote[] }) {
   return <section className={`review-card ${STICKY_SCOPE}`} aria-label="Review" data-testid="review-card">

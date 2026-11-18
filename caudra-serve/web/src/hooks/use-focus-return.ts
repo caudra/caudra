@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from "react"
 
-import { wouldOpenKeyboard } from "@/lib/soft-keyboard"
+import { wouldOpenKeyboard } from "#web/lib/soft-keyboard"
 
 /** The button that opened the menu `element` is an item of. The item goes when its menu closes. */
 function menuTrigger(element: HTMLElement): HTMLElement | null {

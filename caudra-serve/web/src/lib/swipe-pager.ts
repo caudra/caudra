@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react"
 
-import { afterTransform, dragRefused, intentOf, pointOf, sampled, scrollsAlong, SETTLE_EASING, settleDuration, shownOffset, speed, useClickGuard, type Sample } from "@/lib/drag"
-import { EDGE_PX, rubberBand, settleSwipe, type Point, type Settle } from "@/lib/edge-swipe"
+import { afterTransform, dragRefused, intentOf, pointOf, sampled, scrollsAlong, SETTLE_EASING, settleDuration, shownOffset, speed, useClickGuard, type Sample } from "#web/lib/drag"
+import { EDGE_PX, rubberBand, settleSwipe, type Point, type Settle } from "#web/lib/edge-swipe"
 
 type Gesture = { pointer: number; start: Point; base: number; dragging: boolean; samples: Sample[] }
 export type Turn = Exclude<Settle, "back">

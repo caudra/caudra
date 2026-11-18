@@ -7,10 +7,10 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
+} from "#web/components/ui/alert-dialog"
 import type { ListedSession } from "@/sessions/api"
-import { actionFailed, useSessionLabel } from "@/sessions/session-row"
-import { heldInTerminal } from "@/status/session-status"
+import { actionFailed, useSessionLabel } from "#web/sessions/session-row"
+import { heldInTerminal } from "#web/status/session-status"
 import { useApp } from "@/store"
 
 export const DELETE = "Delete"

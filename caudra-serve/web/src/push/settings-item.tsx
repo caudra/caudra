@@ -2,7 +2,7 @@ import { BellIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
 
-import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import { DropdownMenuItem } from "#web/components/ui/dropdown-menu"
 import { disableNotifications, enableNotifications, serverKey, subscription, unsupported } from "./browser"
 
 type Choice = { enabled: true } | { key: string } | { reason: string }

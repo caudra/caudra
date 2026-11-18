@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_STEPS } from "./model"
 import { PLAN_MODE, switchMode } from "./settings"
 import { startSession } from "./actions"
-import { PLAN_READY_TEXTS } from "../src/acp/controls"
+import { PLAN_READY_TEXTS } from "../client/src/acp/controls"
 
 /** What the session tells the model on a run in Plan. */
 const PLAN_REMINDER = "Plan mode ACTIVE"

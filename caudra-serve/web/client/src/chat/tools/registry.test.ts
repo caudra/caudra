@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { FileTextIcon, PlugIcon, SquareTerminalIcon, WrenchIcon } from "lucide-react"
 
-import { toolIcons } from "@/chat/tools/icons"
+import { toolIcons } from "#web/chat/tools/icons"
 import { fallbackVerb, toolEntry, type WorkKind } from "@/chat/tools/registry"
 
 test.each([

@@ -24,7 +24,7 @@ import {
 
 const fixture = (name: string) =>
   JSON.parse(
-    readFileSync(new URL(`../sessions/fixtures/acp/${name}.json`, import.meta.url), "utf8")
+    readFileSync(new URL(`../../../src/sessions/fixtures/acp/${name}.json`, import.meta.url), "utf8")
   )
 const list = taskListResultSchema.parse(fixture("task-list-result"))
 const task = list.tasks[0]

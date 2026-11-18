@@ -3,7 +3,7 @@ import { Decoration, EditorView, GutterMarker, ViewPlugin, WidgetType, gutter, g
 import type { Tree } from "@lezer/common"
 import { highlightTree, type Highlighter } from "@lezer/highlight"
 
-import { visibleColumns, wrapIndent, wrapIndentClass } from "@/workbench/word-wrap"
+import { visibleColumns, wrapIndent, wrapIndentClass } from "#web/workbench/word-wrap"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 
 /** Block widgets that share a line stack in this order: the previous change's gap, the next

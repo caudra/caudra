@@ -9,7 +9,7 @@ interface Case extends ReasoningSummary {
   streaming: ReasoningSummary
 }
 
-const SHARED_CASES = new URL("../../../../caudra-agent/testdata/reasoning_summary.json", import.meta.url)
+const SHARED_CASES = new URL("../../../../../caudra-agent/testdata/reasoning_summary.json", import.meta.url)
 const CASES: Case[] = JSON.parse(readFileSync(SHARED_CASES, "utf8"))
 
 test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s matches the TUI's rule", (_name, { text, title, body, streaming }) => {

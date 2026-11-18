@@ -1,7 +1,7 @@
 import { Replayer, type playerConfig } from "@rrweb/replay"
 import { EventType, IncrementalSource, type eventWithTime } from "@rrweb/types"
 import type { FrameMessage, ToFrame } from "../dom-messages"
-import type { DomTarget } from "../schema"
+import type { DomTarget } from "@/browser/schema"
 import type { Region } from "../client"
 import { installInput, NO_HOVER } from "./input"
 

@@ -1,10 +1,10 @@
 import { useRef } from "react"
 import { GaugeIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon } from "lucide-react"
 
-import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
-import { useShell, type Shell } from "@/components/shell"
-import { setTheme, THEMES, useTheme, type Theme } from "@/components/theme"
-import { Button } from "@/components/ui/button"
+import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
+import { useShell, type Shell } from "#web/components/shell"
+import { setTheme, THEMES, useTheme, type Theme } from "#web/components/theme"
+import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,15 +15,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuShortcut,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { useSidebar } from "@/components/ui/sidebar"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+} from "#web/components/ui/dropdown-menu"
+import { useSidebar } from "#web/components/ui/sidebar"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { releaseNotesPlace } from "@/docs/address"
-import { useDocsNavigation } from "@/docs/navigation"
-import { SHELL_KEYS } from "@/lib/keybindings"
-import { serverVersion } from "@/lib/server-status"
-import type { PaletteAction } from "@/palette/palette"
-import { NotificationSetting } from "@/push/settings-item"
+import { useDocsNavigation } from "#web/docs/navigation"
+import { SHELL_KEYS } from "#web/lib/keybindings"
+import { serverVersion } from "#web/lib/server-status"
+import type { PaletteAction } from "#web/palette/palette"
+import { NotificationSetting } from "#web/push/settings-item"
 import { useApp } from "@/store"
 
 export const SETTINGS = "Settings"

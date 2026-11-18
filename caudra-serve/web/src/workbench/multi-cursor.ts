@@ -3,7 +3,7 @@ import { EditorView, crosshairCursor, rectangularSelection, type Command, type K
 import { addCursorAbove, addCursorBelow, copyLineDown, copyLineUp, defaultKeymap, simplifySelection } from "@codemirror/commands"
 import { selectNextOccurrence, selectSelectionMatches } from "@codemirror/search"
 
-import { deleteWordKeymap } from "@/workbench/delete-word"
+import { deleteWordKeymap } from "#web/workbench/delete-word"
 
 type Point = { line: number; column: number }
 export type ColumnBox = { anchor: Point; head: Point }

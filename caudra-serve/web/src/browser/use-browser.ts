@@ -8,7 +8,7 @@ import {
   useState
 } from "react"
 import { browserProjectKey } from "@/center/model"
-import { usePageVisible } from "@/hooks/use-page-visible"
+import { usePageVisible } from "#web/hooks/use-page-visible"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/lib/error-message"
@@ -27,7 +27,7 @@ import type {
   ShotArea,
   Tab,
   ViewerKind
-} from "./schema"
+} from "@/browser/schema"
 import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]

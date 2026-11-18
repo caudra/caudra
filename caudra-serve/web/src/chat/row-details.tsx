@@ -1,11 +1,11 @@
 import { EllipsisVerticalIcon } from "lucide-react"
 import { useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 
-import { EDGE_PX, FactList } from "@/chat/count-details"
+import { EDGE_PX, FactList } from "#web/chat/count-details"
 import type { RowFacts } from "@/chat/count-facts"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import "@/chat/row-details.css"
+import { Button } from "#web/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import "#web/chat/row-details.css"
 
 export const DETAILS_TITLE = "Row actions"
 const MENU_KEY = "ContextMenu"

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react"
 
-import { toggleSetting } from "@/lib/toggle-setting"
+import { toggleSetting } from "#web/lib/toggle-setting"
 
 export const TODO_PANEL_KEY = "caudra-todo-panel"
 

@@ -2,12 +2,12 @@
 
 import { DomPage } from "~/dom/page"
 
-import "@/workbench/workbench.css"
+import "#web/workbench/workbench.css"
 
 import type { DOMProps } from "expo/dom"
 import { useEffect, useRef } from "react"
 
-import CodeEditor from "@/workbench/code-editor"
+import CodeEditor from "#web/workbench/code-editor"
 
 const NO_REVEAL = 0
 

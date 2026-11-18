@@ -1324,7 +1324,7 @@ mod tests {
     const SHORT_LIFETIME: Duration = Duration::from_millis(300);
     const SUBAGENT_ID: &str = "task-1";
     const SUBAGENT_NAME: &str = "explore";
-    const FOCUS_VECTORS: &str = include_str!("../web/src/chat/todos/focus-vectors.json");
+    const FOCUS_VECTORS: &str = include_str!("../web/client/src/chat/todos/focus-vectors.json");
     const EVENT_FIELD: &str = "event: ";
     const DATA_FIELD: &str = "data: ";
     const NEVER_SENT: &str = "the stream sent no event in time";

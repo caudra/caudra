@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
 import { ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
-import AccountsPanel from "@/accounts/panel"
-import { button, cleanup, click, mount } from "@/integrations/testing"
+import AccountsPanel from "#web/accounts/panel"
+import { button, cleanup, click, mount } from "#web/integrations/testing"
 
 afterEach(cleanup)
 

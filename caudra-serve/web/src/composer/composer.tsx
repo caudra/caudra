@@ -18,9 +18,9 @@ import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { BTW_FEATURE } from "@/acp/btw"
 import { QUEUE_LANES_FEATURE } from "@/acp/controls"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
-import { Annotator } from "@/annotate/annotator"
-import { PendingReview } from "@/chat/review-panel"
-import { Attachments } from "@/composer/attachments"
+import { Annotator } from "#web/annotate/annotator"
+import { PendingReview } from "#web/chat/review-panel"
+import { Attachments } from "#web/composer/attachments"
 import {
   ATTACHMENTS_TOO_LARGE,
   EMPTY_DRAFT,
@@ -47,13 +47,13 @@ import {
   editedEntry,
   promptDefers
 } from "@/composer/lanes"
-import { PlanChoiceDialog } from "@/composer/plan-choice"
-import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
-import { SendButton, SendHints } from "@/composer/send-button"
+import { PlanChoiceDialog } from "#web/composer/plan-choice"
+import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
+import { SendButton, SendHints } from "#web/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
-import { Pickers } from "@/composer/pickers"
-import { pendingMode, pendingModeText } from "@/controls/model"
-import { ForkWarning } from "@/sessions/fork-button"
+import { Pickers } from "#web/composer/pickers"
+import { pendingMode, pendingModeText } from "#web/controls/model"
+import { ForkWarning } from "#web/sessions/fork-button"
 import {
   completeDraft,
   tokenRanges,
@@ -68,17 +68,17 @@ import {
   resourceSuggestions,
   useMcpResources,
   type McpTarget
-} from "@/mcp/resources"
-import McpPicker from "@/mcp/picker"
-import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
+} from "#web/mcp/resources"
+import McpPicker from "#web/mcp/picker"
+import { Button } from "#web/components/ui/button"
+import { Textarea } from "#web/components/ui/textarea"
 import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { controlsOf, recall, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
 
-import "@/composer/composer.css"
+import "#web/composer/composer.css"
 
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
 const DEFER_PLACEHOLDER = "Add a follow-up. Enter sends it next, after this run."

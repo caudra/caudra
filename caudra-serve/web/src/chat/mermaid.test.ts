@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { detectType, load, render } from "pele/lazy"
 
-import { diagramNode } from "@/chat/mermaid"
+import { diagramNode } from "#web/chat/mermaid"
 
 const STYLED = 'flowchart LR\n  A[Draft] --> B[Done]\n  classDef hot fill:#ff0000\n  class A hot'
 const HOT_FILL = "#ff0000"

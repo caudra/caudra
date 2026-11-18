@@ -8,7 +8,7 @@ import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 import { GROUP_KEY } from "@/store/sessions"
 import type { OpenTarget } from "@/terminal/open"
 import { UNTITLED_KEY } from "@/workbench/untitled"
-import { caudraKind, findWorktree } from "@/workbench/use-worktree"
+import { caudraKind, findWorktree } from "#web/workbench/use-worktree"
 
 const TERMINAL = terminalTab(4, SELF_NODE)
 const PAGE: CenterTab = { kind: "browser", node: SELF_NODE, project: "app", page: "page-1" }

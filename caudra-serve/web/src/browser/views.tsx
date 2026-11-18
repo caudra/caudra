@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react"
 import type { ComponentType } from "react"
-import type { ViewerKind } from "./schema"
+import type { ViewerKind } from "@/browser/schema"
 import type { BrowserViewProps } from "./screencast"
 import type { DomViewConnection } from "./dom-view"
 

@@ -1,6 +1,6 @@
 import ts from "typescript"
 
-import { checkDiagnostics, corePrograms, specifier, visit, web } from "./core-program"
+import { checkDiagnostics, core, corePrograms, specifier, visit, webOnly } from "./core-program"
 
 const browserTypes = /\/(?:typescript\/lib\/lib\.dom\.|(?:@types\/)?react-dom\/|@types\/bun\/|bun-types\/)/
 // Of the web's direct CodeMirror dependencies, only state doesn't depend on view.
@@ -78,12 +78,13 @@ for (const { program, files, platform } of corePrograms()) {
   const errors: string[] = []
   for (const file of program.getSourceFiles()) {
     if (browserTypes.test(file.fileName)) errors.push(`Browser-only declaration: ${file.fileName}`)
+    if (file.fileName.startsWith(`${webOnly}/`)) errors.push(`Web-only module in the shared core: ${file.fileName.slice(webOnly.length + 1)}`)
   }
   for (const file of files) {
     visit(file, (node) => {
       function report(message: string) {
         const { line } = file.getLineAndCharacterOfPosition(node.getStart(file))
-        errors.push(`${file.fileName.slice(web.length + 1)}:${line + 1}: ${message}`)
+        errors.push(`client/src/${file.fileName.slice(core.length + 1)}:${line + 1}: ${message}`)
       }
       const name = specifier(node)
       if (name) {
@@ -103,10 +104,10 @@ for (const { program, files, platform } of corePrograms()) {
   }
   for (const group of cycles(graph)) {
     for (const source of group) {
-      const file = source.slice(`${web}/src/`.length)
+      const file = source.slice(core.length + 1)
       const allowed = existingEdges[file]?.map((name) => ts.sys.resolvePath(`${source}/../${name}.ts`).replaceAll("\\", "/"))
       for (const target of graph.get(source)!) {
-        if (group.includes(target) && !allowed?.includes(target)) errors.push(`new cyclic import: ${file} -> ${target.slice(`${web}/src/`.length)}`)
+        if (group.includes(target) && !allowed?.includes(target)) errors.push(`new cyclic import: ${file} -> ${target.slice(core.length + 1)}`)
       }
     }
   }

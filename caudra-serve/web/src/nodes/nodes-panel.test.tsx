@@ -14,10 +14,10 @@ import {
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { NodeList, NO_NODES, PAUSED, THIS_MACHINE, TUI_ACCESS, UNAVAILABLE, versionSkew } from "@/nodes/nodes-panel"
-import { countdown } from "@/lib/countdown"
+import { NodeList, NO_NODES, PAUSED, THIS_MACHINE, TUI_ACCESS, UNAVAILABLE, versionSkew } from "#web/nodes/nodes-panel"
+import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
-import { EXPIRED, PairDialog, SHELL_HISTORY } from "@/nodes/pair-dialog"
+import { EXPIRED, PairDialog, SHELL_HISTORY } from "#web/nodes/pair-dialog"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
 const HUB_VERSION = "0.2.0"

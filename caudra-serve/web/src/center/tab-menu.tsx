@@ -1,8 +1,8 @@
 import { Fragment, useContext, useState, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { bulkTargets, closeWaits, plural, useCloseTabs } from "@/center/close-tabs"
-import { CenterContext } from "@/center/context"
+import { bulkTargets, closeWaits, plural, useCloseTabs } from "#web/center/close-tabs"
+import { CenterContext } from "#web/center/context"
 import {
   activeTab,
   browserProjectKey,
@@ -33,7 +33,7 @@ import {
   ContextMenuSub,
   ContextMenuSubContent,
   ContextMenuSubTrigger,
-} from "@/components/ui/context-menu"
+} from "#web/components/ui/context-menu"
 import {
   DropdownMenuCheckboxItem,
   DropdownMenuItem,
@@ -45,29 +45,29 @@ import {
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
-} from "@/components/ui/dropdown-menu"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { copy } from "@/lib/clipboard"
-import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
-import { RENAME_SESSION } from "@/lib/menu-labels"
+} from "#web/components/ui/dropdown-menu"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { copy } from "#web/lib/clipboard"
+import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
+import { RENAME_SESSION } from "#web/lib/menu-labels"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
-import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
-import { usePanel } from "@/router"
-import { OPEN_IN_TERMINAL } from "@/chat/chat-actions"
-import { LOADING_SESSION } from "@/chat/chat-pane"
+import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
+import { usePanel } from "#web/router"
+import { OPEN_IN_TERMINAL } from "#web/chat/chat-actions"
+import { LOADING_SESSION } from "#web/chat/chat-pane"
 import { newTerminalRefusal, StoreContext, terminalKey, terminalRefusal, useApp, type AppState } from "@/store"
 import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
-import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
-import { MINIMAP } from "@/workbench/minimap-button"
-import { useMinimap } from "@/workbench/minimap-setting"
+import { hostedWorkbench, useHostedWorkbench } from "#web/workbench/editors"
+import { MINIMAP } from "#web/workbench/minimap-button"
+import { useMinimap } from "#web/workbench/minimap-setting"
 import { useIntelPreferences } from "@/intel/settings"
-import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "@/workbench/open"
+import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "#web/workbench/open"
 import type { GitStatus } from "@/workbench/schema"
-import { findWorktree, keyOf, useWorktree } from "@/workbench/use-worktree"
-import { useWordWrap } from "@/workbench/word-wrap-setting"
-import { WRAP } from "@/workbench/wrap-button"
+import { findWorktree, keyOf, useWorktree } from "#web/workbench/use-worktree"
+import { useWordWrap } from "#web/workbench/word-wrap-setting"
+import { WRAP } from "#web/workbench/wrap-button"
 
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"

@@ -1,7 +1,7 @@
 import { expect, mock, test } from "bun:test"
 
-import { reducesEffects, type Effects } from "@/components/effects"
-import type { Gpu } from "@/lib/gpu"
+import { reducesEffects, type Effects } from "#web/components/effects"
+import type { Gpu } from "#web/lib/gpu"
 
 test.each<[Effects, Gpu, boolean, boolean]>([
   ["auto", "hardware", false, false],

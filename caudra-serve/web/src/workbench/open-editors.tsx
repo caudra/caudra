@@ -2,21 +2,21 @@ import { lazy, Suspense, useMemo, useRef, useState, type KeyboardEvent, type Rea
 import { cn } from "cn"
 import { ListXIcon, SaveAllIcon, XIcon } from "lucide-react"
 
-import { closeWaits, unsaved, useCloseTabs } from "@/center/close-tabs"
+import { closeWaits, unsaved, useCloseTabs } from "#web/center/close-tabs"
 import { activeTab, groupOrder, isPinned, worktreeKey, type CenterTab, type GroupId, type TabId } from "@/center/model"
-import { useTabFace } from "@/center/tab-group"
-import { TabActionItems, usePreview } from "@/center/tab-menu"
-import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { usePanel } from "@/router"
+import { useTabFace } from "#web/center/tab-group"
+import { TabActionItems, usePreview } from "#web/center/tab-menu"
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { hostedWorkbench, useHosted } from "./editors"
-import { dirty } from "./model"
+import { dirty } from "@/workbench/model"
 import { SectionStack } from "./section-stack"
 import { Action, ON_HOVER, ROW, Section, treeMove } from "./source-control/parts"
 import { useWorktree, worktreeRefOf } from "./use-worktree"
 
-const Outline = lazy(() => import("@/intel/outline"))
+const Outline = lazy(() => import("#web/intel/outline"))
 
 /** The storage id of the split between Open Editors and the files under it. */
 export const OPEN_EDITORS_SPLIT = "caudra-open-editors-split"

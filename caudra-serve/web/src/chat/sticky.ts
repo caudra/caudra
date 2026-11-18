@@ -1,4 +1,4 @@
-import "@/chat/sticky.css"
+import "#web/chat/sticky.css"
 
 /** The class of a row whose header stays in sight while the row does. */
 export const STICKY_SCOPE = "sticky-scope"

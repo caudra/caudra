@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import type { CenterTab } from "@/center/model"
-import { leaveNeedsAsking, useLeaveGuard } from "@/components/leave-guard"
+import { leaveNeedsAsking, useLeaveGuard } from "#web/components/leave-guard"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { SELF_NODE } from "@/lib/node"
 import { StoreContext, type AppStore } from "@/store"

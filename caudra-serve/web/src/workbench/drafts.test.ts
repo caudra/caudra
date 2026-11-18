@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { readDrafts, writeDrafts } from "./drafts"
-import type { Document } from "./model"
+import type { Document } from "@/workbench/model"
 
 const ORIGINAL = "original"
 const DRAFT = "draft"

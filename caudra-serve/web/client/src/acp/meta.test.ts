@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 
 import { subagentReport } from "./meta"
 
-const NESTED = JSON.parse(readFileSync(new URL("./fixtures/subagent-spawned-nested.json", import.meta.url), "utf8")).params
+const NESTED = JSON.parse(readFileSync(new URL("../../../src/acp/fixtures/subagent-spawned-nested.json", import.meta.url), "utf8")).params
 const STARTED_SECONDS = 1_763_020_800
 
 test("a nested child's spawned names the delegating child's session and its start in milliseconds", () => {

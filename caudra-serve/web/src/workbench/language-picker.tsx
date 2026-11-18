@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import type { LanguageDescription } from "@codemirror/language"
 
 import type { TabId } from "@/center/model"
-import { ListPicker, type PickerItem } from "@/components/list-picker"
+import { ListPicker, type PickerItem } from "#web/components/list-picker"
 import { useApp } from "@/store"
 import { languageList } from "./language"
 import { AUTO_DETECT, CHANGE_LANGUAGE, PLAIN_TEXT } from "./language-names"

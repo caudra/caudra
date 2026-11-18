@@ -1,14 +1,14 @@
 import { ArrowUpIcon, ChevronDownIcon } from "lucide-react"
 
 import { MENU_LABELS, NEXT_LABEL, SEND_KEYS, SEND_LABEL, SEND_SHORTCUTS, SEND_TIPS, type SendAction } from "@/composer/send-keys"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuShortcut,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
+} from "#web/components/ui/dropdown-menu"
 
 /** The actions a prompt sent now can take besides waiting next. */
 function laterActions(replace: boolean): Exclude<SendAction, "next">[] {

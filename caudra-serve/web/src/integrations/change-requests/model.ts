@@ -1,4 +1,4 @@
-import type { ChangeRequest, Comment, Review } from "../schema"
+import type { ChangeRequest, Comment, Review } from "@/integrations/schema"
 
 export function newestChangeRequest(items: ChangeRequest[]): ChangeRequest | null {
   return items.reduce<ChangeRequest | null>((newest, item) => !newest || Date.parse(item.created_at) > Date.parse(newest.created_at) || (item.created_at === newest.created_at && item.number > newest.number) ? item : newest, null)

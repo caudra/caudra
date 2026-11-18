@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { releaseNotesPlace } from "../src/docs/address"
+import { releaseNotesPlace } from "../client/src/docs/address"
 import { openSettings } from "./settings"
 import { appAction } from "./menus"
 import { startSession } from "./actions"

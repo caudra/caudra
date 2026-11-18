@@ -3,7 +3,7 @@ import { act } from "react"
 import type { Project, Worktree } from "@/projects/api"
 import { nodeIdSchema } from "@/lib/node"
 import { button, cleanup, click, HOST, mount, REPO } from "../testing"
-import type { CheckoutSource } from "../schema"
+import type { CheckoutSource } from "@/integrations/schema"
 import { CheckoutRequest } from "./checkout"
 import { checkoutPlan, checkoutRemote, checkoutTarget } from "./checkout-model"
 

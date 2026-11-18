@@ -1,6 +1,6 @@
 import { Columns2Icon, Rows2Icon } from "lucide-react"
 
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 
 export const TOO_NARROW = "Too narrow for side by side"
 const SPLIT = "split"

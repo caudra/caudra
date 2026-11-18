@@ -1,7 +1,7 @@
 {
   "extends": "./tsconfig.json",
   // WebWorker has fetch, streams and sockets but no window or browser storage.
-  // scripts/check-core.ts supplies the roots discovered from mobile and headless/.
+  // scripts/check-core.ts supplies the roots: every module under client/src.
   "compilerOptions": {
     "lib": ["ES2023", "WebWorker"],
     "types": []

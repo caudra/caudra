@@ -2,10 +2,10 @@ import { ChevronRightIcon } from "lucide-react"
 import { createContext, useState, type ReactNode } from "react"
 
 import type { ToolOutput } from "@/acp/structured"
-import { BoundedText } from "@/chat/show-more"
-import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
-import { Nest } from "@/chat/tools/nesting"
-import { Button } from "@/components/ui/button"
+import { BoundedText } from "#web/chat/show-more"
+import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
+import { Nest } from "#web/chat/tools/nesting"
+import { Button } from "#web/components/ui/button"
 
 type Keys<T> = T extends unknown ? keyof T : never
 export type OutputKind = Keys<ToolOutput>

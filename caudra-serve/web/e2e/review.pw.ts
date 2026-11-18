@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { compileReview, REVIEW_PASSAGES, SEND_REVIEW } from "../src/chat/review"
+import { compileReview, REVIEW_PASSAGES, SEND_REVIEW } from "../client/src/chat/review"
 import { startSession } from "./actions"
 import { TIMELINE_PROMPT } from "./model"
 

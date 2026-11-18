@@ -2,7 +2,7 @@ import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, OctagonXIcon, PauseIcon } 
 import type { ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { Badge } from "@/components/ui/badge"
+import { Badge } from "#web/components/ui/badge"
 import type { NodeId } from "@/lib/node"
 import { machineOf, OFFLINE, ONLINE, PAUSED, REVOKED, useApp, type Machine, type Reach } from "@/store"
 

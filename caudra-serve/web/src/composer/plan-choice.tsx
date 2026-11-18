@@ -1,9 +1,9 @@
 import { useRef, type RefObject } from "react"
 
 import { PLAN_CHOICE_TEXTS, type PlanChoice } from "@/acp/controls"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { useApp } from "@/store"
 
 /** Asks how a prompt the session refused goes in while it would plan behind

@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from "react"
 import { DownloadIcon } from "lucide-react"
 
 import { downloadBlob, mediaError, mediaRequest } from "./client"
-import { sourceUrl } from "./source"
+import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
-import type { MediaSource } from "./model"
+import type { MediaSource } from "@/media/model"
 import { boundedBlob, DOWNLOAD_BYTES } from "./resource"
 
 export function Download({

@@ -2,7 +2,7 @@ import { emptyIntelHost, putDiagnostics, type IntelHostState } from "@/store/int
 import { dirty, type Document } from "@/workbench/model"
 import { WorkbenchError } from "@/workbench/client"
 import type { IntelClient, IntelSocket, Operation, Parameters } from "./client"
-import type { IntelEvent, IntelInput, Reply } from "./schema"
+import type { IntelEvent, IntelInput, Reply } from "@/intel/schema"
 
 const COALESCE_MS = 150
 const RECONNECT_MS = 1500

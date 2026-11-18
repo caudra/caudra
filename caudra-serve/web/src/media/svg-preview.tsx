@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react"
 import { MinusIcon, PlusIcon, RotateCwIcon } from "lucide-react"
 
 import { mediaError, mediaRequest, svgDataUrl, svgFrameTicket } from "./client"
-import { sourceUrl } from "./source"
+import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
-import { mediaKey, type FileMedia } from "./model"
+import { mediaKey, type FileMedia } from "@/media/model"
 
 const MAX_ZOOM = 8
 const ZOOM_STEP = 1.25

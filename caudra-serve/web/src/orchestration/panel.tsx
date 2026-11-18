@@ -1,18 +1,18 @@
 import { useCallback, useMemo, useState } from "react"
 
-import { BackgroundChild } from "@/chat/children/background-child"
-import { UnreadGuidance } from "@/chat/children/unread-guidance"
-import { BoundedText } from "@/chat/show-more"
+import { BackgroundChild } from "#web/chat/children/background-child"
+import { UnreadGuidance } from "#web/chat/children/unread-guidance"
+import { BoundedText } from "#web/chat/show-more"
 import type { Subagent } from "@/chat/types"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { SidebarMenu } from "@/components/ui/sidebar"
-import { TaskControls } from "@/controls/task-controls"
-import { HoverCardsContext, useHoverCards } from "@/hooks/use-hover-cards"
-import { saveLayout } from "@/lib/layout"
-import { usePanel } from "@/router"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
+import { SidebarMenu } from "#web/components/ui/sidebar"
+import { TaskControls } from "#web/controls/task-controls"
+import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
+import { saveLayout } from "#web/lib/layout"
+import { usePanel } from "#web/router"
 import { shownOrder } from "@/sessions/organization"
-import { SESSION_ROW, SessionRow } from "@/sessions/session-row"
+import { SESSION_ROW, SessionRow } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { chatConnectionOf, sessionFeatures, sessionNode, useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
@@ -36,7 +36,7 @@ import {
   type Task,
   type TaskNode,
   type Workflow
-} from "./model"
+} from "@/orchestration/model"
 import { Transcript } from "./transcript"
 import { useRemote } from "./use-remote"
 

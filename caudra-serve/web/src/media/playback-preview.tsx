@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react"
 import { mediaError, mediaRequest, playTicket, sourceObjectUrl } from "./client"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
-import { mediaKey, type FileMedia } from "./model"
+import { mediaKey, type FileMedia } from "@/media/model"
 
 const PLAYBACK_ERROR = "Could not play this media. Retry or download the file."
 const MEDIA_ERR_NETWORK = 2

@@ -10,10 +10,10 @@ import {
   NOTHING_TO_CITE,
   citedRange,
   selectedContext
-} from "@/chat/cite-source"
+} from "#web/chat/cite-source"
 import type { Context } from "@/composer/draft"
-import { Button } from "@/components/ui/button"
-import { COARSE_POINTER } from "@/lib/soft-keyboard"
+import { Button } from "#web/components/ui/button"
+import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import { useApp } from "@/store"
 
 const CITE_OFFER = "[data-cite-offer]"

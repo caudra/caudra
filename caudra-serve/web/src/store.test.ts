@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { EVENTS_PATH } from "@/events/stream"
 import { CONNECTION_NOTES } from "@/connection/diagnosis"
-import { serverSummary, serverVersion } from "@/lib/server-status"
+import { serverSummary, serverVersion } from "#web/lib/server-status"
 import {
   createAppStore,
   DEVICE_TOKEN,

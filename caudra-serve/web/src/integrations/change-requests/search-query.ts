@@ -1,4 +1,4 @@
-import type { SearchQuery } from "../schema"
+import type { SearchQuery } from "@/integrations/schema"
 
 export const MAX_SEARCH_VALUES = 10
 export const MAX_SEARCH_TEXT = 200

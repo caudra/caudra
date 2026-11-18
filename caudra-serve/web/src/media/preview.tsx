@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react"
 
-import type { MediaItem } from "./model"
+import type { MediaItem } from "@/media/model"
 
 const ImageViewer = lazy(() => import("./image-viewer"))
 const PdfViewer = lazy(() => import("./pdf-viewer"))

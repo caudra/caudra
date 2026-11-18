@@ -5,7 +5,7 @@ import { tabId, worktreeKey } from "@/center/model"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import { documentMedia, FileTabTools, FIND, HEX, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
-import type { Document } from "./model"
+import type { Document } from "@/workbench/model"
 import { mountInApp, unmountAll } from "./source-control/testing"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }

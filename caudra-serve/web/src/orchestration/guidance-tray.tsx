@@ -3,7 +3,7 @@ import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type K
 import { toast } from "sonner"
 
 import type { OwnerQueue, TaskQueueChange } from "@/acp/controls"
-import "@/composer/composer.css"
+import "#web/composer/composer.css"
 import {
   DISMISS_LABEL,
   EDIT_CANCEL,
@@ -23,7 +23,7 @@ import {
   type QueueMove,
   type TrayItem,
 } from "@/composer/lanes"
-import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "@/composer/sortable"
+import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "#web/composer/sortable"
 import {
   FROM_AGENT_TEXT,
   GUIDANCE_ROW_MENU_LABEL,
@@ -35,10 +35,10 @@ import {
   taskActions,
   type TaskAction,
 } from "@/composer/task-lanes"
-import { focusDropped, useAnnouncer } from "@/composer/use-announcer"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { Textarea } from "@/components/ui/textarea"
+import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
+import { Button } from "#web/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { Textarea } from "#web/components/ui/textarea"
 import { controlsOf, shownTaskQueue, StoreContext, taskMovesFull, useApp, type TaskNotice } from "@/store"
 
 const CHANGE_FAILED = "Could not change the waiting guidance."

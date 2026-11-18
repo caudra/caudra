@@ -1,9 +1,9 @@
 import { useState } from "react"
 
 import { BTW_TASKS_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE } from "@/acp/controls"
-import { ControlSection, LiveSwitch, RetryNow } from "@/controls/parts"
-import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
+import { ControlSection, LiveSwitch, RetryNow } from "#web/controls/parts"
+import { Button } from "#web/components/ui/button"
+import { Textarea } from "#web/components/ui/textarea"
 import { sessionFeatures, useApp } from "@/store"
 
 /** The features each of which shows one of the task controls. */

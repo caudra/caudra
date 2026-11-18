@@ -1,7 +1,7 @@
 import type { SessionStatus } from "@/events/stream"
 import { checkoutAt, worktreeName, type Project, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import type { Board, BoardCard, BoardLane, CardSession, Place } from "./api"
+import type { Board, BoardCard, BoardLane, CardSession, Place } from "@/board/api"
 
 /** Chip colours from the theme's chart palette, so labels read in light and dark themes. */
 export const LABEL_TONES = [

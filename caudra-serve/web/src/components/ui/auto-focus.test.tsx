@@ -4,11 +4,11 @@ import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { ListPicker } from "@/components/list-picker"
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Textarea } from "@/components/ui/textarea"
-import { COARSE_POINTER } from "@/lib/soft-keyboard"
+import { ListPicker } from "#web/components/list-picker"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
+import { Textarea } from "#web/components/ui/textarea"
+import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 
 const SOURCES = new URL("../..", import.meta.url).pathname
 const FIELD_LABEL = "Name"

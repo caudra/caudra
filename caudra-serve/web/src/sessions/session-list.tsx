@@ -3,8 +3,8 @@ import { cn } from "cn"
 import { Fragment, lazy, Suspense, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import {
   SidebarGroup,
   SidebarGroupContent,
@@ -12,12 +12,12 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-} from "@/components/ui/sidebar"
-import { useNow } from "@/hooks/use-now"
+} from "#web/components/ui/sidebar"
+import { useNow } from "#web/hooks/use-now"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
-import { DELETE, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "@/sessions/delete-sessions"
+import { DELETE, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
 import { recentGroups, shownOrder, type Section } from "@/sessions/organization"
-import { picked, selectedLabel, SelectionContext, type Selection } from "@/sessions/selection"
+import { picked, selectedLabel, SelectionContext, type Selection } from "#web/sessions/selection"
 import {
   actionFailed,
   ARCHIVE,
@@ -26,11 +26,11 @@ import {
   RowHintsContext,
   SESSION_ROW,
   SessionRow,
-} from "@/sessions/session-row"
+} from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { useApp } from "@/store"
 
-const ArchivedRows = lazy(() => import("@/sessions/archived"))
+const ArchivedRows = lazy(() => import("#web/sessions/archived"))
 
 export const NO_SESSIONS = "No sessions yet."
 export const SHOW_MORE = "Show more"

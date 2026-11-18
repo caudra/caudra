@@ -1,10 +1,10 @@
 import { useContext, useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { PROCESS_KINDS, THIS_MACHINE } from "@/nodes/nodes-panel"
+import { PROCESS_KINDS, THIS_MACHINE } from "#web/nodes/nodes-panel"
 import { instancePolicy, soleInstance } from "@/nodes/routing"
 import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
 import { placeOptions, type SessionPlace } from "@/sessions/place"

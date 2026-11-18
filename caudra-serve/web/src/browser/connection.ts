@@ -1,6 +1,6 @@
 import { errorMessage } from "@/lib/error-message"
 import type { Viewer, ViewerEvents } from "./client"
-import type { ClientMessage } from "./schema"
+import type { ClientMessage } from "@/browser/schema"
 
 const INITIAL_RETRY_MS = 500
 const MAX_RETRY_MS = 15_000

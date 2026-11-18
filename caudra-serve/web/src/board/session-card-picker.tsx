@@ -1,6 +1,6 @@
 import { nodeOf } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
-import { useWorkbenchClient } from "@/workbench/use-worktree"
+import { useWorkbenchClient } from "#web/workbench/use-worktree"
 import { CardPicker } from "./card-picker"
 
 /** Picks a card of `tree`'s board to link session `session` to. */

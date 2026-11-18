@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { MEDIA_UNAVAILABLE } from "@/media/remote"
+import { MEDIA_UNAVAILABLE } from "#web/media/remote"
 import { DEVICE_TOKEN } from "@/store/shell"
-import type { ChangedFile } from "../schema"
+import type { ChangedFile } from "@/integrations/schema"
 import { integrationBinarySource } from "./binary-source"
 
 const REQUEST = { host: "forge.example.test", repo: "team/project", number: 7 }

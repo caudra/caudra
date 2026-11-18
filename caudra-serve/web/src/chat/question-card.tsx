@@ -8,7 +8,7 @@ import {
   secretReply,
   type AskedQuestion,
 } from "@/acp/controls"
-import { AskFooter, NoteBox, type FooterNote } from "@/chat/ask-actions"
+import { AskFooter, NoteBox, type FooterNote } from "#web/chat/ask-actions"
 import {
   ANSWERED_MARK,
   answeredCountText,
@@ -44,14 +44,14 @@ import {
   type QuestionAsk,
   type QuestionDraft,
 } from "@/chat/question"
-import { BoundedText } from "@/chat/show-more"
-import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
+import { BoundedText } from "#web/chat/show-more"
+import { Button } from "#web/components/ui/button"
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Input } from "#web/components/ui/input"
 import { dismissAction, laterAction, type Answer, type AskSeat } from "@/headless/asks"
 import { useQuestionDraft } from "@/headless/question-form"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
-import { cn } from "@/lib/utils"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
+import { cn } from "#web/lib/utils"
 
 function AnsweredMark({ answered }: { answered: boolean }) {
   const Icon = answered ? CircleCheckIcon : CircleDashedIcon

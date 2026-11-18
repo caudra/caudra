@@ -18,7 +18,7 @@ import {
 } from "@/btw/reducer"
 
 const fixture = (name: string): unknown =>
-  JSON.parse(readFileSync(new URL(`../chat/fixtures/acp/${name}`, import.meta.url), "utf8"))
+  JSON.parse(readFileSync(new URL(`../../../src/chat/fixtures/acp/${name}`, import.meta.url), "utf8"))
 const UPDATES: BtwUpdate[] = btwUpdateSchema.array().parse(fixture("btw-update.json"))
 const [ANSWERED, CANCELLED, FAILED]: BtwEnded[] = btwEndedSchema
   .array()

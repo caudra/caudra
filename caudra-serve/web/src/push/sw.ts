@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { parsePushRoute } from "./route"
+import { parsePushRoute } from "@/push/route"
 
 declare const self: ServiceWorkerGlobalScope
 

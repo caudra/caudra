@@ -3,17 +3,17 @@ import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { activeTab, shownSessions } from "@/center/model"
-import { NEW_FILE } from "@/center/new-tab-items"
-import { NEW_PICKER_TITLE, NewTabPicker } from "@/center/new-tab-picker"
-import { newChatTab, useChatActions, useTabBindings } from "@/center/tab-menu"
-import { ASK_KEYS } from "@/chat/attention"
-import { cite } from "@/chat/cite"
-import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
+import { NEW_FILE } from "#web/center/new-tab-items"
+import { NEW_PICKER_TITLE, NewTabPicker } from "#web/center/new-tab-picker"
+import { newChatTab, useChatActions, useTabBindings } from "#web/center/tab-menu"
+import { ASK_KEYS } from "#web/chat/attention"
+import { cite } from "#web/chat/cite"
+import { CITE_KEYS, selectedContext } from "#web/chat/cite-source"
 import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
-import { showTodoSheet, todoSource, useTodoPanel } from "@/chat/todos/panel-setting"
-import { useDocumentTitle } from "@/components/document-title"
-import { settingsActions } from "@/components/settings-menu"
-import { NEW_SESSION, ShellContext, type Shell } from "@/components/shell"
+import { showTodoSheet, todoSource, useTodoPanel } from "#web/chat/todos/panel-setting"
+import { useDocumentTitle } from "#web/components/document-title"
+import { settingsActions } from "#web/components/settings-menu"
+import { NEW_SESSION, ShellContext, type Shell } from "#web/components/shell"
 import {
   Dialog,
   DialogBody,
@@ -21,13 +21,13 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog"
-import { useSidebar } from "@/components/ui/sidebar"
-import { DevicesPanel } from "@/devices/devices-panel"
-import { requestDocsSearch } from "@/docs/links"
-import { useDocsNavigation } from "@/docs/navigation"
-import { useFocusReturn } from "@/hooks/use-focus-return"
-import { usePhoneLayout } from "@/hooks/use-mobile"
+} from "#web/components/ui/dialog"
+import { useSidebar } from "#web/components/ui/sidebar"
+import { DevicesPanel } from "#web/devices/devices-panel"
+import { requestDocsSearch } from "#web/docs/links"
+import { useDocsNavigation } from "#web/docs/navigation"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 import {
   altLetterContext,
   CHAT_KEYS,
@@ -41,36 +41,36 @@ import {
   shellContext,
   standalone,
   type Keybinding,
-} from "@/lib/keybindings"
-import { NodesPanel } from "@/nodes/nodes-panel"
-import { usePanel } from "@/router"
+} from "#web/lib/keybindings"
+import { NodesPanel } from "#web/nodes/nodes-panel"
+import { usePanel } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
 import { StoreContext, useApp } from "@/store"
 import { undoHistory } from "@/lib/undo"
-import { undoFailed } from "@/lib/toast"
-import { recordVisit } from "@/palette/ranking"
+import { undoFailed } from "#web/lib/toast"
+import { recordVisit } from "#web/palette/ranking"
 import { shownOrder, stepped } from "@/sessions/organization"
-import { RENAME_KEY } from "@/sessions/rename-form"
-import { ARCHIVE_KEY } from "@/sessions/session-row"
+import { RENAME_KEY } from "#web/sessions/rename-form"
+import { ARCHIVE_KEY } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import type { PickerKind } from "@/workbench/picker"
-import { useIntegrations } from "@/integrations/use-integrations"
-import { issueConnections } from "@/integrations/issues/model"
-import { useOpenPullRequests } from "@/integrations/change-requests/open"
-import { searchNoun } from "@/integrations/change-requests/search-model"
-import { sameHost } from "@/integrations/connection"
-import { useOpenInTab } from "@/workbench/open"
-import { useBoardWorktree, useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
-import { CHANGE_LANGUAGE } from "@/workbench/language-names"
-import { useWordWrap } from "@/workbench/word-wrap-setting"
-import { useLeaveGuard } from "@/components/leave-guard"
-import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "@/lib/word-delete"
+import type { PickerKind } from "#web/workbench/picker"
+import { useIntegrations } from "#web/integrations/use-integrations"
+import { issueConnections } from "#web/integrations/issues/model"
+import { useOpenPullRequests } from "#web/integrations/change-requests/open"
+import { searchNoun } from "#web/integrations/change-requests/search-model"
+import { sameHost } from "#web/integrations/connection"
+import { useOpenInTab } from "#web/workbench/open"
+import { useBoardWorktree, useWorktree, worktreeRefOf } from "#web/workbench/use-worktree"
+import { CHANGE_LANGUAGE } from "#web/workbench/language-names"
+import { useWordWrap } from "#web/workbench/word-wrap-setting"
+import { useLeaveGuard } from "#web/components/leave-guard"
+import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "#web/lib/word-delete"
 
-const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
-const Palette = lazy(() => import("@/palette/palette"))
-const AccountsPanel = lazy(() => import("@/accounts/panel"))
-const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
-const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
+const WorkbenchPicker = lazy(() => import("#web/workbench/picker"))
+const Palette = lazy(() => import("#web/palette/palette"))
+const AccountsPanel = lazy(() => import("#web/accounts/panel"))
+const IntegrationsDialog = lazy(() => import("#web/integrations/settings-dialog"))
+const IssuesDialog = lazy(() => import("#web/integrations/issues/dialog"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])

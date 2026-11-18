@@ -11,10 +11,10 @@ import {
   type OwnerQueue,
   type OwnerQueueItem,
 } from "@/acp/controls"
-import { Composer } from "@/composer/composer"
+import { Composer } from "#web/composer/composer"
 import { EDIT_GONE, EDIT_SEND } from "@/composer/lanes"
 import { StoreContext, type AppStore } from "@/store"
-import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
+import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 
 const PROMPT = "session/prompt"
 const QUEUE_EDIT = "_caudra/queue/edit"

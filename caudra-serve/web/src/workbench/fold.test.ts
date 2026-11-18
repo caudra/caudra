@@ -5,7 +5,7 @@ import { foldAll, foldedRanges } from "@codemirror/language"
 import { EditorState } from "@codemirror/state"
 import { EditorView, lineNumbers, runScopeHandlers } from "@codemirror/view"
 
-import { fallbackStructure } from "@/diff/model"
+import { fallbackStructure } from "#web/diff/model"
 import { changeGutter, changeMarkers, changeState, setChanges } from "./change-gutter"
 import { editing } from "./editing"
 import { folding } from "./fold"

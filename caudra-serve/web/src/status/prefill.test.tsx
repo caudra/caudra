@@ -4,20 +4,20 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, Profiler, type ComponentProps, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { shownList } from "@/test/plain-list"
-import * as composerModule from "@/composer/composer"
+import { shownList } from "#web/test/plain-list"
+import * as composerModule from "#web/composer/composer"
 import { newConversation } from "@/chat/children/reconcile"
 import { NO_PREFILL, type Prefill } from "@/chat/prefill"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { Ask, ChatSession, Subagent } from "@/chat/types"
-import { SidebarProvider } from "@/components/ui/sidebar"
-import { SESSION_MENU } from "@/lib/menu-labels"
-import * as guideModule from "@/orchestration/guide"
+import { SidebarProvider } from "#web/components/ui/sidebar"
+import { SESSION_MENU } from "#web/lib/menu-labels"
+import * as guideModule from "#web/orchestration/guide"
 import { LIST_FEATURE } from "@/orchestration/model"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { AWAITING_APPROVAL } from "@/status/activity"
-import * as prefillModule from "@/status/prefill"
-import { prefillText } from "@/status/prefill-words"
+import * as prefillModule from "#web/status/prefill"
+import { prefillText } from "#web/status/prefill-words"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 
 const SESSION = "s1"
@@ -39,29 +39,29 @@ const RealComposer = composerModule.Composer
 const RealGuide = guideModule.Guide
 const RealMeter = prefillModule.PrefillMeter
 const renders = { composer: 0, guide: 0, meter: 0 }
-void mock.module("@/composer/composer", () => ({
+void mock.module("#web/composer/composer", () => ({
   ...composerModule,
   Composer: (props: ComponentProps<typeof RealComposer>) => {
     renders.composer++
     return <RealComposer {...props} />
   },
 }))
-void mock.module("@/orchestration/guide", () => ({
+void mock.module("#web/orchestration/guide", () => ({
   ...guideModule,
   Guide: (props: ComponentProps<typeof RealGuide>) => {
     renders.guide++
     return <RealGuide {...props} />
   },
 }))
-void mock.module("@/status/prefill", () => ({
+void mock.module("#web/status/prefill", () => ({
   ...prefillModule,
   PrefillMeter: (props: ComponentProps<typeof RealMeter>) => {
     renders.meter++
     return <RealMeter {...props} />
   },
 }))
-const { ChatPane } = await import("@/chat/chat-pane")
-const { default: OrchestrationPanel } = await import("@/orchestration/panel")
+const { ChatPane } = await import("#web/chat/chat-pane")
+const { default: OrchestrationPanel } = await import("#web/orchestration/panel")
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

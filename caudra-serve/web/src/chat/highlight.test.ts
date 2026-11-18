@@ -4,7 +4,7 @@ import { createJavaScriptRegexEngine } from "shiki/engine/javascript"
 import { bundledLanguages, type BundledLanguage } from "shiki/langs"
 import type { ThemedTokenWithVariants } from "shiki"
 
-import { HIGHLIGHT_BATCH_LINES, HIGHLIGHT_CACHE_CHARS, HIGHLIGHT_CACHE_ENTRIES, highlight, incrementalHighlight } from "@/chat/highlight"
+import { HIGHLIGHT_BATCH_LINES, HIGHLIGHT_CACHE_CHARS, HIGHLIGHT_CACHE_ENTRIES, highlight, incrementalHighlight } from "#web/chat/highlight"
 
 const SOURCES: [BundledLanguage, string][] = [
   ["typescript", "/* a comment\n continued */\nconst text = `hello\n${1 + 2}`\nconsole.log(text)\n"],

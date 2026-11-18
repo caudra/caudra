@@ -4,12 +4,12 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { OpenTarget } from "@/chat/machine/messages"
-import { SidebarProvider } from "@/components/ui/sidebar"
-import { readLayout } from "@/lib/layout"
-import OrchestrationPanel, { OPEN_SESSION } from "@/orchestration/panel"
-import { appRouter } from "@/router"
+import { SidebarProvider } from "#web/components/ui/sidebar"
+import { readLayout } from "#web/lib/layout"
+import OrchestrationPanel, { OPEN_SESSION } from "#web/orchestration/panel"
+import { appRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
-import { SESSION_ROW } from "@/sessions/session-row"
+import { SESSION_ROW } from "#web/sessions/session-row"
 import { createAppStore, StoreContext } from "@/store"
 
 const LISTED = 10

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { EditorState } from "@codemirror/state"
 
-import { findOccurrences } from "@/workbench/occurrences"
+import { findOccurrences } from "#web/workbench/occurrences"
 import { rowRanges } from "./occurrences"
 
 const categorize = EditorState.create().charCategorizer(0)

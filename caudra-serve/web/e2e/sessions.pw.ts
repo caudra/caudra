@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import type { RevertAnchor } from "../src/acp/controls"
+import type { RevertAnchor } from "../client/src/acp/controls"
 import { appAction } from "./menus"
 import {
   HOLD_PROMPT,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { usePageVisible } from "@/hooks/use-page-visible"
+import { usePageVisible } from "#web/hooks/use-page-visible"
 
 const REFRESH_MS = 60_000
 

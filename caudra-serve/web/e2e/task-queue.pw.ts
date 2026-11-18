@@ -16,11 +16,11 @@ import {
   TASK_QUEUE_STARTED,
 } from "./model"
 import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
-import { TASK_QUEUE_FEATURE } from "../src/acp/controls"
-import { EDIT_SAVE } from "../src/composer/lanes"
-import { FROM_AGENT_TEXT, GUIDANCE_CAME_BACK, GUIDANCE_ROW_MENU_LABEL, RETURNED_SEPARATOR, TASK_ACTION_LABELS } from "../src/composer/task-lanes"
-import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, STOP_CHILD, UNREAD_GUIDANCE } from "../src/chat/children/words"
-import { GUIDANCE_SENT, GUIDE_FIELD } from "../src/orchestration/model"
+import { TASK_QUEUE_FEATURE } from "../client/src/acp/controls"
+import { EDIT_SAVE } from "../client/src/composer/lanes"
+import { FROM_AGENT_TEXT, GUIDANCE_CAME_BACK, GUIDANCE_ROW_MENU_LABEL, RETURNED_SEPARATOR, TASK_ACTION_LABELS } from "../client/src/composer/task-lanes"
+import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, STOP_CHILD, UNREAD_GUIDANCE } from "../client/src/chat/children/words"
+import { GUIDANCE_SENT, GUIDE_FIELD } from "../client/src/orchestration/model"
 import { startSession } from "./actions"
 
 /** Where the guidance queue shots go, beside the run's other artifacts. */

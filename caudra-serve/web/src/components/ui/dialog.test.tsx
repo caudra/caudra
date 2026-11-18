@@ -2,9 +2,9 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "#web/components/ui/dialog"
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "#web/components/ui/sheet"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "#web/components/ui/tooltip"
 
 const NAME = "New session"
 const ENTER = "enter"

@@ -1,5 +1,5 @@
 import { worktreeKey, type WorktreeRef } from "@/center/model"
-import { Popover, PopoverBody, PopoverContent, PopoverFooter, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
+import { Popover, PopoverBody, PopoverContent, PopoverFooter, PopoverHeader, PopoverTitle, PopoverTrigger } from "#web/components/ui/popover"
 import { useApp } from "@/store"
 import { intelStatus, problems } from "./problems"
 import { useFileInfo } from "./file-info"

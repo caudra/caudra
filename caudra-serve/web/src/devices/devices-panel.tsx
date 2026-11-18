@@ -10,9 +10,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+} from "#web/components/ui/alert-dialog"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
 import {
   Sheet,
   SheetBody,
@@ -22,11 +22,11 @@ import {
   SheetFooter,
   SheetHeader,
   SheetTitle,
-} from "@/components/ui/sheet"
-import { HelpButton } from "@/docs/help-button"
-import { ConnectSection } from "@/connect/connect-section"
+} from "#web/components/ui/sheet"
+import { HelpButton } from "#web/docs/help-button"
+import { ConnectSection } from "#web/connect/connect-section"
 import type { Device, NotSaved } from "@/devices/api"
-import { PairDeviceDialog } from "@/devices/pair-device-dialog"
+import { PairDeviceDialog } from "#web/devices/pair-device-dialog"
 import { useApp } from "@/store"
 
 /** A sheet the shell opens, and where the keyboard goes when it closes. */

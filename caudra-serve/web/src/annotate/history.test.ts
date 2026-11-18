@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { canRedo, canUndo, commit, redo, startHistory, undo } from "./history"
-import type { Mark } from "./marks"
+import type { Mark } from "@/annotate/marks"
 
 const marker = (n: number): Mark => ({ kind: "marker", color: "red", size: "medium", at: { x: n, y: n }, n })
 

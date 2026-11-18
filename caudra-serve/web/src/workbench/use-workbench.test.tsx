@@ -2,9 +2,9 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { FileRead, workbenchClient } from "./client"
+import type { FileRead, workbenchClient } from "@/workbench/client"
 import { readDrafts } from "./drafts"
-import type { GitStatus, WorkbenchEvent } from "./schema"
+import type { GitStatus, WorkbenchEvent } from "@/workbench/schema"
 import { useWorkbench, WATCH_COALESCE, type Workbench } from "./use-workbench"
 
 const KEY = "self:w1"

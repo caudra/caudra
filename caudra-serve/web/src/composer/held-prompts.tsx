@@ -1,4 +1,4 @@
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { CANCEL_HELD, EDIT_HELD, useHeldPrompts } from "@/headless/held-prompts"
 
 /** The prompts that wait to go out, each with Edit and Cancel. */

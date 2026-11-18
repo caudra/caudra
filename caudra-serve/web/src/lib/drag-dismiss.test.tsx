@@ -2,9 +2,9 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { useDragToDismiss } from "@/lib/drag-dismiss"
-import { rubberBand } from "@/lib/edge-swipe"
-import { drag, hold, lift, settled, tap, type At, type Finger } from "@/test/touch"
+import { useDragToDismiss } from "#web/lib/drag-dismiss"
+import { rubberBand } from "#web/lib/edge-swipe"
+import { drag, hold, lift, settled, tap, type At, type Finger } from "#web/test/touch"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

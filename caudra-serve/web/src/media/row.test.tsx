@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { LOADING_IMAGE } from "./client"
 import { imageKey, images, readImage } from "./image-store"
-import type { ImageMedia } from "./model"
+import type { ImageMedia } from "@/media/model"
 import { ImageThumbnail } from "./row"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true

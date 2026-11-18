@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { dropZone, insertionIndex, type DropZone } from "@/center/dnd"
+import { dropZone, insertionIndex, type DropZone } from "#web/center/dnd"
 
 const BOX = { left: 100, top: 50, width: 400, height: 200 }
 

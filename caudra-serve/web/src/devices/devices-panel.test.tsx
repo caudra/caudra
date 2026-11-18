@@ -21,8 +21,8 @@ import {
   formatTime,
   lastUsed,
   pushText,
-} from "@/devices/devices-panel"
-import { LINK_EXPIRED, LINK_SECRET, PairDeviceDialog } from "@/devices/pair-device-dialog"
+} from "#web/devices/devices-panel"
+import { LINK_EXPIRED, LINK_SECRET, PairDeviceDialog } from "#web/devices/pair-device-dialog"
 import { EVENTS_PATH } from "@/events/stream"
 import { CONNECT_INTERFACE, PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"

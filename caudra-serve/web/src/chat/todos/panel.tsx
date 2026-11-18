@@ -2,12 +2,12 @@ import { ListChecksIcon, XIcon } from "lucide-react"
 import { useLayoutEffect, useRef, type CSSProperties } from "react"
 
 import { firstShown, focusIndex, HIDE_TODOS, MAX_VISIBLE_TODOS, panelTitle, progressText, SHOW_TODOS, TODOS, todoTip, type Todo } from "@/chat/todos/model"
-import { useTodoPanel, useTodoSheet } from "@/chat/todos/panel-setting"
-import { TodoRow } from "@/chat/todos/row"
-import { Button } from "@/components/ui/button"
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { CHAT_KEYS } from "@/lib/keybindings"
+import { useTodoPanel, useTodoSheet } from "#web/chat/todos/panel-setting"
+import { TodoRow } from "#web/chat/todos/row"
+import { Button } from "#web/components/ui/button"
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { CHAT_KEYS } from "#web/lib/keybindings"
 
 /** How far the list may scroll on its own before it counts as the reader's scroll. */
 const SCROLL_SLOP_PX = 1

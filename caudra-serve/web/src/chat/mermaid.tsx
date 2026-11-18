@@ -2,8 +2,8 @@ import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 
 import DOMPurify from "dompurify"
 import { detectType, load, render, type RenderOptions } from "pele/lazy"
 
-import { CodeBlock } from "@/chat/code-block"
-import { FollowOutput } from "@/chat/follow-output"
+import { CodeBlock } from "#web/chat/code-block"
+import { FollowOutput } from "#web/chat/follow-output"
 
 const MAX_DIAGRAM_CHARS = 16 * 1024
 const MAX_EDGES = 500

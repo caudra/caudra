@@ -11,9 +11,9 @@ import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from
 import { useEffect, useRef, useState, type Ref } from "react"
 
 import type { TerminalSize } from "@/terminal/api"
-import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
-import { measuredSize, renderService } from "@/terminal/measure"
-import { attachTouch, scrollsBack, turnWheel } from "@/terminal/touch"
+import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { measuredSize, renderService } from "#web/terminal/measure"
+import { attachTouch, scrollsBack, turnWheel } from "#web/terminal/touch"
 import { fromBase64 } from "~/terminal/bytes"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
