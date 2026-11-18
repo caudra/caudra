@@ -3871,6 +3871,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
         &format!("{ASSISTANT_HEADING}\n\n{REQUEST}"),
         PeerMessageOrigin {
             message_id: "kind-amber-fox".into(),
+            delivery: None,
             audience: PeerAudience::Topic {
                 topic: "test.failures".into(),
             },

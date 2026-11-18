@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::MailTokenId;
+use caudra_storage::id::{AgentId, MailTokenId};
 use caudra_storage::messages::{HistoryChannel, MessageLog, MessageLogError, MessageRecipient};
 use caudra_storage::sessions::PermissionMode;
 
@@ -71,7 +71,22 @@ impl<S: MailStore> MailRouter<S> {
         text: &str,
     ) -> Result<PublishReceipt, String> {
         let history = self.history()?;
-        let handle = parse_handle_address(alias)?;
+        let (bare, agent) = match alias.split_once('#') {
+            Some((alias, agent)) => (
+                alias,
+                Some(
+                    agent
+                        .parse::<AgentId>()
+                        .map_err(|error| error.to_string())?,
+                ),
+            ),
+            None => (alias, None),
+        };
+        let handle = parse_handle_address(bare)?;
+        let target = match agent {
+            Some(agent) => format!("{}#{agent}", handle_address(&handle)),
+            None => handle_address(&handle),
+        };
         check_text(text)?;
         let delivery = external_delivery(sender, PeerAudience::Direct, text)?;
         self.refresh_detached();
@@ -94,7 +109,7 @@ impl<S: MailStore> MailRouter<S> {
             (delivery.sender.route.target(), delivery.message_id.clone());
         let admission = {
             let now = (router.options.clock)();
-            lock(&router.state).route(&handle_address(&handle), delivery, now)
+            lock(&router.state).route(&target, delivery, now)
         };
         let sent = Arc::clone(router).settle(admission).await;
         history.history.receipt(

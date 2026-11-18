@@ -60,7 +60,18 @@ pub(crate) enum SessionOwnership {
     Tabs(Option<TabChannel>),
 }
 
+pub(crate) const TABS_OPEN_NO_AGENTS: &str = "A terminal's tabs host opens no agent";
+
 impl Server {
+    /// Refuses an agent open on a host serving a terminal's tabs: an agent
+    /// runs in a session the host spawns itself.
+    pub(crate) fn opens_agents(&self) -> Result<(), AcpError> {
+        match self.ownership {
+            SessionOwnership::Spawned => Ok(()),
+            SessionOwnership::Tabs(_) => Err(invalid_request(TABS_OPEN_NO_AGENTS)),
+        }
+    }
+
     pub(crate) fn require_served(&self, session: &SessionId) -> Result<(), AcpError> {
         if !matches!(self.ownership, SessionOwnership::Spawned)
             && !matches!(self.sessions.get(session), Some(SessionSlot::Active(state))

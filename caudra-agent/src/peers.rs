@@ -20,7 +20,9 @@ use caudra_providers::{
     HistoryItem, HistoryItemKind, Message, PeerAssignment, PeerAudience, PeerMessageOrigin,
     UserOrigin,
 };
-use caudra_storage::id::{PeerMessage, PeerMessageId, SessionId, canonical_slug};
+use caudra_storage::StateDir;
+use caudra_storage::id::{AgentId, PeerMessage, PeerMessageId, SessionId, canonical_slug};
+use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
     ChannelSummary, HistoryVersion, MessageChannel, QueuedWork, WorkGroup, WorkItem, WorkOutcome,
     WorkState,
@@ -40,7 +42,7 @@ use crate::AgentMode;
 pub use history::history_retention;
 use history::{HistoryWriter, MessageHistory};
 pub use mail::SenderNode;
-use mail::{MailFrame, MailLink};
+use mail::{MailFrame, MailLink, MailSettlement, SettlementOutcome};
 pub use observe::{
     MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
     SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
@@ -51,6 +53,7 @@ pub use release::{
     ReleaseRequest, ReleaseStep, ReleaseWhen, TERMINAL_GONE, TOO_MANY_RELEASES, UNKNOWN_SESSION,
     deadline_at,
 };
+use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Settlements, settle_through};
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
 pub(crate) use work::unix_tests::{
@@ -65,6 +68,8 @@ use work::{Assignments, check_memberships};
 
 pub use command::{PeerAnswer, PeerCommand};
 
+#[cfg(all(test, unix))]
+mod agent_tests;
 mod command;
 mod history;
 pub mod hub;
@@ -73,6 +78,7 @@ pub mod mail;
 mod observe;
 mod release;
 pub mod script;
+mod settlement;
 pub mod topics;
 mod work;
 
@@ -94,6 +100,8 @@ const MAX_CORRELATION_BYTES: usize = 256;
 const MAX_TARGET_BYTES: usize = 128;
 const MAX_HANDLE_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
+/// Separates a messaging name from the agent a reclaimed name needs named.
+const AGENT_SEPARATOR: char = '#';
 const HANDLE_DOMAIN: &str = "caudra.messaging-name.v1";
 const MAX_PEER_NAMES: usize = 4096;
 const MAX_MESSAGE_NAMES: usize = MAX_DEDUP * 3;
@@ -148,6 +156,12 @@ const UNKNOWN_REPLY: &str =
 const AMBIGUOUS_REPLY: &str = "Peer reply identity is ambiguous without its original sender";
 const NAME_COLLISION: &str = "Unable to allocate a unique peer name within the attempt limit";
 pub const INVALID_HANDLE: &str = "Messaging names use 1 to 32 lowercase letters, digits, and hyphens, starting with a letter or digit";
+pub const INVALID_AGENT: &str =
+    "An agent after a messaging name is its id as the hub shows it: name#agt_...";
+const FOREIGN_SETTLEMENT: &str = "The hub's queue entry names another message";
+const IDENTITY_REUSED: &str = "Peer message identity was reused with different content";
+const OTHER_AGENT: &str = "The hub queued this message for another agent";
+const AGENT_REGISTERED: &str = "This agent already has a live peer registration";
 const HANDLE_IN_USE: &str = "is in use by another live session";
 const ANSWERS_TO: &str = "this session answers to";
 const UNTIL_RESUMED: &str = "until it is resumed while that name is free";
@@ -179,6 +193,14 @@ const STATUS_DROPPED: &str = "dropped";
 const TEST_HISTORY_DIRECTORY: &str = "history";
 static REGISTRATIONS: OnceLock<Mutex<HashMap<SessionId, Weak<SessionInner>>>> = OnceLock::new();
 static PROCESS_BYTES: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+
+/// The persistent agent a session runs as, and the inbound policy its
+/// revision sets, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAgent {
+    pub id: AgentId,
+    pub inbound: Option<StoredInboundPolicy>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PeerDescriptor {
@@ -217,6 +239,10 @@ pub struct PeerInfo {
     /// What the session is doing. Builds before session status never say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<PeerStatus>,
+    /// The persistent agent the session runs as, which the hub wakes and
+    /// queues mail for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
 }
 
 /// Cuts `label` to what a peer may list, at a character boundary, so a long
@@ -467,6 +493,9 @@ pub struct HeldMessageSummary {
     pub reason: String,
     pub epoch: u64,
     pub approval_blocker: Option<String>,
+    /// The hub keeps the message until this session settles it, as taken
+    /// or rejected, so it survives a restart.
+    pub hub_queued: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -475,6 +504,11 @@ pub struct PeerInboxSnapshot {
     pub inbound: InboundPolicy,
     pub inbound_override: Option<InboundPolicy>,
     pub project_floor: InboundPolicy,
+    /// The persistent agent the session runs as.
+    pub agent: Option<AgentId>,
+    /// Settlements of the agent's hub-queued mail the hub has not
+    /// acknowledged yet.
+    pub unsettled: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +589,7 @@ struct HostInner {
     history: MessageHistory,
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
+    settlements: Arc<Settlements>,
 }
 
 /// A [`PeerHost`] that does not keep its host alive.
@@ -565,6 +600,7 @@ struct Attached {
     link: Arc<dyn MailLink>,
     /// What tells the hub this host's roster, unless the hub reads it.
     pushing: Option<(Arc<RosterPush>, smol::Task<()>)>,
+    _settling: smol::Task<()>,
 }
 
 /// The link a host sends through, with what pushes its roster unless the
@@ -596,6 +632,8 @@ pub struct PeerSession(Arc<SessionInner>);
 
 struct SessionInner {
     route: Route,
+    /// The persistent agent this registration runs as.
+    agent: Option<AgentId>,
     state: Mutex<SessionState>,
     /// Declared after `state`, so its history clone closes before the last
     /// host drop joins the history writer.
@@ -650,6 +688,14 @@ struct HandleClaim {
     handle: String,
 }
 
+/// How a message enters a session's inbox.
+#[derive(Default)]
+struct Entry {
+    passive: bool,
+    released: bool,
+    settlement: Option<MailSettlement>,
+}
+
 struct InboxItem {
     delivery: Delivery,
     origin: PeerMessageOrigin,
@@ -661,6 +707,8 @@ struct InboxItem {
     passive: bool,
     /// Handed back by an automation, so no observer sees it again.
     released: bool,
+    /// The hub's queue entry, which it keeps until this session settles it.
+    settlement: Option<MailSettlement>,
 }
 
 impl InboxItem {
@@ -670,6 +718,17 @@ impl InboxItem {
 
     fn is_waiting(&self) -> bool {
         !self.passive && matches!(self.state, ItemState::Pending)
+    }
+
+    /// Whether `history` holds the observation this item became.
+    fn saved_in(&self, history: &[HistoryItem]) -> bool {
+        let observation = self.observation();
+        history.iter().any(|saved| matches!(
+            &saved.kind,
+            HistoryItemKind::User { text, origin: UserOrigin::Observation, peer_event: Some(origin), .. }
+                if Some(&**origin) == observation.peer_event.as_ref()
+                    && Some(text.as_str()) == observation.first_text_content()
+        ))
     }
 
     fn receipt(&self) -> SendReceipt {
@@ -735,6 +794,7 @@ impl InboxItem {
             reason: reason.clone(),
             epoch,
             approval_blocker: approval_blocker.map(str::to_owned),
+            hub_queued: self.settlement.is_some(),
         })
     }
 }
@@ -851,6 +911,7 @@ impl Naming {
             automation: delivery.sender.automation.clone(),
             assignment,
             sender_machine,
+            delivery: None,
         }
     }
 }
@@ -1307,9 +1368,20 @@ pub fn parse_handle(value: &str) -> Result<String, String> {
     }
 }
 
-/// Validates a messaging name written with or without its `@`.
+/// Validates a messaging name written with or without its `@`, alone or
+/// with the agent a reclaimed name needs named, as `name#agt_...`.
 pub fn parse_handle_address(value: &str) -> Result<String, String> {
-    parse_handle(value.strip_prefix(HANDLE_PREFIX).unwrap_or(value))
+    let value = value.strip_prefix(HANDLE_PREFIX).unwrap_or(value);
+    let Some((handle, agent)) = value.split_once(AGENT_SEPARATOR) else {
+        return parse_handle(value);
+    };
+    let handle = parse_handle(handle)?;
+    agent
+        .parse::<AgentId>()
+        .ok()
+        .filter(|parsed| parsed.to_string() == agent)
+        .ok_or_else(|| INVALID_AGENT.to_owned())?;
+    Ok(format!("{handle}{AGENT_SEPARATOR}{agent}"))
 }
 
 fn handle_in_use(handle: &str) -> String {
@@ -1703,7 +1775,7 @@ impl PeerHost {
         if !features.enabled(Feature::Serve) {
             return Ok(None);
         }
-        let listed = Self::new(MessageHistory::stopped(), process_bytes(), false);
+        let listed = Self::new(MessageHistory::stopped(), process_bytes(), None);
         Ok(listed
             .inspect_err(|error| warn!(%error, "sessions not listed for take-over"))
             .ok())
@@ -1716,21 +1788,24 @@ impl PeerHost {
         if !features.enabled(Feature::Serve) {
             return Err(NEEDS_SERVE.into());
         }
+        let state = StateDir::resolve().map_err(|error| error.to_string())?;
         Self::new(
-            MessageHistory::open_shared(messaging)?,
+            MessageHistory::open(&state, messaging)?,
             process_bytes(),
-            true,
+            Some(state),
         )
     }
 
+    /// A host that takes messages when it has the state directory `state`,
+    /// whose database journals the hub mail it takes.
     fn new(
         (history, writer): (MessageHistory, HistoryWriter),
         bytes: Arc<AtomicUsize>,
-        messaging: bool,
+        state: Option<StateDir>,
     ) -> Result<Self, String> {
         Ok(Self(Arc::new(HostInner {
             incarnation: token()?,
-            messaging,
+            messaging: state.is_some(),
             sessions: Mutex::default(),
             presences: Mutex::default(),
             reserved: Mutex::default(),
@@ -1741,6 +1816,7 @@ impl PeerHost {
             node: Arc::default(),
             history,
             _writer: writer,
+            settlements: Settlements::new(state),
         })))
     }
 
@@ -1759,11 +1835,16 @@ impl PeerHost {
     /// a hub links to it.
     #[cfg(debug_assertions)]
     pub fn unlinked_in(directory: PathBuf, bytes: Arc<AtomicUsize>) -> Result<Self, String> {
-        let history = MessageHistory::open_in(
-            &directory.join(TEST_HISTORY_DIRECTORY),
-            &MessagingConfig::default(),
-        )?;
-        Self::new(history, bytes, true)
+        let state = Self::test_state(&directory);
+        let history = MessageHistory::open(&state, &MessagingConfig::default())?;
+        Self::new(history, bytes, Some(state))
+    }
+
+    /// Where a host [`Self::start_in`] `directory` keeps its history and
+    /// journal, which a session writer saving with it must share.
+    #[cfg(debug_assertions)]
+    pub fn test_state(directory: &Path) -> StateDir {
+        StateDir::from_path(directory.join(TEST_HISTORY_DIRECTORY))
     }
 
     /// A host that knows its sessions and takes no message, as one started
@@ -1773,7 +1854,7 @@ impl PeerHost {
         Self::new(
             MessageHistory::stopped(),
             Arc::new(AtomicUsize::new(0)),
-            false,
+            None,
         )
     }
 
@@ -1800,9 +1881,39 @@ impl PeerHost {
 
     pub fn register_with_controls(
         &self,
+        descriptor: PeerDescriptor,
+        messaging: &MessagingConfig,
+        controls: Option<StoredPeerControls>,
+    ) -> Result<PeerSession, String> {
+        self.register_as(descriptor, messaging, controls, None)
+    }
+
+    /// [`Self::register_with_controls`] for a session that runs as the
+    /// persistent `agent`, which the hub matches its wakes and queued mail to.
+    /// The inbound policy the agent's revision sets replaces the stored one.
+    pub fn register_agent(
+        &self,
+        descriptor: PeerDescriptor,
+        messaging: &MessagingConfig,
+        controls: Option<StoredPeerControls>,
+        agent: &PeerAgent,
+    ) -> Result<PeerSession, String> {
+        let controls = match &agent.inbound {
+            Some(inbound) => Some(StoredPeerControls {
+                inbound: Some(inbound.clone()),
+                ..controls.unwrap_or_default()
+            }),
+            None => controls,
+        };
+        self.register_as(descriptor, messaging, controls, Some(agent.id))
+    }
+
+    fn register_as(
+        &self,
         mut descriptor: PeerDescriptor,
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
+        agent: Option<AgentId>,
     ) -> Result<PeerSession, String> {
         if !self.0.messaging {
             return Err(MESSAGING_OFF.into());
@@ -1841,6 +1952,14 @@ impl PeerHost {
         if sessions.len() >= MAX_SESSIONS {
             return Err("Process peer registration limit reached".into());
         }
+        if agent.is_some()
+            && sessions
+                .values()
+                .filter_map(Weak::upgrade)
+                .any(|session| session.agent == agent)
+        {
+            return Err(AGENT_REGISTERED.into());
+        }
         let id = descriptor.session_id;
         let session = Arc::new(SessionInner {
             host: self.0.clone(),
@@ -1849,6 +1968,7 @@ impl PeerHost {
                 session: id,
                 generation: token()?,
             },
+            agent,
             state: Mutex::new(SessionState {
                 canonical_cwd: descriptor.cwd.canonicalize().ok(),
                 floor,
@@ -1886,6 +2006,9 @@ impl PeerHost {
         sessions.insert(id, Arc::downgrade(&session));
         registry.insert(id, Arc::downgrade(&session));
         drop((sessions, registry));
+        if let Some(agent) = agent {
+            self.0.settlements.adopt(agent);
+        }
         self.0.changed.notify(usize::MAX);
         Ok(PeerSession(session))
     }
@@ -1951,7 +2074,15 @@ impl PeerHost {
             ));
             (pushed, task)
         });
-        let replaced = lock(&self.0.mail).replace(Attached { link, pushing });
+        let settling = smol::spawn(settle_through(
+            Arc::clone(&self.0.settlements),
+            Arc::clone(&link),
+        ));
+        let replaced = lock(&self.0.mail).replace(Attached {
+            link,
+            pushing,
+            _settling: settling,
+        });
         drop(replaced);
     }
 
@@ -1976,14 +2107,22 @@ impl PeerHost {
     }
 
     /// Takes a delivery the hub hands this host and answers its receipt.
-    /// Mail the hub queued comes with `queued_until_ms`, when its queue drops it.
-    pub fn receive_mail(&self, delivery: Delivery, queued_until_ms: Option<u64>) -> SendReceipt {
+    /// Mail the hub queued comes with `queued_until_ms`, when its queue drops
+    /// it, and with the `settlement` it waits for once a conversation took
+    /// the message in. A redelivery the journal recorded is settled again
+    /// rather than taken twice. Blocks on the journal for queued mail.
+    pub fn receive_mail(
+        &self,
+        delivery: Delivery,
+        queued_until_ms: Option<u64>,
+        settlement: Option<MailSettlement>,
+    ) -> SendReceipt {
         let message_id = delivery.message_id.clone();
         if delivery.sender.node.is_none() {
             return SendReceipt::new(STATUS_REFUSED, &message_id, Some(hub::NOT_ATTESTED));
         }
         self.0
-            .accept(delivery, queued_until_ms)
+            .accept(delivery, queued_until_ms, settlement)
             .unwrap_or_else(|reason| SendReceipt::new(STATUS_REFUSED, &message_id, Some(&reason)))
     }
 
@@ -2387,20 +2526,28 @@ impl PeerSession {
     /// Names follow their session across restarts and machines, so the hub
     /// routes each send to whoever holds one, or keeps it until someone
     /// does. The directory says which live registration that is, if any.
+    /// A name qualified with an agent reaches only that agent.
     async fn resolve_handle(&self, handle: &str) -> Result<Destination, SendFailure> {
-        let handle = parse_handle(handle).map_err(SendFailure::invalid)?;
+        let address = parse_handle_address(handle).map_err(SendFailure::invalid)?;
+        let (handle, agent) = match address.split_once(AGENT_SEPARATOR) {
+            Some((handle, agent)) => (handle, agent.parse::<AgentId>().ok()),
+            None => (address.as_str(), None),
+        };
         let unknown = |reason| SendFailure::new(SendFailureKind::UnknownRecipient, reason);
-        if lock(&self.0.state).claimed_handle().as_deref() == Some(handle.as_str()) {
+        if lock(&self.0.state).claimed_handle().as_deref() == Some(handle)
+            && agent.is_none_or(|agent| self.0.agent == Some(agent))
+        {
             return Err(unknown(UNKNOWN_HANDLE.into()));
         }
         let peers = self.list().await.map_err(SendFailure::unavailable)?;
-        let route = match holder(peers, &handle) {
-            Ok(peer) => Some(peer.target),
+        let route = match holder(peers, handle) {
+            Ok(peer) if agent.is_none_or(|agent| peer.agent == Some(agent)) => Some(peer.target),
+            Ok(_) => None,
             Err(reason) if reason == UNKNOWN_HANDLE => None,
             Err(reason) => return Err(unknown(reason)),
         };
         Ok(Destination {
-            address: handle_address(&handle),
+            address: handle_address(&address),
             route,
         })
     }
@@ -2993,6 +3140,11 @@ impl PeerSession {
             inbound: state.descriptor.inbound.clone(),
             inbound_override: state.inbound_override.clone(),
             project_floor: state.floor.clone(),
+            agent: self.0.agent,
+            unsettled: self
+                .0
+                .agent
+                .map_or(0, |agent| self.0.host.settlements.owed(agent)),
         })
     }
 
@@ -3101,6 +3253,14 @@ impl PeerSession {
                 }
                 state.reviews.remove(&item.origin.message_id);
                 state.report_rejected(&item);
+                if let Some(settlement) = item.settlement {
+                    self.0.host.settlements.journal_then_owe(
+                        &settlement,
+                        SettlementOutcome::Rejected {
+                            reason: REJECTED.into(),
+                        },
+                    );
+                }
                 PeerDecisionResult::Rejected
             }
         };
@@ -3174,25 +3334,86 @@ impl PeerSession {
         })
     }
 
-    pub fn checkpoint(&self, history: &[HistoryItem]) {
+    /// What the save of `history` must journal: the hub-queued messages a
+    /// turn took in whose observations `history` holds.
+    pub fn journal(&self, history: &[HistoryItem]) -> Vec<JournalEntry> {
+        let now_ms = wall_ms();
+        lock(&self.0.state)
+            .inbox
+            .iter()
+            .filter(|item| matches!(item.state, ItemState::Claimed(_) | ItemState::Staged))
+            .filter_map(|item| Some((item, item.settlement.as_ref()?)))
+            .filter(|(item, _)| item.saved_in(history))
+            .map(|(_, settlement)| settlement::delivered(settlement, now_ms))
+            .collect()
+    }
+
+    /// Lets go of the messages a turn took in once `history`, which holds
+    /// their observations, is saved. A hub-queued one goes only once that
+    /// save `journaled` it, and its hub is then told it was taken.
+    pub fn checkpoint(&self, history: &[HistoryItem], journaled: &[JournalEntry]) {
         let mut state = lock(&self.0.state);
         let mut released = 0;
+        let settlements = &self.0.host.settlements;
         state.inbox.retain(|item| {
-            if !matches!(item.state, ItemState::Staged) {
+            if !matches!(item.state, ItemState::Staged) || !item.saved_in(history) {
                 return true;
             }
-            let observation = item.observation();
-            let saved = history.iter().any(|saved| matches!(
-                &saved.kind,
-                HistoryItemKind::User { text, origin: UserOrigin::Observation, peer_event: Some(origin), .. }
-                    if Some(&**origin) == observation.peer_event.as_ref()
-                        && Some(text.as_str()) == observation.first_text_content()
-            ));
-            if saved { released += item.bytes; }
-            !saved
+            if let Some(settlement) = &item.settlement {
+                if !journaled.iter().any(|entry| {
+                    entry.identity == settlement.token.agent
+                        && entry.sender_route == settlement.sender_route
+                        && entry.message_id == settlement.message_id
+                }) {
+                    return true;
+                }
+                settlements.owe(settlement.token.clone(), SettlementOutcome::Settled);
+            }
+            released += item.bytes;
+            false
         });
         state.bytes -= released;
         self.0.host.bytes.fetch_sub(released, Ordering::AcqRel);
+    }
+
+    /// Owes the hub again what this agent's journal still owes it, and
+    /// admits again what it admitted from its hub's queue and no
+    /// conversation took before the process stopped, under the inbound
+    /// policy in force now.
+    pub async fn restore_admitted(&self) -> Result<(), String> {
+        let Some(agent) = self.0.agent else {
+            return Ok(());
+        };
+        self.0.host.settlements.replay([agent]).await;
+        let admitted = self.0.host.settlements.kept(agent).await?;
+        for AdmittedMail {
+            delivery,
+            settlement,
+            queued_until_ms,
+        } in admitted
+        {
+            let delivery = Delivery {
+                target: self.0.route.target(),
+                ..delivery
+            };
+            let receipt = self.0.receive(
+                delivery,
+                queued_until_ms,
+                Some(settlement),
+                Instant::now(),
+                wall_ms(),
+            )?;
+            if receipt.status != STATUS_QUEUED && receipt.status != STATUS_HELD {
+                warn!(
+                    session = %self.session_id(),
+                    message = receipt.message_id,
+                    status = receipt.status,
+                    reason = receipt.reason,
+                    "kept hub mail not admitted again; the hub delivers it again"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Installs `observer`, which first sees every message already waiting
@@ -3245,6 +3466,12 @@ impl PeerSession {
         self.0.host.bytes.fetch_sub(item.bytes, Ordering::AcqRel);
         state.report(&item.delivery, STATUS_CONSUMED, Some(automation));
         state.report_seen(&item);
+        if let Some(settlement) = item.settlement {
+            self.0
+                .host
+                .settlements
+                .journal_then_owe(&settlement, SettlementOutcome::Settled);
+        }
         true
     }
 
@@ -3307,8 +3534,11 @@ impl PeerSession {
                 delivery.clone(),
                 encoded,
                 reply_to,
-                stored.catch_up,
-                true,
+                Entry {
+                    passive: stored.catch_up,
+                    released: true,
+                    settlement: None,
+                },
             )
         } else {
             Ok(None)
@@ -3697,6 +3927,9 @@ impl SessionInner {
         state.reviews.clear();
         state.claim = None;
         state.observer = None;
+        if let Some(agent) = self.agent {
+            self.host.settlements.release(agent);
+        }
         self.host.changed.notify(usize::MAX);
     }
 
@@ -3709,16 +3942,18 @@ impl SessionInner {
         delivery: Delivery,
         encoded: usize,
         reply_to: Option<String>,
-        passive: bool,
-        released: bool,
+        entry: Entry,
     ) -> Result<Option<SendReceipt>, String> {
         let naming = state.naming(&delivery)?;
-        let origin = naming.origin(
-            &delivery,
-            reply_to,
-            None,
-            state.sender_machine(&delivery.sender),
-        );
+        let origin = PeerMessageOrigin {
+            delivery: entry.settlement.as_ref().map(settlement::delivery_identity),
+            ..naming.origin(
+                &delivery,
+                reply_to,
+                None,
+                state.sender_machine(&delivery.sender),
+            )
+        };
         let bytes = encoded
             + serde_json::to_vec(&Message::peer_observation(
                 delivery.text.clone(),
@@ -3747,8 +3982,9 @@ impl SessionInner {
             bytes,
             state: reason.map_or(ItemState::Pending, |reason| ItemState::Held(reason.into())),
             approved_epoch: None,
-            passive,
-            released,
+            passive: entry.passive,
+            released: entry.released,
+            settlement: entry.settlement,
         };
         let receipt = item.receipt();
         state.report_state(&item);
@@ -3779,16 +4015,23 @@ impl SessionInner {
         {
             return Ok(());
         }
-        self.enqueue(&mut state, delivery, encoded, None, true, false)?;
+        let entry = Entry {
+            passive: true,
+            ..Entry::default()
+        };
+        self.enqueue(&mut state, delivery, encoded, None, entry)?;
         Ok(())
     }
 
     /// Admits `delivery` while its sender may still retry it, or while the
-    /// hub's queue keeps it when it comes with `queued_until_ms`.
+    /// hub's queue keeps it when it comes with `queued_until_ms`. Mail the
+    /// hub keeps until its `settlement` is kept here too until a
+    /// conversation takes it in.
     fn receive(
         &self,
         delivery: Delivery,
         queued_until_ms: Option<u64>,
+        settlement: Option<MailSettlement>,
         now: Instant,
         now_ms: u64,
     ) -> Result<SendReceipt, String> {
@@ -3835,7 +4078,7 @@ impl SessionInner {
         }
         if let Some(previous) = state.dedup.get(&dedup_key) {
             if previous.fingerprint != fingerprint {
-                return Err("Peer message identity was reused with different content".into());
+                return Err(IDENTITY_REUSED.into());
             }
             return Ok(previous.receipt.clone());
         }
@@ -3904,14 +4147,12 @@ impl SessionInner {
         } else if state.inbox.len() >= MAX_PENDING.min(MAX_HELD) {
             SendReceipt::new(STATUS_RATE_LIMITED, &delivery.message_id, Some(FULL))
         } else {
-            let enqueued = self.enqueue(
-                &mut state,
-                delivery.clone(),
-                encoded.len(),
-                reply_to,
-                false,
-                false,
-            )?;
+            let entry = Entry {
+                settlement: settlement.clone(),
+                ..Entry::default()
+            };
+            let enqueued =
+                self.enqueue(&mut state, delivery.clone(), encoded.len(), reply_to, entry)?;
             match enqueued {
                 Some(receipt) => {
                     state.arrivals.push_back(Arrival {
@@ -3919,6 +4160,13 @@ impl SessionInner {
                         session,
                         text,
                     });
+                    if let Some(settlement) = settlement {
+                        self.host.settlements.keep(&AdmittedMail {
+                            delivery,
+                            settlement,
+                            queued_until_ms,
+                        });
+                    }
                     receipt
                 }
                 None => SendReceipt::new(STATUS_RATE_LIMITED, &delivery.message_id, Some(FULL)),
@@ -3967,6 +4215,14 @@ impl PeerClaim {
                 state.report_delivered(&item);
                 if !retain {
                     bytes += item.bytes;
+                    // Nothing saves a conversation that commits without staging.
+                    if let Some(settlement) = item.settlement {
+                        self.session
+                            .0
+                            .host
+                            .settlements
+                            .journal_then_owe(&settlement, SettlementOutcome::Settled);
+                    }
                     continue;
                 }
                 item.state = ItemState::Staged;
@@ -4089,6 +4345,7 @@ impl HostInner {
                     status: presences
                         .get(&session.route.session)
                         .map(|presence| presence.status.clone()),
+                    agent: session.agent,
                 })
             })
             .collect()
@@ -4124,6 +4381,7 @@ impl HostInner {
         &self,
         delivery: Delivery,
         queued_until_ms: Option<u64>,
+        settlement: Option<MailSettlement>,
     ) -> Result<SendReceipt, String> {
         if !self.messaging {
             return Err(MESSAGING_OFF.into());
@@ -4132,14 +4390,83 @@ impl HostInner {
         let session = lock(&self.sessions)
             .get(&route.session)
             .and_then(Weak::upgrade);
-        match session {
-            Some(session) => session.receive(delivery, queued_until_ms, Instant::now(), wall_ms()),
-            None => Ok(SendReceipt::new(
+        let Some(session) = session else {
+            return Ok(SendReceipt::new(
                 STATUS_REFUSED,
                 &delivery.message_id,
                 Some(STALE_TARGET),
-            )),
+            ));
+        };
+        if let Some(settlement) = &settlement
+            && let Some(answered) = self.answered(&session, &delivery, settlement)
+        {
+            return Ok(answered);
         }
+        session.receive(
+            delivery,
+            queued_until_ms,
+            settlement,
+            Instant::now(),
+            wall_ms(),
+        )
+    }
+
+    /// What this host answers queued mail it need not admit: mail for
+    /// another agent or message, and mail the journal already answered,
+    /// whose settlement it owes the hub again.
+    fn answered(
+        &self,
+        session: &SessionInner,
+        delivery: &Delivery,
+        settlement: &MailSettlement,
+    ) -> Option<SendReceipt> {
+        let refused = |reason| {
+            Some(SendReceipt::new(
+                STATUS_REFUSED,
+                &delivery.message_id,
+                Some(reason),
+            ))
+        };
+        if settlement.message_id != delivery.message_id
+            || settlement.sender_route != delivery.sender.route.target()
+        {
+            return refused(FOREIGN_SETTLEMENT);
+        }
+        if session
+            .agent
+            .is_some_and(|agent| agent != settlement.token.agent)
+        {
+            return refused(OTHER_AGENT);
+        }
+        let record = match self.settlements.lookup(settlement) {
+            Ok(record) => record?,
+            Err(error) => {
+                warn!(%error, message = delivery.message_id, "delivery journal unavailable");
+                return Some(SendReceipt::new(
+                    STATUS_RATE_LIMITED,
+                    &delivery.message_id,
+                    Some(JOURNAL_UNAVAILABLE),
+                ));
+            }
+        };
+        if record.digest != settlement.digest {
+            return refused(IDENTITY_REUSED);
+        }
+        let (receipt, outcome) = match record.status {
+            JournalStatus::Delivered => (
+                SendReceipt::new(STATUS_QUEUED, &delivery.message_id, None),
+                SettlementOutcome::Settled,
+            ),
+            JournalStatus::Refused => (
+                SendReceipt::new(STATUS_REFUSED, &delivery.message_id, Some(REJECTED)),
+                SettlementOutcome::Rejected {
+                    reason: REJECTED.into(),
+                },
+            ),
+            JournalStatus::Held | JournalStatus::Queued => return None,
+        };
+        self.settlements.journal_then_owe(settlement, outcome);
+        Some(receipt)
     }
 }
 
@@ -4190,9 +4517,8 @@ mod tests {
         STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
         STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
         SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
-        TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED,
-        WireMode, generated_handles, handle_address, handle_in_use, literal, lock, message_name,
-        token,
+        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, generated_handles,
+        handle_address, handle_in_use, literal, lock, message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -4337,7 +4663,7 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Hold);
         session
             .0
-            .receive(delivery(&session), None, Instant::now(), wall_ms())
+            .receive(delivery(&session), None, None, Instant::now(), wall_ms())
             .unwrap();
         let message_id = session.inbox_snapshot().unwrap().messages[0]
             .message_id
@@ -4482,7 +4808,7 @@ mod tests {
     fn receive_and_commit(session: &PeerSession, delivery: Delivery) -> PeerMessageOrigin {
         let receipt = session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, QUEUED);
         let claim = session.claim().unwrap();
@@ -4533,7 +4859,7 @@ mod tests {
         for delivery in [held.clone(), delivery(&session)] {
             let receipt = session
                 .0
-                .receive(delivery, None, Instant::now(), wall_ms())
+                .receive(delivery, None, None, Instant::now(), wall_ms())
                 .unwrap();
             assert_eq!(receipt.status, HELD);
         }
@@ -4542,7 +4868,7 @@ mod tests {
         cap_name_tables(&session);
         let receipt = session
             .0
-            .receive(delivery(&session), None, Instant::now(), wall_ms())
+            .receive(delivery(&session), None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, HELD);
         {
@@ -4576,7 +4902,7 @@ mod tests {
         }
         let receipt = session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, status);
         let state = lock(&session.0.state);
@@ -4605,7 +4931,9 @@ mod tests {
             }
         }
         reply.reply_to = Some(MESSAGE_NAME.into());
-        let result = session.0.receive(reply, None, Instant::now(), wall_ms());
+        let result = session
+            .0
+            .receive(reply, None, None, Instant::now(), wall_ms());
         if let Some(error) = error {
             assert_eq!(result.unwrap_err(), error);
             assert!(lock(&session.0.state).peer_names.live.is_empty());
@@ -4629,12 +4957,12 @@ mod tests {
         original.text = OTHER_TEXT.into();
         session
             .0
-            .receive(original, None, Instant::now(), wall_ms())
+            .receive(original, None, None, Instant::now(), wall_ms())
             .unwrap();
         session.claim().unwrap().commit();
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let observation = claim.messages()[0].clone();
@@ -4658,7 +4986,7 @@ mod tests {
         assert_eq!(claim.messages()[0].peer_event, observation.peer_event);
         assert_eq!(claim.messages()[0].first_text_content(), Some(framed));
         claim.stage();
-        session.checkpoint(&expand_message(&observation, None));
+        session.checkpoint(&expand_message(&observation, None), &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), 0);
     }
 
@@ -4677,11 +5005,11 @@ mod tests {
         }
         let first_receipt = session
             .0
-            .receive(first.clone(), None, Instant::now(), wall_ms())
+            .receive(first.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let second_receipt = session
             .0
-            .receive(second.clone(), None, Instant::now(), wall_ms())
+            .receive(second.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(first_receipt.status, HELD);
         assert_eq!(second_receipt.status, HELD);
@@ -4704,13 +5032,13 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(second, None, Instant::now(), wall_ms())
+                .receive(second, None, None, Instant::now(), wall_ms())
                 .unwrap(),
             second_receipt
         );
         let rejected = session
             .0
-            .receive(first, None, Instant::now(), wall_ms())
+            .receive(first, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(rejected.status, REFUSED);
         assert_eq!(rejected.message_id, MESSAGE_NAME);
@@ -4725,7 +5053,7 @@ mod tests {
         record_outgoing(&session, &delivery.sender.route.target(), MESSAGE_NAME);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let received = &claim.messages()[0].peer_event.as_ref().unwrap().message_id;
@@ -4784,7 +5112,7 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         session
             .0
-            .receive(delivery(&session), None, Instant::now(), wall_ms())
+            .receive(delivery(&session), None, None, Instant::now(), wall_ms())
             .unwrap();
         session.suppress_wakes();
         let mut descriptor = session.descriptor();
@@ -4832,7 +5160,7 @@ mod tests {
         }
         let receipt = session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, expected);
         assert_eq!(receipt.reason.as_deref(), reason);
@@ -4851,7 +5179,7 @@ mod tests {
         delivery.sender.mode = WireMode::from(&sender);
         session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(session.has_pending(), automatic);
     }
@@ -4862,7 +5190,7 @@ mod tests {
         let delivery = delivery(&session);
         let expected = session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let bytes = host.0.bytes.load(Ordering::Acquire);
         let claim = session.claim().unwrap();
@@ -4881,7 +5209,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(delivery.clone(), None, Instant::now(), wall_ms())
+                .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
                 .unwrap(),
             expected
         );
@@ -4891,7 +5219,7 @@ mod tests {
         assert!(
             session
                 .0
-                .receive(changed, None, Instant::now(), wall_ms())
+                .receive(changed, None, None, Instant::now(), wall_ms())
                 .is_err()
         );
     }
@@ -4910,7 +5238,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         session.set_inbound(InboundPolicy::Hold).unwrap();
         assert!(session.claim().is_none());
@@ -4940,14 +5268,14 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         session.reject(&delivery.message_id).unwrap();
         assert_eq!(host.0.bytes.load(Ordering::Acquire), 0);
         assert_eq!(
             session
                 .0
-                .receive(delivery, None, Instant::now(), wall_ms())
+                .receive(delivery, None, None, Instant::now(), wall_ms())
                 .unwrap()
                 .status,
             REFUSED
@@ -4965,7 +5293,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(delivery.clone(), None, Instant::now(), wall_ms())
+                .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -4986,7 +5314,7 @@ mod tests {
         let first = delivery(&session);
         session
             .0
-            .receive(first.clone(), None, now, wall_ms())
+            .receive(first.clone(), None, None, now, wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         for index in 1..MAX_HELD {
@@ -4994,6 +5322,7 @@ mod tests {
                 .0
                 .receive(
                     delivery(&session),
+                    None,
                     None,
                     now + RATE_WINDOW * index as u32,
                     wall_ms(),
@@ -5005,6 +5334,7 @@ mod tests {
             .0
             .receive(
                 delivery(&session),
+                None,
                 None,
                 now + RATE_WINDOW * MAX_HELD as u32,
                 wall_ms(),
@@ -5031,7 +5361,7 @@ mod tests {
             delivery.text = "x".repeat(MAX_BODY_BYTES);
             let receipt = session
                 .0
-                .receive(delivery, None, Instant::now(), wall_ms())
+                .receive(delivery, None, None, Instant::now(), wall_ms())
                 .unwrap();
             if receipt.status == RATE_LIMITED {
                 break;
@@ -5057,7 +5387,7 @@ mod tests {
         assert_eq!(
             other
                 .0
-                .receive(delivery(&other), None, Instant::now(), wall_ms())
+                .receive(delivery(&other), None, None, Instant::now(), wall_ms())
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -5073,7 +5403,7 @@ mod tests {
             for _ in 0..CLAIM_BATCH {
                 let receipt = session
                     .0
-                    .receive(delivery(&session), None, Instant::now(), wall_ms())
+                    .receive(delivery(&session), None, None, Instant::now(), wall_ms())
                     .unwrap();
                 assert_eq!(receipt.status, QUEUED);
             }
@@ -5125,7 +5455,7 @@ mod tests {
             assert_eq!(
                 session
                     .0
-                    .receive(next(index), None, now, wall_ms())
+                    .receive(next(index), None, None, now, wall_ms())
                     .unwrap()
                     .status,
                 QUEUED
@@ -5133,18 +5463,20 @@ mod tests {
         }
         let limited = session
             .0
-            .receive(next(LOW_RATE), None, now, wall_ms())
+            .receive(next(LOW_RATE), None, None, now, wall_ms())
             .unwrap();
         assert_eq!(limited.status, RATE_LIMITED);
         assert_eq!(limited.reason.as_deref(), Some(RATE_EXCEEDED));
         if one_sender {
-            let other = session.0.receive(delivery(&session), None, now, wall_ms());
+            let other = session
+                .0
+                .receive(delivery(&session), None, None, now, wall_ms());
             assert_eq!(other.unwrap().status, QUEUED);
         }
         assert_eq!(
             session
                 .0
-                .receive(next(LOW_RATE + 1), None, now + RATE_WINDOW, wall_ms())
+                .receive(next(LOW_RATE + 1), None, None, now + RATE_WINDOW, wall_ms())
                 .unwrap()
                 .status,
             QUEUED
@@ -5183,7 +5515,7 @@ mod tests {
         let now_ms = issued_ms.checked_add_signed(age_ms).unwrap();
         let receipt = session
             .0
-            .receive(delivery, queued_until_ms, Instant::now(), now_ms)
+            .receive(delivery, queued_until_ms, None, Instant::now(), now_ms)
             .unwrap();
         assert_eq!(
             (receipt.status.as_str(), receipt.reason.as_deref()),
@@ -5200,14 +5532,20 @@ mod tests {
         let queued_until_ms = now_ms.checked_add_signed(QUEUE_MS);
         let first = session
             .0
-            .receive(queued.clone(), queued_until_ms, Instant::now(), now_ms)
+            .receive(
+                queued.clone(),
+                queued_until_ms,
+                None,
+                Instant::now(),
+                now_ms,
+            )
             .unwrap();
         fill_dedup(&session, MAX_DEDUP - 1, now_ms - 1);
         let mut fresh = delivery(&session);
         fresh.text = OTHER_TEXT.into();
         session
             .0
-            .receive(fresh, None, Instant::now(), now_ms)
+            .receive(fresh, None, None, Instant::now(), now_ms)
             .unwrap();
 
         assert!(
@@ -5217,7 +5555,7 @@ mod tests {
         );
         let again = session
             .0
-            .receive(queued, queued_until_ms, Instant::now(), now_ms)
+            .receive(queued, queued_until_ms, None, Instant::now(), now_ms)
             .unwrap();
         assert_eq!(again, first);
     }
@@ -5231,12 +5569,12 @@ mod tests {
         host.0.bytes.store(MAX_PROCESS_BYTES, Ordering::Release);
         let full = session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         host.0.bytes.store(0, Ordering::Release);
         let taken = session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(
             (full.status.as_str(), full.reason.as_deref()),
@@ -5255,7 +5593,7 @@ mod tests {
         fill_dedup(&session, MAX_DEDUP, expires_ms);
         let receipt = session
             .0
-            .receive(delivery, None, Instant::now(), now_ms)
+            .receive(delivery, None, None, Instant::now(), now_ms)
             .unwrap();
         assert_eq!(receipt.status, status);
         let state = lock(&session.0.state);
@@ -5274,13 +5612,13 @@ mod tests {
         let now = Instant::now();
         let receipt = session
             .0
-            .receive(first.clone(), None, now, wall_ms())
+            .receive(first.clone(), None, None, now, wall_ms())
             .unwrap();
         assert_eq!(receipt.status, QUEUED);
         assert_eq!(
             session
                 .0
-                .receive(first.clone(), None, now, wall_ms())
+                .receive(first.clone(), None, None, now, wall_ms())
                 .unwrap(),
             receipt
         );
@@ -5288,26 +5626,29 @@ mod tests {
         repeated.message_id = token().unwrap();
         let duplicate = session
             .0
-            .receive(repeated.clone(), None, now, wall_ms())
+            .receive(repeated.clone(), None, None, now, wall_ms())
             .unwrap();
         assert_eq!(duplicate.status, REFUSED);
         assert_eq!(duplicate.reason.as_deref(), Some(DUPLICATE));
         let mut restarted = repeated.clone();
         restarted.message_id = token().unwrap();
         restarted.sender.route.generation = token().unwrap();
-        let restarted = session.0.receive(restarted, None, now, wall_ms()).unwrap();
+        let restarted = session
+            .0
+            .receive(restarted, None, None, now, wall_ms())
+            .unwrap();
         assert_eq!(restarted.reason.as_deref(), Some(DUPLICATE));
         let mut other_sender = delivery(&session);
         other_sender.text = first.text.clone();
         let other = session
             .0
-            .receive(other_sender, None, now, wall_ms())
+            .receive(other_sender, None, None, now, wall_ms())
             .unwrap();
         assert_eq!(other.status, QUEUED);
         repeated.message_id = token().unwrap();
         let later = session
             .0
-            .receive(repeated, None, now + RATE_WINDOW, wall_ms());
+            .receive(repeated, None, None, now + RATE_WINDOW, wall_ms());
         assert_eq!(later.unwrap().status, QUEUED);
     }
 
@@ -5529,7 +5870,7 @@ mod tests {
             collision.message_id = MESSAGE_NAME.into();
             receiver
                 .0
-                .receive(collision.clone(), None, Instant::now(), wall_ms())
+                .receive(collision.clone(), None, None, Instant::now(), wall_ms())
                 .unwrap();
             receiver.claim().unwrap().commit();
             let delivery = record_outgoing(&sender, &receiver.0.route.target(), MESSAGE_NAME);
@@ -5582,7 +5923,7 @@ mod tests {
         record_outgoing(&session, &counterpart, MESSAGE_NAME);
         session
             .0
-            .receive(incoming.clone(), None, Instant::now(), wall_ms())
+            .receive(incoming.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let incoming_name = claim.messages()[0]
@@ -5604,7 +5945,9 @@ mod tests {
                 session.0.route.target()
             }
         });
-        let result = session.0.receive(followup, None, Instant::now(), wall_ms());
+        let result = session
+            .0
+            .receive(followup, None, None, Instant::now(), wall_ms());
         if let Some(error) = error {
             assert_eq!(result.unwrap_err(), error);
             assert!(session.claim().is_none());
@@ -5641,7 +5984,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(restored, None, Instant::now(), wall_ms())
+                .receive(restored, None, None, Instant::now(), wall_ms())
                 .unwrap_err(),
             UNKNOWN_REPLY
         );
@@ -5708,7 +6051,7 @@ mod tests {
             assert!(
                 first
                     .0
-                    .receive(changed, None, Instant::now(), wall_ms())
+                    .receive(changed, None, None, Instant::now(), wall_ms())
                     .is_err()
             );
             {
@@ -5776,7 +6119,7 @@ mod tests {
             record_outgoing(&session, &other, MESSAGE_NAME);
             session
                 .0
-                .receive(incoming, None, Instant::now(), wall_ms())
+                .receive(incoming, None, None, Instant::now(), wall_ms())
                 .unwrap();
             let claim = session.claim().unwrap();
             let origin = claim.messages()[0].peer_event.clone().unwrap();
@@ -5895,7 +6238,7 @@ mod tests {
         let (_directory, host, session) = fixture(InboundPolicy::Auto);
         session
             .0
-            .receive(delivery(&session), None, Instant::now(), wall_ms())
+            .receive(delivery(&session), None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let bytes = host.0.bytes.load(Ordering::Acquire);
@@ -6366,7 +6709,7 @@ mod tests {
         delivery.sender.external_hold = external_hold;
         session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         let held = session.held();
         assert_eq!(held.first().map(|held| held.reason.as_str()), reason);
@@ -6399,7 +6742,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(session.held_count(), 1);
         assert!(session.approve(&delivery.message_id).is_err());
@@ -6429,7 +6772,7 @@ mod tests {
         }
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let snapshot = session.inbox_snapshot().unwrap();
         assert_eq!(snapshot.messages.len(), 1);
@@ -6478,11 +6821,11 @@ mod tests {
         }
         session
             .0
-            .receive(first, None, Instant::now(), wall_ms())
+            .receive(first, None, None, Instant::now(), wall_ms())
             .unwrap();
         let receipt = session
             .0
-            .receive(second.clone(), None, Instant::now(), wall_ms())
+            .receive(second.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let snapshot = session.inbox_snapshot().unwrap();
         let first_summary = &snapshot.messages[0];
@@ -6518,7 +6861,7 @@ mod tests {
         }
         let retry = session
             .0
-            .receive(second.clone(), None, Instant::now(), wall_ms())
+            .receive(second.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         if decision == PeerDecision::Approve {
             assert_eq!(retry, receipt);
@@ -6570,7 +6913,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let review = session.review_held(&delivery.message_id).unwrap();
         change(&session);
@@ -6600,7 +6943,7 @@ mod tests {
         let mut delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let review = session.review_held(&delivery.message_id).unwrap();
         session.close();
@@ -6619,7 +6962,7 @@ mod tests {
         delivery.target = replacement.0.route.target();
         replacement
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let current = replacement.review_held(&delivery.message_id).unwrap();
         assert_eq!(review.summary.message_id, current.summary.message_id);
@@ -6645,7 +6988,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         block(&session);
         let controls = session.controls();
@@ -6681,7 +7024,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         session.suppress_wakes();
         let review = session.review_held(&delivery.message_id).unwrap();
@@ -6714,7 +7057,7 @@ mod tests {
         for _ in 0..2 {
             session
                 .0
-                .receive(delivery(&session), None, Instant::now(), wall_ms())
+                .receive(delivery(&session), None, None, Instant::now(), wall_ms())
                 .unwrap();
         }
         let controls = session.controls();
@@ -6761,7 +7104,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let review = session.review_held(&delivery.message_id).unwrap();
         let (proceed_tx, proceed_rx) = flume::bounded(1);
@@ -6809,30 +7152,30 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let saved = expand_message(&claim.messages()[0], None);
         let bytes = host.0.bytes.load(Ordering::Acquire);
-        session.checkpoint(&saved);
+        session.checkpoint(&saved, &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), bytes);
         claim.stage();
         assert_eq!(host.0.bytes.load(Ordering::Acquire), bytes);
         assert!(session.claim().is_none());
         assert_eq!(session.held_count(), 0);
-        session.checkpoint(&[]);
+        session.checkpoint(&[], &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), bytes);
         session.set_inbound(InboundPolicy::Hold).unwrap();
         assert_eq!(session.held_count(), 0);
         assert!(session.claim().is_none());
-        session.checkpoint(&saved);
+        session.checkpoint(&saved, &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), 0);
-        session.checkpoint(&saved);
+        session.checkpoint(&saved, &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), 0);
         assert_eq!(
             session
                 .0
-                .receive(delivery, None, Instant::now(), wall_ms())
+                .receive(delivery, None, None, Instant::now(), wall_ms())
                 .unwrap()
                 .status,
             QUEUED
@@ -6850,14 +7193,14 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let mut stale = claim.messages()[0].clone();
         mutate(stale.peer_event.as_mut().unwrap());
         let bytes = host.0.bytes.load(Ordering::Acquire);
         claim.stage();
-        session.checkpoint(&expand_message(&stale, None));
+        session.checkpoint(&expand_message(&stale, None), &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), bytes);
         assert!(session.claim().is_none());
         session.close();
@@ -6870,7 +7213,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let observation = claim.messages()[0].clone();
@@ -6880,9 +7223,9 @@ mod tests {
         human.peer_event = Some(origin);
         let bytes = host.0.bytes.load(Ordering::Acquire);
         claim.stage();
-        session.checkpoint(&expand_message(&changed, None));
+        session.checkpoint(&expand_message(&changed, None), &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), bytes);
-        session.checkpoint(&expand_message(&human, None));
+        session.checkpoint(&expand_message(&human, None), &[]);
         assert_eq!(host.0.bytes.load(Ordering::Acquire), bytes);
     }
 
@@ -6898,7 +7241,7 @@ mod tests {
             proceed_rx.recv().unwrap();
             let receipt = sender
                 .0
-                .receive(delivery, None, Instant::now(), wall_ms())
+                .receive(delivery, None, None, Instant::now(), wall_ms())
                 .unwrap();
             arrived_tx.send(receipt).unwrap();
         });
@@ -7007,7 +7350,7 @@ mod tests {
             publication.text = text.into();
             session
                 .0
-                .receive(publication.clone(), None, now, wall_ms())
+                .receive(publication.clone(), None, None, now, wall_ms())
                 .unwrap()
         };
         let refused = arrive(TEXT);
@@ -7272,7 +7615,7 @@ mod tests {
             let delivery = lock(&late.0.state).inbox[0].delivery.clone();
             let receipt = late
                 .0
-                .receive(delivery, None, Instant::now(), wall_ms())
+                .receive(delivery, None, None, Instant::now(), wall_ms())
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
             assert!(late.has_pending());
@@ -7310,7 +7653,7 @@ mod tests {
             let unrecorded = PeerHost::new(
                 MessageHistory::stopped(),
                 Arc::new(AtomicUsize::new(0)),
-                true,
+                Some(PeerHost::test_state(directory.path())),
             )
             .unwrap();
             super::hub::attach_local(&super::hub::loopback(directory.path()), &unrecorded).unwrap();
@@ -7594,7 +7937,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         after(&session);
         session.has_pending();
@@ -7633,7 +7976,7 @@ mod tests {
             let live = caught_up.delivery.delivery.clone();
             let receipt = late
                 .0
-                .receive(live, None, Instant::now(), wall_ms())
+                .receive(live, None, None, Instant::now(), wall_ms())
                 .unwrap();
             assert_eq!(receipt.status, STATUS_QUEUED);
             assert!(!late.has_pending());
@@ -7650,7 +7993,7 @@ mod tests {
         let receive = |delivery: &Delivery| {
             session
                 .0
-                .receive(delivery.clone(), None, Instant::now(), wall_ms())
+                .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
                 .unwrap();
         };
         receive(&delivery(&session));
@@ -7692,7 +8035,7 @@ mod tests {
         let delivery = delivery(&session);
         let receipt = session
             .0
-            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, STATUS_QUEUED);
         assert!(!session.has_pending());
@@ -7763,7 +8106,7 @@ mod tests {
             let first = observe(&session, Recorder::taking(AUTOMATION));
             session
                 .0
-                .receive(delivery(&session), None, Instant::now(), wall_ms())
+                .receive(delivery(&session), None, None, Instant::now(), wall_ms())
                 .unwrap();
             session
                 .release_consumed(&first.seen()[0].delivery)
@@ -7772,7 +8115,7 @@ mod tests {
             let second = observe(&session, Recorder::taking(OTHER_AUTOMATION));
             session
                 .0
-                .receive(delivery(&session), None, Instant::now(), wall_ms())
+                .receive(delivery(&session), None, None, Instant::now(), wall_ms())
                 .unwrap();
             let taken = second.seen().remove(0);
             session.settle_consumed(&taken.key, OTHER_AUTOMATION);
@@ -7789,7 +8132,7 @@ mod tests {
         let received = delivery(&session);
         session
             .0
-            .receive(received.clone(), None, Instant::now(), wall_ms())
+            .receive(received.clone(), None, None, Instant::now(), wall_ms())
             .unwrap();
         let key = MessageKey::of(&received);
         assert!(!session.return_consumed(&MessageKey::of(&delivery(&session))));
@@ -7936,7 +8279,7 @@ mod tests {
         }
         let receipt = session
             .0
-            .receive(delivery, None, Instant::now(), wall_ms())
+            .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(
             (receipt.status.as_str(), receipt.reason.as_deref()),
@@ -8076,7 +8419,7 @@ mod tests {
         let unrecorded = PeerHost::new(
             MessageHistory::stopped(),
             Arc::new(AtomicUsize::new(0)),
-            true,
+            Some(PeerHost::test_state(directory.path())),
         )
         .unwrap();
         let limited = MessagingConfig {
@@ -8226,7 +8569,7 @@ mod tests {
         });
         let receipt = session
             .0
-            .receive(incoming, None, Instant::now(), wall_ms())
+            .receive(incoming, None, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, status);
         let held: Vec<_> = session.held().into_iter().map(|held| held.reason).collect();
@@ -8254,7 +8597,7 @@ mod tests {
         let (_directory, _host, holding) = fixture(InboundPolicy::Hold);
         holding
             .0
-            .receive(sent(&holding), None, Instant::now(), wall_ms())
+            .receive(sent(&holding), None, None, Instant::now(), wall_ms())
             .unwrap();
         let held = holding.inbox_snapshot().unwrap().messages;
         assert_eq!(held[0].sender_machine.as_deref(), machine);
@@ -8375,16 +8718,9 @@ mod tests {
     fn without_a_hub_messaging_is_unavailable() {
         smol::block_on(async {
             let directory = directory();
-            let host = PeerHost::new(
-                MessageHistory::open_in(
-                    &directory.path().join(TEST_HISTORY_DIRECTORY),
-                    &MessagingConfig::default(),
-                )
-                .unwrap(),
-                Arc::new(AtomicUsize::new(0)),
-                true,
-            )
-            .unwrap();
+            let host =
+                PeerHost::unlinked_in(directory.path().to_owned(), Arc::new(AtomicUsize::new(0)))
+                    .unwrap();
             let session = host
                 .register(descriptor(directory.path(), InboundPolicy::Auto))
                 .unwrap();

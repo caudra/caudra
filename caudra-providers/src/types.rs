@@ -798,6 +798,19 @@ pub struct PeerMessageOrigin {
     /// is not this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_machine: Option<String>,
+    /// The hub-queued mail the message came from, which the receiver
+    /// journals once the conversation takes it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Box<PeerDeliveryIdentity>>,
+}
+
+/// Which hub-queued envelope an agent received. The host supplies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDeliveryIdentity {
+    pub agent: String,
+    pub sender_route: String,
+    /// Hex SHA-256 of the envelope as the sender sent it.
+    pub digest: String,
 }
 
 /// The work a consumer group assigned this session through a topic message.
@@ -2018,6 +2031,7 @@ mod tests {
             automation: Some(PEER_ATTACK.into()),
             assignment: None,
             sender_machine: Some(PEER_ATTACK.into()),
+            delivery: None,
         }
     }
 

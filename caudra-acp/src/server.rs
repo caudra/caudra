@@ -31,7 +31,7 @@ use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
-use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::id::{AgentId, MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
@@ -153,6 +153,8 @@ pub(crate) enum Incoming {
         max_line: usize,
         controller: Option<String>,
         policy: Option<PolicySource>,
+        /// Whether the hub's agent host opened it, which alone may open agents.
+        agent_host: bool,
     },
     Inbound(ConnectionId, Inbound),
     /// The connection's input ended.
@@ -326,6 +328,9 @@ pub(crate) struct Connection {
     /// What a hub's connection may do; `None` holds it to nothing more.
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
     pub(crate) policy_source: Option<PolicySource>,
+    /// The controller the hub's agent host named for this connection, which
+    /// alone may open agents; `None` for every other connection.
+    pub(crate) agent_host: Option<String>,
 }
 
 impl Connection {
@@ -400,6 +405,8 @@ pub(crate) struct Server {
     pub(crate) activity: Option<ActivitySink>,
     /// Where each session starting for a native client is handed over.
     pub(crate) native_opens: HashMap<SessionId, NativeReply>,
+    /// The agent each session an agent host opened runs as.
+    pub(crate) agent_sessions: HashMap<SessionId, AgentId>,
 }
 
 /// What a native client opens a session from.
@@ -589,6 +596,7 @@ pub(crate) async fn serve_on(
             replaying: None,
             policy: None,
             policy_source: None,
+            agent_host: None,
         },
     );
     drop(events);
@@ -826,7 +834,14 @@ impl AcpHost {
         output: impl AsyncWrite + Unpin + Send + 'static,
         max_line: usize,
     ) -> ConnectionId {
-        self.attach(Box::new(input), Box::new(output), max_line, None, None)
+        self.attach(
+            Box::new(input),
+            Box::new(output),
+            max_line,
+            None,
+            None,
+            false,
+        )
     }
 
     /// Serves a hub's client across a link as [`AcpHost::connect`] does,
@@ -849,6 +864,7 @@ impl AcpHost {
                 paused: false,
                 enabled: true,
             })),
+            false,
         )
     }
 
@@ -869,6 +885,29 @@ impl AcpHost {
             max_line,
             controller,
             policy,
+            false,
+        )
+    }
+
+    /// Serves the hub's agent host as [`AcpHost::connect_for`] does, held by
+    /// `controller`, `mail:` and the sender the hub attests. Only such a
+    /// connection may open an agent with `_caudra/agent/open`; the caller
+    /// vouches that the hub it authenticated opened it.
+    pub fn connect_agent_host(
+        &self,
+        input: impl AsyncBufRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+        max_line: usize,
+        controller: String,
+        policy: Option<PolicySource>,
+    ) -> ConnectionId {
+        self.attach(
+            Box::new(input),
+            Box::new(output),
+            max_line,
+            Some(controller),
+            policy,
+            true,
         )
     }
 
@@ -879,6 +918,7 @@ impl AcpHost {
         max_line: usize,
         controller: Option<String>,
         policy: Option<PolicySource>,
+        agent_host: bool,
     ) -> ConnectionId {
         let connection = ConnectionId::next();
         let _ = self.events.send(Incoming::Connected {
@@ -887,6 +927,7 @@ impl AcpHost {
             max_line,
             controller,
             policy,
+            agent_host,
         });
         connection
     }
@@ -1133,6 +1174,7 @@ impl Server {
             drained: None,
             activity: None,
             native_opens: HashMap::new(),
+            agent_sessions: HashMap::new(),
         };
         server.reread_favorites();
         server
@@ -1300,7 +1342,13 @@ impl Server {
                 max_line,
                 controller,
                 policy,
-            } => self.connect(connection, *streams, max_line, controller, policy),
+                agent_host,
+            } => {
+                let agent_host = controller.clone().filter(|_| agent_host);
+                self.connect(
+                    connection, *streams, max_line, controller, policy, agent_host,
+                );
+            }
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
             Incoming::Inbound(from, Inbound::Oversized(request)) => self.respond(
                 Caller {
@@ -1449,6 +1497,7 @@ impl Server {
             claimed: self.claims.roots(),
             policy: None,
             tab: Some(tab),
+            agent: None,
         };
         self.sessions.insert(
             sid.clone(),
@@ -1581,6 +1630,7 @@ impl Server {
         max_line: usize,
         controller: Option<String>,
         policy: Option<PolicySource>,
+        agent_host: Option<String>,
     ) {
         let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
         else {
@@ -1605,6 +1655,7 @@ impl Server {
                 replaying: None,
                 policy: policy.as_ref().map(|source| Arc::new(source().connection)),
                 policy_source: policy,
+                agent_host,
             },
         );
     }

@@ -60,7 +60,9 @@ use tracing::{field, warn};
 #[cfg(test)]
 macro_rules! agents_downgrade {
     () => {
-        "DROP TABLE mail_journal; DROP TABLE mail_outcomes; DROP TABLE mail_queue; \
+        "DROP TABLE agent_sessions; DROP TABLE mail_owed; DROP TABLE mail_held; \
+         DROP TABLE mail_journal; \
+         DROP TABLE mail_outcomes; DROP TABLE mail_queue; \
          DROP TABLE agent_conversations; DROP TABLE agent_revisions; \
          DROP TABLE agent_aliases; DROP TABLE agents; \
          CREATE TABLE mail_agents (agent_id TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE, \
@@ -16753,6 +16755,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             digest: [1; mail_journal::DIGEST_BYTES],
             status: JournalStatus::Delivered,
             now_ms: PIN_CREATED_MS as u64,
+            owed: None,
         };
         let saved = database.save_with_journal(&stale, Some(&first), &[], &[entry]);
         assert_eq!(

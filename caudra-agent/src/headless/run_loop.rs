@@ -795,6 +795,7 @@ pub(super) async fn spawn_prepared_session(
                     mode: assembler.shared_mode(),
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
+                    agent: params.peer_agent,
                     stop: Arc::new(move |peer: &PeerSession| {
                         if cancels
                             .current()

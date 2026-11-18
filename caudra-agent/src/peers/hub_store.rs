@@ -1,48 +1,81 @@
+use super::mail::SettlementToken;
+use caudra_storage::agents::{Agent, AgentRegistry, ConversationBinding, Resolution, Revision};
+use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
 use caudra_storage::{StateDir, id::AgentId, mail};
 
 use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail};
 
 pub struct SqliteMailStore {
     queue: mail::MailQueue,
+    agents: AgentRegistry,
 }
 
 impl SqliteMailStore {
     pub fn open(state: &StateDir) -> Result<Self, String> {
         Ok(Self {
             queue: mail::MailQueue::open(state).map_err(|error| error.to_string())?,
+            agents: AgentRegistry::open(state).map_err(|error| error.to_string())?,
         })
     }
 }
 
 impl MailStore for SqliteMailStore {
-    fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String> {
-        self.queue
-            .pin(alias)
-            .map(|pin| {
-                pin.map(|pin| AgentPin {
-                    agent: pin.agent,
-                    alias: pin.alias,
-                    node: pin.node,
-                    origin_hub: pin.origin_hub,
-                    generated: pin.generated,
-                    created_ms: pin.created_ms,
-                    seen_ms: pin.seen_ms,
-                })
-            })
+    fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String> {
+        self.agents
+            .resolve(alias, agent)
             .map_err(|error| error.to_string())
+    }
+    fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
+        self.agents.agent(agent).map_err(|error| error.to_string())
+    }
+    fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
+        self.agents
+            .conversation(agent)
+            .map_err(|error| error.to_string())
+    }
+    fn revision(&mut self, agent: &AgentId) -> Result<Option<Revision>, String> {
+        self.agents
+            .current(agent)
+            .map_err(|error| error.to_string())
+    }
+    fn mark_admitted(&mut self, id: i64, admission: &Admission) -> Result<bool, String> {
+        self.queue
+            .mark_admitted(id, admission)
+            .map_err(|error| error.to_string())
+    }
+    fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String> {
+        self.queue
+            .settle(token.row, &token.agent, &token.nonce, now_ms)
+            .map_err(|error| error.to_string())
+    }
+    fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
+        self.queue
+            .reject(id, reason, now_ms)
+            .map_err(|error| error.to_string())
+    }
+    fn dead_letter(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
+        self.queue
+            .dead_letter(id, reason, now_ms)
+            .map_err(|error| error.to_string())
+    }
+    fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
+        self.queue
+            .note_problem(id, reason)
+            .map_err(|error| error.to_string())
+    }
+    fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
+        self.queue.outcome(id).map_err(|error| error.to_string())
+    }
+    fn inbox(&mut self, query: &InboxQuery) -> Result<InboxPage, String> {
+        self.queue.inbox(query).map_err(|error| error.to_string())
+    }
+    fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String> {
+        self.queue.pin(alias).map_err(|error| error.to_string())
     }
 
     fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), String> {
         self.queue
-            .insert_pin(&mail::AgentPin {
-                agent: pin.agent,
-                alias: pin.alias.clone(),
-                node: pin.node.clone(),
-                origin_hub: pin.origin_hub.clone(),
-                generated: pin.generated,
-                created_ms: pin.created_ms,
-                seen_ms: pin.seen_ms,
-            })
+            .insert_pin(pin)
             .map_err(|error| error.to_string())
     }
 
@@ -65,45 +98,18 @@ impl MailStore for SqliteMailStore {
     }
 
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String> {
-        self.queue
-            .enqueue(&mail::NewMail {
-                agent: mail.agent,
-                sender_route: mail.sender_route.clone(),
-                message_id: mail.message_id.clone(),
-                delivery: mail.delivery.clone(),
-                created_ms: mail.created_ms,
-                expires_ms: mail.expires_ms,
-            })
-            .map_err(|error| error.to_string())
+        self.queue.enqueue(mail).map_err(|error| error.to_string())
     }
 
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
-        self.queue
-            .queued(agent)
-            .map(|queue| {
-                queue
-                    .into_iter()
-                    .map(|queued| QueuedMail {
-                        id: queued.id,
-                        mail: NewMail {
-                            agent: queued.mail.agent,
-                            sender_route: queued.mail.sender_route,
-                            message_id: queued.mail.message_id,
-                            delivery: queued.mail.delivery,
-                            created_ms: queued.mail.created_ms,
-                            expires_ms: queued.mail.expires_ms,
-                        },
-                        attempts: queued.attempts,
-                    })
-                    .collect()
-            })
-            .map_err(|error| error.to_string())
+        self.queue.queued(agent).map_err(|error| error.to_string())
     }
 
     fn attempted(&mut self, id: i64) -> Result<(), String> {
         self.queue.attempted(id).map_err(|error| error.to_string())
     }
 
+    #[cfg(debug_assertions)]
     fn delete(&mut self, id: i64) -> Result<(), String> {
         self.queue.delete(id).map_err(|error| error.to_string())
     }
@@ -113,18 +119,16 @@ impl MailStore for SqliteMailStore {
     }
 
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
-        self.queue
-            .counts(agent)
-            .map(|counts| MailCounts {
-                agent: counts.agent,
-                total: counts.total,
-            })
-            .map_err(|error| error.to_string())
+        self.queue.counts(agent).map_err(|error| error.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::peers::mail::SettlementToken;
+    use caudra_storage::mail::{
+        Admission, AdmissionStatus, InboxKind, InboxQuery, OutcomeKind, Settlement,
+    };
     use caudra_storage::{StateDir, id::AgentId};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -148,6 +152,9 @@ mod tests {
     const NOW: u64 = 100;
     const EXPIRES: u64 = 200;
     const MISSING_ROW: i64 = -1;
+    const SETTLEMENT_TOKEN: &str = "settlement-token";
+    const WRONG_TOKEN: &str = "wrong-token";
+    const PROBLEM: &str = "Recipient offline";
 
     fn store(sqlite: bool) -> (TempDir, Box<dyn MailStore>) {
         let temp = tempdir().unwrap();
@@ -180,6 +187,84 @@ mod tests {
             created_ms: NOW,
             expires_ms: EXPIRES,
         }
+    }
+
+    #[test_case(false; "memory")]
+    #[test_case(true; "sqlite")]
+    fn phase3_store_admission_settlement_and_inbox_parity(sqlite: bool) {
+        let (_temp, mut store) = store(sqlite);
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        let id = store.enqueue(&mail(&pin)).unwrap();
+        let mut token = SettlementToken {
+            row: id,
+            agent: pin.agent,
+            nonce: SETTLEMENT_TOKEN.into(),
+        };
+        assert_eq!(store.settle(&token, NOW).unwrap(), Settlement::NotAdmitted);
+        store
+            .mark_admitted(
+                id,
+                &Admission {
+                    status: AdmissionStatus::Held,
+                    token: SETTLEMENT_TOKEN.into(),
+                    admitted_ms: NOW,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.counts(&pin.agent).unwrap().agent, 1);
+        let query = InboxQuery {
+            agent: Some(pin.agent),
+            kinds: vec![],
+            before: None,
+            limit: 1,
+        };
+        let held = store.inbox(&query).unwrap();
+        assert_eq!(held.entries.len(), 1);
+        assert_eq!(held.entries[0].kind, InboxKind::Held);
+        token.nonce = WRONG_TOKEN.into();
+        assert_eq!(store.settle(&token, NOW).unwrap(), Settlement::Mismatch);
+        token.nonce = SETTLEMENT_TOKEN.into();
+        assert_eq!(store.settle(&token, NOW).unwrap(), Settlement::Settled);
+        assert_eq!(
+            store.settle(&token, NOW).unwrap(),
+            Settlement::AlreadySettled
+        );
+        assert_eq!(
+            store.outcome(id).unwrap().unwrap().kind,
+            OutcomeKind::Settled
+        );
+        assert!(store.inbox(&query).unwrap().entries.is_empty());
+    }
+
+    #[test_case(false; "memory")]
+    #[test_case(true; "sqlite")]
+    fn phase3_store_terminal_outcomes_and_pagination(sqlite: bool) {
+        let (_temp, mut store) = store(sqlite);
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        let first = store.enqueue(&mail(&pin)).unwrap();
+        store.note_problem(first, PROBLEM).unwrap();
+        let mut second = mail(&pin);
+        second.message_id = OTHER_MESSAGE.into();
+        let last = store.enqueue(&second).unwrap();
+        store.dead_letter(last, PROBLEM, NOW).unwrap();
+        store.expire(EXPIRES).unwrap();
+        let mut query = InboxQuery {
+            agent: None,
+            kinds: vec![],
+            before: None,
+            limit: 1,
+        };
+        let page = store.inbox(&query).unwrap();
+        assert_eq!(page.entries[0].id, last);
+        assert_eq!(page.entries[0].kind, InboxKind::DeadLettered);
+        query.before = page.next;
+        let page = store.inbox(&query).unwrap();
+        assert_eq!(page.entries[0].id, first);
+        assert_eq!(page.entries[0].kind, InboxKind::Expired);
+        assert_eq!(page.entries[0].reason.as_deref(), Some(PROBLEM));
+        assert_eq!(page.next, None);
     }
 
     #[test_case(false; "memory")]
@@ -230,17 +315,23 @@ mod tests {
                 QueuedMail {
                     id: first_id,
                     mail: first_mail,
-                    attempts: 1
+                    attempts: 1,
+                    admission: None,
+                    problem: None,
                 },
                 QueuedMail {
                     id: second_id,
                     mail: other_message,
-                    attempts: 0
+                    attempts: 0,
+                    admission: None,
+                    problem: None,
                 },
                 QueuedMail {
                     id: third_id,
                     mail: other_sender,
-                    attempts: 0
+                    attempts: 0,
+                    admission: None,
+                    problem: None,
                 },
             ]
         );
@@ -314,6 +405,8 @@ mod tests {
                 id: new_id,
                 mail,
                 attempts: 0,
+                admission: None,
+                problem: None,
             }]
         );
     }
@@ -343,8 +436,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sqlite_mail_survives_reopen() {
+    #[test_case(AdmissionStatus::Queued; "queued")]
+    #[test_case(AdmissionStatus::Held; "held")]
+    fn sqlite_mail_survives_reopen(status: AdmissionStatus) {
         let temp = tempdir().unwrap();
         let state = StateDir::from_path(temp.path().to_owned());
         let pin = pin(ALIAS);
@@ -363,12 +457,43 @@ mod tests {
             vec![QueuedMail {
                 id,
                 mail,
-                attempts: 1
+                attempts: 1,
+                admission: None,
+                problem: None,
             }]
         );
-        reopened.delete(id).unwrap();
+        let token = SettlementToken {
+            row: id,
+            agent: pin.agent,
+            nonce: SETTLEMENT_TOKEN.into(),
+        };
+        reopened
+            .mark_admitted(
+                id,
+                &Admission {
+                    status,
+                    token: token.nonce.clone(),
+                    admitted_ms: NOW,
+                },
+            )
+            .unwrap();
         drop(reopened);
         let mut reopened = SqliteMailStore::open(&state).unwrap();
+        assert_eq!(
+            reopened.queued(&pin.agent).unwrap()[0]
+                .admission
+                .as_ref()
+                .unwrap()
+                .token,
+            SETTLEMENT_TOKEN
+        );
+        assert_eq!(reopened.settle(&token, NOW).unwrap(), Settlement::Settled);
+        drop(reopened);
+        let mut reopened = SqliteMailStore::open(&state).unwrap();
+        assert_eq!(
+            reopened.settle(&token, NOW).unwrap(),
+            Settlement::AlreadySettled
+        );
         assert!(reopened.queued(&pin.agent).unwrap().is_empty());
     }
 }

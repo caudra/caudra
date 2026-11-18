@@ -3551,6 +3551,7 @@ mod tests {
             reason: HOLD_REASON.to_owned(),
             epoch: FIRST_EPOCH,
             approval_blocker: None,
+            hub_queued: false,
         }
     }
 
@@ -3560,6 +3561,8 @@ mod tests {
             inbound: InboundPolicy::Hold,
             inbound_override: None,
             project_floor: InboundPolicy::Accept,
+            agent: None,
+            unsettled: 0,
         }
     }
 

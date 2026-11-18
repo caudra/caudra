@@ -297,6 +297,7 @@ pub(crate) mod test_support {
             automation: None,
             assignment: None,
             sender_machine: None,
+            delivery: None,
         }
     }
 

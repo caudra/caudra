@@ -178,6 +178,7 @@ mod peer_tests {
                 automation: None,
                 assignment: None,
                 sender_machine: None,
+                delivery: None,
             }
         }
 
@@ -809,7 +810,7 @@ mod peer_tests {
                 let mut agent = agent.with_peer_checkpoint();
                 assert_eq!(agent.run(peer_input()).await.unwrap(), DoneReason::EndTurn);
                 assert!(!agent.inject_peer_messages());
-                fixture.receiver.checkpoint(&[]);
+                fixture.receiver.checkpoint(&[], &[]);
                 assert!(!agent.inject_peer_messages());
                 assert!(!fixture.receiver.has_pending());
                 assert_eq!(
@@ -841,7 +842,7 @@ mod peer_tests {
                 })
                 .collect();
             assert_eq!(saved_origins, [&origin]);
-            fixture.receiver.checkpoint(&saved);
+            fixture.receiver.checkpoint(&saved, &[]);
             assert!(fixture.receiver.claim().is_none());
             assert_eq!(fixture.queue(text).await, origin);
             assert!(fixture.receiver.claim().is_none());

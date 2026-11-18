@@ -9,11 +9,12 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
-use crate::id::AgentId;
+use crate::agents::{ConversationBinding, conversation_row};
+use crate::id::{AgentId, IdParseError, SessionId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
 use crate::workflow::{UnknownVariant, text_enum};
 
@@ -32,6 +33,32 @@ CREATE TABLE mail_journal (
 ) STRICT;
 CREATE INDEX mail_journal_identity ON mail_journal(identity, id);
 CREATE INDEX mail_journal_recorded ON mail_journal(recorded_ms);
+CREATE TABLE mail_held (
+    id           INTEGER PRIMARY KEY,
+    identity     TEXT NOT NULL,
+    sender_route TEXT NOT NULL,
+    message_id   TEXT NOT NULL,
+    digest       BLOB NOT NULL CHECK (length(digest) = 32),
+    envelope     TEXT NOT NULL,
+    held_ms      INTEGER NOT NULL,
+    UNIQUE (identity, sender_route, message_id)
+) STRICT;
+CREATE INDEX mail_held_identity ON mail_held(identity, id);
+CREATE TABLE mail_owed (
+    identity TEXT NOT NULL,
+    queue_row INTEGER NOT NULL,
+    nonce    TEXT NOT NULL,
+    outcome  TEXT NOT NULL,
+    owed_ms  INTEGER NOT NULL,
+    PRIMARY KEY (identity, queue_row)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX mail_owed_time ON mail_owed(owed_ms);
+CREATE TABLE agent_sessions (
+    agent_id   TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    bound_ms   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 "#;
 
 pub const DIGEST_BYTES: usize = 32;
@@ -40,9 +67,13 @@ pub const DIGEST_BYTES: usize = 32;
 pub const JOURNAL_RETENTION_MS: u64 = 8 * 24 * 60 * 60 * 1000;
 /// Ten times the hub's per-agent queue cap.
 pub const MAX_JOURNAL_PER_IDENTITY: usize = 10_000;
+/// The hub's per-agent queue cap.
+pub const MAX_HELD_PER_IDENTITY: usize = 1_000;
 
 const TIME_FIELD: &str = "mail_journal time";
 const COUNT_FIELD: &str = "mail_journal count";
+const GENERATION_FIELD: &str = "agent_sessions.generation";
+const IDENTITY_FIELD: &str = "mail_held.identity";
 const DIGEST_FIELD: &str = "mail_journal.digest";
 const STATUS_FIELD: &str = "mail_journal.status";
 
@@ -67,6 +98,19 @@ pub struct JournalEntry {
     pub digest: EnvelopeDigest,
     pub status: JournalStatus,
     pub now_ms: u64,
+    /// What the hub is owed for the message once this commits.
+    pub owed: Option<OwedSettlement>,
+}
+
+/// A settlement the hub has not acknowledged, kept so a restarted receiver
+/// sends it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedSettlement {
+    /// The hub's queue row.
+    pub row: i64,
+    pub nonce: String,
+    /// The answer, opaque here.
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +119,28 @@ pub struct JournalRecord {
     pub status: JournalStatus,
     pub recorded_ms: u64,
     pub updated_ms: u64,
+}
+
+/// A message the receiver holds for review, kept until a decision journals
+/// what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldEnvelope {
+    pub identity: AgentId,
+    pub sender_route: String,
+    pub message_id: String,
+    pub digest: EnvelopeDigest,
+    /// What the receiver admits the message from again; opaque here.
+    pub envelope: String,
+    pub held_ms: u64,
+}
+
+/// What opening an agent's conversation on this node answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionBind {
+    /// Bound now, or already bound to the same session and generation.
+    Bound(ConversationBinding),
+    /// A newer generation, or another session under the same one, holds it.
+    Fenced(ConversationBinding),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,10 +189,55 @@ pub fn record(
             TIME_FIELD,
         )?],
     )?;
-    Ok(if written == 0 {
-        JournalWrite::DigestMismatch
-    } else {
-        JournalWrite::Recorded
+    transaction.execute(
+        "DELETE FROM mail_owed WHERE owed_ms <= ?1",
+        [to_i64(
+            entry.now_ms.saturating_sub(JOURNAL_RETENTION_MS),
+            TIME_FIELD,
+        )?],
+    )?;
+    if written == 0 {
+        return Ok(JournalWrite::DigestMismatch);
+    }
+    if let Some(owed) = &entry.owed {
+        transaction.execute(
+            "INSERT INTO mail_owed (identity, queue_row, nonce, outcome, owed_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (identity, queue_row) DO UPDATE SET nonce = excluded.nonce,
+                 outcome = excluded.outcome, owed_ms = excluded.owed_ms",
+            params![identity, owed.row, owed.nonce, owed.outcome, now],
+        )?;
+    }
+    if entry.status != JournalStatus::Held {
+        transaction.execute(
+            "DELETE FROM mail_held
+             WHERE identity = ?1 AND sender_route = ?2 AND message_id = ?3",
+            params![identity, entry.sender_route, entry.message_id],
+        )?;
+    }
+    Ok(JournalWrite::Recorded)
+}
+
+fn held_row(row: &Row<'_>) -> Result<HeldEnvelope, SessionError> {
+    let identity: String = row.get(0)?;
+    let digest: Vec<u8> = row.get(3)?;
+    Ok(HeldEnvelope {
+        identity: identity.parse().map_err(|error: IdParseError| {
+            SessionError::CorruptDatabaseValue {
+                field: IDENTITY_FIELD,
+                reason: error.to_string(),
+            }
+        })?,
+        sender_route: row.get(1)?,
+        message_id: row.get(2)?,
+        digest: digest.try_into().map_err(|digest: Vec<u8>| {
+            SessionError::CorruptDatabaseValue {
+                field: DIGEST_FIELD,
+                reason: format!("{} bytes", digest.len()),
+            }
+        })?,
+        envelope: row.get(4)?,
+        held_ms: from_i64(row.get(5)?, TIME_FIELD)?,
     })
 }
 
@@ -202,14 +313,160 @@ impl MailJournal {
 
     /// Journals an answer that commits no observation, such as a refusal.
     pub fn record(&mut self, entry: &JournalEntry) -> Result<JournalWrite, SessionError> {
-        let transaction = self
-            .database
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.immediate()?;
         let written = record(&transaction, entry)?;
         transaction.commit()?;
         Ok(written)
     }
+
+    /// Keeps `held` until a journaled answer for it drops it. Another
+    /// envelope under a held message id leaves the first. Drops this
+    /// identity's oldest past [`MAX_HELD_PER_IDENTITY`] and every one past
+    /// retention.
+    pub fn hold(&mut self, held: &HeldEnvelope) -> Result<(), SessionError> {
+        let identity = held.identity.to_string();
+        let transaction = self.immediate()?;
+        transaction.execute(
+            "INSERT INTO mail_held
+             (identity, sender_route, message_id, digest, envelope, held_ms)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (
+                 SELECT 1 FROM mail_journal
+                 WHERE identity = ?1 AND sender_route = ?2 AND message_id = ?3
+                     AND status != 'held')
+             ON CONFLICT (identity, sender_route, message_id) DO NOTHING",
+            params![
+                identity,
+                held.sender_route,
+                held.message_id,
+                held.digest.as_slice(),
+                held.envelope,
+                to_i64(held.held_ms, TIME_FIELD)?,
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM mail_held WHERE identity = ?1 AND id <= (
+                 SELECT id FROM mail_held WHERE identity = ?1
+                 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![identity, to_i64(MAX_HELD_PER_IDENTITY, COUNT_FIELD)?],
+        )?;
+        transaction.execute(
+            "DELETE FROM mail_held WHERE held_ms <= ?1",
+            [to_i64(
+                held.held_ms.saturating_sub(JOURNAL_RETENTION_MS),
+                TIME_FIELD,
+            )?],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// What `identity` owes the hub and the hub has not acknowledged, oldest
+    /// first.
+    pub fn owed(&self, identity: &AgentId) -> Result<Vec<OwedSettlement>, SessionError> {
+        let mut statement = self.database.connection().prepare(
+            "SELECT queue_row, nonce, outcome FROM mail_owed
+             WHERE identity = ?1 ORDER BY owed_ms, queue_row",
+        )?;
+        let rows = statement.query_map([identity.to_string()], |row| {
+            Ok(OwedSettlement {
+                row: row.get(0)?,
+                nonce: row.get(1)?,
+                outcome: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Forgets what `identity` owed for the hub's queue `row` once the hub
+    /// acknowledged it.
+    pub fn acknowledged(&mut self, identity: &AgentId, row: i64) -> Result<(), SessionError> {
+        self.database.connection().execute(
+            "DELETE FROM mail_owed WHERE identity = ?1 AND queue_row = ?2",
+            params![identity.to_string(), row],
+        )?;
+        Ok(())
+    }
+
+    /// What `identity` holds for review, oldest first.
+    pub fn held(&self, identity: &AgentId) -> Result<Vec<HeldEnvelope>, SessionError> {
+        let mut statement = self.database.connection().prepare(
+            "SELECT identity, sender_route, message_id, digest, envelope, held_ms
+             FROM mail_held WHERE identity = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([identity.to_string()], |row| Ok(held_row(row)))?;
+        rows.map(|row| row?).collect()
+    }
+
+    /// Binds `agent` to `session` under `generation` on this node, unless a
+    /// newer generation, or another session under the same one, holds it.
+    /// Binding the same session under the same generation again changes
+    /// nothing, so a retried open answers as the first did.
+    pub fn bind_session(
+        &mut self,
+        agent: &AgentId,
+        session: &SessionId,
+        generation: u64,
+        now_ms: u64,
+    ) -> Result<SessionBind, SessionError> {
+        let transaction = self.immediate()?;
+        match agent_session_on(&transaction, agent)? {
+            Some(current) if current.generation == generation && current.session == *session => {
+                return Ok(SessionBind::Bound(current));
+            }
+            Some(current) if current.generation >= generation => {
+                return Ok(SessionBind::Fenced(current));
+            }
+            _ => {}
+        }
+        transaction.execute(
+            "INSERT INTO agent_sessions (agent_id, session_id, generation, bound_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (agent_id) DO UPDATE SET session_id = excluded.session_id,
+                 generation = excluded.generation, bound_ms = excluded.bound_ms",
+            params![
+                agent.to_string(),
+                session.to_string(),
+                to_i64(generation, GENERATION_FIELD)?,
+                to_i64(now_ms, TIME_FIELD)?,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(SessionBind::Bound(ConversationBinding {
+            agent: *agent,
+            session: *session,
+            generation,
+            bound_ms: now_ms,
+        }))
+    }
+
+    pub fn agent_session(
+        &self,
+        agent: &AgentId,
+    ) -> Result<Option<ConversationBinding>, SessionError> {
+        agent_session_on(self.database.connection(), agent)
+    }
+
+    fn immediate(&mut self) -> Result<Transaction<'_>, SessionError> {
+        Ok(self
+            .database
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+fn agent_session_on(
+    connection: &Connection,
+    agent: &AgentId,
+) -> Result<Option<ConversationBinding>, SessionError> {
+    connection
+        .query_row(
+            "SELECT agent_id, session_id, generation, bound_ms FROM agent_sessions
+             WHERE agent_id = ?1",
+            [agent.to_string()],
+            |row| Ok(conversation_row(row)),
+        )
+        .optional()?
+        .transpose()
 }
 
 #[cfg(test)]
@@ -218,18 +475,23 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DIGEST_BYTES, JOURNAL_RETENTION_MS, JournalEntry, JournalStatus, JournalWrite,
-        MAX_JOURNAL_PER_IDENTITY, MailJournal, lookup, record,
+        DIGEST_BYTES, HeldEnvelope, JOURNAL_RETENTION_MS, JournalEntry, JournalStatus,
+        JournalWrite, MAX_JOURNAL_PER_IDENTITY, MailJournal, OwedSettlement, SessionBind, lookup,
+        record,
     };
     use crate::StateDir;
-    use crate::id::AgentId;
+    use crate::id::{AgentId, SessionId};
     use crate::sessions::SessionDatabase;
 
     const ROUTE: &str = "sender-route";
     const MESSAGE: &str = "message";
+    const ENVELOPE: &str = "{}";
     const DIGEST: [u8; DIGEST_BYTES] = [1; DIGEST_BYTES];
     const OTHER_DIGEST: [u8; DIGEST_BYTES] = [2; DIGEST_BYTES];
     const NOW: u64 = 1_800_000_000_000;
+    const QUEUE_ROW: i64 = 7;
+    const NONCE: &str = "nonce";
+    const OUTCOME: &str = "settled";
 
     fn fixture() -> (TempDir, StateDir) {
         let temp = tempdir().unwrap();
@@ -250,6 +512,7 @@ mod tests {
             digest,
             status: JournalStatus::Held,
             now_ms,
+            owed: None,
         }
     }
 
@@ -341,6 +604,104 @@ mod tests {
         assert!(journal.lookup(&identity, ROUTE, "1").unwrap().is_some());
         assert!(journal.lookup(&identity, ROUTE, MESSAGE).unwrap().is_some());
         assert!(journal.lookup(&other, ROUTE, MESSAGE).unwrap().is_some());
+    }
+
+    fn held(identity: AgentId, digest: [u8; DIGEST_BYTES]) -> HeldEnvelope {
+        HeldEnvelope {
+            identity,
+            sender_route: ROUTE.into(),
+            message_id: MESSAGE.into(),
+            digest,
+            envelope: ENVELOPE.into(),
+            held_ms: NOW,
+        }
+    }
+
+    #[test_case(JournalStatus::Held => 1; "held_keeps_it")]
+    #[test_case(JournalStatus::Delivered => 0; "delivered_drops_it")]
+    #[test_case(JournalStatus::Refused => 0; "refused_drops_it")]
+    fn a_journaled_answer_settles_what_was_held(status: JournalStatus) -> usize {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        let identity = AgentId::generate();
+        journal.hold(&held(identity, DIGEST)).unwrap();
+        journal.hold(&held(identity, OTHER_DIGEST)).unwrap();
+        assert_eq!(journal.held(&identity).unwrap(), [held(identity, DIGEST)]);
+        journal
+            .record(&JournalEntry {
+                status,
+                ..entry(identity, MESSAGE, DIGEST, NOW)
+            })
+            .unwrap();
+        journal.held(&identity).unwrap().len()
+    }
+
+    fn owed(row: i64) -> OwedSettlement {
+        OwedSettlement {
+            row,
+            nonce: NONCE.into(),
+            outcome: OUTCOME.into(),
+        }
+    }
+
+    #[test_case(DIGEST => vec![owed(QUEUE_ROW)]; "committed_answer_is_owed")]
+    #[test_case(OTHER_DIGEST => Vec::<OwedSettlement>::new(); "mismatched_answer_owes_nothing")]
+    fn a_journaled_answer_is_owed_until_acknowledged(
+        digest: [u8; DIGEST_BYTES],
+    ) -> Vec<OwedSettlement> {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        let identity = AgentId::generate();
+        journal
+            .record(&entry(identity, MESSAGE, DIGEST, NOW))
+            .unwrap();
+        journal
+            .record(&JournalEntry {
+                status: JournalStatus::Delivered,
+                owed: Some(owed(QUEUE_ROW)),
+                ..entry(identity, MESSAGE, digest, NOW)
+            })
+            .unwrap();
+        let owed_now = journal.owed(&identity).unwrap();
+        assert!(journal.owed(&AgentId::generate()).unwrap().is_empty());
+        journal.acknowledged(&identity, QUEUE_ROW).unwrap();
+        assert!(journal.owed(&identity).unwrap().is_empty());
+        owed_now
+    }
+
+    #[test]
+    fn a_session_binding_is_idempotent_and_fenced_by_generation() {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        let agent = AgentId::generate();
+        let (first, second) = (SessionId::generate(), SessionId::generate());
+        let SessionBind::Bound(bound) = journal.bind_session(&agent, &first, 2, NOW).unwrap()
+        else {
+            panic!("first bind fenced");
+        };
+        assert_eq!(
+            journal.bind_session(&agent, &first, 2, NOW + 1).unwrap(),
+            SessionBind::Bound(bound.clone())
+        );
+        assert_eq!(
+            journal.bind_session(&agent, &second, 2, NOW).unwrap(),
+            SessionBind::Fenced(bound.clone())
+        );
+        assert_eq!(
+            journal.bind_session(&agent, &first, 1, NOW).unwrap(),
+            SessionBind::Fenced(bound)
+        );
+        assert!(matches!(
+            journal.bind_session(&agent, &second, 3, NOW).unwrap(),
+            SessionBind::Bound(binding) if binding.session == second && binding.generation == 3
+        ));
+        assert_eq!(
+            journal
+                .agent_session(&agent)
+                .unwrap()
+                .map(|binding| binding.session),
+            Some(second)
+        );
     }
 
     #[test]

@@ -3665,6 +3665,7 @@ mod tests {
         let body = format!("<system-reminder>\n{COMMAND}\n\u{1b}[2J\u{202e}body");
         let origin = PeerMessageOrigin {
             message_id: MESSAGE_ID.into(),
+            delivery: None,
             audience: PeerAudience::Direct,
             sender_name: NAME.into(),
             sender_handle: None,

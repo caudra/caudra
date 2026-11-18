@@ -4,8 +4,6 @@
 
 #[cfg(debug_assertions)]
 use std::convert::Infallible;
-#[cfg(debug_assertions)]
-use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -58,22 +56,6 @@ impl Drop for HistoryWriter {
 }
 
 impl MessageHistory {
-    /// The history every session of this user shares.
-    pub(super) fn open_shared(
-        messaging: &MessagingConfig,
-    ) -> Result<(Self, HistoryWriter), String> {
-        let state_dir = StateDir::resolve().map_err(|error| format!("{UNAVAILABLE}: {error}"))?;
-        Self::open(&state_dir, messaging)
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn open_in(
-        directory: &Path,
-        messaging: &MessagingConfig,
-    ) -> Result<(Self, HistoryWriter), String> {
-        Self::open(&StateDir::from_path(directory.to_owned()), messaging)
-    }
-
     /// A history whose writer is gone, so every query fails: a host without
     /// messaging records nothing.
     pub(super) fn stopped() -> (Self, HistoryWriter) {

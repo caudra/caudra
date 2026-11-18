@@ -84,7 +84,7 @@ use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
-use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
+use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
@@ -2368,6 +2368,8 @@ pub struct InteractiveParams {
     /// The process's cross-session messaging, which a local session registers with for the
     /// peer tools and peer wakes while `experimental.cross_session_messaging` is on.
     pub peer_host: Option<Arc<PeerHost>>,
+    /// The persistent agent the session runs as, whose hub mail it takes.
+    pub peer_agent: Option<PeerAgent>,
     /// What a front end that shows the session in a tab of its own asks of the runtime.
     pub tab: TabRuntime,
 }
@@ -5758,7 +5760,7 @@ async fn settle_saved_delivery(
             .publish(&DeliveryReport::Recovered(recovered));
     }
     if let Some(peer) = peer {
-        peer.checkpoint(history.active_items());
+        peer.checkpoint(history.active_items(), &[]);
     }
     if let Some(tasks) = background
         && let Err(message) = finalize_background_history(tasks, history.as_slice()).await

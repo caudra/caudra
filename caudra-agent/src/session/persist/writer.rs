@@ -1633,6 +1633,12 @@ impl Writer {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&session.id);
+        let peer = PeerSession::lookup(session.id);
+        // A recreation journals nothing, so the hub mail it holds settles on the next save.
+        let journal = match (&recreation, &peer) {
+            (None, Some(peer)) => peer.journal(session.messages()),
+            _ => Vec::new(),
+        };
         let saved = if let Some(recreation) = recreation {
             database.recreate(session, &recreation).inspect_err(|_| {
                 self.deleted_sessions
@@ -1647,7 +1653,8 @@ impl Writer {
                 .collect();
             // Borrow rather than remove: a retryable failure must retain the
             // latest committed cursor instead of falling back to a stale full write.
-            let (saved, usage_written) = database.save_with_usage(session, cursor, &entries)?;
+            let (saved, usage_written) =
+                database.save_with_journal(session, cursor, &entries, &journal)?;
             match usage_written {
                 Ok(()) => usage.clear(),
                 Err(error) => {
@@ -1656,10 +1663,8 @@ impl Writer {
             }
             saved
         };
-        if session.meta.peer_controls.is_some()
-            && let Some(peer) = PeerSession::lookup(session.id)
-        {
-            peer.checkpoint(session.messages());
+        if let Some(peer) = peer {
+            peer.checkpoint(session.messages(), &journal);
         }
         self.report_session_growth(session.id, saved.logical_bytes());
         self.cursors.insert(session.id, saved);

@@ -24,7 +24,7 @@ use tracing::warn;
 use crate::AgentMode;
 use crate::automation::handle::AutomationHandle;
 use crate::headless::{Live, peer_name};
-use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
+use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession};
 use crate::permissions::PermissionManager;
 
 /// What only a session's front end and its other controllers know of whether its peer may take
@@ -227,6 +227,8 @@ pub(crate) struct PeerRegistrar {
     pub(crate) mode: Arc<ArcSwap<AgentMode>>,
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) automations: Live<AutomationHandle>,
+    /// The persistent agent the session runs as.
+    pub(crate) agent: Option<PeerAgent>,
     pub(crate) stop: PeerStop,
 }
 
@@ -241,14 +243,29 @@ impl PeerRegistrar {
         notices: &mut Vec<PeerNotice>,
     ) -> Option<LivePeer> {
         let session_id = descriptor.session_id;
-        let peer = self
-            .host
-            .register_with_controls(descriptor, &self.messaging, controls)
+        let registered = match &self.agent {
+            Some(agent) => self
+                .host
+                .register_agent(descriptor, &self.messaging, controls, agent),
+            None => self
+                .host
+                .register_with_controls(descriptor, &self.messaging, controls),
+        };
+        let peer = registered
             .inspect_err(|error| {
                 warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
                 notices.push(PeerNotice::Unregistered(error.clone()));
             })
             .ok()?;
+        if self.agent.is_some() {
+            let restoring = peer.clone();
+            smol::spawn(async move {
+                if let Err(error) = restoring.restore_admitted().await {
+                    warn!(%error, session = %session_id, "kept hub mail not restored; the hub delivers it again");
+                }
+            })
+            .detach();
+        }
         if let Err(error) = peer.claim_handle() {
             warn!(%error, session = %session_id, "cross-session messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));

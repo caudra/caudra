@@ -38,7 +38,7 @@ kind = "protocol"
 name = "mail-frames"
 path = "caudra-agent/src/peers/mail.rs"
 const = "MAIL_VERSION"
-# Frames on a link's mail channel; an unknown version closes the channel.
+# v3 separates admission from durable settlement; unknown versions close the channel.
 kind = "protocol"
 
 [[tracked]]

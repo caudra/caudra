@@ -15,24 +15,38 @@ use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use async_io::Timer;
+use caudra_storage::agents::{
+    Agent, AliasBinding, ConversationBinding, Lifecycle, Resolution, Revision,
+};
 use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::mail::{
+    Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
+    Settlement,
+};
 use futures_lite::future;
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 pub use super::hub_store::SqliteMailStore;
+pub use caudra_storage::mail::{AgentPin, MailCounts, NewMail, QueuedMail};
 pub use command::{ExternalSender, HubHistory};
 
 use super::mail::{
-    MAIL_BACKLOG, MailClient, MailError, MailFrame, MailFuture, SenderNode, fit_peers,
+    MAIL_BACKLOG, MailClient, MailError, MailFrame, MailFuture, MailSettlement, SenderNode,
+    SettlementOutcome, SettlementToken, fit_peers,
 };
 
 mod command;
+mod memory;
+mod wake;
 use super::{
     CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, PeerHost,
-    PeerInfo, Route, STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
-    STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, UNKNOWN_HANDLE, generated_handles, lock,
-    parse_handle, valid_handle, valid_token, wall_ms,
+    PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
+    STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
+    UNKNOWN_HANDLE, generated_handles, lock, parse_handle, token, valid_handle, valid_token,
+    wall_ms,
 };
+pub use wake::{WakeAdmission, WakeHost, WakeRequest, WakeSender};
 
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a drain waits before it offers queued mail again to a recipient
@@ -41,6 +55,14 @@ const DRAIN_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Offers in a row a drain makes before it leaves the mail for the next
 /// send to the alias or the next time it links.
 const MAX_DRAIN_RETRIES: usize = 10;
+const MAX_MAIL_ATTEMPTS: u32 = 32;
+pub const ALIAS_RETIRED: &str = "This messaging name was retired";
+pub const ALIAS_AGENT_REQUIRED: &str = "This messaging name was reclaimed; send to @name#agt_id";
+pub const AGENT_BINDING_REQUIRED: &str =
+    "This messaging name belongs to a persistent agent's bound conversation";
+pub const INVALID_SETTLEMENT: &str = "The settlement does not belong to this endpoint or delivery";
+const DEAD_LETTER: &str =
+    "The recipient did not admit the message within the delivery attempt limit";
 pub const MAIL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const PIN_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const MAX_AGENT_MAIL: usize = 1_000;
@@ -88,47 +110,13 @@ pub type MailTimer = Arc<dyn Fn() -> MailTask + Send + Sync>;
 /// directory is, so it is never stale; `None` once the instance is gone.
 pub type RosterSource = Arc<dyn Fn() -> Option<Vec<PeerInfo>> + Send + Sync>;
 
-/// An alias pinned to the machine whose roster showed it first.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentPin {
-    pub agent: AgentId,
-    pub alias: String,
-    pub node: String,
-    /// The hub that pinned it; unread until hubs federate.
-    pub origin_hub: String,
-    /// Derived from its session id rather than chosen, so it may be pruned.
-    pub generated: bool,
-    pub created_ms: u64,
-    pub seen_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewMail {
-    pub agent: AgentId,
-    pub sender_route: String,
-    pub message_id: String,
-    /// The attested [`Delivery`] as JSON.
-    pub delivery: String,
-    pub created_ms: u64,
-    pub expires_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueuedMail {
-    pub id: i64,
-    pub mail: NewMail,
-    pub attempts: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MailCounts {
-    pub agent: usize,
-    pub total: usize,
-}
-
 /// Alias pins and the durable `@alias` queue. The router serializes every
 /// call, so an implementation needs no locking of its own.
 pub trait MailStore: Send + 'static {
+    fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String>;
+    fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String>;
+    fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String>;
+    fn revision(&mut self, agent: &AgentId) -> Result<Option<Revision>, String>;
     fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String>;
     fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), String>;
     fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String>;
@@ -142,6 +130,14 @@ pub trait MailStore: Send + 'static {
     /// `agent`'s mail, oldest row first.
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String>;
     fn attempted(&mut self, id: i64) -> Result<(), String>;
+    fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String>;
+    fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String>;
+    fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String>;
+    fn dead_letter(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String>;
+    fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String>;
+    fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String>;
+    fn inbox(&mut self, query: &InboxQuery) -> Result<InboxPage, String>;
+    #[cfg(debug_assertions)]
     fn delete(&mut self, id: i64) -> Result<(), String>;
     /// Drops mail that expired by `now_ms`, answering how much.
     fn expire(&mut self, now_ms: u64) -> Result<usize, String>;
@@ -150,39 +146,106 @@ pub trait MailStore: Send + 'static {
 
 #[derive(Default)]
 pub struct MemoryMailStore {
-    pins: HashMap<String, AgentPin>,
     queue: BTreeMap<i64, QueuedMail>,
     next_id: i64,
+    agents: HashMap<AgentId, Agent>,
+    aliases: HashMap<String, Vec<AliasBinding>>,
+    revisions: HashMap<AgentId, Revision>,
+    conversations: HashMap<AgentId, ConversationBinding>,
+    outcomes: BTreeMap<i64, MailOutcome>,
 }
 
 impl MailStore for MemoryMailStore {
+    fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String> {
+        self.resolve_alias(alias, agent)
+    }
+    fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
+        Ok(self.agents.get(agent).cloned())
+    }
+    fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
+        Ok(self.conversations.get(agent).cloned())
+    }
+    fn revision(&mut self, agent: &AgentId) -> Result<Option<Revision>, String> {
+        Ok(self.revisions.get(agent).cloned())
+    }
     fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String> {
-        Ok(self.pins.get(alias).cloned())
+        let Some(binding) = self.aliases.get(alias).and_then(|bindings| bindings.last()) else {
+            return Ok(None);
+        };
+        if binding.retired_ms.is_some() {
+            return Ok(None);
+        }
+        let agent = self.agents.get(&binding.agent).ok_or(HUB_STORE)?;
+        Ok(Some(AgentPin {
+            agent: agent.id,
+            alias: alias.into(),
+            node: agent.node.clone(),
+            origin_hub: agent.origin_hub.clone(),
+            generated: agent.generated,
+            created_ms: agent.created_ms,
+            seen_ms: agent.seen_ms,
+        }))
     }
 
     fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), String> {
-        self.pins
-            .entry(pin.alias.clone())
-            .or_insert_with(|| pin.clone());
+        match self.resolve(pin.alias.as_str(), None)? {
+            Resolution::Retired { .. } => return Err(ALIAS_RETIRED.into()),
+            Resolution::Unknown => {}
+            _ => return Ok(()),
+        }
+        self.agents.insert(
+            pin.agent,
+            Agent {
+                id: pin.agent,
+                node: pin.node.clone(),
+                origin_hub: pin.origin_hub.clone(),
+                persistent: false,
+                generated: pin.generated,
+                lifecycle: Lifecycle::Active,
+                created_ms: pin.created_ms,
+                seen_ms: pin.seen_ms,
+            },
+        );
+        self.aliases.insert(
+            pin.alias.clone(),
+            vec![AliasBinding {
+                alias: pin.alias.clone(),
+                generation: 1,
+                agent: pin.agent,
+                requires_agent_id: false,
+                bound_ms: pin.created_ms,
+                retired_ms: None,
+            }],
+        );
         Ok(())
     }
 
     fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String> {
-        for pin in self.pins.values_mut().filter(|pin| pin.agent == *agent) {
-            pin.seen_ms = seen_ms;
+        if let Some(agent) = self.agents.get_mut(agent) {
+            agent.seen_ms = seen_ms;
         }
         Ok(())
     }
 
     fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String> {
-        let before = self.pins.len();
+        let before = self.agents.len();
         let queue = &self.queue;
-        self.pins.retain(|_, pin| {
-            !pin.generated
-                || pin.seen_ms >= seen_before_ms
-                || queue.values().any(|queued| queued.mail.agent == pin.agent)
+        self.agents.retain(|id, agent| {
+            agent.persistent
+                || !agent.generated
+                || agent.seen_ms >= seen_before_ms
+                || queue.values().any(|queued| queued.mail.agent == *id)
+                || self
+                    .aliases
+                    .values()
+                    .flatten()
+                    .any(|binding| binding.agent == *id && binding.retired_ms.is_some())
         });
-        Ok(before - self.pins.len())
+        self.aliases.retain(|_, bindings| {
+            bindings.retain(|binding| self.agents.contains_key(&binding.agent));
+            !bindings.is_empty()
+        });
+        Ok(before - self.agents.len())
     }
 
     fn queued_id(&mut self, sender_route: &str, message_id: &str) -> Result<Option<i64>, String> {
@@ -203,6 +266,8 @@ impl MailStore for MemoryMailStore {
                 id: self.next_id,
                 mail: mail.clone(),
                 attempts: 0,
+                admission: None,
+                problem: None,
             },
         );
         Ok(self.next_id)
@@ -224,16 +289,80 @@ impl MailStore for MemoryMailStore {
         Ok(())
     }
 
+    #[cfg(debug_assertions)]
     fn delete(&mut self, id: i64) -> Result<(), String> {
         self.queue.remove(&id);
         Ok(())
     }
 
+    fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String> {
+        let Some(row) = self.queue.get_mut(&id) else {
+            return Ok(false);
+        };
+        row.admission = Some(admission.clone());
+        row.problem = None;
+        Ok(true)
+    }
+
+    fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String> {
+        match self.queue.get(&token.row) {
+            None => {
+                return Ok(
+                    if self.outcomes.get(&token.row).is_some_and(|outcome| {
+                        outcome.agent == token.agent && outcome.kind == OutcomeKind::Settled
+                    }) {
+                        Settlement::AlreadySettled
+                    } else {
+                        Settlement::Unknown
+                    },
+                );
+            }
+            Some(row) if row.mail.agent != token.agent => return Ok(Settlement::Mismatch),
+            Some(row) if row.admission.is_none() => return Ok(Settlement::NotAdmitted),
+            Some(row)
+                if row
+                    .admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.token != token.nonce) =>
+            {
+                return Ok(Settlement::Mismatch);
+            }
+            Some(_) => {}
+        }
+        self.finish(token.row, OutcomeKind::Settled, None, now_ms);
+        Ok(Settlement::Settled)
+    }
+
+    fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
+        Ok(self.finish(id, OutcomeKind::Rejected, Some(reason), now_ms))
+    }
+
+    fn dead_letter(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
+        Ok(self.finish(id, OutcomeKind::DeadLettered, Some(reason), now_ms))
+    }
+
+    fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
+        let Some(row) = self
+            .queue
+            .get_mut(&id)
+            .filter(|row| row.admission.is_none())
+        else {
+            return Ok(false);
+        };
+        row.problem = Some(reason.into());
+        Ok(true)
+    }
+
+    fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
+        Ok(self.outcomes.get(&id).cloned())
+    }
+
+    fn inbox(&mut self, query: &InboxQuery) -> Result<InboxPage, String> {
+        Ok(self.inbox_page(query))
+    }
+
     fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
-        let before = self.queue.len();
-        self.queue
-            .retain(|_, queued| queued.mail.expires_ms > now_ms);
-        Ok(before - self.queue.len())
+        Ok(self.expire_rows(now_ms))
     }
 
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
@@ -292,11 +421,13 @@ enum Refusal {
     /// whose label it names.
     Held(String),
     Store(String),
+    Policy(&'static str),
 }
 
 impl Refusal {
     fn reason(self) -> String {
         match self {
+            Self::Policy(reason) => reason.into(),
             Self::Held(holder) => format!("{ALIAS_HELD} {holder}"),
             Self::Store(error) => {
                 warn!(%error, "messaging name not claimed");
@@ -329,6 +460,8 @@ struct RouterState<S> {
     waiters: HashMap<i64, (AgentId, flume::Sender<SendReceipt>)>,
     /// The session each live alias is granted to.
     owners: HashMap<String, Owner>,
+    offered: HashMap<i64, Owner>,
+    wakes: wake::Wakes,
 }
 
 struct Endpoint {
@@ -339,7 +472,7 @@ struct Endpoint {
     conflicts: HashSet<String>,
     source: Option<RosterSource>,
     outbound: flume::Sender<MailFrame>,
-    forwards: HashMap<u64, flume::Sender<SendReceipt>>,
+    forwards: HashMap<u64, PendingForward>,
     next_forward: u64,
     sends: VecDeque<u64>,
 }
@@ -356,6 +489,12 @@ struct Forward {
     id: u64,
     message_id: String,
     answer: flume::Receiver<SendReceipt>,
+}
+
+struct PendingForward {
+    answer: flume::Sender<SendReceipt>,
+    message_id: String,
+    settlement: Option<SettlementToken>,
 }
 
 /// Where a drain's next step through an alias's queue left it.
@@ -375,6 +514,7 @@ enum Next {
 enum QueueRefusal {
     Full,
     Store(String),
+    Policy(&'static str),
 }
 
 enum Admission {
@@ -397,7 +537,7 @@ fn final_receipt(receipt: &SendReceipt, message_id: &str) -> bool {
     receipt.message_id == message_id
         && matches!(
             receipt.status.as_str(),
-            STATUS_QUEUED | STATUS_HELD | STATUS_REFUSED | STATUS_RATE_LIMITED
+            STATUS_DELIVERED | STATUS_QUEUED | STATUS_HELD | STATUS_REFUSED | STATUS_RATE_LIMITED
         )
 }
 
@@ -463,12 +603,20 @@ impl<S: MailStore> MailRouter<S> {
                 draining: HashSet::new(),
                 waiters: HashMap::new(),
                 owners: HashMap::new(),
+                offered: HashMap::new(),
+                wakes: wake::Wakes::default(),
             }),
         }))
     }
 
     pub fn hub(&self) -> &SenderNode {
         &self.0.hub
+    }
+
+    pub fn inbox(&self, query: &InboxQuery) -> Result<InboxPage, String> {
+        let mut state = lock(&self.0.state);
+        state.expire((self.0.options.clock)());
+        state.store.inbox(query)
     }
 
     /// Links an instance on the machine `node`, which says hello first. The
@@ -563,13 +711,66 @@ impl<S: MailStore> MailConnection<S> {
             MailFrame::Receipt { id, receipt } => {
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
-                if let Some(answer) = state
+                if let Some(pending) = state
                     .endpoints
                     .get_mut(&self.endpoint)
                     .and_then(|endpoint| endpoint.forwards.remove(&id))
                 {
-                    let _ = answer.try_send(receipt);
+                    if final_receipt(&receipt, &pending.message_id)
+                        && !retryable(&receipt)
+                        && let Some(token) = pending.settlement
+                    {
+                        if !state
+                            .offered
+                            .get(&token.row)
+                            .is_some_and(|owner| owner.endpoint == self.endpoint)
+                        {
+                            return Ok(None);
+                        }
+                        let now = (router.options.clock)();
+                        let stored = if receipt.status == STATUS_REFUSED {
+                            state.store.reject(
+                                token.row,
+                                receipt.reason.as_deref().unwrap_or(INVALID_MAIL),
+                                now,
+                            )
+                        } else {
+                            let status = match receipt.status.as_str() {
+                                STATUS_DELIVERED => AdmissionStatus::Delivered,
+                                STATUS_HELD => AdmissionStatus::Held,
+                                _ => AdmissionStatus::Queued,
+                            };
+                            state.store.mark_admitted(
+                                token.row,
+                                &StoredAdmission {
+                                    status,
+                                    token: token.nonce,
+                                    admitted_ms: now,
+                                },
+                            )
+                        };
+                        if let Err(error) = stored {
+                            warn!(%error, "mail admission not stored");
+                            return Ok(None);
+                        }
+                        if receipt.status == STATUS_REFUSED {
+                            state.offered.remove(&token.row);
+                        }
+                    }
+                    let _ = pending.answer.try_send(receipt);
                 }
+                Ok(None)
+            }
+            MailFrame::Settle { id, token, outcome } => {
+                let mut state = lock(&router.state);
+                state.helloed(self.endpoint)?;
+                let refusal = state
+                    .settle_delivery(self.endpoint, &token, &outcome, (router.options.clock)())
+                    .err();
+                state.endpoints[&self.endpoint]
+                    .outbound
+                    .try_send(MailFrame::Settled { id, refusal })
+                    .map_err(|_| MailError::Protocol(NODE_BACKLOG))?;
                 Ok(None)
             }
             MailFrame::Claim {
@@ -615,6 +816,7 @@ impl<S: MailStore> MailConnection<S> {
             | MailFrame::Deliver { .. }
             | MailFrame::Claimed { .. }
             | MailFrame::Answer { .. } => Err(MailError::Protocol(HUB_FRAME)),
+            MailFrame::Settled { .. } => Err(MailError::Protocol(HUB_FRAME)),
         }
     }
 }
@@ -625,6 +827,9 @@ impl<S: MailStore> Drop for MailConnection<S> {
     fn drop(&mut self) {
         let mut state = lock(&self.router.0.state);
         state.endpoints.remove(&self.endpoint);
+        state
+            .offered
+            .retain(|_, owner| owner.endpoint != self.endpoint);
         let released: Vec<String> = state
             .owners
             .iter()
@@ -773,13 +978,14 @@ impl<S: MailStore> Router<S> {
     }
 
     /// Hands `pin`'s queued mail to its holder in row order, one at a time,
-    /// until none is left or a forward settles nothing. Once the holder
+    /// until none is left to offer or a forward gets no answer. Once the holder
     /// cannot take a sender's mail yet, the drain passes over the rest of
     /// that sender's mail, so it keeps its order, and offers it again after
     /// a wait, a bounded number of times, unless a later send to the alias
     /// drains first.
     fn drain(self: Arc<Self>, pin: AgentPin) -> MailTask {
         Box::pin(async move {
+            let mut retry_wake = self.request_wake(&pin).await;
             let mut deferred = HashSet::new();
             let mut waits = 0;
             loop {
@@ -790,21 +996,38 @@ impl<S: MailStore> Router<S> {
                         row,
                         sender,
                         forward,
-                    } => match self.forwarded(forward).await {
-                        Some(answer) if retryable(&answer) => {
-                            lock(&self.state).waiters.remove(&row);
-                            deferred.insert(sender);
-                        }
-                        Some(answer) => {
-                            if !lock(&self.state).settle(&pin, row, answer) {
+                    } => {
+                        let endpoint = forward.endpoint;
+                        match self.forwarded(forward).await {
+                            Some(answer) if retryable(&answer) => {
+                                let mut state = lock(&self.state);
+                                state.waiters.remove(&row);
+                                state.offered.remove(&row);
+                                let _ = state.store.note_problem(
+                                    row,
+                                    answer.reason.as_deref().unwrap_or(NO_ANSWER),
+                                );
+                                deferred.insert(sender);
+                            }
+                            Some(answer) => {
+                                lock(&self.state).answer_waiter(row, answer);
+                            }
+                            None => {
+                                let mut state = lock(&self.state);
+                                state.offered.remove(&row);
+                                let _ = state.store.note_problem(row, NO_ANSWER);
+                                if state
+                                    .holder(&pin)
+                                    .is_some_and(|(holder, _)| holder != endpoint)
+                                {
+                                    deferred.clear();
+                                    continue;
+                                }
+                                state.stop_drain(&pin.agent);
                                 return;
                             }
                         }
-                        None => {
-                            lock(&self.state).stop_drain(&pin.agent);
-                            return;
-                        }
-                    },
+                    }
                     Next::Deferred => {
                         lock(&self.state).stop_drain(&pin.agent);
                         if waits == MAX_DRAIN_RETRIES {
@@ -817,6 +1040,14 @@ impl<S: MailStore> Router<S> {
                         }
                         deferred.clear();
                     }
+                    Next::Ended if retry_wake && waits < MAX_DRAIN_RETRIES => {
+                        waits += 1;
+                        (self.options.drain_retry)().await;
+                        if !lock(&self.state).draining.insert(pin.agent) {
+                            return;
+                        }
+                        retry_wake = self.request_wake(&pin).await;
+                    }
                     Next::Ended => return,
                 }
             }
@@ -825,6 +1056,90 @@ impl<S: MailStore> Router<S> {
 }
 
 impl<S: MailStore> RouterState<S> {
+    fn binding_allows(
+        &mut self,
+        agent: &AgentId,
+        session: SessionId,
+        advertised: Option<AgentId>,
+    ) -> Result<bool, String> {
+        let Some(agent) = self.store.agent(agent)? else {
+            return Ok(false);
+        };
+        if !agent.persistent {
+            return Ok(true);
+        }
+        Ok(advertised == Some(agent.id)
+            && agent.lifecycle == Lifecycle::Active
+            && self
+                .store
+                .conversation(&agent.id)?
+                .is_some_and(|binding| binding.session == session))
+    }
+
+    fn settle_delivery(
+        &mut self,
+        endpoint: u64,
+        token: &SettlementToken,
+        outcome: &SettlementOutcome,
+        now: u64,
+    ) -> Result<(), String> {
+        let owned: Vec<_> = self
+            .owners
+            .iter()
+            .filter(|(_, owner)| owner.endpoint == endpoint && owner.listed)
+            .map(|(alias, owner)| (alias.clone(), owner.session))
+            .collect();
+        let mut authorized = false;
+        for (alias, session) in owned {
+            let advertised = self.endpoints[&endpoint]
+                .roster
+                .iter()
+                .find(|peer| peer.session_id == session)
+                .and_then(|peer| peer.agent);
+            if let Resolution::Agent { agent, .. } =
+                self.store.resolve(&alias, Some(&token.agent))?
+                && agent.id == token.agent
+                && agent.node == self.endpoints[&endpoint].node.id
+                && self.binding_allows(&agent.id, session, advertised)?
+            {
+                authorized = true;
+                break;
+            }
+        }
+        if !authorized {
+            return Err(INVALID_SETTLEMENT.into());
+        }
+        match outcome {
+            SettlementOutcome::Settled => match self.store.settle(token, now)? {
+                Settlement::Settled | Settlement::AlreadySettled => {}
+                _ => return Err(INVALID_SETTLEMENT.into()),
+            },
+            SettlementOutcome::Rejected { reason } => {
+                let row = self
+                    .store
+                    .queued(&token.agent)?
+                    .into_iter()
+                    .find(|row| row.id == token.row);
+                match row {
+                    Some(row)
+                        if row
+                            .admission
+                            .as_ref()
+                            .is_some_and(|admission| admission.token == token.nonce) =>
+                    {
+                        self.store.reject(token.row, reason, now)?;
+                    }
+                    None if self.store.outcome(token.row)?.is_some_and(|outcome| {
+                        outcome.agent == token.agent && outcome.kind == OutcomeKind::Rejected
+                    }) => {}
+                    _ => return Err(INVALID_SETTLEMENT.into()),
+                }
+            }
+        }
+        self.offered.remove(&token.row);
+        Ok(())
+    }
+
     fn helloed(&self, endpoint: u64) -> Result<(), MailError> {
         match self.endpoints.get(&endpoint) {
             Some(linked) if linked.host.is_some() => Ok(()),
@@ -845,13 +1160,20 @@ impl<S: MailStore> RouterState<S> {
     fn grant(
         &mut self,
         endpoint: u64,
-        session: SessionId,
+        identity: (SessionId, Option<AgentId>),
         alias: &str,
         listed: bool,
         now: u64,
         hub: &SenderNode,
     ) -> Result<AgentPin, Refusal> {
+        let (session, advertised) = identity;
         let node = self.endpoints[&endpoint].node.id.clone();
+        if matches!(
+            self.store.resolve(alias, None).map_err(Refusal::Store)?,
+            Resolution::Retired { .. }
+        ) {
+            return Err(Refusal::Policy(ALIAS_RETIRED));
+        }
         let pin = match self.store.pin(alias).map_err(Refusal::Store)? {
             Some(pin) if pin.node != node => return Err(Refusal::Held(self.label_of(&pin.node))),
             Some(pin) => pin,
@@ -869,6 +1191,30 @@ impl<S: MailStore> RouterState<S> {
                 pin
             }
         };
+        if !self
+            .binding_allows(&pin.agent, session, advertised)
+            .map_err(Refusal::Store)?
+        {
+            return Err(Refusal::Policy(AGENT_BINDING_REQUIRED));
+        }
+        if let Some(owner) = self.owners.get(alias).copied() {
+            let advertised = self
+                .endpoints
+                .get(&owner.endpoint)
+                .and_then(|endpoint| {
+                    endpoint
+                        .roster
+                        .iter()
+                        .find(|peer| peer.session_id == owner.session)
+                })
+                .and_then(|peer| peer.agent);
+            if !self
+                .binding_allows(&pin.agent, owner.session, advertised)
+                .map_err(Refusal::Store)?
+            {
+                self.owners.remove(alias);
+            }
+        }
         match self.owners.get(alias).copied() {
             Some(owner) if (owner.endpoint, owner.session) != (endpoint, session) => {
                 let holder = self
@@ -911,7 +1257,7 @@ impl<S: MailStore> RouterState<S> {
         if reserved >= MAX_SESSIONS {
             return Err(TOO_MANY_CLAIMS.into());
         }
-        self.grant(endpoint, session, alias, false, now, hub)
+        self.grant(endpoint, (session, None), alias, false, now, hub)
             .map(drop)
             .map_err(Refusal::reason)
     }
@@ -928,6 +1274,14 @@ impl<S: MailStore> RouterState<S> {
                 .session_id;
             (endpoint.node.id == pin.node).then_some((id, session))
         })?;
+        let advertised = self.endpoints[&endpoint]
+            .roster
+            .iter()
+            .find(|peer| peer.session_id == session)
+            .and_then(|peer| peer.agent);
+        if !self.binding_allows(&pin.agent, session, advertised).ok()? {
+            return None;
+        }
         self.owners.insert(
             alias.to_owned(),
             Owner {
@@ -1001,7 +1355,14 @@ impl<S: MailStore> RouterState<S> {
             let Some(alias) = &peer.handle else {
                 continue;
             };
-            match self.grant(endpoint, peer.session_id, alias, true, now, hub) {
+            match self.grant(
+                endpoint,
+                (peer.session_id, peer.agent),
+                alias,
+                true,
+                now,
+                hub,
+            ) {
                 Ok(pin) => {
                     if pin.seen_ms < now
                         && let Err(error) = self.store.touch(&pin.agent, now)
@@ -1019,6 +1380,16 @@ impl<S: MailStore> RouterState<S> {
                             session: peer.session_id,
                             handle: alias.clone(),
                             holder,
+                        });
+                    }
+                }
+                Err(Refusal::Policy(reason)) => {
+                    conflicts.insert(alias.clone());
+                    if !known_conflicts.contains(alias) {
+                        notices.push(MailFrame::Conflict {
+                            session: peer.session_id,
+                            handle: alias.clone(),
+                            holder: reason.into(),
                         });
                     }
                 }
@@ -1078,17 +1449,30 @@ impl<S: MailStore> RouterState<S> {
     }
 
     /// The live session holding `pin`'s alias, by endpoint and route.
-    fn holder(&self, pin: &AgentPin) -> Option<(u64, String)> {
-        let owner = self.owners.get(&pin.alias)?;
+    fn holder(&mut self, pin: &AgentPin) -> Option<(u64, String)> {
+        let owner = *self.owners.get(&pin.alias)?;
         let endpoint = self.endpoints.get(&owner.endpoint)?;
         if endpoint.node.id != pin.node {
             return None;
         }
-        endpoint
+        let peer = endpoint
             .roster
             .iter()
-            .find(|peer| peer.session_id == owner.session && self.owns(owner.endpoint, peer))
-            .map(|peer| (owner.endpoint, peer.target.clone()))
+            .find(|peer| peer.session_id == owner.session && self.owns(owner.endpoint, peer))?;
+        let advertised = peer.agent;
+        let route = peer.target.clone();
+        if !self
+            .binding_allows(&pin.agent, owner.session, advertised)
+            .ok()?
+        {
+            return None;
+        }
+        match self.store.resolve(&pin.alias, Some(&pin.agent)).ok()? {
+            Resolution::Agent { agent, .. } if agent.id == pin.agent => {
+                Some((owner.endpoint, route))
+            }
+            _ => None,
+        }
     }
 
     /// Hands `delivery` to `endpoint`, as mail its queue keeps until
@@ -1098,21 +1482,33 @@ impl<S: MailStore> RouterState<S> {
         endpoint: u64,
         delivery: Delivery,
         queued_until_ms: Option<u64>,
+        settlement: Option<MailSettlement>,
     ) -> Option<Forward> {
         let linked = self.endpoints.get_mut(&endpoint)?;
         let id = linked.next_forward;
         linked.next_forward += 1;
         let message_id = delivery.message_id.clone();
+        let settlement_token = settlement
+            .as_ref()
+            .map(|settlement| settlement.token.clone());
         linked
             .outbound
             .try_send(MailFrame::Deliver {
                 id,
                 delivery: Box::new(delivery),
                 queued_until_ms,
+                settlement,
             })
             .ok()?;
         let (answer, answered) = flume::bounded(1);
-        linked.forwards.insert(id, answer);
+        linked.forwards.insert(
+            id,
+            PendingForward {
+                answer,
+                message_id: message_id.clone(),
+                settlement: settlement_token,
+            },
+        );
         Some(Forward {
             endpoint,
             id,
@@ -1124,7 +1520,14 @@ impl<S: MailStore> RouterState<S> {
     fn expire(&mut self, now: u64) {
         match self.store.expire(now) {
             Ok(0) => {}
-            Ok(expired) => warn!(expired, "undelivered mail expired after 7 days"),
+            Ok(expired) => {
+                self.offered.retain(|row, _| {
+                    self.store
+                        .outcome(*row)
+                        .is_ok_and(|outcome| outcome.is_none())
+                });
+                warn!(expired, "undelivered mail expired after 7 days");
+            }
             Err(error) => warn!(%error, "expired mail not dropped"),
         }
     }
@@ -1138,11 +1541,19 @@ impl<S: MailStore> RouterState<S> {
                 warn!(%error, alias = pin.alias, "queued mail not read");
                 Vec::new()
             });
+            let holder = self.holder(pin);
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|row| {
+                    !self.offered.get(&row.id).is_some_and(|offered| {
+                        self.owners.get(&pin.alias) == Some(offered) && holder.is_some()
+                    })
+                })
+                .collect();
             let waiting = !rows.is_empty();
             let next = rows
                 .into_iter()
                 .find(|row| !deferred.contains(&row.mail.sender_route));
-            let holder = self.holder(pin);
             if next.is_none() && waiting && holder.is_some() {
                 return Next::Deferred;
             }
@@ -1150,21 +1561,61 @@ impl<S: MailStore> RouterState<S> {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
+            if queued.attempts >= MAX_MAIL_ATTEMPTS && queued.admission.is_none() {
+                if let Err(error) = self.store.dead_letter(queued.id, DEAD_LETTER, now) {
+                    warn!(%error, row = queued.id, "dead letter not stored");
+                    self.stop_drain(&pin.agent);
+                    return Next::Ended;
+                }
+                self.waiters.remove(&queued.id);
+                continue;
+            }
             let Ok(mut delivery) = serde_json::from_str::<Delivery>(&queued.mail.delivery) else {
                 warn!(row = queued.id, "unreadable queued mail dropped");
-                let _ = self.store.delete(queued.id);
+                if let Err(error) = self.store.dead_letter(queued.id, INVALID_MAIL, now) {
+                    warn!(%error, row = queued.id, "dead letter not stored");
+                    self.stop_drain(&pin.agent);
+                    return Next::Ended;
+                }
                 self.waiters.remove(&queued.id);
                 continue;
             };
             delivery.target = route;
+            let nonce = match queued.admission.as_ref() {
+                Some(admission) => admission.token.clone(),
+                None => match token() {
+                    Ok(token) => token,
+                    Err(_) => {
+                        self.stop_drain(&pin.agent);
+                        return Next::Ended;
+                    }
+                },
+            };
+            let settlement = MailSettlement {
+                token: SettlementToken {
+                    row: queued.id,
+                    agent: pin.agent,
+                    nonce,
+                },
+                sender_route: queued.mail.sender_route.clone(),
+                message_id: queued.mail.message_id.clone(),
+                digest: Sha256::digest(queued.mail.delivery.as_bytes()).into(),
+            };
             if let Err(error) = self.store.attempted(queued.id) {
                 warn!(%error, row = queued.id, "mail attempt not counted");
             }
-            let Some(forward) = self.forward(endpoint, delivery, Some(queued.mail.expires_ms))
-            else {
+            let Some(forward) = self.forward(
+                endpoint,
+                delivery,
+                Some(queued.mail.expires_ms),
+                Some(settlement),
+            ) else {
                 self.stop_drain(&pin.agent);
                 return Next::Ended;
             };
+            if let Some(owner) = self.owners.get(&pin.alias) {
+                self.offered.insert(queued.id, *owner);
+            }
             return Next::Offered {
                 row: queued.id,
                 sender: queued.mail.sender_route,
@@ -1173,26 +1624,10 @@ impl<S: MailStore> RouterState<S> {
         }
     }
 
-    /// Drops `row` of `pin`'s queue, which its holder answered for good, and
-    /// tells a sender still waiting. `false` once the drain ends instead.
-    fn settle(&mut self, pin: &AgentPin, row: i64, answer: SendReceipt) -> bool {
-        if answer.status == STATUS_REFUSED {
-            warn!(
-                row,
-                alias = pin.alias,
-                reason = answer.reason.as_deref(),
-                "queued mail its recipient refused is dropped"
-            );
-        }
-        if let Err(error) = self.store.delete(row) {
-            warn!(%error, row, "delivered mail stays queued");
-            self.stop_drain(&pin.agent);
-            return false;
-        }
+    fn answer_waiter(&mut self, row: i64, answer: SendReceipt) {
         if let Some((_, waiter)) = self.waiters.remove(&row) {
             let _ = waiter.try_send(answer);
         }
-        true
     }
 
     /// Ends `agent`'s drain; its waiting senders hear the mail is queued.
@@ -1257,16 +1692,23 @@ impl<S: MailStore> RouterState<S> {
             }) else {
                 return answer(STATUS_REFUSED, STALE_TARGET);
             };
-            return match self.forward(recipient, delivery, None) {
+            return match self.forward(recipient, delivery, None, None) {
                 Some(forward) => Admission::Forward(forward),
                 None => answer(STATUS_UNAVAILABLE, RECIPIENT_BACKLOG),
             };
+        };
+        let (alias, agent) = match alias.split_once('#') {
+            Some((alias, agent)) => match agent.parse::<AgentId>() {
+                Ok(agent) => (alias, Some(agent)),
+                Err(_) => return answer(STATUS_REFUSED, INVALID_TARGET),
+            },
+            None => (alias, None),
         };
         if parse_handle(alias).is_err() {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
         }
         self.expire(now);
-        match self.queue(alias, sender, delivery, now) {
+        match self.queue(alias, agent.as_ref(), sender, delivery, now) {
             Ok(Some((pin, row))) => {
                 let (waiting, waiter) = flume::bounded(1);
                 self.waiters.insert(row, (pin.agent, waiting));
@@ -1281,6 +1723,7 @@ impl<S: MailStore> RouterState<S> {
             }
             Ok(None) => answer(STATUS_REFUSED, UNKNOWN_HANDLE),
             Err(QueueRefusal::Full) => answer(STATUS_REFUSED, HUB_FULL),
+            Err(QueueRefusal::Policy(reason)) => answer(STATUS_REFUSED, reason),
             Err(QueueRefusal::Store(error)) => {
                 warn!(%error, alias, "mail not queued");
                 answer(STATUS_UNAVAILABLE, HUB_STORE)
@@ -1293,12 +1736,28 @@ impl<S: MailStore> RouterState<S> {
     fn queue(
         &mut self,
         alias: &str,
+        agent: Option<&AgentId>,
         sender_route: String,
         delivery: Delivery,
         now: u64,
     ) -> Result<Option<(AgentPin, i64)>, QueueRefusal> {
-        let Some(pin) = self.store.pin(alias).map_err(QueueRefusal::Store)? else {
-            return Ok(None);
+        let pin = match self
+            .store
+            .resolve(alias, agent)
+            .map_err(QueueRefusal::Store)?
+        {
+            Resolution::Agent { agent, binding } => AgentPin {
+                agent: agent.id,
+                alias: binding.alias,
+                node: agent.node,
+                origin_hub: agent.origin_hub,
+                generated: agent.generated,
+                created_ms: agent.created_ms,
+                seen_ms: agent.seen_ms,
+            },
+            Resolution::Retired { .. } => return Err(QueueRefusal::Policy(ALIAS_RETIRED)),
+            Resolution::RequiresAgentId => return Err(QueueRefusal::Policy(ALIAS_AGENT_REQUIRED)),
+            Resolution::Unknown => return Ok(None),
         };
         if let Some(row) = self
             .store
@@ -1389,7 +1848,13 @@ mod tests {
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
+    use caudra_storage::agents::{
+        Agent, AgentDefinition, ConversationBinding, Resolution, Revision, WakeLimits,
+    };
     use caudra_storage::id::{AgentId, MailTokenId, SessionId};
+    use caudra_storage::mail::{
+        Admission as StoredAdmission, InboxPage, InboxQuery, MailOutcome, OutcomeKind, Settlement,
+    };
     use caudra_storage::messages::{GroupPolicy, WorkFilter};
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
@@ -1408,7 +1873,7 @@ mod tests {
     use crate::peers::PeerHost;
     use crate::peers::mail::{
         CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand, MailError, MailFrame,
-        SenderNode, decode,
+        MailSettlement, SenderNode, SettlementOutcome, SettlementToken, decode,
     };
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
@@ -1437,6 +1902,7 @@ mod tests {
     const DISK_FULL: &str = "database or disk is full";
     const VERSION_FIELD: &str = "v";
     const QUEUED_UNTIL_FIELD: &str = "queued_until_ms";
+    const REJECTED: &str = "The owner rejected this message";
 
     enum Timeout {
         Never,
@@ -1532,6 +1998,39 @@ mod tests {
     struct FullDisk(MemoryMailStore);
 
     impl MailStore for FullDisk {
+        fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String> {
+            self.0.resolve(alias, agent)
+        }
+        fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
+            self.0.agent(agent)
+        }
+        fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
+            self.0.conversation(agent)
+        }
+        fn revision(&mut self, agent: &AgentId) -> Result<Option<Revision>, String> {
+            self.0.revision(agent)
+        }
+        fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String> {
+            self.0.mark_admitted(id, admission)
+        }
+        fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String> {
+            self.0.settle(token, now_ms)
+        }
+        fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
+            self.0.reject(id, reason, now_ms)
+        }
+        fn dead_letter(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
+            self.0.dead_letter(id, reason, now_ms)
+        }
+        fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
+            self.0.note_problem(id, reason)
+        }
+        fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
+            self.0.outcome(id)
+        }
+        fn inbox(&mut self, query: &InboxQuery) -> Result<InboxPage, String> {
+            self.0.inbox(query)
+        }
         fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String> {
             self.0.pin(alias)
         }
@@ -1589,6 +2088,7 @@ mod tests {
     fn peer(route: &Route, handle: Option<&str>) -> PeerInfo {
         PeerInfo {
             target: route.target(),
+            agent: None,
             session_id: route.session,
             name: NAME.into(),
             handle: handle.map(str::to_owned),
@@ -1699,6 +2199,34 @@ mod tests {
             (id, delivery)
         }
 
+        fn durable_delivery(&self) -> (u64, Delivery, MailSettlement) {
+            match self.next() {
+                MailFrame::Deliver {
+                    id,
+                    delivery,
+                    settlement: Some(settlement),
+                    ..
+                } => (id, *delivery, settlement),
+                frame => panic!("expected durable delivery, got {frame:?}"),
+            }
+        }
+
+        fn settle_mail(
+            &self,
+            token: SettlementToken,
+            outcome: SettlementOutcome,
+        ) -> Option<String> {
+            self.receive(MailFrame::Settle {
+                id: CALL,
+                token,
+                outcome,
+            });
+            match self.next() {
+                MailFrame::Settled { id: CALL, refusal } => refusal,
+                frame => panic!("expected settlement, got {frame:?}"),
+            }
+        }
+
         /// The next delivery, with when the hub's queue drops it.
         fn delivered_until(&self) -> (u64, Delivery, Option<u64>) {
             match self.next() {
@@ -1706,6 +2234,7 @@ mod tests {
                     id,
                     delivery,
                     queued_until_ms,
+                    ..
                 } => (id, *delivery, queued_until_ms),
                 frame => panic!("expected a delivery, got {frame:?}"),
             }
@@ -1766,6 +2295,321 @@ mod tests {
 
     fn reason(receipt: &SendReceipt) -> (&str, Option<&str>) {
         (receipt.status.as_str(), receipt.reason.as_deref())
+    }
+
+    #[test_case(false; "settled")]
+    #[test_case(true; "rejected")]
+    fn phase3_settlement_checks_endpoint_and_replays(rejected: bool) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let impostor = Node::link(&hub, NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (id, received, settlement) = holder.durable_delivery();
+        holder.answer(id, &received);
+        sender.sent();
+        assert_eq!(hub.queued(), 1);
+        let outcome = if rejected {
+            SettlementOutcome::Rejected {
+                reason: REJECTED.into(),
+            }
+        } else {
+            SettlementOutcome::Settled
+        };
+        assert_eq!(
+            impostor
+                .settle_mail(settlement.token.clone(), outcome.clone())
+                .as_deref(),
+            Some(super::INVALID_SETTLEMENT)
+        );
+        let mut forged = settlement.token.clone();
+        forged.nonce = token().unwrap();
+        assert_eq!(
+            holder.settle_mail(forged, outcome.clone()).as_deref(),
+            Some(super::INVALID_SETTLEMENT)
+        );
+        assert_eq!(
+            holder.settle_mail(settlement.token.clone(), outcome.clone()),
+            None
+        );
+        assert_eq!(holder.settle_mail(settlement.token.clone(), outcome), None);
+        assert_eq!(hub.queued(), 0);
+        let result = lock(&hub.router.0.state)
+            .store
+            .outcome(settlement.token.row)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.kind,
+            if rejected {
+                OutcomeKind::Rejected
+            } else {
+                OutcomeKind::Settled
+            }
+        );
+    }
+
+    #[test_case(STATUS_QUEUED; "queued")]
+    #[test_case(STATUS_HELD; "held")]
+    fn phase3_admitted_mail_survives_relink_without_blocking_the_drain(status: &str) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (id, received, first) = holder.durable_delivery();
+        holder.answer_with(id, &received, status, None);
+        sender.sent();
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (id, received, second) = holder.durable_delivery();
+        holder.answer(id, &received);
+        sender.sent();
+        assert_eq!(hub.queued(), 2);
+        assert_eq!(
+            holder.settle_mail(second.token, SettlementOutcome::Settled),
+            None
+        );
+        drop(holder);
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let (id, received, replay) = holder.durable_delivery();
+        assert_eq!(first, replay);
+        holder.answer(id, &received);
+        assert_eq!(
+            holder.settle_mail(replay.token.clone(), SettlementOutcome::Settled),
+            None
+        );
+        assert_eq!(
+            holder.settle_mail(replay.token, SettlementOutcome::Settled),
+            None
+        );
+        assert_eq!(hub.queued(), 0);
+    }
+
+    #[test_case(false; "retired")]
+    #[test_case(true; "reclaimed")]
+    fn phase3_alias_resolution_refuses_unsafe_bare_names(reclaimed: bool) {
+        let hub = Hub::default();
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let (old, agent) = {
+            let mut state = lock(&hub.router.0.state);
+            let binding = state
+                .store
+                .aliases
+                .get_mut(ALIAS)
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            binding.retired_ms = Some(wall_ms());
+            let old = binding.agent;
+            let mut binding = binding.clone();
+            if reclaimed {
+                let mut agent = state.store.agents[&old].clone();
+                agent.id = AgentId::generate();
+                binding.agent = agent.id;
+                binding.generation += 1;
+                binding.retired_ms = None;
+                binding.requires_agent_id = true;
+                state.store.agents.insert(agent.id, agent);
+                state
+                    .store
+                    .aliases
+                    .get_mut(ALIAS)
+                    .unwrap()
+                    .push(binding.clone());
+            }
+            (old, binding.agent)
+        };
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        assert_eq!(
+            reason(&sender.sent()),
+            (
+                STATUS_REFUSED,
+                Some(if reclaimed {
+                    super::ALIAS_AGENT_REQUIRED
+                } else {
+                    super::ALIAS_RETIRED
+                })
+            )
+        );
+        sender.send(&format!("@{ALIAS}#{agent}"), delivery(&sender.route));
+        assert_eq!(
+            reason(&sender.sent()),
+            if reclaimed {
+                (STATUS_QUEUED, Some(QUEUED_AT_HUB))
+            } else {
+                (STATUS_REFUSED, Some(super::ALIAS_RETIRED))
+            }
+        );
+        sender.send(&format!("@{ALIAS}#{old}"), delivery(&sender.route));
+        assert_eq!(
+            reason(&sender.sent()),
+            (STATUS_REFUSED, Some(super::ALIAS_RETIRED))
+        );
+    }
+
+    fn persistent(hub: &Hub, session: SessionId) -> AgentId {
+        let mut state = lock(&hub.router.0.state);
+        let agent = state.store.pin(ALIAS).unwrap().unwrap().agent;
+        state.store.agents.get_mut(&agent).unwrap().persistent = true;
+        state.store.conversations.insert(
+            agent,
+            ConversationBinding {
+                agent,
+                session,
+                generation: 1,
+                bound_ms: wall_ms(),
+            },
+        );
+        state.store.revisions.insert(
+            agent,
+            Revision {
+                agent,
+                revision: 1,
+                created_ms: wall_ms(),
+                definition: AgentDefinition {
+                    cwd: "/".into(),
+                    model: None,
+                    profile: None,
+                    mode: "build".into(),
+                    inbound_policy: "accept".into(),
+                    permission_ceiling: "ask".into(),
+                    enabled: true,
+                    wake: WakeLimits {
+                        max_concurrent: 1.try_into().unwrap(),
+                        per_hour: 1.try_into().unwrap(),
+                    },
+                    budget: None,
+                },
+            },
+        );
+        agent
+    }
+
+    struct WakeProbe {
+        entered: flume::Sender<AgentId>,
+        release: flume::Receiver<()>,
+    }
+
+    impl super::WakeHost for WakeProbe {
+        fn wake<'a>(
+            &'a self,
+            agent: &'a AgentId,
+            _: &'a Revision,
+            _: Option<&'a ConversationBinding>,
+            _: &'a super::WakeSender,
+        ) -> super::MailFuture<'a, super::WakeRequest> {
+            Box::pin(async move {
+                self.entered.send(*agent).unwrap();
+                self.release.recv_async().await.unwrap();
+                super::WakeRequest::Started
+            })
+        }
+    }
+
+    #[test_case(false; "nonpersistent")]
+    #[test_case(true; "persistent")]
+    fn phase3_wake_reservation_serializes_concurrent_mail(is_persistent: bool) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        if is_persistent {
+            persistent(&hub, holder.route.session);
+        }
+        drop(holder);
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        sender.sent();
+        let pin = lock(&hub.router.0.state).store.pin(ALIAS).unwrap().unwrap();
+        let (entered, entered_rx) = flume::unbounded();
+        let (release, release_rx) = flume::unbounded();
+        hub.router.set_wake_host(
+            Arc::new(WakeProbe {
+                entered,
+                release: release_rx,
+            }),
+            None,
+        );
+        if !is_persistent {
+            smol::block_on(hub.router.0.request_wake(&pin));
+            assert!(entered_rx.is_empty());
+            return;
+        }
+        let router = Arc::clone(&hub.router.0);
+        let first_pin = pin.clone();
+        let first = smol::spawn(async move {
+            router.request_wake(&first_pin).await;
+        });
+        assert_eq!(smol::block_on(entered_rx.recv_async()).unwrap(), pin.agent);
+        smol::block_on(hub.router.0.request_wake(&pin));
+        assert!(entered_rx.is_empty());
+        release.send(()).unwrap();
+        smol::block_on(first);
+        smol::block_on(hub.router.0.request_wake(&pin));
+        assert!(entered_rx.is_empty());
+        assert_eq!(hub.queued(), 1);
+    }
+
+    #[test_case(false; "ordinary_session")]
+    #[test_case(true; "bound_agent")]
+    fn phase3_persistent_alias_requires_agent_and_conversation(bound: bool) {
+        let hub = Hub::default();
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut holder = Node::link(&hub, NODE, None);
+        let agent = persistent(&hub, holder.route.session);
+        assert_eq!(
+            holder.claim(ALIAS).as_deref(),
+            Some(super::AGENT_BINDING_REQUIRED)
+        );
+        let mut peer = peer(&holder.route, Some(ALIAS));
+        peer.agent = bound.then_some(agent);
+        holder.receive(MailFrame::Roster { peers: vec![peer] });
+        if bound {
+            assert!(
+                holder
+                    .handles()
+                    .iter()
+                    .any(|(_, alias)| alias.as_deref() == Some(ALIAS))
+            );
+        } else {
+            assert!(matches!(holder.next(), MailFrame::Conflict { .. }));
+            assert!(holder.handles().iter().all(|(_, alias)| alias.is_none()));
+        }
+        holder.roster(None);
+    }
+
+    #[test_case(false; "expired")]
+    #[test_case(true; "dead_lettered")]
+    fn phase3_terminal_queue_problems_keep_outcomes(dead: bool) {
+        let hub = Hub::default();
+        drop(Node::link(&hub, NODE, Some(ALIAS)));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        sender.sent();
+        let (pin, row) = {
+            let mut state = lock(&hub.router.0.state);
+            let pin = state.store.pin(ALIAS).unwrap().unwrap();
+            let row = state.store.queue.values_mut().next().unwrap();
+            if dead {
+                row.attempts = super::MAX_MAIL_ATTEMPTS;
+            }
+            (pin, row.id)
+        };
+        if !dead {
+            hub.advance(MAIL_RETENTION.as_millis() as u64);
+        }
+        let _holder = Node::link(&hub, NODE, Some(ALIAS));
+        let now = hub.clock.load(Ordering::Relaxed);
+        let mut state = lock(&hub.router.0.state);
+        state.next_forward(&pin, now, &Default::default());
+        let outcome = state.store.outcome(row).unwrap().unwrap();
+        assert_eq!(
+            outcome.kind,
+            if dead {
+                OutcomeKind::DeadLettered
+            } else {
+                OutcomeKind::Expired
+            }
+        );
+        assert!(outcome.delivery.is_some());
     }
 
     #[test]
@@ -2090,6 +2934,8 @@ mod tests {
                     id,
                     mail,
                     attempts: 0,
+                    admission: None,
+                    problem: None,
                 },
             );
         }
@@ -2270,6 +3116,7 @@ mod tests {
             id: CALL,
             delivery: Box::new(delivery(&sender.route)),
             queued_until_ms: Some(u64::MAX),
+            settlement: None,
         };
         let refused = sender.connection.receive(forged);
         assert!(matches!(refused, Err(MailError::Protocol(reason)) if reason == HUB_FRAME));
@@ -2301,7 +3148,7 @@ mod tests {
         assert_eq!(received.message_id, second.message_id);
         holder.answer(id, &received);
         assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, None));
-        assert_eq!(hub.queued(), 0);
+        assert_eq!(hub.queued(), 2);
     }
 
     /// Other senders' mail goes on while one sender's waits, which keeps
@@ -2352,7 +3199,7 @@ mod tests {
         let (id, received) = holder.delivered();
         holder.answer_with(id, &received, status, Some(why));
         assert_eq!(reason(&sender.sent()), (status, Some(why)));
-        assert_eq!(hub.queued(), 0);
+        assert_eq!(hub.queued(), usize::from(status == STATUS_HELD));
     }
 
     /// A host takes queued mail older than its sender's retry window, and
@@ -2373,13 +3220,13 @@ mod tests {
         let holder = Node::link_as(&hub, NODE, session.0.route.clone(), Some(ALIAS));
         sender.send(&handle_address(ALIAS), sent);
         let (_, forwarded, queued_until_ms) = holder.delivered_until();
-        let first = host.receive_mail(forwarded, queued_until_ms);
+        let first = host.receive_mail(forwarded, queued_until_ms, None);
         drop(holder);
         assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
 
         let holder = Node::link_as(&hub, NODE, session.0.route.clone(), Some(ALIAS));
         let (id, redelivered, queued_until_ms) = holder.delivered_until();
-        let again = host.receive_mail(redelivered.clone(), queued_until_ms);
+        let again = host.receive_mail(redelivered.clone(), queued_until_ms, None);
         holder.answer(id, &redelivered);
 
         assert_ne!(first.status, STATUS_REFUSED, "{first:?}");

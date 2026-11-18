@@ -1833,6 +1833,7 @@ pub fn run(params: SdkParams) -> Result<()> {
             .flatten(),
         local_documents,
         peer_host,
+        peer_agent: None,
         tab: TabRuntime {
             task_host: true,
             selects_own_mode: true,

@@ -874,7 +874,7 @@ fn alias_row(row: &Row<'_>) -> Result<AliasBinding, SessionError> {
     })
 }
 
-fn conversation_row(row: &Row<'_>) -> Result<ConversationBinding, SessionError> {
+pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationBinding, SessionError> {
     let session: String = row.get(1)?;
     Ok(ConversationBinding {
         agent: agent_id(row, 0)?,

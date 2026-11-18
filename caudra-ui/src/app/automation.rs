@@ -977,6 +977,7 @@ mod tests {
     fn peer_message() -> PeerMessageOrigin {
         PeerMessageOrigin {
             message_id: MESSAGE_ID.into(),
+            delivery: None,
             audience: PeerAudience::Direct,
             sender_name: SENDER_NAME.into(),
             sender_handle: None,

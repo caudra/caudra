@@ -1,5 +1,5 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":2,"type":...}`, the node's client that sends through
+//! frames tagged `{"v":3,"type":...}`, the node's client that sends through
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_io::Timer;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::mail_journal::EnvelopeDigest;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, StoredMessage, WorkDetail, WorkFilter, WorkGroup,
     WorkItem,
@@ -29,7 +30,7 @@ use super::{
     STATUS_UNKNOWN, SendReceipt, WeakPeerHost, lock, token,
 };
 
-pub const MAIL_VERSION: u64 = 2;
+pub const MAIL_VERSION: u64 = 3;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -80,7 +81,8 @@ pub enum MailFrame {
         id: u64,
         peers: Vec<PeerInfo>,
     },
-    /// `target` is `@alias` or a route.
+    /// `target` is `@alias`, `@alias#agt_...` or a route. Reclaimed aliases
+    /// require the agent-qualified form.
     Send {
         id: u64,
         target: String,
@@ -99,10 +101,21 @@ pub enum MailFrame {
         delivery: Box<Delivery>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queued_until_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settlement: Option<MailSettlement>,
     },
     Receipt {
         id: u64,
         receipt: SendReceipt,
+    },
+    Settle {
+        id: u64,
+        token: SettlementToken,
+        outcome: SettlementOutcome,
+    },
+    Settled {
+        id: u64,
+        refusal: Option<String>,
     },
     /// Asks the hub for `handle` on behalf of `session`, before the session
     /// lists it.
@@ -290,6 +303,29 @@ pub enum MailError {
 
 pub type MailFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlementToken {
+    pub row: i64,
+    pub agent: AgentId,
+    pub nonce: String,
+}
+
+/// Immutable queue identity, independent of the current receiving route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailSettlement {
+    pub token: SettlementToken,
+    pub sender_route: String,
+    pub message_id: String,
+    pub digest: EnvelopeDigest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SettlementOutcome {
+    Settled,
+    Rejected { reason: String },
+}
+
 /// How a [`PeerHost`] reaches its hub.
 pub trait MailLink: Send + Sync {
     /// This instance's machine, as the hub welcomed it.
@@ -303,6 +339,16 @@ pub trait MailLink: Send + Sync {
     fn roster(&self, peers: Vec<PeerInfo>) -> MailFuture<'_, ()>;
     /// Asks the hub to grant `handle` to `session` alone, answering why not.
     fn claim(&self, session: SessionId, handle: String) -> MailFuture<'_, Result<(), String>>;
+    /// Call after the session save commits. Retain the token and retry until
+    /// this returns `Ok`, including after reconnecting to the hub.
+    fn settle(
+        &self,
+        token: SettlementToken,
+        outcome: SettlementOutcome,
+    ) -> MailFuture<'_, Result<(), String>> {
+        let _ = (token, outcome);
+        Box::pin(async { Err(HUB_LOST.into()) })
+    }
     /// Whether the hub reads this instance's roster itself whenever it needs
     /// it, so the host never pushes one.
     fn reads_roster(&self) -> bool {
@@ -417,6 +463,7 @@ struct Calls {
     lists: Mutex<HashMap<u64, flume::Sender<Vec<PeerInfo>>>>,
     sends: Mutex<HashMap<u64, flume::Sender<SendReceipt>>>,
     claims: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
+    settlements: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     commands: Mutex<HashMap<u64, flume::Sender<CommandAnswer>>>,
 }
 
@@ -503,14 +550,16 @@ async fn read(
             MailFrame::Peers { id, peers } => Calls::answer(&calls.lists, id, peers),
             MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
             MailFrame::Claimed { id, refusal } => Calls::answer(&calls.claims, id, refusal),
+            MailFrame::Settled { id, refusal } => Calls::answer(&calls.settlements, id, refusal),
             MailFrame::Answer { id, answer } => Calls::answer(&calls.commands, id, *answer),
             MailFrame::Deliver {
                 id,
                 delivery,
                 queued_until_ms,
+                settlement,
             } => {
                 let receipt = match host.upgrade() {
-                    Some(host) => host.receive_mail(*delivery, queued_until_ms),
+                    Some(host) => host.receive_mail(*delivery, queued_until_ms, settlement),
                     None => {
                         SendReceipt::new(STATUS_REFUSED, &delivery.message_id, Some(STALE_TARGET))
                     }
@@ -534,6 +583,7 @@ async fn read(
             | MailFrame::List { .. }
             | MailFrame::Send { .. }
             | MailFrame::Receipt { .. }
+            | MailFrame::Settle { .. }
             | MailFrame::Claim { .. }
             | MailFrame::Command { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
@@ -544,6 +594,7 @@ async fn read(
     lock(&calls.lists).clear();
     lock(&calls.sends).clear();
     lock(&calls.claims).clear();
+    lock(&calls.settlements).clear();
     lock(&calls.commands).clear();
     if let (Some(host), Some(client)) = (host.upgrade(), client.upgrade()) {
         let link: Arc<dyn MailLink> = client;
@@ -552,6 +603,30 @@ async fn read(
 }
 
 impl MailLink for MailClient {
+    fn settle(
+        &self,
+        token: SettlementToken,
+        outcome: SettlementOutcome,
+    ) -> MailFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let (id, answer) = self.calls.open(&self.calls.settlements);
+            if self
+                .outbound
+                .try_send(MailFrame::Settle { id, token, outcome })
+                .is_err()
+            {
+                lock(&self.calls.settlements).remove(&id);
+                return Err(HUB_LOST.into());
+            }
+            let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            lock(&self.calls.settlements).remove(&id);
+            match answer {
+                Some(None) => Ok(()),
+                Some(Some(reason)) => Err(reason),
+                None => Err(HUB_SILENT.into()),
+            }
+        })
+    }
     fn node(&self) -> &SenderNode {
         &self.node
     }
@@ -651,17 +726,19 @@ impl MailClient {
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::id::AgentId;
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
     use super::{
-        LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame, decode,
-        encode, read_frame,
+        LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
+        SettlementOutcome, SettlementToken, decode, encode, read_frame,
     };
     use crate::peers::{STATUS_QUEUED, SendReceipt};
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
     const HOST: &str = "0123456789abcdef0123456789abcdef";
+    const SETTLEMENT_NONCE: &str = "settlement-nonce";
 
     fn sent() -> MailFrame {
         MailFrame::Sent {
@@ -670,9 +747,23 @@ mod tests {
         }
     }
 
+    fn settle() -> MailFrame {
+        MailFrame::Settle {
+            id: 1,
+            token: SettlementToken {
+                row: 1,
+                agent: AgentId::generate(),
+                nonce: SETTLEMENT_NONCE.into(),
+            },
+            outcome: SettlementOutcome::Settled,
+        }
+    }
+
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
     #[test_case(sent(); "sent")]
+    #[test_case(settle(); "settle")]
+    #[test_case(MailFrame::Settled { id: 1, refusal: None }; "settled")]
     #[test_case(MailFrame::Claimed { id: 4, refusal: None }; "claimed")]
     #[test_case(MailFrame::Command { id: 5, command: Box::new(MailCommand::Log { channel: LogChannel::Topics { pattern: "ci.*".into() }, limit: 20 }) }; "command")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
@@ -710,14 +801,15 @@ mod tests {
 
     #[test_case(r#"{"type":"list","id":3}"#; "missing_version")]
     #[test_case(r#"{"v":1,"type":"list","id":3}"#; "older_version")]
-    #[test_case(r#"{"v":3,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "previous_version")]
+    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":2,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":2,"type":"list","id":3,"extra":true}"#; "unknown_field")]
-    #[test_case(r#"{"v":2,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":3,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":3,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":3,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(

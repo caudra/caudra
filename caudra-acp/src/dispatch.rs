@@ -66,7 +66,8 @@ use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{
-    btw, changes, compose, controls, locked, mcp_resources, rename, rewind, task_queue, tasks,
+    agent_open, btw, changes, compose, controls, locked, mcp_resources, rename, rewind, task_queue,
+    tasks,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -337,6 +338,7 @@ impl Server {
                     rewind::SESSION_RETRY,
                     rename::SESSION_RENAME,
                     SESSION_CANCEL_FENCED,
+                    agent_open::AGENT_OPEN,
                     controls::WORKFLOW_CONTROL,
                     controls::AUTOMATION_CONTROL,
                     controls::GOAL_CONTROL,
@@ -353,6 +355,7 @@ impl Server {
         match method {
             structured::OUTPUT_METHOD => self.tool_output(caller, &raw),
             SESSION_NEW => self.new_session(caller, &raw),
+            agent_open::AGENT_OPEN => self.open_agent(caller, raw),
             SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
             SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
             SESSION_FORK => self.fork_session(caller, raw, None),
@@ -506,6 +509,60 @@ impl Server {
             Ok(request) => self.start(caller, session, StartRequest::New(request)),
             Err(error) => self.respond(caller, Err(error)),
         }
+    }
+
+    /// Opens the conversation a persistent agent runs in for the hub's agent
+    /// host, never prompting it. A running conversation of the same agent is
+    /// bound again under the open's generation and answered as resumed; one
+    /// still starting answers once it settles, so concurrent opens of one
+    /// conversation answer the same session.
+    fn open_agent(&mut self, caller: Caller, raw: Value) {
+        let controller = self
+            .connections
+            .get(&caller.connection)
+            .and_then(|connection| connection.agent_host.as_deref());
+        let parsed = self
+            .opens_agents()
+            .and_then(|()| agent_open::parse(&raw, controller));
+        let (session, open) = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let sid = SessionId::from(session.to_string());
+        let queued = Queued {
+            from: caller.connection,
+            message: raw,
+        };
+        let stored = match target(&mut self.sessions, &self.failed, &sid, queued) {
+            Ok(Target::Queued) => return,
+            Ok(Target::Active(_)) => None,
+            Ok(Target::Stored(session)) => Some(session),
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Some(session) = stored else {
+            if self.agent_sessions.get(&sid) != Some(&open.agent) {
+                return self.respond(caller, Err(invalid_request(agent_open::NOT_THIS_AGENT)));
+            }
+            let Some(connection) = self.reach(caller.connection).cloned() else {
+                return;
+            };
+            let storage = self.storage.clone();
+            smol::spawn(async move {
+                let opened = smol::unblock(move || {
+                    open.bind(&storage, &session)?;
+                    ext_response(&open.opened(&session, true))
+                })
+                .await;
+                connection.respond(caller.request, opened);
+            })
+            .detach();
+            return;
+        };
+        let sessions = &self.sessions;
+        self.agent_sessions
+            .retain(|running, _| sessions.contains_key(running));
+        self.agent_sessions.insert(sid, open.agent);
+        self.start(caller, session, StartRequest::Agent(Box::new(open)));
     }
 
     /// Opening a session this process already runs attaches the caller to it
@@ -1015,6 +1072,7 @@ impl Server {
             claimed: self.claims.roots(),
             policy: connection.policy.clone(),
             tab: None,
+            agent: None,
         })
     }
 
